@@ -1,0 +1,26 @@
+# Doxygen configuration for the C headers rust/build.rs generates. The doc
+# comments are written by rust/build_support/c_doc.rs from the Rust docs
+# (.claude/rules/documentation.md §9). `make -C c docs` and `make -C c docs-check`
+# run Doxygen once per header, since both headers declare the same types:
+#   DOXYGEN_HEADER        the header to document
+#   DOXYGEN_OUT           the output directory
+#   DOXYGEN_WARN_AS_ERROR NO, or FAIL_ON_WARNINGS for docs-check
+PROJECT_NAME           = "Confluent Kafka C API"
+INPUT                  = $(DOXYGEN_HEADER)
+OUTPUT_DIRECTORY       = $(DOXYGEN_OUT)
+OPTIMIZE_OUTPUT_FOR_C  = YES
+MARKDOWN_SUPPORT       = YES
+AUTOLINK_SUPPORT       = YES
+EXTRACT_ALL            = NO
+# The opaque handle structs hide their layout behind one private member.
+EXCLUDE_SYMBOLS        = _private
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_IF_INCOMPLETE_DOC = YES
+WARN_NO_PARAMDOC       = YES
+WARN_AS_ERROR          = $(DOXYGEN_WARN_AS_ERROR)
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+QUIET                  = YES
+FULL_PATH_NAMES        = NO

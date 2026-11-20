@@ -60,10 +60,13 @@ name: build-test-release
 #      release tag, where a breaking change fails unless the Cargo.toml version
 #      allows it (api-compat); rust/Cargo.lock against the RustSec advisory
 #      database, where a vulnerable dependency fails (audit).
-#   4. "Python additional checks (Linux amd64)" -- the Python checks that are
+#   4. "C additional checks (Linux amd64)" -- the C checks that are not the
+#      test suite: Doxygen over the two generated C headers, where any warning
+#      fails (c-doc-check, `make -C c docs-check`).
+#   5. "Python additional checks (Linux amd64)" -- the Python checks that are
 #      not the test suite: mypy --strict over the package and the static checks
 #      of test/static (`make -C python check`).
-#   5. ".NET additional checks (Linux amd64)" -- the .NET checks that are not
+#   6. ".NET additional checks (Linux amd64)" -- the .NET checks that are not
 #      the test suite, one job each: dotnet format over the solution, the soak
 #      projects and tools/AotSmoke, the examples' build and format check, and
 #      the Native AOT check, AotSmoke (check-dotnet),
@@ -844,6 +847,41 @@ blocks:
             - mkdir -p "$HOME/.cargo/bin" && tar -xzf /tmp/cargo-audit.tgz -C "$HOME/.cargo/bin" --strip-components=1 cargo-audit-x86_64-unknown-linux-gnu-v0.22.2/cargo-audit
             - export PATH="$HOME/.cargo/bin:$PATH"
             - make -C rust audit
+
+  - name: "C additional checks (Linux amd64)"
+    # The C checks that are not the test suite, as "Rust additional checks"
+    # are for Rust: a block of their own, so a failure is told apart from a
+    # verify failure and no test job waits for them. No test selection
+    # applies: the checks run in full on every build. A new job here is also
+    # listed in REQUIRED_CI_JOBS in create-release-tag.yml.
+    #
+    # c-doc-check runs Doxygen over confluent_kafka.h and
+    # confluent_kafka_bindings.h, whose doc comments rust/build.rs writes from
+    # the Rust docs (.claude/rules/documentation.md §9), and fails on any
+    # warning (`make -C c docs-check`, c/Doxyfile). Warnings differ between
+    # Doxygen versions: the job installs the one Ubuntu 24.04's apt provides,
+    # and prints it; the check was set up with Doxygen 1.15.0.
+    dependencies: []
+    execution_time_limit:
+      minutes: 30
+    task:
+      prologue:
+        commands:
+          - . .semaphore/job-start.sh
+          - ./.semaphore/dependencies.sh
+      epilogue:
+        on_pass:
+          commands:
+            - .semaphore/ci-result.sh passed
+        on_fail:
+          commands:
+            - .semaphore/ci-result.sh failed
+      jobs:
+        - name: "c-doc-check (Linux amd64)"
+          commands:
+            - sudo apt install -y doxygen
+            - doxygen --version
+            - make -C c docs-check
 
   - name: "Python additional checks (Linux amd64)"
     # The Python checks that are not the test suite, as "Rust additional
