@@ -2015,8 +2015,8 @@ pub(crate) unsafe fn take_error(error: *mut kafka_common_Error_t) -> Option<Erro
 /// *family*; this enum names the *class*.
 ///
 /// It is needed because Java's `Errors` deliberately carries no code for a
-/// class that only the client raises — *"Do not add exceptions that occur only
-/// on the client or only on the server here"* (`protocol/Errors.java`) — so all
+/// class that only the client raises — "Do not add exceptions that occur only
+/// on the client or only on the server here" (`protocol/Errors.java`) — so all
 /// of those classes report `UNKNOWN_SERVER_ERROR` (-1), and to C they are
 /// indistinguishable from each other and from a genuine unknown server error.
 ///
@@ -2517,7 +2517,7 @@ pub(crate) fn error_code_of(error: &Error) -> kafka_common_Error_e {
 ///
 /// # Parameters
 ///
-/// - `error`: Non-null error handle.
+/// - `error` - Non-null error handle.
 ///
 /// # Returns
 ///
@@ -2548,7 +2548,7 @@ pub unsafe extern "C" fn kafka_common_Error__enum(error: *const kafka_common_Err
 ///
 /// # Parameters
 ///
-/// - `error`: Non-null error handle.
+/// - `error` - Non-null error handle.
 ///
 /// # Returns
 ///

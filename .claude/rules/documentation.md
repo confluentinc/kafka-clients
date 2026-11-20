@@ -236,3 +236,52 @@ therefore be visible, reviewed, and accepted by the user, never slipped into pro
   `null`, renamed parameters, and a throw the prose already describes without naming it,
   which then reads twice; the added Java text can push the doc over §5's size, and the
   baseline lines it closes must go (`cargo xtask doc-baseline`).
+
+## 9. C header: Doxygen translation
+
+The doc of a C export stays in the rustdoc layout of §2; it is not written in Doxygen.
+`rust/build.rs` rewrites it into Doxygen commands while it generates
+`confluent_kafka.h` and `confluent_kafka_bindings.h`, with the pure function
+`to_doxygen` of `rust/build_support/c_doc.rs` (tested in `xtask`). It rewrites the doc of
+every function, type, struct field and enumerator.
+
+| rustdoc | Doxygen |
+|---|---|
+| first paragraph before any heading | `@brief <paragraph>` |
+| other paragraphs before the first heading | kept as they are |
+| `# Parameters` / `# Arguments` item `` - `name` - text `` | `@param name text`, continuation lines kept |
+| `# Returns` | `@return`, in `@parblock` … `@endparblock` past one paragraph |
+| `# Errors` | `@par Errors` + `@parblock`, the Markdown list, `@endparblock` |
+| `# Panics`, `# Safety`, `# Translation notes`, any other `# X` | `@par X` + `@parblock` … `@endparblock` |
+| a paragraph starting `WARNING:` | `@warning <rest>` |
+| `# See also` items | one `@see` each |
+| fenced code | `@code` … `@endcode` |
+
+Inline, outside code spans:
+- `\ @ < > & # % $ "` are escaped with a backslash: a raw `"` opens a Doxygen quoted
+  section, inside which no escape, command or Markdown is processed, so the only raw quotes
+  are those of a `@ref name "name"` label; between two quotes of the text, a code span that
+  is not a reference becomes `<tt>…</tt>`, since its backticks stay literal there; an
+  emphasis delimiter (`*`, `_`, `**`) next to a quote also renders literally, so a doc keeps
+  emphasis off its quotes;
+- a code span naming a documented exported C name, optionally followed by `()`, becomes
+  `@ref name` when the end of the text, a space, `/ , ; ) ' ! ? * | % $ "` or a `.` ending a
+  sentence follows it, and `@ref name "name"` otherwise, since Doxygen extends the name over
+  other characters (`:`, `(`, `-`, `&`, a word character, …); any other code span stays a
+  code span (Doxygen cannot resolve a reference to an undocumented enumerator);
+- an intra-doc link is reduced to its text (§3), which then goes through the code-span rule.
+
+The build fails, naming the item, on a doc containing `*/`, a `# Parameters` entry not
+shaped `` - `name` - text `` (a colon after the name is not that shape), or an unclosed code
+fence. The `self_` handle (`X_t *`, or an interface constructor's `void *`) and the trailing
+`out_err`, which §1 exempts, get fixed `@param` entries. A parameter cbindgen renames
+with a trailing `_` (`template` -> `template_`, a C++ keyword) has its `@param` renamed
+to match. In `confluent_kafka_bindings.h`, a `@ref f` to a function declared there only as
+its twin becomes `@ref f_err`, its label included, and each twin gets the `out_err` entry
+and a `@note` naming `f` as a code span.
+
+The two hand-written file preambles (`header` in `rust/cbindgen.toml`, `PREAMBLE` in
+`rust/build.rs`) are Doxygen `@file` blocks. `make -C c docs` builds the HTML and
+`make -C c docs-check`, run in CI, fails on any Doxygen warning: fix one in the Rust doc
+of the export it names.
+

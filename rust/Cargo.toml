@@ -21,6 +21,7 @@ include = [
     "/LICENSE",
     "/README.md",
     "/build.rs",
+    "/build_support/**/*.rs",
     "/src/**/*.rs",
     "!/src/ffi/**",
     "!/src/**/*_test.rs",
