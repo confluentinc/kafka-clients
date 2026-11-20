@@ -20,6 +20,12 @@
 #[path = "generator/src/lib.rs"]
 mod generator;
 
+// The rewrite of the C headers' doc comments into Doxygen commands
+// (`.claude/rules/documentation.md` §9); its tests run in `xtask`.
+#[cfg(feature = "ffi")]
+#[path = "build_support/c_doc.rs"]
+mod c_doc;
+
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -124,6 +130,7 @@ fn main() {
 
         println!("cargo:rerun-if-changed=src/");
         println!("cargo:rerun-if-changed=cbindgen.toml");
+        println!("cargo:rerun-if-changed=build_support/");
 
         let crate_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
         let header_path = Path::new(&crate_dir).join("target/include/confluent_kafka.h");
@@ -142,6 +149,7 @@ fn main() {
             .with_config(config)
             .generate()
             .unwrap_or_else(|e| panic!("cbindgen failed to generate the C header: {e}"));
+        doxygen::translate(&mut bindings);
         bindings.write_to_file(&header_path);
         eprintln!("C header generated: {}", header_path.display());
 
@@ -157,15 +165,218 @@ fn main() {
     }
 }
 
+/// The doc comments of the C headers, from the rustdoc layout of
+/// `.claude/rules/documentation.md` to Doxygen commands (§9 there).
+#[cfg(feature = "ffi")]
+mod doxygen {
+    use std::collections::BTreeMap;
+
+    use cbindgen::Bindings;
+    use cbindgen::ir::{Documentation, Function, ItemContainer, Type};
+
+    use crate::c_doc;
+
+    /// The `@param` entry of a fallible function's trailing `out_err`, which
+    /// `.claude/rules/documentation.md` §1 leaves out of the Rust docs.
+    pub(super) const OUT_ERR_DOC: &str = "Receives an owned error on failure; see the header preamble.";
+
+    /// The `@param` entry of an interface constructor's `void *self_`, whose
+    /// meaning CLAUDE.md §4 fixes for every interface.
+    const INTERFACE_SELF_DOC: &str = "The caller's object, passed as the first argument of every function pointer; the caller keeps it alive until the registration is released.";
+
+    /// Rewrites the doc of every function, item, field and enumerator of
+    /// `bindings`, and adds the `@param` entries of `self_` and `out_err`.
+    ///
+    /// # Panics
+    ///
+    /// When a doc cannot be written into a C comment, naming every such item.
+    pub(super) fn translate(bindings: &mut Bindings) {
+        let links = links(bindings);
+        let mut errors = Vec::new();
+        let mut rewrite =
+            |name: &str, documentation: &mut Documentation, links: &BTreeMap<String, String>| match c_doc::to_doxygen(
+                &documentation.doc_comment,
+                links,
+            ) {
+                Ok(doc) => documentation.doc_comment = doc,
+                Err(e) => errors.push(format!("the doc of `{name}` cannot go into the C header: {e}")),
+            };
+        for function in &mut bindings.functions {
+            let name = function.path.name().to_owned();
+            rewrite(&name, &mut function.documentation, &links);
+            add_fixed_params(function, &links);
+        }
+        for item in &mut bindings.items {
+            match item {
+                ItemContainer::Struct(item) => {
+                    rewrite(&item.export_name, &mut item.documentation, &links);
+                    for field in &mut item.fields {
+                        rewrite(
+                            &format!("{}.{}", item.export_name, field.name),
+                            &mut field.documentation,
+                            &links,
+                        );
+                    }
+                },
+                ItemContainer::Union(item) => {
+                    rewrite(&item.export_name, &mut item.documentation, &links);
+                    for field in &mut item.fields {
+                        rewrite(
+                            &format!("{}.{}", item.export_name, field.name),
+                            &mut field.documentation,
+                            &links,
+                        );
+                    }
+                },
+                ItemContainer::Enum(item) => {
+                    rewrite(&item.export_name, &mut item.documentation, &links);
+                    for variant in &mut item.variants {
+                        rewrite(&variant.export_name, &mut variant.documentation, &links);
+                    }
+                },
+                ItemContainer::Typedef(item) => rewrite(&item.export_name, &mut item.documentation, &links),
+                ItemContainer::OpaqueItem(item) => rewrite(&item.export_name, &mut item.documentation, &links),
+                ItemContainer::Constant(item) => rewrite(&item.export_name, &mut item.documentation, &links),
+                ItemContainer::Static(item) => rewrite(&item.export_name, &mut item.documentation, &links),
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    /// Applies `edit` to the doc lines of every function, item, field and
+    /// enumerator of `bindings`.
+    pub(super) fn for_each_doc(bindings: &mut Bindings, mut edit: impl FnMut(&mut Vec<String>)) {
+        for function in &mut bindings.functions {
+            edit(&mut function.documentation.doc_comment);
+        }
+        for item in &mut bindings.items {
+            match item {
+                ItemContainer::Struct(item) => {
+                    edit(&mut item.documentation.doc_comment);
+                    item.fields
+                        .iter_mut()
+                        .for_each(|field| edit(&mut field.documentation.doc_comment));
+                },
+                ItemContainer::Union(item) => {
+                    edit(&mut item.documentation.doc_comment);
+                    item.fields
+                        .iter_mut()
+                        .for_each(|field| edit(&mut field.documentation.doc_comment));
+                },
+                ItemContainer::Enum(item) => {
+                    edit(&mut item.documentation.doc_comment);
+                    item.variants
+                        .iter_mut()
+                        .for_each(|variant| edit(&mut variant.documentation.doc_comment));
+                },
+                ItemContainer::Typedef(item) => edit(&mut item.documentation.doc_comment),
+                ItemContainer::OpaqueItem(item) => edit(&mut item.documentation.doc_comment),
+                ItemContainer::Constant(item) => edit(&mut item.documentation.doc_comment),
+                ItemContainer::Static(item) => edit(&mut item.documentation.doc_comment),
+            }
+        }
+    }
+
+    /// Every documented exported C name, mapped to itself: the names a code
+    /// span links to. Doxygen cannot resolve a reference to an undocumented
+    /// one (an enumerator without a doc), which stays a code span.
+    fn links(bindings: &Bindings) -> BTreeMap<String, String> {
+        let mut names: Vec<(&str, &Documentation)> = bindings
+            .functions
+            .iter()
+            .map(|function| (function.path.name(), &function.documentation))
+            .collect();
+        for item in &bindings.items {
+            match item {
+                ItemContainer::Struct(item) => names.push((&item.export_name, &item.documentation)),
+                ItemContainer::Union(item) => names.push((&item.export_name, &item.documentation)),
+                ItemContainer::Enum(item) => {
+                    names.push((&item.export_name, &item.documentation));
+                    names.extend(
+                        item.variants
+                            .iter()
+                            .map(|variant| (variant.export_name.as_str(), &variant.documentation)),
+                    );
+                },
+                ItemContainer::Typedef(item) => names.push((&item.export_name, &item.documentation)),
+                ItemContainer::OpaqueItem(item) => names.push((&item.export_name, &item.documentation)),
+                ItemContainer::Constant(item) => names.push((&item.export_name, &item.documentation)),
+                ItemContainer::Static(item) => names.push((&item.export_name, &item.documentation)),
+            }
+        }
+        names
+            .into_iter()
+            .filter(|(_, documentation)| !documentation.doc_comment.is_empty())
+            .map(|(name, _)| (name.to_owned(), name.to_owned()))
+            .collect()
+    }
+
+    /// The `@param` entries of `self_`, a handle to an exported `*_t`, and of
+    /// `out_err`, when the doc leaves them out.
+    fn add_fixed_params(function: &mut Function, links: &BTreeMap<String, String>) {
+        let doc = &mut function.documentation.doc_comment;
+        for arg in &function.args {
+            match arg.name.as_deref() {
+                Some("self_") => {
+                    if let Some(handle) = handle_type(&arg.ty).filter(|handle| links.contains_key(*handle)) {
+                        c_doc::add_param(doc, "self_", &format!("The @ref {handle} handle."), true);
+                    } else if is_void_ptr(&arg.ty) {
+                        c_doc::add_param(doc, "self_", INTERFACE_SELF_DOC, true);
+                    }
+                },
+                Some("out_err") => c_doc::add_param(doc, "out_err", OUT_ERR_DOC, false),
+                // cbindgen appends `_` to a parameter named after a C or C++
+                // keyword (`template`), which the Rust doc names as written.
+                Some(name) if name.strip_suffix('_').is_some_and(|rust| is_renamed(rust, &function.args)) => {
+                    let (from, to) = (format!(" @param {} ", &name[..name.len() - 1]), format!(" @param {name} "));
+                    doc.iter_mut()
+                        .filter(|line| line.starts_with(&from))
+                        .for_each(|line| *line = line.replacen(&from, &to, 1));
+                },
+                _ => {},
+            }
+        }
+    }
+
+    /// Whether `ty` is `void *`: an interface constructor's `self_`.
+    fn is_void_ptr(ty: &Type) -> bool {
+        matches!(ty, Type::Ptr { ty, .. } if matches!(ty.as_ref(), Type::Primitive(cbindgen::ir::PrimitiveType::Void)))
+    }
+
+    /// Whether `rust`, a parameter name with the `_` cbindgen appends removed,
+    /// names no other parameter of the function.
+    fn is_renamed(rust: &str, args: &[cbindgen::ir::FunctionArgument]) -> bool {
+        !rust.is_empty() && !rust.ends_with('_') && args.iter().all(|arg| arg.name.as_deref() != Some(rust))
+    }
+
+    /// `X_t` when `ty` is `X_t *` or `const X_t *`.
+    fn handle_type(ty: &Type) -> Option<&str> {
+        match ty {
+            Type::Ptr { ty, .. } => match ty.as_ref() {
+                Type::Path(path) if path.export_name().ends_with("_t") => Some(path.export_name()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// `confluent_kafka_bindings.h`: `confluent_kafka.h` with every function `f`
 /// that has no error channel replaced by its `_err` twin.
 #[cfg(feature = "ffi")]
 mod bindings_header {
+    use std::collections::BTreeMap;
+
     use cbindgen::Bindings;
     use cbindgen::ir::{Function, FunctionArgument, Path, Type};
 
+    use crate::c_doc;
+    use crate::doxygen;
+
     /// Printed above the include guard, in place of `cbindgen.toml`'s `header`.
-    const PREAMBLE: &str = r#"/*
+    const PREAMBLE: &str = r#"/**
+ * @file confluent_kafka_bindings.h
+ *
  * The C API for language bindings.
  *
  * This header declares the types of confluent_kafka.h and a form of each of
@@ -173,7 +384,7 @@ mod bindings_header {
  * through a trailing kafka_common_Error_t **out_err:
  *   - a fallible function f, whose last parameter is already out_err, is
  *     declared as f;
- *   - a _cb function is declared as itself: its completion reports every
+ *   - a `_cb` function is declared as itself: its completion reports every
  *     outcome exactly once, a caught panic included, whether the panic happens
  *     on the calling thread or later on the task running the operation. A
  *     completion with no error parameter (kafka_admin_Admin_close_cb,
@@ -186,21 +397,23 @@ mod bindings_header {
  *     NULL mandatory argument included, the twin stores the error in *out_err
  *     and returns the failure value of its return type, as a fallible function
  *     does; otherwise it returns what f returns and leaves *out_err untouched.
+ *
  * out_err must not be NULL and *out_err must be NULL on entry; a NULL out_err
  * leaves nothing to carry an error, so the process aborts when there is one.
  * The caller owns an error stored there and frees it with
  * kafka_common_Error_destroy_err. A NULL mandatory argument is reported with
  * the error Java throws there (kafka_common_Error_LOCAL_NULL_POINTER, Java's
- * NullPointerException, with the message "<parameter> must not be null",
+ * NullPointerException, with the message `"<parameter> must not be null"`,
  * unless Java checks the argument with an error of its own). Any other caught
  * panic is a bug: it has the code kafka_common_Error_LOCAL_ILLEGAL_STATE and a
- * message beginning "Rust panic caught at the FFI boundary in <function>",
+ * message beginning
+ * `"Rust panic caught at the FFI boundary in <function>"`,
  * naming the twin for a twin.
  *
  * A panic that is a bug may leave the handle it happened on in an
  * inconsistent state: destroy that handle and create a new one. Later calls
  * on it can keep failing, because a poisoned lock is never cleared; its
- * _destroy_err still frees it and runs its pending callbacks, each exactly
+ * `_destroy_err` still frees it and runs its pending callbacks, each exactly
  * once.
  *
  * Include either this header or confluent_kafka.h, never both: they declare
@@ -217,8 +430,18 @@ mod bindings_header {
             .find_map(out_err_of)
             .cloned()
             .expect("the C API has a fallible function taking kafka_common_Error_t **out_err");
+        let mut renames = BTreeMap::new();
         for function in &mut bindings.functions {
             if out_err_of(function).is_none() && !function.path.name().ends_with("_cb") {
+                let name = function.path.name().to_owned();
+                renames.insert(name.clone(), format!("{name}_err"));
+            }
+        }
+        // A reference to `f` would link to a function this header does not
+        // declare: it links to `f_err` instead.
+        doxygen::for_each_doc(bindings, |doc| c_doc::rename_refs(doc, &renames));
+        for function in &mut bindings.functions {
+            if renames.contains_key(function.path.name()) {
                 to_err_twin(function, &out_err);
             }
         }
@@ -235,12 +458,11 @@ mod bindings_header {
         function.args.push(out_err.clone());
         function.path = Path::new(format!("{name}_err"));
         let doc = &mut function.documentation.doc_comment;
+        c_doc::add_param(doc, "out_err", doxygen::OUT_ERR_DOC, false);
         if !doc.is_empty() {
             doc.push(String::new());
         }
-        doc.push(format!(
-            " The `_err` twin of `{name}`: on a caught panic, a NULL mandatory argument included, it stores the error in `*out_err` and returns the failure value of its return type, where `{name}` aborts the process; otherwise it returns what `{name}` returns and leaves `*out_err` untouched."
-        ));
+        doc.push(c_doc::twin_note(&name));
     }
 
     /// The trailing `out_err` of a fallible function: a last parameter of that

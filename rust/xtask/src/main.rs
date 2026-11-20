@@ -14,6 +14,11 @@
 
 mod api_compat;
 mod bump_version;
+// The C-header doc translator of `build.rs`, compiled here only so that its
+// unit tests run with the workspace's (`cargo test --workspace`).
+#[cfg(test)]
+#[path = "../../build_support/c_doc.rs"]
+mod c_doc;
 mod config_consts;
 mod config_types;
 mod dotnet_java_name_baseline;

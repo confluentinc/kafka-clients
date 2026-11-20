@@ -5,7 +5,9 @@ style = "Type"
 # Printed above the include guard. The same contract opens the `src/ffi/mod.rs`
 # module docs; `#[ffi_guard]` (crate `ffi-macros`) implements it.
 header = """
-/*
+/**
+ * @file confluent_kafka.h
+ *
  * Panics never cross this API.
  *
  * Every function declared here catches a Rust panic before it can unwind into
@@ -13,11 +15,11 @@ header = """
  * collection, a function pointer) is reported as such a panic, carrying the
  * error Java throws there: Java's own error and message where Java checks the
  * argument, else a kafka_common_Error_LOCAL_NULL_POINTER (Java's
- * NullPointerException) whose message is "<parameter> must not be null". A
- * parameter documented as nullable, and the handle a _destroy function frees,
+ * NullPointerException) whose message is `"<parameter> must not be null"`. A
+ * parameter documented as nullable, and the handle a `_destroy` function frees,
  * may be NULL. Any other panic is a bug in this library: its error has the
- * code kafka_common_Error_LOCAL_ILLEGAL_STATE and a message beginning "Rust
- * panic caught at the FFI boundary in <function>".
+ * code kafka_common_Error_LOCAL_ILLEGAL_STATE and a message beginning
+ * `"Rust panic caught at the FFI boundary in <function>"`.
  *
  * A fallible function takes a trailing kafka_common_Error_t **out_err, and
  * *out_err must be NULL on entry. On failure, a caught panic included, the
@@ -33,7 +35,7 @@ header = """
  * trailing out_err: they fail by storing an owned error there, and their
  * return value is then ignored.
  *
- * A _cb function reports a caught panic the way it reports every other
+ * A `_cb` function reports a caught panic the way it reports every other
  * outcome, exactly once, whether the panic happens on the calling thread or
  * later on the task running the operation: its completion carries the error
  * (and a NULL pointer, or -1 for an int64_t, as its value) and the caller's
@@ -42,7 +44,7 @@ header = """
  * callback queue (a standalone listener or OffsetCommitCallback, a future of
  * no client, a ConsumerHandle whose consumer is destroyed) runs it on the
  * calling thread before returning, as it runs every completion; so does a
- * NULL self_, which has no queue to reach. A completion
+ * NULL `self_`, which has no queue to reach. A completion
  * with no error parameter (kafka_admin_Admin_close_cb,
  * kafka_admin_Admin_close_with_timeout_cb,
  * kafka_producer_Callback_on_completion_cb) fires with opaque
@@ -54,11 +56,11 @@ header = """
  * Any other function has no error channel: on a caught panic, a NULL
  * mandatory argument included, it prints the error to stderr, logs it and
  * aborts the process. A language binding includes confluent_kafka_bindings.h
- * instead, whose _err twins report it through out_err.
+ * instead, whose `_err` twins report it through out_err.
  *
  * A panic that is a bug may leave the handle it happened on in an
  * inconsistent state: destroy that handle and create a new one. Later calls on
- * it can keep failing, because a poisoned lock is never cleared; its _destroy
+ * it can keep failing, because a poisoned lock is never cleared; its `_destroy`
  * still frees it and runs its pending callbacks, each exactly once. A NULL
  * argument is reported before anything is touched.
  */"""
