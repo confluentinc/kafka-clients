@@ -70,6 +70,10 @@ fn boxed(options: DeleteAclsOptions) -> *mut kafka_admin_DeleteAclsOptions_t {
 
 /// `new DeleteAclsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_admin_DeleteAclsOptions_destroy`.

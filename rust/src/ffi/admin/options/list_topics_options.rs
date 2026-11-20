@@ -73,6 +73,10 @@ fn boxed(options: ListTopicsOptions) -> *mut kafka_admin_ListTopicsOptions_t {
 
 /// `new ListTopicsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_admin_ListTopicsOptions_destroy`.
@@ -170,6 +174,10 @@ pub unsafe extern "C" fn kafka_admin_ListTopicsOptions_should_list_internal(
 }
 
 /// Returns the options' `toString()` form.
+///
+/// # Returns
+///
+/// The options' `toString()` form.
 ///
 /// # Safety
 ///

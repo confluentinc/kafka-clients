@@ -144,6 +144,10 @@ unsafe fn deliver(
 /// - `topic` - The topic the record will be appended to
 /// - `value` - The record contents
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalIllegalArgumentError` ("Topic cannot be null.") if `topic` is `NULL`.
@@ -175,6 +179,10 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_new(
 /// - `topic` - The topic the record will be appended to
 /// - `key` - The key that will be included in the record
 /// - `value` - The record contents
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -212,6 +220,10 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_key(
 /// - `partition` - The partition to which the record should be sent
 /// - `key` - The key that will be included in the record
 /// - `value` - The record contents
+///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
 ///
 /// # Errors
 ///
@@ -266,6 +278,10 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_partition_key(
 /// - `key` - The key that will be included in the record
 /// - `value` - The record contents
 /// - `headers` - the headers that will be included in the record
+///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
 ///
 /// # Errors
 ///
@@ -326,6 +342,10 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_partition_key_header
 ///   producer will assign the timestamp using System.currentTimeMillis().
 /// - `key` - The key that will be included in the record
 /// - `value` - The record contents
+///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
 ///
 /// # Errors
 ///
@@ -410,6 +430,8 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_options(
     }
 }
 
+/// Returns the topic.
+///
 /// # Returns
 ///
 /// The topic this record is being sent to
@@ -429,6 +451,8 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_topic(
     unsafe { inner(self_, "self_") }.topic_c.as_ptr()
 }
 
+/// `ProducerRecord.headers()`.
+///
 /// # Returns
 ///
 /// The headers
@@ -453,6 +477,8 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_headers(
         as *const kafka_common_header_internals_RecordHeaders_t
 }
 
+/// Returns the key.
+///
 /// # Returns
 ///
 /// The key (or `NULL` if no key is specified)
@@ -470,6 +496,8 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_key(
     generic_ptr(unsafe { producer_record_ref(self_, "self_") }.key())
 }
 
+/// `ProducerRecord.value()`.
+///
 /// # Returns
 ///
 /// The value
@@ -488,9 +516,11 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_value(
     generic_ptr(unsafe { producer_record_ref(self_, "self_") }.value())
 }
 
+/// Returns the timestamp.
+///
 /// # Returns
 ///
-/// The timestamp, which is in milliseconds since epoch, or -1 if none.
+/// Milliseconds since epoch, or -1 if none.
 ///
 /// # Safety
 ///
@@ -503,6 +533,8 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_timestamp(self_: *const k
     unsafe { producer_record_ref(self_, "self_") }.timestamp().unwrap_or(-1)
 }
 
+/// Returns the partition.
+///
 /// # Returns
 ///
 /// The partition to which the record will be sent (or -1 if no partition was specified)

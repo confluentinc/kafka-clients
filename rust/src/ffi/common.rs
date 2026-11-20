@@ -2588,6 +2588,11 @@ pub unsafe extern "C" fn kafka_common_Error_message(error: *const kafka_common_E
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The error's cause (`Throwable.getCause()`), or null when it has
+/// none.
+///
 /// # Safety
 ///
 /// `error` must be a valid handle from a function that returned an error, or null.
@@ -2616,6 +2621,12 @@ pub unsafe extern "C" fn kafka_common_Error_source(error: *const kafka_common_Er
 /// # Parameters
 ///
 /// - `error` - The error handle, or `NULL`.
+///
+/// # Returns
+///
+/// The throttle time the broker reported with this error
+/// (`ThrottlingQuotaExceededException.throttleTimeMs()`), or `-1` when the
+/// error carries none.
 ///
 /// # Safety
 ///

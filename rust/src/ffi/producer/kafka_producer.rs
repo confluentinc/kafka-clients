@@ -237,6 +237,10 @@ unsafe fn producer_view(self_: *const kafka_producer_KafkaProducer_t) -> *const 
 /// - `value_serializer` - The serializer for value that implements `Serializer`. The configure()
 ///   method won't be called in the producer when the serializer is passed in directly.
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_kafka_error` if the producer cannot be constructed; the cause is its

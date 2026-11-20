@@ -52,6 +52,10 @@ unsafe fn handle<'a>(
 
 /// `new SimpleRate()`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -95,6 +99,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SimpleRate_window_size(
 
 /// Returns the stat as the `Stat` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Stat` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -114,6 +122,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SimpleRate__as_Stat(
 
 /// Returns the stat as the `Measurable` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Measurable` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -131,6 +143,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SimpleRate__as_Measurable(
 }
 
 /// Returns the stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
+///
+/// # Returns
+///
+/// The stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
 ///
 /// # Safety
 ///
@@ -150,6 +166,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SimpleRate__as_MetricValuePr
 
 /// Returns the stat as the `MeasurableStat` interface; a sensor it is added to shares the stat.
 ///
+/// # Returns
+///
+/// The stat as the `MeasurableStat` interface; a sensor it is added to shares the stat.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -167,6 +187,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SimpleRate__as_MeasurableSta
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///

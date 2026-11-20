@@ -108,6 +108,10 @@ pub(crate) unsafe fn transaction_state_value_of(
 }
 
 /// Returns `TransactionState.ONGOING`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.ONGOING`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_ongoing() -> *const kafka_admin_TransactionState_t {
@@ -115,6 +119,10 @@ pub extern "C" fn kafka_admin_TransactionState_ongoing() -> *const kafka_admin_T
 }
 
 /// Returns `TransactionState.PREPARE_ABORT`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.PREPARE_ABORT`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_prepare_abort() -> *const kafka_admin_TransactionState_t {
@@ -122,6 +130,10 @@ pub extern "C" fn kafka_admin_TransactionState_prepare_abort() -> *const kafka_a
 }
 
 /// Returns `TransactionState.PREPARE_COMMIT`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.PREPARE_COMMIT`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_prepare_commit() -> *const kafka_admin_TransactionState_t {
@@ -129,6 +141,10 @@ pub extern "C" fn kafka_admin_TransactionState_prepare_commit() -> *const kafka_
 }
 
 /// Returns `TransactionState.COMPLETE_ABORT`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.COMPLETE_ABORT`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_complete_abort() -> *const kafka_admin_TransactionState_t {
@@ -136,6 +152,10 @@ pub extern "C" fn kafka_admin_TransactionState_complete_abort() -> *const kafka_
 }
 
 /// Returns `TransactionState.COMPLETE_COMMIT`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.COMPLETE_COMMIT`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_complete_commit() -> *const kafka_admin_TransactionState_t {
@@ -143,6 +163,10 @@ pub extern "C" fn kafka_admin_TransactionState_complete_commit() -> *const kafka
 }
 
 /// Returns `TransactionState.EMPTY`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.EMPTY`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_empty() -> *const kafka_admin_TransactionState_t {
@@ -150,6 +174,10 @@ pub extern "C" fn kafka_admin_TransactionState_empty() -> *const kafka_admin_Tra
 }
 
 /// Returns `TransactionState.PREPARE_EPOCH_FENCE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.PREPARE_EPOCH_FENCE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_prepare_epoch_fence() -> *const kafka_admin_TransactionState_t {
@@ -157,6 +185,10 @@ pub extern "C" fn kafka_admin_TransactionState_prepare_epoch_fence() -> *const k
 }
 
 /// Returns `TransactionState.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TransactionState.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_TransactionState_unknown() -> *const kafka_admin_TransactionState_t {
@@ -164,6 +196,10 @@ pub extern "C" fn kafka_admin_TransactionState_unknown() -> *const kafka_admin_T
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -184,6 +220,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionState__enum(
 ///
 /// - `name` - the Java name of the state (`"CompleteCommit"`, ...).
 ///
+/// # Returns
+///
+/// The state with the given name, `UNKNOWN` for a name Java does not know.
+///
 /// # Safety
 ///
 /// `name` must be a valid NUL-terminated string. The returned singleton is borrowed and never
@@ -199,6 +239,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionState_parse(
 }
 
 /// Returns the Java name of the state (`"CompleteCommit"`, ...).
+///
+/// # Returns
+///
+/// The Java name of the state (`"CompleteCommit"`, ...).
 ///
 /// # Safety
 ///

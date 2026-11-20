@@ -148,6 +148,10 @@ pub(crate) unsafe fn list_partition_infos(list: *const kafka_List_t, param: &'st
 /// - `replicas` - the replicas, preferred replica first
 /// - `in_sync_replicas` - the in-sync replicas
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `topic` is `NULL`
@@ -201,6 +205,10 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_new(
 /// - `in_sync_replicas` - the in-sync replicas
 /// - `offline_replicas` - the offline replicas
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `topic` is `NULL`
@@ -248,6 +256,10 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_with_offline_replicas(
 
 /// Returns the topic name
 ///
+/// # Returns
+///
+/// The topic name
+///
 /// # Safety
 ///
 /// `self_` must be a valid partition-info handle.
@@ -263,6 +275,10 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_topic(self_: *const kafka_co
 
 /// Returns the partition id.
 ///
+/// # Returns
+///
+/// The partition id.
+///
 /// # Safety
 ///
 /// `self_` must be a valid partition-info handle.
@@ -275,6 +291,10 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_partition(self_: *const kafk
 }
 
 /// Returns the node currently acting as a leader for this partition or `NULL` if there is no leader
+///
+/// # Returns
+///
+/// The node currently acting as a leader for this partition or `NULL` if there is no leader
 ///
 /// # Safety
 ///
@@ -292,6 +312,11 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_leader(
 }
 
 /// Returns the complete set of replicas for this partition regardless of whether they are alive or up-to-date.
+/// The preferred replica is the head of the list.
+///
+/// # Returns
+///
+/// The complete set of replicas for this partition regardless of whether they are alive or up-to-date.
 /// The preferred replica is the head of the list.
 ///
 /// # Safety
@@ -312,6 +337,11 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_replicas(
 /// Returns the subset of the replicas that are in sync, that is caught-up to the leader and ready to take over as
 /// leader if the leader should fail
 ///
+/// # Returns
+///
+/// The subset of the replicas that are in sync, that is caught-up to the leader and ready to take over as
+/// leader if the leader should fail
+///
 /// # Safety
 ///
 /// `self_` must be a valid partition-info handle.
@@ -329,6 +359,10 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_in_sync_replicas(
 
 /// Returns the subset of the replicas that are offline
 ///
+/// # Returns
+///
+/// The subset of the replicas that are offline
+///
 /// # Safety
 ///
 /// `self_` must be a valid partition-info handle.
@@ -345,6 +379,11 @@ pub unsafe extern "C" fn kafka_common_PartitionInfo_offline_replicas(
 }
 
 /// Returns `Partition(topic = <topic>, partition = <partition>, leader = <leader id or none>,
+/// replicas = <ids>, isr = <ids>, offlineReplicas = <ids>)`.
+///
+/// # Returns
+///
+/// `Partition(topic = <topic>, partition = <partition>, leader = <leader id or none>,
 /// replicas = <ids>, isr = <ids>, offlineReplicas = <ids>)`.
 ///
 /// # Safety

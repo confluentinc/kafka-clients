@@ -59,6 +59,10 @@ fn boxed(rate: Rate) -> *mut kafka_common_metrics_stats_Rate_t {
 
 /// `new Rate()`: per second, over a `WindowedSum`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -74,6 +78,10 @@ pub extern "C" fn kafka_common_metrics_stats_Rate_new() -> *mut kafka_common_met
 /// # Parameters
 ///
 /// - `unit` - The time unit the rate is reported in.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -96,6 +104,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate_with_unit(
 /// # Parameters
 ///
 /// - `stat` - The sampled stat the rate is computed over; shared, the caller keeps its handle.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -120,6 +132,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate_with_stat(
 ///
 /// - `unit` - The time unit the rate is reported in.
 /// - `stat` - The sampled stat the rate is computed over; shared, the caller keeps its handle.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -153,6 +169,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate_with_unit_stat(
 /// - `stat` - The sampled stat the rate is computed over; shared, the caller keeps its handle.
 /// - `window` - A fixed time window, in `unit`, for the rate and its samples; 0 or less for none.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `unit` must be a time-unit singleton and `stat` a valid sampled-stat
@@ -180,6 +200,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate_with_unit_stat_window(
 }
 
 /// Returns `unitName()`, the name of the time unit the rate is reported in.
+///
+/// # Returns
+///
+/// `unitName()`, the name of the time unit the rate is reported in.
 ///
 /// # Safety
 ///
@@ -229,6 +253,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate_window_size(
 
 /// Returns the stat as the `Stat` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Stat` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -248,6 +276,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate__as_Stat(
 
 /// Returns the stat as the `Measurable` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Measurable` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -265,6 +297,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate__as_Measurable(
 }
 
 /// Returns the stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
+///
+/// # Returns
+///
+/// The stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
 ///
 /// # Safety
 ///
@@ -284,6 +320,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate__as_MetricValueProvider
 
 /// Returns the stat as the `MeasurableStat` interface; a sensor it is added to shares the stat.
 ///
+/// # Returns
+///
+/// The stat as the `MeasurableStat` interface; a sensor it is added to shares the stat.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -301,6 +341,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Rate__as_MeasurableStat(
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///

@@ -123,6 +123,10 @@ pub extern "C" fn kafka_admin_MockAdminClient_create() -> *mut kafka_admin_MockA
 /// `new MockAdminClient()`: a mock with one broker, `Node.noNode()`, which is
 /// also the controller.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with [`kafka_admin_MockAdminClient_destroy`].
@@ -177,6 +181,10 @@ fn box_mock(mock: MockAdminClient) -> *mut kafka_admin_MockAdminClient_t {
 }
 
 /// Returns the `Admin` view of the mock.
+///
+/// # Returns
+///
+/// The `Admin` view of the mock.
 ///
 /// # Safety
 ///
@@ -554,6 +562,10 @@ unsafe fn try_update(
 
 /// `new MockAdminClient.Builder()`: a builder with one broker,
 /// `Node(0, "localhost", 1000)`, and [`MockAdminClient::DEFAULT_LOG_DIRS`].
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///

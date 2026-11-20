@@ -909,7 +909,12 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get_with_timeout_cb(
     };
 }
 
-/// Returns 1 if completed in any fashion: normally, exceptionally, or via
+/// Returns 1 if completed in any fashion: normally, with an error, or via
+/// cancellation, else 0.
+///
+/// # Returns
+///
+/// 1 if completed in any fashion: normally, with an error, or via
 /// cancellation, else 0.
 ///
 /// # Safety
@@ -1040,6 +1045,10 @@ unsafe fn base_function_ref<'a>(
 ///
 /// - `self_` - the caller's opaque pointer
 /// - `apply` - the implementation of `apply`
+///
+/// # Returns
+///
+/// A C `BaseFunction`: `apply` is called with `self_` first.
 ///
 /// # Safety
 ///

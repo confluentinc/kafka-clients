@@ -105,6 +105,10 @@ pub(crate) fn box_delegation_token(
 /// - `token_information` - the token's details, copied
 /// - `hmac` - the token's MAC, copied; a `NULL` `hmac.data` is an empty MAC
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `token_information` must be a valid token-information handle and `hmac.data` `NULL` or valid
@@ -130,6 +134,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_DelegationToken_
 
 /// Returns the token's details.
 ///
+/// # Returns
+///
+/// The token's details.
+///
 /// # Safety
 ///
 /// `self_` must be a valid delegation-token handle. The returned handle is borrowed, valid as long
@@ -150,6 +158,12 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_DelegationToken_
 /// only way to know how many there are. Pass them back verbatim to `renewDelegationToken` /
 /// `expireDelegationToken`.
 ///
+/// # Returns
+///
+/// The raw MAC bytes. They are **not** NUL-terminated and may contain NUL, so `len` is the
+/// only way to know how many there are. Pass them back verbatim to `renewDelegationToken` /
+/// `expireDelegationToken`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid delegation-token handle. The returned bytes are borrowed, valid as long
@@ -167,6 +181,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_DelegationToken_
 
 /// Returns the MAC in Base64, the form most tooling passes back to `renewDelegationToken`.
 ///
+/// # Returns
+///
+/// The MAC in Base64, the form most tooling passes back to `renewDelegationToken`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid delegation-token handle. The returned string is owned, freed with
@@ -183,6 +201,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_DelegationToken_
 }
 
 /// Returns the text form of the token.
+///
+/// # Returns
+///
+/// The text form of the token.
 ///
 /// # Safety
 ///

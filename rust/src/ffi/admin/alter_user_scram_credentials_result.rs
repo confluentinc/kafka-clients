@@ -92,6 +92,10 @@ unsafe fn resolved_void_future(future: *const kafka_common_KafkaFuture_t) -> Kaf
 /// - `futures` - the required map from user names to futures representing the results of the
 ///   alteration(s) for each user
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `futures` must be a valid map whose keys are valid NUL-terminated strings and whose

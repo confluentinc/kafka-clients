@@ -78,6 +78,11 @@ pub extern "C" fn kafka_admin_RecordsToDelete_with_offset(offset: i64) -> *mut k
 /// Returns the offset before which all records will be deleted. Use `-1` to truncate to the high
 /// watermark.
 ///
+/// # Returns
+///
+/// The offset before which all records will be deleted. Use `-1` to truncate to the high
+/// watermark.
+///
 /// # Safety
 ///
 /// `self_` must be a valid records-to-delete handle.
@@ -90,6 +95,10 @@ pub unsafe extern "C" fn kafka_admin_RecordsToDelete_before_offset(self_: *const
 }
 
 /// Returns the text form of the records to delete.
+///
+/// # Returns
+///
+/// The text form of the records to delete.
 ///
 /// # Safety
 ///

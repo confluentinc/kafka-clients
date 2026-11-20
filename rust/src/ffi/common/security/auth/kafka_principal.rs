@@ -123,6 +123,10 @@ pub(crate) unsafe fn list_kafka_principals(list: *const kafka_List_t, param: &'s
 /// - `principal_type` - the principal type, e.g. `User`
 /// - `name` - the principal name
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("Principal name cannot be null") if `name` is `NULL`.
@@ -158,6 +162,10 @@ pub unsafe extern "C" fn kafka_common_security_auth_KafkaPrincipal_new(
 /// - `name` - the principal name
 /// - `token_authenticated` - 1 if the principal authenticated with a delegation token, else 0
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("Principal name cannot be null") if `name` is `NULL`.
@@ -192,6 +200,10 @@ pub unsafe extern "C" fn kafka_common_security_auth_KafkaPrincipal_with_token_au
 
 /// Returns `KafkaPrincipal.ANONYMOUS`, the `User:ANONYMOUS` principal.
 ///
+/// # Returns
+///
+/// `KafkaPrincipal.ANONYMOUS`, the `User:ANONYMOUS` principal.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_security_auth_KafkaPrincipal_destroy`.
@@ -203,6 +215,10 @@ pub extern "C" fn kafka_common_security_auth_KafkaPrincipal_anonymous()
 }
 
 /// Returns the principal name.
+///
+/// # Returns
+///
+/// The principal name.
 ///
 /// # Safety
 ///
@@ -220,6 +236,10 @@ pub unsafe extern "C" fn kafka_common_security_auth_KafkaPrincipal_name(
 }
 
 /// Returns the principal type, e.g. `User`.
+///
+/// # Returns
+///
+/// The principal type, e.g. `User`.
 ///
 /// # Safety
 ///
@@ -264,6 +284,10 @@ pub unsafe extern "C" fn kafka_common_security_auth_KafkaPrincipal_set_token_aut
 
 /// Returns 1 if this principal authenticated with a delegation token, else 0.
 ///
+/// # Returns
+///
+/// 1 if this principal authenticated with a delegation token, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid principal handle.
@@ -278,6 +302,10 @@ pub unsafe extern "C" fn kafka_common_security_auth_KafkaPrincipal_token_authent
 }
 
 /// Returns `<type>:<name>`.
+///
+/// # Returns
+///
+/// `<type>:<name>`.
 ///
 /// # Safety
 ///

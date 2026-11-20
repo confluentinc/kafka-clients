@@ -48,6 +48,11 @@ impl PayloadClass for InvalidTopicError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of an `InvalidTopicException` error, or `NULL` when the error is another
+/// class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -79,6 +84,10 @@ pub unsafe extern "C" fn kafka_common_Error_invalid_topic(
 ///
 /// - `invalid_topics` - The invalid topics, as `const char *` elements; `NULL` reads as empty.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `invalid_topics` must be `NULL` or a valid list of NUL-terminated strings; it is copied. The
@@ -102,6 +111,10 @@ pub unsafe extern "C" fn kafka_common_InvalidTopicError_new(
 
 /// `new InvalidTopicException()` with Java's default message and no topics.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_common_InvalidTopicError_destroy`.
@@ -117,6 +130,10 @@ pub extern "C" fn kafka_common_InvalidTopicError_with_default_message() -> *mut 
 ///
 /// - `invalid_topics` - The invalid topics, as `const char *` elements; `NULL` reads as empty.
 /// - `message` - The detail message.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -149,6 +166,10 @@ pub unsafe extern "C" fn kafka_common_InvalidTopicError_with_message(
 
 /// Returns the invalid topics (`invalidTopics()`), as a sorted list of `char *`.
 ///
+/// # Returns
+///
+/// The invalid topics (`invalidTopics()`), as a sorted list of `char *`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid invalid-topic handle. The returned list is owned, freed with
@@ -171,6 +192,10 @@ pub unsafe extern "C" fn kafka_common_InvalidTopicError_invalid_topics(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid invalid-topic handle.
@@ -189,6 +214,10 @@ pub unsafe extern "C" fn kafka_common_InvalidTopicError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

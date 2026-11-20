@@ -111,6 +111,10 @@ pub(crate) unsafe fn type_of(value: *const kafka_common_config_ConfigResource_Ty
 }
 
 /// Returns `ConfigResource.Type.GROUP`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigResource.Type.GROUP`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_ConfigResource_Type_group() -> *const kafka_common_config_ConfigResource_Type_t {
@@ -118,6 +122,10 @@ pub extern "C" fn kafka_common_config_ConfigResource_Type_group() -> *const kafk
 }
 
 /// Returns `ConfigResource.Type.CLIENT_METRICS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigResource.Type.CLIENT_METRICS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_ConfigResource_Type_client_metrics()
@@ -126,6 +134,10 @@ pub extern "C" fn kafka_common_config_ConfigResource_Type_client_metrics()
 }
 
 /// Returns `ConfigResource.Type.BROKER_LOGGER`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigResource.Type.BROKER_LOGGER`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_ConfigResource_Type_broker_logger()
@@ -134,6 +146,10 @@ pub extern "C" fn kafka_common_config_ConfigResource_Type_broker_logger()
 }
 
 /// Returns `ConfigResource.Type.BROKER`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigResource.Type.BROKER`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_ConfigResource_Type_broker() -> *const kafka_common_config_ConfigResource_Type_t {
@@ -141,6 +157,10 @@ pub extern "C" fn kafka_common_config_ConfigResource_Type_broker() -> *const kaf
 }
 
 /// Returns `ConfigResource.Type.TOPIC`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigResource.Type.TOPIC`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_ConfigResource_Type_topic() -> *const kafka_common_config_ConfigResource_Type_t {
@@ -148,6 +168,10 @@ pub extern "C" fn kafka_common_config_ConfigResource_Type_topic() -> *const kafk
 }
 
 /// Returns `ConfigResource.Type.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigResource.Type.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_ConfigResource_Type_unknown() -> *const kafka_common_config_ConfigResource_Type_t
@@ -156,6 +180,10 @@ pub extern "C" fn kafka_common_config_ConfigResource_Type_unknown() -> *const ka
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -172,6 +200,10 @@ pub unsafe extern "C" fn kafka_common_config_ConfigResource_Type__enum(
 
 /// Returns the constant's name, as Java's inherited `Enum.toString()`.
 ///
+/// # Returns
+///
+/// The constant's name, as Java's inherited `Enum.toString()`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module. The returned string is owned, freed with
@@ -187,6 +219,10 @@ pub unsafe extern "C" fn kafka_common_config_ConfigResource_Type_to_string(
 }
 
 /// Returns the type's wire-protocol byte.
+///
+/// # Returns
+///
+/// The type's wire-protocol byte.
 ///
 /// # Safety
 ///
@@ -312,6 +348,10 @@ pub(crate) fn box_config_resource(resource: ConfigResource) -> *mut kafka_common
 /// - `resource_type` - a non-`NULL` resource type
 /// - `name` - a non-`NULL` resource name
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("name should not be null") if `name` is `NULL`.
@@ -384,6 +424,11 @@ pub unsafe extern "C" fn kafka_common_config_ConfigResource_name(
 /// Returns 1 if this is the default resource of a resource type, else 0.
 /// Resource name is empty for the default resource.
 ///
+/// # Returns
+///
+/// 1 if this is the default resource of a resource type, else 0.
+/// Resource name is empty for the default resource.
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-resource handle.
@@ -398,6 +443,10 @@ pub unsafe extern "C" fn kafka_common_config_ConfigResource_is_default(
 }
 
 /// Returns the text form of the resource.
+///
+/// # Returns
+///
+/// The text form of the resource.
 ///
 /// # Safety
 ///

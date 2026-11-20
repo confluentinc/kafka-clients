@@ -204,6 +204,10 @@ unsafe fn handle<'a>(
 /// - `entities` - future for the collection of entities that matched the filter, whose value has
 ///   the shape `kafka_admin_DescribeClientQuotasResult_entities` documents; copied during the call
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `entities` must be a valid future handle whose value, when it has one,

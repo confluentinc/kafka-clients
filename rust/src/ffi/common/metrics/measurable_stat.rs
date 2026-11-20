@@ -273,6 +273,11 @@ pub unsafe extern "C" fn kafka_common_metrics_MeasurableStat_measure(
 /// Returns the provider's type name as `kafka_common_metrics_KafkaMetric_to_string` reports it,
 /// or `NULL` for none.
 ///
+/// # Returns
+///
+/// The provider's type name as `kafka_common_metrics_KafkaMetric_to_string` reports it,
+/// or `NULL` for none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid measurable-stat handle. The returned string is borrowed and stays valid for the

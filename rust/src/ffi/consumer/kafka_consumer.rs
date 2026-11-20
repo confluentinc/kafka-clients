@@ -148,6 +148,10 @@ unsafe fn deserializer_from(
 ///   configure() method won't be called in the consumer when the deserializer is passed in
 ///   directly.
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` if `group.protocol` is invalid

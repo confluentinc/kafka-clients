@@ -181,6 +181,10 @@ fn box_mock(
 ///   callback. Otherwise the user must call `complete_next` or `error_next` after
 ///   send() to complete the call and unblock the Future<RecordMetadata> that is returned.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with [`kafka_producer_MockProducer_destroy`].
@@ -201,6 +205,10 @@ pub extern "C" fn kafka_producer_MockProducer_with_auto_complete(
 /// - `auto_complete` - If true automatically complete all requests successfully and execute the
 ///   callback. Otherwise the user must call `complete_next` or `error_next` after
 ///   send() to complete the call and unblock the Future<RecordMetadata> that is returned.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -229,6 +237,10 @@ pub unsafe extern "C" fn kafka_producer_MockProducer_with_cluster_auto_complete(
 /// # Parameters
 ///
 /// - `options` - the constructor's parameters
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///

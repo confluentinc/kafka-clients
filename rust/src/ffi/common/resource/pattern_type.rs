@@ -150,6 +150,10 @@ pub extern "C" fn kafka_common_resource_PatternType_prefixed() -> *const kafka_c
 
 /// Returns the C enumerator of a singleton, for a `switch`.
 ///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -163,7 +167,11 @@ pub unsafe extern "C" fn kafka_common_resource_PatternType__enum(
     enum_of(unsafe { value_of(self_, "self_") })
 }
 
-/// Returns the code of this resource.
+/// Returns the code.
+///
+/// # Returns
+///
+/// This resource's code.
 ///
 /// # Safety
 ///
@@ -178,7 +186,11 @@ pub unsafe extern "C" fn kafka_common_resource_PatternType_code(
     unsafe { value_of(self_, "self_") }.code()
 }
 
-/// Returns 1 if this pattern type is UNKNOWN, else 0.
+/// Whether it is UNKNOWN.
+///
+/// # Returns
+///
+/// 1 if UNKNOWN, else 0.
 ///
 /// # Safety
 ///
@@ -269,6 +281,10 @@ pub unsafe extern "C" fn kafka_common_resource_PatternType_from_string(
 }
 
 /// Returns the constant's name.
+///
+/// # Returns
+///
+/// The constant's name.
 ///
 /// # Safety
 ///

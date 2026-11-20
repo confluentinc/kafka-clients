@@ -25,7 +25,8 @@
 //!   - `missing`: the item has no doc;
 //!   - `param`: a parameter is not listed under `# Arguments` / `# Parameters`;
 //!   - `returns`: a value is returned, with no `# Returns` and no summary
-//!     starting "Returns";
+//!     starting "Returns"; a C export needs `# Returns` itself, constructors
+//!     included, as the header's `@return` comes only from it;
 //!   - `errors`: a Javadoc `@throws` not named under `# Errors` / `# Panics`,
 //!     or a `Result` fn or fallible C export (`out_err`, a `_cb` twin) with
 //!     no `# Errors`;
@@ -1309,9 +1310,16 @@ impl Gaps {
 
         // returns
         let returned = return_type(sig);
-        if let Some(ty) = returned.as_ref().filter(|t| !returns_nothing(t) && !is_constructor(item, t)) {
+        // A C export needs `# Returns` itself, constructors included: the
+        // header's `@return` comes only from that section, and Doxygen warns
+        // on a member without one (documentation.md §4, §9).
+        if let Some(ty) = returned
+            .as_ref()
+            .filter(|t| !returns_nothing(t) && (item.c_export || !is_constructor(item, t)))
+        {
             let summary = secs.first().map(|(_, t)| t.trim_start()).unwrap_or_default();
-            if section_text(&secs, &["Returns"]).is_none() && !summary.starts_with("Returns") {
+            let by_summary = !item.c_export && summary.starts_with("Returns");
+            if section_text(&secs, &["Returns"]).is_none() && !by_summary {
                 let java = best.or(javadocs.first()).and_then(|t| t.returns.clone());
                 gaps.returns = Some((compact(ty), java));
             }
@@ -1557,6 +1565,10 @@ impl ApiDocs {
             .filter(|l| has_javadoc || !l.starts_with("a `WARNING:`"))
             .cloned()
             .collect();
+        // The summary becomes the header's `@brief` (documentation.md §9).
+        if item.c_export && sections(&parts.original).first().is_none_or(|(_, t)| t.trim().is_empty()) {
+            layout.push("the doc starts with a heading: a C export needs a summary paragraph first".to_string());
+        }
         if !has_javadoc && parts.notes.is_some() {
             layout.push(format!(
                 "the item has no Javadoc, so no `# {NOTES_HEADING}`: write the remarks as plain doc text"
@@ -1611,6 +1623,7 @@ impl ApiDocs {
                     item,
                     match java {
                         Some(text) => format!("returns `{ty}`: add `# Returns` (Java: \"{text}\")"),
+                        None if item.c_export => format!("returns `{ty}`: add `# Returns`"),
                         None => format!("returns `{ty}`: add `# Returns`, or start the summary with \"Returns\""),
                     },
                 ));
@@ -2200,6 +2213,35 @@ mod tests {
                 "returns crate::B::is_x",
                 "returns crate::B::set_x"
             ]
+        );
+        // A C export needs `# Returns` itself: a summary starting "Returns"
+        // does not count, and a constructor (here by its Java marker) is not
+        // exempt, as the header's `@return` comes only from that section.
+        let c = format!(
+            "/// Returns the count.\n#[unsafe(no_mangle)]\npub extern \"C\" fn kafka_count() -> i32 {{ 0 }}\n\
+             /// Creates a record.\n///\n/// # Parameters\n///\n/// - `topic` - t\n/// - `partition` - p\n\
+             #[doc(alias = \"{CLASS}#ProducerRecord(String,Integer)\")]\n#[unsafe(no_mangle)]\n\
+             pub unsafe extern \"C\" fn kafka_new(topic: *const c_char, partition: i32) -> *mut i32 {{ todo() }}\n\
+             /// The size.\n///\n/// # Returns\n///\n/// The size.\n#[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn kafka_size() -> i32 {{ 0 }}\n\
+             /// Plain.\n#[unsafe(no_mangle)]\npub extern \"C\" fn kafka_void() {{}}\n"
+        );
+        let mut findings = run("returns-c", &format!("{}{c}", faithful()), "", None);
+        // `kafka_new` leaves out Java's throw too; only `returns` matters here.
+        findings.retain(|f| f.kind == "returns");
+        assert_eq!(keys(&findings), ["returns kafka_count", "returns kafka_new"]);
+        assert_eq!(findings[0].detail, "returns `i32`: add `# Returns`");
+        assert_eq!(findings[1].detail, "returns `* mut i32`: add `# Returns`");
+        // A C export needs a summary before its first heading; a Rust item
+        // does not.
+        let c =
+            "/// # Returns\n///\n/// The size.\n#[unsafe(no_mangle)]\npub extern \"C\" fn kafka_size() -> i32 { 0 }\n\
+                 /// # Returns\n///\n/// The size.\npub fn size() -> i32 { 0 }\n";
+        let findings = run("summary-c", &format!("{}{c}", faithful()), "", None);
+        assert_eq!(keys(&findings), ["layout kafka_size"]);
+        assert_eq!(
+            findings[0].detail,
+            "the doc starts with a heading: a C export needs a summary paragraph first"
         );
     }
 

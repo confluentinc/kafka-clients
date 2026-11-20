@@ -95,6 +95,10 @@ unsafe fn inner<'a>(metadata: *const kafka_producer_RecordMetadata_t, param: &'s
 /// - `serialized_key_size` - the key size, or -1
 /// - `serialized_value_size` - the value size, or -1
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `topic_partition` must be a live handle, which stays the caller's. The metadata
@@ -193,6 +197,9 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_timestamp(self_: *const k
     unsafe { record_metadata_ref(self_, "self_") }.timestamp()
 }
 
+/// Returns the size of the serialized, uncompressed key in bytes. If key is null, the
+/// returned size is -1.
+///
 /// # Returns
 ///
 /// The size of the serialized, uncompressed key in bytes. If key is null, the
@@ -211,6 +218,9 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_serialized_key_size(
     unsafe { record_metadata_ref(self_, "self_") }.serialized_key_size()
 }
 
+/// Returns the size of the serialized, uncompressed value in bytes. If value is null, the
+/// returned size is -1.
+///
 /// # Returns
 ///
 /// The size of the serialized, uncompressed value in bytes. If value is null, the
@@ -229,6 +239,8 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_serialized_value_size(
     unsafe { record_metadata_ref(self_, "self_") }.serialized_value_size()
 }
 
+/// Returns the topic the record was appended to
+///
 /// # Returns
 ///
 /// The topic the record was appended to
@@ -247,6 +259,8 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_topic(
     unsafe { inner(self_, "self_") }.topic_c.as_ptr()
 }
 
+/// Returns the partition the record was sent to
+///
 /// # Returns
 ///
 /// The partition the record was sent to

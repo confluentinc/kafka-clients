@@ -173,6 +173,10 @@ fn member_description_list(members: &[MemberDescription]) -> *mut kafka_List_t {
 /// - `group_epoch` - the epoch of the group, `-1` for none.
 /// - `target_assignment_epoch` - the epoch of the target assignment, `-1` for none.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `group_type` is `NULL`
@@ -229,6 +233,10 @@ pub unsafe extern "C" fn kafka_admin_ConsumerGroupDescription_new(
 }
 
 /// Returns the id of the consumer group.
+///
+/// # Returns
+///
+/// The id of the consumer group.
 ///
 /// # Safety
 ///
@@ -288,6 +296,10 @@ pub unsafe extern "C" fn kafka_admin_ConsumerGroupDescription_members(
 
 /// Returns the consumer group partition assignor.
 ///
+/// # Returns
+///
+/// The consumer group partition assignor.
+///
 /// # Safety
 ///
 /// `self_` must be a valid consumer-group-description handle. The returned string is borrowed,
@@ -306,6 +318,11 @@ pub unsafe extern "C" fn kafka_admin_ConsumerGroupDescription_partition_assignor
 /// Returns the group type (or the protocol) of this consumer group. It defaults to Classic if not
 /// provided by the server.
 ///
+/// # Returns
+///
+/// The group type (or the protocol) of this consumer group. It defaults to Classic if not
+/// provided by the server.
+///
 /// # Safety
 ///
 /// `self_` must be a valid consumer-group-description handle. The returned
@@ -321,6 +338,10 @@ pub unsafe extern "C" fn kafka_admin_ConsumerGroupDescription_type(
 }
 
 /// Returns the group state, or `UNKNOWN` if the state is too new for us to parse.
+///
+/// # Returns
+///
+/// The group state, or `UNKNOWN` if the state is too new for us to parse.
 ///
 /// # Safety
 ///
@@ -424,6 +445,10 @@ pub unsafe extern "C" fn kafka_admin_ConsumerGroupDescription_target_assignment_
 }
 
 /// Returns the text form of the description.
+///
+/// # Returns
+///
+/// The text form of the description.
 ///
 /// # Safety
 ///
