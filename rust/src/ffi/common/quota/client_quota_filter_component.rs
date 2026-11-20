@@ -252,6 +252,8 @@ pub unsafe extern "C" fn kafka_common_quota_ClientQuotaFilterComponent_match(
     client_quota_match_ptr(unsafe { client_quota_filter_component_ref(self_, "self_") }.r#match())
 }
 
+/// Returns the string form of this filter-component.
+///
 /// # Returns
 ///
 /// the string form of this filter-component.

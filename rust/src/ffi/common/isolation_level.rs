@@ -84,6 +84,10 @@ pub(crate) unsafe fn value_of(level: *const kafka_common_IsolationLevel_t, param
 
 /// Returns the `IsolationLevel.READ_UNCOMMITTED` singleton.
 ///
+/// # Returns
+///
+/// The `IsolationLevel.READ_UNCOMMITTED` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -95,6 +99,10 @@ pub extern "C" fn kafka_common_IsolationLevel_read_uncommitted() -> *const kafka
 
 /// Returns the `IsolationLevel.READ_COMMITTED` singleton.
 ///
+/// # Returns
+///
+/// The `IsolationLevel.READ_COMMITTED` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -105,6 +113,10 @@ pub extern "C" fn kafka_common_IsolationLevel_read_committed() -> *const kafka_c
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -120,6 +132,10 @@ pub unsafe extern "C" fn kafka_common_IsolationLevel__enum(
 }
 
 /// Returns the wire-protocol id of the level (`id()`).
+///
+/// # Returns
+///
+/// The wire-protocol id of the level (`id()`).
 ///
 /// # Safety
 ///
@@ -137,6 +153,10 @@ pub unsafe extern "C" fn kafka_common_IsolationLevel_id(self_: *const kafka_comm
 /// # Parameters
 ///
 /// - `id` - The wire-protocol id.
+///
+/// # Returns
+///
+/// The level whose wire-protocol id is `id` (`IsolationLevel.forId(byte id)`).
 ///
 /// # Errors
 ///
@@ -161,6 +181,10 @@ pub unsafe extern "C" fn kafka_common_IsolationLevel_for_id(
 }
 
 /// Returns the text form of the level (`toString()`).
+///
+/// # Returns
+///
+/// The text form of the level (`toString()`).
 ///
 /// # Safety
 ///

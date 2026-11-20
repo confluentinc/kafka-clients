@@ -132,6 +132,10 @@ unsafe fn resolved_void_future(future: *const kafka_common_KafkaFuture_t) -> Kaf
 ///
 /// - `futures` - maps entity to its alteration result
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `futures` is `NULL`

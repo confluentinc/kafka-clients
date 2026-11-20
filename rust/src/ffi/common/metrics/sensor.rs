@@ -106,6 +106,10 @@ pub(crate) unsafe fn recording_level_of(
 }
 
 /// Returns `RecordingLevel.INFO`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `RecordingLevel.INFO`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_info()
@@ -114,6 +118,10 @@ pub extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_info()
 }
 
 /// Returns `RecordingLevel.DEBUG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `RecordingLevel.DEBUG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_debug()
@@ -122,6 +130,10 @@ pub extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_debug()
 }
 
 /// Returns `RecordingLevel.TRACE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `RecordingLevel.TRACE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_trace()
@@ -130,6 +142,10 @@ pub extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_trace()
 }
 
 /// Returns the enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -145,6 +161,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Sensor_RecordingLevel__enum(
 }
 
 /// Returns the constant's name (Java's inherited `Enum.toString()`).
+///
+/// # Returns
+///
+/// The constant's name (Java's inherited `Enum.toString()`).
 ///
 /// # Safety
 ///
@@ -163,6 +183,11 @@ pub unsafe extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_to_string(
 /// Returns the permanent and immutable id of the level: `0` for `INFO`, `1` for `DEBUG`, `2` for
 /// `TRACE`.
 ///
+/// # Returns
+///
+/// The permanent and immutable id of the level: `0` for `INFO`, `1` for `DEBUG`, `2` for
+/// `TRACE`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -177,6 +202,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_id(
 }
 
 /// Returns an English description of the level.
+///
+/// # Returns
+///
+/// An English description of the level.
 ///
 /// # Safety
 ///
@@ -202,6 +231,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_name(
 /// # Parameters
 ///
 /// - `id` - The level's id.
+///
+/// # Returns
+///
+/// The level with the id `id`.
 ///
 /// # Errors
 ///
@@ -266,6 +299,11 @@ pub unsafe extern "C" fn kafka_common_metrics_Sensor_RecordingLevel_for_name(
 /// # Parameters
 ///
 /// - `config_id` - The id of the configured recording level.
+///
+/// # Returns
+///
+/// `1` if a sensor at this level records under a config at the level `config_id`, `0`
+/// otherwise.
 ///
 /// # Safety
 ///
@@ -363,6 +401,11 @@ pub(crate) unsafe fn list_sensors(sensors: *const kafka_List_t) -> Vec<Arc<Senso
 }
 
 /// Returns the name this sensor is registered with. This name will be unique among all registered
+/// sensors.
+///
+/// # Returns
+///
+/// The name this sensor is registered with. This name will be unique among all registered
 /// sensors.
 ///
 /// # Safety
@@ -789,6 +832,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Sensor_has_metrics(self_: *const k
 }
 
 /// Returns `1` if the Sensor is eligible for removal due to inactivity, `0` otherwise.
+///
+/// # Returns
+///
+/// `1` if the Sensor is eligible for removal due to inactivity, `0` otherwise.
 ///
 /// # Safety
 ///

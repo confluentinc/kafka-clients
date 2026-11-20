@@ -137,6 +137,10 @@ pub(crate) unsafe fn destroy_kafka_metric_element(element: *mut c_void) {
 
 /// Returns the metric as the `Metric` interface it implements.
 ///
+/// # Returns
+///
+/// The metric as the `Metric` interface it implements.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric handle. The returned view is borrowed, valid as long as the
@@ -267,6 +271,10 @@ pub unsafe extern "C" fn kafka_common_metrics_KafkaMetric_measurable(
 ///
 /// The metric value provider is represented by its type name rather than its full text form to
 /// avoid dumping internal stat state into logs.
+///
+/// # Returns
+///
+/// A human-readable representation of this metric.
 ///
 /// # Safety
 ///

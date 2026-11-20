@@ -84,6 +84,10 @@ unsafe fn endpoint_type_value_of(
 
 /// Returns the `EndpointType.UNKNOWN` singleton.
 ///
+/// # Returns
+///
+/// The `EndpointType.UNKNOWN` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -94,6 +98,10 @@ pub extern "C" fn kafka_admin_EndpointType_unknown() -> *const kafka_admin_Endpo
 }
 
 /// Returns the `EndpointType.BROKER` singleton.
+///
+/// # Returns
+///
+/// The `EndpointType.BROKER` singleton.
 ///
 /// # Safety
 ///
@@ -106,6 +114,10 @@ pub extern "C" fn kafka_admin_EndpointType_broker() -> *const kafka_admin_Endpoi
 
 /// Returns the `EndpointType.CONTROLLER` singleton.
 ///
+/// # Returns
+///
+/// The `EndpointType.CONTROLLER` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -116,6 +128,10 @@ pub extern "C" fn kafka_admin_EndpointType_controller() -> *const kafka_admin_En
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -133,6 +149,11 @@ pub unsafe extern "C" fn kafka_admin_EndpointType__enum(
 /// Returns the text form of the endpoint type (`toString()`, Java's inherited `Enum.toString()`):
 /// the constant's name.
 ///
+/// # Returns
+///
+/// The text form of the endpoint type (`toString()`, Java's inherited `Enum.toString()`):
+/// the constant's name.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module. The returned string is owned, freed with
@@ -147,6 +168,10 @@ pub unsafe extern "C" fn kafka_admin_EndpointType_to_string(self_: *const kafka_
 }
 
 /// Returns the wire-protocol byte of the endpoint type (`EndpointType.id()`).
+///
+/// # Returns
+///
+/// The wire-protocol byte of the endpoint type (`EndpointType.id()`).
 ///
 /// # Safety
 ///
@@ -165,6 +190,11 @@ pub unsafe extern "C" fn kafka_admin_EndpointType_id(self_: *const kafka_admin_E
 /// # Parameters
 ///
 /// - `id` - The wire-protocol id.
+///
+/// # Returns
+///
+/// The singleton whose wire-protocol id is `id` (`EndpointType.fromId(byte id)`):
+/// `UNKNOWN` for an id Java does not know.
 ///
 /// # Safety
 ///

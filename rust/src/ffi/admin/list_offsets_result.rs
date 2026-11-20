@@ -99,6 +99,10 @@ pub(crate) unsafe fn destroy_list_offsets_result_info_element(element: *mut c_vo
 /// - `timestamp` - the timestamp
 /// - `leader_epoch` - the leader epoch, `-1` when unknown
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned and freed with
@@ -116,6 +120,10 @@ pub extern "C" fn kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_new(
 
 /// Returns the offset.
 ///
+/// # Returns
+///
+/// The offset.
+///
 /// # Safety
 ///
 /// `self_` must be a live list-offsets-result-info handle.
@@ -132,6 +140,10 @@ pub unsafe extern "C" fn kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_off
 
 /// Returns the timestamp.
 ///
+/// # Returns
+///
+/// The timestamp.
+///
 /// # Safety
 ///
 /// `self_` must be a live list-offsets-result-info handle.
@@ -147,6 +159,10 @@ pub unsafe extern "C" fn kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_tim
 }
 
 /// Returns `-1` for Java's empty `Optional`.
+///
+/// # Returns
+///
+/// `-1` for Java's empty `Optional`.
 ///
 /// # Safety
 ///
@@ -165,6 +181,10 @@ pub unsafe extern "C" fn kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_lea
 }
 
 /// Returns as a string.
+///
+/// # Returns
+///
+/// As a string.
 ///
 /// # Safety
 ///
@@ -357,6 +377,10 @@ pub unsafe extern "C" fn kafka_admin_ListOffsetsResult_all(
 /// - `futures` - a map of `const kafka_common_TopicPartition_t *` to `const
 ///   kafka_common_KafkaFuture_t *` whose value is a
 ///   `kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_t *`, copied during the call
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///

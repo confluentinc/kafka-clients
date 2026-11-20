@@ -93,6 +93,10 @@ pub(crate) unsafe fn op_type_value_of(
 }
 
 /// Returns `OpType.SET`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `OpType.SET`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_AlterConfigOp_OpType_set() -> *const kafka_admin_AlterConfigOp_OpType_t {
@@ -100,6 +104,10 @@ pub extern "C" fn kafka_admin_AlterConfigOp_OpType_set() -> *const kafka_admin_A
 }
 
 /// Returns `OpType.DELETE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `OpType.DELETE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_AlterConfigOp_OpType_delete() -> *const kafka_admin_AlterConfigOp_OpType_t {
@@ -107,6 +115,10 @@ pub extern "C" fn kafka_admin_AlterConfigOp_OpType_delete() -> *const kafka_admi
 }
 
 /// Returns `OpType.APPEND`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `OpType.APPEND`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_AlterConfigOp_OpType_append() -> *const kafka_admin_AlterConfigOp_OpType_t {
@@ -114,6 +126,10 @@ pub extern "C" fn kafka_admin_AlterConfigOp_OpType_append() -> *const kafka_admi
 }
 
 /// Returns `OpType.SUBTRACT`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `OpType.SUBTRACT`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_AlterConfigOp_OpType_subtract() -> *const kafka_admin_AlterConfigOp_OpType_t {
@@ -121,6 +137,10 @@ pub extern "C" fn kafka_admin_AlterConfigOp_OpType_subtract() -> *const kafka_ad
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -137,6 +157,10 @@ pub unsafe extern "C" fn kafka_admin_AlterConfigOp_OpType__enum(
 
 /// Returns the Java constant name, as `OpType.toString()`.
 ///
+/// # Returns
+///
+/// The Java constant name, as `OpType.toString()`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module. The string is owned by the caller, freed
@@ -152,6 +176,10 @@ pub unsafe extern "C" fn kafka_admin_AlterConfigOp_OpType_to_string(
 }
 
 /// Returns the wire-protocol byte of the operation, as `OpType.id()`.
+///
+/// # Returns
+///
+/// The wire-protocol byte of the operation, as `OpType.id()`.
 ///
 /// # Safety
 ///
@@ -247,6 +275,10 @@ pub(crate) fn box_alter_config_op(op: AlterConfigOp) -> *mut kafka_admin_AlterCo
 /// - `config_entry` - the entry to alter, copied: the caller keeps its handle
 /// - `operation_type` - how to alter it
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `config_entry` must be a valid config-entry handle and `operation_type` an op-type singleton.
@@ -268,6 +300,10 @@ pub unsafe extern "C" fn kafka_admin_AlterConfigOp_new(
 
 /// Returns the entry to alter, as `configEntry()`.
 ///
+/// # Returns
+///
+/// The entry to alter, as `configEntry()`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid alter-config-op handle. The entry is borrowed, valid as long as the
@@ -286,6 +322,10 @@ pub unsafe extern "C" fn kafka_admin_AlterConfigOp_config_entry(
 
 /// Returns the operation type, as `opType()`.
 ///
+/// # Returns
+///
+/// The operation type, as `opType()`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid alter-config-op handle.
@@ -302,6 +342,10 @@ pub unsafe extern "C" fn kafka_admin_AlterConfigOp_op_type(
 }
 
 /// Returns the operation's string form, as Java's `toString()`.
+///
+/// # Returns
+///
+/// The operation's string form, as Java's `toString()`.
 ///
 /// # Safety
 ///

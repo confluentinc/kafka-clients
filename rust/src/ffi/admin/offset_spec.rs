@@ -218,6 +218,10 @@ pub extern "C" fn kafka_admin_OffsetSpec_for_timestamp(timestamp: i64) -> *mut k
 
 /// Returns the C enumerator of a handle, for a `switch`.
 ///
+/// # Returns
+///
+/// The C enumerator of a handle, for a `switch`.
+///
 /// # Safety
 ///
 /// `self_` must be a handle returned by this module and, if owned, not yet

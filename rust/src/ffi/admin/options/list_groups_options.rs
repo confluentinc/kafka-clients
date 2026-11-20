@@ -146,6 +146,10 @@ fn group_type_list(types: &HashSet<GroupType>) -> *mut kafka_List_t {
 
 /// `new ListGroupsOptions()`: no filter, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_admin_ListGroupsOptions_destroy`.
@@ -337,6 +341,11 @@ pub unsafe extern "C" fn kafka_admin_ListGroupsOptions_set_timeout_ms(
 /// Returns the list of group states that are requested or empty if no states have been
 /// specified, as `kafka_common_GroupState_t` singletons sorted by name.
 ///
+/// # Returns
+///
+/// The list of group states that are requested or empty if no states have been
+/// specified, as `kafka_common_GroupState_t` singletons sorted by name.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle. The list is owned by the caller, freed with
@@ -355,6 +364,11 @@ pub unsafe extern "C" fn kafka_admin_ListGroupsOptions_group_states(
 /// Returns the list of protocol types that are requested or empty if no protocol types have
 /// been specified, as a sorted `kafka_List_t` of `char *`.
 ///
+/// # Returns
+///
+/// The list of protocol types that are requested or empty if no protocol types have
+/// been specified, as a sorted `kafka_List_t` of `char *`.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle. The list and its strings are owned by the caller, freed with
@@ -371,6 +385,11 @@ pub unsafe extern "C" fn kafka_admin_ListGroupsOptions_protocol_types(
 }
 
 /// Returns the list of group types that are requested or empty if no types have been
+/// specified, as `kafka_common_GroupType_t` singletons sorted by name.
+///
+/// # Returns
+///
+/// The list of group types that are requested or empty if no types have been
 /// specified, as `kafka_common_GroupType_t` singletons sorted by name.
 ///
 /// # Safety

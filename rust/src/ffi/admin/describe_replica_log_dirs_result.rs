@@ -215,6 +215,10 @@ pub unsafe extern "C" fn kafka_admin_DescribeReplicaLogDirsResult_ReplicaLogDirI
 
 /// Returns as a string.
 ///
+/// # Returns
+///
+/// As a string.
+///
 /// # Safety
 ///
 /// `self_` must be a live replica-log-dir-info handle.

@@ -69,6 +69,10 @@ pub(crate) unsafe fn member_assignment_ref<'a>(
 ///
 /// - `topic_partitions` - List of topic partitions
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `topic_partitions` must be `NULL`, read as empty, or a valid borrowed list of
@@ -114,6 +118,10 @@ pub unsafe extern "C" fn kafka_admin_MemberAssignment_topic_partitions(
 }
 
 /// Returns the text form of the assignment.
+///
+/// # Returns
+///
+/// The text form of the assignment.
 ///
 /// # Safety
 ///

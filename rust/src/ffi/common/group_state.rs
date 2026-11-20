@@ -106,6 +106,10 @@ pub(crate) unsafe fn value_of(state: *const kafka_common_GroupState_t, param: &'
 }
 
 /// Returns `GroupState.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_unknown() -> *const kafka_common_GroupState_t {
@@ -113,6 +117,10 @@ pub extern "C" fn kafka_common_GroupState_unknown() -> *const kafka_common_Group
 }
 
 /// Returns `GroupState.PREPARING_REBALANCE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.PREPARING_REBALANCE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_preparing_rebalance() -> *const kafka_common_GroupState_t {
@@ -120,6 +128,10 @@ pub extern "C" fn kafka_common_GroupState_preparing_rebalance() -> *const kafka_
 }
 
 /// Returns `GroupState.COMPLETING_REBALANCE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.COMPLETING_REBALANCE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_completing_rebalance() -> *const kafka_common_GroupState_t {
@@ -127,6 +139,10 @@ pub extern "C" fn kafka_common_GroupState_completing_rebalance() -> *const kafka
 }
 
 /// Returns `GroupState.STABLE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.STABLE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_stable() -> *const kafka_common_GroupState_t {
@@ -134,6 +150,10 @@ pub extern "C" fn kafka_common_GroupState_stable() -> *const kafka_common_GroupS
 }
 
 /// Returns `GroupState.DEAD`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.DEAD`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_dead() -> *const kafka_common_GroupState_t {
@@ -141,6 +161,10 @@ pub extern "C" fn kafka_common_GroupState_dead() -> *const kafka_common_GroupSta
 }
 
 /// Returns `GroupState.EMPTY`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.EMPTY`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_empty() -> *const kafka_common_GroupState_t {
@@ -148,6 +172,10 @@ pub extern "C" fn kafka_common_GroupState_empty() -> *const kafka_common_GroupSt
 }
 
 /// Returns `GroupState.ASSIGNING`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.ASSIGNING`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_assigning() -> *const kafka_common_GroupState_t {
@@ -155,6 +183,10 @@ pub extern "C" fn kafka_common_GroupState_assigning() -> *const kafka_common_Gro
 }
 
 /// Returns `GroupState.RECONCILING`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.RECONCILING`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_reconciling() -> *const kafka_common_GroupState_t {
@@ -162,6 +194,10 @@ pub extern "C" fn kafka_common_GroupState_reconciling() -> *const kafka_common_G
 }
 
 /// Returns `GroupState.NOT_READY`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupState.NOT_READY`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupState_not_ready() -> *const kafka_common_GroupState_t {
@@ -169,6 +205,10 @@ pub extern "C" fn kafka_common_GroupState_not_ready() -> *const kafka_common_Gro
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -184,6 +224,11 @@ pub unsafe extern "C" fn kafka_common_GroupState__enum(
 }
 
 /// Returns the name of this enum constant, exactly as declared in Java (`PREPARING_REBALANCE`), Java's
+/// `Enum.name()`. The text `kafka_common_GroupState_parse` reads (`PreparingRebalance`) is `kafka_common_GroupState_to_string`'s.
+///
+/// # Returns
+///
+/// The name of this enum constant, exactly as declared in Java (`PREPARING_REBALANCE`), Java's
 /// `Enum.name()`. The text `kafka_common_GroupState_parse` reads (`PreparingRebalance`) is `kafka_common_GroupState_to_string`'s.
 ///
 /// # Safety
@@ -228,6 +273,11 @@ pub unsafe extern "C" fn kafka_common_GroupState_parse(name: *const c_char) -> *
 ///
 /// - `group_type` - the group type
 ///
+/// # Returns
+///
+/// The states a group of `group_type` can be in, in declaration order, or `NULL` for
+/// `GroupType.UNKNOWN`, where Java throws `IllegalArgumentException("Group type not known")`.
+///
 /// # Safety
 ///
 /// `group_type` must be a `kafka_common_GroupType_t` singleton. The returned list is owned, freed
@@ -255,6 +305,10 @@ pub unsafe extern "C" fn kafka_common_GroupState_group_states_for_type(
 }
 
 /// Returns the state's name, the text the broker sends and `kafka_common_GroupState_parse` reads (`PreparingRebalance`).
+///
+/// # Returns
+///
+/// The state's name, the text the broker sends and `kafka_common_GroupState_parse` reads (`PreparingRebalance`).
 ///
 /// # Safety
 ///

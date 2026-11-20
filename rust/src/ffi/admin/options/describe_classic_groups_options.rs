@@ -71,6 +71,10 @@ fn boxed(options: DescribeClassicGroupsOptions) -> *mut kafka_admin_DescribeClas
 
 /// `new DescribeClassicGroupsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

@@ -47,6 +47,10 @@ unsafe fn handle<'a>(self_: *const kafka_common_metrics_stats_Avg_t, param: &'st
 
 /// `new Avg()`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_common_metrics_stats_Avg_destroy`.
@@ -57,6 +61,10 @@ pub extern "C" fn kafka_common_metrics_stats_Avg_new() -> *mut kafka_common_metr
 }
 
 /// Returns the stat as the `Stat` interface.
+///
+/// # Returns
+///
+/// The stat as the `Stat` interface.
 ///
 /// # Safety
 ///
@@ -77,6 +85,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Avg__as_Stat(
 
 /// Returns the stat as the `Measurable` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Measurable` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -94,6 +106,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Avg__as_Measurable(
 }
 
 /// Returns the stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
+///
+/// # Returns
+///
+/// The stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
 ///
 /// # Safety
 ///
@@ -115,6 +131,12 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Avg__as_MetricValueProvider(
 /// `kafka_common_metrics_Sensor_add_with_metric_name` takes); the sensor shares the stat and the
 /// handle stays valid.
 ///
+/// # Returns
+///
+/// The stat as the `MeasurableStat` interface (what
+/// `kafka_common_metrics_Sensor_add_with_metric_name` takes); the sensor shares the stat and the
+/// handle stays valid.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -132,6 +154,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Avg__as_MeasurableStat(
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///

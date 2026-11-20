@@ -5895,6 +5895,12 @@ pub unsafe extern "C" fn kafka_consumer_Consumer_wakeup(self_: *const kafka_cons
 /// and the sync reads work from any thread at any time. A `MockConsumer`
 /// handle is not gated, as Java's `MockConsumer` has no `acquire()`.
 ///
+/// # Returns
+///
+/// The reentrancy handle a listener calls the consumer back
+/// through, usable after the consumer is destroyed, when its operations
+/// fail.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle.

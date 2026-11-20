@@ -109,6 +109,10 @@ pub(crate) fn box_access_control_entry_filter(
 /// - `operation` - non-`NULL` operation
 /// - `permission_type` - non-`NULL` permission type
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `principal` and `host` must be `NULL` or valid NUL-terminated strings,
@@ -160,6 +164,10 @@ pub extern "C" fn kafka_common_acl_AccessControlEntryFilter_any() -> *mut kafka_
 
 /// Returns the principal or `NULL`.
 ///
+/// # Returns
+///
+/// The principal or `NULL`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid access-control-entry-filter handle.
@@ -179,6 +187,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_principal(
 }
 
 /// Returns the host or `NULL`. The value `*` means any host.
+///
+/// # Returns
+///
+/// The host or `NULL`. The value `*` means any host.
 ///
 /// # Safety
 ///
@@ -200,6 +212,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_host(
 
 /// Returns the AclOperation.
 ///
+/// # Returns
+///
+/// The AclOperation.
+///
 /// # Safety
 ///
 /// `self_` must be a valid access-control-entry-filter handle.
@@ -217,6 +233,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_operation(
 
 /// Returns the AclPermissionType.
 ///
+/// # Returns
+///
+/// The AclPermissionType.
+///
 /// # Safety
 ///
 /// `self_` must be a valid access-control-entry-filter handle.
@@ -233,6 +253,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_permission_ty
 }
 
 /// Returns 1 if there are any UNKNOWN components, else 0.
+///
+/// # Returns
+///
+/// 1 if there are any UNKNOWN components, else 0.
 ///
 /// # Safety
 ///
@@ -253,6 +277,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_is_unknown(
 /// # Parameters
 ///
 /// - `other` - The entry to match.
+///
+/// # Returns
+///
+/// 1 if this filter matches the given AccessControlEntry, else 0.
 ///
 /// # Safety
 ///
@@ -276,6 +304,11 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_matches(
 /// Returns 1 if this filter could only match one ACE -- in other words, if
 /// there are no ANY or UNKNOWN fields -- else 0.
 ///
+/// # Returns
+///
+/// 1 if this filter could only match one ACE -- in other words, if
+/// there are no ANY or UNKNOWN fields -- else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid access-control-entry-filter handle.
@@ -291,6 +324,11 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_matches_at_mo
 }
 
 /// Returns a string describing an ANY or UNKNOWN field, or `NULL` if there is
+/// no such field.
+///
+/// # Returns
+///
+/// A string describing an ANY or UNKNOWN field, or `NULL` if there is
 /// no such field.
 ///
 /// # Safety
@@ -311,6 +349,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntryFilter_find_indefini
 }
 
 /// Returns the text form of the filter.
+///
+/// # Returns
+///
+/// The text form of the filter.
 ///
 /// # Safety
 ///

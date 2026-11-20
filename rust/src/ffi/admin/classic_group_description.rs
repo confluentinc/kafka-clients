@@ -160,6 +160,10 @@ unsafe fn list_member_descriptions(list: *const kafka_List_t, param: &'static st
 /// - `state` - the classic group state, a singleton.
 /// - `coordinator` - the group coordinator, copied; `NULL` if not known.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `protocol` is `NULL`
@@ -221,6 +225,10 @@ pub unsafe extern "C" fn kafka_admin_ClassicGroupDescription_new(
 /// - `authorized_operations` - the authorized operations for this group, a list of
 ///   `const kafka_common_acl_AclOperation_t *` singletons, copied; `NULL` if not known.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `protocol` is `NULL`
@@ -272,6 +280,10 @@ pub unsafe extern "C" fn kafka_admin_ClassicGroupDescription_with_authorized_ope
 
 /// Returns the id of the classic group.
 ///
+/// # Returns
+///
+/// The id of the classic group.
+///
 /// # Safety
 ///
 /// `self_` must be a valid classic-group-description handle. The returned string is borrowed, valid
@@ -290,6 +302,10 @@ pub unsafe extern "C" fn kafka_admin_ClassicGroupDescription_group_id(
 
 /// Returns the group protocol type.
 ///
+/// # Returns
+///
+/// The group protocol type.
+///
 /// # Safety
 ///
 /// `self_` must be a valid classic-group-description handle. The returned string is borrowed,
@@ -306,6 +322,12 @@ pub unsafe extern "C" fn kafka_admin_ClassicGroupDescription_protocol(
 }
 
 /// Returns the group protocol data. The meaning depends on the group protocol type. For a classic
+/// consumer group, this is the partition assignor name. For a classic connect group, this
+/// indicates which Connect protocols are enabled.
+///
+/// # Returns
+///
+/// The group protocol data. The meaning depends on the group protocol type. For a classic
 /// consumer group, this is the partition assignor name. For a classic connect group, this
 /// indicates which Connect protocols are enabled.
 ///
@@ -371,6 +393,10 @@ pub unsafe extern "C" fn kafka_admin_ClassicGroupDescription_members(
 
 /// Returns the classic group state, or `UNKNOWN` if the state is too new for us to parse.
 ///
+/// # Returns
+///
+/// The classic group state, or `UNKNOWN` if the state is too new for us to parse.
+///
 /// # Safety
 ///
 /// `self_` must be a valid classic-group-description handle. The returned
@@ -428,6 +454,10 @@ pub unsafe extern "C" fn kafka_admin_ClassicGroupDescription_authorized_operatio
 }
 
 /// Returns the text form of the description.
+///
+/// # Returns
+///
+/// The text form of the description.
 ///
 /// # Safety
 ///

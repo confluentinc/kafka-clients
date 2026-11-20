@@ -3464,6 +3464,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_offsets
 /// `IllegalStateError` whose message begins `Rust panic caught at the FFI boundary in`, and the
 /// call returns `NULL`.
 ///
+/// # Returns
+///
+/// `assignment()`: a list of `kafka_common_TopicPartition_t *`,
+/// sorted by topic and partition.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle.
@@ -3487,6 +3492,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_assignment(
 /// `kafka_consumer_Consumer_paused` does; the panic reaches the `_err` twin's `out_err` as an
 /// `IllegalStateError` whose message begins `Rust panic caught at the FFI boundary in`, and the
 /// call returns `NULL`.
+///
+/// # Returns
+///
+/// `paused()`: a list of `kafka_common_TopicPartition_t *`,
+/// sorted.
 ///
 /// # Safety
 ///
@@ -3513,6 +3523,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_paused(
 /// `kafka_consumer_Consumer_group_metadata` does; the panic reaches the `_err` twin's `out_err` as
 /// an `IllegalStateError` whose message begins `Rust panic caught at the FFI boundary in`, and the
 /// call returns `NULL`.
+///
+/// # Returns
+///
+/// `groupMetadata()`. Read through the shared
+/// group-metadata slot, so it answers from inside a listener while the
+/// consumer's own call is in flight.
 ///
 /// # Safety
 ///

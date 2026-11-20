@@ -417,6 +417,10 @@ where
 
 /// Returns a new empty list.
 ///
+/// # Returns
+///
+/// A new empty list.
+///
 /// # Safety
 ///
 /// The list and the elements the caller adds to it are owned by the caller, which frees the
@@ -459,6 +463,10 @@ pub unsafe extern "C" fn kafka_List_add(self_: *mut kafka_List_t, element: *mut 
 
 /// Returns the number of elements.
 ///
+/// # Returns
+///
+/// The number of elements.
+///
 /// # Safety
 ///
 /// `self_` must be a valid list handle.
@@ -476,6 +484,10 @@ pub unsafe extern "C" fn kafka_List_size(self_: *const kafka_List_t) -> i32 {
 /// # Parameters
 ///
 /// - `index` - The zero-based index.
+///
+/// # Returns
+///
+/// The element at `index`, or `NULL` when `index` is out of range.
 ///
 /// # Safety
 ///
@@ -703,6 +715,10 @@ pub(crate) unsafe fn map_ref<'a>(map: *const kafka_Map_t, param: &'static str) -
 /// documents (two distinct `char *` with the same text are the same key to
 /// it).
 ///
+/// # Returns
+///
+/// A new empty map.
+///
 /// # Safety
 ///
 /// The map and the keys and values the caller puts in it are owned by the caller, which frees what
@@ -767,6 +783,10 @@ pub unsafe extern "C" fn kafka_Map_put(self_: *mut kafka_Map_t, key: *mut c_void
 
 /// Returns the number of entries.
 ///
+/// # Returns
+///
+/// The number of entries.
+///
 /// # Safety
 ///
 /// `self_` must be a valid map handle.
@@ -784,6 +804,10 @@ pub unsafe extern "C" fn kafka_Map_size(self_: *const kafka_Map_t) -> i32 {
 /// # Parameters
 ///
 /// - `index` - The zero-based index.
+///
+/// # Returns
+///
+/// The key of the entry at `index`, or `NULL` when `index` is out of range.
 ///
 /// # Safety
 ///
@@ -806,6 +830,10 @@ pub unsafe extern "C" fn kafka_Map_key(self_: *const kafka_Map_t, index: i32) ->
 /// # Parameters
 ///
 /// - `index` - The zero-based index.
+///
+/// # Returns
+///
+/// The value of the entry at `index`, or `NULL` when `index` is out of range.
 ///
 /// # Safety
 ///
@@ -831,6 +859,10 @@ pub unsafe extern "C" fn kafka_Map_value(self_: *const kafka_Map_t, index: i32) 
 /// # Parameters
 ///
 /// - `key` - The key to look up.
+///
+/// # Returns
+///
+/// The value associated with `key`, or `NULL` when there is none.
 ///
 /// # Safety
 ///

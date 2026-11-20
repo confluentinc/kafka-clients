@@ -102,6 +102,10 @@ pub(crate) unsafe fn upgrade_type_value_of(
 }
 
 /// Returns `UpgradeType.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `UpgradeType.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_unknown() -> *const kafka_admin_FeatureUpdate_UpgradeType_t {
@@ -109,6 +113,10 @@ pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_unknown() -> *const kafk
 }
 
 /// Returns `UpgradeType.UPGRADE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `UpgradeType.UPGRADE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_upgrade() -> *const kafka_admin_FeatureUpdate_UpgradeType_t {
@@ -116,6 +124,10 @@ pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_upgrade() -> *const kafk
 }
 
 /// Returns `UpgradeType.SAFE_DOWNGRADE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `UpgradeType.SAFE_DOWNGRADE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_safe_downgrade()
@@ -124,6 +136,10 @@ pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_safe_downgrade()
 }
 
 /// Returns `UpgradeType.UNSAFE_DOWNGRADE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `UpgradeType.UNSAFE_DOWNGRADE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_unsafe_downgrade()
@@ -132,6 +148,10 @@ pub extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_unsafe_downgrade()
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -148,6 +168,10 @@ pub unsafe extern "C" fn kafka_admin_FeatureUpdate_UpgradeType__enum(
 
 /// Returns the constant's name, as Java's inherited `Enum.toString()`.
 ///
+/// # Returns
+///
+/// The constant's name, as Java's inherited `Enum.toString()`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module. The returned string is owned, freed with
@@ -163,6 +187,10 @@ pub unsafe extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_to_string(
 }
 
 /// Returns the wire-protocol byte of the upgrade type.
+///
+/// # Returns
+///
+/// The wire-protocol byte of the upgrade type.
 ///
 /// # Safety
 ///
@@ -182,6 +210,10 @@ pub unsafe extern "C" fn kafka_admin_FeatureUpdate_UpgradeType_code(
 /// # Parameters
 ///
 /// - `code` - the wire-protocol code of the upgrade type.
+///
+/// # Returns
+///
+/// The singleton with the given wire code, `UNKNOWN` for a code Java does not know.
 ///
 /// # Safety
 ///
@@ -243,6 +275,10 @@ pub(crate) fn box_feature_update(update: FeatureUpdate) -> *mut kafka_admin_Feat
 ///   metadata loss are permitted - UNSAFE_DOWNGRADE: any downgrade, including those which may
 ///   result in metadata loss, are permitted
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` if `max_version_level` is negative, or
@@ -271,6 +307,10 @@ pub unsafe extern "C" fn kafka_admin_FeatureUpdate_new(
 
 /// Returns the new maximum version level for the finalized feature.
 ///
+/// # Returns
+///
+/// The new maximum version level for the finalized feature.
+///
 /// # Safety
 ///
 /// `self_` must be a valid feature-update handle.
@@ -283,6 +323,10 @@ pub unsafe extern "C" fn kafka_admin_FeatureUpdate_max_version_level(self_: *con
 }
 
 /// Returns the kind of upgrade to perform.
+///
+/// # Returns
+///
+/// The kind of upgrade to perform.
 ///
 /// # Safety
 ///
@@ -299,6 +343,10 @@ pub unsafe extern "C" fn kafka_admin_FeatureUpdate_upgrade_type(
 }
 
 /// Returns the text form of the update.
+///
+/// # Returns
+///
+/// The text form of the update.
 ///
 /// # Safety
 ///

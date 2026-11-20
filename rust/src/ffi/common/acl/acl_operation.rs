@@ -319,6 +319,10 @@ pub extern "C" fn kafka_common_acl_AclOperation_two_phase_commit() -> *const kaf
 
 /// Returns the C enumerator of a singleton, for a `switch`.
 ///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -350,6 +354,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclOperation_code(self_: *const kafka_
 }
 
 /// Returns all operations, in declaration order.
+///
+/// # Returns
+///
+/// All operations, in declaration order.
 ///
 /// # Safety
 ///
@@ -407,6 +415,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclOperation_from_string(
 
 /// Returns 1 if this operation is UNKNOWN, else 0.
 ///
+/// # Returns
+///
+/// 1 if this operation is UNKNOWN, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -419,6 +431,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclOperation_is_unknown(self_: *const 
 }
 
 /// Returns the constant's name.
+///
+/// # Returns
+///
+/// The constant's name.
 ///
 /// # Safety
 ///

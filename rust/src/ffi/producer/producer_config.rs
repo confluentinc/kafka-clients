@@ -130,6 +130,10 @@ pub(crate) unsafe fn producer_config_ref<'a>(
 ///
 /// - `props` - The producer configuration map
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_config_error` if a value is invalid, the settings

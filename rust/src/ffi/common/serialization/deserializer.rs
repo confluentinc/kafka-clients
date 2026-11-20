@@ -651,6 +651,15 @@ pub extern "C" fn kafka_common_serialization_Deserializer_new_async(
 /// only way to register one), 0 for a built-in class's view, which completes
 /// within the call.
 ///
+/// # Returns
+///
+/// Whether the handle stands for an asynchronous implementation, one that
+/// reports through
+/// `kafka_common_serialization_Deserializer__set_callback_result`: 1 for a C
+/// implementation (`kafka_common_serialization_Deserializer_new_async`, the
+/// only way to register one), 0 for a built-in class's view, which completes
+/// within the call.
+///
 /// # Safety
 ///
 /// `self_` must be a valid deserializer handle.
