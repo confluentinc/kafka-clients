@@ -111,8 +111,28 @@ make test-integration-native  # the __grpc_c arm with a host-built server
 make verify               # what CI runs on Linux; verify-macos on macOS
 make producer-perf-test   # env-driven benchmark on the release library (needs a broker)
 make grpc-image
+make docs                 # Doxygen HTML of both headers (needs doxygen)
+make docs-check           # the same, failing on any Doxygen warning (CI: c-doc-check)
 make clean
 ```
+
+## API documentation
+
+The doc comments of `confluent_kafka.h` and `confluent_kafka_bindings.h` are
+the Rust docs of the exports, which `rust/build.rs` rewrites into Doxygen
+commands while it generates the headers. To browse them, install Doxygen
+(`sudo apt install doxygen`, or `brew install doxygen`) and run:
+
+```bash
+make docs
+```
+
+The HTML is in `build/docs/c/html` (for `confluent_kafka.h`) and
+`build/docs/bindings/html` (for `confluent_kafka_bindings.h`). `make docs-check`
+fails on any Doxygen warning, as CI does; warnings differ between Doxygen
+versions: CI installs the one Ubuntu 24.04's `apt` provides, and the check was
+set up with 1.15.0. A warning is fixed in the Rust doc comment of the export it
+names (`rust/src/ffi/`), in the format `.claude/rules/documentation.md` gives.
 
 ## License
 

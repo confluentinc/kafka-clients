@@ -40,7 +40,7 @@ selected_run = (cd $(RUST_PROJECT_ROOT) && cargo -q xtask selected-run -C $(CURD
 # (rust-lib) and, for the host build, the Unity submodule the unit tests use.
 .PHONY: rust-lib build devel-build test test-unit test-integration test-integration-ssl \
 	test-integration-sasl-ssl test-integration-native verify verify-except-grpc-arm verify-macos producer-perf-test \
-	grpc-image grpc-native clean
+	grpc-image grpc-native docs docs-check clean
 
 # The Rust library and its headers, built by rust/Makefile; a cargo no-op once
 # they are current.
@@ -158,6 +158,24 @@ grpc-native: rust-lib
 	cmake --build $(GRPC_NATIVE_DIR)/c-build --parallel
 	mkdir -p $(GRPC_NATIVE_DIR)/c
 	cp $(GRPC_NATIVE_DIR)/c-build/kafka_grpc_server $(GRPC_NATIVE_DIR)/c/kafka_grpc_server
+
+# The Doxygen HTML of both headers, in $(BUILD_DIR)/docs/{c,bindings}/html.
+# docs-check fails on any Doxygen warning (CI: c-doc-check). Neither is part of
+# `verify`, as Doxygen is not a build dependency.
+DOCS_DIR = $(BUILD_DIR)/docs
+DOXYGEN ?= doxygen
+# $(call doxygen_run,<header>,<output dir>,<NO|FAIL_ON_WARNINGS>)
+doxygen_run = DOXYGEN_HEADER=$(RUST_PROJECT_ROOT)/target/include/$(1) DOXYGEN_OUT=$(2) \
+	DOXYGEN_WARN_AS_ERROR=$(3) $(DOXYGEN) Doxyfile
+
+docs docs-check: rust-lib
+	@command -v $(DOXYGEN) >/dev/null || { echo "$(DOXYGEN) not found: install Doxygen (apt install doxygen, brew install doxygen) to build the C API docs" >&2; exit 1; }
+	mkdir -p $(DOCS_DIR)/c $(DOCS_DIR)/bindings
+	@# Both headers run before the target fails, so one run reports every warning.
+	status=0; \
+	$(call doxygen_run,confluent_kafka.h,$(DOCS_DIR)/c,$(if $(filter docs-check,$@),FAIL_ON_WARNINGS,NO)) || status=1; \
+	$(call doxygen_run,confluent_kafka_bindings.h,$(DOCS_DIR)/bindings,$(if $(filter docs-check,$@),FAIL_ON_WARNINGS,NO)) || status=1; \
+	exit $$status
 
 clean:
 	rm -rf $(BUILD_DIR)
