@@ -404,8 +404,8 @@ export abstract class KafkaFuture<T> {
    * invoked by the code that completes the future.
    *
    * @param options - the function
-   * @returns the dependant future: completed with the function's result,
-   *   failed with what the function throws, or with this future's failure
+   * @returns the dependant future: the function's result, what it throws,
+   *   or this future's failure
    * @throws `IllegalArgumentError` when the given parameters are not
    *   `{function}`
    * @throws `TypeError` when `function` is `undefined` or not a function. A
@@ -413,13 +413,9 @@ export abstract class KafkaFuture<T> {
    *   future completes normally, as Java's fails with
    *   `NullPointerException`
    *
-   * @remarks Run later by the code that completes the future, the function
-   * has that code's async context (bind with `AsyncResource.bind`).
-   *
-   * *(deviation)* On an admin RPC's future, one registered right
-   * after a `MockAdminClient` call runs on a later turn of the event loop,
-   * once the core's task answers, not inside the call as Java's mock runs it
-   * (see `isDone()`).
+   * @remarks Run later, it has the completing code's async context
+   * (`AsyncResource.bind`). *(deviation)* Registered right after a
+   * `MockAdminClient` call, it runs a turn later (`isDone()`).
    */
   abstract thenApply<R>(options: {
     /** The function, called as `function(value)`. */
@@ -467,10 +463,9 @@ export abstract class KafkaFuture<T> {
    * it has that code's async context, not the caller's: bind with
    * `AsyncResource.bind` the work that needs the caller's.
    *
-   * *(deviation)* On an admin RPC's future, one registered right
-   * after a `MockAdminClient` call runs on a later turn of the event loop,
-   * once the core's task answers, not inside the call as Java's mock runs it
-   * (see `isDone()`).
+   * *(deviation)* An action registered right after a
+   * `MockAdminClient` call runs on a later turn, not inside the call (see
+   * `isDone()`).
    */
   abstract whenComplete(options: {
     /** The action to perform, called as `action(value, error)`. */
@@ -587,9 +582,7 @@ export abstract class KafkaFuture<T> {
    *   `{valueIfAbsent}` (a bare plain object included)
    * @throws `TypeError` when `valueIfAbsent` is `undefined`
    *
-   * @remarks *(deviation)* Right after a `MockAdminClient` call, an admin
-   * RPC's future shows its outcome only on a later turn of the event loop
-   * (see `isDone()`).
+   * @remarks *(deviation)* After a `MockAdminClient` call, see `isDone()`.
    */
   abstract getNow(options: {
     /**
@@ -627,9 +620,7 @@ export abstract class KafkaFuture<T> {
    * @returns whether this future failed or was cancelled
    * @throws `TypeError` when it is given an argument: it only reads
    *
-   * @remarks *(deviation)* Right after a `MockAdminClient` call, an admin
-   * RPC's future shows its outcome only on a later turn of the event loop
-   * (see `isDone()`).
+   * @remarks *(deviation)* See `isDone()`.
    */
   abstract isCompletedExceptionally(): boolean;
 
@@ -640,15 +631,7 @@ export abstract class KafkaFuture<T> {
    * @returns whether this future is done
    * @throws `TypeError` when it is given an argument: it only reads
    *
-   * @remarks *(deviation)* An admin RPC's future learns its outcome on a
-   * later turn of the event loop: right after a `MockAdminClient` call, which
-   * Java's mock completes before returning, `isDone()`,
-   * `isCompletedExceptionally()` and `getNow()` don't show it yet, and a
-   * `thenApply` or `whenComplete` registered then runs later, not inside the
-   * call. `await get()` is unaffected. Why: the core's `get_cb` answers even a
-   * completed future from a task it spawns, and the binding calls no blocking
-   * C function. Goes when: the core queues that answer before `get_cb`
-   * returns.
+   * @remarks *(deviation)* For `MockAdminClient`, see that class.
    */
   abstract isDone(): boolean;
 
