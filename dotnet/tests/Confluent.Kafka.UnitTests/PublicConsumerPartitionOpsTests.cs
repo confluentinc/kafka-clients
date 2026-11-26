@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -43,7 +44,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Assign_EmptyCollection_ClearsTheAssignment()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         await TestTimeout.Run(() => consumer.Assign(new[] { new TopicPartition(Topic, 0) }), s_deadline);
         Assert.Single(consumer.Assignment());
@@ -56,7 +57,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Pause_ThenPaused_ReturnsThePausedSet()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { tp }), s_deadline);
@@ -70,7 +71,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Resume_AfterPause_ClearsThePausedSet()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { tp }), s_deadline);
@@ -85,7 +86,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task SeekToBeginning_ResolvesBrokerFree_NoOffsetSetup()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { tp }), s_deadline);
@@ -96,7 +97,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task SeekToEnd_ResolvesBrokerFree_NoOffsetSetup()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { tp }), s_deadline);
@@ -107,15 +108,15 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task SeekToBeginning_ObservableViaPoll_ResetsToBeginningOffset()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { tp }), s_deadline);
 
-        consumer.UpdateBeginningOffset(Topic, 0, offset: 5);
+        consumer.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 5 });
         for (int i = 0; i < 10; i++)
         {
-            consumer.AddRecord(Topic, 0, offset: i, key: null, value: new byte[] { (byte)i });
+            consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, 0, offset: i, key: null, value: new byte[] { (byte)i }));
         }
 
         await TestTimeout.Run(() => consumer.SeekToBeginning(new[] { tp }), s_deadline);
@@ -129,15 +130,15 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task SeekToEnd_ObservableViaPoll_ResetsToEndOffset()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { tp }), s_deadline);
 
-        consumer.UpdateEndOffset(Topic, 0, offset: 8);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 8 });
         for (int i = 0; i < 10; i++)
         {
-            consumer.AddRecord(Topic, 0, offset: i, key: null, value: new byte[] { (byte)i });
+            consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, 0, offset: i, key: null, value: new byte[] { (byte)i }));
         }
 
         await TestTimeout.Run(() => consumer.SeekToEnd(new[] { tp }), s_deadline);
@@ -151,7 +152,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Pause_EmptyCollection_IsNoOpSuccess()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         await TestTimeout.Run(() => consumer.Pause(Array.Empty<TopicPartition>()), s_deadline);
         Assert.Empty(consumer.Paused());
@@ -160,7 +161,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Resume_EmptyCollection_IsNoOpSuccess()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         await TestTimeout.Run(() => consumer.Resume(Array.Empty<TopicPartition>()), s_deadline);
     }
@@ -168,7 +169,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task SeekToBeginning_EmptyCollection_IsNoOpSuccess()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         await TestTimeout.Run(() => consumer.SeekToBeginning(Array.Empty<TopicPartition>()), s_deadline);
     }
@@ -176,7 +177,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task SeekToEnd_EmptyCollection_IsNoOpSuccess()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         await TestTimeout.Run(() => consumer.SeekToEnd(Array.Empty<TopicPartition>()), s_deadline);
     }
@@ -184,7 +185,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Pause_UnassignedPartition_FaultsWithIllegalStateMessage()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         await TestTimeout.Run(() => consumer.Assign(new[] { new TopicPartition(Topic, 0) }), s_deadline);
 
@@ -199,7 +200,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Pause_UnassignedPartition_FaultsThenConsumerReusable()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition assigned = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { assigned }), s_deadline);
@@ -214,7 +215,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Ops_NullCollection_ThrowArgumentNull()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
         await Assert.ThrowsAsync<ArgumentNullException>(() => consumer.Assign(null!));
@@ -227,10 +228,10 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Ops_ElementWithNullTopic_ThrowArgumentNull()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
-        TopicPartition[] withNullTopic = { default };
+        TopicPartition[] withNullTopic = { new TopicPartition(null!, 0) };
 
         ArgumentNullException assign = await Assert.ThrowsAsync<ArgumentNullException>(() => consumer.Assign(withNullTopic));
         await Assert.ThrowsAsync<ArgumentNullException>(() => consumer.SeekToBeginning(withNullTopic));
@@ -244,10 +245,10 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public void PauseAndResume_ElementWithNullTopic_ThrowIllegalStateAtTheCall()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
-        TopicPartition[] withNullTopic = { default };
+        TopicPartition[] withNullTopic = { new TopicPartition(null!, 0) };
 
         Assert.Equal(
             "No current assignment for partition null-0",
@@ -260,7 +261,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Ops_AfterDispose_ThrowIllegalState()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         TopicPartition[] tps = { new TopicPartition(Topic, 0) };
         await TestTimeout.DisposeAsync(consumer);
 
@@ -274,7 +275,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Ops_PreCanceledToken_ThrowOperationCanceled()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition[] tps = { new TopicPartition(Topic, 0) };
         using CancellationTokenSource cts = new CancellationTokenSource();
@@ -290,7 +291,7 @@ public sealed class PublicConsumerPartitionOpsTests
     [Fact]
     public async Task Ops_AfterWakeup_ConsumerStillUsable()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, 0);
         await TestTimeout.Run(() => consumer.Assign(new[] { tp }), s_deadline);

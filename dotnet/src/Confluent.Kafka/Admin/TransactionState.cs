@@ -33,8 +33,8 @@ namespace Confluent.Kafka.Admin;
 /// </para>
 /// <para>
 /// Members are in Java's declaration order, so <c>default(TransactionState)</c> is
-/// <see cref="ONGOING"/> rather than <see cref="UNKNOWN"/>. Never persist the underlying
-/// <see langword="int"/>: Java's constants carry no numeric id.
+/// <see cref="ONGOING"/> rather than <see cref="UNKNOWN"/>. Java's constants carry no numeric id:
+/// a member's number never changes once released, and has no meaning on the wire.
 /// </para>
 /// <para>
 /// <c>ToString()</c> gives the Java constant name (<c>PREPARE_ABORT</c>), not Java's
@@ -46,31 +46,31 @@ namespace Confluent.Kafka.Admin;
 public enum TransactionState
 {
     /// <summary>Java's <c>ONGOING</c>; wire spelling <c>"Ongoing"</c>.</summary>
-    ONGOING,
+    ONGOING = 0,
 
     /// <summary>Java's <c>PREPARE_ABORT</c>; wire spelling <c>"PrepareAbort"</c>.</summary>
-    PREPARE_ABORT,
+    PREPARE_ABORT = 1,
 
     /// <summary>Java's <c>PREPARE_COMMIT</c>; wire spelling <c>"PrepareCommit"</c>.</summary>
-    PREPARE_COMMIT,
+    PREPARE_COMMIT = 2,
 
     /// <summary>Java's <c>COMPLETE_ABORT</c>; wire spelling <c>"CompleteAbort"</c>.</summary>
-    COMPLETE_ABORT,
+    COMPLETE_ABORT = 3,
 
     /// <summary>Java's <c>COMPLETE_COMMIT</c>; wire spelling <c>"CompleteCommit"</c>.</summary>
-    COMPLETE_COMMIT,
+    COMPLETE_COMMIT = 4,
 
     /// <summary>Java's <c>EMPTY</c>; wire spelling <c>"Empty"</c>.</summary>
-    EMPTY,
+    EMPTY = 5,
 
     /// <summary>Java's <c>PREPARE_EPOCH_FENCE</c>; wire spelling <c>"PrepareEpochFence"</c>.</summary>
-    PREPARE_EPOCH_FENCE,
+    PREPARE_EPOCH_FENCE = 6,
 
     /// <summary>
     /// Java's <c>UNKNOWN</c>; wire spelling <c>"Unknown"</c>, and the value <c>parse</c> yields
     /// for any name it does not recognise.
     /// </summary>
-    UNKNOWN,
+    UNKNOWN = 7,
 }
 
 /// <summary>
@@ -79,6 +79,19 @@ public enum TransactionState
 /// </summary>
 public static class TransactionStateMethods
 {
+    // Java's values(), written out: Enum.GetValues(Type) is not Native AOT safe.
+    private static readonly TransactionState[] s_values =
+    {
+        TransactionState.ONGOING,
+        TransactionState.PREPARE_ABORT,
+        TransactionState.PREPARE_COMMIT,
+        TransactionState.COMPLETE_ABORT,
+        TransactionState.COMPLETE_COMMIT,
+        TransactionState.EMPTY,
+        TransactionState.PREPARE_EPOCH_FENCE,
+        TransactionState.UNKNOWN,
+    };
+
     private static readonly Dictionary<string, TransactionState> s_byText = ByText();
 
     extension(TransactionState)
@@ -120,7 +133,7 @@ public static class TransactionStateMethods
     private static Dictionary<string, TransactionState> ByText()
     {
         var table = new Dictionary<string, TransactionState>(StringComparer.Ordinal);
-        foreach (TransactionState state in (TransactionState[])Enum.GetValues(typeof(TransactionState)))
+        foreach (TransactionState state in s_values)
         {
             table.Add(TextOf(state)!, state);
         }

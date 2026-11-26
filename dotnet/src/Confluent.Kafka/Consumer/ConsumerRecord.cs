@@ -15,6 +15,7 @@
 using System.Globalization;
 
 using Confluent.Kafka.Common.Header;
+using Confluent.Kafka.Common.Header.Internals;
 using Confluent.Kafka.Common.Record;
 using Confluent.Kafka.Internal;
 
@@ -26,8 +27,21 @@ namespace Confluent.Kafka.Consumer;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A polled record's key and value are the deserializers' output, and its topic and headers are owned copies, so
-/// the record stays valid after the poll's native batch is freed.
+/// A record polled from a <see cref="KafkaConsumer{TKey, TValue}"/> or an
+/// <see cref="AsyncKafkaConsumer{TKey, TValue}"/> has the deserializers' output as its key and value, and its topic
+/// and headers are owned copies, so the record stays valid after the poll's native batch is freed. A record polled
+/// from a mock consumer carries the key and value given to its <c>AddRecord</c>.
+/// </para>
+/// <para>
+/// A deserializer that may keep its memory,
+/// <see cref="Confluent.Kafka.Common.Serialization.IDeserializerWithReadOnlyMemory{T}"/> on a synchronous consumer and
+/// <see cref="Confluent.Kafka.Common.Serialization.IAsyncDeserializerWithRetention{T}"/> on an asynchronous one, may
+/// return a memory over the batch's own bytes, as <c>Serdes.ReadOnlyMemory()</c>'s and
+/// <see cref="Confluent.Kafka.Common.Serialization.AsyncReadOnlyMemoryDeserializer"/> do. The batch then stays in
+/// memory while such a key or value is reachable, with or without its record, after later polls and after the
+/// consumer is disposed, and the garbage collector frees it. A span taken from such a
+/// memory is valid only while the memory is reachable: code that keeps only the span, or a pointer into it, holds a
+/// pin for that time, <c>using MemoryHandle pin = memory.Pin();</c>.
 /// </para>
 /// <para>
 /// An absent key, or an absent value (a tombstone), is <c>default(TKey)</c> / <c>default(TValue)</c>, and the
@@ -53,7 +67,7 @@ public sealed class ConsumerRecord<TKey, TValue>
     private readonly TimestampType _timestampType;
     private readonly TKey? _key;
     private readonly TValue? _value;
-    private readonly Headers _headers;
+    private readonly IHeaders _headers;
     private readonly int? _leaderEpoch;
     private readonly int _serializedKeySize;
     private readonly int _serializedValueSize;
@@ -80,7 +94,7 @@ public sealed class ConsumerRecord<TKey, TValue>
             NULL_SIZE,
             key,
             value,
-            new Headers(),
+            new RecordHeaders(),
             null)
     {
     }
@@ -112,7 +126,7 @@ public sealed class ConsumerRecord<TKey, TValue>
         int serializedValueSize,
         TKey? key,
         TValue? value,
-        Headers headers,
+        IHeaders headers,
         int? leaderEpoch)
         : this(
             topic,
@@ -160,7 +174,7 @@ public sealed class ConsumerRecord<TKey, TValue>
         int serializedValueSize,
         TKey? key,
         TValue? value,
-        Headers headers,
+        IHeaders headers,
         int? leaderEpoch,
         short? deliveryCount)
     {
@@ -218,7 +232,7 @@ public sealed class ConsumerRecord<TKey, TValue>
 
     /// <summary>The record headers; empty when the record has none.</summary>
     /// <returns>The record headers; empty when the record has none.</returns>
-    public Headers Headers() => _headers;
+    public IHeaders Headers() => _headers;
 
     /// <summary>
     /// The record's leader epoch, or <see langword="null"/> when the record format has none (Java's

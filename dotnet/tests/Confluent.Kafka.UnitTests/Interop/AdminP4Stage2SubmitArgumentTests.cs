@@ -179,7 +179,7 @@ public sealed class AdminP4Stage2SubmitArgumentTests
         Assert.Equal("Unknown isolation level 7", isolation.Message);
 
         ArgumentNullException nullTopic = Assert.Throws<ArgumentNullException>(() =>
-            admin.ListOffsets(new Dictionary<TopicPartition, OffsetSpec> { [default] = OffsetSpec.Latest() }, new ListOffsetsOptions()));
+            admin.ListOffsets(new Dictionary<TopicPartition, OffsetSpec> { [new TopicPartition(null!, 0)] = OffsetSpec.Latest() }, new ListOffsetsOptions()));
         Assert.Equal("topicPartitionOffsets", nullTopic.ParamName);
 
         Assert.Equal(
@@ -188,12 +188,12 @@ public sealed class AdminP4Stage2SubmitArgumentTests
 
         TopicPartition nullSpec = new TopicPartition("p4s2-args", 1);
         var listed = admin.ListOffsets(new Dictionary<TopicPartition, OffsetSpec> { [nullSpec] = null! }, new ListOffsetsOptions());
-        Assert.Equal(-1L, listed.Futures[nullSpec].Get(TimeSpan.FromSeconds(30)).Offset());
+        Assert.Equal(-1L, listed.Futures[nullSpec].GetUnwrapped(TimeSpan.FromSeconds(30)).Offset());
     }
 
     private static long Offset(NativeAdminClient admin, TopicPartition partition, OffsetSpec spec) =>
         admin.ListOffsets(new Dictionary<TopicPartition, OffsetSpec> { [partition] = spec }, new ListOffsetsOptions())
-            .Futures[partition].Get(TimeSpan.FromSeconds(30)).Offset();
+            .Futures[partition].GetUnwrapped(TimeSpan.FromSeconds(30)).Offset();
 
     private static OffsetSpec? Spec(string kind) => kind switch
     {

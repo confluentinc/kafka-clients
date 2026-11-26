@@ -32,7 +32,7 @@ namespace Confluent.Kafka.UnitTests.Interop;
 /// value as <see langword="null"/> and an empty one as an empty array.
 /// </summary>
 /// <remarks>
-/// The mock consumer's <c>AddRecord</c> builds its record with ConsumerRecord_new, which takes no headers, so the
+/// The byte form of <c>NativeConsumer.AddRecord</c> builds its record with ConsumerRecord_new, which takes no headers, so the
 /// record with headers is built here through ConsumerRecord_with_options and added with MockConsumer_add_record.
 /// </remarks>
 public sealed class ConsumerPollHeadersTests
@@ -53,10 +53,10 @@ public sealed class ConsumerPollHeadersTests
         NativeConsumer consumer = NativeConsumer.CreateMock();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         consumer.Assign(new[] { (Topic, Partition) });
-        consumer.Seek(Topic, Partition, offset: 0);
+        consumer.Seek(new TopicPartition(Topic, Partition), offset: 0);
         consumer.AddRecord(Topic, Partition, offset: 0, key: null, value: null);
 
-        ConsumerRecords<byte[], byte[]> records = await consumer.PollWithCallback<byte[], byte[]>(s_pollTimeout, Serdes.ByteArray().Deserializer(), null, Serdes.ByteArray().Deserializer(), null);
+        ConsumerRecords<byte[], byte[]> records = await consumer.PollWithCallback(s_pollTimeout, new AsyncDeserializerCall<byte[]>(new AsyncByteArrayDeserializer()), new AsyncDeserializerCall<byte[]>(new AsyncByteArrayDeserializer()));
 
         ConsumerRecord<byte[], byte[]> record = Assert.Single(records);
         Assert.NotNull(record.Headers());
@@ -69,7 +69,7 @@ public sealed class ConsumerPollHeadersTests
         NativeConsumer consumer = NativeConsumer.CreateMock();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         consumer.Assign(new[] { (Topic, Partition) });
-        consumer.Seek(Topic, Partition, offset: 0);
+        consumer.Seek(new TopicPartition(Topic, Partition), offset: 0);
         using IDisposable valueBlock = AddRecordWithHeaders(
             consumer,
             Topic,
@@ -81,7 +81,7 @@ public sealed class ConsumerPollHeadersTests
             (NonAsciiKey, s_valueWithNul),
             ("empty-value", Array.Empty<byte>()));
 
-        ConsumerRecords<byte[], byte[]> records = await consumer.PollWithCallback<byte[], byte[]>(s_pollTimeout, Serdes.ByteArray().Deserializer(), null, Serdes.ByteArray().Deserializer(), null);
+        ConsumerRecords<byte[], byte[]> records = await consumer.PollWithCallback(s_pollTimeout, new AsyncDeserializerCall<byte[]>(new AsyncByteArrayDeserializer()), new AsyncDeserializerCall<byte[]>(new AsyncByteArrayDeserializer()));
 
         ConsumerRecord<byte[], byte[]> record = Assert.Single(records);
         Assert.Collection(

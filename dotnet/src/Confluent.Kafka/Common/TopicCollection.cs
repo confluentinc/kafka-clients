@@ -41,7 +41,13 @@ public abstract class TopicCollection
     /// <param name="topics">The topic ids. Copied, so later mutation cannot affect a request.</param>
     /// <returns>The collection.</returns>
     /// <exception cref="System.ArgumentNullException"><paramref name="topics"/> is null.</exception>
-    public static TopicIdCollection OfTopicIds(IEnumerable<Uuid> topics) => new TopicIdCollection(topics);
+    /// <remarks>
+    /// A <see langword="null"/> element is accepted here, as Java's <c>ofTopicIds</c> accepts one;
+    /// <see cref="Admin.IAdmin.DeleteTopics(TopicCollection, Admin.DeleteTopicsOptions)"/> and
+    /// <see cref="Admin.IAdmin.DescribeTopics(TopicCollection, Admin.DescribeTopicsOptions)"/> reject it with
+    /// <see cref="System.ArgumentNullException"/>.
+    /// </remarks>
+    public static TopicIdCollection OfTopicIds(IReadOnlyCollection<Uuid> topics) => new TopicIdCollection(topics);
 
     /// <summary>
     /// A collection of topics identified by topic name — Java's <c>ofTopicNames</c>.
@@ -57,7 +63,7 @@ public abstract class TopicCollection
     /// reject the whole call with <see cref="System.ArgumentException"/>, where Java fails only
     /// that key's future with <c>InvalidTopicException</c>.
     /// </remarks>
-    public static TopicNameCollection OfTopicNames(IEnumerable<string> topics) =>
+    public static TopicNameCollection OfTopicNames(IReadOnlyCollection<string> topics) =>
         new TopicNameCollection(topics);
 
     /// <summary>

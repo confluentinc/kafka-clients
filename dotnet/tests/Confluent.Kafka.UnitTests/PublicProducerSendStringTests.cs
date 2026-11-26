@@ -21,6 +21,7 @@ using System.Threading.Tasks;
 
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Header;
+using Confluent.Kafka.Common.Header.Internals;
 using Confluent.Kafka.Common.Serialization;
 using Confluent.Kafka.Producer;
 using Xunit;
@@ -104,7 +105,7 @@ public sealed class PublicProducerSendStringTests
     [MemberData(nameof(RejectedCases))]
     public async Task Send_ATopicOrAHeaderKeyTheAbiWouldChange_IsRejected(string producer, string field, string label)
     {
-        await using Subject subject = Create(producer);
+        await using Subject subject = await Create(producer);
         string altered = s_altered[label];
         ProducerRecord<string, string> record = field == TopicField ? Record(altered, "h") : Record(Topic, altered);
 
@@ -114,7 +115,7 @@ public sealed class PublicProducerSendStringTests
         string message = field == TopicField ? TopicMessage : HeaderKeyMessage;
         Assert.Equal(new ArgumentException(message, "record").Message, rejected.Message);
 
-        Assert.Equal(!subject.IsMock, record.Headers().IsReadOnly);
+        Assert.Equal(!subject.IsMock, ((RecordHeaders)record.Headers()).IsReadOnly());
 
         if (subject.IsMock)
         {
@@ -134,7 +135,7 @@ public sealed class PublicProducerSendStringTests
     public async Task Send_WithACallback_ARejectedRecordFiresNoCallback(string producer)
     {
         CountingCallback callback = new CountingCallback();
-        Subject subject = Create(producer);
+        Subject subject = await Create(producer);
         try
         {
             subject.Reject(Record(s_altered["nul"], "h"), callback);
@@ -155,12 +156,12 @@ public sealed class PublicProducerSendStringTests
     [MemberData(nameof(Producers))]
     public async Task Send_ANonAsciiTopicAndHeaderKey_IsSent(string producer)
     {
-        await using Subject subject = Create(producer);
+        await using Subject subject = await Create(producer);
         ProducerRecord<string, string> record = Record(NonAsciiTopic, NonAsciiKey);
 
         RecordMetadata? metadata = await subject.Deliver(record);
 
-        Assert.Equal(!subject.IsMock, record.Headers().IsReadOnly);
+        Assert.Equal(!subject.IsMock, ((RecordHeaders)record.Headers()).IsReadOnly());
         if (subject.IsMock)
         {
             Assert.Equal(NonAsciiTopic, metadata!.Topic());
@@ -174,13 +175,13 @@ public sealed class PublicProducerSendStringTests
     {
         foreach (string label in s_loneSurrogates.Keys)
         {
-            await using Subject subject = Create(producer);
+            await using Subject subject = await Create(producer);
             string lone = s_loneSurrogates[label];
             ProducerRecord<string, string> record = Record(lone, lone);
 
             RecordMetadata? metadata = await subject.Deliver(record);
 
-            Assert.Equal(!subject.IsMock, record.Headers().IsReadOnly);
+            Assert.Equal(!subject.IsMock, ((RecordHeaders)record.Headers()).IsReadOnly());
             if (subject.IsMock)
             {
                 // The topic the core holds, read back: the surrogate crossed as '?'.
@@ -190,23 +191,23 @@ public sealed class PublicProducerSendStringTests
         }
     }
 
-    private static Subject Create(string producer)
+    private static async Task<Subject> Create(string producer)
     {
         switch (producer)
         {
             case Kafka:
                 return new SyncSubject(
-                    new KafkaProducer<string, string>(Unreachable(), Serdes.String().Serializer(), Serdes.String().Serializer()), historyCount: null);
+                    KafkaProducer<string, string>.Create(Unreachable(), Serdes.String().Serializer(), Serdes.String().Serializer()), historyCount: null);
             case AsyncKafka:
                 return new AsyncSubject(
-                    new AsyncKafkaProducer<string, string>(Unreachable(), Serdes.String().Serializer(), Serdes.String().Serializer()),
+                    await AsyncKafkaProducer<string, string>.Create(Unreachable(), new AsyncStringSerializer(), new AsyncStringSerializer()),
                     historyCount: null);
             case Mock:
                 MockProducer<string, string> mock = new MockProducer<string, string>(Serdes.String().Serializer(), Serdes.String().Serializer());
                 return new SyncSubject(mock, mock.HistoryCount);
             case AsyncMock:
                 AsyncMockProducer<string, string> asyncMock =
-                    new AsyncMockProducer<string, string>(Serdes.String().Serializer(), Serdes.String().Serializer());
+                    new AsyncMockProducer<string, string>(new AsyncStringSerializer(), new AsyncStringSerializer());
                 return new AsyncSubject(asyncMock, asyncMock.HistoryCount);
             default:
                 throw new ArgumentOutOfRangeException(nameof(producer), producer, null);
@@ -218,7 +219,7 @@ public sealed class PublicProducerSendStringTests
             topic,
             value: "value",
             key: "key",
-            headers: new[] { new Header("first", Bytes("1")), new Header(headerKey, Bytes("2")) }, partition: null);
+            headers: new[] { new RecordHeader("first", Bytes("1")), new RecordHeader(headerKey, Bytes("2")) }, partition: null);
 
     private static Dictionary<string, object?> Unreachable() =>
         new Dictionary<string, object?>
@@ -261,7 +262,7 @@ public sealed class PublicProducerSendStringTests
 
         internal override Task<RecordMetadata?> Deliver(ProducerRecord<string, string> record)
         {
-            KafkaFuture<RecordMetadata> future = default;
+            KafkaFuture<RecordMetadata> future = null!;
             TestTimeout.Run(() => future = _producer.Send(record), s_deadline);
             if (IsMock)
             {

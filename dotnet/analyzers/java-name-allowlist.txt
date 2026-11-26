@@ -5,51 +5,65 @@
 # are compared through them.
 unmatched T:Confluent.Kafka.Consumer.IConsumerCommon
 
-# M4: Java's Headers.headers(String); C# forbids a method named like its class (CS0542).
-missing T:Confluent.Kafka.Common.Header.Headers org.apache.kafka.common.header.Headers#headers(String)
-unmatched M:Confluent.Kafka.Common.Header.Headers.GetHeaders(System.String)
-
 # F1/F2: the non-generic futures are Java's KafkaFuture<Void>; GetNow() has no value to take or give.
 missing T:Confluent.Kafka.Common.AsyncKafkaFuture org.apache.kafka.common.KafkaFuture#getNow(T)
 missing T:Confluent.Kafka.Common.KafkaFuture org.apache.kafka.common.KafkaFuture#getNow(T)
 overload M:Confluent.Kafka.Common.AsyncKafkaFuture.GetNow
 overload M:Confluent.Kafka.Common.KafkaFuture.GetNow
 
-# M1: the implicit conversion of a generic future to its KafkaFuture<Void> form, so AllOf takes mixed types
-# (dotnet/CLAUDE.md §4, Futures).
-unmatched M:Confluent.Kafka.Common.AsyncKafkaFuture`1.op_Implicit(Confluent.Kafka.Common.AsyncKafkaFuture{`0})~Confluent.Kafka.Common.AsyncKafkaFuture
-unmatched M:Confluent.Kafka.Common.KafkaFuture`1.op_Implicit(Confluent.Kafka.Common.KafkaFuture{`0})~Confluent.Kafka.Common.KafkaFuture
+# The futures' constructors are private protected, where Java's abstract class's is protected: only the binding's
+# engines derive from them, as Java's own allOf assumes only KafkaFutureImpl does (ledger 628).
+missing T:Confluent.Kafka.Common.AsyncKafkaFuture org.apache.kafka.common.KafkaFuture#KafkaFuture()
+missing T:Confluent.Kafka.Common.AsyncKafkaFuture`1 org.apache.kafka.common.KafkaFuture#KafkaFuture()
+missing T:Confluent.Kafka.Common.KafkaFuture org.apache.kafka.common.KafkaFuture#KafkaFuture()
+missing T:Confluent.Kafka.Common.KafkaFuture`1 org.apache.kafka.common.KafkaFuture#KafkaFuture()
 
 # AllOf<T>(params KafkaFuture<T>[]): an array of one type (dotnet/CLAUDE.md §4, Futures).
 overload M:Confluent.Kafka.Common.AsyncKafkaFuture.AllOf``1(Confluent.Kafka.Common.AsyncKafkaFuture{``0}[])
 overload M:Confluent.Kafka.Common.KafkaFuture.AllOf``1(Confluent.Kafka.Common.KafkaFuture{``0}[])
 
-# H1: Java's RecordHeader / RecordHeaders constructors, on the public Header / Headers (Python's deviation,
-# ledger 269).
-overload M:Confluent.Kafka.Common.Header.Header.#ctor(System.String,System.Byte[])
-overload M:Confluent.Kafka.Common.Header.Headers.#ctor
-overload M:Confluent.Kafka.Common.Header.Headers.#ctor(Confluent.Kafka.Common.Header.Header[])
-overload M:Confluent.Kafka.Common.Header.Headers.#ctor(System.Collections.Generic.IEnumerable{Confluent.Kafka.Common.Header.Header})
+# Java's @FunctionalInterface KafkaFuture.BaseFunction and BiConsumer are delegates: a C# lambda converts only to a
+# delegate, so ThenApply and WhenComplete take one as Java's take a lambda. A functional interface keeps exactly one
+# abstract method, and a default method Java adds later can be an extension method on the delegate
+# (dotnet/CLAUDE.md §4, Futures).
+kind T:Confluent.Kafka.Common.KafkaFuture.BaseFunction`2
+kind T:Confluent.Kafka.Common.KafkaFuture.BiConsumer`2
 
-# C1: the mock consumer takes deserializers: it runs on the core's mock, which holds bytes (dotnet/CLAUDE.md §3).
-missing T:Confluent.Kafka.Consumer.AsyncMockConsumer`2 org.apache.kafka.clients.consumer.MockConsumer#MockConsumer(String)
-missing T:Confluent.Kafka.Consumer.MockConsumer`2 org.apache.kafka.clients.consumer.MockConsumer#MockConsumer(String)
-overload M:Confluent.Kafka.Consumer.AsyncMockConsumer`2.#ctor(Confluent.Kafka.Common.Serialization.IDeserializer{`0},Confluent.Kafka.Common.Serialization.IDeserializer{`1},System.String)
-overload M:Confluent.Kafka.Consumer.MockConsumer`2.#ctor(Confluent.Kafka.Common.Serialization.IDeserializer{`0},Confluent.Kafka.Common.Serialization.IDeserializer{`1},System.String)
+# Java's Serdes holds only static members, its one constructor being the implicit default one: C# writes such a class
+# as a static class, which nothing constructs or derives from.
+kind T:Confluent.Kafka.Common.Serialization.Serdes
 
-# C2: the two-argument mock constructors replace an optional argument (the default reset strategy, autoComplete
-# true) with an overload, so a parameter added later breaks no compiled caller. The mock producer's other forms
-# stay in the baseline: Java's take a partitioner and a cluster, which are not translated.
-overload M:Confluent.Kafka.Consumer.AsyncMockConsumer`2.#ctor(Confluent.Kafka.Common.Serialization.IDeserializer{`0},Confluent.Kafka.Common.Serialization.IDeserializer{`1})
-overload M:Confluent.Kafka.Consumer.MockConsumer`2.#ctor(Confluent.Kafka.Common.Serialization.IDeserializer{`0},Confluent.Kafka.Common.Serialization.IDeserializer{`1})
-overload M:Confluent.Kafka.Producer.AsyncMockProducer`2.#ctor(Confluent.Kafka.Common.Serialization.ISerializer{`0},Confluent.Kafka.Common.Serialization.ISerializer{`1})
+# Java's ConsumerGroupMetadata becomes an interface in Kafka 5.0 (KIP-1136, its constructors deprecated since 4.2), so
+# the binding ships that shape now, as the Rust core does. An interface cannot hold Java's equals, hashCode and
+# toString; the instance a consumer returns keeps them. These lines go when the Java API moves to 5.0.
+kind T:Confluent.Kafka.Consumer.IConsumerGroupMetadata
+missing T:Confluent.Kafka.Consumer.IConsumerGroupMetadata org.apache.kafka.clients.consumer.ConsumerGroupMetadata#equals(Object)
+missing T:Confluent.Kafka.Consumer.IConsumerGroupMetadata org.apache.kafka.clients.consumer.ConsumerGroupMetadata#hashCode()
+missing T:Confluent.Kafka.Consumer.IConsumerGroupMetadata org.apache.kafka.clients.consumer.ConsumerGroupMetadata#toString()
+
+# C2: the two-argument mock producer constructors replace an optional argument (autoComplete true) with an
+# overload, so a parameter added later breaks no compiled caller. The three-argument ones are Java's
+# MockProducer(boolean, Partitioner, Serializer, Serializer) without the partitioner, in Java's order. Java's
+# forms take a partitioner and a cluster, which are not translated, so they stay in the baseline.
+overload M:Confluent.Kafka.Producer.AsyncMockProducer`2.#ctor(Confluent.Kafka.Common.Serialization.IAsyncSerializer{`0},Confluent.Kafka.Common.Serialization.IAsyncSerializer{`1})
+overload M:Confluent.Kafka.Producer.AsyncMockProducer`2.#ctor(System.Boolean,Confluent.Kafka.Common.Serialization.IAsyncSerializer{`0},Confluent.Kafka.Common.Serialization.IAsyncSerializer{`1})
 overload M:Confluent.Kafka.Producer.MockProducer`2.#ctor(Confluent.Kafka.Common.Serialization.ISerializer{`0},Confluent.Kafka.Common.Serialization.ISerializer{`1})
+overload M:Confluent.Kafka.Producer.MockProducer`2.#ctor(System.Boolean,Confluent.Kafka.Common.Serialization.ISerializer{`0},Confluent.Kafka.Common.Serialization.ISerializer{`1})
 
-# M9: AddRecord takes bytes, which the mock deserializes on Poll, for the same reason.
-missing T:Confluent.Kafka.Consumer.AsyncMockConsumer`2 org.apache.kafka.clients.consumer.MockConsumer#addRecord(ConsumerRecord)
-missing T:Confluent.Kafka.Consumer.MockConsumer`2 org.apache.kafka.clients.consumer.MockConsumer#addRecord(ConsumerRecord)
-overload M:Confluent.Kafka.Consumer.AsyncMockConsumer`2.AddRecord(System.String,System.Int32,System.Int64,System.Byte[],System.Byte[])
-overload M:Confluent.Kafka.Consumer.MockConsumer`2.AddRecord(System.String,System.Int32,System.Int64,System.Byte[],System.Byte[])
+# The futures' Get(CancellationToken) has no Java twin: it ends only the caller's wait, never the future
+# (dotnet/CLAUDE.md §4, Futures).
+overload M:Confluent.Kafka.Common.AsyncKafkaFuture.Get(System.Threading.CancellationToken)
+overload M:Confluent.Kafka.Common.AsyncKafkaFuture`1.Get(System.Threading.CancellationToken)
+overload M:Confluent.Kafka.Common.KafkaFuture.Get(System.Threading.CancellationToken)
+overload M:Confluent.Kafka.Common.KafkaFuture`1.Get(System.Threading.CancellationToken)
+
+# Java's MockProducer.history() returns the typed records it was sent. The native mock holds them serialized, and
+# keeping the typed records in .NET would repeat the mock's own bookkeeping in the binding, so the mocks answer
+# HistoryCount(), Java's history().size(), which the core gives.
+missing T:Confluent.Kafka.Producer.AsyncMockProducer`2 org.apache.kafka.clients.producer.MockProducer#history()
+missing T:Confluent.Kafka.Producer.MockProducer`2 org.apache.kafka.clients.producer.MockProducer#history()
+unmatched M:Confluent.Kafka.Producer.AsyncMockProducer`2.HistoryCount
+unmatched M:Confluent.Kafka.Producer.MockProducer`2.HistoryCount
 
 # M2: Java's commitSync is Commit, as Python's commit(): every binding uses that one name, and CommitSync would
 # put "Sync" on the async consumers.
@@ -184,17 +198,17 @@ unmatched M:Confluent.Kafka.Producer.MockProducer`2.SetSendOffsetsToTransactionE
 # client", option C; "Admin's no-options default methods in .NET", option 1). A default Java adds later follows
 # dotnet/CLAUDE.md §3 rule 10.
 default M:Confluent.Kafka.Admin.IAdmin.AbortTransaction(Confluent.Kafka.Admin.AbortTransactionSpec)
-default M:Confluent.Kafka.Admin.IAdmin.AlterClientQuotas(System.Collections.Generic.IEnumerable{Confluent.Kafka.Common.Quota.ClientQuotaAlteration})
+default M:Confluent.Kafka.Admin.IAdmin.AlterClientQuotas(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.Quota.ClientQuotaAlteration})
 default M:Confluent.Kafka.Admin.IAdmin.AlterConsumerGroupOffsets(System.String,System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartition,Confluent.Kafka.Consumer.OffsetAndMetadata})
 default M:Confluent.Kafka.Admin.IAdmin.AlterPartitionReassignments(System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartition,Confluent.Kafka.Admin.NewPartitionReassignment})
 default M:Confluent.Kafka.Admin.IAdmin.AlterReplicaLogDirs(System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartitionReplica,System.String})
-default M:Confluent.Kafka.Admin.IAdmin.AlterUserScramCredentials(System.Collections.Generic.IEnumerable{Confluent.Kafka.Admin.UserScramCredentialAlteration})
+default M:Confluent.Kafka.Admin.IAdmin.AlterUserScramCredentials(System.Collections.Generic.IReadOnlyList{Confluent.Kafka.Admin.UserScramCredentialAlteration})
 default M:Confluent.Kafka.Admin.IAdmin.Close
-default M:Confluent.Kafka.Admin.IAdmin.CreateAcls(System.Collections.Generic.IEnumerable{Confluent.Kafka.Common.Acl.AclBinding})
+default M:Confluent.Kafka.Admin.IAdmin.CreateAcls(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.Acl.AclBinding})
 default M:Confluent.Kafka.Admin.IAdmin.CreateDelegationToken
 default M:Confluent.Kafka.Admin.IAdmin.CreatePartitions(System.Collections.Generic.IReadOnlyDictionary{System.String,Confluent.Kafka.Admin.NewPartitions})
-default M:Confluent.Kafka.Admin.IAdmin.CreateTopics(System.Collections.Generic.IEnumerable{Confluent.Kafka.Admin.NewTopic})
-default M:Confluent.Kafka.Admin.IAdmin.DeleteAcls(System.Collections.Generic.IEnumerable{Confluent.Kafka.Common.Acl.AclBindingFilter})
+default M:Confluent.Kafka.Admin.IAdmin.CreateTopics(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Admin.NewTopic})
+default M:Confluent.Kafka.Admin.IAdmin.DeleteAcls(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.Acl.AclBindingFilter})
 default M:Confluent.Kafka.Admin.IAdmin.DeleteConsumerGroupOffsets(System.String,System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.TopicPartition})
 default M:Confluent.Kafka.Admin.IAdmin.DeleteConsumerGroups(System.Collections.Generic.IReadOnlyCollection{System.String})
 default M:Confluent.Kafka.Admin.IAdmin.DeleteRecords(System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartition,Confluent.Kafka.Admin.RecordsToDelete})
@@ -217,7 +231,7 @@ default M:Confluent.Kafka.Admin.IAdmin.DescribeTopics(System.Collections.Generic
 default M:Confluent.Kafka.Admin.IAdmin.DescribeTopics(System.Collections.Generic.IReadOnlyCollection{System.String},Confluent.Kafka.Admin.DescribeTopicsOptions)
 default M:Confluent.Kafka.Admin.IAdmin.DescribeTransactions(System.Collections.Generic.IReadOnlyCollection{System.String})
 default M:Confluent.Kafka.Admin.IAdmin.DescribeUserScramCredentials
-default M:Confluent.Kafka.Admin.IAdmin.DescribeUserScramCredentials(System.Collections.Generic.IReadOnlyCollection{System.String})
+default M:Confluent.Kafka.Admin.IAdmin.DescribeUserScramCredentials(System.Collections.Generic.IReadOnlyList{System.String})
 default M:Confluent.Kafka.Admin.IAdmin.ElectLeaders(Confluent.Kafka.Common.ElectionType,System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.TopicPartition})
 default M:Confluent.Kafka.Admin.IAdmin.ExpireDelegationToken(System.Byte[])
 default M:Confluent.Kafka.Admin.IAdmin.FenceProducers(System.Collections.Generic.IReadOnlyCollection{System.String})
@@ -239,17 +253,17 @@ default M:Confluent.Kafka.Admin.IAdmin.RenewDelegationToken(System.Byte[])
 default M:Confluent.Kafka.Admin.IAdmin.UnregisterController(System.Int32)
 default M:Confluent.Kafka.Admin.IAdmin.UpdateFeatures(System.Collections.Generic.IReadOnlyDictionary{System.String,Confluent.Kafka.Admin.FeatureUpdate})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.AbortTransaction(Confluent.Kafka.Admin.AbortTransactionSpec)
-default M:Confluent.Kafka.Admin.IAsyncAdmin.AlterClientQuotas(System.Collections.Generic.IEnumerable{Confluent.Kafka.Common.Quota.ClientQuotaAlteration})
+default M:Confluent.Kafka.Admin.IAsyncAdmin.AlterClientQuotas(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.Quota.ClientQuotaAlteration})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.AlterConsumerGroupOffsets(System.String,System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartition,Confluent.Kafka.Consumer.OffsetAndMetadata})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.AlterPartitionReassignments(System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartition,Confluent.Kafka.Admin.NewPartitionReassignment})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.AlterReplicaLogDirs(System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartitionReplica,System.String})
-default M:Confluent.Kafka.Admin.IAsyncAdmin.AlterUserScramCredentials(System.Collections.Generic.IEnumerable{Confluent.Kafka.Admin.UserScramCredentialAlteration})
+default M:Confluent.Kafka.Admin.IAsyncAdmin.AlterUserScramCredentials(System.Collections.Generic.IReadOnlyList{Confluent.Kafka.Admin.UserScramCredentialAlteration})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.Close(System.Threading.CancellationToken)
-default M:Confluent.Kafka.Admin.IAsyncAdmin.CreateAcls(System.Collections.Generic.IEnumerable{Confluent.Kafka.Common.Acl.AclBinding})
+default M:Confluent.Kafka.Admin.IAsyncAdmin.CreateAcls(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.Acl.AclBinding})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.CreateDelegationToken
 default M:Confluent.Kafka.Admin.IAsyncAdmin.CreatePartitions(System.Collections.Generic.IReadOnlyDictionary{System.String,Confluent.Kafka.Admin.NewPartitions})
-default M:Confluent.Kafka.Admin.IAsyncAdmin.CreateTopics(System.Collections.Generic.IEnumerable{Confluent.Kafka.Admin.NewTopic})
-default M:Confluent.Kafka.Admin.IAsyncAdmin.DeleteAcls(System.Collections.Generic.IEnumerable{Confluent.Kafka.Common.Acl.AclBindingFilter})
+default M:Confluent.Kafka.Admin.IAsyncAdmin.CreateTopics(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Admin.NewTopic})
+default M:Confluent.Kafka.Admin.IAsyncAdmin.DeleteAcls(System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.Acl.AclBindingFilter})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.DeleteConsumerGroupOffsets(System.String,System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.TopicPartition})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.DeleteConsumerGroups(System.Collections.Generic.IReadOnlyCollection{System.String})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.DeleteRecords(System.Collections.Generic.IReadOnlyDictionary{Confluent.Kafka.Common.TopicPartition,Confluent.Kafka.Admin.RecordsToDelete})
@@ -272,7 +286,7 @@ default M:Confluent.Kafka.Admin.IAsyncAdmin.DescribeTopics(System.Collections.Ge
 default M:Confluent.Kafka.Admin.IAsyncAdmin.DescribeTopics(System.Collections.Generic.IReadOnlyCollection{System.String},Confluent.Kafka.Admin.DescribeTopicsOptions)
 default M:Confluent.Kafka.Admin.IAsyncAdmin.DescribeTransactions(System.Collections.Generic.IReadOnlyCollection{System.String})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.DescribeUserScramCredentials
-default M:Confluent.Kafka.Admin.IAsyncAdmin.DescribeUserScramCredentials(System.Collections.Generic.IReadOnlyCollection{System.String})
+default M:Confluent.Kafka.Admin.IAsyncAdmin.DescribeUserScramCredentials(System.Collections.Generic.IReadOnlyList{System.String})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.ElectLeaders(Confluent.Kafka.Common.ElectionType,System.Collections.Generic.IReadOnlyCollection{Confluent.Kafka.Common.TopicPartition})
 default M:Confluent.Kafka.Admin.IAsyncAdmin.ExpireDelegationToken(System.Byte[])
 default M:Confluent.Kafka.Admin.IAsyncAdmin.FenceProducers(System.Collections.Generic.IReadOnlyCollection{System.String})
@@ -294,16 +308,32 @@ default M:Confluent.Kafka.Admin.IAsyncAdmin.RenewDelegationToken(System.Byte[])
 default M:Confluent.Kafka.Admin.IAsyncAdmin.UnregisterController(System.Int32)
 default M:Confluent.Kafka.Admin.IAsyncAdmin.UpdateFeatures(System.Collections.Generic.IReadOnlyDictionary{System.String,Confluent.Kafka.Admin.FeatureUpdate})
 
+# Java's ByteBuffer serde family is named after ReadOnlyMemory, the .NET type that stands for Java's ByteBuffer
+# (M23/P7, ledger 540): ByteBufferSerializer, ByteBufferDeserializer, Serdes.ByteBufferSerde and Serdes.ByteBuffer().
+# java-name-pairs.txt pairs the three types, so their members are compared with Java's.
+unmatched T:Confluent.Kafka.Common.Serialization.ReadOnlyMemoryDeserializer
+unmatched T:Confluent.Kafka.Common.Serialization.ReadOnlyMemorySerializer
+unmatched T:Confluent.Kafka.Common.Serialization.Serdes.ReadOnlyMemorySerde
+unmatched M:Confluent.Kafka.Common.Serialization.Serdes.ReadOnlyMemory
+missing T:Confluent.Kafka.Common.Serialization.Serdes org.apache.kafka.common.serialization.Serdes#ByteBuffer()
+
 # Java's deserialize(String, Headers, ByteBuffer): its default on Deserializer and its overrides on the built-in
 # deserializers. .NET passes the bytes as one ReadOnlySpan<byte> form, for byte[] and ByteBuffer alike (ledger 458), so
-# DeserializerExtensions and IDeserializerWithHeaders carry the byte[] form only.
+# DeserializerExtensions, the built-in deserializers and IDeserializerWithHeaders carry the byte[] form only.
+# IDeserializerWithReadOnlyMemory (M23/P7, ledger 536) replaces Java's default without an extension: the form that may
+# keep the bytes, which Java's ByteBuffer form may. A second extension, over a ReadOnlyMemory<byte>, would make a call
+# with an array or an array segment ambiguous with the one over a span. The interface's name comes from its .NET
+# parameter, where the analyzer derives IDeserializerWithHeaders for both of Java's defaults.
+# ReadOnlyMemoryDeserializer's memory form is Java's ByteBuffer override; the analyzer pairs it with the byte[] default
+# it tries first, which leaves the ByteBuffer one listed.
 missing T:Confluent.Kafka.Common.Serialization.IDeserializer`1 org.apache.kafka.common.serialization.Deserializer#deserialize(String,Headers,ByteBuffer)
+unmatched T:Confluent.Kafka.Common.Serialization.IDeserializerWithReadOnlyMemory`1
 missing T:Confluent.Kafka.Common.Serialization.BooleanDeserializer org.apache.kafka.common.serialization.BooleanDeserializer#deserialize(String,Headers,ByteBuffer)
-missing T:Confluent.Kafka.Common.Serialization.ByteBufferDeserializer org.apache.kafka.common.serialization.ByteBufferDeserializer#deserialize(String,Headers,ByteBuffer)
 missing T:Confluent.Kafka.Common.Serialization.DoubleDeserializer org.apache.kafka.common.serialization.DoubleDeserializer#deserialize(String,Headers,ByteBuffer)
 missing T:Confluent.Kafka.Common.Serialization.FloatDeserializer org.apache.kafka.common.serialization.FloatDeserializer#deserialize(String,Headers,ByteBuffer)
 missing T:Confluent.Kafka.Common.Serialization.IntegerDeserializer org.apache.kafka.common.serialization.IntegerDeserializer#deserialize(String,Headers,ByteBuffer)
 missing T:Confluent.Kafka.Common.Serialization.LongDeserializer org.apache.kafka.common.serialization.LongDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.ReadOnlyMemoryDeserializer org.apache.kafka.common.serialization.ByteBufferDeserializer#deserialize(String,Headers,ByteBuffer)
 missing T:Confluent.Kafka.Common.Serialization.ShortDeserializer org.apache.kafka.common.serialization.ShortDeserializer#deserialize(String,Headers,ByteBuffer)
 missing T:Confluent.Kafka.Common.Serialization.StringDeserializer org.apache.kafka.common.serialization.StringDeserializer#deserialize(String,Headers,ByteBuffer)
 missing T:Confluent.Kafka.Common.Serialization.UUIDDeserializer org.apache.kafka.common.serialization.UUIDDeserializer#deserialize(String,Headers,ByteBuffer)
@@ -314,6 +344,44 @@ missing T:Confluent.Kafka.Common.Serialization.VoidDeserializer org.apache.kafka
 # it; there is no ISerializerWithClose or IDeserializerWithClose (row 464).
 missing T:Confluent.Kafka.Common.Serialization.IDeserializer`1 org.apache.kafka.common.serialization.Deserializer#close()
 missing T:Confluent.Kafka.Common.Serialization.ISerializer`1 org.apache.kafka.common.serialization.Serializer#close()
+
+# The asynchronous serde interfaces (M23/P7, ledger 536, 538) take an optional CancellationToken (M23/P10, ledger 591)
+# and return a ValueTask, the bytes a ReadOnlyMemory<byte>. IAsyncSerializer has Java's serialize(String, T), and
+# IAsyncSerializerWithHeaders adds serialize(String, Headers, T) (M23/P10, ledger 592), as ISerializerWithHeaders does.
+# IAsyncDeserializer has Java's deserialize(String, byte[]) over a ReadOnlyMemory<byte>, and
+# IAsyncDeserializerWithHeaders adds deserialize(String, Headers, ByteBuffer) (M23/P10, ledger 593), as
+# IDeserializerWithHeaders does. Java's deserialize(String, Headers, byte[]) has no asynchronous counterpart: the
+# headers form takes the memory that stands for the ByteBuffer. Java's close() is an optional IAsyncDisposable and nothing else (M23/P8), as it is an
+# optional IDisposable on the synchronous interfaces above.
+missing T:Confluent.Kafka.Common.Serialization.IAsyncSerializer`1 org.apache.kafka.common.serialization.Serializer#close()
+missing T:Confluent.Kafka.Common.Serialization.IAsyncDeserializer`1 org.apache.kafka.common.serialization.Deserializer#close()
+missing T:Confluent.Kafka.Common.Serialization.IAsyncDeserializer`1 org.apache.kafka.common.serialization.Deserializer#deserialize(String,Headers,ByteBuffer)
+
+# IAsyncDeserializerWithRetention is a marker with no methods and no Java counterpart (M23/P7, ledger 536): an
+# asynchronous deserializer that has it may keep, or return, the memory it is given; any other has that memory only
+# until its ValueTask completes.
+unmatched T:Confluent.Kafka.Common.Serialization.IAsyncDeserializerWithRetention`1
+
+# The asynchronous classes of Java's ByteBuffer serde family, named as the synchronous ones are (M23/P7, ledger 538,
+# 540), and compared with Java through the synchronous classes' pairs.
+unmatched T:Confluent.Kafka.Common.Serialization.AsyncReadOnlyMemoryDeserializer
+unmatched T:Confluent.Kafka.Common.Serialization.AsyncReadOnlyMemorySerializer
+
+# The asynchronous built-in deserializers (M23/P7, ledger 538) call their synchronous classes and implement the forms
+# those implement (M23/P10, ledger 593): Java's deserialize(String, byte[]), over a ReadOnlyMemory<byte>, and, for
+# AsyncReadOnlyMemoryDeserializer alone, the headers form. Java's deserialize(String, Headers, ByteBuffer) overrides of
+# the others have no asynchronous counterpart, as their synchronous classes have none. The built-in serializers have
+# Java's serialize(String, T), as their synchronous classes do (M23/P10, ledger 592).
+missing T:Confluent.Kafka.Common.Serialization.AsyncBooleanDeserializer org.apache.kafka.common.serialization.BooleanDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncDoubleDeserializer org.apache.kafka.common.serialization.DoubleDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncFloatDeserializer org.apache.kafka.common.serialization.FloatDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncIntegerDeserializer org.apache.kafka.common.serialization.IntegerDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncLongDeserializer org.apache.kafka.common.serialization.LongDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncReadOnlyMemoryDeserializer org.apache.kafka.common.serialization.ByteBufferDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncShortDeserializer org.apache.kafka.common.serialization.ShortDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncStringDeserializer org.apache.kafka.common.serialization.StringDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncUUIDDeserializer org.apache.kafka.common.serialization.UUIDDeserializer#deserialize(String,Headers,ByteBuffer)
+missing T:Confluent.Kafka.Common.Serialization.AsyncVoidDeserializer org.apache.kafka.common.serialization.VoidDeserializer#deserialize(String,Headers,ByteBuffer)
 
 # Java's close() on Serde and WrapperSerde is Dispose (dotnet/CLAUDE.md §3 rule 7): ISerde<T> is IDisposable, and its
 # Dispose closes the two halves as Java's close() does (row 461). The clients keep Close() beside Dispose, with another
@@ -337,3 +405,24 @@ missing T:Confluent.Kafka.Admin.AsyncKafkaAdminClient org.apache.kafka.clients.a
 missing T:Confluent.Kafka.Admin.AsyncMockAdminClient org.apache.kafka.clients.admin.MockAdminClient#listClientMetricsResources(ListClientMetricsResourcesOptions)
 missing T:Confluent.Kafka.Admin.KafkaAdminClient org.apache.kafka.clients.admin.KafkaAdminClient#listClientMetricsResources(ListClientMetricsResourcesOptions)
 missing T:Confluent.Kafka.Admin.MockAdminClient org.apache.kafka.clients.admin.MockAdminClient#listClientMetricsResources(ListClientMetricsResourcesOptions)
+
+# Create is the .NET form of every constructor of the four real clients (M23/P8, ledger 573): Java's
+# KafkaProducer(Map) / KafkaConsumer(Map) and (Map, serde, serde), one static factory per constructor, so that the
+# asynchronous clients can await the Configure of a serde they build and the four clients are built the same way.
+# The four clients have no public constructor, so each Java constructor is missing and each Create is unmatched.
+missing T:Confluent.Kafka.Consumer.AsyncKafkaConsumer`2 org.apache.kafka.clients.consumer.KafkaConsumer#KafkaConsumer(Map)
+missing T:Confluent.Kafka.Consumer.AsyncKafkaConsumer`2 org.apache.kafka.clients.consumer.KafkaConsumer#KafkaConsumer(Map,Deserializer,Deserializer)
+missing T:Confluent.Kafka.Consumer.KafkaConsumer`2 org.apache.kafka.clients.consumer.KafkaConsumer#KafkaConsumer(Map)
+missing T:Confluent.Kafka.Consumer.KafkaConsumer`2 org.apache.kafka.clients.consumer.KafkaConsumer#KafkaConsumer(Map,Deserializer,Deserializer)
+missing T:Confluent.Kafka.Producer.AsyncKafkaProducer`2 org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map)
+missing T:Confluent.Kafka.Producer.AsyncKafkaProducer`2 org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map,Serializer,Serializer)
+missing T:Confluent.Kafka.Producer.KafkaProducer`2 org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map)
+missing T:Confluent.Kafka.Producer.KafkaProducer`2 org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map,Serializer,Serializer)
+unmatched M:Confluent.Kafka.Consumer.KafkaConsumer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object})
+unmatched M:Confluent.Kafka.Consumer.KafkaConsumer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},Confluent.Kafka.Common.Serialization.IDeserializer{`0},Confluent.Kafka.Common.Serialization.IDeserializer{`1})
+unmatched M:Confluent.Kafka.Producer.KafkaProducer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object})
+unmatched M:Confluent.Kafka.Producer.KafkaProducer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},Confluent.Kafka.Common.Serialization.ISerializer{`0},Confluent.Kafka.Common.Serialization.ISerializer{`1})
+unmatched M:Confluent.Kafka.Consumer.AsyncKafkaConsumer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},System.Threading.CancellationToken)
+unmatched M:Confluent.Kafka.Consumer.AsyncKafkaConsumer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},Confluent.Kafka.Common.Serialization.IAsyncDeserializer{`0},Confluent.Kafka.Common.Serialization.IAsyncDeserializer{`1},System.Threading.CancellationToken)
+unmatched M:Confluent.Kafka.Producer.AsyncKafkaProducer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},System.Threading.CancellationToken)
+unmatched M:Confluent.Kafka.Producer.AsyncKafkaProducer`2.Create(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},Confluent.Kafka.Common.Serialization.IAsyncSerializer{`0},Confluent.Kafka.Common.Serialization.IAsyncSerializer{`1},System.Threading.CancellationToken)

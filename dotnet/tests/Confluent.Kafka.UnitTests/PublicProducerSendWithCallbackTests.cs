@@ -64,7 +64,7 @@ public sealed class PublicProducerSendWithCallbackTests
             {
                 foreach (string topic in topics)
                 {
-                    KafkaFuture<RecordMetadata> future = default;
+                    KafkaFuture<RecordMetadata> future = null!;
                     TestTimeout.Run(() => future = producer.Send(Record(topic), callback), s_deadline);
                     failures[topic] = FutureAssert.Unwrapped(Capture(() => future.Get()));
                 }
@@ -76,7 +76,7 @@ public sealed class PublicProducerSendWithCallbackTests
         }
         else
         {
-            AsyncKafkaProducer<byte[], byte[]> producer = AsyncUnreachable(MaxBlockMs);
+            AsyncKafkaProducer<byte[], byte[]> producer = await AsyncUnreachable(MaxBlockMs);
             try
             {
                 ValueTask<AsyncKafkaFuture<RecordMetadata>>[] stages =
@@ -108,9 +108,9 @@ public sealed class PublicProducerSendWithCallbackTests
     [Theory]
     [InlineData(Sync)]
     [InlineData(Async)]
-    public void ARefusedSend_KeepsItsStateUntilTheDestroyHasReturned(string flavour)
+    public async Task ARefusedSend_KeepsItsStateUntilTheDestroyHasReturned(string flavour)
     {
-        IDisposable producer = flavour == Sync ? SyncUnreachable(60000) : AsyncUnreachable(60000);
+        IDisposable producer = flavour == Sync ? SyncUnreachable(60000) : await AsyncUnreachable(60000);
         WeakReference callback;
         try
         {
@@ -186,8 +186,8 @@ public sealed class PublicProducerSendWithCallbackTests
             KafkaProducer<byte[], byte[]> producer = SyncUnreachable(MaxBlockMs);
             try
             {
-                KafkaFuture<RecordMetadata> future = default;
-                KafkaFuture<RecordMetadata> otherFuture = default;
+                KafkaFuture<RecordMetadata> future = null!;
+                KafkaFuture<RecordMetadata> otherFuture = null!;
                 TestTimeout.Run(
                     () =>
                     {
@@ -205,7 +205,7 @@ public sealed class PublicProducerSendWithCallbackTests
         }
         else
         {
-            AsyncKafkaProducer<byte[], byte[]> producer = AsyncUnreachable(MaxBlockMs);
+            AsyncKafkaProducer<byte[], byte[]> producer = await AsyncUnreachable(MaxBlockMs);
             try
             {
                 ValueTask<AsyncKafkaFuture<RecordMetadata>> stage = producer.Send(Record(topic), throwing);
@@ -247,7 +247,7 @@ public sealed class PublicProducerSendWithCallbackTests
             KafkaProducer<byte[], byte[]> producer = SyncUnreachable(MaxBlockMs);
             try
             {
-                KafkaFuture<RecordMetadata> future = default;
+                KafkaFuture<RecordMetadata> future = null!;
                 TestTimeout.Run(() => future = producer.Send(Record(topic), callback), s_deadline);
                 failure = Capture(() => future.Get());
                 await callback.WaitForFirst(s_deadline);
@@ -260,7 +260,7 @@ public sealed class PublicProducerSendWithCallbackTests
         }
         else
         {
-            AsyncKafkaProducer<byte[], byte[]> producer = AsyncUnreachable(MaxBlockMs);
+            AsyncKafkaProducer<byte[], byte[]> producer = await AsyncUnreachable(MaxBlockMs);
             try
             {
                 AsyncKafkaFuture<RecordMetadata> future =
@@ -301,7 +301,7 @@ public sealed class PublicProducerSendWithCallbackTests
         NestedSendCallback outer = new NestedSendCallback(second, Record(prefix + "2"), middle);
         try
         {
-            KafkaFuture<RecordMetadata> future = default;
+            KafkaFuture<RecordMetadata> future = null!;
             TestTimeout.Run(() => future = first.Send(Record(prefix + "1"), outer), s_deadline);
 
             Exception firstOutcome = Capture(() => future.Get());
@@ -346,10 +346,10 @@ public sealed class PublicProducerSendWithCallbackTests
         };
 
     private static KafkaProducer<byte[], byte[]> SyncUnreachable(int maxBlockMs) =>
-        new KafkaProducer<byte[], byte[]>(Unreachable(maxBlockMs), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+        KafkaProducer<byte[], byte[]>.Create(Unreachable(maxBlockMs), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
 
-    private static AsyncKafkaProducer<byte[], byte[]> AsyncUnreachable(int maxBlockMs) =>
-        new AsyncKafkaProducer<byte[], byte[]>(Unreachable(maxBlockMs), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+    private static async Task<AsyncKafkaProducer<byte[], byte[]>> AsyncUnreachable(int maxBlockMs) =>
+        await AsyncKafkaProducer<byte[], byte[]>.Create(Unreachable(maxBlockMs), new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
 
     private static Exception Capture(Action action)
     {
@@ -414,7 +414,7 @@ public sealed class PublicProducerSendWithCallbackTests
     private sealed class OrderProbe : ICallback
     {
         private readonly ManualResetEventSlim _published = new ManualResetEventSlim();
-        private KafkaFuture<RecordMetadata> _future;
+        private KafkaFuture<RecordMetadata> _future = null!;
 
         internal bool GetReturned;
 

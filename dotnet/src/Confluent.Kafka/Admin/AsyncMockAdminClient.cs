@@ -101,11 +101,11 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     public static Builder Create() => new Builder(MockAdminClientBuilderCore.Create());
 
     /// <inheritdoc/>
-    public AsyncCreateTopicsResult CreateTopics(IEnumerable<NewTopic> newTopics) =>
+    public AsyncCreateTopicsResult CreateTopics(IReadOnlyCollection<NewTopic> newTopics) =>
         CreateTopics(newTopics, new CreateTopicsOptions());
 
     /// <inheritdoc/>
-    public AsyncCreateTopicsResult CreateTopics(IEnumerable<NewTopic> newTopics, CreateTopicsOptions options) =>
+    public AsyncCreateTopicsResult CreateTopics(IReadOnlyCollection<NewTopic> newTopics, CreateTopicsOptions options) =>
         AsyncCreateTopicsResult.OfClient(_native.CreateTopics(newTopics, options ?? new CreateTopicsOptions()));
 
     /// <inheritdoc/>
@@ -114,7 +114,8 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
 
     /// <inheritdoc/>
     public AsyncDeleteTopicsResult DeleteTopics(TopicCollection topics, DeleteTopicsOptions options) =>
-        AsyncDeleteTopicsResult.OfClient(_native.DeleteTopics(topics, options ?? new DeleteTopicsOptions()));
+        AsyncDeleteTopicsResult.OfClient(
+            _native.DeleteTopics(_native.CheckTopicIds(topics), options ?? new DeleteTopicsOptions()));
 
     /// <inheritdoc/>
     public AsyncDeleteTopicsResult DeleteTopics(IReadOnlyCollection<string> topics) =>
@@ -133,7 +134,8 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
 
     /// <inheritdoc/>
     public AsyncDescribeTopicsResult DescribeTopics(TopicCollection topics, DescribeTopicsOptions options) =>
-        AsyncDescribeTopicsResult.OfClient(_native.DescribeTopics(topics, options ?? new DescribeTopicsOptions()));
+        AsyncDescribeTopicsResult.OfClient(
+            _native.DescribeTopics(_native.CheckTopicIds(topics), options ?? new DescribeTopicsOptions()));
 
     /// <inheritdoc/>
     public AsyncDescribeTopicsResult DescribeTopics(IReadOnlyCollection<string> topicNames) =>
@@ -154,7 +156,7 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     public AsyncListTopicsResult ListTopics(ListTopicsOptions options)
     {
         var (namesToListings, result) = _native.ListTopics(options ?? new ListTopicsOptions());
-        return new AsyncListTopicsResult(new AsyncKafkaFuture<IReadOnlyDictionary<string, TopicListing>>(namesToListings), result);
+        return new AsyncListTopicsResult(AsyncAdminFutures.Of(namesToListings), result);
     }
 
     /// <inheritdoc/>
@@ -403,8 +405,8 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
             _native.RemoveMembersFromConsumerGroup(groupId, options), options);
 
     /// <inheritdoc/>
-    /// <inheritdoc cref="CreateAcls(IEnumerable{AclBinding}, CreateAclsOptions)" path="/remarks"/>
-    public AsyncCreateAclsResult CreateAcls(IEnumerable<AclBinding> acls) =>
+    /// <inheritdoc cref="CreateAcls(IReadOnlyCollection{AclBinding}, CreateAclsOptions)" path="/remarks"/>
+    public AsyncCreateAclsResult CreateAcls(IReadOnlyCollection<AclBinding> acls) =>
         CreateAcls(acls, new CreateAclsOptions());
 
     /// <inheritdoc/>
@@ -412,12 +414,12 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// Java's mock throws <c>UnsupportedOperationException("Not implemented yet")</c> here,
     /// so every binding's future fails with an <see cref="UnsupportedOperationException"/> carrying that message.
     /// </remarks>
-    public AsyncCreateAclsResult CreateAcls(IEnumerable<AclBinding> acls, CreateAclsOptions options) =>
+    public AsyncCreateAclsResult CreateAcls(IReadOnlyCollection<AclBinding> acls, CreateAclsOptions options) =>
         AsyncCreateAclsResult.OfClient(_native.CreateAcls(acls, options ?? new CreateAclsOptions()));
 
     /// <inheritdoc/>
-    /// <inheritdoc cref="DeleteAcls(IEnumerable{AclBindingFilter}, DeleteAclsOptions)" path="/remarks"/>
-    public AsyncDeleteAclsResult DeleteAcls(IEnumerable<AclBindingFilter> filters) =>
+    /// <inheritdoc cref="DeleteAcls(IReadOnlyCollection{AclBindingFilter}, DeleteAclsOptions)" path="/remarks"/>
+    public AsyncDeleteAclsResult DeleteAcls(IReadOnlyCollection<AclBindingFilter> filters) =>
         DeleteAcls(filters, new DeleteAclsOptions());
 
     /// <inheritdoc/>
@@ -426,7 +428,7 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// so every filter's future fails with an <see cref="UnsupportedOperationException"/> carrying that message.
     /// </remarks>
     public AsyncDeleteAclsResult DeleteAcls(
-        IEnumerable<AclBindingFilter> filters, DeleteAclsOptions options) =>
+        IReadOnlyCollection<AclBindingFilter> filters, DeleteAclsOptions options) =>
         AsyncDeleteAclsResult.OfClient(_native.DeleteAcls(filters, options ?? new DeleteAclsOptions()));
 
     /// <inheritdoc/>
@@ -460,8 +462,8 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
         AsyncDescribeClientQuotasResult.OfClient(_native.DescribeClientQuotas(filter, options ?? new DescribeClientQuotasOptions()));
 
     /// <inheritdoc/>
-    /// <inheritdoc cref="AlterClientQuotas(IEnumerable{ClientQuotaAlteration}, AlterClientQuotasOptions)" path="/remarks"/>
-    public AsyncAlterClientQuotasResult AlterClientQuotas(IEnumerable<ClientQuotaAlteration> entries) =>
+    /// <inheritdoc cref="AlterClientQuotas(IReadOnlyCollection{ClientQuotaAlteration}, AlterClientQuotasOptions)" path="/remarks"/>
+    public AsyncAlterClientQuotasResult AlterClientQuotas(IReadOnlyCollection<ClientQuotaAlteration> entries) =>
         AlterClientQuotas(entries, new AlterClientQuotasOptions());
 
     /// <inheritdoc/>
@@ -470,17 +472,17 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// so every entity's future fails with an <see cref="UnsupportedOperationException"/> carrying that message.
     /// </remarks>
     public AsyncAlterClientQuotasResult AlterClientQuotas(
-        IEnumerable<ClientQuotaAlteration> entries, AlterClientQuotasOptions options) =>
+        IReadOnlyCollection<ClientQuotaAlteration> entries, AlterClientQuotasOptions options) =>
         AsyncAlterClientQuotasResult.OfClient(_native.AlterClientQuotas(entries, options ?? new AlterClientQuotasOptions()));
 
     /// <inheritdoc/>
-    /// <inheritdoc cref="DescribeUserScramCredentials(IReadOnlyCollection{string}, DescribeUserScramCredentialsOptions)" path="/remarks"/>
+    /// <inheritdoc cref="DescribeUserScramCredentials(IReadOnlyList{string}, DescribeUserScramCredentialsOptions)" path="/remarks"/>
     public AsyncDescribeUserScramCredentialsResult DescribeUserScramCredentials() =>
         DescribeUserScramCredentials(null, new DescribeUserScramCredentialsOptions());
 
     /// <inheritdoc/>
-    /// <inheritdoc cref="DescribeUserScramCredentials(IReadOnlyCollection{string}, DescribeUserScramCredentialsOptions)" path="/remarks"/>
-    public AsyncDescribeUserScramCredentialsResult DescribeUserScramCredentials(IReadOnlyCollection<string>? users) =>
+    /// <inheritdoc cref="DescribeUserScramCredentials(IReadOnlyList{string}, DescribeUserScramCredentialsOptions)" path="/remarks"/>
+    public AsyncDescribeUserScramCredentialsResult DescribeUserScramCredentials(IReadOnlyList<string>? users) =>
         DescribeUserScramCredentials(users, new DescribeUserScramCredentialsOptions());
 
     /// <inheritdoc/>
@@ -489,15 +491,15 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// so every accessor fails with an <see cref="UnsupportedOperationException"/> carrying that message.
     /// </remarks>
     public AsyncDescribeUserScramCredentialsResult DescribeUserScramCredentials(
-        IReadOnlyCollection<string>? users,
+        IReadOnlyList<string>? users,
         DescribeUserScramCredentialsOptions options) =>
         AsyncDescribeUserScramCredentialsResult.OfClient(
             _native.DescribeUserScramCredentials(users, options ?? new DescribeUserScramCredentialsOptions()));
 
     /// <inheritdoc/>
-    /// <inheritdoc cref="AlterUserScramCredentials(IEnumerable{UserScramCredentialAlteration}, AlterUserScramCredentialsOptions)" path="/remarks"/>
+    /// <inheritdoc cref="AlterUserScramCredentials(IReadOnlyList{UserScramCredentialAlteration}, AlterUserScramCredentialsOptions)" path="/remarks"/>
     public AsyncAlterUserScramCredentialsResult AlterUserScramCredentials(
-        IEnumerable<UserScramCredentialAlteration> alterations) =>
+        IReadOnlyList<UserScramCredentialAlteration> alterations) =>
         AlterUserScramCredentials(alterations, new AlterUserScramCredentialsOptions());
 
     /// <inheritdoc/>
@@ -506,7 +508,7 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// so every user's future fails with an <see cref="UnsupportedOperationException"/> carrying that message.
     /// </remarks>
     public AsyncAlterUserScramCredentialsResult AlterUserScramCredentials(
-        IEnumerable<UserScramCredentialAlteration> alterations,
+        IReadOnlyList<UserScramCredentialAlteration> alterations,
         AlterUserScramCredentialsOptions options) =>
         AsyncAlterUserScramCredentialsResult.OfClient(
             _native.AlterUserScramCredentials(alterations, options ?? new AlterUserScramCredentialsOptions()));
@@ -698,7 +700,7 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// </summary>
     /// <param name="newOffsets">The beginning offset per topic partition.</param>
     /// <exception cref="ArgumentNullException">
-    /// <paramref name="newOffsets"/> is null, or a key has a null topic.
+    /// <paramref name="newOffsets"/> is null, or has a null key or a key with a null topic.
     /// </exception>
     /// <exception cref="ArgumentException">
     /// A key has a topic containing a NUL character (see the <see cref="IAdmin"/> remarks).
@@ -714,7 +716,7 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// </summary>
     /// <param name="newOffsets">The end offset per topic partition.</param>
     /// <exception cref="ArgumentNullException">
-    /// <paramref name="newOffsets"/> is null, or a key has a null topic.
+    /// <paramref name="newOffsets"/> is null, or has a null key or a key with a null topic.
     /// </exception>
     /// <exception cref="ArgumentException">
     /// A key has a topic containing a NUL character (see the <see cref="IAdmin"/> remarks).
@@ -733,7 +735,7 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
     /// parameter; the real client has no such restriction.
     /// </remarks>
     /// <exception cref="ArgumentNullException">
-    /// <paramref name="newOffsets"/> is null, or a key has a null topic.
+    /// <paramref name="newOffsets"/> is null, or has a null key or a key with a null topic.
     /// </exception>
     /// <exception cref="ArgumentException">
     /// A key has a topic containing a NUL character (see the <see cref="IAdmin"/> remarks).

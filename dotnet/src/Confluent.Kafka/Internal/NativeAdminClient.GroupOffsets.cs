@@ -14,7 +14,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
@@ -112,7 +111,7 @@ internal sealed partial class NativeAdminClient
     private static readonly Func<IntPtr, IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>> s_copyOutGroupOffsets =
         OffsetMapMarshal.CopyOutNullable;
 
-    internal (IReadOnlyDictionary<string, KafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>> Futures, SafeAdminResultHandle Result)
+    internal (IReadOnlyDictionary<string, IKafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>> Futures, SafeAdminResultHandle Result)
         ListConsumerGroupOffsets(string groupId, ListConsumerGroupOffsetsOptions? options)
     {
         EnterUse();
@@ -123,7 +122,7 @@ internal sealed partial class NativeAdminClient
                 throw new ArgumentNullException(nameof(groupId));
             }
 
-            AdminStrings.Validate(groupId, nameof(groupId));
+            NativeStrings.Validate(groupId, NativeStrings.InvalidAdminStringMessage, nameof(groupId));
             SafeAdminResultHandle result;
             using (Utf8Marshal.PinnedUtf8String pinned = Utf8Marshal.Pin(groupId))
             {
@@ -144,7 +143,7 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal (IReadOnlyDictionary<string, KafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>> Futures, SafeAdminResultHandle Result)
+    internal (IReadOnlyDictionary<string, IKafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>> Futures, SafeAdminResultHandle Result)
         ListConsumerGroupOffsets(
             IReadOnlyDictionary<string, ListConsumerGroupOffsetsSpec> groupSpecs, ListConsumerGroupOffsetsOptions? options)
     {
@@ -242,7 +241,7 @@ internal sealed partial class NativeAdminClient
                 throw new ArgumentNullException(nameof(groupSpecs), "groupSpecs must not contain null");
             }
 
-            AdminStrings.Validate(entry.Key, nameof(groupSpecs));
+            NativeStrings.Validate(entry.Key, NativeStrings.InvalidAdminStringMessage, nameof(groupSpecs));
             if (!seen.Add(entry.Key))
             {
                 throw new ArgumentException(
@@ -259,13 +258,18 @@ internal sealed partial class NativeAdminClient
             {
                 foreach (TopicPartition partition in selected)
                 {
+                    if (partition is null)
+                    {
+                        throw new ArgumentNullException(nameof(groupSpecs), "groupSpecs must not contain null");
+                    }
+
                     if (partition.Topic() is null)
                     {
                         throw new ArgumentNullException(
                             nameof(groupSpecs), "groupSpecs must not contain a TopicPartition with a null topic");
                     }
 
-                    AdminStrings.Validate(partition.Topic(), nameof(groupSpecs));
+                    NativeStrings.Validate(partition.Topic(), NativeStrings.InvalidAdminStringMessage, nameof(groupSpecs));
                 }
             }
 
@@ -329,13 +333,13 @@ internal sealed partial class NativeAdminClient
         ReleaseError(outErr);
     }
 
-    private static Dictionary<string, KafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>>
+    private Dictionary<string, IKafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>>
         StartGroupOffsetsFutures(SafeAdminResultHandle result, List<string> groupIds)
     {
         try
         {
-            Dictionary<string, KafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>> futures =
-                new Dictionary<string, KafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>>(
+            Dictionary<string, IKafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>> futures =
+                new Dictionary<string, IKafkaFutureImpl<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>>(
                     groupIds.Count, StringComparer.Ordinal);
             foreach (string groupId in groupIds)
             {
@@ -347,7 +351,7 @@ internal sealed partial class NativeAdminClient
                 }
 
                 futures[groupId] = NativeFutureSource<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>.Start(
-                    SafeKafkaFutureHandle.Owned(future), s_copyOutGroupOffsets);
+                    SafeKafkaFutureHandle.Owned(future), s_copyOutGroupOffsets, _flavour);
             }
 
             return futures;
@@ -372,7 +376,7 @@ internal sealed partial class NativeAdminClient
                 throw new ArgumentNullException(nameof(groupId));
             }
 
-            AdminStrings.Validate(groupId, nameof(groupId));
+            NativeStrings.Validate(groupId, NativeStrings.InvalidAdminStringMessage, nameof(groupId));
             if (offsets is null)
             {
                 throw new ArgumentNullException(nameof(offsets));
@@ -382,6 +386,11 @@ internal sealed partial class NativeAdminClient
                 new List<KeyValuePair<TopicPartition, OffsetAndMetadata>>(offsets.Count);
             foreach (KeyValuePair<TopicPartition, OffsetAndMetadata> entry in offsets)
             {
+                if (entry.Key is null)
+                {
+                    throw new ArgumentNullException(nameof(offsets), "offsets must not contain null");
+                }
+
                 if (entry.Key.Topic() is null)
                 {
                     throw new ArgumentNullException(
@@ -393,8 +402,8 @@ internal sealed partial class NativeAdminClient
                     throw new ArgumentNullException(nameof(offsets), "offsets must not contain null");
                 }
 
-                AdminStrings.Validate(entry.Key.Topic(), nameof(offsets));
-                AdminStrings.Validate(entry.Value.Metadata(), nameof(offsets));
+                NativeStrings.Validate(entry.Key.Topic(), NativeStrings.InvalidAdminStringMessage, nameof(offsets));
+                NativeStrings.Validate(entry.Value.Metadata(), NativeStrings.InvalidAdminStringMessage, nameof(offsets));
                 entries.Add(entry);
             }
 
@@ -442,17 +451,17 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal static KafkaFutureImpl<object?> AlterConsumerGroupOffsetsPartitionResult(
-        SafeAdminResultHandle result, TopicPartition partition)
+    internal static IKafkaFutureImpl<object?> AlterConsumerGroupOffsetsPartitionResult(
+        SafeAdminResultHandle result, TopicPartition partition, AdminFlavour flavour)
     {
-        if (partition.Topic() is null)
+        if (partition is null || partition.Topic() is null)
         {
-            // No request partition has a null topic, so Java's future fails as for one not attempted. A recorded
-            // deviation: Java fails it only once the call has answered, with the call's own error if it failed.
-            KafkaFutureImpl<object?> notAttempted = new KafkaFutureImpl<object?>();
+            // No request partition is null or has a null topic, so Java's future fails as for one not attempted. A
+            // recorded deviation: Java fails it only once the call has answered, with the call's own error if it
+            // failed.
+            IKafkaFutureImpl<object?> notAttempted = NewFuture<object?>(flavour);
             notAttempted.CompleteWithError(new IllegalArgumentException(
-                "Alter offset for partition \"null-" + partition.Partition().ToString(CultureInfo.InvariantCulture) +
-                "\" was not attempted"));
+                "Alter offset for partition \"" + JavaText.ValueOf(partition) + "\" was not attempted"));
             return notAttempted;
         }
 
@@ -463,7 +472,8 @@ internal sealed partial class NativeAdminClient
                 result,
                 (IntPtr self, ref IntPtr outErr) =>
                     s_alterConsumerGroupOffsetsPartitionResult(self, native, ref outErr),
-                s_noValue);
+                s_noValue,
+                flavour);
         }
         finally
         {
@@ -471,8 +481,9 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal static KafkaFutureImpl<object?> AlterConsumerGroupOffsetsAll(SafeAdminResultHandle result) =>
-        StartResultFuture(result, s_alterConsumerGroupOffsetsAll, s_noValue);
+    internal static IKafkaFutureImpl<object?> AlterConsumerGroupOffsetsAll(
+        SafeAdminResultHandle result, AdminFlavour flavour) =>
+        StartResultFuture(result, s_alterConsumerGroupOffsetsAll, s_noValue, flavour);
 
     internal static IntPtr NewAlterConsumerGroupOffsetsOptions(AlterConsumerGroupOffsetsOptions? options) =>
         AdminOptionsMarshal.Build(
@@ -532,7 +543,7 @@ internal sealed partial class NativeAdminClient
             throw new ArgumentNullException(nameof(partition), "partition must not have a null topic");
         }
 
-        AdminStrings.Validate(partition.Topic(), nameof(partition));
+        NativeStrings.Validate(partition.Topic(), NativeStrings.InvalidAdminStringMessage, nameof(partition));
         return NewNativeTopicPartition(partition);
     }
 
@@ -547,7 +558,7 @@ internal sealed partial class NativeAdminClient
                 throw new ArgumentNullException(nameof(groupId));
             }
 
-            AdminStrings.Validate(groupId, nameof(groupId));
+            NativeStrings.Validate(groupId, NativeStrings.InvalidAdminStringMessage, nameof(groupId));
             if (partitions is null)
             {
                 throw new ArgumentNullException(nameof(partitions));
@@ -557,13 +568,18 @@ internal sealed partial class NativeAdminClient
             HashSet<TopicPartition> seen = new HashSet<TopicPartition>();
             foreach (TopicPartition partition in partitions)
             {
+                if (partition is null)
+                {
+                    throw new ArgumentNullException(nameof(partitions), "partitions must not contain null");
+                }
+
                 if (partition.Topic() is null)
                 {
                     throw new ArgumentNullException(
                         nameof(partitions), "partitions must not contain a TopicPartition with a null topic");
                 }
 
-                AdminStrings.Validate(partition.Topic(), nameof(partitions));
+                NativeStrings.Validate(partition.Topic(), NativeStrings.InvalidAdminStringMessage, nameof(partitions));
                 if (seen.Add(partition))
                 {
                     requested.Add(partition);
@@ -604,15 +620,14 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal static KafkaFutureImpl<object?> DeleteConsumerGroupOffsetsPartitionResult(
-        SafeAdminResultHandle result, TopicPartition partition)
+    internal static IKafkaFutureImpl<object?> DeleteConsumerGroupOffsetsPartitionResult(
+        SafeAdminResultHandle result, TopicPartition partition, AdminFlavour flavour)
     {
-        if (partition.Topic() is null)
+        if (partition is null || partition.Topic() is null)
         {
-            // No request partition has a null topic: Java's membership check throws at the call.
+            // No request partition is null or has a null topic: Java's membership check throws at the call.
             throw new IllegalArgumentException(
-                "Partition null-" + partition.Partition().ToString(CultureInfo.InvariantCulture) +
-                " was not included in the original request");
+                "Partition " + JavaText.ValueOf(partition) + " was not included in the original request");
         }
 
         IntPtr native = NewResultTopicPartition(partition);
@@ -622,7 +637,8 @@ internal sealed partial class NativeAdminClient
                 result,
                 (IntPtr self, ref IntPtr outErr) =>
                     s_deleteConsumerGroupOffsetsPartitionResult(self, native, ref outErr),
-                s_noValue);
+                s_noValue,
+                flavour);
         }
         finally
         {
@@ -630,8 +646,9 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal static KafkaFutureImpl<object?> DeleteConsumerGroupOffsetsAll(SafeAdminResultHandle result) =>
-        StartResultFuture(result, s_deleteConsumerGroupOffsetsAll, s_noValue);
+    internal static IKafkaFutureImpl<object?> DeleteConsumerGroupOffsetsAll(
+        SafeAdminResultHandle result, AdminFlavour flavour) =>
+        StartResultFuture(result, s_deleteConsumerGroupOffsetsAll, s_noValue, flavour);
 
     internal static IntPtr NewDeleteConsumerGroupOffsetsOptions(DeleteConsumerGroupOffsetsOptions? options) =>
         AdminOptionsMarshal.Build(
@@ -657,7 +674,7 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal (IReadOnlyDictionary<string, KafkaFutureImpl<object?>> DeletedGroups, SafeAdminResultHandle Result)
+    internal (IReadOnlyDictionary<string, IKafkaFutureImpl<object?>> DeletedGroups, SafeAdminResultHandle Result)
         DeleteConsumerGroups(IReadOnlyCollection<string> groupIds, DeleteConsumerGroupsOptions? options)
     {
         EnterUse();
@@ -730,11 +747,11 @@ internal sealed partial class NativeAdminClient
                 throw new ArgumentNullException(nameof(options));
             }
 
-            AdminStrings.Validate(groupId, nameof(groupId));
-            AdminStrings.Validate(options.Reason(), nameof(options));
+            NativeStrings.Validate(groupId, NativeStrings.InvalidAdminStringMessage, nameof(groupId));
+            NativeStrings.Validate(options.Reason(), NativeStrings.InvalidAdminStringMessage, nameof(options));
             foreach (MemberToRemove member in options.Members())
             {
-                AdminStrings.Validate(member.GroupInstanceId(), nameof(options));
+                NativeStrings.Validate(member.GroupInstanceId(), NativeStrings.InvalidAdminStringMessage, nameof(options));
             }
 
             using Utf8Marshal.PinnedUtf8String pinned = Utf8Marshal.Pin(groupId);
@@ -768,10 +785,10 @@ internal sealed partial class NativeAdminClient
             : "Member null was not included in the original request");
     }
 
-    internal static KafkaFutureImpl<object?> RemoveMembersFromConsumerGroupMemberResult(
-        SafeAdminResultHandle result, MemberToRemove member)
+    internal static IKafkaFutureImpl<object?> RemoveMembersFromConsumerGroupMemberResult(
+        SafeAdminResultHandle result, MemberToRemove member, AdminFlavour flavour)
     {
-        AdminStrings.Validate(member.GroupInstanceId(), nameof(member));
+        NativeStrings.Validate(member.GroupInstanceId(), NativeStrings.InvalidAdminStringMessage, nameof(member));
         IntPtr native = NewNativeMemberToRemove(member);
         try
         {
@@ -779,7 +796,8 @@ internal sealed partial class NativeAdminClient
                 result,
                 (IntPtr self, ref IntPtr outErr) =>
                     s_removeMembersFromConsumerGroupMemberResult(self, native, ref outErr),
-                s_noValue);
+                s_noValue,
+                flavour);
         }
         finally
         {
@@ -787,8 +805,9 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal static KafkaFutureImpl<object?> RemoveMembersFromConsumerGroupAll(SafeAdminResultHandle result) =>
-        StartResultFuture(result, s_removeMembersFromConsumerGroupAll, s_noValue);
+    internal static IKafkaFutureImpl<object?> RemoveMembersFromConsumerGroupAll(
+        SafeAdminResultHandle result, AdminFlavour flavour) =>
+        StartResultFuture(result, s_removeMembersFromConsumerGroupAll, s_noValue, flavour);
 
     internal static IntPtr NewRemoveMembersFromConsumerGroupOptions(RemoveMembersFromConsumerGroupOptions options) =>
         AdminOptionsMarshal.Build(

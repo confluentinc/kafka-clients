@@ -40,11 +40,11 @@ public sealed class KafkaAdminClient : IAdmin
     }
 
     /// <inheritdoc/>
-    public CreateTopicsResult CreateTopics(IEnumerable<NewTopic> newTopics) =>
+    public CreateTopicsResult CreateTopics(IReadOnlyCollection<NewTopic> newTopics) =>
         CreateTopics(newTopics, new CreateTopicsOptions());
 
     /// <inheritdoc/>
-    public CreateTopicsResult CreateTopics(IEnumerable<NewTopic> newTopics, CreateTopicsOptions options)
+    public CreateTopicsResult CreateTopics(IReadOnlyCollection<NewTopic> newTopics, CreateTopicsOptions options)
     {
         CreateTopicsOptions? sent = AdminEarlyReturns.CreateTopics(ref newTopics, options);
         return CreateTopicsResult.OfClient(_native.CreateTopics(newTopics, sent));
@@ -56,7 +56,8 @@ public sealed class KafkaAdminClient : IAdmin
 
     /// <inheritdoc/>
     public DeleteTopicsResult DeleteTopics(TopicCollection topics, DeleteTopicsOptions options) =>
-        DeleteTopicsResult.OfClient(_native.DeleteTopics(topics, AdminEarlyReturns.DeleteTopics(topics, options)));
+        DeleteTopicsResult.OfClient(
+            _native.DeleteTopics(_native.CheckTopicIds(topics), AdminEarlyReturns.DeleteTopics(topics, options)));
 
     /// <inheritdoc/>
     public DeleteTopicsResult DeleteTopics(IReadOnlyCollection<string> topics) =>
@@ -76,7 +77,7 @@ public sealed class KafkaAdminClient : IAdmin
     /// <inheritdoc/>
     public DescribeTopicsResult DescribeTopics(TopicCollection topics, DescribeTopicsOptions options) =>
         DescribeTopicsResult.OfClient(
-            _native.DescribeTopics(topics, AdminEarlyReturns.DescribeTopics(topics, options)));
+            _native.DescribeTopics(_native.CheckTopicIds(topics), AdminEarlyReturns.DescribeTopics(topics, options)));
 
     /// <inheritdoc/>
     public DescribeTopicsResult DescribeTopics(IReadOnlyCollection<string> topicNames) =>
@@ -97,7 +98,7 @@ public sealed class KafkaAdminClient : IAdmin
     public ListTopicsResult ListTopics(ListTopicsOptions options)
     {
         var (namesToListings, result) = _native.ListTopics(options);
-        return new ListTopicsResult(new KafkaFuture<IReadOnlyDictionary<string, TopicListing>>(namesToListings), result);
+        return new ListTopicsResult(SyncAdminFutures.Of(namesToListings), result);
     }
 
     /// <inheritdoc/>
@@ -340,20 +341,20 @@ public sealed class KafkaAdminClient : IAdmin
             _native.RemoveMembersFromConsumerGroup(groupId, options), options);
 
     /// <inheritdoc/>
-    public CreateAclsResult CreateAcls(IEnumerable<AclBinding> acls) =>
+    public CreateAclsResult CreateAcls(IReadOnlyCollection<AclBinding> acls) =>
         CreateAcls(acls, new CreateAclsOptions());
 
     /// <inheritdoc/>
-    public CreateAclsResult CreateAcls(IEnumerable<AclBinding> acls, CreateAclsOptions options) =>
+    public CreateAclsResult CreateAcls(IReadOnlyCollection<AclBinding> acls, CreateAclsOptions options) =>
         CreateAclsResult.OfClient(_native.CreateAcls(acls, options));
 
     /// <inheritdoc/>
-    public DeleteAclsResult DeleteAcls(IEnumerable<AclBindingFilter> filters) =>
+    public DeleteAclsResult DeleteAcls(IReadOnlyCollection<AclBindingFilter> filters) =>
         DeleteAcls(filters, new DeleteAclsOptions());
 
     /// <inheritdoc/>
     public DeleteAclsResult DeleteAcls(
-        IEnumerable<AclBindingFilter> filters, DeleteAclsOptions options) =>
+        IReadOnlyCollection<AclBindingFilter> filters, DeleteAclsOptions options) =>
         DeleteAclsResult.OfClient(_native.DeleteAcls(filters, options));
 
     /// <inheritdoc/>
@@ -375,12 +376,12 @@ public sealed class KafkaAdminClient : IAdmin
         DescribeClientQuotasResult.OfClient(_native.DescribeClientQuotas(filter, options));
 
     /// <inheritdoc/>
-    public AlterClientQuotasResult AlterClientQuotas(IEnumerable<ClientQuotaAlteration> entries) =>
+    public AlterClientQuotasResult AlterClientQuotas(IReadOnlyCollection<ClientQuotaAlteration> entries) =>
         AlterClientQuotas(entries, new AlterClientQuotasOptions());
 
     /// <inheritdoc/>
     public AlterClientQuotasResult AlterClientQuotas(
-        IEnumerable<ClientQuotaAlteration> entries, AlterClientQuotasOptions options) =>
+        IReadOnlyCollection<ClientQuotaAlteration> entries, AlterClientQuotasOptions options) =>
         AlterClientQuotasResult.OfClient(_native.AlterClientQuotas(entries, options));
 
     /// <inheritdoc/>
@@ -388,23 +389,23 @@ public sealed class KafkaAdminClient : IAdmin
         DescribeUserScramCredentials(null, new DescribeUserScramCredentialsOptions());
 
     /// <inheritdoc/>
-    public DescribeUserScramCredentialsResult DescribeUserScramCredentials(IReadOnlyCollection<string>? users) =>
+    public DescribeUserScramCredentialsResult DescribeUserScramCredentials(IReadOnlyList<string>? users) =>
         DescribeUserScramCredentials(users, new DescribeUserScramCredentialsOptions());
 
     /// <inheritdoc/>
     public DescribeUserScramCredentialsResult DescribeUserScramCredentials(
-        IReadOnlyCollection<string>? users,
+        IReadOnlyList<string>? users,
         DescribeUserScramCredentialsOptions options) =>
         DescribeUserScramCredentialsResult.OfClient(
             _native.DescribeUserScramCredentials(users, options));
 
     /// <inheritdoc/>
-    public AlterUserScramCredentialsResult AlterUserScramCredentials(IEnumerable<UserScramCredentialAlteration> alterations) =>
+    public AlterUserScramCredentialsResult AlterUserScramCredentials(IReadOnlyList<UserScramCredentialAlteration> alterations) =>
         AlterUserScramCredentials(alterations, new AlterUserScramCredentialsOptions());
 
     /// <inheritdoc/>
     public AlterUserScramCredentialsResult AlterUserScramCredentials(
-        IEnumerable<UserScramCredentialAlteration> alterations,
+        IReadOnlyList<UserScramCredentialAlteration> alterations,
         AlterUserScramCredentialsOptions options) =>
         AlterUserScramCredentialsResult.OfClient(
             _native.AlterUserScramCredentials(alterations, options));

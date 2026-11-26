@@ -179,16 +179,34 @@ internal sealed partial class NativeConsumer
             pattern, () => ListenerRegistration.Root(listener, _reporter), cancellationToken);
     }
 
-    internal Task RebalanceWithCallback(IReadOnlyCollection<TopicPartition> newAssignment) =>
+    internal Task RebalanceWithCallback<TKey, TValue>(
+        IReadOnlyCollection<TopicPartition> newAssignment,
+        MockRecordSlots<TKey, TValue> slots,
+        CancellationToken cancellationToken = default) =>
         RunMockPartitions(
-            newAssignment, nameof(newAssignment), NativeMethods.MockConsumerRebalanceCb, AsyncOperation.Rebalance);
+            SnapshotPartitions(newAssignment, paramName: nameof(newAssignment)),
+            NativeMethods.MockConsumerRebalanceCb,
+            AsyncOperation.Rebalance,
+            slots,
+            lost: null,
+            cancellationToken);
 
-    internal Task LosePartitionsWithCallback(IReadOnlyCollection<TopicPartition> partitionsLost) =>
-        RunMockPartitions(
-            partitionsLost,
-            nameof(partitionsLost),
-            NativeMethods.MockConsumerLosePartitionsCb,
-            AsyncOperation.LosePartitions);
+    internal Task LosePartitionsWithCallback<TKey, TValue>(
+        IReadOnlyCollection<TopicPartition> partitionsLost,
+        MockRecordSlots<TKey, TValue> slots,
+        CancellationToken cancellationToken = default)
+    {
+        (string Topic, int Partition)[]? snapshot = TrySnapshotPartitions(partitionsLost, nameof(partitionsLost));
+        return snapshot is null
+            ? Task.FromException(NotAssignedToLose(partitionsLost))
+            : RunMockPartitions(
+                snapshot,
+                NativeMethods.MockConsumerLosePartitionsCb,
+                AsyncOperation.LosePartitions,
+                slots,
+                new HashSet<(string Topic, int Partition)>(snapshot),
+                cancellationToken);
+    }
 
     private Task SubscribeWithRegistration(
         IReadOnlyCollection<string> topics,
@@ -262,36 +280,42 @@ internal sealed partial class NativeConsumer
         return Finish(completion, AsyncOperation.Subscribe, cancellationToken);
     }
 
-    private Task RunMockPartitions(
-        IReadOnlyCollection<TopicPartition> partitions,
-        string paramName,
+    // The records the core discards lose their entries in the completion's settle, where the native outcome is
+    // known, so a cancelled call, which ends in OperationCanceledException whatever the core did, still drops them.
+    private Task RunMockPartitions<TKey, TValue>(
+        (string Topic, int Partition)[] snapshot,
         NativeMockPartitionsCb call,
-        AsyncOperation operation)
+        AsyncOperation operation,
+        MockRecordSlots<TKey, TValue> slots,
+        HashSet<(string Topic, int Partition)>? lost,
+        CancellationToken cancellationToken)
     {
-        (string Topic, int Partition)[] snapshot = SnapshotPartitions(partitions, paramName: paramName);
+        MockRecordSlots<TKey, TValue>.InCore[] inCore = Array.Empty<MockRecordSlots<TKey, TValue>.InCore>();
         return Finish(
-            Submit(CancellationToken.None, s_void, (arguments, opaque) =>
-            {
-                bool added = false;
-                try
+            Submit(
+                cancellationToken,
+                s_void,
+                (arguments, opaque) =>
                 {
-                    call(
-                        _handle.DangerousAddRefClass(ref added),
-                        arguments.TopicPartitionList(snapshot),
-                        ConsumerCompletion.Void,
-                        opaque);
-                }
-                finally
-                {
-                    if (added)
+                    IntPtr list = arguments.TopicPartitionList(snapshot);
+                    inCore = slots.SnapshotInCore();
+                    bool added = false;
+                    try
                     {
-                        _handle.DangerousRelease();
+                        call(_handle.DangerousAddRefClass(ref added), list, ConsumerCompletion.Void, opaque);
                     }
-                }
-            },
-            refusesOtherThreads: true),
+                    finally
+                    {
+                        if (added)
+                        {
+                            _handle.DangerousRelease();
+                        }
+                    }
+                },
+                error => DiscardIfTheCoreDid(error, slots, inCore, lost),
+                refusesOtherThreads: true),
             operation,
-            CancellationToken.None);
+            cancellationToken);
     }
 
     internal Task UnsubscribeWithCallback(CancellationToken cancellationToken = default)
@@ -313,7 +337,7 @@ internal sealed partial class NativeConsumer
         IReadOnlyCollection<TopicPartition> partitions,
         CancellationToken cancellationToken = default) =>
         RunPartitions(
-            CheckInAUse(() => SnapshotPartitions(partitions, nullTopicIsUnassigned: true)),
+            CheckInAUse(() => SnapshotPausePartitions(partitions)),
             NativeMethods.ConsumerPauseCb,
             AsyncOperation.Pause,
             cancellationToken,
@@ -323,7 +347,7 @@ internal sealed partial class NativeConsumer
         IReadOnlyCollection<TopicPartition> partitions,
         CancellationToken cancellationToken = default) =>
         RunPartitions(
-            CheckInAUse(() => SnapshotPartitions(partitions, nullTopicIsUnassigned: true)),
+            CheckInAUse(() => SnapshotPausePartitions(partitions)),
             NativeMethods.ConsumerResumeCb,
             AsyncOperation.Resume,
             cancellationToken,
@@ -351,7 +375,7 @@ internal sealed partial class NativeConsumer
 
     internal Task SeekWithCallback(TopicPartition partition, long offset, CancellationToken cancellationToken = default)
     {
-        CheckSeekArguments(partition.Topic(), partition.Partition(), offset);
+        CheckSeekArguments(partition, offset);
         if (RoutesToTheHandle)
         {
             return RouteAsync(cancellationToken, handle => handle.Seek(partition.Topic(), partition.Partition(), offset));
@@ -374,7 +398,7 @@ internal sealed partial class NativeConsumer
         OffsetAndMetadata offsetAndMetadata,
         CancellationToken cancellationToken = default)
     {
-        CheckSeekArguments(partition.Topic(), partition.Partition(), offsetAndMetadata);
+        CheckSeekArguments(partition, offsetAndMetadata);
         if (RoutesToTheHandle)
         {
             return RouteAsync(
@@ -397,8 +421,10 @@ internal sealed partial class NativeConsumer
 
     internal Task<long?> CurrentLagWithCallback(TopicPartition partition, CancellationToken cancellationToken = default)
     {
-        if (CheckInAUse(() => LagOfANullTopic(partition.Topic(), partition.Partition()), UseKind.UnownedOnMock))
+        if (CheckInAUse(() => LagOfAnUnknownPartition(partition), UseKind.UnownedOnMock))
         {
+            // The mock's 0 needs no native call, but the token is checked as Submit and RouteAsync check it.
+            cancellationToken.ThrowIfCancellationRequested();
             return Task.FromResult<long?>(0);
         }
 
@@ -476,8 +502,12 @@ internal sealed partial class NativeConsumer
         IAsyncOffsetCommitCallback callback,
         CancellationToken cancellationToken = default)
     {
-        OffsetsSnapshot snapshot = SnapshotCommitOffsetsWhenOpen(offsets);
-        CheckInAUse(() => RequireCallback(callback));
+        OffsetsSnapshot? search = TrySnapshotCommitOffsetsWhenOpen(offsets);
+        OffsetsSnapshot snapshot = CheckInAUse(() =>
+        {
+            RequireCallback(callback);
+            return CommitOffsetsError(search) is { } error ? throw error : search.GetValueOrDefault();
+        });
 
         if (RoutesToTheHandle)
         {
@@ -544,10 +574,8 @@ internal sealed partial class NativeConsumer
 
     internal Task<ConsumerRecords<TKey, TValue>> PollWithCallback<TKey, TValue>(
         TimeSpan timeout,
-        IDeserializer<TKey> keyDeserializer,
-        IDeserializerWithHeaders<TKey>? keyWithHeaders,
-        IDeserializer<TValue> valueDeserializer,
-        IDeserializerWithHeaders<TValue>? valueWithHeaders,
+        AsyncDeserializerCall<TKey> key,
+        AsyncDeserializerCall<TValue> value,
         CancellationToken cancellationToken = default)
     {
         long timeoutMs = TimerTimeoutMs(timeout);
@@ -557,8 +585,24 @@ internal sealed partial class NativeConsumer
             s_records,
             (_, opaque) => NativeMethods.ConsumerPollCb(_handle, timeoutMs, ConsumerCompletion.Pointer, opaque),
             atPoll: true);
-        return CompletePoll(
-            completion, keyDeserializer, keyWithHeaders, valueDeserializer, valueWithHeaders, cancellationToken);
+        return CompletePoll(completion, key, value, slots: null, cancellationToken);
+    }
+
+    // The asynchronous mock consumer's poll: the batch's key and value slots hold ids, resolved through `slots` as
+    // the synchronous mock's PollResolved does, with nothing awaited per record.
+    internal Task<ConsumerRecords<TKey, TValue>> PollWithCallback<TKey, TValue>(
+        TimeSpan timeout,
+        MockRecordSlots<TKey, TValue> slots,
+        CancellationToken cancellationToken = default)
+    {
+        long timeoutMs = TimerTimeoutMs(timeout);
+        RefuseInsideACallback();
+        ConsumerCompletion<IntPtr> completion = Submit(
+            cancellationToken,
+            s_records,
+            (_, opaque) => NativeMethods.ConsumerPollCb(_handle, timeoutMs, ConsumerCompletion.Pointer, opaque),
+            atPoll: true);
+        return CompletePoll<TKey, TValue>(completion, key: null, value: null, slots, cancellationToken);
     }
 
     internal Task<long> PositionWithCallback(TopicPartition partition, CancellationToken cancellationToken = default)
@@ -598,7 +642,11 @@ internal sealed partial class NativeConsumer
         IReadOnlyDictionary<TopicPartition, long> timestampsToSearch,
         CancellationToken cancellationToken = default)
     {
-        TimestampsSnapshot snapshot = CheckInAUse(() => SnapshotTimestamps(timestampsToSearch));
+        if (CheckInAUse(() => SnapshotSearch(timestampsToSearch)) is not TimestampsSnapshot snapshot)
+        {
+            return Task.FromException<IReadOnlyDictionary<TopicPartition, OffsetAndTimestamp?>>(NotImplementedOnMock());
+        }
+
         return RoutesToTheHandle
             ? RouteAsync(cancellationToken, handle => handle.OffsetsForTimes(snapshot, timeoutMs: null))
             : SubmitOffsetsForTimes(snapshot, timeoutMs: null, cancellationToken);
@@ -609,8 +657,13 @@ internal sealed partial class NativeConsumer
         TimeSpan timeout,
         CancellationToken cancellationToken = default)
     {
-        (TimestampsSnapshot snapshot, long timeoutMs) =
-            CheckInAUse(() => (SnapshotTimestamps(timestampsToSearch), TimeoutMs(timeout)));
+        (TimestampsSnapshot? search, long timeoutMs) =
+            CheckInAUse(() => (SnapshotSearch(timestampsToSearch), TimeoutMs(timeout)));
+        if (search is not TimestampsSnapshot snapshot)
+        {
+            return Task.FromException<IReadOnlyDictionary<TopicPartition, OffsetAndTimestamp?>>(NotImplementedOnMock());
+        }
+
         return RoutesToTheHandle
             ? RouteAsync(cancellationToken, handle => handle.OffsetsForTimes(snapshot, timeoutMs))
             : SubmitOffsetsForTimes(snapshot, timeoutMs, cancellationToken);
@@ -666,8 +719,7 @@ internal sealed partial class NativeConsumer
         TimeSpan timeout,
         CancellationToken cancellationToken = default)
     {
-        OffsetsSnapshot snapshot = SnapshotCommitOffsetsWhenOpen(offsets);
-        long timeoutMs = CommitTimeoutMs(timeout);
+        (OffsetsSnapshot snapshot, long timeoutMs) = CommitArguments(offsets, timeout);
         return RoutesToTheHandle
             ? RouteAsync(cancellationToken, handle => handle.CommitSync(snapshot, timeoutMs))
             : SubmitCommitOffsets(snapshot, timeoutMs, cancellationToken);
@@ -845,8 +897,13 @@ internal sealed partial class NativeConsumer
         bool beginning,
         CancellationToken cancellationToken)
     {
-        ((string Topic, int Partition)[] snapshot, long? timeoutMs) =
-            CheckInAUse(() => (SnapshotPartitions(partitions), OptionalTimeoutMs(timeout)));
+        ((string Topic, int Partition)[]? snapshot, long? timeoutMs) =
+            CheckInAUse(() => (SnapshotOffsetPartitions(partitions), OptionalTimeoutMs(timeout)));
+        if (snapshot is null)
+        {
+            return Task.FromException<IReadOnlyDictionary<TopicPartition, long>>(NoOffsetOnMock(beginning));
+        }
+
         if (RoutesToTheHandle)
         {
             return RouteAsync(cancellationToken, handle => beginning
@@ -1326,10 +1383,10 @@ internal sealed partial class NativeConsumer
 
                     return result;
                 }
-                catch (Exception exception)
+                catch (Exception)
                 {
                     bool ending = cancellationToken.IsCancellationRequested;
-                    bool woken = exception is KafkaException { Code: WakeupCode };
+                    bool woken = completion.ErrorCode == WakeupCode;
                     if (!wakeable || !OwnWakeOutcome(completion.OwnWakeMark, woken, ending))
                     {
                         if (ending)
@@ -1370,16 +1427,24 @@ internal sealed partial class NativeConsumer
     // The records are deserialized after the poll's use has ended, so a deserializer may dispose the consumer, and
     // the seeks back take one use of their own. Once the token has fired the poll ends canceled whatever it returned,
     // so its records are dropped and every partition is sought back to its first record, as a failed deserialization
-    // seeks back to the first record not returned.
+    // seeks back to the first record not returned. Two built-in deserializers copy the batch out as a synchronous
+    // consumer does, with nothing awaited per record; any other pair is awaited one record at a time.
+    // A mock's poll passes `slots` and no deserializer calls: its records are resolved, not deserialized, and
+    // before the poll's use ends, so a close or a dispose from another thread clears `slots` only after this batch
+    // has left it. Resolving runs no user code. A mock batch is never dropped: the C mock removes the records it
+    // delivers, as Java's MockConsumer.poll does, so a dropped batch could not be delivered again after a seek back.
+    // Cancellation is cooperative, and a poll that already has its records completes with them; it ends canceled
+    // only when the token ended it before the C mock delivered any record.
     private async Task<ConsumerRecords<TKey, TValue>> CompletePoll<TKey, TValue>(
         ConsumerCompletion<IntPtr> completion,
-        IDeserializer<TKey> keyDeserializer,
-        IDeserializerWithHeaders<TKey>? keyWithHeaders,
-        IDeserializer<TValue> valueDeserializer,
-        IDeserializerWithHeaders<TValue>? valueWithHeaders,
+        AsyncDeserializerCall<TKey>? key,
+        AsyncDeserializerCall<TValue>? value,
+        MockRecordSlots<TKey, TValue>? slots,
         CancellationToken cancellationToken)
     {
         IntPtr records;
+        ConsumerRecords<TKey, TValue>? copied = null;
+        ExceptionDispatchInfo? resolveFailure = null;
         try
         {
             try
@@ -1398,32 +1463,72 @@ internal sealed partial class NativeConsumer
             }
 
             HoldRecords();
+            if (slots is not null)
+            {
+                try
+                {
+                    copied = ConsumerRecordsMarshal.CopyOut(records, slots);
+                }
+                catch (Exception exception)
+                {
+                    // Thrown once the records are released below.
+                    resolveFailure = ExceptionDispatchInfo.Capture(exception);
+                }
+            }
         }
         finally
         {
             ExitUse(completion.UseOwner);
         }
 
-        ConsumerRecords<TKey, TValue>? copied = null;
         RecordDeserializationException? error = null;
         IReadOnlyList<KeyValuePair<TopicPartition, long>> rewind = Array.Empty<KeyValuePair<TopicPartition, long>>();
         IReadOnlyList<KeyValuePair<TopicPartition, long>>? dropped = null;
+        SafeConsumerRecordsHandle? batch = null;
+        AsyncCopyOut<TKey, TValue>? awaited = null;
         try
         {
-            if (!cancellationToken.IsCancellationRequested)
+            if (!cancellationToken.IsCancellationRequested && slots is null)
             {
-                copied = ConsumerRecordsMarshal.CopyOut(
-                    records, keyDeserializer, keyWithHeaders, valueDeserializer, valueWithHeaders, out error, out rewind);
+                if (key!.Inner is null || value!.Inner is null)
+                {
+                    awaited = new AsyncCopyOut<TKey, TValue>();
+                    await ConsumerRecordsMarshal.CopyOutAsync(records, key, value!, awaited, cancellationToken)
+                        .ConfigureAwait(false);
+                    copied = awaited.Records;
+                    error = awaited.Error;
+                    rewind = awaited.Rewind;
+                }
+                else if (key.InnerWithMemory is null && value.InnerWithMemory is null)
+                {
+                    copied = ConsumerRecordsMarshal.CopyOut(
+                        records, key.Inner, key.InnerWithHeaders, value.Inner, value.InnerWithHeaders, out error,
+                        out rewind);
+                }
+                else
+                {
+                    copied = ConsumerRecordsMarshal.CopyOut(
+                        records, key.Inner, key.InnerWithHeaders, key.InnerWithMemory, value.Inner,
+                        value.InnerWithHeaders, value.InnerWithMemory, ref batch, out error, out rewind);
+                }
             }
 
-            if (cancellationToken.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested && slots is null)
             {
                 dropped = ConsumerRecordsMarshal.FirstPositions(records);
             }
         }
         finally
         {
-            DestroyRecords(records);
+            await ReleaseRecordsAsync(records, batch ?? awaited?.Batch).ConfigureAwait(false);
+        }
+
+        resolveFailure?.Throw();
+
+        // A mock poll the token ended with no record delivered: nothing is lost by ending it canceled.
+        if (slots is not null && cancellationToken.IsCancellationRequested && copied!.Count() == 0)
+        {
+            throw new OperationCanceledException(cancellationToken);
         }
 
         if (dropped is not null)
@@ -1546,7 +1651,7 @@ internal sealed partial class NativeConsumer
             }
             finally
             {
-                ReleaseTheGateThenDisposeTheDeserializers(destroyedBefore);
+                await ReleaseTheGateThenDisposeTheDeserializersAsync(destroyedBefore).ConfigureAwait(false);
             }
         }
         finally
@@ -1597,7 +1702,7 @@ internal sealed partial class NativeConsumer
         }
         finally
         {
-            ReleaseTheGateThenDisposeTheDeserializers(destroyedBefore);
+            await ReleaseTheGateThenDisposeTheDeserializersAsync(destroyedBefore).ConfigureAwait(false);
         }
     }
 

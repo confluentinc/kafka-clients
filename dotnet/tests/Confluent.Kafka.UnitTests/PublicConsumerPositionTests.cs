@@ -38,7 +38,7 @@ public sealed class PublicConsumerPositionTests
     private static async Task<AsyncMockConsumer<byte[], byte[]>> ReadyForPosition(
         long seekOffset, string topic = Topic, int partition = Partition)
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         await TestTimeout.Run(
             () => consumer.Assign(new[] { new TopicPartition(topic, partition) }), s_deadline);
         await TestTimeout.Run(() => consumer.Seek(new TopicPartition(topic, partition), seekOffset), s_deadline);
@@ -129,7 +129,7 @@ public sealed class PublicConsumerPositionTests
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyForPosition(seekOffset: 0);
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
-        IllegalArgumentException ex = Assert.Throws<IllegalArgumentException>(() => { _ = consumer.Position(default); });
+        IllegalArgumentException ex = Assert.Throws<IllegalArgumentException>(() => { _ = consumer.Position(new TopicPartition(null!, 0)); });
         Assert.Equal("You can only check the position for partitions assigned to this consumer.", ex.Message);
     }
 

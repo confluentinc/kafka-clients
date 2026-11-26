@@ -21,6 +21,7 @@ using System.Threading.Tasks;
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Errors;
 using Confluent.Kafka.Common.Header;
+using Confluent.Kafka.Common.Header.Internals;
 using Confluent.Kafka.Common.Serialization;
 using Confluent.Kafka.Consumer;
 using Confluent.Kafka.Internal;
@@ -35,10 +36,10 @@ namespace Confluent.Kafka.UnitTests;
 /// Java's headers overloads of <c>Serializer</c> and <c>Deserializer</c>: the extension methods run the object's
 /// headers form, or the form without headers; the real producers call the key's, then the value's serializer's headers
 /// form with the record's own headers, which they make read-only after it, and the mock producers call each with a new,
-/// empty headers object, as Java's <c>MockProducer</c> does; the two mock consumers call the key's and the value's
-/// deserializer's headers form with the headers the record then carries, and that a
+/// empty headers object, as Java's <c>MockProducer</c> does; the real consumers, built over the C mock, call the key's
+/// and the value's deserializer's headers form with the headers the record then carries, and that a
 /// <see cref="RecordDeserializationException"/> carries; a serializer or deserializer without the headers form gets the
-/// call without headers. The real consumers need a broker: <c>SerdeHeadersBrokerTests</c>.
+/// call without headers. The mock consumers call no deserializer. A broker run is in <c>SerdeHeadersBrokerTests</c>.
 /// </summary>
 public sealed class SerdeHeadersTests
 {
@@ -60,7 +61,7 @@ public sealed class SerdeHeadersTests
     public void SerializerExtensions_Serialize_CallsTheHeadersForm_OfASerializerWithHeaders()
     {
         HeaderAddingSerializer serializer = new HeaderAddingSerializer();
-        Headers headers = new Headers();
+        RecordHeaders headers = new RecordHeaders();
 
         ReadOnlyMemory<byte>? bytes = ((ISerializer<string>)serializer).Serialize(Topic, headers, "v");
 
@@ -74,7 +75,7 @@ public sealed class SerdeHeadersTests
     public void SerializerExtensions_Serialize_RunsJavasDefault_ForASerializerWithoutTheHeadersForm()
     {
         PlainSerializer serializer = new PlainSerializer();
-        Headers headers = new Headers(new[] { new Header("h", Bytes("1")) });
+        RecordHeaders headers = new RecordHeaders(new[] { new RecordHeader("h", Bytes("1")) });
 
         ReadOnlyMemory<byte>? bytes = serializer.Serialize(Topic, headers, "v");
 
@@ -87,7 +88,7 @@ public sealed class SerdeHeadersTests
     public void SerializerExtensions_Serialize_NullSerializer_ThrowsArgumentNullException()
     {
         ArgumentNullException e = Assert.Throws<ArgumentNullException>(
-            () => SerializerExtensions.Serialize<string>(null!, Topic, new Headers(), "v"));
+            () => SerializerExtensions.Serialize<string>(null!, Topic, new RecordHeaders(), "v"));
 
         Assert.Equal("serializer", e.ParamName);
     }
@@ -96,7 +97,7 @@ public sealed class SerdeHeadersTests
     public void DeserializerExtensions_Deserialize_CallsTheHeadersForm_OfADeserializerWithHeaders()
     {
         HeaderReadingDeserializer deserializer = new HeaderReadingDeserializer();
-        Headers headers = new Headers(new[] { new Header(SchemaId, Bytes("7")) });
+        RecordHeaders headers = new RecordHeaders(new[] { new RecordHeader(SchemaId, Bytes("7")) });
 
         string? value = ((IDeserializer<string>)deserializer).Deserialize(Topic, headers, Bytes("v"));
 
@@ -110,7 +111,7 @@ public sealed class SerdeHeadersTests
     {
         PlainDeserializer deserializer = new PlainDeserializer();
 
-        string? value = deserializer.Deserialize(Topic, new Headers(new[] { new Header(SchemaId, Bytes("7")) }), Bytes("v"));
+        string? value = deserializer.Deserialize(Topic, new RecordHeaders(new[] { new RecordHeader(SchemaId, Bytes("7")) }), Bytes("v"));
 
         Assert.Equal("v", value);
         Assert.Equal(new[] { (Topic, "v") }, deserializer.Calls);
@@ -120,7 +121,7 @@ public sealed class SerdeHeadersTests
     public void DeserializerExtensions_Deserialize_NullDeserializer_ThrowsArgumentNullException()
     {
         ArgumentNullException e = Assert.Throws<ArgumentNullException>(
-            () => DeserializerExtensions.Deserialize<string>(null!, Topic, new Headers(), Bytes("v")));
+            () => DeserializerExtensions.Deserialize<string>(null!, Topic, new RecordHeaders(), Bytes("v")));
 
         Assert.Equal("deserializer", e.ParamName);
     }
@@ -130,7 +131,7 @@ public sealed class SerdeHeadersTests
     {
         PlainSerializer key = new PlainSerializer();
         HeaderAddingSerializer value = new HeaderAddingSerializer();
-        KafkaProducer<string, string> producer = new KafkaProducer<string, string>(Unreachable(), key, value);
+        KafkaProducer<string, string> producer = KafkaProducer<string, string>.Create(Unreachable(), key, value);
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
         ProducerRecord<string, string> record = Record();
 
@@ -146,7 +147,7 @@ public sealed class SerdeHeadersTests
     {
         PlainSerializer key = new PlainSerializer();
         HeaderAddingSerializer value = new HeaderAddingSerializer();
-        AsyncKafkaProducer<string, string> producer = new AsyncKafkaProducer<string, string>(Unreachable(), key, value);
+        AsyncKafkaProducer<string, string> producer = await AsyncKafkaProducer<string, string>.Create(Unreachable(), key.AsAsync(), value.AsAsync());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<string, string> record = Record();
 
@@ -165,7 +166,7 @@ public sealed class SerdeHeadersTests
     {
         HeaderAddingSerializer key = new HeaderAddingSerializer(KeyId);
         HeaderAddingSerializer value = new HeaderAddingSerializer();
-        KafkaProducer<string, string> producer = new KafkaProducer<string, string>(Unreachable(), key, value);
+        KafkaProducer<string, string> producer = KafkaProducer<string, string>.Create(Unreachable(), key, value);
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
         ProducerRecord<string, string> record = Record();
 
@@ -181,7 +182,7 @@ public sealed class SerdeHeadersTests
     {
         HeaderAddingSerializer key = new HeaderAddingSerializer(KeyId);
         HeaderAddingSerializer value = new HeaderAddingSerializer();
-        AsyncKafkaProducer<string, string> producer = new AsyncKafkaProducer<string, string>(Unreachable(), key, value);
+        AsyncKafkaProducer<string, string> producer = await AsyncKafkaProducer<string, string>.Create(Unreachable(), key.AsAsync(), value.AsAsync());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<string, string> record = Record();
 
@@ -215,7 +216,7 @@ public sealed class SerdeHeadersTests
     {
         PlainSerializer key = new PlainSerializer();
         HeaderAddingSerializer value = new HeaderAddingSerializer();
-        AsyncMockProducer<string, string> producer = new AsyncMockProducer<string, string>(key, value);
+        AsyncMockProducer<string, string> producer = new AsyncMockProducer<string, string>(key.AsAsync(), value.AsAsync());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<string, string> record = Record();
 
@@ -244,7 +245,7 @@ public sealed class SerdeHeadersTests
     {
         HeaderAddingSerializer key = new HeaderAddingSerializer(KeyId);
         HeaderAddingSerializer value = new HeaderAddingSerializer();
-        AsyncMockProducer<string, string> producer = new AsyncMockProducer<string, string>(key, value);
+        AsyncMockProducer<string, string> producer = new AsyncMockProducer<string, string>(key.AsAsync(), value.AsAsync());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<string, string> record = Record();
 
@@ -254,12 +255,12 @@ public sealed class SerdeHeadersTests
     }
 
     [Fact]
-    public void MockConsumer_CallsTheHeadersForm_WithTheHeadersTheRecordCarries()
+    public void KafkaConsumer_CallsTheHeadersForm_WithTheHeadersTheRecordCarries()
     {
         PlainDeserializer key = new PlainDeserializer();
         HeaderReadingDeserializer value = new HeaderReadingDeserializer();
         using RecordBlocks blocks = new RecordBlocks();
-        MockConsumer<string, string> consumer = new MockConsumer<string, string>(key, value);
+        KafkaConsumer<string, string> consumer = DecodingConsumers.Create<string, string>(key, value);
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TestTimeout.Run(() => consumer.Assign(new[] { s_partition }), s_deadline);
         TestTimeout.Run(() => consumer.Seek(s_partition, 0), s_deadline);
@@ -271,12 +272,12 @@ public sealed class SerdeHeadersTests
     }
 
     [Fact]
-    public async Task AsyncMockConsumer_CallsTheHeadersForm_WithTheHeadersTheRecordCarries()
+    public async Task AsyncKafkaConsumer_CallsTheHeadersForm_WithTheHeadersTheRecordCarries()
     {
         PlainDeserializer key = new PlainDeserializer();
         HeaderReadingDeserializer value = new HeaderReadingDeserializer();
         await using RecordBlocks blocks = new RecordBlocks();
-        AsyncMockConsumer<string, string> consumer = new AsyncMockConsumer<string, string>(key, value);
+        AsyncKafkaConsumer<string, string> consumer = DecodingConsumers.CreateAsync<string, string>(key.AsAsync(), value.AsAsync());
         await using IAsyncDisposable consumerDisposal = TestTimeout.AsyncDisposal(consumer);
         await TestTimeout.Run(() => consumer.Assign(new[] { s_partition }), s_deadline);
         await TestTimeout.Run(() => consumer.Seek(s_partition, 0), s_deadline);
@@ -288,12 +289,12 @@ public sealed class SerdeHeadersTests
     }
 
     [Fact]
-    public void MockConsumer_CallsTheKeysHeadersForm_WithTheHeadersTheRecordCarries()
+    public void KafkaConsumer_CallsTheKeysHeadersForm_WithTheHeadersTheRecordCarries()
     {
         HeaderReadingDeserializer key = new HeaderReadingDeserializer();
         HeaderReadingDeserializer value = new HeaderReadingDeserializer();
         using RecordBlocks blocks = new RecordBlocks();
-        MockConsumer<string, string> consumer = new MockConsumer<string, string>(key, value);
+        KafkaConsumer<string, string> consumer = DecodingConsumers.Create<string, string>(key, value);
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TestTimeout.Run(() => consumer.Assign(new[] { s_partition }), s_deadline);
         TestTimeout.Run(() => consumer.Seek(s_partition, 0), s_deadline);
@@ -305,12 +306,12 @@ public sealed class SerdeHeadersTests
     }
 
     [Fact]
-    public async Task AsyncMockConsumer_CallsTheKeysHeadersForm_WithTheHeadersTheRecordCarries()
+    public async Task AsyncKafkaConsumer_CallsTheKeysHeadersForm_WithTheHeadersTheRecordCarries()
     {
         HeaderReadingDeserializer key = new HeaderReadingDeserializer();
         HeaderReadingDeserializer value = new HeaderReadingDeserializer();
         await using RecordBlocks blocks = new RecordBlocks();
-        AsyncMockConsumer<string, string> consumer = new AsyncMockConsumer<string, string>(key, value);
+        AsyncKafkaConsumer<string, string> consumer = DecodingConsumers.CreateAsync<string, string>(key.AsAsync(), value.AsAsync());
         await using IAsyncDisposable consumerDisposal = TestTimeout.AsyncDisposal(consumer);
         await TestTimeout.Run(() => consumer.Assign(new[] { s_partition }), s_deadline);
         await TestTimeout.Run(() => consumer.Seek(s_partition, 0), s_deadline);
@@ -322,11 +323,11 @@ public sealed class SerdeHeadersTests
     }
 
     [Fact]
-    public void MockConsumer_AHeadersFormThatThrows_GivesTheExceptionTheHeadersItWasGiven()
+    public void KafkaConsumer_AHeadersFormThatThrows_GivesTheExceptionTheHeadersItWasGiven()
     {
         HeaderReadingDeserializer value = new HeaderReadingDeserializer(fail: true);
         using RecordBlocks blocks = new RecordBlocks();
-        MockConsumer<string, string> consumer = new MockConsumer<string, string>(new PlainDeserializer(), value);
+        KafkaConsumer<string, string> consumer = DecodingConsumers.Create<string, string>(new PlainDeserializer(), value);
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TestTimeout.Run(() => consumer.Assign(new[] { s_partition }), s_deadline);
         TestTimeout.Run(() => consumer.Seek(s_partition, 0), s_deadline);
@@ -338,11 +339,11 @@ public sealed class SerdeHeadersTests
     }
 
     [Fact]
-    public async Task AsyncMockConsumer_AHeadersFormThatThrows_GivesTheExceptionTheHeadersItWasGiven()
+    public async Task AsyncKafkaConsumer_AHeadersFormThatThrows_GivesTheExceptionTheHeadersItWasGiven()
     {
         HeaderReadingDeserializer value = new HeaderReadingDeserializer(fail: true);
         await using RecordBlocks blocks = new RecordBlocks();
-        AsyncMockConsumer<string, string> consumer = new AsyncMockConsumer<string, string>(new PlainDeserializer(), value);
+        AsyncKafkaConsumer<string, string> consumer = DecodingConsumers.CreateAsync<string, string>(new PlainDeserializer().AsAsync(), value.AsAsync());
         await using IAsyncDisposable consumerDisposal = TestTimeout.AsyncDisposal(consumer);
         await TestTimeout.Run(() => consumer.Assign(new[] { s_partition }), s_deadline);
         await TestTimeout.Run(() => consumer.Seek(s_partition, 0), s_deadline);
@@ -386,14 +387,14 @@ public sealed class SerdeHeadersTests
         Assert.Equal(new[] { false }, value.ReadOnlyWhenCalled);
         Assert.Equal(0, value.ShortCalls);
         Assert.Equal(new[] { "h" }, HeaderKeys(record.Headers()));
-        Assert.False(record.Headers().IsReadOnly);
+        Assert.False(((RecordHeaders)record.Headers()).IsReadOnly());
     }
 
     private static void AssertBothSerializedWithNewHeaders(
         ProducerRecord<string, string> record, HeaderAddingSerializer key, HeaderAddingSerializer value)
     {
-        Headers keyHeaders = Assert.Single(key.Seen);
-        Headers valueHeaders = Assert.Single(value.Seen);
+        IHeaders keyHeaders = Assert.Single(key.Seen);
+        IHeaders valueHeaders = Assert.Single(value.Seen);
         Assert.NotSame(record.Headers(), keyHeaders);
         Assert.NotSame(record.Headers(), valueHeaders);
         Assert.NotSame(keyHeaders, valueHeaders);
@@ -402,12 +403,12 @@ public sealed class SerdeHeadersTests
         Assert.Equal(0, key.ShortCalls);
         Assert.Equal(0, value.ShortCalls);
         Assert.Equal(new[] { "h" }, HeaderKeys(record.Headers()));
-        Assert.False(record.Headers().IsReadOnly);
+        Assert.False(((RecordHeaders)record.Headers()).IsReadOnly());
     }
 
-    private static void AssertReadOnly(Headers headers)
+    private static void AssertReadOnly(IHeaders headers)
     {
-        Assert.True(headers.IsReadOnly);
+        Assert.True(((RecordHeaders)headers).IsReadOnly());
         IllegalStateException closed = Assert.Throws<IllegalStateException>(() => headers.Add("after", Bytes("x")));
         Assert.Equal(Closed, closed.Message);
     }
@@ -436,7 +437,7 @@ public sealed class SerdeHeadersTests
     private static void AssertTheFailureCarriesTheHeaders(RecordDeserializationException e, HeaderReadingDeserializer value)
     {
         Assert.Equal(RecordDeserializationException.DeserializationExceptionOrigin.VALUE, e.Origin());
-        Headers seen = Assert.Single(value.Seen);
+        IHeaders seen = Assert.Single(value.Seen);
         Assert.Same(seen, e.Headers());
         Assert.Equal(Bytes("7"), seen.LastHeader(SchemaId)?.Value());
         Assert.Equal("bad v", e.InnerException?.Message);
@@ -452,7 +453,7 @@ public sealed class SerdeHeadersTests
             .GetValue(consumer)!;
 
     private static ProducerRecord<string, string> Record() =>
-        new ProducerRecord<string, string>(Topic, value: "value", key: "key", headers: new[] { new Header("h", Bytes("1")) }, partition: null);
+        new ProducerRecord<string, string>(Topic, value: "value", key: "key", headers: new[] { new RecordHeader("h", Bytes("1")) }, partition: null);
 
     private static Dictionary<string, object?> Unreachable() =>
         new Dictionary<string, object?>
@@ -463,7 +464,7 @@ public sealed class SerdeHeadersTests
 
     private static byte[] Bytes(string value) => Encoding.UTF8.GetBytes(value);
 
-    private static string[] HeaderKeys(Headers headers) => Array.ConvertAll(headers.ToArray(), header => header.Key());
+    private static string[] HeaderKeys(IHeaders headers) => Array.ConvertAll(headers.ToArray(), header => header.Key());
 
     private static string? Text(ReadOnlyMemory<byte>? bytes) =>
         bytes is ReadOnlyMemory<byte> memory ? Encoding.UTF8.GetString(memory.ToArray()) : null;
@@ -490,7 +491,7 @@ public sealed class SerdeHeadersTests
 
         internal HeaderAddingSerializer(string header = SchemaId) => _header = header;
 
-        internal List<Headers> Seen { get; } = new List<Headers>();
+        internal List<IHeaders> Seen { get; } = new List<IHeaders>();
 
         internal List<string[]> KeysWhenCalled { get; } = new List<string[]>();
 
@@ -504,11 +505,11 @@ public sealed class SerdeHeadersTests
             return data is null ? (ReadOnlyMemory<byte>?)null : Bytes(data);
         }
 
-        public ReadOnlyMemory<byte>? Serialize(string topic, Headers headers, string? data)
+        public ReadOnlyMemory<byte>? Serialize(string topic, IHeaders headers, string? data)
         {
             Seen.Add(headers);
             KeysWhenCalled.Add(HeaderKeys(headers));
-            ReadOnlyWhenCalled.Add(headers.IsReadOnly);
+            ReadOnlyWhenCalled.Add(((RecordHeaders)headers).IsReadOnly());
             headers.Add(_header, Bytes("1"));
             return data is null ? (ReadOnlyMemory<byte>?)null : Bytes(data);
         }
@@ -537,7 +538,7 @@ public sealed class SerdeHeadersTests
 
         internal HeaderReadingDeserializer(bool fail = false) => _fail = fail;
 
-        internal List<Headers> Seen { get; } = new List<Headers>();
+        internal List<IHeaders> Seen { get; } = new List<IHeaders>();
 
         internal int ShortCalls { get; private set; }
 
@@ -547,7 +548,7 @@ public sealed class SerdeHeadersTests
             return Encoding.UTF8.GetString(data.ToArray());
         }
 
-        public string? Deserialize(string topic, Headers headers, ReadOnlySpan<byte> data)
+        public string? Deserialize(string topic, IHeaders headers, ReadOnlySpan<byte> data)
         {
             Seen.Add(headers);
             string text = Encoding.UTF8.GetString(data.ToArray());

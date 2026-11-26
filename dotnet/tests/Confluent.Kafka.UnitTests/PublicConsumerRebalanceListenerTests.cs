@@ -47,10 +47,10 @@ public sealed class PublicConsumerRebalanceListenerTests
     private static readonly TimeSpan s_notYetWindow = TimeSpan.FromMilliseconds(500);
 
     private static MockConsumer<byte[], byte[]> NewMock() =>
-        new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        new MockConsumer<byte[], byte[]>("latest");
 
     private static AsyncMockConsumer<byte[], byte[]> NewAsyncMock() =>
-        new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        new AsyncMockConsumer<byte[], byte[]>("latest");
 
     [Fact]
     public void OnPartitionsLost_OnAPlainListener_RunsRevoked_JavasDefault()
@@ -270,12 +270,12 @@ public sealed class PublicConsumerRebalanceListenerTests
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         consumer.Subscribe(new[] { Topic });
         consumer.Rebalance(new[] { tp0, tp1 });
-        consumer.UpdateBeginningOffset(Topic, 0, 0);
-        consumer.UpdateBeginningOffset(Topic, 1, 0);
+        consumer.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 0 });
+        consumer.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 1)] = 0 });
         consumer.Seek(tp0, 0);
         consumer.Seek(tp1, 0);
-        consumer.AddRecord(Topic, 0, 0, null, null);
-        consumer.AddRecord(Topic, 1, 0, null, null);
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, 0, 0, null, null));
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, 1, 0, null, null));
 
         consumer.LosePartitions(new[] { tp0 });
 
@@ -445,7 +445,7 @@ public sealed class PublicConsumerRebalanceListenerTests
     public void SyncMock_AListener_CallsBackIntoTheMock()
     {
         TopicPartition tp0 = new TopicPartition(Topic, 0);
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer(), "earliest");
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("earliest");
         try
         {
             List<string> seen = new List<string>();
@@ -488,7 +488,7 @@ public sealed class PublicConsumerRebalanceListenerTests
     public void SyncMock_ACommitInsideOnPartitionsRevoked_Succeeds()
     {
         TopicPartition tp0 = new TopicPartition(Topic, 0);
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer(), "earliest");
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("earliest");
         try
         {
             consumer.Subscribe(new[] { Topic }, new DelegateListener(revoked: _ => consumer.Commit(Offsets(tp0, 7))));
@@ -641,7 +641,7 @@ public sealed class PublicConsumerRebalanceListenerTests
     {
         TopicPartition tp0 = new TopicPartition(Topic, 0);
         AsyncMockConsumer<byte[], byte[]> consumer =
-            new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer(), "earliest");
+            new AsyncMockConsumer<byte[], byte[]>("earliest");
         try
         {
             await TestTimeout.Run(
@@ -673,7 +673,7 @@ public sealed class PublicConsumerRebalanceListenerTests
         TopicPartition tp0 = new TopicPartition(Topic, 0);
         TopicPartition tp1 = new TopicPartition(Topic, 1);
         AsyncMockConsumer<byte[], byte[]> consumer =
-            new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer(), "earliest");
+            new AsyncMockConsumer<byte[], byte[]>("earliest");
         try
         {
             List<TopicPartition[]> lost = new List<TopicPartition[]>();
@@ -756,6 +756,90 @@ public sealed class PublicConsumerRebalanceListenerTests
         Assert.Equal(
             "Attempt to dynamically assign partitions while manual assignment in use",
             exception.Message);
+    }
+
+    [Fact]
+    public async Task AsyncMock_Rebalance_WithACanceledToken_ThrowsAndRebalancesNothing()
+    {
+        AsyncMockConsumer<byte[], byte[]> consumer = NewAsyncMock();
+        await using IAsyncDisposable consumerDisposal = TestTimeout.AsyncDisposal(consumer);
+        AsyncRecordingListener listener = new AsyncRecordingListener();
+        await TestTimeout.Run(() => consumer.Subscribe(new[] { Topic }, listener), s_deadline);
+        using CancellationTokenSource cancel = new CancellationTokenSource();
+        cancel.Cancel();
+
+        OperationCanceledException exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => consumer.Rebalance(new[] { new TopicPartition(Topic, 0) }, cancel.Token));
+
+        Assert.Equal(cancel.Token, exception.CancellationToken);
+        Assert.Empty(consumer.Assignment());
+        Assert.Empty(listener.Assigned);
+    }
+
+    [Fact]
+    public async Task AsyncMock_Rebalance_CanceledWhileItsListenerRuns_EndsCanceledOnceTheRebalanceHasEnded()
+    {
+        TopicPartition tp0 = new TopicPartition(Topic, 0);
+        TaskCompletionSource<bool> release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim entered = new ManualResetEventSlim(false);
+        AsyncMockConsumer<byte[], byte[]> consumer = NewAsyncMock();
+        await using IAsyncDisposable consumerDisposal = TestTimeout.AsyncDisposal(consumer);
+        await TestTimeout.Run(() => consumer.Subscribe(new[] { Topic }, new PendingAsyncListener(entered, release.Task)), s_deadline);
+        using CancellationTokenSource cancel = new CancellationTokenSource();
+
+        Task rebalance = consumer.Rebalance(new[] { tp0 }, cancel.Token);
+        Assert.True(entered.Wait(s_deadline), "the listener callback never fired");
+        cancel.Cancel();
+        await Task.WhenAny(rebalance, Task.Delay(s_notYetWindow));
+        Assert.False(rebalance.IsCompleted, "Rebalance ended while its listener's Task was still pending.");
+        release.SetResult(true);
+
+        OperationCanceledException exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => TestTimeout.Run(() => rebalance, s_deadline));
+        Assert.Equal(cancel.Token, exception.CancellationToken);
+        Assert.Equal(new[] { tp0 }, consumer.Assignment().ToArray());
+    }
+
+    [Fact]
+    public async Task AsyncMock_LosePartitions_WithACanceledToken_ThrowsAndLosesNothing()
+    {
+        TopicPartition tp0 = new TopicPartition(Topic, 0);
+        AsyncMockConsumer<byte[], byte[]> consumer = NewAsyncMock();
+        await using IAsyncDisposable consumerDisposal = TestTimeout.AsyncDisposal(consumer);
+        AsyncRecordingListener listener = new AsyncRecordingListener();
+        await TestTimeout.Run(() => consumer.Subscribe(new[] { Topic }, listener), s_deadline);
+        await TestTimeout.Run(() => consumer.Rebalance(new[] { tp0 }), s_deadline);
+        using CancellationTokenSource cancel = new CancellationTokenSource();
+        cancel.Cancel();
+
+        OperationCanceledException exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => consumer.LosePartitions(new[] { tp0 }, cancel.Token));
+
+        Assert.Equal(cancel.Token, exception.CancellationToken);
+        Assert.Equal(new[] { tp0 }, consumer.Assignment().ToArray());
+        Assert.Empty(listener.Lost);
+    }
+
+    [Fact]
+    public async Task AsyncMock_LosePartitions_CanceledByItsListener_EndsCanceledWithThePartitionsLost()
+    {
+        TopicPartition tp0 = new TopicPartition(Topic, 0);
+        using CancellationTokenSource cancel = new CancellationTokenSource();
+        AsyncMockConsumer<byte[], byte[]> consumer = NewAsyncMock();
+        await using IAsyncDisposable consumerDisposal = TestTimeout.AsyncDisposal(consumer);
+        AsyncDelegateListener listener = new AsyncDelegateListener(lost: _ =>
+        {
+            cancel.Cancel();
+            return Task.CompletedTask;
+        });
+        await TestTimeout.Run(() => consumer.Subscribe(new[] { Topic }, listener), s_deadline);
+        await TestTimeout.Run(() => consumer.Rebalance(new[] { tp0 }), s_deadline);
+
+        OperationCanceledException exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => TestTimeout.Run(() => consumer.LosePartitions(new[] { tp0 }, cancel.Token), s_deadline));
+
+        Assert.Equal(cancel.Token, exception.CancellationToken);
+        Assert.Empty(consumer.Assignment());
     }
 
     [Theory]

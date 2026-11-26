@@ -53,7 +53,7 @@ internal sealed partial class NativeAdminClient
 
     private static readonly Func<IntPtr, FeatureMetadata?> s_copyOutFeatureMetadata = FeatureMetadataMarshal.CopyOut;
 
-    internal (KafkaFutureImpl<FeatureMetadata?> FeatureMetadata, SafeAdminResultHandle Result) DescribeFeatures(
+    internal (IKafkaFutureImpl<FeatureMetadata?> FeatureMetadata, SafeAdminResultHandle Result) DescribeFeatures(
         DescribeFeaturesOptions? options)
     {
         EnterUse();
@@ -73,7 +73,7 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal (IReadOnlyDictionary<string, KafkaFutureImpl<object?>> Values, SafeAdminResultHandle Result) UpdateFeatures(
+    internal (IReadOnlyDictionary<string, IKafkaFutureImpl<object?>> Values, SafeAdminResultHandle Result) UpdateFeatures(
         IReadOnlyDictionary<string, FeatureUpdate> featureUpdates, UpdateFeaturesOptions? options)
     {
         EnterUse();
@@ -95,7 +95,7 @@ internal sealed partial class NativeAdminClient
                     throw new IllegalArgumentException("Provided feature can not be empty.");
                 }
 
-                AdminStrings.Validate(entry.Key, nameof(featureUpdates));
+                NativeStrings.Validate(entry.Key, NativeStrings.InvalidAdminStringMessage, nameof(featureUpdates));
                 if (entry.Value is null)
                 {
                     throw new ArgumentNullException(nameof(featureUpdates), "featureUpdates must not contain null");

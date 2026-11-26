@@ -26,20 +26,24 @@ using Xunit;
 namespace Confluent.Kafka.UnitTests;
 
 /// <summary>
-/// The eight clients that take a serializer or deserializer refuse, when they are built, one with a public method they
-/// would never call: a headers form without the interface that makes them call it, or, on the four that dispose their
-/// serdes, a <c>Close()</c> without <see cref="IDisposable"/>. Nothing is disposed on that refusal. A serde that
-/// implements the interface, or <see cref="IDisposable"/>, is taken.
+/// The clients that take a synchronous serializer or deserializer refuse, when they are built, one with a public
+/// method they would never call: a headers form, or a deserializer's memory form, without the interface that makes
+/// them call it, or, on those that dispose their serdes, a <c>Close()</c> without <see cref="IDisposable"/>. Nothing
+/// is disposed on that refusal. A serde that implements the interface, or <see cref="IDisposable"/>, is taken.
 /// </summary>
 public sealed class SerdeGuardTests
 {
     private const string Prefix = "Confluent.Kafka.UnitTests.SerdeGuardTests+";
 
-    private const string StraySerializerMessage = Prefix + "StraySerializer declares Serialize(string, Headers, string) "
+    private const string StraySerializerMessage = Prefix + "StraySerializer declares Serialize(string, IHeaders, string) "
         + "but does not implement ISerializerWithHeaders<string>, so the producer would never call it.";
 
-    private const string StrayDeserializerMessage = Prefix + "StrayDeserializer declares Deserialize(string, Headers, "
+    private const string StrayDeserializerMessage = Prefix + "StrayDeserializer declares Deserialize(string, IHeaders, "
         + "ReadOnlySpan<byte>) but does not implement IDeserializerWithHeaders<string>, so the consumer would never call it.";
+
+    private const string StrayMemoryDeserializerMessage = Prefix + "StrayMemoryDeserializer declares "
+        + "Deserialize(string, IHeaders, ReadOnlyMemory<byte>) but does not implement "
+        + "IDeserializerWithReadOnlyMemory<string>, so the consumer would never call it.";
 
     private const string ClosingSerializerMessage = Prefix + "ClosingSerializer declares Close() but does not implement "
         + "IDisposable, so the producer would never call it.";
@@ -47,21 +51,19 @@ public sealed class SerdeGuardTests
     private const string ClosingDeserializerMessage = Prefix + "ClosingDeserializer declares Close() but does not "
         + "implement IDisposable, so the consumer would never call it.";
 
-    private static readonly string[] s_producers = { "KafkaProducer", "AsyncKafkaProducer", "MockProducer", "AsyncMockProducer" };
+    private static readonly string[] s_producers = { "KafkaProducer", "MockProducer" };
 
-    private static readonly string[] s_consumers = { "KafkaConsumer", "AsyncKafkaConsumer", "MockConsumer", "AsyncMockConsumer" };
+    private static readonly string[] s_consumers = { "KafkaConsumer" };
 
     public static TheoryData<string, bool> Producers => Cases(s_producers);
 
     public static TheoryData<string, bool> Consumers => Cases(s_consumers);
 
-    public static TheoryData<string, bool> RealProducers => Cases(new[] { "KafkaProducer", "AsyncKafkaProducer" });
+    public static TheoryData<string, bool> RealProducers => Cases(new[] { "KafkaProducer" });
 
-    public static TheoryData<string, bool> RealConsumers => Cases(new[] { "KafkaConsumer", "AsyncKafkaConsumer" });
+    public static TheoryData<string, bool> RealConsumers => Cases(new[] { "KafkaConsumer" });
 
-    public static TheoryData<string> MockProducers => new TheoryData<string> { "MockProducer", "AsyncMockProducer" };
-
-    public static TheoryData<string> MockConsumers => new TheoryData<string> { "MockConsumer", "AsyncMockConsumer" };
+    public static TheoryData<string> MockProducers => new TheoryData<string> { "MockProducer" };
 
     [Theory]
     [MemberData(nameof(Producers))]
@@ -88,6 +90,28 @@ public sealed class SerdeGuardTests
         Assert.Equal(StrayDeserializerMessage, e.Message);
         Assert.Equal(0, other.Disposals);
     }
+
+    [Theory]
+    [MemberData(nameof(Consumers))]
+    public void AConsumer_RefusesADeserializerWithAMemoryFormItWouldNeverCall_DisposingNothing(string consumer, bool asKey)
+    {
+        DisposableDeserializer other = new DisposableDeserializer();
+
+        IllegalArgumentException e = Assert.Throws<IllegalArgumentException>(
+            () => Consumer(
+                consumer, asKey ? new StrayMemoryDeserializer() : other, asKey ? other : new StrayMemoryDeserializer()));
+
+        Assert.Equal(StrayMemoryDeserializerMessage, e.Message);
+        Assert.Equal(0, other.Disposals);
+    }
+
+    [Theory]
+    [MemberData(nameof(Consumers))]
+    public async Task AConsumer_TakesADeserializerWithTheMemoryInterface(string consumer, bool asKey) =>
+        await DisposeBounded(Consumer(
+            consumer,
+            asKey ? new MemoryDeserializer() : new HeadersDeserializer(),
+            asKey ? new HeadersDeserializer() : new MemoryDeserializer()));
 
     [Theory]
     [MemberData(nameof(RealProducers))]
@@ -121,11 +145,6 @@ public sealed class SerdeGuardTests
         await DisposeBounded(Producer(producer, new ClosingSerializer(), new ClosingSerializer()));
 
     [Theory]
-    [MemberData(nameof(MockConsumers))]
-    public async Task AMockConsumer_TakesADeserializerWithAClose_SinceItDisposesNothing(string consumer) =>
-        await DisposeBounded(Consumer(consumer, new ClosingDeserializer(), new ClosingDeserializer()));
-
-    [Theory]
     [MemberData(nameof(Producers))]
     public async Task AProducer_TakesASerializerWithTheHeadersInterface_AndOneWithACloseThatIsDisposable(string producer, bool asKey)
     {
@@ -156,7 +175,7 @@ public sealed class SerdeGuardTests
             () => new MockProducer<int?, string>(new StrayIntSerializer(), new HeadersSerializer()));
 
         Assert.Equal(
-            Prefix + "StrayIntSerializer declares Serialize(string, Headers, int?) but does not implement "
+            Prefix + "StrayIntSerializer declares Serialize(string, IHeaders, int?) but does not implement "
                 + "ISerializerWithHeaders<int?>, so the producer would never call it.",
             e.Message);
     }
@@ -184,19 +203,13 @@ public sealed class SerdeGuardTests
 
     private static object Producer(string producer, ISerializer<string> key, ISerializer<string> value) => producer switch
     {
-        "KafkaProducer" => new KafkaProducer<string, string>(ProducerConfigs(), key, value),
-        "AsyncKafkaProducer" => new AsyncKafkaProducer<string, string>(ProducerConfigs(), key, value),
-        "MockProducer" => new MockProducer<string, string>(key, value),
-        _ => new AsyncMockProducer<string, string>(key, value),
+        "KafkaProducer" => KafkaProducer<string, string>.Create(ProducerConfigs(), key, value),
+        _ => new MockProducer<string, string>(key, value),
     };
 
-    private static object Consumer(string consumer, IDeserializer<string> key, IDeserializer<string> value) => consumer switch
-    {
-        "KafkaConsumer" => new KafkaConsumer<string, string>(ConsumerConfigs(), key, value),
-        "AsyncKafkaConsumer" => new AsyncKafkaConsumer<string, string>(ConsumerConfigs(), key, value),
-        "MockConsumer" => new MockConsumer<string, string>(key, value),
-        _ => new AsyncMockConsumer<string, string>(key, value),
-    };
+    // The mock consumers take no deserializer (Java's MockConsumer(String)), so only the real consumer is here.
+    private static object Consumer(string consumer, IDeserializer<string> key, IDeserializer<string> value) =>
+        KafkaConsumer<string, string>.Create(ConsumerConfigs(), key, value);
 
     private static Task DisposeBounded(object client) =>
         client is IAsyncDisposable async ? TestTimeout.DisposeAsync(async) : Task.Run(() => TestTimeout.Dispose((IDisposable)client));
@@ -225,7 +238,7 @@ public sealed class SerdeGuardTests
     {
         public ReadOnlyMemory<byte>? Serialize(string topic, string? data) => Bytes(data);
 
-        public ReadOnlyMemory<byte>? Serialize(string topic, Headers headers, string? data) => Bytes(data);
+        public ReadOnlyMemory<byte>? Serialize(string topic, IHeaders headers, string? data) => Bytes(data);
     }
 
     /// <summary>A serializer of a nullable value type with a public headers form but not the interface.</summary>
@@ -233,7 +246,7 @@ public sealed class SerdeGuardTests
     {
         public ReadOnlyMemory<byte>? Serialize(string topic, int? data) => null;
 
-        public ReadOnlyMemory<byte>? Serialize(string topic, Headers headers, int? data) => null;
+        public ReadOnlyMemory<byte>? Serialize(string topic, IHeaders headers, int? data) => null;
     }
 
     /// <summary>A string serializer whose headers-like method takes another type of data, so it is no headers form.</summary>
@@ -241,7 +254,7 @@ public sealed class SerdeGuardTests
     {
         public ReadOnlyMemory<byte>? Serialize(string topic, string? data) => Bytes(data);
 
-        public ReadOnlyMemory<byte>? Serialize(string topic, Headers headers, object? data) => null;
+        public ReadOnlyMemory<byte>? Serialize(string topic, IHeaders headers, object? data) => null;
     }
 
     /// <summary>A serializer with Java's public close but not IDisposable.</summary>
@@ -259,7 +272,7 @@ public sealed class SerdeGuardTests
     {
         public ReadOnlyMemory<byte>? Serialize(string topic, string? data) => Bytes(data);
 
-        public ReadOnlyMemory<byte>? Serialize(string topic, Headers headers, string? data) => Bytes(data);
+        public ReadOnlyMemory<byte>? Serialize(string topic, IHeaders headers, string? data) => Bytes(data);
     }
 
     /// <summary>A serializer with a public close that is also IDisposable, counting its disposals.</summary>
@@ -281,7 +294,7 @@ public sealed class SerdeGuardTests
     {
         public string? Deserialize(string topic, ReadOnlySpan<byte> data) => null;
 
-        public string? Deserialize(string topic, Headers headers, ReadOnlySpan<byte> data) => null;
+        public string? Deserialize(string topic, IHeaders headers, ReadOnlySpan<byte> data) => null;
     }
 
     /// <summary>A deserializer with Java's public close but not IDisposable.</summary>
@@ -299,7 +312,23 @@ public sealed class SerdeGuardTests
     {
         public string? Deserialize(string topic, ReadOnlySpan<byte> data) => null;
 
-        public string? Deserialize(string topic, Headers headers, ReadOnlySpan<byte> data) => null;
+        public string? Deserialize(string topic, IHeaders headers, ReadOnlySpan<byte> data) => null;
+    }
+
+    /// <summary>A deserializer with a public memory form but not the interface that makes a consumer call it.</summary>
+    private sealed class StrayMemoryDeserializer : IDeserializer<string>
+    {
+        public string? Deserialize(string topic, ReadOnlySpan<byte> data) => null;
+
+        public string? Deserialize(string topic, IHeaders headers, ReadOnlyMemory<byte> data) => null;
+    }
+
+    /// <summary>A deserializer that implements the memory interface.</summary>
+    private sealed class MemoryDeserializer : IDeserializerWithReadOnlyMemory<string>
+    {
+        public string? Deserialize(string topic, ReadOnlySpan<byte> data) => null;
+
+        public string? Deserialize(string topic, IHeaders headers, ReadOnlyMemory<byte> data) => null;
     }
 
     /// <summary>A deserializer with a public close that is also IDisposable, counting its disposals.</summary>

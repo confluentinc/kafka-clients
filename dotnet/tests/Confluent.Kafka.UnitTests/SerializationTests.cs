@@ -22,6 +22,7 @@ using System.Threading.Tasks;
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Errors;
 using Confluent.Kafka.Common.Header;
+using Confluent.Kafka.Common.Header.Internals;
 using Confluent.Kafka.Common.Serialization;
 using Confluent.Kafka.Consumer;
 using Confluent.Kafka.Internal;
@@ -114,7 +115,7 @@ public sealed class SerializationTests
     }
 
     [Fact(Skip = "Java's deserializer half passes null data, which a ReadOnlySpan<byte> cannot express; a consumer never "
-        + "calls a deserializer for a null key or value, and reads it as null (the MockConsumer tests below)")]
+        + "calls a deserializer for a null key or value, and reads it as null (the consumer tests below, over the C mock)")]
     public void SerializationTest_allSerdesShouldSupportNull_TheDeserializerHalf()
     {
     }
@@ -159,7 +160,7 @@ public sealed class SerializationTests
         AssertNewSerde<float?, Serdes.FloatSerde, FloatSerializer, FloatDeserializer>(Serdes.SerdeFrom<float?>);
         AssertNewSerde<double?, Serdes.DoubleSerde, DoubleSerializer, DoubleDeserializer>(Serdes.SerdeFrom<double?>);
         AssertNewSerde<byte[], Serdes.ByteArraySerde, ByteArraySerializer, ByteArrayDeserializer>(Serdes.SerdeFrom<byte[]>);
-        AssertNewSerde<ReadOnlyMemory<byte>?, Serdes.ByteBufferSerde, ByteBufferSerializer, ByteBufferDeserializer>(
+        AssertNewSerde<ReadOnlyMemory<byte>?, Serdes.ReadOnlyMemorySerde, ReadOnlyMemorySerializer, ReadOnlyMemoryDeserializer>(
             Serdes.SerdeFrom<ReadOnlyMemory<byte>?>);
         AssertNewSerde<Guid?, Serdes.UUIDSerde, UUIDSerializer, UUIDDeserializer>(Serdes.SerdeFrom<Guid?>);
         AssertNewSerde<bool?, Serdes.BooleanSerde, BooleanSerializer, BooleanDeserializer>(Serdes.SerdeFrom<bool?>);
@@ -438,11 +439,11 @@ public sealed class SerializationTests
 
         byte[] heap = new byte[serializedBytes.Length << 1];
         serializedBytes.CopyTo(heap, 0);
-        Assert.Equal(data, deserializer.Deserialize(Topic, new Headers(), heap.AsSpan(0, serializedBytes.Length)));
+        Assert.Equal(data, deserializer.Deserialize(Topic, new RecordHeaders(), heap.AsSpan(0, serializedBytes.Length)));
 
         using NativeMemoryManager direct = new NativeMemoryManager(serializedBytes.Length << 2);
         serializedBytes.CopyTo(direct.GetSpan());
-        Assert.Equal(data, deserializer.Deserialize(Topic, new Headers(), direct.GetSpan().Slice(0, serializedBytes.Length)));
+        Assert.Equal(data, deserializer.Deserialize(Topic, new RecordHeaders(), direct.GetSpan().Slice(0, serializedBytes.Length)));
     }
 
     [Fact]
@@ -494,8 +495,8 @@ public sealed class SerializationTests
         AssertNewSerde<short?, Serdes.ShortSerde, ShortSerializer, ShortDeserializer>(Serdes.Short);
         AssertNewSerde<float?, Serdes.FloatSerde, FloatSerializer, FloatDeserializer>(Serdes.Float);
         AssertNewSerde<double?, Serdes.DoubleSerde, DoubleSerializer, DoubleDeserializer>(Serdes.Double);
-        AssertNewSerde<ReadOnlyMemory<byte>?, Serdes.ByteBufferSerde, ByteBufferSerializer, ByteBufferDeserializer>(
-            Serdes.ByteBuffer);
+        AssertNewSerde<ReadOnlyMemory<byte>?, Serdes.ReadOnlyMemorySerde, ReadOnlyMemorySerializer, ReadOnlyMemoryDeserializer>(
+            Serdes.ReadOnlyMemory);
         AssertNewSerde<Guid?, Serdes.UUIDSerde, UUIDSerializer, UUIDDeserializer>(Serdes.UUID);
         AssertNewSerde<bool?, Serdes.BooleanSerde, BooleanSerializer, BooleanDeserializer>(Serdes.Boolean);
         AssertNewSerde<object?, Serdes.VoidSerde, VoidSerializer, VoidDeserializer>(Serdes.Void);
@@ -572,7 +573,7 @@ public sealed class SerializationTests
     public async Task AsyncMockProducer_AKeylessRecordOfALongSerde_SendsANullKey()
     {
         AsyncMockProducer<long?, string> producer =
-            new AsyncMockProducer<long?, string>(Serdes.Long().Serializer(), Serdes.String().Serializer());
+            new AsyncMockProducer<long?, string>(new AsyncLongSerializer(), new AsyncStringSerializer());
         try
         {
             await (await producer.Send(new ProducerRecord<long?, string>(Topic, value: "keyless"))).Get();
@@ -587,11 +588,11 @@ public sealed class SerializationTests
     }
 
     [Fact]
-    public void MockProducer_AByteBufferSerde_SendsANullKeyForNullOnly()
+    public void MockProducer_AReadOnlyMemorySerde_SendsANullKeyForNullOnly()
     {
         byte[] larger = Encoding.UTF8.GetBytes("--my string");
         using MockProducer<ReadOnlyMemory<byte>?, string> producer = new MockProducer<ReadOnlyMemory<byte>?, string>(
-            Serdes.ByteBuffer().Serializer(), Serdes.String().Serializer());
+            Serdes.ReadOnlyMemory().Serializer(), Serdes.String().Serializer());
 
         producer.Send(new ProducerRecord<ReadOnlyMemory<byte>?, string>(Topic, value: "null key")).Get();
         producer.Send(new ProducerRecord<ReadOnlyMemory<byte>?, string>(Topic, value: "empty key", key: ReadOnlyMemory<byte>.Empty)).Get();
@@ -602,12 +603,12 @@ public sealed class SerializationTests
     }
 
     [Fact]
-    public void MockConsumer_AByteBufferSerde_ReadsCopiedBytes_AndNullOnlyForAnAbsentKeyOrValue()
+    public void KafkaConsumer_AReadOnlyMemorySerde_ReadsTheBatchsOwnBytes_AndNullOnlyForAnAbsentKeyOrValue()
     {
         byte[] value = Encoding.UTF8.GetBytes("my string");
-        MockConsumer<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>?> consumer =
-            new MockConsumer<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>?>(
-                Serdes.ByteBuffer().Deserializer(), Serdes.ByteBuffer().Deserializer());
+        KafkaConsumer<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>?> consumer =
+            DecodingConsumers.Create<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>?>(
+                Serdes.ReadOnlyMemory().Deserializer(), Serdes.ReadOnlyMemory().Deserializer());
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         consumer.Assign(new[] { new TopicPartition(Topic, Partition) });
         consumer.Seek(new TopicPartition(Topic, Partition), 0L);
@@ -623,18 +624,17 @@ public sealed class SerializationTests
         Assert.False(polled[0].Key().HasValue);
         ReadOnlyMemory<byte> read = polled[0].Value()!.Value;
         Assert.Equal(value, read.ToArray());
-        Assert.True(MemoryMarshal.TryGetArray(read, out ArraySegment<byte> segment));
-        Assert.NotSame(value, segment.Array);
+        Assert.False(MemoryMarshal.TryGetArray(read, out _));
         Assert.True(polled[1].Key().HasValue);
         Assert.Equal(0, polled[1].Key()!.Value.Length);
         Assert.False(polled[1].Value().HasValue);
     }
 
     [Fact]
-    public void MockConsumer_ATombstoneOfALongSerde_ReadsANullValue()
+    public void KafkaConsumer_ATombstoneOfALongSerde_ReadsANullValue()
     {
-        MockConsumer<string, long?> consumer =
-            new MockConsumer<string, long?>(Serdes.String().Deserializer(), Serdes.Long().Deserializer());
+        KafkaConsumer<string, long?> consumer =
+            DecodingConsumers.Create<string, long?>(Serdes.String().Deserializer(), Serdes.Long().Deserializer());
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         consumer.Assign(new[] { new TopicPartition(Topic, Partition) });
         consumer.Seek(new TopicPartition(Topic, Partition), 0L);
@@ -648,10 +648,10 @@ public sealed class SerializationTests
     }
 
     [Fact]
-    public async Task AsyncMockConsumer_ATombstoneOfALongSerde_ReadsANullValue()
+    public async Task AsyncKafkaConsumer_ATombstoneOfALongSerde_ReadsANullValue()
     {
-        AsyncMockConsumer<string, long?> consumer =
-            new AsyncMockConsumer<string, long?>(Serdes.String().Deserializer(), Serdes.Long().Deserializer());
+        AsyncKafkaConsumer<string, long?> consumer =
+            DecodingConsumers.CreateAsync<string, long?>(new AsyncStringDeserializer(), new AsyncLongDeserializer());
         try
         {
             await TestTimeout.Run(() => consumer.Assign(new[] { new TopicPartition(Topic, Partition) }), s_deadline);
@@ -671,10 +671,10 @@ public sealed class SerializationTests
     }
 
     [Fact]
-    public void MockConsumer_AValueForAVoidDeserializer_ThrowsRecordDeserializationException()
+    public void KafkaConsumer_AValueForAVoidDeserializer_ThrowsRecordDeserializationException()
     {
-        MockConsumer<string, object?> consumer =
-            new MockConsumer<string, object?>(Serdes.String().Deserializer(), Serdes.Void().Deserializer());
+        KafkaConsumer<string, object?> consumer =
+            DecodingConsumers.Create<string, object?>(Serdes.String().Deserializer(), Serdes.Void().Deserializer());
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         consumer.Assign(new[] { new TopicPartition(Topic, Partition) });
         consumer.Seek(new TopicPartition(Topic, Partition), 0L);
@@ -691,10 +691,10 @@ public sealed class SerializationTests
     }
 
     [Fact]
-    public async Task AsyncMockConsumer_AValueForAVoidDeserializer_ThrowsRecordDeserializationException()
+    public async Task AsyncKafkaConsumer_AValueForAVoidDeserializer_ThrowsRecordDeserializationException()
     {
-        AsyncMockConsumer<string, object?> consumer =
-            new AsyncMockConsumer<string, object?>(Serdes.String().Deserializer(), Serdes.Void().Deserializer());
+        AsyncKafkaConsumer<string, object?> consumer =
+            DecodingConsumers.CreateAsync<string, object?>(new AsyncStringDeserializer(), new AsyncVoidDeserializer());
         try
         {
             await TestTimeout.Run(() => consumer.Assign(new[] { new TopicPartition(Topic, Partition) }), s_deadline);
@@ -723,7 +723,7 @@ public sealed class SerializationTests
         DisposableDeserializer deserializer = new DisposableDeserializer(new List<string>());
         ISerde<string> serde = Serdes.SerdeFrom(serializer, deserializer);
 
-        KafkaProducer<string, string> producer = new KafkaProducer<string, string>(
+        KafkaProducer<string, string> producer = KafkaProducer<string, string>.Create(
             new Dictionary<string, object?> { ["bootstrap.servers"] = "localhost:1" },
             Serdes.String().Serializer(),
             serde.Serializer());
@@ -732,7 +732,7 @@ public sealed class SerializationTests
         Assert.Equal(1, serializer.Disposals);
         Assert.Equal(0, deserializer.Disposals);
 
-        KafkaConsumer<string, string> consumer = new KafkaConsumer<string, string>(
+        KafkaConsumer<string, string> consumer = KafkaConsumer<string, string>.Create(
             new Dictionary<string, object?>
             {
                 ["bootstrap.servers"] = "localhost:1",
@@ -793,9 +793,9 @@ public sealed class SerializationTests
                 "Should get the original " + name + " after serialization and deserialization");
 
             T? withHeaders = value is byte[] array
-                ? serde.Deserializer().Deserialize(Topic, new Headers(), array)
+                ? serde.Deserializer().Deserialize(Topic, new RecordHeaders(), array)
                 : serialized is ReadOnlyMemory<byte> headersBytes
-                    ? serde.Deserializer().Deserialize(Topic, new Headers(), headersBytes.Span)
+                    ? serde.Deserializer().Deserialize(Topic, new RecordHeaders(), headersBytes.Span)
                     : default;
             Assert.True(
                 equal is null ? Equals(value, withHeaders) : equal(value, withHeaders),

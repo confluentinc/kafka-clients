@@ -38,8 +38,10 @@ namespace Confluent.Kafka.Consumer;
 /// </para>
 /// <para>
 /// Rebalance listeners and commit callbacks run on the consumer's drain thread,
-/// <c>confluent-kafka-consumer-pump</c>; listeners run only while <c>Poll</c>, <c>Unsubscribe</c> or
-/// <c>Close</c> runs. What a callback may call on its own consumer is in
+/// <c>confluent-kafka-consumer-pump</c>. On <see cref="AsyncKafkaConsumer{TKey, TValue}"/> listeners run only while
+/// <c>Poll</c>, <c>Unsubscribe</c>, a <c>Subscribe</c> or <c>Assign</c> given an empty collection, which
+/// unsubscribes, or <c>Close</c> runs; on <see cref="AsyncMockConsumer{TKey, TValue}"/> only while
+/// <c>Rebalance</c> or <c>LosePartitions</c> runs, as in Java's mock. What a callback may call on its own consumer is in
 /// <see cref="IConsumerRebalanceListener"/>. Inside a callback a call routed to the consumer's own handle runs to its
 /// end before its <see cref="Task"/> is returned: its cancellation token is checked only before it starts, and no
 /// <c>wakeup()</c> is sent.
@@ -50,13 +52,21 @@ namespace Confluent.Kafka.Consumer;
 /// interrupts, a cancel sends <c>wakeup()</c> so that the operation ends sooner; on the others it sends none.
 /// Either way, once the token has fired the <see cref="Task"/> ends with
 /// <see cref="OperationCanceledException"/> when the operation has ended. A token already cancelled at the
-/// call throws <see cref="OperationCanceledException"/> before anything is sent.
+/// call throws <see cref="OperationCanceledException"/> before anything is sent. One exception:
+/// <see cref="AsyncMockConsumer{TKey, TValue}"/>'s <c>Poll</c> returns a batch its mock already delivered instead of
+/// ending cancelled, as Java's mock has delivered it.
 /// </para>
 /// <para>
 /// <see cref="IAsyncDisposable.DisposeAsync"/> closes and then frees the consumer;
-/// <see cref="IDisposable.Dispose"/> is its blocking form. Both swallow a close error and are idempotent.
-/// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> disposes the deserializers it was given when it closes, as its
-/// constructor says; an <see cref="AsyncMockConsumer{TKey, TValue}"/> does not.
+/// <see cref="IDisposable.Dispose"/> is its blocking form, so <c>await using</c> or <c>DisposeAsync</c> is the
+/// form to prefer. Both swallow a close error and are idempotent.
+/// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> disposes its deserializers, given or built from its
+/// configuration, when it closes, through <see cref="IAsyncDisposable"/> only, as its <c>Create</c> says; an
+/// <see cref="AsyncMockConsumer{TKey, TValue}"/> holds none.
+/// </para>
+/// <para>
+/// Java's <c>clientInstanceId(Duration)</c>, <c>registerMetricForSubscription(KafkaMetric)</c> and
+/// <c>unregisterMetricFromSubscription(KafkaMetric)</c> are not offered: the native core has no entry point for them yet.
 /// </para>
 /// </remarks>
 /// <typeparam name="TKey">The deserialized key type.</typeparam>
@@ -67,12 +77,16 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// Polls for records (Java <c>poll(Duration)</c>). An empty poll returns an empty
     /// <see cref="ConsumerRecords{TKey, TValue}"/>, not <see langword="null"/>. The <see cref="Task"/> faults with
     /// a <see cref="KafkaException"/> on failure, or with a <see cref="RecordDeserializationException"/> as
-    /// <see cref="IConsumer{TKey, TValue}.Poll(TimeSpan)"/> throws one.
+    /// <see cref="IConsumer{TKey, TValue}.Poll(TimeSpan)"/> throws one. A deserializer that is not a built-in class
+    /// is awaited for each record, the key before the value.
     /// </summary>
     /// <param name="timeout">The maximum time to wait (must be non-negative).</param>
     /// <param name="cancellationToken">
     /// Cancels the wait: <c>wakeup()</c> is sent, and the <see cref="Task"/> ends with
-    /// <see cref="OperationCanceledException"/> once the operation has ended.
+    /// <see cref="OperationCanceledException"/> once the operation has ended. An awaited deserializer is given the
+    /// token; when it fires while a batch is deserialized, the consumer seeks back to the batch's first records, so
+    /// the next poll returns them. <see cref="AsyncMockConsumer{TKey, TValue}"/> instead returns a batch its mock
+    /// already delivered, as Java's mock has delivered it.
     /// </param>
     /// <returns>The records polled, as an owned <see cref="ConsumerRecords{TKey, TValue}"/>.</returns>
     /// <exception cref="IllegalArgumentException"><paramref name="timeout"/> is negative.</exception>
@@ -90,12 +104,15 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="IllegalArgumentException">
     /// On an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, <paramref name="topics"/> is null or holds a null or
     /// empty topic, with Java's message.
+    /// When a topic holds a NUL, empty means Java's <c>isBlank</c>: no character above U+0020, a NUL included.
     /// </exception>
     /// <exception cref="ArgumentNullException">
     /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, <paramref name="topics"/> is null.
     /// </exception>
     /// <exception cref="ArgumentException">
     /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, a topic name is null.
+    /// A topic in <paramref name="topics"/> contains a NUL character, which the native client cannot receive unchanged,
+    /// and, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, no topic is empty.
     /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="ConcurrentModificationException">
@@ -134,6 +151,7 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="IllegalArgumentException">
     /// <paramref name="callback"/> is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>,
     /// <paramref name="topics"/> is null or holds a null or empty topic, with Java's message.
+    /// When a topic holds a NUL, empty means Java's <c>isBlank</c>: no character above U+0020, a NUL included.
     /// Also, checked right after the null check, when <paramref name="callback"/> declares a public
     /// <c>void OnPartitionsLost(IReadOnlyCollection&lt;TopicPartition&gt;)</c>, which the consumer would never call,
     /// but does not implement <see cref="IConsumerRebalanceListenerWithPartitionsLost"/>.
@@ -143,6 +161,8 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </exception>
     /// <exception cref="ArgumentException">
     /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, a topic name is null.
+    /// A topic in <paramref name="topics"/> contains a NUL character, which the native client cannot receive unchanged,
+    /// and, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, no topic is empty.
     /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="ConcurrentModificationException">
@@ -172,6 +192,7 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="IllegalArgumentException">
     /// <paramref name="callback"/> is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>,
     /// <paramref name="topics"/> is null or holds a null or empty topic, with Java's message.
+    /// When a topic holds a NUL, empty means Java's <c>isBlank</c>: no character above U+0020, a NUL included.
     /// Also, checked right after the null check, when <paramref name="callback"/> declares a public
     /// <c>Task OnPartitionsLost(IReadOnlyCollection&lt;TopicPartition&gt;)</c>, which the consumer would never call,
     /// but does not implement <see cref="IAsyncConsumerRebalanceListenerWithPartitionsLost"/>.
@@ -181,6 +202,8 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </exception>
     /// <exception cref="ArgumentException">
     /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, a topic name is null.
+    /// A topic in <paramref name="topics"/> contains a NUL character, which the native client cannot receive unchanged,
+    /// and, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, no topic is empty.
     /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="ConcurrentModificationException">
@@ -381,14 +404,17 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
     /// <exception cref="IllegalArgumentException">
-    /// On an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, <paramref name="partitions"/> is null or holds a
-    /// partition with a null or empty topic, with Java's message.
+    /// On an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, <paramref name="partitions"/> is null or holds a null
+    /// partition or a partition with a null or empty topic, with Java's message.
+    /// When a topic holds a NUL, empty means Java's <c>isBlank</c>: no character above U+0020, a NUL included.
     /// </exception>
     /// <exception cref="ArgumentNullException">
     /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, <paramref name="partitions"/> is null.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, an element topic is null.
+    /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, an element or an element topic is null.
+    /// The topic of a partition in <paramref name="partitions"/> contains a NUL character, which the native client
+    /// cannot receive unchanged, and, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, no topic is empty.
     /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
@@ -405,7 +431,11 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or an element or its topic is null (Java's answer for a partition that is not
+    /// assigned).
+    /// A partition whose topic holds a NUL is never assigned.
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -424,7 +454,11 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or an element or its topic is null (Java's answer for a partition that is not
+    /// assigned).
+    /// A partition whose topic holds a NUL is never assigned.
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -449,8 +483,13 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="ArgumentNullException">
     /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, <paramref name="partitions"/> is null.
     /// </exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null.
+    /// </exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or an element is null or its topic holds a NUL, which is never assigned (Java's answer
+    /// for a partition that is not assigned).
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -475,8 +514,13 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="ArgumentNullException">
     /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, <paramref name="partitions"/> is null.
     /// </exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null.
+    /// </exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or an element is null or its topic holds a NUL, which is never assigned (Java's answer
+    /// for a partition that is not assigned).
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -497,7 +541,14 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <see cref="OperationCanceledException"/> once the operation has ended.
     /// </param>
     /// <returns>The current offset position of <paramref name="partition"/>.</returns>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="IllegalArgumentException">
+    /// On an <see cref="AsyncMockConsumer{TKey, TValue}"/>, <paramref name="partition"/> is null.
+    /// </exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, <paramref name="partition"/>
+    /// is null.
+    /// A partition whose topic holds a NUL is never assigned.
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -517,9 +568,14 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The current offset position of <paramref name="partition"/>.</returns>
     /// <exception cref="IllegalArgumentException">
-    /// <paramref name="timeout"/> is negative ("Invalid negative timeout &lt;ms&gt;").
+    /// <paramref name="timeout"/> is negative ("Invalid negative timeout &lt;ms&gt;"), or, on an
+    /// <see cref="AsyncMockConsumer{TKey, TValue}"/>, <paramref name="partition"/> is null.
     /// </exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, <paramref name="partition"/>
+    /// is null.
+    /// A partition whose topic holds a NUL is never assigned.
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -572,9 +628,19 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// Cancels the wait: <c>wakeup()</c> is sent, and the <see cref="Task"/> ends with
     /// <see cref="OperationCanceledException"/> once the operation has ended.
     /// </param>
-    /// <exception cref="ArgumentNullException"><paramref name="offsets"/>, a key's topic or a value is null.</exception>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="offsets"/>, a key, a key's topic or a value is null.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
+    /// <exception cref="KafkaException">
+    /// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> without <c>group.id</c> throws an
+    /// <see cref="InvalidGroupIdException"/> at once for a null key, before that check.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// A topic or a metadata string in <paramref name="offsets"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     Task Commit(
         IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets,
         CancellationToken cancellationToken = default);
@@ -589,7 +655,9 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// Cancels the wait: <c>wakeup()</c> is sent, and the <see cref="Task"/> ends with
     /// <see cref="OperationCanceledException"/> once the operation has ended.
     /// </param>
-    /// <exception cref="ArgumentNullException"><paramref name="offsets"/>, a key's topic or a value is null.</exception>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="offsets"/>, a key, a key's topic or a value is null.
+    /// </exception>
     /// <exception cref="IllegalArgumentException">
     /// <paramref name="timeout"/> is negative ("Invalid negative timeout &lt;ms&gt;").
     /// </exception>
@@ -597,9 +665,13 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="KafkaException">
     /// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> without <c>group.id</c> throws an
-    /// <see cref="InvalidGroupIdException"/> at once for a negative <paramref name="timeout"/>, before the timeout
-    /// check. The <see cref="Task"/> faults with a <see cref="Common.Errors.TimeoutException"/> when the commit did
-    /// not complete within <paramref name="timeout"/>.
+    /// <see cref="InvalidGroupIdException"/> at once for a negative <paramref name="timeout"/> or a null key, before
+    /// those checks. The <see cref="Task"/> faults with a <see cref="Common.Errors.TimeoutException"/> when the commit
+    /// did not complete within <paramref name="timeout"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// A topic or a metadata string in <paramref name="offsets"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
     /// </exception>
     Task Commit(
         IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets,
@@ -657,9 +729,19 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// Cancels the wait: the <see cref="Task"/> ends with <see cref="OperationCanceledException"/> once the
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
-    /// <exception cref="ArgumentNullException"><paramref name="offsets"/>, a key's topic or a value is null.</exception>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="offsets"/>, a key, a key's topic or a value is null.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
+    /// <exception cref="KafkaException">
+    /// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> without <c>group.id</c> throws an
+    /// <see cref="InvalidGroupIdException"/> at once for a null key, before that check.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// A topic or a metadata string in <paramref name="offsets"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     Task CommitAsync(
         IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets,
         IOffsetCommitCallback? callback,
@@ -707,10 +789,18 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
     /// <exception cref="ArgumentNullException">
-    /// <paramref name="offsets"/> or <paramref name="callback"/> is null, or a key's topic or a value is null.
+    /// <paramref name="offsets"/> or <paramref name="callback"/> is null, or a key, a key's topic or a value is null.
     /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
+    /// <exception cref="KafkaException">
+    /// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> without <c>group.id</c> throws an
+    /// <see cref="InvalidGroupIdException"/> at once for a null key, before that check.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// A topic or a metadata string in <paramref name="offsets"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     Task CommitAsync(
         IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets,
         IAsyncOffsetCommitCallback callback,
@@ -729,7 +819,10 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="IllegalArgumentException">
     /// <paramref name="offset"/> is negative ("seek offset must not be a negative number").
     /// </exception>
-    /// <exception cref="IllegalStateException">The consumer is closed, or the partition is not assigned.</exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or the partition is null or not assigned.
+    /// A partition whose topic holds a NUL is never assigned.
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -749,7 +842,15 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="offsetAndMetadata"/> is null.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed, or the partition is not assigned.</exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed, or the partition is null or not assigned; a null partition with a leader epoch on an
+    /// <see cref="AsyncKafkaConsumer{TKey, TValue}"/> is a <see cref="KafkaException"/> instead.
+    /// A partition whose topic holds a NUL is never assigned.
+    /// </exception>
+    /// <exception cref="KafkaException">
+    /// On an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, <paramref name="partition"/> is null and
+    /// <paramref name="offsetAndMetadata"/> has a leader epoch, wrapping an <see cref="ArgumentNullException"/>.
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -771,8 +872,9 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The current lag, or <see langword="null"/> when it is not known.</returns>
     /// <exception cref="IllegalStateException">
-    /// The consumer is closed, or <paramref name="topicPartition"/> is not assigned to an
+    /// The consumer is closed, or <paramref name="topicPartition"/> is null or not assigned to an
     /// <see cref="AsyncKafkaConsumer{TKey, TValue}"/>.
+    /// A partition whose topic holds a NUL is never assigned.
     /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     Task<long?> CurrentLag(TopicPartition topicPartition, CancellationToken cancellationToken = default);
@@ -790,12 +892,17 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The committed offsets, keyed by topic-partition, <see langword="null"/> where a partition has none.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, an element is null.
+    /// The topic of a partition in <paramref name="partitions"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="KafkaException">
     /// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> without <c>group.id</c> throws an
-    /// <see cref="InvalidGroupIdException"/> at once for a null <paramref name="partitions"/>, before the null check.
+    /// <see cref="InvalidGroupIdException"/> at once for a null <paramref name="partitions"/> or a null element,
+    /// before the null checks.
     /// </exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -816,14 +923,18 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The committed offsets, keyed by topic-partition, <see langword="null"/> where a partition has none.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, an element is null.
+    /// The topic of a partition in <paramref name="partitions"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     /// <exception cref="IllegalArgumentException"><paramref name="timeout"/> is negative.</exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="KafkaException">
     /// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> without <c>group.id</c> throws an
-    /// <see cref="InvalidGroupIdException"/> at once for a negative <paramref name="timeout"/> or a null
-    /// <paramref name="partitions"/>, before those checks. The <see cref="Task"/> faults with a
+    /// <see cref="InvalidGroupIdException"/> at once for a negative <paramref name="timeout"/>, a null
+    /// <paramref name="partitions"/> or a null element, before those checks. The <see cref="Task"/> faults with a
     /// <see cref="Common.Errors.TimeoutException"/> when the query did not complete within
     /// <paramref name="timeout"/>.
     /// </exception>
@@ -841,22 +952,29 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// whose timestamp is at least the given one (Java <c>offsetsForTimes(Map&lt;TopicPartition, Long&gt;)</c>).
     /// Every requested partition is in the result, <see langword="null"/> where no offset was found.
     /// </summary>
-    /// <remarks>
-    /// A negative timestamp is passed through, not rejected: Kafka uses negative special timestamps (earliest,
-    /// latest).
-    /// </remarks>
     /// <param name="timestampsToSearch">The target timestamp (ms since epoch) per topic-partition.</param>
     /// <param name="cancellationToken">
     /// Cancels the wait: the <see cref="Task"/> ends with <see cref="OperationCanceledException"/> once the
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
     /// <returns>The resolved offset and timestamp per topic-partition, <see langword="null"/> where there is none.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="timestampsToSearch"/> or a key's topic is null.</exception>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="timestampsToSearch"/> or a key's topic is null, or, on an
+    /// <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, a key is null.
+    /// </exception>
+    /// <exception cref="IllegalArgumentException">
+    /// On an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, a timestamp is negative: the <see cref="Task"/> faults
+    /// with it, or, when a key is null, it is thrown at once.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it on an <see cref="AsyncMockConsumer{TKey, TValue}"/>, which does not
     /// implement it.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// A topic in <paramref name="timestampsToSearch"/> contains a NUL character, which the native client cannot
+    /// receive unchanged.
     /// </exception>
     Task<IReadOnlyDictionary<TopicPartition, OffsetAndTimestamp?>> OffsetsForTimes(
         IReadOnlyDictionary<TopicPartition, long> timestampsToSearch, CancellationToken cancellationToken = default);
@@ -873,13 +991,23 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// operation has ended; no <c>wakeup()</c> is sent.
     /// </param>
     /// <returns>The resolved offset and timestamp per topic-partition, <see langword="null"/> where there is none.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="timestampsToSearch"/> or a key's topic is null.</exception>
-    /// <exception cref="IllegalArgumentException"><paramref name="timeout"/> is negative.</exception>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="timestampsToSearch"/> or a key's topic is null, or, on an
+    /// <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, a key is null.
+    /// </exception>
+    /// <exception cref="IllegalArgumentException">
+    /// <paramref name="timeout"/> is negative, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, a timestamp
+    /// is negative: the <see cref="Task"/> faults with the latter, or, when a key is null, it is thrown at once.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it on an <see cref="AsyncMockConsumer{TKey, TValue}"/>, which does not
     /// implement it.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// A topic in <paramref name="timestampsToSearch"/> contains a NUL character, which the native client cannot
+    /// receive unchanged.
     /// </exception>
     Task<IReadOnlyDictionary<TopicPartition, OffsetAndTimestamp?>> OffsetsForTimes(
         IReadOnlyDictionary<TopicPartition, long> timestampsToSearch,
@@ -897,8 +1025,15 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The earliest offset per topic-partition.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, an element is null.
+    /// The topic of a partition in <paramref name="partitions"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed; on an <see cref="AsyncMockConsumer{TKey, TValue}"/> the <see cref="Task"/> faults with
+    /// it when an element is null (Java's mock has no beginning offset for it).
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -919,9 +1054,17 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The earliest offset per topic-partition.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, an element is null, even with a
+    /// zero <paramref name="timeout"/>.
+    /// The topic of a partition in <paramref name="partitions"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     /// <exception cref="IllegalArgumentException"><paramref name="timeout"/> is negative.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed; on an <see cref="AsyncMockConsumer{TKey, TValue}"/> the <see cref="Task"/> faults with
+    /// it when an element is null (Java's mock has no beginning offset for it).
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -943,8 +1086,15 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The latest offset per topic-partition.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, an element is null.
+    /// The topic of a partition in <paramref name="partitions"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed; on an <see cref="AsyncMockConsumer{TKey, TValue}"/> the <see cref="Task"/> faults with
+    /// it when an element is null (Java's mock has no end offset for it).
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -965,9 +1115,17 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// </param>
     /// <returns>The latest offset per topic-partition.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="partitions"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null, or, on an <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, an element is null, even with a
+    /// zero <paramref name="timeout"/>.
+    /// The topic of a partition in <paramref name="partitions"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     /// <exception cref="IllegalArgumentException"><paramref name="timeout"/> is negative.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="IllegalStateException">
+    /// The consumer is closed; on an <see cref="AsyncMockConsumer{TKey, TValue}"/> the <see cref="Task"/> faults with
+    /// it when an element is null (Java's mock has no end offset for it).
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
@@ -999,6 +1157,9 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// The <see cref="Task"/> faults with it when called inside a callback of an
     /// <see cref="AsyncMockConsumer{TKey, TValue}"/>, whose handle does not support it.
     /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> contains a NUL character, which the native client cannot receive unchanged.
+    /// </exception>
     Task<IReadOnlyList<PartitionInfo>> PartitionsFor(string topic, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -1028,6 +1189,9 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     /// <exception cref="UnsupportedOperationException">
     /// The <see cref="Task"/> faults with it when called inside a callback of an
     /// <see cref="AsyncMockConsumer{TKey, TValue}"/>, whose handle does not support it.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> contains a NUL character, which the native client cannot receive unchanged.
     /// </exception>
     Task<IReadOnlyList<PartitionInfo>> PartitionsFor(
         string topic,

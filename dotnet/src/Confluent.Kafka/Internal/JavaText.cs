@@ -15,10 +15,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Numerics;
-using System.Reflection;
 using System.Text;
+
+using Confluent.Kafka.Common;
+using Confluent.Kafka.Consumer;
 
 namespace Confluent.Kafka.Internal;
 
@@ -28,7 +31,8 @@ namespace Confluent.Kafka.Internal;
 /// and <see cref="CoreText"/>, the text the core parses for a configuration value (exact digits, a
 /// <see langword="double"/> as <c>"G17"</c>; the core rounds), kept apart from the message text. All are in the
 /// invariant culture. <see cref="ToUpperRoot"/> upper-cases a name for an enum lookup as Java's
-/// <c>toUpperCase(Locale.ROOT)</c> does for the letters whose upper case is ASCII.
+/// <c>toUpperCase(Locale.ROOT)</c> does for the letters whose upper case is ASCII, and <see cref="IsBlank"/> is Java's
+/// <c>Utils.isBlank</c>.
 /// </summary>
 internal static class JavaText
 {
@@ -135,6 +139,25 @@ internal static class JavaText
             : Shortest(negative, fraction | (1 << 23), biased - 150, lowerGapHalved: fraction == 0 && biased > 1);
     }
 
+    // Java's Utils.isBlank: String.trim() strips every char up to U+0020, NUL included, not .NET's white space.
+    internal static bool IsBlank(string? value)
+    {
+        if (value is null)
+        {
+            return true;
+        }
+
+        foreach (char c in value)
+        {
+            if (c > ' ')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     internal static string ToUpperRoot(string value)
     {
         int first = value.IndexOfAny(s_asciiUpperSpecials);
@@ -178,11 +201,35 @@ internal static class JavaText
         _ => null,
     };
 
+    // A map that is only a generic IDictionary<,> or IReadOnlyDictionary<,> prints as the list of its pairs
+    // ([[a, 1]]), not Java's {a=1}, unless its keys are strings and its values objects (ExpandoObject): reading other
+    // keys and values would need their type arguments at run time, which Native AOT cannot provide. Any sequence of
+    // TopicPartition pairs, to long or to OffsetAndMetadata, a list of them included, prints as Java's map ({t-0=1}),
+    // as the binding's exceptions print their partition maps.
+    [UnconditionalSuppressMessage(
+        "ReflectionAnalysis",
+        "IL2075",
+        Justification = "Display text only: an interface the trimmer removed leaves the collection printed by its ToString.")]
     private static string? CollectionText(object value, Func<object?, string> element)
     {
         if (value is IDictionary dictionary)
         {
             return MapText(dictionary, element);
+        }
+
+        if (value is IDictionary<string, object?> or IReadOnlyDictionary<string, object?>)
+        {
+            return PairsText((IEnumerable<KeyValuePair<string, object?>>)value, element);
+        }
+
+        if (value is IEnumerable<KeyValuePair<TopicPartition, long>> partitionValues)
+        {
+            return PairsText(partitionValues, element);
+        }
+
+        if (value is IEnumerable<KeyValuePair<TopicPartition, OffsetAndMetadata>> partitionOffsets)
+        {
+            return PairsText(partitionOffsets, element);
         }
 
         if (value is not IEnumerable sequence)
@@ -200,15 +247,6 @@ internal static class JavaText
             }
 
             Type definition = contract.GetGenericTypeDefinition();
-            if (definition == typeof(IDictionary<,>) || definition == typeof(IReadOnlyDictionary<,>))
-            {
-                var pairsText = (Func<IEnumerable, Func<object?, string>, string>)typeof(JavaText)
-                    .GetMethod(nameof(PairsText), BindingFlags.NonPublic | BindingFlags.Static)!
-                    .MakeGenericMethod(contract.GetGenericArguments())
-                    .CreateDelegate(typeof(Func<IEnumerable, Func<object?, string>, string>));
-                return pairsText(sequence, element);
-            }
-
             collection |= definition == typeof(ICollection<>) || definition == typeof(IReadOnlyCollection<>);
         }
 
@@ -286,11 +324,12 @@ internal static class JavaText
         return text.Append('}').ToString();
     }
 
-    private static string PairsText<TKey, TValue>(IEnumerable pairs, Func<object?, string> element)
+    private static string PairsText<TKey, TValue>(
+        IEnumerable<KeyValuePair<TKey, TValue>> pairs, Func<object?, string> element)
     {
         var text = new StringBuilder("{");
         string separator = string.Empty;
-        foreach (KeyValuePair<TKey, TValue> pair in (IEnumerable<KeyValuePair<TKey, TValue>>)pairs)
+        foreach (KeyValuePair<TKey, TValue> pair in pairs)
         {
             text.Append(separator).Append(Element(pair.Key, pairs, element)).Append('=').Append(Element(pair.Value, pairs, element));
             separator = ", ";

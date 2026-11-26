@@ -53,19 +53,18 @@ public sealed class MockProducer<TKey, TValue> : IProducer<TKey, TValue>
     /// <paramref name="keySerializer"/> or <paramref name="valueSerializer"/> is null.
     /// </exception>
     /// <exception cref="IllegalArgumentException">
-    /// A serializer declares a public <c>Serialize(string, Headers, T)</c> but does not implement
+    /// A serializer declares a public <c>Serialize(string, IHeaders, T)</c> but does not implement
     /// <see cref="ISerializerWithHeaders{T}"/>: the producer would never call that method.
     /// </exception>
     public MockProducer(ISerializer<TKey> keySerializer, ISerializer<TValue> valueSerializer)
-        : this(keySerializer, valueSerializer, true)
+        : this(true, keySerializer, valueSerializer)
     {
     }
 
     /// <summary>
-    /// Creates a broker-free mock producer with the key and value serializers, as Java's <c>MockProducer</c> takes them.
+    /// Creates a broker-free mock producer, Java's <c>MockProducer(boolean, Partitioner, Serializer, Serializer)</c>
+    /// without the partitioner, which the binding does not take: partitioning is the native mock's.
     /// </summary>
-    /// <param name="keySerializer">The serializer for record keys.</param>
-    /// <param name="valueSerializer">The serializer for record values.</param>
     /// <param name="autoComplete">
     /// When <see langword="true"/>, each send completes at once. When <see langword="false"/>,
     /// <c>Send</c> still returns at once, and the future's <see cref="KafkaFuture{T}.Get()"/> blocks until
@@ -73,17 +72,19 @@ public sealed class MockProducer<TKey, TValue> : IProducer<TKey, TValue>
     /// itself; <see cref="Dispose"/> first flushes, completing the pending sends, unless a close has begun, and
     /// <c>Close</c> leaves a pending send pending.
     /// </param>
+    /// <param name="keySerializer">The serializer for record keys.</param>
+    /// <param name="valueSerializer">The serializer for record values.</param>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="keySerializer"/> or <paramref name="valueSerializer"/> is null.
     /// </exception>
     /// <exception cref="IllegalArgumentException">
-    /// A serializer declares a public <c>Serialize(string, Headers, T)</c> but does not implement
+    /// A serializer declares a public <c>Serialize(string, IHeaders, T)</c> but does not implement
     /// <see cref="ISerializerWithHeaders{T}"/>: the producer would never call that method.
     /// </exception>
     public MockProducer(
+        bool autoComplete,
         ISerializer<TKey> keySerializer,
-        ISerializer<TValue> valueSerializer,
-        bool autoComplete)
+        ISerializer<TValue> valueSerializer)
     {
         _keySerializer = keySerializer ?? throw new ArgumentNullException(nameof(keySerializer));
         _valueSerializer = valueSerializer ?? throw new ArgumentNullException(nameof(valueSerializer));
@@ -108,18 +109,13 @@ public sealed class MockProducer<TKey, TValue> : IProducer<TKey, TValue>
     }
 
     /// <inheritdoc/>
-    public KafkaFuture<RecordMetadata> Send(ProducerRecord<TKey, TValue> record, ICallback callback)
+    public KafkaFuture<RecordMetadata> Send(ProducerRecord<TKey, TValue> record, ICallback? callback)
     {
         ThrowIfRefused();
 
         if (record is null)
         {
             throw new ArgumentNullException(nameof(record));
-        }
-
-        if (callback is null)
-        {
-            throw new ArgumentNullException(nameof(callback));
         }
 
         return SendValidated(record, callback);
@@ -156,7 +152,7 @@ public sealed class MockProducer<TKey, TValue> : IProducer<TKey, TValue>
     /// <inheritdoc/>
     public void SendOffsetsToTransaction(
         IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets,
-        ConsumerGroupMetadata groupMetadata) =>
+        IConsumerGroupMetadata groupMetadata) =>
         _native.SendOffsetsToTransaction(offsets, groupMetadata);
 
     /// <inheritdoc/>

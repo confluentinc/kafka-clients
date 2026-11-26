@@ -42,7 +42,7 @@ public sealed class PublicConsumerSeekLagTests
 
     private static async Task<AsyncMockConsumer<byte[], byte[]>> ReadyAssigned(string topic = Topic, int partition = Partition)
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         await TestTimeout.Run(
             () => consumer.Assign(new[] { new TopicPartition(topic, partition) }), s_deadline);
         return consumer;
@@ -95,7 +95,7 @@ public sealed class PublicConsumerSeekLagTests
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyAssigned();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, Partition);
-        consumer.UpdateEndOffset(Topic, Partition, 100);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 100 });
         await TestTimeout.Run(() => consumer.Seek(tp, 10L), s_deadline);
 
         Assert.Equal(90L, await TestTimeout.Run(() => consumer.CurrentLag(tp), s_deadline));
@@ -123,8 +123,8 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task CurrentLag_WaitsForTheBackgroundTask_OnTheAsyncKafkaConsumer()
     {
-        AsyncKafkaConsumer<byte[], byte[]> consumer = new AsyncKafkaConsumer<byte[], byte[]>(
-            RealConfig(), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncKafkaConsumer<byte[], byte[]> consumer = await AsyncKafkaConsumer<byte[], byte[]>.Create(
+            RealConfig(), new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
         try
         {
             TopicPartition tp = new TopicPartition(Topic, Partition);
@@ -145,7 +145,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public void CurrentLag_WaitsForTheBackgroundTask_OnTheKafkaConsumer()
     {
-        KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<byte[], byte[]>(
+        KafkaConsumer<byte[], byte[]> consumer = KafkaConsumer<byte[], byte[]>.Create(
             RealConfig(), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
         try
         {
@@ -166,11 +166,11 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public void CurrentLag_AssignedWithEndOffset_ReturnsEndMinusPosition_OnTheSyncMock()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, Partition);
         consumer.Assign(new[] { tp });
-        consumer.UpdateEndOffset(Topic, Partition, 100);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 100 });
         consumer.Seek(tp, 10L);
 
         Assert.Equal(90L, consumer.CurrentLag(tp));
@@ -179,11 +179,11 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public void CurrentLag_APositionPastTheEnd_IsANegativeValue_OnTheSyncMock()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, Partition);
         consumer.Assign(new[] { tp });
-        consumer.UpdateEndOffset(Topic, Partition, 2);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 2 });
         consumer.Seek(tp, 5L);
 
         Assert.Equal(-3L, consumer.CurrentLag(tp));
@@ -195,7 +195,7 @@ public sealed class PublicConsumerSeekLagTests
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyAssigned();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, Partition);
-        consumer.UpdateEndOffset(Topic, Partition, 2);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 2 });
         await TestTimeout.Run(() => consumer.Seek(tp, 5L), s_deadline);
 
         Assert.Equal(-3L, await TestTimeout.Run(() => consumer.CurrentLag(tp), s_deadline));
@@ -204,9 +204,9 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public void CurrentLag_AFailingPosition_ThrowsTheCoreError_OnTheSyncMock()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.UpdateEndOffset("unassigned-topic", 0, 2);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition("unassigned-topic", 0)] = 2 });
 
         IllegalArgumentException ex = Assert.Throws<IllegalArgumentException>(
             () => consumer.CurrentLag(new TopicPartition("unassigned-topic", 0)));
@@ -219,7 +219,7 @@ public sealed class PublicConsumerSeekLagTests
     {
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyAssigned();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.UpdateEndOffset("unassigned-topic", 0, 2);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition("unassigned-topic", 0)] = 2 });
 
         IllegalArgumentException ex = await Assert.ThrowsAsync<IllegalArgumentException>(
             () => TestTimeout.Run(() => consumer.CurrentLag(new TopicPartition("unassigned-topic", 0)), s_deadline));
@@ -230,7 +230,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public void Seek_WithMetadata_ObservableViaPosition_OnTheSyncMock()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition(Topic, Partition);
         consumer.Assign(new[] { tp });
@@ -243,7 +243,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task Seek_UnassignedPartition_ThrowsIllegalState()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
         IllegalStateException ex = await Assert.ThrowsAsync<IllegalStateException>(
@@ -254,7 +254,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task SeekWithMetadata_UnassignedPartition_ThrowsIllegalState()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
         IllegalStateException ex = await Assert.ThrowsAsync<IllegalStateException>(
@@ -266,7 +266,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task Seek_NegativeOffset_OnTheMock_UnassignedPartition_ThrowsIllegalState()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
         IllegalStateException ex = await Assert.ThrowsAsync<IllegalStateException>(
@@ -279,7 +279,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task Seek_NegativeOffset_OnTheMock_AssignedPartition_IsAccepted()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition tp = new TopicPartition("t", 0);
         await consumer.Assign(new[] { tp });
@@ -290,7 +290,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task Seek_NegativeOffset_OnAClosedConsumer_ReportsTheClosedConsumerFirst()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         await TestTimeout.DisposeAsync(consumer);
 
         Assert.Throws<IllegalStateException>(() => { _ = consumer.Seek(new TopicPartition("t", 0), offset: -2); });
@@ -299,17 +299,17 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public void Seek_NullTopic_ThrowsIllegalStateAtTheCall()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
-        IllegalStateException ex = Assert.Throws<IllegalStateException>(() => { _ = consumer.Seek(default, 0L); });
+        IllegalStateException ex = Assert.Throws<IllegalStateException>(() => { _ = consumer.Seek(new TopicPartition(null!, 0), 0L); });
         Assert.Equal("No current assignment for partition null-0", ex.Message);
     }
 
     [Fact]
     public void SeekWithMetadata_NullOffsetAndMetadata_ThrowsArgumentNull()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
 
         ArgumentNullException ex = Assert.Throws<ArgumentNullException>(
@@ -328,7 +328,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task Seek_AfterDispose_ThrowsIllegalState()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         await TestTimeout.DisposeAsync(consumer);
 
         Assert.Throws<IllegalStateException>(() => { _ = consumer.Seek(new TopicPartition("t", 0), 0L); });
@@ -337,7 +337,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task SeekWithMetadata_AfterDispose_ThrowsIllegalState()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         await TestTimeout.DisposeAsync(consumer);
 
         Assert.Throws<IllegalStateException>(
@@ -347,7 +347,7 @@ public sealed class PublicConsumerSeekLagTests
     [Fact]
     public async Task CurrentLag_AfterDispose_ThrowsIllegalState()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         await TestTimeout.DisposeAsync(consumer);
 
         Assert.Throws<IllegalStateException>(() => { _ = consumer.CurrentLag(new TopicPartition("t", 0)); });

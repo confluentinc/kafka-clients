@@ -84,7 +84,7 @@ internal sealed class ProducerServiceImpl : Proto.ProducerService.ProducerServic
             }
             else
             {
-                producer = new KafkaProducer<byte[], byte[]>(Translate.ConfigsFromProto(request.Config), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+                producer = KafkaProducer<byte[], byte[]>.Create(Translate.ConfigsFromProto(request.Config), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
             }
         }
         catch (Exception ex)
@@ -229,7 +229,7 @@ internal sealed class ProducerServiceImpl : Proto.ProducerService.ProducerServic
             return Task.FromResult(new Proto.StatusResponse { Error = Translate.UnknownProducer(request.ProducerId) });
         }
 
-        ConsumerGroupMetadata? groupMetadata = _groupMetadata.Get(request.GroupMetadataId);
+        IConsumerGroupMetadata? groupMetadata = _groupMetadata.Get(request.GroupMetadataId);
         if (groupMetadata is null)
         {
             return Task.FromResult(new Proto.StatusResponse { Error = Translate.UnknownGroupMetadata(request.GroupMetadataId) });

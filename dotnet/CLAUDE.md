@@ -37,8 +37,8 @@ producer.Send(record)  ──►  ValueTask<AsyncKafkaFuture<RecordMetadata>>   
         │  P/Invoke: kafka_producer_Producer_send_with_callback_cb(view, record, callback, cb, opaque)
         │  the handover cb unpins; the first stage completes in Send when the producer takes or refuses
         │    the record at once, else in the cb on the CompletionThread. Later on_completion runs the user
-        │    callback, then the record's KafkaFutureImpl completes, on the CompletionThread (ffi §A1, §A6,
-        │    §A7). The consumer and admin use the same queue.
+        │    callback, then the record's future (its AsyncKafkaFutureImpl) completes, on the CompletionThread
+        │    (ffi §A1, §A6, §A7). The consumer and admin use the same queue.
         ▼
    C ABI  kafka_producer_Producer_send_with_callback_cb / _Producer__execute_callbacks   (flat pointers, out_err)
         ▼
@@ -87,8 +87,8 @@ bindings/dotnet/
 ├─ src/
 │  └─ Confluent.Kafka/    ← the library project (named for the package id, §4)
 │     ├─ Producer/ · Consumer/ · Admin/   ← public API: one folder per Java package, `clients` dropped
-│     ├─ Common/  + Acl/ · Config/ · Errors/ · Header/ · Quota/ · Record/ · Resource/ ·
-│     │            Security/Auth/ · Security/Token/Delegation/ · Serialization/
+│     ├─ Common/  + Acl/ · Config/ · Errors/ · Header/ · Header/Internals/ · Quota/ · Record/ ·
+│     │            Resource/ · Security/Auth/ · Security/Token/Delegation/ · Serialization/
 │     └─ Internal/                       ← internal scaffolding — the ONLY non-public folder
 │        └─ Interop/                      ← P/Invoke boundary — unsafe lives only here
 └─ tests/
@@ -101,6 +101,9 @@ the assembly.) **`Internal/` is the visibility marker — the *only* folder that
 implies non-public:** every type under it is explicitly `internal` (and `sealed`
 where practical), and `Internal/Interop/` is the only place `unsafe` appears.
 Wanting a type under `Internal/` to be `public` is the signal it belongs in the public tree.
+`Common/Header/Internals/` is Java's package `common.header.internals`: its two classes, `RecordHeader` and
+`RecordHeaders`, are `internal`, as Java's package is not public API, and sit beside the public interfaces they
+implement, as `Metric` sits beside `IMetric` (ledger 608, §3 Java names).
 **Every public type lives in the namespace of its Java package, and its file in the folder that
 mirrors that namespace** (M20/P1, ledger 253): drop `org.apache.kafka.`, then `clients.`, PascalCase
 each remaining segment, and prefix `Confluent.Kafka.`, as the Rust core names its modules (root
@@ -178,12 +181,12 @@ package, read from `kafka/`. There is no inner `src/` inside the project: the ou
   `TimeoutException`, and qualifies or aliases it
   (`using FutureTimeoutException = Confluent.Kafka.TimeoutException;`,
   `using KafkaTimeoutException = Confluent.Kafka.Common.Errors.TimeoutException;`).
-- **Names that are also namespaces.** A type may share its name with a namespace, as Java's class
-  and package do (`Confluent.Kafka.Common.Header.Header`). Inside any `Confluent.Kafka.Common.*`
-  namespace the simple name `Header` means the namespace `Confluent.Kafka.Common.Header` (CS0118),
-  whatever the `using` lines say; write `Header.Header` there. The same holds for any later type
-  named like a namespace segment under `Common` (`Record`, `Config`). CA1724 stays at its default,
-  off.
+- **Names that are also namespaces.** A type may share its name with a namespace segment, as a Java
+  class and a package can. Inside any `Confluent.Kafka.Common.*` namespace the simple name of a
+  segment under `Common` (`Config`, `Record`, `Header`) means that namespace (CS0118), whatever the
+  `using` lines say, so a type of that name is written qualified there: the admin client's `Config`
+  as `Admin.Config`. No type under `Common` has such a name (Java's `Header` is `IHeader`, ledger
+  596); a later one follows the same rule. CA1724 stays at its default, off.
 - **`using` lines.** A file imports each namespace it uses with one `using` line outside its
   namespace (IDE0065), in `dotnet format`'s order; there is no `global using`. Code in a
   `Confluent.Kafka.*` namespace (the tests, the gRPC server, soak, perf) imports them like user code
@@ -196,7 +199,8 @@ package, read from `kafka/`. There is no inner `src/` inside the project: the ou
   (above). If a user can name it, it lives here.
 - `Internal/` — **internal** managed scaffolding
   (`Confluent.Kafka.Internal`): the completion bridge (`CompletionThread`, one drain
-  thread per client that has one, ffi §0.3; `KafkaFutureImpl` and `Completion`; the
+  thread per client that has one, ffi §0.3; the future engines `KafkaFutureImpl` (sync) and
+  `AsyncKafkaFutureImpl` (async), which share `FutureState<T>`; `Completion`; the
   `_cb` → `TaskCompletionSource` adapters, ffi §A7/§B7), the client configuration's type check and
   text (§4 **Config**).
 - `Internal/Interop/` — the **P/Invoke boundary**
@@ -211,9 +215,14 @@ package, read from `kafka/`. There is no inner `src/` inside the project: the ou
   `src/` in its own project directory **outside** the library tree — so default
   SDK compile globbing never pulls test files into the library assembly (no
   compile-scoping hack needed); `InternalsVisibleTo` grants access to internals.
+- `tests/Confluent.Kafka.UnitTests.NetStandard/` — the same unit tests (it compiles
+  `Confluent.Kafka.UnitTests`' files), run on net10.0 against the library's **netstandard2.0**
+  build through `SetTargetFramework`: the build a .NET 8 application loads (ledgers 648, 649). It
+  defines `CONFLUENT_KAFKA_NETSTANDARD2_0` for the tests whose library behaviour differs between the
+  builds (ledger 652), and is in the solution, so every `dotnet test -f net10.0` of it runs both.
 - `tests/Confluent.Kafka.IntegrationTests/` — the binding's broker-backed tests, as Python's
   `test/integration`: a Testcontainers broker from the perf suite's `KafkaBrokerFixture.cs`
-  (linked, not referenced), net8.0 and net10.0, in the solution. Without Docker the tests skip.
+  (linked, not referenced), net10.0, in the solution. Without Docker the tests skip.
   Testcontainers and `Xunit.SkippableFact` are test-only packages here and in the perf suite,
   never in `src/` or `Confluent.Kafka.UnitTests` (ledger 213).
 
@@ -236,11 +245,11 @@ public sealed class ProducerRecord<TKey, TValue> {   // Java `ProducerRecord<K,V
     public long? Timestamp();                    // null = producer stamps it
     public TKey? Key();                          // null (ref) = no key; three-state via the serializer (§4)
     public TValue? Value();                      // null (ref) = tombstone; three-state via the serializer (§4)
-    public Headers Headers();                    // the record's own copy; read-only once a KafkaProducer sends it
+    public IHeaders Headers();                   // the record's own headers; read-only once a KafkaProducer sends it
     public ProducerRecord(string topic, int? partition, long? timestamp, TKey? key, TValue? value,
-        IEnumerable<Header>? headers);           // Java's checks, topic → timestamp → partition
+        IEnumerable<IHeader>? headers);          // Java's checks, topic → timestamp → partition
     public ProducerRecord(string topic, int? partition, long? timestamp, TKey? key, TValue? value);
-    public ProducerRecord(string topic, int? partition, TKey? key, TValue? value, IEnumerable<Header>? headers);
+    public ProducerRecord(string topic, int? partition, TKey? key, TValue? value, IEnumerable<IHeader>? headers);
     public ProducerRecord(string topic, int? partition, TKey? key, TValue? value);
     public ProducerRecord(string topic, TKey? key, TValue? value);
     public ProducerRecord(string topic, TValue? value);   // Java's six, key before value; no optional parameters
@@ -282,16 +291,17 @@ public interface IAsyncCallback {          // Java `Callback`, async form (M19/P
 public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable {   // Java `Producer<K,V>`
     // method names mirror Java — no `Async` suffix; the interface carries the async distinction
     // outer = the handover (Java's send blocking; completes at the core's handover cb, never parks a thread); inner = the Future —
-    // AsyncKafkaFuture<RecordMetadata>, a readonly struct whose Get() is the delivery Task (M11/P3.6)
+    // AsyncKafkaFuture<RecordMetadata>, an abstract class whose Get() is the delivery Task (M11/P3.6, M25/P3)
     ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(ProducerRecord<TKey, TValue> record, CancellationToken cancellationToken = default);
     // Java's SECOND send signature — send(record, Callback) STILL returns the Future, so the callback
     // is an ADDITIONAL parameter, not an alternative (M11/P8 D-6 shape: declared identically on both
     // producer interfaces, no shared base). Fires on the producer's completion thread, before the record's future completes (§4);
-    // AsyncKafkaProducer runs it inside Send, on the caller's thread, for a serializer's ApiException (§3).
-    ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(ProducerRecord<TKey, TValue> record, ICallback callback,
+    // AsyncKafkaProducer runs it for a serializer's ApiException: inside Send, on the caller's thread, or, behind an
+    // awaited serializer, on the thread that ended the serialization (§3).
+    ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(ProducerRecord<TKey, TValue> record, ICallback? callback,
         CancellationToken cancellationToken = default);
     // Java has no async callback; Python's async producer takes an `async def` one (M19/P1).
-    ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(ProducerRecord<TKey, TValue> record, IAsyncCallback callback,
+    ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(ProducerRecord<TKey, TValue> record, IAsyncCallback? callback,
         CancellationToken cancellationToken = default);
     Task Flush(CancellationToken cancellationToken = default);
     Task Close(CancellationToken cancellationToken = default);
@@ -302,19 +312,19 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable { 
     Task InitTransactions(CancellationToken cancellationToken = default);
     Task BeginTransaction(CancellationToken cancellationToken = default);   // a Task, as Python's async begin_transaction
     Task SendOffsetsToTransaction(IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets,
-        ConsumerGroupMetadata groupMetadata, CancellationToken cancellationToken = default);
+        IConsumerGroupMetadata groupMetadata, CancellationToken cancellationToken = default);
     Task CommitTransaction(CancellationToken cancellationToken = default);
     Task AbortTransaction(CancellationToken cancellationToken = default);
 }
 
-public readonly struct AsyncKafkaFuture<T> {   // Java java.util.concurrent.Future<T> (producer send) — M11/P3.6
-    public Task<T> Get();   // + Java's other KafkaFuture members (§4 Futures); default(...) → InvalidOperationException
+public abstract class AsyncKafkaFuture<T> : AsyncKafkaFuture {   // Java java.util.concurrent.Future<T> (producer send) — M11/P3.6, M25/P3
+    public new abstract Task<T> Get();   // + Java's other KafkaFuture members (§4 Futures); default(...) is null
 }
 
 // The sync `IProducer<TKey,TValue>` (sync mirror) is **shipped** (M11/P4), generic-only (M11/P5):
 // KafkaFuture<RecordMetadata> Send(ProducerRecord<TKey,TValue>) returns once the record is registered (the blocking `send_with_callback`; it blocks only while
 // the core waits for metadata or for buffer.memory, ≤ max.block.ms); future.Get() = Java send(record).get() (M11/P4.2);
-// KafkaFuture<RecordMetadata> Send(ProducerRecord<TKey,TValue>, ICallback) — Java's second send
+// KafkaFuture<RecordMetadata> Send(ProducerRecord<TKey,TValue>, ICallback?) — Java's second send
 // signature, the callback fired on the producer's completion thread (`confluent-kafka-producer-completion`) before Get() returns
 // (KafkaProducer: inside Send, on the caller's thread, for a serializer's ApiException, §3); void Flush() /
 // Close(); void Close(TimeSpan) (M19/P1); IReadOnlyList<PartitionInfo> PartitionsFor(string);
@@ -326,21 +336,24 @@ public readonly struct AsyncKafkaFuture<T> {   // Java java.util.concurrent.Futu
 // consumer's `IConsumerCommon` is recorded rather than typed away). Both are **public-API additions**
 // (breaking for an external implementer of either interface) — acceptable pre-publish.
 
-// Real clients take the serializers — Java KafkaProducer(Map, Serializer<K>, Serializer<V>). Java's (Map) and
-// (Properties) constructors are not translated, and a given serializer that is IDisposable is disposed at the
-// producer's teardown (§4 Serializers, Close/Dispose).
+// Real clients are built by Create — Java KafkaProducer(Map) and KafkaProducer(Map, Serializer<K>, Serializer<V>);
+// there is no public constructor and no (Properties) form. A null serializer is built from the function under its
+// configuration key and configured; each serializer is disposed at the producer's teardown (§4 Serializers).
 public sealed class AsyncKafkaProducer<TKey, TValue> : IAsyncProducer<TKey, TValue> {
-    public AsyncKafkaProducer(IReadOnlyDictionary<string, object?> configs,
-        ISerializer<TKey> keySerializer, ISerializer<TValue> valueSerializer);   // typed values, §4 Config
+    public static Task<AsyncKafkaProducer<TKey, TValue>> Create(
+        IReadOnlyDictionary<string, object?> configs, CancellationToken cancellationToken = default);
+    public static Task<AsyncKafkaProducer<TKey, TValue>> Create(IReadOnlyDictionary<string, object?> configs,
+        IAsyncSerializer<TKey>? keySerializer, IAsyncSerializer<TValue>? valueSerializer,
+        CancellationToken cancellationToken = default);   // typed values, §4 Config
 }
 
 public sealed class AsyncMockProducer<TKey, TValue> : IAsyncProducer<TKey, TValue> {   // Java `MockProducer<K,V>`
     // Mock TAKES the serializers — Java-faithful (MockProducer.java takes Serializer<K>/Serializer<V>
     // and serializes records into its history); UNLIKE the consumer, where mock-takes-deserializers is
     // a deviation. Send serializes K/V → bytes exactly like the real client (§4).
-    public AsyncMockProducer(ISerializer<TKey> keySerializer, ISerializer<TValue> valueSerializer);  // autoComplete true
-    public AsyncMockProducer(ISerializer<TKey> keySerializer, ISerializer<TValue> valueSerializer,
-        bool autoComplete);
+    public AsyncMockProducer(IAsyncSerializer<TKey> keySerializer, IAsyncSerializer<TValue> valueSerializer);  // autoComplete true
+    public AsyncMockProducer(bool autoComplete, IAsyncSerializer<TKey> keySerializer,
+        IAsyncSerializer<TValue> valueSerializer);   // Java's (boolean, Partitioner, Serializer, Serializer), no partitioner
     public bool CompleteNext();
     public bool ErrorNext(Exception e);   // Java errorNext(RuntimeException); the callback sees this instance, Get an ExecutionException around it
     public int HistoryCount();                  // .NET-only: history() needs typed records, the ABI's hold bytes
@@ -398,7 +411,8 @@ binding builds it (ledger 300; an internal `SerializedProducerRecord` carrier). 
     (which is *forced* — you cannot hand a deserializer a null span; the producer is
     not forced, so short-circuiting would diverge from Java).
   - **A serializer's throw, as Java's `doSend`, on `KafkaProducer` / `AsyncKafkaProducer`.**
-    Serialize runs pre-native on the caller thread for **both** the sync and async `Send`. Only an `InvalidCastException` (Java's
+    Serialize runs pre-native, on the caller's thread for the sync `Send` and for an async `Send` whose two serializers
+    are built-ins (`AsyncStringSerializer` and the other `Async` classes). Only an `InvalidCastException` (Java's
     `ClassCastException`) is wrapped, in a `SerializationException` "Can't convert key of
     class <key type> to class <serializer type> specified as the key serializer" (the value
     likewise; a null key prints `null`), thrown **synchronously** (the async `Send` throws
@@ -415,12 +429,18 @@ binding builds it (ledger 300; an internal `SerializedProducerRecord` carrier). 
     is rethrown unchanged. *(Python's `send()` raises every serializer error.)* The mocks
     rethrow every serializer exception unchanged, with no callback and no history entry, as
     Java's `MockProducer` does (it calls its serializers with no `try`), and as the core's and
-    Python's mocks do. Contrast the consumer's deserialize wrap, which is Java's
-    `RecordDeserializationException`.
+    Python's mocks do. An async producer given any other serializer awaits the key serializer, then the
+    value serializer (M23/P7), so every exception from there on ends `Send`'s first stage instead of being
+    thrown, the wrapped `SerializationException` and a mock's unchanged exception included; only an
+    `ArgumentNullException` and the `IllegalStateException` of a producer closed before the call are still
+    thrown by `Send`. A serializer's `ApiException` on `AsyncKafkaProducer` still goes to the callback and a
+    failed future, the callback running on the thread that ended the serialization (`IAsyncProducer`).
+    Contrast the consumer's deserialize wrap, which is Java's `RecordDeserializationException`.
   - **Mock-takes-serializers is Java-faithful.** Java's `MockProducer` takes
     `Serializer<K>/Serializer<V>` and serializes into its history, so the mock ctors
-    take serializers too (`(keySer, valueSer, autoComplete=true)`) — **unlike** the
-    consumer, where mock-takes-deserializers was a deviation.
+    take serializers too (`(autoComplete, keySer, valueSer)`, Java's order without the partitioner, and
+    `(keySer, valueSer)` with `autoComplete` true) — **unlike** the consumer, where mock-takes-deserializers
+    was a deviation.
 
 **Consumer** follows the identical pattern — the Java surface in C# idiom. Its C
 ABI has **landed**, so it's a **Mode A** build (§6.2); the receive-path key/value
@@ -437,7 +457,7 @@ public sealed class ConsumerRecord<TKey, TValue> {  // Java `ConsumerRecord<K,V>
     public TimestampType TimestampType();
     public TKey? Key();          // deserialized (span → T); default(TKey) if absent (deser NOT called — decision C)
     public TValue? Value();      // deserialized (span → T); default(TValue) if absent (deser NOT called — decision C)
-    public Headers Headers();    // the record's own, writable copies (not routed through a deserializer this phase)
+    public IHeaders Headers();   // the record's own, writable headers
 }
 
 public sealed class ConsumerRecords<TKey, TValue>          // Java `ConsumerRecords<K,V>`
@@ -456,7 +476,7 @@ public sealed class ConsumerRecords<TKey, TValue>          // Java `ConsumerReco
 
 public interface IConsumerCommon {               // shared sync surface (IAsyncConsumer + IConsumer)
     void Wakeup();                                // interrupt a blocked poll — one-shot (idiom map)
-    ConsumerGroupMetadata GroupMetadata();        // no group.id → InvalidGroupIdException (24), Java's message (ledger 105)
+    IConsumerGroupMetadata GroupMetadata();        // no group.id → InvalidGroupIdException (24), Java's message (ledger 105)
 
     // non-blocking / instantaneous in Java → stays sync (idiom map; consumer-threading §1).
     // Java's methods, as every Java getter is: each returns a fresh owned snapshot per call.
@@ -531,22 +551,23 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
 }
 
 public sealed class AsyncKafkaConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValue> {   // Java `KafkaConsumer` (KIP-848)
-    // 3-param ctor (decision A) — Java KafkaConsumer(Map, Deserializer<K>, Deserializer<V>), KafkaConsumer.java:609.
-    // Java's (Map) and (Properties) constructors are not translated (§4 Serializers).
-    public AsyncKafkaConsumer(IReadOnlyDictionary<string, object?> configs,
-        IDeserializer<TKey> keyDeserializer, IDeserializer<TValue> valueDeserializer);   // typed values, §4 Config
+    // Java KafkaConsumer(Map) and KafkaConsumer(Map, Deserializer<K>, Deserializer<V>); no public constructor.
+    public static Task<AsyncKafkaConsumer<TKey, TValue>> Create(
+        IReadOnlyDictionary<string, object?> configs, CancellationToken cancellationToken = default);
+    public static Task<AsyncKafkaConsumer<TKey, TValue>> Create(IReadOnlyDictionary<string, object?> configs,
+        IAsyncDeserializer<TKey>? keyDeserializer, IAsyncDeserializer<TValue>? valueDeserializer,
+        CancellationToken cancellationToken = default);   // typed values, §4 Config
 }
 
 public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValue> {    // Java `MockConsumer`
-    // Deviation (§7): the ctor TAKES the deserializers (Java's mock doesn't) — its Poll decodes native
-    // bytes like the real consumer. AddRecord stays BYTES-in (Java's is typed-in) — tests the deserialize
-    // path in isolation + forced by the bytes-only core ABI. Mock helpers are inherent, not on IAsyncConsumer.
-    public AsyncMockConsumer(IDeserializer<TKey> keyDeserializer, IDeserializer<TValue> valueDeserializer);  // "latest"
-    public AsyncMockConsumer(IDeserializer<TKey> keyDeserializer, IDeserializer<TValue> valueDeserializer,
-        string autoOffsetReset);           // null: IllegalArgumentException, as Java's MockConsumer(String)
-    public void AddRecord(string topic, int partition, long offset, byte[]? key, byte[]? value);
-    public Task Rebalance(IReadOnlyCollection<TopicPartition> newAssignment);    // Java MockConsumer.rebalance, rebalance_cb (ledger 48)
-    public Task LosePartitions(IReadOnlyCollection<TopicPartition> partitionsLost);  // lose_partitions_cb (ledger 48)
+    // Java's shape: no deserializers, typed records (ledger 626, 627). Mock helpers are inherent, not on
+    // IAsyncConsumer.
+    public AsyncMockConsumer(string offsetResetStrategy);   // null: IllegalArgumentException, as Java's MockConsumer(String)
+    public void AddRecord(ConsumerRecord<TKey, TValue> record);   // Java MockConsumer.addRecord
+    public Task Rebalance(IReadOnlyCollection<TopicPartition> newAssignment,
+        CancellationToken cancellationToken = default);    // Java MockConsumer.rebalance, rebalance_cb (ledger 48)
+    public Task LosePartitions(IReadOnlyCollection<TopicPartition> partitionsLost,
+        CancellationToken cancellationToken = default);    // lose_partitions_cb (ledger 48)
     public void SetPollException(KafkaException? exception);                     // Java setPollException (decision 15); null clears
 }
 
@@ -559,7 +580,8 @@ public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValu
 // (decision 27; ffi §B1). Grown in two sub-phases: the core loop (M5/P8a) + the query family
 // (`Committed` / `OffsetsForTimes` / `BeginningOffsets` / `EndOffsets` / `PartitionsFor` /
 // `ListTopics`, added additively in M5/P8b).
-// KafkaConsumer<K,V> / MockConsumer<K,V> mirror the async pair's 3-param / deserializer-taking ctors.
+// KafkaConsumer<K,V> mirrors AsyncKafkaConsumer<K,V>'s Create; MockConsumer<K,V> has
+// MockConsumer(string offsetResetStrategy) and AddRecord(ConsumerRecord<TKey, TValue> record), as the async mock.
 public interface IConsumer<TKey, TValue> : IConsumerCommon, IDisposable {   // Java `Consumer<K,V>` (synchronous)
     ConsumerRecords<TKey, TValue> Poll(TimeSpan timeout);      // blocks; Wakeup() interrupts (one-shot)
     void Subscribe(IReadOnlyCollection<string> topics);
@@ -607,15 +629,15 @@ public interface IConsumer<TKey, TValue> : IConsumerCommon, IDisposable {   // J
 }
 
 public sealed class KafkaConsumer<TKey, TValue> : IConsumer<TKey, TValue> {   // Java `KafkaConsumer` (KIP-848), synchronous
-    public KafkaConsumer(IReadOnlyDictionary<string, object?> configs,
-        IDeserializer<TKey> keyDeserializer, IDeserializer<TValue> valueDeserializer);  // 3-param (decision A); typed values, §4 Config
+    // Java KafkaConsumer(Map) and KafkaConsumer(Map, Deserializer<K>, Deserializer<V>); no public constructor.
+    public static KafkaConsumer<TKey, TValue> Create(IReadOnlyDictionary<string, object?> configs);
+    public static KafkaConsumer<TKey, TValue> Create(IReadOnlyDictionary<string, object?> configs,
+        IDeserializer<TKey>? keyDeserializer, IDeserializer<TValue>? valueDeserializer);   // typed values, §4 Config
 }
 
 public sealed class MockConsumer<TKey, TValue> : IConsumer<TKey, TValue> {    // Java `MockConsumer`, synchronous
-    public MockConsumer(IDeserializer<TKey> keyDeserializer, IDeserializer<TValue> valueDeserializer);  // "latest"
-    public MockConsumer(IDeserializer<TKey> keyDeserializer, IDeserializer<TValue> valueDeserializer,
-        string autoOffsetReset);           // deviation §7: takes deserializers (Java's mock doesn't); null as Java's
-    public void AddRecord(string topic, int partition, long offset, byte[]? key, byte[]? value); // bytes-in (§7); inherent
+    public MockConsumer(string offsetResetStrategy);   // null: IllegalArgumentException, as Java's MockConsumer(String)
+    public void AddRecord(ConsumerRecord<TKey, TValue> record);   // Java MockConsumer.addRecord — inherent
     public void Rebalance(IReadOnlyCollection<TopicPartition> newAssignment);  // Java MockConsumer.rebalance — inherent (M9/P6)
     public void LosePartitions(IReadOnlyCollection<TopicPartition> partitionsLost);  // Java MockConsumer.losePartitions — inherent
     public void SetPollException(KafkaException? exception);                     // Java setPollException (decision 15); null clears
@@ -659,11 +681,21 @@ callback-parity work: a listener or commit callback can now call back into its o
 consumer, which is what Java gets for free. (The **producer's** half — Java's
 `send(record, Callback)` — closed later, in M14/P1; see the §4 delivery-callback
 divergence. This sentence used to read "the callback-parity work" unqualified, which
-was true of the consumer only.) Still to come:
-headers for the deserializers (row 153; each `ConsumerRecord`'s `Headers` are its own, writable
-copies today, ledger 293). ⚠ The typed **producer** is **no longer** deferred — it shipped in
+was true of the consumer only.) The deserializers get the headers through
+`IDeserializerWithHeaders<T>` (M23/P3, §4 **Serializers**); each `ConsumerRecord`'s `Headers()` is its
+own, writable `RecordHeaders` (ledger 293). ⚠ The typed **producer** is **no longer** deferred — it shipped in
 M11/P5 (generic-only, see the producer sketch above); this line said otherwise until
 M14/P1 corrected it, and the producer completion model (§A7) turned out not to gate it.
+Not offered, the C ABI having no entry point for them: Java's `clientInstanceId(Duration)`,
+`registerMetricForSubscription(KafkaMetric)` and `unregisterMetricFromSubscription(KafkaMetric)`
+(KIP-714), which the Rust core does not translate yet; the XML docs of `IConsumer` and
+`IAsyncConsumer` say so. Goes when the C ABI has them.
+`Metrics()` on the real consumers lacks Java's network and app-info metrics: the connection, request
+and I/O metrics Java's `Selector` adds to `consumer-metrics` (`connection-count`, `request-total`,
+...), the per-node `consumer-node-metrics` group, and the `app-info` group (`version`, `commit-id`,
+`start-time-ms`). The core's `Selector` registers no metrics yet and nothing in the core registers
+Java's `AppInfoParser` metrics, so the binding cannot report them; the XML doc of `Metrics()` says
+so. Goes when the core registers them.
 
 The **admin client** shipped in M15 as `IAdmin` (`KafkaAdminClient` /
 `MockAdminClient`), a Mode A port over the `kafka_admin_*` ABI; its decisions are in
@@ -671,8 +703,8 @@ The **admin client** shipped in M15 as `IAdmin` (`KafkaAdminClient` /
 sync `IAdmin` (`KafkaAdminClient` / `MockAdminClient`; Results hold `KafkaFuture` /
 `KafkaFuture<T>`) and async `IAsyncAdmin` (`AsyncKafkaAdminClient` / `AsyncMockAdminClient`;
 `Async*Result` types hold `AsyncKafkaFuture` / `AsyncKafkaFuture<T>`). Since M19/P1 that core is
-on the uniform C FFI: each future is a `KafkaFutureImpl` over an eager `get_cb`
-(`ffi-marshalling.md` §C1). `MockAdminClient` and `AsyncMockAdminClient` have Java's two
+on the uniform C FFI: each future is its flavour's engine (`KafkaFutureImpl` or `AsyncKafkaFutureImpl`)
+over an eager `get_cb` (`ffi-marshalling.md` §C1). `MockAdminClient` and `AsyncMockAdminClient` have Java's two
 constructors, `()` and `(brokers, controller)`, and Java's nested `Builder`, over
 `kafka_admin_MockAdminClient_Builder_*` (ledger 106). Their `Close` does nothing, as Java's mock
 (decision 21).
@@ -696,6 +728,27 @@ public interface ISerde<T> : IDisposable {                            // Java Se
 // Java's defaults (rule 10): ISerializerWithHeaders<T>, IDeserializerWithHeaders<T>, ISerializerWithConfigure<T>,
 // IDeserializerWithConfigure<T>, ISerdeWithConfigure<T>, with SerializerExtensions, DeserializerExtensions, SerdeExtensions.
 
+// The async serdes (M23/P7, split as the sync ones in M23/P10), taken by the async clients only:
+public interface IAsyncSerializer<T> {
+    ValueTask<ReadOnlyMemory<byte>?> Serialize(string topic, T? data,
+        CancellationToken cancellationToken = default);                // Java serialize(String, T)
+}
+public interface IAsyncSerializerWithHeaders<T> : IAsyncSerializer<T> {
+    ValueTask<ReadOnlyMemory<byte>?> Serialize(string topic, IHeaders headers, T? data,
+        CancellationToken cancellationToken = default);                // Java serialize(String, Headers, T)
+}
+public interface IAsyncDeserializer<T> {
+    ValueTask<T?> Deserialize(string topic, ReadOnlyMemory<byte> data,
+        CancellationToken cancellationToken = default);                // Java deserialize(String, byte[])
+}
+public interface IAsyncDeserializerWithHeaders<T> : IAsyncDeserializer<T> {
+    ValueTask<T?> Deserialize(string topic, IHeaders headers, ReadOnlyMemory<byte> data,
+        CancellationToken cancellationToken = default);                // Java deserialize(String, Headers, ByteBuffer)
+}
+public interface IAsyncDeserializerWithRetention<T> : IAsyncDeserializerWithHeaders<T> { }   // data may be kept (§6.4)
+// IAsyncSerializerWithConfigure<T>, IAsyncDeserializerWithConfigure<T>, with AsyncSerializerExtensions and
+// AsyncDeserializerExtensions running Java's defaults; each built-in has an Async<Name>Serializer / Async<Name>Deserializer.
+
 public static class Serdes {     // Java `Serdes`: a new serde per call, Java wire-format parity
     public class WrapperSerde<T> : ISerdeWithConfigure<T> { … }       // Java Serdes.WrapperSerde: one pair, configured and disposed together
     public sealed class StringSerde : WrapperSerde<string> { … }      // and one nested serde per built-in
@@ -708,7 +761,7 @@ public static class Serdes {     // Java `Serdes`: a new serde per call, Java wi
     public static ISerde<double?> Double();
     public static ISerde<bool?>   Boolean();
     public static ISerde<Guid?>   UUID();        // ⚠ UUID.toString() as text, NOT 16 raw bytes
-    public static ISerde<ReadOnlyMemory<byte>?> ByteBuffer();   // the deserializer copies (§6.4)
+    public static ISerde<ReadOnlyMemory<byte>?> ReadOnlyMemory();   // the deserializer's memory form does not copy (§6.4)
     public static ISerde<object?> Void();        // the deserializer throws for any data, as Java's
     public static ISerde<T> SerdeFrom<T>();
     public static ISerde<T> SerdeFrom<T>(ISerializer<T> serializer, IDeserializer<T> deserializer);
@@ -726,12 +779,28 @@ Deliberate deviations, recorded (§4 decision-point latitude; consumer-threading
   awaited/sent). Sync because a span can't cross an `await` and serde is CPU-bound — also
   Java-faithful (`Deserializer<T>` is sync).
 - **Headers.** Java's headers overloads are rule 10's: `ISerializerWithHeaders<T>` and `IDeserializerWithHeaders<T>`,
-  with extension methods running Java's default. The client tests the type once, at construction. `KafkaProducer` and
-  `AsyncKafkaProducer` pass the record's own `Headers`, writable during the call and sealed after it; the mock producers
-  pass a new, empty `Headers` to each call and drop it, as Java's `MockProducer` does on its empty cluster; the consumers
-  pass the record's own. Java's two deserializer overloads are one span form.
-- **Async serde deferred** — a note only, no async interface; a Schema-Registry path *may* later
-  want one (decided then). Java's SR serdes are themselves sync.
+  with extension methods running Java's default; the headers forms take `IHeaders`, as Java's take `Headers`. The client
+  tests the type once, at construction. `KafkaProducer` and `AsyncKafkaProducer` pass the record's own `RecordHeaders`,
+  writable during the call and sealed after it; the mock producers pass a new, empty `RecordHeaders` to each call and
+  drop it, as Java's `MockProducer` does on its empty cluster; the consumers pass the record's own. Java's two
+  deserializer overloads are one span form.
+- **Async serdes (M23/P7, ledger 536, 538, 539; split in M23/P10).** They have Java's two forms each, as the sync
+  ones (rule 10): `IAsyncSerializer<T>` has `serialize(String, T)` and `IAsyncSerializerWithHeaders<T>` adds
+  `serialize(String, Headers, T)`; `IAsyncDeserializer<T>` has `deserialize(String, byte[])` over a
+  `ReadOnlyMemory<byte>` and `IAsyncDeserializerWithHeaders<T>` adds the headers form. Each method ends with
+  `CancellationToken cancellationToken = default` and returns a `ValueTask`. `AsyncSerializerExtensions.Serialize`
+  and `AsyncDeserializerExtensions.Deserialize` run Java's default, the headers form calling the plain one; the
+  clients choose the form once, when they take the serde (`AsyncSerializerCall`, `AsyncDeserializerCall`), and
+  refuse one that declares a headers form without its interface. The async clients take only these; the sync
+  clients only the sync interfaces. An async deserializer's `data` is valid until its `ValueTask` completes,
+  unless the class also has the marker `IAsyncDeserializerWithRetention<T> : IAsyncDeserializerWithHeaders<T>`,
+  whose permission applies to the `data` of the headers form, the form the consumers call on it. Each built-in
+  has an `Async<Name>Serializer` / `Async<Name>Deserializer` class that implements the forms its sync twin does
+  and delegates to it; there is no public sync-to-async adapter. A configurable one implements `IAsyncSerializerWithConfigure<T>` / `IAsyncDeserializerWithConfigure<T>`,
+  whose `Configure` returns a `ValueTask` and ends with `CancellationToken cancellationToken = default`
+  (`AsyncSerializerExtensions.Configure` and `AsyncDeserializerExtensions.Configure` run Java's default; ledgers
+  571, 572); the asynchronous `Create` awaits it on a serde it builds (§4 **Serializers**). An asynchronous
+  serde is closed only through `IAsyncDisposable` (ledger 575).
 - **`Serialize` returns `ReadOnlyMemory<byte>?`**, not Java's `byte[]` (M23/P1, ledger 400).
   Python's serializer may return any buffer; .NET's form of that is `ReadOnlyMemory<byte>`,
   which can be a whole array, a slice of one, or native memory behind a `MemoryManager<byte>`,
@@ -757,7 +826,7 @@ its C# realization, and where the enforcing rule lives.
 
 | Java | C# idiom | Rule / detail |
 |---|---|---|
-| `Future<RecordMetadata>` | `Task<RecordMetadata>`; on `IAsyncProducer.Send` wrapped as `AsyncKafkaFuture<RecordMetadata>` (a struct over `KafkaFutureImpl` with Java's `KafkaFuture` members, whose `Get()` returns a `Task`; a deliberate deviation so the two stages are distinguishable — M11/P3.6); on `IProducer.Send` it is `KafkaFuture<RecordMetadata>` (a struct over `KafkaFutureImpl` with Java's `KafkaFuture` members, whose blocking `Get()` is Java's `get()`; the name pairs with `AsyncKafkaFuture` — Java's `org.apache.kafka.common.KafkaFuture` is the Admin type, mapped to `Task<T>` — M11/P4.2). Since M15/P14 Java's Admin `KafkaFuture<T>` maps to `KafkaFuture<T>` in the sync admin Results and to `AsyncKafkaFuture<T>` in the async ones, with non-generic `KafkaFuture` / `AsyncKafkaFuture` for Java's `KafkaFuture<Void>`. This supersedes the 'mapped to `Task<T>`' note (M11/P4.2 D10). Which one a method returns: §4 Sync vs async, the M15/P14 a/b rule. | a `KafkaFutureImpl` (decision 4a) completed on the client's drain thread — producer ffi §A7, consumer ffi §B7; admin: one per native future, completed by its eager `get_cb` delivery on the admin drain thread, ffi §C1 (decisions 5, 8) |
+| `Future<RecordMetadata>` | `Task<RecordMetadata>`; on `IAsyncProducer.Send` wrapped as `AsyncKafkaFuture<RecordMetadata>` (an abstract class, whose engine `AsyncKafkaFutureImpl` is the future, with Java's `KafkaFuture` members, whose `Get()` returns a `Task`; a deliberate deviation so the two stages are distinguishable — M11/P3.6); on `IProducer.Send` it is `KafkaFuture<RecordMetadata>` (an abstract class, whose engine `KafkaFutureImpl` is the future, with Java's `KafkaFuture` members, whose blocking `Get()` is Java's `get()`; the name pairs with `AsyncKafkaFuture` — Java's `org.apache.kafka.common.KafkaFuture` is the Admin type, mapped to `Task<T>` — M11/P4.2). Since M15/P14 Java's Admin `KafkaFuture<T>` maps to `KafkaFuture<T>` in the sync admin Results and to `AsyncKafkaFuture<T>` in the async ones, with non-generic `KafkaFuture` / `AsyncKafkaFuture` for Java's `KafkaFuture<Void>`. This supersedes the 'mapped to `Task<T>`' note (M11/P4.2 D10). Which one a method returns: §4 Sync vs async, the M15/P14 a/b rule. Both are abstract classes since M25/P3 (§4 Futures). | the flavour's engine, `KafkaFutureImpl` or `AsyncKafkaFutureImpl` (decision 4a; M25/P3), completed on the client's drain thread — producer ffi §A7, consumer ffi §B7; admin: one per native future, completed by its eager `get_cb` delivery on the admin drain thread, ffi §C1 (decisions 5, 8) |
 | `send` — **blocks** *and* returns `Future<RecordMetadata>` | `ValueTask<AsyncKafkaFuture<RecordMetadata>>` on `IAsyncProducer`; the outer stage is the block (it completes at the core's handover `cb`; no thread parked), the inner `AsyncKafkaFuture` is the `Future` (`await future.Get()` = Java's `future.get()`); on `IProducer` it is `KafkaFuture<RecordMetadata>` — `Send` is the block (the blocking `send_with_callback`, ≤ `max.block.ms`), `future.Get()` is the `Future` (M11/P4.2) | M11/P3.5, M11/P3.6, M11/P4.2, ffi §A1 |
 | **blocks** in Java, **or** returns `Future<T>`, **or** takes a completion callback — any one is enough (producer `send`/`flush`/`close`/`partitionsFor`; consumer `poll`/`commitSync`/`position`/`subscribe`/`assign`/`pause`/`resume`/`unsubscribe`) | `Task`/`Task<T>` on the **async** interface (`IAsyncProducer`/`IAsyncConsumer`) + `CancellationToken`; method name **mirrors Java** (no `Async` suffix) | the three async triggers — §4 **Sync vs async**; best-effort cancel ffi §A7/§B7. `seek` and `currentLag` block in Java too: a `Task` on `IAsyncConsumer` over `seek_*_cb` / `current_lag_cb`, a blocking member on `IConsumer` (decision 22, ledger 103) |
 | `close()` / `AutoCloseable` | `IAsyncDisposable.DisposeAsync()` (+ `IDisposable`) | graceful close, then join the client's drain thread, wait for the in-flight uses, and destroy on the closing thread — §4 **Close/Dispose**; ffi §A7, §B2 |
@@ -767,7 +836,7 @@ its C# realization, and where the enforcing rule lives.
 | `ConcurrentModificationException` (consumer is one-op-in-flight) | `ConcurrentModificationException`, sync and async, with Java's `acquire()` message, from the binding's owner check and the core's -2 alike (decision 17). | ffi §B5 |
 | `ConsumerRebalanceListener` | `IConsumerRebalanceListener` — **sync `void`** methods, on both consumers; on `IAsyncConsumer` also `IAsyncConsumerRebalanceListener` — `Task` methods (M19/P1). Java's `onPartitionsLost` default is an extension method in `ConsumerRebalanceListenerExtensions` / `AsyncConsumerRebalanceListenerExtensions`; a listener replaces it by implementing `I…WithPartitionsLost` (rule 10), and `Subscribe` refuses a public `OnPartitionsLost` without it. Registered by the `Subscribe(topics, callback)` and `Subscribe(pattern, callback)` overloads | Each method reports through `__set_callback_result`; the rebalance waits for the report. See the §4 **rebalance-listener divergence**; ffi §B6, consumer-threading §31 |
 | `OffsetCommitCallback` | `IOffsetCommitCallback` — **sync `void`** `OnComplete(offsets, exception)` (`exception` is `Exception?`, the class of the error's id); passed to the `CommitAsync(callback)` / `CommitAsync(offsets, callback)` overloads (M9/P7 — **shipped**); on `IAsyncConsumer` also `IAsyncOffsetCommitCallback` — `Task OnComplete(offsets, exception)`, passed to two more `CommitAsync` overloads (M19/P1) | On `IConsumer` it runs inline on the caller's thread, inside the blocking call that delivers it (`Poll`, `Commit`, `Close`, …); on `IAsyncConsumer`, on the consumer's drain thread (`confluent-kafka-consumer-pump`) (decision 27). `offsets` is `null` on a failed commit (decision 22). An exception it throws, or the async form's faulted or cancelled `Task`, propagates out of the consumer call that delivered it (decision 12, ledger 47). See the §4 **commit-callback divergence**; ffi §B6, consumer-threading §31 |
-| `Callback` (producer, `send(record, Callback)`) | `ICallback` — **sync `void`** `OnCompletion(metadata, exception)`; passed to the second `Send(record, callback)` overload on **both** producer interfaces, which still returns the `KafkaFuture<RecordMetadata>` / `ValueTask<AsyncKafkaFuture<RecordMetadata>>` (M14/P1 — **shipped**); on `IAsyncProducer` also `IAsyncCallback` — `Task OnCompletion(metadata, exception)`, passed to a third `Send(record, callback)` overload (M19/P1) | ⚠ **not the caller's task** — one ABI `Callback_t` per record (ffi §A6, decision 10). It fires on the producer's completion thread, on both surfaces, **before** the record's future completes (decision 36), with **non-null** `-1` placeholder metadata on failure; the one exception: for a serializer's `ApiException`, `KafkaProducer` / `AsyncKafkaProducer` run it once inside `Send`, on the caller's thread, with the placeholder, before the failed future is returned, and nothing crosses the ABI (§3); `exception` is `Exception?` (ledger 33). See the §4 **delivery-callback divergence**; ffi §A6/§A7 |
+| `Callback` (producer, `send(record, Callback)`) | `ICallback` — **sync `void`** `OnCompletion(metadata, exception)`; passed to the second `Send(record, callback)` overload on **both** producer interfaces, which still returns the `KafkaFuture<RecordMetadata>` / `ValueTask<AsyncKafkaFuture<RecordMetadata>>` (M14/P1 — **shipped**); on `IAsyncProducer` also `IAsyncCallback` — `Task OnCompletion(metadata, exception)`, passed to a third `Send(record, callback)` overload (M19/P1) | ⚠ **not the caller's task** — one ABI `Callback_t` per record (ffi §A6, decision 10). It fires on the producer's completion thread, on both surfaces, **before** the record's future completes (decision 36), with **non-null** `-1` placeholder metadata on failure; the one exception: for a serializer's `ApiException`, `KafkaProducer` / `AsyncKafkaProducer` run it once inside `Send`, on the caller's thread (behind an awaited serializer, on the thread that ended the serialization), with the placeholder, before the failed future is returned, and nothing crosses the ABI (§3); `exception` is `Exception?` (ledger 33). See the §4 **delivery-callback divergence**; ffi §A6/§A7 |
 | **non-blocking** in Java — a pure local read, or an action with no completion signal (`assignment()`, `subscription()`, `paused()`, `groupMetadata()`, `wakeup()`, mock helpers) | **stays sync** — a plain **method**, a getter included, with Java's name. Except `beginTransaction()`: the core drains the queued sends first, so it waits, and `IAsyncProducer` makes it a `Task`, as Python's async classes make it `async def` | only 8 consumer members qualify — §4 **Sync vs async**, `consumer-threading.md §1` |
 | method `send`, `flush`, `poll` | PascalCase, **mirror Java** — no `Async` suffix (`Send`, `Poll`); the async distinction is carried by the interface (`IAsyncProducer`/`IAsyncConsumer` async; `IProducer`/`IConsumer` the deferred sync mirror), matching `dotnet/.claude/rules/bindings.md §2.2` + the Python sibling | §4 |
 | a `public static final` field or an enum constant (`UNKNOWN_PARTITION`, `ResourceType.ANY`) | Java's own name and spelling, as a C# field: a `const` for a primitive or a string that Java holds as a compile-time constant (`RecordMetadata.UNKNOWN_PARTITION`), a `static readonly` field otherwise (`Uuid.ZERO_UUID`, `Uuid.RESERVED`, `KafkaPrincipal.ANONYMOUS`, the filters' `ANY`, the mock admin clients' `DEFAULT_LOG_DIRS`, the config classes' computed defaults and collections, ledger 386), never a property; an enum member keeps the constant's name (`ResourceType.ANY`); numeric values unchanged. A .NET-only type with no Java constant behind it keeps .NET casing (`ClientQuotaMatchType`). A C# enum's `ToString()` prints the Java constant; where Java's enum overrides `toString()` (`GroupState`, `ClassicGroupState`, `GroupType`, `TransactionState`, `TimestampType`, `IsolationLevel`, `SslClientAuth`) the enum's `ToString()` prints the constant, and Java's text is the static `<Enum>.ToString(value)` of its `<Enum>Methods` class, which the binding also prints and sends. The eight config classes (`ProducerConfig`, `ConsumerConfig`, `AdminClientConfig`, `TopicConfig`, `SaslConfigs`, `SslConfigs`, `SecurityConfig`, `LogLevelConfig`) carry only Java's `public static final` fields, generated from `kafka/` (`*.g.cs`, `cargo xtask generate-error-codes`), each with Java's declared type: a Java compile-time constant is a `const`, any other field a `static readonly` field (ledger 386), a `List` an `IReadOnlyList`, a `Set` an `IReadOnlyCollection`. Their Java methods and the three client classes' constructors are not translated (M22/P2) | ledger 285; M22/P2 |
@@ -776,14 +845,14 @@ its C# realization, and where the enforcing rule lives.
 | a setter Java names apart from its getter (`ListGroupsOptions.inGroupStates`, `ListTransactionsOptions.filterStates`) | Java's setter name (`InGroupStates(..)`, `WithProtocolTypes(..)`, `WithTypes(..)`, `FilterStates(..)`, `FilterProducerIds(..)`, `FilterOnDuration(..)`, `FilterOnTransactionalIdPattern(..)`) beside Java's getter (`GroupStates()`, `FilteredStates()`); no setter where Java has none (`ListOffsetsOptions` takes its `IsolationLevel` through Java's constructor) | ledger 367 |
 | a member .NET forces to be a property | none: a property a .NET interface requires is implemented explicitly beside Java's method (`ConsumerRecords.Count()`, Java's `count()`, and an explicit `IReadOnlyCollection<T>.Count`); the inherited `Exception` ones stay; `PublicJavaMemberShapeTests` and `GeneratedErrorClassesTests` fail on any public property. A name C# forces apart is moved, not renamed: `FeatureUpdate.UpgradeType` (Java's nested enum) sits beside the class as `Confluent.Kafka.Admin.UpgradeType` (CS0102 with Java's `upgradeType()`), as `GroupMembershipOperation` does (ledger 109) | ledger 368 |
 | a .NET-only getter or property | none, except where Java's type has no C# form: `ClientQuotaFilterComponent.MatchType()` tells Java's three `match()` states (`ofEntity`, `ofDefaultEntity`, `ofEntityType`) apart, since C# has no `Optional` that can itself be `null` *(deviation)* | ledger 369 |
-| `byte[]` key/value | `ReadOnlyMemory<byte>` | send: pinned zero-copy — ffi §A4; receive: copy-out (default), keep-alive deferred — ffi §B4 / §6.4 |
-| `Headers` / `Header` (record headers) | `Headers : IEnumerable<Header>` with Java's `Add` / `Remove` / `LastHeader` / `ToArray` and `GetHeaders(key)` for Java's `headers(String)` (CS0542); read-only once a `KafkaProducer` sends the record (`IllegalStateException("RecordHeaders has been closed.")`, Java's class), never on the mocks; a fetched record's are its own and writable | send: the header values are copied by the ABI, which has no borrowed form, a recorded deviation from root `CLAUDE.md` §14 (ledger 301) — ffi §A4 |
+| `byte[]` key/value | `ReadOnlyMemory<byte>` | send: pinned zero-copy — ffi §A4; receive: copy-out (default), keep-alive for a memory-form deserializer — ffi §B4 / §6.4 |
+| `Headers` / `Header` and `RecordHeaders` / `RecordHeader` (record headers) | Java's interfaces `IHeaders : IEnumerable<IHeader>` (`Add` / `Remove` / `LastHeader` / `Headers(key)` / `ToArray`) and `IHeader` (`Key()` / `Value()`) in `Confluent.Kafka.Common.Header`, in every public signature; a user may implement them. Java's classes `RecordHeaders` and `RecordHeader` are `internal` and sealed, in `Confluent.Kafka.Common.Header.Internals` (§3 Java names): a user adds a header with the record's `Headers().Add(key, value)` or passes their own `IHeader`, and never names the classes. They keep Java's members: `RecordHeaders`' three constructors and `SetReadOnly()` / `IsReadOnly()`; `RecordHeader(key, value)` and, for Java's `ByteBuffer` form, `RecordHeader(ReadOnlyMemory<byte>, ReadOnlyMemory<byte>?)`, decoded on first read. A record's headers are read-only once a `KafkaProducer` sends it (`IllegalStateException("RecordHeaders has been closed.")`, Java's class), never on the mocks; a fetched record's are its own and writable. The serializers run and the headers turn read-only before the core's metadata wait, so a send that then fails on that wait has run its serializers and leaves the headers read-only (a retry of the same record through a serializer that adds a header throws that `IllegalStateException`), and a serializer's error comes from `Send` in place of the metadata timeout *(recorded deviation, as Python's: Java waits for the metadata first, so a send that times out on it calls no serializer and leaves the headers writable. Why: the core waits for metadata only after it receives the serialized record. Goes when: the core can wait for a topic's metadata before the record is serialized)* *(Python keeps `Header` / `Headers`)* | ledger 596, 599–601, 606, 608; send: the header values are copied by the ABI, which has no borrowed form, a recorded deviation from root `CLAUDE.md` §14 (ledger 301) — ffi §A4 |
 | opaque handle | `SafeHandle` (owned) / `IntPtr` (transient) | ffi §A2/§B2 |
 | `String` topic / config | UTF-8, hand-marshalled | ffi §A3/§B3 |
-| `Map<String, Object>` / `Properties` (a client's configuration) | one `IReadOnlyDictionary<string, object?> configs` per `Kafka*` constructor; a value of the C# type Java's `parseType` accepts for the key, or Java's text; a `null` meets the key's validator or is not set | §4 **Config**; ffi §0.1, §A5 |
+| `Map<String, Object>` / `Properties` (a client's configuration) | one `IReadOnlyDictionary<string, object?> configs` per `Kafka*` `Create`; a value of the C# type Java's `parseType` accepts for the key, or Java's text; a `null` meets the key's validator or is not set | §4 **Config**; ffi §0.1, §A5 |
 | `Duration` (timeouts: `poll`/`close`/`committed`) | `TimeSpan` | ABI takes `int64_t` ms |
 | `Map` / `Set` / `List` (returns) | `IReadOnlyDictionary` / `IReadOnlyCollection` / `IReadOnlyList` | `IReadOnlySet` post-dates netstandard2.0 → `IReadOnlyCollection` |
-| a Java array `T[]` (`PartitionInfo.replicas()`, `Headers.toArray()`) | a C# array of the mapped element type (`Node[]`, `Header[]`), as Java's | ledger 370 (proposed) |
+| a Java array `T[]` (`PartitionInfo.replicas()`, `Headers.toArray()`) | a C# array of the mapped element type (`Node[]`, `IHeader[]`), as Java's | ledger 370 (proposed) |
 | a Java primitive parameter (`DescribeFeaturesOptions.nodeId(int)`) | the C# primitive (`int`), never `int?`; an `OptionalInt` getter is `int?` | ledger 181 (amended) |
 | a boxed `Long` / `Integer` / `Short` / `Double` / `Float` / `Boolean` / `UUID` as a serde's type | `long?` / `int?` / `short?` / `double?` / `float?` / `bool?` / `Guid?` | null in, null out, as Java's "nullable" serdes (§3 Serdes) |
 | a Java getter that maps an unset field to a sentinel (`NewTopic.numPartitions()`, `orElse(-1)`) | the same sentinel (`-1`); only `Equals` and `ToString` tell unset from the sentinel, as Java's | ledger 371 (proposed) |
@@ -796,23 +865,171 @@ each goes when the reason it gives goes:
 - **Strings.** An unpaired surrogate is encoded as `?` (`0x3F`), as Java's `String.getBytes(UTF_8)`
   does, by `StringSerde` and by every string the binding marshals to the C ABI (topics, header keys,
   group ids, admin strings); a result whose key the core names shows that `?`. A NUL character in a
-  string argument throws `ArgumentException` at the call, because a C string cannot carry it; Java
-  sends it and the broker rejects the name. A NUL in a `SubscriptionPattern` throws too, on the
+  string argument throws `ArgumentException` at the call, because a C string cannot carry it. Java
+  sends it: the broker rejects it in a topic name, but keeps it elsewhere, in offset metadata or a
+  header key for example, so there the binding refuses a string Java commits or sends. A NUL in a
+  `SubscriptionPattern` throws too, on the
   mocks as well, since they pass the pattern to the C ABI like the real consumers; Java sends it,
-  and the broker evaluates it as a regular expression that no topic name can match. Goes when the C
-  ABI takes length-delimited strings.
+  and the broker evaluates it as a regular expression that no topic name can match. On the four
+  consumers, and in the four producers' `SendOffsetsToTransaction`, a NUL in a topic or in the
+  metadata of an offset to commit is refused where a null element or key of the same argument is, so the checks
+  Java makes first (closed, a null element, `group.id`, a negative target time) still come first,
+  and so does, in the real consumers' `Subscribe` and `Assign`, a blank topic (Java's `isBlank`: no
+  character above U+0020, so a NUL counts), which the core checks only in the call the NUL stops;
+  the mocks refuse it too, as their native mock could match the cut name to another topic's state.
+  The core's next check is not made either: a `Subscribe` or `Assign` with a NUL topic on a consumer
+  already assigned, or subscribed the other way, gets the NUL error where Java throws
+  `IllegalStateException` "Subscription to topics, partitions and pattern are mutually exclusive",
+  since the C ABI does not tell the binding how the consumer subscribed.
+  A topic holding a NUL is never assigned, so where Java looks a partition up in the assignment
+  (`Seek`, `Position`, `Pause`, `Resume`, `SeekToBeginning`, `SeekToEnd`, `CurrentLag`, the mocks'
+  `AddRecord`) it gets Java's answer for a partition that is not assigned, as a null partition does
+  where the call takes one (the mocks' `CurrentLag` answers 0, as for a partition with no end
+  offset). The mocks' `AddRecord` and `UpdatePartitions` check the closed state first, as Java's
+  `MockConsumer` does. Like a null, a NUL topic is answered before Java would pause, resume or reset
+  the partitions ahead of it (A refused call does nothing, below).
+  The mock consumers' `OffsetsForTimes` answers a NUL topic as Java's `MockConsumer` answers every
+  map, with `UnsupportedOperationException`, and the mock consumers' constructors answer a NUL
+  strategy as Java's `AutoOffsetResetStrategy.fromString` does, a `by_duration` one with the
+  duration's parse failure as its cause. Not refused, as nothing acts on the
+  cut string: `Seek`'s metadata, which neither Java nor the core reads; `EnforceRebalance`'s reason,
+  which Java's KIP-848 consumer only logs; and the user of a `UserScramCredentialUpsertion`
+  constructor, which only makes the random salt there (`AlterUserScramCredentials` refuses it). The mock
+  producers' `PartitionsFor` takes a NUL topic and answers as Java's `MockProducer`: an empty list,
+  or the injected exception, since no mock constructor takes a cluster and the topic cut at the NUL
+  finds no partitions. Goes when the C ABI takes length-delimited strings.
+- **A null header key.** A user `IHeader` whose `Key()` returns `null` makes `Send` throw Java's
+  `IllegalArgumentException` "Invalid null header key found in headers" on all four producers, at
+  every read of the key, so a key that turns `null` at a later read throws too (ledger 603). On an
+  asynchronous producer that awaits a serializer it ends `Send`'s first stage instead, as every
+  exception after that await does (`IAsyncProducer`). Java's `MockProducer` accepts it; the mocks build the record through the C ABI, which cannot carry it, as
+  for a NUL in a key. The first read is checked after the serializers and before the pin (§1), the
+  later ones in the record build, so all before the core's metadata wait, where Java's `doSend`
+  waits for metadata first: with metadata missing, Java
+  fails the future and the callback with a `TimeoutException` before it reaches the check (ledger
+  607, proposed). Goes when the C ABI carries a null key and the core checks it after its metadata
+  wait.
 - **`NewTopic`** with a partition count or a replication factor below -1 throws
   `ArgumentOutOfRangeException` at construction; Java's future fails with
   `InvalidPartitionsException` / `InvalidReplicationFactorException`. The C ABI reads any negative
   as unset, so passing the value on would create the topic with the broker's defaults. Goes when
   the C ABI carries the value.
-- **Admin null names.** An admin RPC with a null topic name or group id inside an argument throws
-  at the call, as Python's does; Java fails that key's future with `InvalidTopicException` /
-  `InvalidGroupIdException`. The C ABI cannot carry the null. Two lookups on a Result answer as
-  Java: `AlterConsumerGroupOffsetsResult.PartitionResult` of a null-topic partition returns a
-  future already failed with Java's `IllegalArgumentException` *(deviation: Java fails it only
-  after the call, and with the call's error if the call failed; the Result cannot see that)*, and
-  `DeleteConsumerGroupOffsetsResult.PartitionResult` throws it at the call, as Java's.
+- **Admin null names.** An admin RPC with a null topic name, group id, partition or topic id inside an
+  argument throws at the call, on all four clients, as Python's does. Where Java does not throw at the
+  call too, it fails that key's future with `InvalidTopicException` / `InvalidGroupIdException` (a null
+  id in `DescribeTopics`: `InvalidTopicException` "The given topic id 'null' cannot be represented in a
+  request."; on Java's mock, `UnknownTopicOrPartitionException` / `UnknownTopicIdException`), or, for a
+  null partition, fails a group's future when it builds the request (`AlterConsumerGroupOffsets`,
+  `DeleteConsumerGroupOffsets`, `ListConsumerGroupOffsets`) or stops its admin thread (`ElectLeaders`).
+  The C ABI cannot carry the null. On a closed client the closed check comes first, as in Python. Java's
+  real client makes no closed check at the call and reads the argument first: an NPE at the call, or
+  that key's failed future. Java's mock has no closed state. Two lookups on a Result answer
+  as Java: `AlterConsumerGroupOffsetsResult.PartitionResult` of a null partition or a null-topic
+  partition returns a future already failed with Java's `IllegalArgumentException` *(deviation: Java
+  fails it only after the call, and with the call's error if the call failed; the Result cannot see
+  that)*, and `DeleteConsumerGroupOffsetsResult.PartitionResult` throws it at the call, as Java's.
+  `ListOffsetsResult.PartitionResult` of a null partition throws Java's `IllegalArgumentException` too,
+  as Java's Result over a `HashMap` (a user's, or its mock's) does. Java's client-built Result throws
+  `NullPointerException` first, from its immutable map. `DescribeProducersResult.PartitionResult` of a
+  null partition throws `IllegalArgumentException` with Java's text, as Python's does. Every Java
+  `DescribeProducersResult` throws `NullPointerException`: only Java's real client builds one, over an
+  immutable map. Both stay: the binding's Results are not Java's immutable maps.
+- **A null `TopicPartition` or `Uuid`.** Both are classes, as Java's (sealed, where Java's `Uuid` is
+  not final), so a `null` can come in, alone, as an element or as a map key. Each method answers it
+  before the argument reaches the C ABI, after the checks Java makes first (closed, owner, group, …),
+  by the first case that fits:
+  1. Java checks for null: the same class and message (`Assign` on the real consumers:
+     `IllegalArgumentException` "Topic partitions to assign to cannot have null or empty topic").
+  2. Java looks the null up and finds nothing: Java's answer, `null` printed as Java prints it (`Pause`:
+     `IllegalStateException` "No current assignment for partition null";
+     `ConsumerRecords.Records(null)`: an empty list).
+  3. Java dereferences it, at the call or later in a future or on its own thread:
+     `ArgumentNullException` at the call, as Python's `TypeError` ("partitions must not contain null";
+     "reassignments must not contain a null key" where the map's values may be null).
+  4. Java accepts it, but the C ABI or a .NET `Dictionary` cannot hold it: the same
+     `ArgumentNullException` (the next bullet).
+  5. Java accepts it and .NET can hold it: it is kept, and `Equals`, `GetHashCode` and `ToString` treat
+     it as Java's do.
+
+  A `null` never reaches `Topic()` or a BCL dictionary key. On an asynchronous client the binding's
+  answer is thrown at the call where its answer for a null topic is, and otherwise comes as its answer
+  for any other partition does: the asynchronous mocks fault the `Task` for `OffsetsForTimes`,
+  `BeginningOffsets`, `EndOffsets` and `LosePartitions`. A Java check that comes before an answer thrown
+  at the call is thrown at the call too: on `AsyncKafkaConsumer`, with a null key, the group error of a
+  `Commit` and the negative-target error of an `OffsetsForTimes`, which fault the `Task` for any other
+  key. The asynchronous producers fault the `Task` of `SendOffsetsToTransaction` with the
+  `ArgumentNullException`, after the core's checks. A `TopicPartition` or `Uuid` parameter or return is
+  annotated nullable where Python's stub says `| None` (`TopicMetadataAndConfig`'s topic id is `Uuid`,
+  as the stub types it). `Equals` and `CompareTo` take a nullable argument because `IEquatable<T>` and
+  `IComparable<T>` require it (CS8767); `CompareTo(null)` throws `ArgumentNullException`, as Java's
+  throws.
+- **A null partition Java keeps.** These throw case 4's `ArgumentNullException` where Java stores or
+  skips the null. The consumer mocks throw it for `Commit` and `CommitAsync` with a null key and for
+  `UpdateBeginningOffsets`, `UpdateEndOffsets` and `UpdateDurationOffsets` (Java's mock stores it with
+  `putAll`). The producer mocks throw it for
+  `SendOffsetsToTransaction`, after the checks Java's mock makes first. The admin mocks throw it for
+  `ListPartitionReassignments` (Java's mock looks the null up and skips it), `ListConsumerGroupOffsets`
+  with one group spec (Java's mock never matches it), and `UpdateBeginningOffsets`, `UpdateEndOffsets`
+  and `UpdateConsumerGroupOffsets` (Java's `putAll` stores it; .NET seeds nothing, the map's other keys
+  included). A null topic id is **Admin null names**. Goes when the C ABI carries a null partition.
+  These stay, as a .NET `Dictionary` cannot hold a null key: the `ConsumerRecords`,
+  `DeleteRecordsResult` and `ListOffsetsResult` constructors and their asynchronous twins, which Java
+  stores as given; and a real `OffsetsForTimes` with a zero timeout, given or from
+  `default.api.timeout.ms`, whose Java answer is a map with the null key.
+- **A refused call does nothing.** Java works through the argument in order and throws when it reaches
+  the null, or a topic holding a NUL; the binding answers it first, so the work Java does before it is
+  not done. `Pause`, `Resume`, `SeekToBeginning` and `SeekToEnd` pause, resume or reset none of the
+  partitions before it (on the mocks, a `Pause` with a partition that is not assigned, not null, and
+  whose topic is neither null nor holds a NUL still pauses the ones before it, as Java's does). The
+  consumer mocks' `Assign` keeps the mock's committed offsets and its subscription type, so a later
+  `Subscribe` succeeds. Java's mock clears the offsets and switches to
+  manual assignment first, so its next `subscribe` throws `IllegalStateException` "Subscription to
+  topics, partitions and pattern are mutually exclusive". The consumer mocks' `Rebalance` clears no
+  records, calls no `OnPartitionsRevoked` and keeps the assignment. Java's mock clears the records,
+  calls `onPartitionsRevoked` for the removed partitions and is left with no assignment. On a real
+  consumer a `Commit` or `CommitAsync` with a null key runs none of the
+  callbacks earlier `CommitAsync` calls left queued, which Java's `commit()` runs first; the next call
+  that delivers callbacks runs them. The admin mocks' `AlterPartitionReassignments` stores or cancels
+  none of the entries before the null key. `DeleteTopics` and `DescribeTopics` with a null id send
+  nothing: Java's mock deletes or describes the other ids and takes a pending `TimeoutNextRequest`,
+  which on .NET is left for the next call, and Java's real `DescribeTopics` sends the request for the
+  other ids. Goes when the C ABI carries a null partition and a null id, and, for a topic holding a
+  NUL, when it takes length-delimited strings.
+- **A null partition's error comes first.** The binding checks the null before the call, so where Java
+  meets another error first, .NET reports the null. A subscribed `MockConsumer`'s `Assign` throws the
+  `ArgumentNullException` where Java's mock throws `IllegalStateException` "Subscription to topics,
+  partitions and pattern are mutually exclusive"; a manually assigned mock's `Rebalance` throws it where
+  Java's mock throws `IllegalArgumentException` "Attempt to dynamically assign partitions while manual
+  assignment in use" (the core mock's check). The consumer mocks' `BeginningOffsets` and `EndOffsets`
+  answer the null before the mock's pending offsets exception and before an earlier partition's missing
+  offset. A real `ListPartitionReassignments` checks every element before it sends, so a null after an
+  empty-topic or negative-partition element is an `ArgumentNullException`, where Java fails the Result
+  with `InvalidTopicException` at the first bad element, as a null topic already does. The admin mocks
+  refuse the null where Java's mock throws `UnsupportedOperationException` "Not implemented yet" for the
+  call: `DeleteRecords` with a non-empty map, `ElectLeaders`, `AlterConsumerGroupOffsets`,
+  `DeleteConsumerGroupOffsets`, `DescribeProducers`, `AbortTransaction`, `ListConsumerGroupOffsets` with
+  more than one group spec, and `ListOffsets` when an entry with a timestamp spec comes before the null
+  key (Java's text is "Not implement yet" for `AlterConsumerGroupOffsets` and `ListOffsets`). Goes when
+  the C ABI carries a null partition. Two orders are .NET's own and stay. With a null options and a null
+  element or key, `ElectLeaders`, `AlterConsumerGroupOffsets`, `DeleteConsumerGroupOffsets` and
+  `ListConsumerGroupOffsets` report the element, as for any other null argument, where Java's
+  `options.timeoutMs()` throws first. `AsyncKafkaConsumer.CommitAsync(offsets, callback)` with an
+  `IAsyncOffsetCommitCallback` reports a null callback before a null key, which comes after its group
+  check, while `AsyncMockConsumer` reports the null key first, as Java's `MockConsumer#commitAsync`
+  reads the map before the callback (Java has no asynchronous callback).
+- **A zero timeout.** A real `BeginningOffsets` or `EndOffsets` with a null element throws
+  `ArgumentNullException` "partitions must not contain null" whatever the timeout, as Python's binding
+  fails for a `None` element; the binding does not read `default.api.timeout.ms` (ledger 639). Java
+  returns an empty map there when the timeout, or without one `default.api.timeout.ms`, is zero. Goes
+  when the C ABI carries a null partition. A timeout under 1 ms counts as zero, for any partition, where
+  Java's `beginningOffsets` tests `Duration.isZero()`. Goes when the C ABI takes a timeout finer than a
+  millisecond.
+- **Sorting a null `Uuid`.** `CompareTo(null)` throws, so `List.Sort()`, `Array.Sort` and
+  `BinarySearch`, with or without `Comparer<Uuid>.Default`, throw `InvalidOperationException` around its
+  `ArgumentNullException`, as Java's sort throws. `OrderBy`, `SortedSet<Uuid>` and a comparer that calls
+  `Comparer<Uuid>.Default.Compare` put the null first, and `List.Sort()` accepts a list in which it
+  never compares the null (`[null, x]`, only nulls), where Java's sort throws. It stays: .NET's default
+  comparer orders null first without calling `CompareTo`.
 - **Undefined enum values.** A number cast to an enum that names no member (`(ResourceType)99`), which a Java
   or Python enum cannot hold, is read as the enum's own Java lookup reads that number: `UNKNOWN` for the four
   ACL enums, `ConfigResourceType`, `ScramMechanism` and `UpgradeType` (`fromCode`, `forId`, `fromType`), and
@@ -826,10 +1043,14 @@ each goes when the reason it gives goes:
   `Metrics`, and `MockProducer`'s and `AsyncMockProducer`'s `PartitionsFor`, `Metrics`,
   `CompleteNext`, `ErrorNext`, `Clear`, `HistoryCount`, `SetSendException`, `SetFlushException`,
   `SetPartitionsForException`, the five `Set*TransactionException` setters
-  and the transaction state readers (`TransactionInitialized` to `UncommittedOffsets`) throw the
-  closed client's `IllegalStateException`, because the native handle is gone; Java answers (Java's
-  mock checks for close only in `send`, `flush`, `fenceProducer` and the transaction methods). Goes
-  when the native object outlives `Close`.
+  and the transaction state readers (`TransactionInitialized` to `UncommittedOffsets`), and
+  `MockConsumer`'s and `AsyncMockConsumer`'s `Rebalance`, `LosePartitions`, `SetMaxPollRecords`,
+  `SetPollException`, `SetOffsetsException`, `UpdateBeginningOffsets`, `UpdateEndOffsets`,
+  `UpdateDurationOffsets`, `ScheduleNopPollTask` and `LastPollTimeout` throw the closed client's
+  `IllegalStateException`, because the native handle is gone; Java answers (Java's producer mock
+  checks for close only in `send`, `flush`, `fenceProducer` and the transaction methods, and of its
+  consumer mock's own methods only `addRecord` and `updatePartitions` check, which throw here too).
+  Goes when the native object outlives `Close`.
 - **The core admin mock.** `MockAdminClient.Builder` checks that live only in the core mock
   (`controller(int)` out of range, `numBrokers` below the log-dir count, `Build()` with no
   brokers, `AddTopic` with a leader without log dirs) and `SetFetchesRemainingUntilVisible` on an
@@ -837,11 +1058,14 @@ each goes when the reason it gives goes:
   and `RuntimeException`. Goes when the core mock throws Java's. `CreateDelegationToken` with no
   renewer throws Java's `IndexOutOfBoundsException` "Index: 0, Size: 0" at the call, as Java's mock
   reads `renewers().get(0)`.
-- **Consumer deserializers.** The config takes no classes, so the consumer has no
-  `key.deserializer` / `value.deserializer` route: a null deserializer throws Java's
-  `ConfigException` "Invalid value null for configuration key.deserializer: must be
-  non-null." (the value likewise), on all four consumers, the mocks included *(Java's `MockConsumer`
-  takes no deserializers)*.
+- **Consumer deserializers.** The config takes no classes. On `KafkaConsumer` and `AsyncKafkaConsumer` a
+  deserializer is an argument of `Create` or, for an argument that is null, a function under `key.deserializer` /
+  `value.deserializer` (§4 **Serializers**); a null argument whose key is missing or null throws Java's
+  `ConfigException` "Invalid value null for configuration key.deserializer: must be non-null." (the value
+  likewise). The mock consumers take no deserializers, as Java's: `AddRecord` takes a typed `ConsumerRecord`,
+  whose key and value `Poll` hands back. They cross the C mock as ids in the record's `void *` slots, resolved
+  through a table in the mock; a polled record is a new instance copied out of the native batch *(deviation:
+  Java returns the instance added)*. The binding's decode tests run the real consumers over the C mock.
 - **Negative partitions.** The consumer leaves a negative partition to the core, which answers as
   Java does: `seek`, `pause`, `resume` and the real consumers' `currentLag` throw
   `IllegalStateException` "No current assignment for partition t--1"; `position` throws "You can
@@ -881,25 +1105,59 @@ out of date). The rule:
 
 1. A type has Java's simple name. An interface adds `I`, an async peer `Async` (`IAsyncProducer`,
    `AsyncKafkaProducer`). A Java nested type C# cannot nest under its name (CS0102) sits beside its outer
-   type with its bare name.
+   type with its bare name. Deviation (M23/P7, ledger 540): Java's `ByteBuffer` serde family is named after the
+   .NET type that stands for `ByteBuffer`: `ReadOnlyMemorySerializer`, `ReadOnlyMemoryDeserializer`,
+   `Serdes.ReadOnlyMemorySerde`, `Serdes.ReadOnlyMemory()`. The allowlist carries the `unmatched` / `missing` pairs.
+   A type keeps its Java kind, or it is a `kind` finding. A Java interface is a C# interface named `I` and Java's
+   name (`IHeader`, never `Header`), which a user can implement as a Java user does; the static class of its static
+   methods (rule 10) is not checked. A Java enum is a
+   C# enum, a Java abstract class an abstract class, and a Java class a class that is neither abstract nor static:
+   never a struct, whose `default` and parameterless constructor Java's class does not have, and which cannot be
+   `null` where Java returns `null`.
 2. A method is the PascalCase of Java's exact name, `get`, `is`, `has` and `should` kept; never a property.
 3. A getter and a setter of one name are overloads.
 4. A Java static method keeps its name and stays a static method, a static factory (a static method that
    builds an object of its type) included: never a constructor, `Parse` or a property.
 5. Fields and constants keep Java's spelling (ledger 285).
 6. Parameters keep Java's names, the interface's declaration first. In an exception's constructor a
-   `Throwable` is `innerException`, and a `String` Java names `s` or `msg` is `message`. A Java `long` and
-   the `TimeUnit` that qualifies it are one `TimeSpan`.
-7. .NET's own forms: `ToString`, `Equals` (with `==` and `!=`), `GetHashCode`; `CompareTo`;
+   `Throwable`, of any class (`InterruptException`'s `InterruptedException`), is `innerException`, and a
+   `String` Java names `s` or `msg` is `message`. A Java `long` and the `TimeUnit` that qualifies it are one
+   `TimeSpan`. A parameter of one of Java's collection interfaces takes its read-only counterpart, so a caller
+   passes what a Java caller passes (a LINQ query is collected with `ToList()`, as a `Stream` with `collect`), and
+   a collection the binding hands to user code, a listener's partitions for one, has the same type:
+
+   | Java | .NET |
+   |---|---|
+   | `Iterable<T>` | `IEnumerable<T>` |
+   | `Collection<T>`, `Set<T>` | `IReadOnlyCollection<T>` (netstandard2.0 and .NET Framework have no `IReadOnlySet<T>`) |
+   | `List<T>` | `IReadOnlyList<T>` |
+   | `Map<K, V>` | `IReadOnlyDictionary<TKey, TValue>` |
+
+   CKRDA0013 checks each parameter it pairs with Java's. A method keeps the copy it makes of a collection it
+   stores: the type says what it reads, not that the caller's collection stays unchanged.
+7. .NET's own forms: `ToString`, `Equals`, `GetHashCode`; `CompareTo`;
    `GetEnumerator` for `Iterable`; `Dispose` / `DisposeAsync` for `Closeable`; `Message` /
    `InnerException`; `IEquatable<T>.Equals`; a C# enum covers `name`, `ordinal`, `values` and `valueOf`.
+   `Equals` and `IEquatable<T>.Equals` stand for Java's `equals`, `GetHashCode` for `hashCode`: a type overrides
+   them exactly where its Java type, or a Java supertype, overrides those (CKRDA0013), and elsewhere both compare
+   references, as Java's do. No public type has an `operator ==` or `!=`, a record's included: `==` compares
+   references, as Java's does, and cannot be added or removed after a release without changing what a user's `==`
+   means (CKRDA0018).
    `Enum.GetValues` and `CompareTo` order by value, not by Java's declaration (`ConfigResourceType`…), and
-   `Enum.Parse` accepts numbers and comma lists; the binding's own lookups never use it. A member that overrides
+   `Enum.Parse` accepts numbers and comma lists; the binding's own lookups never use it. Every member's number is
+   written out and never changes once released, since C# compiles it into each caller: a constant Java adds sits at
+   Java's place in the declaration, with Java's integer field or else the next unused number
+   (`PublicJavaEnumConstantsTests` pins them; CKRDA0017 asks for the written number in `src/`, and CA1069 refuses
+   two members with one number). A member that overrides
    or implements a `System` member keeps its parameter names. A method may end with an
    optional `CancellationToken cancellationToken`.
 8. Java's constructor and method overloads, each in Java's parameter order; a `Properties` overload is its
    `Map` overload, and an overload taking a `java.util.regex.Pattern` is not translated. A Java abstract
-   class's constructors are `protected`; a struct or sealed class has none. Each overload is a member of its own:
+   class's constructors are `protected`; a struct or sealed class has none. The constructors of the four real
+   clients (`KafkaProducer`, `AsyncKafkaProducer`, `KafkaConsumer`, `AsyncKafkaConsumer`) are static `Create`
+   methods with the constructor's parameters in Java's order, and the classes have no public constructor
+   *(deviation, ledger 573. Why: building a client may await a serde's `Configure`, which a constructor cannot)*;
+   the asynchronous ones return a `Task` and take rule 7's token. Each overload is a member of its own:
    no public or protected method or constructor, on any public type, takes an optional parameter other than a last
    `CancellationToken cancellationToken` (rule 7). A default is compiled into each caller, so a parameter added
    later breaks every caller compiled before it, where a new overload breaks none.
@@ -911,7 +1169,15 @@ out of date). The rule:
    every C# version. A Java static field of the enum (`SslClientAuth.VALUES`) is a `static readonly` field of the
    `<Enum>Methods` class, outside the blocks, since a block cannot hold one (CS9282). Java's `toString()` override
    is a static `ToString(<Enum>)` in the `extension(<Enum>)` block: an instance extension named `ToString` is never
-   called.
+   called. CKRDA0015 checks the class's `s_values` or `VALUES`, Java's `values()` or `VALUES` written out, since
+   `Enum.GetValues(Type)` is not Native AOT safe: it lists every member of the enum once, as `Enum.MEMBER`, in
+   declaration order. A list of anything else about the members is built from that list (`SecurityProtocol`'s
+   `s_names`, `ElectionType`'s "must be one of" text, ledger 640). CKRDA0015 also checks each `switch` expression of the class that names a member of
+   its enum, the lookups written out for the same reason (`FromString`, `ForId`, `MechanismName`): every member
+   has an arm, in its pattern or its answer, or is the default arm's answer (`_ => UNKNOWN`), and no member has
+   two arms; the arms' order is free. A lookup written another way is not checked: the `FromCode` range casts of
+   `AclOperation`, `AclPermissionType`, `PatternType` and `ResourceType`, and `ScramMechanism`'s
+   `FromMechanismName` (follow-up F13).
 10. A Java interface's `default` method is not declared on the .NET interface, which cannot hold a body on
     netstandard2.0. It is an extension method in a top-level static class named after the interface without
     its `I` plus `Extensions`, beside it (`ConsumerRebalanceListenerExtensions`). An interface
@@ -934,6 +1200,14 @@ out of date). The rule:
     what to implement *(best effort: under trimming or Native
     AOT an uncalled method can be removed, and then the check passes)*.
 
+**No public class from an `internals` package.** `RecordHeader` and `RecordHeaders` are `internal`: Java's package is
+`common.header.internals` and they are not `@InterfaceAudience.Public` (root `CLAUDE.md` §2), and C# makes no exception
+for them, so `java-api.txt` does not list them (ledger 608). A user adds headers with `IHeaders.Add` or their own
+`IHeader` *(the Rust core keeps the two classes public with `public-in-rust`, and Python keeps public `Header` /
+`Headers`; a .NET user who builds a `ConsumerRecord` or a `RecordDeserializationException` writes their own
+`IHeaders`)*. Outside the Public list only `MockAdminClient` (Java's test jar) and the exception classes (§2
+**Errors**) are public.
+
 A difference is fixed or listed, in `analyzers/`: `java-name-allowlist.txt` (kept on purpose, each group
 under a comment saying why), `java-name-pairs.txt` (a renamed type and the Java type it translates, so its
 members are compared) or `java-name-baseline.txt` (gaps still to fix). The lists only shrink: a line that
@@ -952,15 +1226,16 @@ where it is needed, in one concise code comment (§4 Comments).
 | Decision | Default | Why / when |
 |---|---|---|
 | **Namespace / package id** | **`Confluent.Kafka`** — the assembly and package id (same identity as ckd, which this client is meant to replace), and the root of the namespaces: each public type is in its Java package's namespace below it (§2), none in `Confluent.Kafka` itself. ⚠ **Strong gate — revisit before publishing:** a shared id means a project can hold ckd 2.x **or** this client, never both, so ckd's Schema-Registry / OAuthBearer packages can't be mixed in. Decide then: own SR integration, or diverge the id. | before any public type |
+| **Target frameworks** | `net462`, `netstandard2.0` and `net10.0` (ledger 648): Microsoft-supported runtimes only, so no `net8.0` build, as .NET 8 left Microsoft support on 2026-11-10. A .NET 8 or 9 application gets the `netstandard2.0` build, which runs there, Native AOT included, but is not a supported setup (README, Platforms). Every test and tool project targets `net10.0` (the unit tests also `net462`) and CI installs no .NET 8 runtime; `tests/Confluent.Kafka.UnitTests.NetStandard` and AotSmoke's `-p:ConfluentKafkaNetStandard=true` publish test the `netstandard2.0` build on .NET 10 (ledger 649), and the package smoke test (`tools/PackageSmoke`, `.semaphore/test-nupkg.sh` / `.ps1`) runs a `net8.0` build, rolled forward to .NET 10, against the package's own `netstandard2.0` asset and the dependencies its nuspec lists (PR #365 review). The `netstandard2.0` build refuses a `Half`, `Int128` or `UInt128` config value, which the `net10.0` build takes: .NET Standard 2.0 has no such types (ledger 652). | a .NET release entering or leaving Microsoft support |
 | **Disposal** | Both `IAsyncDisposable.DisposeAsync()` (primary; closes, joins the client's drain thread and destroys on the closing thread, §4 **Close/Dispose**, without blocking a thread) and `IDisposable.Dispose()` (blocking fallback). `close(Duration)` → `Close(TimeSpan)` where Java keeps it (no `Async` suffix — mirrors Java). The consumer's `close(Duration)` is deprecated in Java and not translated: the consumer has `Close()` and `Close(CloseOptions)` over `close_with_options[_cb]` (decision 22). The producer has it (M19/P1, ledger 82): `void Close(TimeSpan)` on `IProducer` and `Task Close(TimeSpan, CancellationToken)` on `IAsyncProducer`, over `kafka_producer_Producer_close_with_timeout_cb`. The timeout bounds the drain of the queued sends and the close; the delivery reports are then awaited without a bound, as Java's `close(Duration)` joins its I/O thread. A negative timeout throws `IllegalArgumentException` with Java's message, "The timeout cannot be negative.", on `KafkaProducer` and `AsyncKafkaProducer`, before the closed check, as in Java; the mocks close as for zero, as Java's mock never reads the timeout. `TimeSpan.Zero` is valid. Admin (M15/P14): `IAsyncAdmin : IAsyncDisposable, IDisposable` follows this default; the sync `IAdmin : IDisposable` only (as `IProducer` / `IConsumer`), with a blocking `void Close()` and `void Close(TimeSpan)`. `IAsyncAdmin` has `Task Close(CancellationToken)` and `Task Close(TimeSpan, CancellationToken)` (ledger 175). `Close()` and `Dispose` call `kafka_admin_Admin_close_cb`, and `Close(TimeSpan)` calls `kafka_admin_Admin_close_with_timeout_cb`. The sync flavour waits on a `Completion` (decision 4a), as Python's sync admin does. The async flavour completes its `Task` from the `cb`, and its token ends only the caller's wait. A negative timeout throws `IllegalArgumentException` with Java's message before the closed check (ledgers 82, 174). The mocks' `Close` does nothing and reads no timeout, as Java's mock (decision 21, ledger 174); `Dispose` still frees the native mock. | first client type |
-| **Cancellation** | `CancellationToken` on every async method, honored best-effort. **Producer:** the `Send` token never cancels the record. Already cancelled at the call: `Send` throws `OperationCanceledException` and nothing is sent. If it fires while a queued record waits, the first stage (the `ValueTask` that hands back the future) still waits for the hand-over, up to `max.block.ms`, then ends with `OperationCanceledException` carrying the token, whatever the outcome, as Python's `send` does. A record the producer took is still sent, and its delivery callback fires once; a record `Close` fails runs none. After the hand-over, and for a record taken or refused inside the call, the token does nothing. `Get(token)` ends only that wait, and `Cancel(bool)` on a send's future returns `false` (Java's `FutureRecordMetadata`). CKD's token cancels the one Task it returns. **Consumer:** maps to `wakeup()` → the in-flight op cancels/faults (ffi §B7). A host-idiom addition Java lacks (allowed by `dotnet/.claude/rules/bindings.md §2`). | first async method |
+| **Cancellation** | `CancellationToken` on every async method, honored best-effort. CKRDA0016 checks that each public one in `src/` ends with `CancellationToken cancellationToken = default`, except a callback the client calls (`On…`), the futures (`KafkaFuture`, `AsyncKafkaFuture`) and a member that implements or overrides a `System` one (`DisposeAsync`). **Producer:** the `Send` token never cancels the record. Already cancelled at the call: `Send` throws `OperationCanceledException` and nothing is sent. If it fires while a queued record waits, the first stage (the `ValueTask` that hands back the future) still waits for the hand-over, up to `max.block.ms`, then ends with `OperationCanceledException` carrying the token, whatever the outcome, as Python's `send` does. A record the producer took is still sent, and its delivery callback fires once; a record `Close` fails runs none. After the hand-over, and for a record taken or refused inside the call, the token does nothing. `Get(token)` ends only that wait, and `Cancel(bool)` on a send's future returns `false` (Java's `FutureRecordMetadata`). CKD's token cancels the one Task it returns. **Consumer:** maps to `wakeup()` → the in-flight op cancels/faults (ffi §B7). A host-idiom addition Java lacks (allowed by `dotnet/.claude/rules/bindings.md §2`). | first async method |
 | **Sync vs async** | Decide **per method from the Java implementation** (`AsyncKafkaConsumer` / `KafkaProducer`) — never from the Javadoc, the interface, or the method name. Three triggers make it async; everything else stays sync. See the **Sync vs async** note below. | every public method |
 | **Async naming** | Method names **mirror Java** — **no** `Async` suffix (`Send`, `Poll`, `Commit`). The sync/async distinction is carried by the **interface/class**, not the method name (`IAsyncProducer`/`IAsyncConsumer` async; `IProducer`/`IConsumer` the deferred sync mirror), matching `dotnet/.claude/rules/bindings.md §2.2` + the Python sibling. `Task`-returning methods still return `Task`; the name just drops the suffix. | first async method |
 | **Interface naming** | Async interfaces `IAsyncProducer` / `IAsyncConsumer`; the sync mirror is `IProducer` / `IConsumer` — **`IConsumer` is shipped (M5/P8a)**, `IProducer` still deferred. C#'s `I`-prefix is the lexical marker for an interface (Framework Design Guidelines; analyzer CA1715 warns without it); the sync/async split is carried by the **interface + type** (`IAsyncConsumer`/`AsyncKafkaConsumer` async, `IConsumer`/`KafkaConsumer` sync), **no `Async` suffix on methods** (they mirror Java). Each has a real + mock impl (`KafkaProducer`/`MockProducer`, `AsyncKafkaConsumer`/`AsyncMockConsumer`, `KafkaConsumer`/`MockConsumer`). Deviation: strict-Java bare `Producer`/`Consumer` (fights CA1715 / dev expectation). | first interface type |
-| **Key/value type** | `ReadOnlyMemory<byte>` both ways. **Producer (send):** zero-copy — pins the user buffer via `MemoryHandle` (ffi §A4). **Consumer (receive):** wraps an owned copied array (copy-out, §6.4), not a pin. `byte[]`-only is an acceptable interim. | porting `ProducerRecord` / `ConsumerRecord` |
-| **Serializers** | **Foundation shipped (M6/P1a)** — the bidirectional serde surface `ISerializer<T>` (`ReadOnlyMemory<byte>? Serialize(topic, T)`, M23/P1) + `IDeserializer<T>` (`T Deserialize(topic, ReadOnlySpan<byte>)`, sync + zero-copy over the batch, ffi §B4) + `ISerde<T>` (Java's pair: `Serializer()` / `Deserializer()`, returned new by each `Serdes` member; `WrapperSerde`, `SerdeFrom`), with the built-in `Serdes` (`String()`, `ByteArray()`, `Integer()`, `Long()`, `Double()`, `UUID()`, `Void()`, Java's names — Java wire-format parity) and `SerializationException`. `IDeserializer<T>` is **now consumed by the shipped typed consumers (M6/P1b)** — the zero-copy typed poll deserializes each record's key/value from a `ReadOnlySpan<byte>` over the native batch (no intermediate per-record `byte[]`), applying the **null→`default(T)` three-state** model (absent → `default(T)`, deserializer NOT called; present-empty → 0-length span; present → the span). The headers forms and `Configure` follow §3 Java names rule 10; the client calls the headers forms and never calls `Configure`, as Java never configures a given instance. The typed poll applies a **mandatory `SerializationException` wrap** of any deserializer throw (a `RecordDeserializationException : SerializationException` with Java's fields and accessors, carrying the inner exception: decisions 11 and 22. `Poll` returns the records before the bad one and throws only when there are none, after seeking the failing partition back to the bad record and later partitions to their first record not returned, decision 11. The deserialize runs on the caller's thread, or in the async `Poll`'s continuation, never on the drain thread or inside a native callback). `ISerializer<T>` is **now consumed by the shipped typed producer (M11/P5)** — `Send` serializes each record's key/value to bytes **above** the bytes-based native producer (before the P/Invoke), always invoking the serializer even on a `null` `TKey`/`TValue` (Java-faithful — the `ReadOnlyMemory<byte>?` return drives the absent/present-empty/present sentinel, the intentional inverse of the consumer's not-invoked short-circuit), and handling a serializer's throw as Java's `doSend` on `KafkaProducer` / `AsyncKafkaProducer` (§3; the mocks rethrow every serializer exception, as Java's `MockProducer`): an `InvalidCastException` is wrapped in a **`SerializationException` thrown synchronously** for both the sync and async `Send` (serialize is pre-native on the caller thread), an `ApiException` goes to the callback and a failed future, and any other exception is rethrown unchanged. No serializer callback through the ABI (`CLAUDE.md §11`); the per-record `Callback_t` is the delivery callback, not a serde (ffi §A6). See §3 for the sketch + the deliberate deviations. **Constructor arguments only** (ledger 365): Java's config-only constructors `KafkaProducer(Map)`, `KafkaProducer(Properties)`, `KafkaConsumer(Map)` and `KafkaConsumer(Properties)` are not translated, and nothing is built by reflection: the user builds and sets up each serializer and deserializer and passes it, as Java allows (Java never calls `configure()` on one it is given), and `key.serializer` and its peers are neither checked nor sent (§4 **Config**). Each setting Java fills by reflection (`partitioner.class`, `interceptor.classes`, `metric.reporters`, `config.providers`, the SASL and OAuth handler classes, `ssl.engine.factory.class`) gets, when it is translated, a setter on `ProducerConfig` / `ConsumerConfig` that takes an object the user built, as the Rust core's `ProducerConfig::set_partitioner` does. *(Deviation from Java's public constructors, and from Python's, whose configuration route resolves and configures `key.serializer` and falls back to a bytes serde. Why: a C# constructor cannot be async, and Java calls a possibly blocking `configure()` on the classes it builds by reflection; without reflection, trimming and native AOT stay open. The Rust core makes the same choice.)* **Disposal** (M22/P2): the four real clients dispose each serializer or deserializer they were given that is `IDisposable`, once, key then value, after the destroy (§4 **Close/Dispose**, step 6), and when the core fails to build the client with Java's wrapped "Failed to construct kafka producer" / "… consumer", not for an error it returns bare, such as a configuration value it cannot parse, which Java raises before its constructor's `try` (ledger 447); a throwing `Dispose` is written to one `Trace.TraceWarning` and never rethrown, as Python logs and never raises. An `IAsyncDisposable`-only serde is not disposed. The mocks never dispose them, as Java's and Python's mocks. | ✅ M6/P1a (foundation) · ✅ M6/P1b (typed consumers) · ✅ M11/P5 (typed producer) · ✅ M22/P2 (constructor arguments only; disposal) |
-| **Config** | One `IReadOnlyDictionary<string, object?> configs` on each `Kafka*` client constructor: Java's `Map<String, Object>`, with no `Properties` form, as Python merges it. Keys are **Java dotted names** (`bootstrap.servers` required). A value is a C# value of a type Java's `ConfigDef.parseType` accepts for the key's type (`bool`; `int` for INT, `short` for SHORT, `int` or `long` for LONG; any number but `nint` / `nuint` for DOUBLE, `BigInteger` included; an `IList` for LIST; a `System.Type` for CLASS) or the string Java would parse. The binding checks the type against the key's Java `ConfigDef` type (`Internal/ConfigTypes.g.cs`, generated from `kafka/` by `cargo xtask generate-error-codes`) and sends a text the core parses to the value Java's `parseType` gives (integers and `decimal` as digits, a `double` as "G17"; the core rounds); a wrong type, a `null` the key's validator refuses or a `null` key throws `ConfigException` (code −10) with Java's message, before any P/Invoke. For a PASSWORD key that message shows the value as `[hidden]`, the text of Java's `Password.toString()` *(deviation: Java and Python print the value's text, which can be the password itself: here a `char[]` or `byte[]` prints element by element)*. Any other `null` leaves the key out, so the core's default applies. The value itself (ranges, valid strings, number text) is the core's to check, and the core's errors are `ConfigException` too; unknown keys reach the core, which logs them as unused. The five own-role serializer keys (`key.serializer`, `value.serializer`, `serializer.encoding`, `key.serializer.encoding`, `value.serializer.encoding`; consumer: the deserializer ones) are neither checked nor sent, as in Python; nothing reads them, since a serializer is a constructor argument only (§4 **Serializers**, ledger 365). *(Deviation from the one law: the type check and the text are Kafka logic, here because the C ABI takes every value as a C string and only the binding sees the object's type, as root `CLAUDE.md`'s Python conventions record for Python (Implementation over the FFI, exception 2); and a `null` the validator accepts is "not set" where Java holds `null` (ledger 272). Goes when: the C ABI takes typed config values.)* | wiring the constructor (M22/P1) |
-| **Error granularity** | One class per Java exception class, with Java's parent and namespace (§2, §3's `KafkaException` hierarchy row, ffi §A5), generated as Python's are; this replaces decision 14's flat `KafkaException` (`dotnet/design/history/M22/P1-error-hierarchy-parity/PLAN.md`). Two stay hand-written: `KafkaException` and **`RecordDeserializationException : SerializationException`** (M19/P1, decision 22), thrown by `Poll` for a key or value that fails to deserialize when no record precedes it (decision 11). **`SerializationException : KafkaException`**, which the built-in serdes throw on malformed input, is generated. **`ConfigException : KafkaException`** (Java's `common.config` class, −10) is generated too: the client constructors throw it for a configuration value the binding refuses, and it is the type of the core's −10 (§4 **Config**). | a user classifies by class, as in Java and Python |
+| **Key/value type** | `ReadOnlyMemory<byte>` both ways. **Producer (send):** zero-copy — pins the user buffer via `MemoryHandle` (ffi §A4). **Consumer (receive):** wraps an owned copied array (copy-out, §6.4), not a pin; a memory-form deserializer gets a view that keeps the batch alive (keep-alive, §6.4). `byte[]`-only is an acceptable interim. | porting `ProducerRecord` / `ConsumerRecord` |
+| **Serializers** | **Foundation shipped (M6/P1a)** — the bidirectional serde surface `ISerializer<T>` (`ReadOnlyMemory<byte>? Serialize(topic, T)`, M23/P1) + `IDeserializer<T>` (`T Deserialize(topic, ReadOnlySpan<byte>)`, sync + zero-copy over the batch, ffi §B4) + `ISerde<T>` (Java's pair: `Serializer()` / `Deserializer()`, returned new by each `Serdes` member; `WrapperSerde`, `SerdeFrom`), with the built-in `Serdes` (`String()`, `ByteArray()`, `Integer()`, `Long()`, `Double()`, `UUID()`, `Void()`, Java's names — Java wire-format parity) and `SerializationException`. `IDeserializer<T>` is **now consumed by the shipped typed consumers (M6/P1b)** — the zero-copy typed poll deserializes each record's key/value from a `ReadOnlySpan<byte>` over the native batch (no intermediate per-record `byte[]`), applying the **null→`default(T)` three-state** model (absent → `default(T)`, deserializer NOT called; present-empty → 0-length span; present → the span). The headers forms and `Configure` follow §3 Java names rule 10; the client calls the headers forms. It calls `Configure` only on a serde it built from the configuration (**From the configuration**, below), never on one it was given, as Java never configures a given instance. The typed poll applies a **mandatory `SerializationException` wrap** of any deserializer throw (a `RecordDeserializationException : SerializationException` with Java's fields and accessors, carrying the inner exception: decisions 11 and 22. `Poll` returns the records before the bad one and throws only when there are none, after seeking the failing partition back to the bad record and later partitions to their first record not returned, decision 11. The deserialize runs on the caller's thread, or in the async `Poll`'s continuation, never on the drain thread or inside a native callback). `ISerializer<T>` is **now consumed by the shipped typed producer (M11/P5)** — `Send` serializes each record's key/value to bytes **above** the bytes-based native producer (before the P/Invoke), always invoking the serializer even on a `null` `TKey`/`TValue` (Java-faithful — the `ReadOnlyMemory<byte>?` return drives the absent/present-empty/present sentinel, the intentional inverse of the consumer's not-invoked short-circuit), and handling a serializer's throw as Java's `doSend` on `KafkaProducer` / `AsyncKafkaProducer` (§3; the mocks pass every serializer exception on unchanged, as Java's `MockProducer`): an `InvalidCastException` is wrapped in a **`SerializationException` thrown synchronously** for the sync `Send` and for an async `Send` with two built-in serializers (serialize is pre-native on the caller thread), an `ApiException` goes to the callback and a failed future, and any other exception is rethrown unchanged; an async `Send` that awaits a serializer ends its first stage with these exceptions instead (§3). No serializer callback through the ABI (`CLAUDE.md §11`); the per-record `Callback_t` is the delivery callback, not a serde (ffi §A6). See §3 for the sketch + the deliberate deviations. **From the configuration** (M23/P8, ledgers 553–581): each constructor of the four real clients is a static `Create` with the constructor's parameters, and the class has no public constructor: `Create(configs)` and `Create(configs, keySerializer, valueSerializer)` (`Map`; there is no `Properties` form, §4 **Config**). `KafkaProducer.Create` and `KafkaConsumer.Create` return the client; `AsyncKafkaProducer.Create` and `AsyncKafkaConsumer.Create` return a `Task` of it and take a last optional `CancellationToken` *(deviation from Java's constructors, ledger 573. Why: a C# constructor cannot await, and an asynchronous serde's `Configure` may wait; the synchronous clients have the same shape so that the four are built alike)*. As in Java, a serializer argument that is null is built from the configuration: under `key.serializer` / `value.serializer` (consumer: `key.deserializer` / `value.deserializer`) the configuration holds a **function that returns the serde**, a `Func<ISerializer<TKey>>` on `KafkaProducer`, a `Func<IAsyncSerializer<TKey>>` on `AsyncKafkaProducer`, and the deserializer interfaces on the consumers; a delegate returning a class that implements the interface is accepted, as `Func<out T>` is covariant. Nothing is built by reflection: a string, a `System.Type` or a function of another interface is a bare `ConfigException` "Expected value to be a System.Func<…>, but it was a …". The order is Java's: a null argument whose key is missing or null (the key, then the value) is Java's "Invalid value null for configuration key.serializer: must be non-null."; then the binding's type checks and the core's validation of the configuration, all bare; then, as inside Java's constructor `try`, the key function runs and the client calls `Configure(configs, true)` on the instance if it implements the `…WithConfigure<T>` interface, then the value with `false`, and the core builds the client. On an asynchronous client `Configure` returns a `ValueTask` and is awaited with `Create`'s token; the checks before the first function throw from the call, and what follows fails the task (ledger 581). `configs` is a copy of the user's configuration *(deviation: without the `client.id` the core resolves, which Java adds. Goes when: the C ABI returns it, ledger 561)*. A function that returns null or throws, a `Configure` that throws, or a `SerdeGuard` refusal of a built instance is a `KafkaException` "Failed to construct kafka producer" / "… consumer" with the cause as `InnerException`; a cancelled `Create` is a bare `OperationCanceledException` (ledger 576). A serde given as an argument is never configured. The mocks keep their public constructors, have no `Create` and read no function, as Java's mocks have no configuration route. Each other setting Java fills by reflection (`partitioner.class`, `interceptor.classes`, `metric.reporters`, `config.providers`, the SASL and OAuth handler classes, `ssl.engine.factory.class`) gets, when it is translated, a setter on `ProducerConfig` / `ConsumerConfig` that takes an object the user built, as the Rust core's `ProducerConfig::set_partitioner` does. *(Deviation from Java: a function where Java takes a class or a class name. Why: without reflection, trimming and native AOT stay open, and the user's function can pass constructor arguments.)* **Disposal** (M22/P2): the four real clients dispose each serializer or deserializer they were given, or built from the configuration, once, key then value, after the destroy (§4 **Close/Dispose**, step 6): a synchronous client one that is `IDisposable`, an asynchronous client one that is `IAsyncDisposable`, and only through that interface (ledger 575). An asynchronous client refuses, at `Create`, a serde that is `IDisposable` without being `IAsyncDisposable` ("<Type> implements IDisposable but does not implement IAsyncDisposable, so the producer would never dispose it."). They are also disposed when the core fails to build the client with Java's wrapped "Failed to construct kafka producer" / "… consumer", not, for a given one, for an error it returns bare, such as a configuration value it cannot parse, which Java raises before its constructor's `try` (ledger 447). When the value serde cannot be built from the configuration (its function throws or returns null, the client refuses the instance, or its `Configure` throws), a producer also disposes a key serializer it was given, as Java's constructor holds it by then and closes it; a consumer leaves a given key deserializer to its owner, as Java's consumer holds neither deserializer yet (ledger 562). A serde the client built is disposed on every failure of `Create` after its function returned it, the bare `group.protocol=classic` refusal and a cancellation included, since the user holds no reference to it (ledgers 562, 564, 576); a throwing `Dispose` is written to one `Trace.TraceWarning` and never rethrown, as Python logs and never raises. The mocks never dispose them, as Java's and Python's mocks. | ✅ M6/P1a (foundation) · ✅ M6/P1b (typed consumers) · ✅ M11/P5 (typed producer) · ✅ M22/P2 (disposal); M23/P8 (`Create`, serdes from the configuration) |
+| **Config** | One `IReadOnlyDictionary<string, object?> configs` on each `Kafka*` client's `Create`: Java's `Map<String, Object>`, with no `Properties` form, as Python merges it. Keys are **Java dotted names** (`bootstrap.servers` required). A value is a C# value of a type Java's `ConfigDef.parseType` accepts for the key's type (`bool`; `int` for INT, `short` for SHORT, `int` or `long` for LONG; any number but `nint` / `nuint` for DOUBLE, `BigInteger` included, and on the `netstandard2.0` build not `Half`, `Int128` or `UInt128` either (ledger 652); an `IList` for LIST; a `System.Type` for CLASS, the client's own serializer and deserializer keys excepted, whose value is a function, §4 **Serializers**) or the string Java would parse. The binding checks the type against the key's Java `ConfigDef` type (`Internal/ConfigTypes.g.cs`, generated from `kafka/` by `cargo xtask generate-error-codes`) and sends a text the core parses to the value Java's `parseType` gives (integers and `decimal` as digits, a `double` as "G17"; the core rounds); a wrong type, a `null` the key's validator refuses or a `null` key throws `ConfigException` (code −10) with Java's message, before any P/Invoke. For a PASSWORD key that message shows the value as `[hidden]`, the text of Java's `Password.toString()` *(deviation: Java and Python print the value's text, which can be the password itself: here a `char[]` or `byte[]` prints element by element)*. Any other `null` leaves the key out, so the core's default applies. The value itself (ranges, valid strings, number text) is the core's to check, and the core's errors are `ConfigException` too; unknown keys reach the core, which logs them as unused. The five own-role serializer keys (`key.serializer`, `value.serializer`, `serializer.encoding`, `key.serializer.encoding`, `value.serializer.encoding`; consumer: the deserializer ones) are never sent to the core, as in Python. `Create` reads `key.serializer` / `value.serializer` as a function for a serializer argument that is null, and hands the whole configuration, the encoding keys included, to the `Configure` of each serde it builds (§4 **Serializers**, ledgers 553, 570); for a serializer that is given, its key is not read. *(Deviation from the one law: the type check and the text are Kafka logic, here because the C ABI takes every value as a C string and only the binding sees the object's type, as root `CLAUDE.md`'s Python conventions record for Python (Implementation over the FFI, exception 2); and a `null` the validator accepts is "not set" where Java holds `null` (ledger 272). Goes when: the C ABI takes typed config values.)* | wiring the constructor (M22/P1) |
+| **Error granularity** | One class per Java exception class, with Java's parent and namespace (§2, §3's `KafkaException` hierarchy row, ffi §A5), generated as Python's are; this replaces decision 14's flat `KafkaException` (`dotnet/design/history/M22/P1-error-hierarchy-parity/PLAN.md`). Two stay hand-written: `KafkaException` and **`RecordDeserializationException : SerializationException`** (M19/P1, decision 22), thrown by `Poll` for a key or value that fails to deserialize when no record precedes it (decision 11). **`SerializationException : KafkaException`**, which the built-in serdes throw on malformed input, is generated. **`ConfigException : KafkaException`** (Java's `common.config` class, −10) is generated too: the real clients' `Create` throws it for a configuration value the binding refuses, a serde key's value included (a missing or `null` one when no serde is given, or one that is not a function of the client's serde interface), and it is the type of the core's −10 (§4 **Config**). | a user classifies by class, as in Java and Python |
 | **Interceptors** | Defer; reserve the Java-shaped name. | a concrete need |
 | **Nullable reference types** | `#nullable enable` project-wide; annotate the P/Invoke surface precisely. | project setup |
 
@@ -978,7 +1253,7 @@ not transfer). **If you cannot check, assume it blocks.** (Since M19/P1 `seek` a
 | Java signal | C# |
 |---|---|
 | **Blocks** — `addAndGet` · `processBackgroundEvents` · `getResult` · `result.await` · `waitOnMetadata` | `Task`/`Task<T>` on the async interface, `CancellationToken`; name mirrors Java (no `Async` suffix) |
-| **Returns `Future<T>`** — even if it barely blocks (`send`) | `Task<T>` on the async interface; name mirrors Java (no `Async` suffix). Exception: the producer's `send` yields `AsyncKafkaFuture<RecordMetadata>` (a struct over the `Task<T>`) from its admission `ValueTask` — M11/P3.6, §3 idiom map. The sync `IProducer.Send` returns `KafkaFuture<RecordMetadata>` (a blocking `Get()`) — M11/P4.2. Admin (M15/P14): every RPC returns its Result at once, as in Java; the Result holds one `KafkaFuture<T>` per key on `IAdmin` and one `AsyncKafkaFuture<T>` per key on `IAsyncAdmin`. Only `Close` waits. |
+| **Returns `Future<T>`** — even if it barely blocks (`send`) | `Task<T>` on the async interface; name mirrors Java (no `Async` suffix). Exception: the producer's `send` yields `AsyncKafkaFuture<RecordMetadata>` (whose `Get()` returns a `Task<T>`) from its admission `ValueTask` — M11/P3.6, §3 idiom map. The sync `IProducer.Send` returns `KafkaFuture<RecordMetadata>` (a blocking `Get()`) — M11/P4.2. Admin (M15/P14): every RPC returns its Result at once, as in Java; the Result holds one `KafkaFuture<T>` per key on `IAdmin` and one `AsyncKafkaFuture<T>` per key on `IAsyncAdmin`. Only `Close` waits. |
 | **Takes a completion callback** — even if non-blocking (`send(record, Callback)`, `commitAsync(OffsetCommitCallback)`) | `Task`/`Task<T>` on the async interface. The `Task` **replaces** the callback **only when the two carry the same information, at the same point, with the same arity**; where they do not, the callback-taking overload is kept **in addition** to the `Task`. **The test — does the callback deliver payload, ordering, or a signature the `Task` cannot?** If yes, keep both and record the reasoning in the phase PLAN (a concise comment at the site only where it is needed, §4 Comments). Two carve-outs are in force: **(1) `commitAsync(OffsetCommitCallback)`** — the callback delivers the **offsets the commit applied to**, which a `Task` returning `void` cannot express, and `commitAsync` is one half of a Java sync/async **pair** whose other half (`commitSync`) already owns the `Task` mapping (`Commit`, M5/P6) → see the §4 **commit-callback divergence** (M9/P7). **(2) `send(record, Callback)`** — Java's **second** `send` overload *still returns the `Future`* (`Producer.java:86`), so the callback is an **additional** parameter, not an alternative; dropping it removes one of Java's two `send` signatures outright. It also fires at a point no `Task` continuation can occupy: **before** the future's waiters are released (`ProducerBatch.java:303-323`), and with a **-1 placeholder metadata** rather than the fault the `Task` carries (`Callback.java:28-33`) → see the §4 **delivery-callback divergence** (M14/P1). Note this row governs **one-shot** completions only; a **multi-shot registration** (a rebalance listener) is never expressible as a `Task` and is out of its scope entirely. |
 | Non-blocking **getter** | sync **method**, Java's name (ledger 365) |
 | Non-blocking **action**, no completion signal | sync plain **method** |
@@ -1004,22 +1279,30 @@ error (an `ErrorNext(new OperationCanceledException())` included). `WhenComplete
 functions' dependants, the delivery and commit callbacks and `ToCompletionStage()` see the failure
 itself, never the wrapper.
 
-*(Decision 32 = yes, Agreed 2026-10-17.)* `KafkaFuture<T>`, `KafkaFuture`, `AsyncKafkaFuture<T>` and
-`AsyncKafkaFuture` are `readonly struct`s that carry Java's `KafkaFuture` members, in Java's order:
+*(Decision 32 = yes, Agreed 2026-10-17; classes since M25/P3, ledger 626–637.)* `KafkaFuture<T>`,
+`KafkaFuture`, `AsyncKafkaFuture<T>` and `AsyncKafkaFuture` are `public abstract class`es, as Java's
+`KafkaFuture<T>` is, that carry Java's `KafkaFuture` members, in Java's order:
 the statics `CompletedFuture` and `AllOf`, `ThenApply`, `WhenComplete`, `Cancel`, `Get()`,
 `Get(TimeSpan)`, `GetNow`, `IsCancelled()`, `IsCompletedExceptionally()`, `IsDone()`, and `ToString` in
 Java's `KafkaFutureImpl` format, every one a method (ledger 365). `BaseFunction` and `BiConsumer` are delegates nested in
-`KafkaFuture`. Deviations, each recorded:
+`KafkaFuture`. Each future is one object: its flavour's internal sealed engine, `KafkaFutureImpl<T>` or
+`AsyncKafkaFutureImpl<T>`, which holds its fields and logic in a `FutureState<T>` (ledger 626, 629). The
+constructors are `private protected`, so users cannot derive from the futures (ledger 628). There is no default
+value: `default(KafkaFuture<T>)` is `null`. Equality is identity (ledger 633). A `null` future given to `AllOf`
+or to a Result's `All()` throws `ArgumentNullException` "futures must not contain null" (ledger 634). The
+engine synchronizes on the future object itself, so a user's `lock (future)` can delay its completion and every
+later one of the same client, and a `Get()` inside it can wait forever: do not lock on a future (ledger 631).
+Deviations, each recorded:
 - `Get(CancellationToken)` is added (no Java twin). It ends only that wait, never the future.
 - The non-generic futures are Java's `KafkaFuture<Void>`: their `ThenApply` takes a `Func<R>` and
   their `WhenComplete` an `Action<Exception?>`, because .NET has no `Void`. `KafkaFuture<T>`
-  converts implicitly to `KafkaFuture` (the same future), so `AllOf` takes mixed types, and
-  `AllOf<T>(params KafkaFuture<T>[])` takes an array of one type. The async structs match.
-- `ToCompletionStage()` exists on the async structs only. It returns the future's own `Task`, the
+  derives from `KafkaFuture` (the same future, ledger 627), so `AllOf` takes mixed types, and
+  `AllOf<T>(params KafkaFuture<T>[])` takes an array of one type (ledger 632). The async classes match.
+- `ToCompletionStage()` exists on the async classes only. It returns the future's own `Task`, the
   same on every call, which faults with the failure itself; `Get()` returns a different `Task`,
-  which faults with the `ExecutionException`. The sync structs hand out no `Task`. *(Q13 = (a),
+  which faults with the `ExecutionException`. The sync classes hand out no `Task`. *(Q13 = (a),
   ledger 45.)*
-- The async `Get` forms return a `Task`; no struct has a `GetAwaiter`.
+- The async `Get` forms return a `Task`; no future has a `GetAwaiter`.
 - A timeout throws Java's `TimeoutException` (`Confluent.Kafka.TimeoutException`, a
   `System.TimeoutException`): with no message, as `CompletableFuture.get`, and for a send's
   future with `FutureRecordMetadata`'s "Timeout after waiting for <ms> ms.", the milliseconds
@@ -1056,7 +1339,7 @@ do; ledger 105), `Wakeup()`, `Metrics()`
 `metrics()`; on `KafkaConsumer` and `AsyncKafkaConsumer` it makes no owner check, as Java's
 takes no `acquire()`, and holds only the use that keeps the handle alive; the core answers it
 while an op holds its flag, BH:30592-30606 at `3f8a5bc6`; the mocks wait, as Java's
-`synchronized` mock; after close it throws, the call-site list below §3's idiom map), `Register`/`UnregisterMetricForSubscription`, and
+`synchronized` mock; after close it throws, the call-site list below §3's idiom map), and
 `EnforceRebalance(string? reason
 = null)` (a no-op that only logs under KIP-848; one method collapses Java's two overloads). It
 makes no owner check and, once the consumer is closed, returns without calling the core, as Java's
@@ -1068,10 +1351,19 @@ M19/P1: Java's `clientId()` is package-private and Python has no `client_id()` (
 producer:** `Metrics` (**shipped M11/P8** — `IReadOnlyDictionary<MetricName, IMetric> Metrics()`,
 Java `metrics()`, on **both** `IProducer` and `IAsyncProducer`; it maps **no**
 concurrent-access null — the producer ABI documents none, it takes the core `Mutex` and blocks —
-so its defensive null guard carries a producer-accurate message, decision D-5) and the two
-metric-subscription methods. `BeginTransaction` is not on this list: it waits while the core drains
+so its defensive null guard carries a producer-accurate message, decision D-5; it holds the core's
+producer metrics only, none of Java's network and app-info metrics: not the connection,
+authentication, request and I/O metrics Java's `Selector` adds to `producer-metrics`
+(`connection-count`, `request-total`, ...), not the per-node `producer-node-metrics` group and not
+the `app-info` group *(recorded gap; Python's binding returns the same set. Why: the core registers
+none of them. Goes when: the core does)*).
+`BeginTransaction` is not on this list: it waits while the core drains
 the queued sends, so it is a `Task` on `IAsyncProducer` (§4 **Producer transactions**).
-Everything else is async.
+Everything else is async. Java's three KIP-714 members, `clientInstanceId(Duration)`,
+`registerMetricForSubscription(KafkaMetric)` and `unregisterMetricFromSubscription(KafkaMetric)`,
+are on neither the producer nor the consumer, sync or async *(recorded gap, as Python's, whose
+producer module lists the three as not generated. Why: the C ABI has no entry point for them. Goes
+when: it has)*.
 
 ⚠ **`Seek` / `CurrentLag` (M19/P1, decision 22, ledger 103).** Both block in Java (an
 `addAndGet` event round-trip). `IAsyncConsumer.Seek` returns a `Task` over `seek_*_cb`, as
@@ -1192,9 +1484,11 @@ decision 10). The parts, each decided against the Java source:
   pump thread does not wait for it, but every later completion of the producer waits until it
   ends. One instance shared across two producers can run on both threads at once. The one
   exception: for a serializer's `ApiException`, `KafkaProducer` / `AsyncKafkaProducer` run it
-  once inside `Send`, on the caller's thread, with Java's placeholder metadata, before the
-  failed future is returned, as Java's `doSend` does; nothing crosses the ABI (§3, the
-  serializer's throw). The mocks rethrow that exception from `Send`.
+  once inside `Send`, on the caller's thread (behind an awaited serializer, on the thread that
+  ended the serialization), with Java's placeholder metadata, before the failed future is
+  returned, as Java's `doSend` does; nothing crosses the ABI (§3, the serializer's throw). The
+  mocks rethrow that exception from `Send`, or, behind an awaited serializer, end the first
+  stage with it.
 - **Ordering.** It runs **before** the delivery awaiter is released / before `Get()` returns,
   mirroring `ProducerBatch.java:303-323` (value set → callbacks → `done()`), as Python
   does (`_complete` runs the callback, then `complete_record`).
@@ -1203,14 +1497,25 @@ decision 10). The parts, each decided against the Java source:
   the core delivers it (offset -1, `rust/src/ffi/producer/callback.rs:29-30` at `0035d9ff`).
   Python's `on_delivery` receives `None` on failure, so this is stricter than Python.
 - **Which outcomes fire it.** Every record the core accepted fires it exactly once, success or
-  failure. A record rejected before the append fires nothing: the sync `Send` throws, and the
-  async `Send`'s first stage faults. The one exception is a serializer's `ApiException` on
-  `KafkaProducer` / `AsyncKafkaProducer`, which fires it once inside `Send` (**Thread**, above). When the send reports an error, the callback may still
-  fire later, once, if the record reached the accumulator (Java's `doSend` appends the record
-  with its callback before `maybeAddPartition` fails; BH:38221-38227, BH:38251-38254). So an
-  error from `Send` does not prove the callback will not fire. A record that `Close` fails while
-  it waits for metadata or buffer memory ("Producer closed while send in progress") fires
-  nothing (ledger 70): Java's `doSend` rethrows that `KafkaException` without the callback.
+  failure. On `KafkaProducer` / `AsyncKafkaProducer`, a record the core refuses before the append
+  with an `ApiException` (the metadata wait timing out, `RecordTooLargeException`) fires it once too
+  and fails its future, as Java's `doSend` does, but through the callback queue, on the completion
+  thread: when `Send` returns, or the async `Send`'s first stage completes, the callback may not
+  have run yet and the future may not be done, and a running callback delays both *(recorded
+  deviation, as Python's: Java's `doSend` runs the callback inside `send`, on the caller's thread,
+  and returns a future already done. Why: the core reports a record's callback only through the
+  producer's callback queue, which the completion thread runs. Goes when: the core runs the callback
+  of a record it refuses inside the send call)*. A serializer's `ApiException` on `KafkaProducer` /
+  `AsyncKafkaProducer` fires it once, where **Thread** (above) says. On the mocks a send exception
+  set with `SetSendException`, an `ApiException` included, fires nothing: it is thrown from `Send`,
+  or ends the async `Send`'s first stage, before any callback is registered, as Java's
+  `MockProducer.send` throws it. Any other refusal before the append fires nothing: the sync `Send`
+  throws, and the async `Send`'s first stage faults. When the send reports an error, the callback
+  may still fire later, once, if the record reached the accumulator (Java's `doSend` appends the
+  record with its callback before `maybeAddPartition` fails; BH:38221-38227, BH:38251-38254). So an
+  error from `Send` does not prove the callback will not fire. A record that `Close` fails while it
+  waits for metadata or buffer memory ("Producer closed while send in progress") fires nothing
+  (ledger 70): Java's `doSend` rethrows that `KafkaException` without the callback.
 - **Exactly-once, per record.** Invoked unconditionally, also for a record whose `Get` wait was
   abandoned (CLAUDE.md §9.5). The pull-pump's recorded residuals (teardown and pump-window drops)
   are gone with the pump: the core fires every accepted record's callback, at the latest during
@@ -1221,12 +1526,6 @@ decision 10). The parts, each decided against the Java source:
   (the core logs it and leaves the record's outcome unchanged) and written once to
   `System.Diagnostics.Trace` (decision 20). It never faults the record's future or another
   record.
-- **Null callback rejected** (`ArgumentNullException`) although Java accepts
-  `send(record, null)` (`KafkaProducer.java:1058` guards `if (callback != null)`).
-  Exactly the `CommitAsync(callback)` sub-divergence above, and here it points only
-  one way: the plain `Send(record)` overload already spells "no callback", so — unlike
-  `commitAsync(Map, null)` — there is no second parameter that would make a
-  null-accepting form non-redundant.
 
 **The async form (M19/P1, ledger 47).** `IAsyncProducer` also takes `IAsyncCallback`,
 whose `OnCompletion` returns `Task`, as Python's async producer accepts an `async def`
@@ -1249,7 +1548,10 @@ without waiting for their reports, as Java's and Python's mock `flush()` do
 (`ffi-marshalling.md` §A7); and a commit or an abort ends with the same `TimeoutException`, a
 recorded deviation. A callback that awaits
 `Get()` of its own record, or of any later record of the producer, never ends. A `null`
-callback throws `ArgumentNullException`, and `Send(record, null)` does not compile.
+callback, of either form and on all four producers, means no callback: the record is sent as
+`Send(record)` sends it, as Java's `send(record, null)` and Python's `callback=None` do. On
+`IAsyncProducer` a bare `Send(record, null)` does not compile, since it matches both callback
+overloads, so a caller casts the `null`.
 
 ⚠ **§4 reentrancy row — the core's handle is host scaffolding that restores a Java
 behavior, not new API surface (M9/P8; DoD #7).** The core's `ConsumerHandle` has
@@ -1329,7 +1631,12 @@ call, and on `SendOffsetsToTransaction` the consumer commit's check of the offse
 the map is built from the managed dictionary. With an empty `offsets` the real producers return at
 once without checking the transaction state, as Java's `KafkaProducer` does; the mocks check it
 first, as Java's `MockProducer` does. `SendOffsetsToTransaction` passes the core's own `ConsumerGroupMetadata` handle, which the
-object keeps from the consumer that gave it, the mocks' included. Recorded deviations:
+object keeps from the consumer that gave it, the mocks' included. Group metadata is the interface
+`IConsumerGroupMetadata`, as Java's class becomes in Kafka 5.0 (KIP-1136), so an implementation of the user's own
+can be passed too: its four values are read once, on the calling thread (a null group id or member id refused with
+`ArgumentNullException`, as Java's class refuses it, and a NUL with `ArgumentException`), and registered with the core
+for that call through `kafka_consumer_ConsumerGroupMetadata_new` (ffi-marshalling.md §A6).
+Recorded deviations:
 
 - **Overlapping calls.** A transaction call while the core still runs another one's operation on
   the same producer throws the core's `ConcurrentModificationException` "Transactional methods of
@@ -1351,7 +1658,12 @@ object keeps from the consumer that gave it, the mocks' included. Recorded devia
   a null `offsets` (`ArgumentNullException`), then the state, on all four classes. Java's
   `KafkaProducer` and `MockProducer` check `groupMetadata` before the closed check (the mock with
   `NullPointerException`), and Java's mock checks a null `offsets` only after its closed and state
-  checks.
+  checks. A group metadata of the user's own is read right after the null `groupMetadata` check, so a
+  null group id or member id (`ArgumentNullException` with the messages of Java's constructor, "group.id
+  can't be null" and "member.id can't be null") or a NUL in one of its strings throws before a null
+  `offsets` and the state, on all four classes. Java's `KafkaProducer` reads the group metadata before
+  its own checks too, but Java's `MockProducer` reads it only after its closed, fencing and transaction
+  checks and its injected exception: here the core makes those in the call that takes the values.
 - **From a delivery callback.** From a sync delivery callback on `KafkaProducer` and
   `AsyncKafkaProducer` each of the five calls ends after `max.block.ms` with Kafka's
   `TimeoutException`, `BeginTransaction` included, where Java's `beginTransaction` returns at
@@ -1476,7 +1788,7 @@ Index:
   (call-scoped pin; the async send pins until the handover) · §A5 Error model
   (the class of the error's id + preconditions) ·
   §A6 Callback marshalling (the `_cb` completions and the per-record `Callback_t`) ·
-  §A7 Async completion (`KafkaFutureImpl`, `Completion`, the in-callback rules)
+  §A7 Async completion (the future engines, `Completion`, the in-callback rules)
 
 **Part B · Consumer** (end to end)
 - §B1 Thread model · §B2 Handle ownership (owned container + borrowed view) ·
@@ -1531,7 +1843,8 @@ personas; §8.1/§8.2). The `dotnet-actor` **depends on** them and owns **steps
    getter / destroy; canonical: `src/ffi/producer.rs`); `pub mod <area>;`.
 3. **Make the types emit** — add zero-field opaque `*_t` structs to
    `cbindgen.toml` `[export].include`.
-4. **Regenerate** — `cargo build --features ffi`; confirm the symbols land in
+4. **Regenerate** — `make -C rust devel-build-all-features` (the library the
+   tests link, §7.1); confirm the symbols land in
    `target/include/confluent_kafka_bindings.h`.
 5. **Wrap in `NativeMethods`** — `[DllImport]` declarations + `SafeHandle`s.
 6. **Expose the managed API** — the Java-shaped surface in a new class.
@@ -1563,19 +1876,15 @@ managed array, then `ConsumerRecords_destroy`. It matches Java's owned
 thread-safe, no memory amplification), and costs one gen-0 array per raw record —
 Java's own allocation behavior. **This is the default.**
 
-**Deferred alternative — keep-alive (zero-copy).** Hold the `ConsumerRecords_t`
-handle alive (a `SafeConsumerRecordsHandle`; ffi §B2 Category 3) and expose the
-bytes as views over the batch, `_destroy` at `Dispose`. Zero-copy on the raw-byte
-path, but it diverges from the Java shape and couples record lifetime to the
-handle. **Do not** mirror Python's default of native-backed `ReadOnlyMemory<byte>`:
-Python's keep-alive is safe only because a `memoryview` refcounts the batch
-(CPython refcount-driven `tp_dealloc`, not the cyclic GC), and .NET has no
-equivalent — a stored `ReadOnlyMemory` over
-native memory is a use-after-`Dispose` footgun. If the niche is ever needed, prefer
-a **compile-time-safe** escape hatch — a `ReadOnlySpan<byte>` accessor or a
-process-in-place `Poll(record => …)` callback (a `Span` / ref-struct can't be
-stored, awaited, or sent cross-thread, so it can't outlive the batch) — not
-native-backed `ReadOnlyMemory`. Deferred until a concrete need.
+**Keep-alive (zero-copy), through `BytesMemoryManager` only (M23/P7, ledger 535–537).** A deserializer that
+takes the memory form (`IDeserializerWithReadOnlyMemory<T>`, `IAsyncDeserializerWithRetention<T>`) receives a
+`ReadOnlyMemory<byte>` over the batch that it may keep or return. The memory's `BytesMemoryManager` references
+a `SafeConsumerRecordsHandle`, so the batch lives as long as any such memory is reachable, and a `Pin` defers
+the native destroy. Release is by the GC; `ConsumerRecords` is not `IDisposable`. A span taken from the memory
+does not keep the batch alive: hold `using MemoryHandle pin = memory.Pin();` while reading it. A kept value
+keeps its whole batch. Copy-out stays the default: a span deserializer and `ByteArrayDeserializer` are
+unchanged, and a client with only span deserializers creates no handle and no manager. No other code may store
+a `ReadOnlyMemory<byte>` over native batch memory.
 
 ---
 
@@ -1588,20 +1897,25 @@ The build order, commands, running against a broker, and test conventions.
 The .NET binding cannot run until the Rust side has produced the native library:
 
 ```
-cargo build --features ffi [--release]                    (build-rust)
+make -C rust devel-build-all-features | build-cdylib      (build-rust)
    └─ target/<profile>/{lib}confluent_kafka.{so,dylib,dll}  ← the binding P/Invokes this
                     │  (must exist first)
                     ▼
 dotnet build   (an MSBuild step copies the native into $(OutDir))  (build-dotnet)
 ```
 
-Never build .NET before Rust — the native won't exist.
+Never build .NET before Rust — the native won't exist. `<profile>` is
+`Confluent.Kafka.csproj`'s `CargoProfileDir`: `debug` for the Debug configuration
+(the debug all-features library the tests link), `release-cdylib` for Release (the
+library as the package ships it: the platform's certificate verifier as the
+default trust store, no Mozilla root bundle). `-p:CargoProfileDir=<dir>` overrides
+it, as `dotnet/Makefile` does for every test target.
 
 ### 7.2 Commands (intended)
 
 | Goal | Command |
 |---|---|
-| Build the native | `cargo build --features ffi [--release]` |
+| Build the native | `make -C rust devel-build-all-features` (Debug) / `make -C rust build-cdylib` (Release) |
 | Build the binding | `dotnet build` (copies the native to output) |
 | Unit tests (**no broker**) | `dotnet test` (`MockProducer` / `MockConsumer`) |
 | Unit-test coverage | `make coverage-dotnet` (repository root; report in `dotnet/artifacts/coverage/report`) |
@@ -1630,7 +1944,9 @@ touch the public Java shape (§3/§4).
   with a timeout — the timeout doubles as the **completion / deadlock regression guard**
   (the drain thread's join; a callback that never reports)
 - **TFM-matrix smoke test**: the binding loads and a `MockProducer` / `MockConsumer`
-  round-trip on **net462** (via netstandard2.0), **net8.0**, **net10.0**
+  round-trip on **net462** and **net10.0**, and on net10.0 against the **netstandard2.0** build a
+  .NET 8 application loads (`Confluent.Kafka.UnitTests.NetStandard`, ledger 649);
+  `TfmSentinelTests.LibraryBuild_IsTheOneThisRunTests` checks which library build each run loads
 - Parity obligations (`definition-of-done.md §3`): mirror the Java/Rust tests,
   **assert error-message content**, and add a per-record **allocation-budget**
   test — on the **send path** (producer) and, for the consumer, on the
@@ -1643,7 +1959,7 @@ A port is not done until it builds on the TFM matrix, unit tests pass against
 are satisfied (`definition-of-done.md`).
 
 The gate is `make verify-dotnet`, run from the repository root. It runs format, the unit tests, the
-broker-backed integration tests and the soak tests on net8.0 and net10.0, the `__grpc_dotnet` and `__grpc_dotnet_async`
+broker-backed integration tests and the soak tests on net10.0 (the unit tests also against the netstandard2.0 build), the `__grpc_dotnet` and `__grpc_dotnet_async`
 multilanguage arms over the two .NET gRPC images, and the perf stage. CI runs it on Linux as two
 jobs, `make -C dotnet verify-except-grpc-arm` and the plaintext gRPC arm `make -C dotnet test-integration`,
 and runs the arms again over SSL and SASL_SSL. On macOS, CI runs `make test-dotnet-macos-docker` (the

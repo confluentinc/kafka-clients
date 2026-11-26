@@ -63,6 +63,7 @@ public sealed class PublicConsumerCheckOrderTests
     private static readonly TimeSpan s_pollTimeout = TimeSpan.FromSeconds(20);
 
     private static readonly TopicPartition s_tp0 = new TopicPartition(Topic, 0);
+    private static readonly TopicPartition s_nullTopic = new TopicPartition(null!, 0);
 
     private static readonly TopicPartition[] s_partitions = { s_tp0 };
 
@@ -71,6 +72,15 @@ public sealed class PublicConsumerCheckOrderTests
     private static readonly TopicPartition[] s_negativePartitions = { s_negativePartition };
 
     private static readonly IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> s_nullOffsets = null!;
+
+    private static readonly TopicPartition[] s_nullElement = { null! };
+
+    private static readonly IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> s_nullKeyOffsets =
+        new EntryMap<TopicPartition, OffsetAndMetadata>(
+            new KeyValuePair<TopicPartition, OffsetAndMetadata>(null!, new OffsetAndMetadata(1)));
+
+    private static readonly IReadOnlyDictionary<TopicPartition, long> s_nullKeyTimestamps =
+        new EntryMap<TopicPartition, long>(new KeyValuePair<TopicPartition, long>(null!, 0));
 
     private static readonly IOffsetCommitCallback s_callback = new NoOpCommitCallback();
 
@@ -102,7 +112,7 @@ public sealed class PublicConsumerCheckOrderTests
     [MemberData(nameof(RealConsumers))]
     public async Task WhileAnotherThreadIsInside_ATimedOverload_ReportsTheConcurrentAccessBeforeItsTimeout(string kind)
     {
-        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(Create(kind, groupId: true), consumer =>
+        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(await Create(kind, groupId: true), consumer =>
             Calls(consumer, new Dictionary<string, (Action<IConsumer<byte[], byte[]>>, Func<IAsyncConsumer<byte[], byte[]>, Task>)>
             {
                 ["Commit"] = (c => c.Commit(s_negative), c => c.Commit(s_negative)),
@@ -123,11 +133,48 @@ public sealed class PublicConsumerCheckOrderTests
         }
     }
 
+    // A NUL in a topic is answered where a null element of the same argument is: Java reaches it after acquire().
+    [Theory]
+    [MemberData(nameof(RealConsumers))]
+    public async Task WhileAnotherThreadIsInside_ANulTopic_IsReportedAfterTheConcurrentAccess(string kind)
+    {
+        TopicPartition nul = new TopicPartition("t\0u", 0);
+        TopicPartition[] nuls = { nul };
+        Dictionary<TopicPartition, OffsetAndMetadata> offsets = new Dictionary<TopicPartition, OffsetAndMetadata> { [nul] = new OffsetAndMetadata(1) };
+        Dictionary<TopicPartition, long> timestamps = new Dictionary<TopicPartition, long> { [nul] = 0 };
+        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(await Create(kind, groupId: true), consumer =>
+            Calls(consumer, new Dictionary<string, (Action<IConsumer<byte[], byte[]>>, Func<IAsyncConsumer<byte[], byte[]>, Task>)>
+            {
+                ["Subscribe"] = (c => c.Subscribe(new[] { "t\0u" }), c => c.Subscribe(new[] { "t\0u" })),
+                ["Assign"] = (c => c.Assign(nuls), c => c.Assign(nuls)),
+                ["Pause"] = (c => c.Pause(nuls), c => c.Pause(nuls)),
+                ["Resume"] = (c => c.Resume(nuls), c => c.Resume(nuls)),
+                ["SeekToBeginning"] = (c => c.SeekToBeginning(nuls), c => c.SeekToBeginning(nuls)),
+                ["SeekToEnd"] = (c => c.SeekToEnd(nuls), c => c.SeekToEnd(nuls)),
+                ["Seek"] = (c => c.Seek(nul, 1L), c => c.Seek(nul, 1L)),
+                ["Position"] = (c => c.Position(nul), c => c.Position(nul)),
+                ["CurrentLag"] = (c => c.CurrentLag(nul), c => c.CurrentLag(nul)),
+                ["Commit"] = (c => c.Commit(offsets), c => c.Commit(offsets)),
+                ["CommitAsync"] = (c => c.CommitAsync(offsets, null), c => c.CommitAsync(offsets, (IOffsetCommitCallback?)null)),
+                ["Committed"] = (c => c.Committed(nuls), c => c.Committed(nuls)),
+                ["BeginningOffsets"] = (c => c.BeginningOffsets(nuls), c => c.BeginningOffsets(nuls)),
+                ["EndOffsets"] = (c => c.EndOffsets(nuls), c => c.EndOffsets(nuls)),
+                ["OffsetsForTimes"] = (c => c.OffsetsForTimes(timestamps), c => c.OffsetsForTimes(timestamps)),
+                ["PartitionsFor"] = (c => c.PartitionsFor("t\0u"), c => c.PartitionsFor("t\0u")),
+            }));
+
+        Assert.Equal(16, seen.Count);
+        foreach (KeyValuePair<string, Exception?> call in seen)
+        {
+            AssertConcurrent(call.Key, call.Value);
+        }
+    }
+
     [Theory]
     [MemberData(nameof(RealConsumers))]
     public async Task WhileAnotherThreadIsInside_ANullArgument_IsReportedAfterTheConcurrentAccess_UnlessJavaChecksItBeforeAcquire(string kind)
     {
-        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(Create(kind, groupId: true), consumer =>
+        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(await Create(kind, groupId: true), consumer =>
             AsyncOnly(consumer, NullArgumentCalls(consumer), NullAsyncCallbackCalls()));
 
         Dictionary<string, (Type Type, string Detail)> before = new Dictionary<string, (Type, string)>
@@ -140,9 +187,11 @@ public sealed class PublicConsumerCheckOrderTests
             ["SeekToBeginning(null)"] = (typeof(IllegalArgumentException), "Partitions collection cannot be null"),
             ["SeekToEnd(null)"] = (typeof(IllegalArgumentException), "Partitions collection cannot be null"),
             ["Seek(partition, null)"] = (typeof(ArgumentNullException), "offsetAndMetadata"),
-            ["Seek(default, negative offset)"] = (typeof(IllegalArgumentException), "seek offset must not be a negative number"),
+            ["Seek(null topic, negative offset)"] = (typeof(IllegalArgumentException), "seek offset must not be a negative number"),
+            ["Seek(null, negative offset)"] = (typeof(IllegalArgumentException), "seek offset must not be a negative number"),
+            ["Seek(null, null)"] = (typeof(ArgumentNullException), "offsetAndMetadata"),
         };
-        Assert.Equal(kind == "AsyncKafkaConsumer" ? 29 : 26, seen.Count);
+        Assert.Equal(kind == "AsyncKafkaConsumer" ? 54 : 50, seen.Count);
         foreach (KeyValuePair<string, Exception?> call in seen)
         {
             if (before.TryGetValue(call.Key, out (Type Type, string Detail) expected))
@@ -163,7 +212,7 @@ public sealed class PublicConsumerCheckOrderTests
     [MemberData(nameof(RealConsumers))]
     public async Task WhileAnotherThreadIsInside_ANegativePartition_ReportsTheConcurrentAccess_ButANegativeOffsetComesFirst(string kind)
     {
-        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(Create(kind, groupId: true), consumer =>
+        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(await Create(kind, groupId: true), consumer =>
             Calls(consumer, NegativePartitionCalls()));
 
         // The binding makes no partition check: the core answers a negative partition after the owner check, as Java
@@ -186,7 +235,7 @@ public sealed class PublicConsumerCheckOrderTests
     [Fact]
     public async Task OnTheAsyncMock_WhileARebalanceRefusesOtherThreads_ANullArgument_IsReportedAfterTheRefusal()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         try
         {
             Dictionary<string, Exception?> seen = new Dictionary<string, Exception?>();
@@ -214,13 +263,13 @@ public sealed class PublicConsumerCheckOrderTests
 
             Assert.Null(rebalanced);
             Assert.True(returned, "the other thread's calls did not return");
-            Assert.Equal(29, seen.Count);
+            Assert.Equal(54, seen.Count);
             foreach (KeyValuePair<string, Exception?> call in seen)
             {
-                if (call.Key == "CurrentLag(default)")
+                if (call.Key is "CurrentLag(null topic)" or "CurrentLag(null)")
                 {
                     // Java's MockConsumer.currentLag is not synchronized and answers 0 for a partition with no end
-                    // offset, which a null topic never has: the call returns its Task.
+                    // offset, which a null partition or a null topic never has: the call returns its Task.
                     Assert.Equal(
                         "the call returned a Task, RanToCompletion",
                         Assert.IsType<InvalidOperationException>(call.Value).Message);
@@ -242,7 +291,7 @@ public sealed class PublicConsumerCheckOrderTests
     public async Task WhileAnotherThreadIsInside_GroupMetadataWithoutAGroupId_ReportsTheConcurrentAccessFirst(string kind)
     {
         IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(
-            Create(kind, groupId: false),
+            await Create(kind, groupId: false),
             consumer => new Dictionary<string, Exception?>
             {
                 ["GroupMetadata"] = Record.Exception(() => ((IConsumerCommon)consumer).GroupMetadata()),
@@ -253,9 +302,9 @@ public sealed class PublicConsumerCheckOrderTests
 
     [Theory]
     [MemberData(nameof(RealConsumers))]
-    public void WithoutAGroupId_ACommitOrCommittedWithANegativeTimeout_ReportsTheGroupIdFirst(string kind)
+    public async Task WithoutAGroupId_ACommitOrCommittedWithANegativeTimeout_ReportsTheGroupIdFirst(string kind)
     {
-        object consumer = Create(kind, groupId: false);
+        object consumer = await Create(kind, groupId: false);
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
         AssertGroupIdNotDefined(Thrown(consumer, c => c.Commit(s_negative), c => c.Commit(s_negative)));
@@ -270,9 +319,9 @@ public sealed class PublicConsumerCheckOrderTests
     // Java's subscribeInternal runs throwIfGroupIdNotDefined() before it checks the topics.
     [Theory]
     [MemberData(nameof(RealConsumers))]
-    public void WithoutAGroupId_SubscribeToANullCollectionOrTopic_ReportsTheGroupIdFirst(string kind)
+    public async Task WithoutAGroupId_SubscribeToANullCollectionOrTopic_ReportsTheGroupIdFirst(string kind)
     {
-        object consumer = Create(kind, groupId: false);
+        object consumer = await Create(kind, groupId: false);
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
         AssertGroupIdNotDefined(Thrown(consumer, c => c.Subscribe((IReadOnlyCollection<string>)null!), c => c.Subscribe((IReadOnlyCollection<string>)null!)));
@@ -283,9 +332,9 @@ public sealed class PublicConsumerCheckOrderTests
     // Java's subscribeToRegex runs throwIfGroupIdNotDefined() before it checks the pattern.
     [Theory]
     [MemberData(nameof(RealConsumers))]
-    public void WithoutAGroupId_SubscribeToANullPattern_ReportsTheGroupIdFirst(string kind)
+    public async Task WithoutAGroupId_SubscribeToANullPattern_ReportsTheGroupIdFirst(string kind)
     {
-        object consumer = Create(kind, groupId: false);
+        object consumer = await Create(kind, groupId: false);
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
         Dictionary<string, Exception?> seen = AsyncOnly(consumer, NullPatternCalls(consumer), NullAsyncPatternCalls());
@@ -299,9 +348,9 @@ public sealed class PublicConsumerCheckOrderTests
 
     [Theory]
     [MemberData(nameof(RealConsumers))]
-    public void WithoutAGroupId_CommittedOfANullCollection_ReportsTheGroupIdFirst(string kind)
+    public async Task WithoutAGroupId_CommittedOfANullCollection_ReportsTheGroupIdFirst(string kind)
     {
-        object consumer = Create(kind, groupId: false);
+        object consumer = await Create(kind, groupId: false);
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
         AssertGroupIdNotDefined(Thrown(consumer, c => c.Committed(null!), c => c.Committed(null!)));
@@ -311,9 +360,9 @@ public sealed class PublicConsumerCheckOrderTests
 
     [Theory]
     [MemberData(nameof(RealConsumers))]
-    public void WithAGroupId_CommittedOfANullCollection_ReportsANegativeTimeoutFirst(string kind)
+    public async Task WithAGroupId_CommittedOfANullCollection_ReportsANegativeTimeoutFirst(string kind)
     {
-        object consumer = Create(kind, groupId: true);
+        object consumer = await Create(kind, groupId: true);
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
         AssertNegative(
@@ -326,9 +375,9 @@ public sealed class PublicConsumerCheckOrderTests
 
     [Theory]
     [MemberData(nameof(RealConsumers))]
-    public void PartitionsForANullTopic_TimesOutAtOnceWithAZeroTimeout_AfterANegativeTimeoutCheck(string kind)
+    public async Task PartitionsForANullTopic_TimesOutAtOnceWithAZeroTimeout_AfterANegativeTimeoutCheck(string kind)
     {
-        object consumer = Create(kind, groupId: true);
+        object consumer = await Create(kind, groupId: true);
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
         KafkaTimeoutException zero = Assert.IsType<KafkaTimeoutException>(
@@ -348,11 +397,11 @@ public sealed class PublicConsumerCheckOrderTests
     }
 
     [Fact]
-    public void OnTheMocks_PartitionsForANullTopic_WithAZeroTimeout_ThrowsArgumentNull()
+    public async Task OnTheMocks_PartitionsForANullTopic_WithAZeroTimeout_ThrowsArgumentNull()
     {
         foreach (string kind in new[] { "MockConsumer", "AsyncMockConsumer" })
         {
-            object consumer = Create(kind, groupId: true);
+            object consumer = await Create(kind, groupId: true);
             using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
             Assert.Equal(
@@ -363,17 +412,17 @@ public sealed class PublicConsumerCheckOrderTests
 
     [Theory]
     [MemberData(nameof(AllConsumers))]
-    public void OnAClosedConsumer_AnInvalidArgument_ReportsTheClosedConsumerFirst(string kind)
+    public async Task OnAClosedConsumer_AnInvalidArgument_ReportsTheClosedConsumerFirst(string kind)
     {
-        object consumer = Create(kind, groupId: true);
+        object consumer = await Create(kind, groupId: true);
         TestTimeout.Dispose((IDisposable)consumer);
 
         Dictionary<string, Exception?> seen = Calls(consumer, new Dictionary<string, (Action<IConsumer<byte[], byte[]>>, Func<IAsyncConsumer<byte[], byte[]>, Task>)>
         {
             ["Commit(null)"] = (c => c.Commit(null!), c => c.Commit(null!)),
             ["Commit(null, timeout)"] = (c => c.Commit(null!, s_negative), c => c.Commit(null!, s_negative)),
-            ["Position(default)"] = (c => c.Position(default), c => c.Position(default)),
-            ["Position(default, timeout)"] = (c => c.Position(default, s_negative), c => c.Position(default, s_negative)),
+            ["Position(null topic)"] = (c => c.Position(s_nullTopic), c => c.Position(s_nullTopic)),
+            ["Position(null topic, timeout)"] = (c => c.Position(s_nullTopic, s_negative), c => c.Position(s_nullTopic, s_negative)),
             ["Committed(null)"] = (c => c.Committed(null!), c => c.Committed(null!)),
             ["Committed(null, timeout)"] = (c => c.Committed(null!, s_negative), c => c.Committed(null!, s_negative)),
             ["OffsetsForTimes(null)"] = (c => c.OffsetsForTimes(null!), c => c.OffsetsForTimes(null!)),
@@ -393,12 +442,12 @@ public sealed class PublicConsumerCheckOrderTests
             ["Resume(null)"] = (c => c.Resume(null!), c => c.Resume(null!)),
             ["SeekToBeginning(null)"] = (c => c.SeekToBeginning(null!), c => c.SeekToBeginning(null!)),
             ["SeekToEnd(null)"] = (c => c.SeekToEnd(null!), c => c.SeekToEnd(null!)),
-            ["Seek(default, offset)"] = (c => c.Seek(default, 0L), c => c.Seek(default, 0L)),
-            ["Seek(default, negative offset)"] = (c => c.Seek(default, -1L), c => c.Seek(default, -1L)),
+            ["Seek(null topic, offset)"] = (c => c.Seek(s_nullTopic, 0L), c => c.Seek(s_nullTopic, 0L)),
+            ["Seek(null topic, negative offset)"] = (c => c.Seek(s_nullTopic, -1L), c => c.Seek(s_nullTopic, -1L)),
             ["Seek(partition, null)"] = (c => c.Seek(s_tp0, (OffsetAndMetadata)null!), c => c.Seek(s_tp0, (OffsetAndMetadata)null!)),
-            ["Seek(default, offsetAndMetadata)"] = (
-                c => c.Seek(default, new OffsetAndMetadata(1)), c => c.Seek(default, new OffsetAndMetadata(1))),
-            ["CurrentLag(default)"] = (c => c.CurrentLag(default), c => c.CurrentLag(default)),
+            ["Seek(null topic, offsetAndMetadata)"] = (
+                c => c.Seek(s_nullTopic, new OffsetAndMetadata(1)), c => c.Seek(s_nullTopic, new OffsetAndMetadata(1))),
+            ["CurrentLag(null topic)"] = (c => c.CurrentLag(s_nullTopic), c => c.CurrentLag(s_nullTopic)),
         });
         foreach (KeyValuePair<string, (Action<IConsumer<byte[], byte[]>>, Func<IAsyncConsumer<byte[], byte[]>, Task>)> call in NegativePartitionCalls())
         {
@@ -415,13 +464,13 @@ public sealed class PublicConsumerCheckOrderTests
             {
                 ["SeekToBeginning(null)"] = (typeof(IllegalArgumentException), "Partitions collection cannot be null"),
                 ["SeekToEnd(null)"] = (typeof(IllegalArgumentException), "Partitions collection cannot be null"),
-                ["Seek(default, negative offset)"] = (
+                ["Seek(null topic, negative offset)"] = (
                     typeof(IllegalArgumentException), "seek offset must not be a negative number"),
                 ["Seek(partition, negative offset)"] = (
                     typeof(IllegalArgumentException), "seek offset must not be a negative number"),
                 ["Seek(partition, null)"] = (typeof(ArgumentNullException), "offsetAndMetadata"),
             };
-        Assert.Equal(kind.StartsWith("Async", StringComparison.Ordinal) ? 41 : 38, seen.Count);
+        Assert.Equal(kind.StartsWith("Async", StringComparison.Ordinal) ? 42 : 38, seen.Count);
         foreach (KeyValuePair<string, Exception?> call in seen)
         {
             if (beforeAcquire.TryGetValue(call.Key, out (Type Type, string Detail) expected))
@@ -441,9 +490,9 @@ public sealed class PublicConsumerCheckOrderTests
 
     [Theory]
     [MemberData(nameof(AllConsumers))]
-    public void OnAClosedConsumer_ANullSubscribeOrAssign_ReportsTheClosedConsumer(string kind)
+    public async Task OnAClosedConsumer_ANullSubscribeOrAssign_ReportsTheClosedConsumer(string kind)
     {
-        object consumer = Create(kind, groupId: true);
+        object consumer = await Create(kind, groupId: true);
         TestTimeout.Dispose((IDisposable)consumer);
 
         Dictionary<string, Exception?> seen = AsyncOnly(consumer, NullSubscribeAndAssignCalls(consumer), NullAsyncSubscribeCalls());
@@ -459,9 +508,9 @@ public sealed class PublicConsumerCheckOrderTests
 
     [Theory]
     [MemberData(nameof(RealConsumers))]
-    public void OnAClosedConsumer_ANullPattern_ReportsTheClosedConsumerFirst(string kind)
+    public async Task OnAClosedConsumer_ANullPattern_ReportsTheClosedConsumerFirst(string kind)
     {
-        object consumer = Create(kind, groupId: true);
+        object consumer = await Create(kind, groupId: true);
         TestTimeout.Dispose((IDisposable)consumer);
 
         Dictionary<string, Exception?> seen = AsyncOnly(consumer, NullPatternCalls(consumer), NullAsyncPatternCalls());
@@ -477,7 +526,7 @@ public sealed class PublicConsumerCheckOrderTests
     [MemberData(nameof(RealConsumers))]
     public async Task WhileAnotherThreadIsInside_ANullPattern_ReportsTheConcurrentAccess(string kind)
     {
-        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(Create(kind, groupId: true), consumer =>
+        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(await Create(kind, groupId: true), consumer =>
             AsyncOnly(consumer, NullPatternCalls(consumer), NullAsyncPatternCalls()));
 
         Assert.Equal(kind.StartsWith("Async", StringComparison.Ordinal) ? 9 : 6, seen.Count);
@@ -491,7 +540,7 @@ public sealed class PublicConsumerCheckOrderTests
     [MemberData(nameof(RealConsumers))]
     public async Task WhileAnotherThreadIsInside_ANullSubscribeOrAssign_ReportsTheConcurrentAccess(string kind)
     {
-        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(Create(kind, groupId: true), consumer =>
+        IReadOnlyDictionary<string, Exception?> seen = await WhileAnotherThreadIsInside(await Create(kind, groupId: true), consumer =>
             AsyncOnly(consumer, NullSubscribeAndAssignCalls(consumer), NullAsyncSubscribeCalls()));
 
         Assert.Equal(kind.StartsWith("Async", StringComparison.Ordinal) ? 6 : 5, seen.Count);
@@ -504,7 +553,7 @@ public sealed class PublicConsumerCheckOrderTests
     [Fact]
     public void InsideACallback_WithoutAGroupId_GroupMetadataAndCommitted_ReportTheGroupIdBeforeTheRoute()
     {
-        KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<byte[], byte[]>(Config(groupId: false), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        KafkaConsumer<byte[], byte[]> consumer = KafkaConsumer<byte[], byte[]>.Create(Config(groupId: false), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
         using IDisposable disposal = TestTimeout.Disposal(consumer);
         ConsumerCallbackReporter reporter = Reporter(consumer);
         Dictionary<string, Exception?> seen = new Dictionary<string, Exception?>();
@@ -675,12 +724,12 @@ public sealed class PublicConsumerCheckOrderTests
     private static NativeConsumer Native(object consumer) =>
         (NativeConsumer)consumer.GetType().GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(consumer)!;
 
-    private static object Create(string kind, bool groupId) => kind switch
+    private static async Task<object> Create(string kind, bool groupId) => kind switch
     {
-        "KafkaConsumer" => new KafkaConsumer<byte[], byte[]>(Config(groupId), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()),
-        "AsyncKafkaConsumer" => new AsyncKafkaConsumer<byte[], byte[]>(Config(groupId), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()),
-        "MockConsumer" => new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()),
-        _ => new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()),
+        "KafkaConsumer" => KafkaConsumer<byte[], byte[]>.Create(Config(groupId), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()),
+        "AsyncKafkaConsumer" => await AsyncKafkaConsumer<byte[], byte[]>.Create(Config(groupId), new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer()),
+        "MockConsumer" => new MockConsumer<byte[], byte[]>("latest"),
+        _ => new AsyncMockConsumer<byte[], byte[]>("latest"),
     };
 
     private static Dictionary<string, object?> Config(bool groupId)
@@ -709,8 +758,8 @@ public sealed class PublicConsumerCheckOrderTests
         {
             ["Commit(null)"] = (c => c.Commit(null!), c => c.Commit(null!)),
             ["Commit(null, timeout)"] = (c => c.Commit(null!, s_second), c => c.Commit(null!, s_second)),
-            ["Position(default)"] = (c => c.Position(default), c => c.Position(default)),
-            ["Position(default, timeout)"] = (c => c.Position(default, s_second), c => c.Position(default, s_second)),
+            ["Position(null topic)"] = (c => c.Position(s_nullTopic), c => c.Position(s_nullTopic)),
+            ["Position(null topic, timeout)"] = (c => c.Position(s_nullTopic, s_second), c => c.Position(s_nullTopic, s_second)),
             ["Committed(null)"] = (c => c.Committed(null!), c => c.Committed(null!)),
             ["Committed(null, timeout)"] = (c => c.Committed(null!, s_second), c => c.Committed(null!, s_second)),
             ["OffsetsForTimes(null)"] = (c => c.OffsetsForTimes(null!), c => c.OffsetsForTimes(null!)),
@@ -729,12 +778,44 @@ public sealed class PublicConsumerCheckOrderTests
             ["Resume(null)"] = (c => c.Resume(null!), c => c.Resume(null!)),
             ["SeekToBeginning(null)"] = (c => c.SeekToBeginning(null!), c => c.SeekToBeginning(null!)),
             ["SeekToEnd(null)"] = (c => c.SeekToEnd(null!), c => c.SeekToEnd(null!)),
-            ["Seek(default, offset)"] = (c => c.Seek(default, 0L), c => c.Seek(default, 0L)),
-            ["Seek(default, negative offset)"] = (c => c.Seek(default, -1L), c => c.Seek(default, -1L)),
+            ["Seek(null topic, offset)"] = (c => c.Seek(s_nullTopic, 0L), c => c.Seek(s_nullTopic, 0L)),
+            ["Seek(null topic, negative offset)"] = (c => c.Seek(s_nullTopic, -1L), c => c.Seek(s_nullTopic, -1L)),
             ["Seek(partition, null)"] = (c => c.Seek(s_tp0, (OffsetAndMetadata)null!), c => c.Seek(s_tp0, (OffsetAndMetadata)null!)),
-            ["Seek(default, offsetAndMetadata)"] = (
-                    c => c.Seek(default, new OffsetAndMetadata(1)), c => c.Seek(default, new OffsetAndMetadata(1))),
-            ["CurrentLag(default)"] = (c => c.CurrentLag(default), c => c.CurrentLag(default)),
+            ["Seek(null topic, offsetAndMetadata)"] = (
+                    c => c.Seek(s_nullTopic, new OffsetAndMetadata(1)), c => c.Seek(s_nullTopic, new OffsetAndMetadata(1))),
+            ["CurrentLag(null topic)"] = (c => c.CurrentLag(s_nullTopic), c => c.CurrentLag(s_nullTopic)),
+            ["Pause(null element)"] = (c => c.Pause(s_nullElement), c => c.Pause(s_nullElement)),
+            ["Resume(null element)"] = (c => c.Resume(s_nullElement), c => c.Resume(s_nullElement)),
+            ["SeekToBeginning(null element)"] = (c => c.SeekToBeginning(s_nullElement), c => c.SeekToBeginning(s_nullElement)),
+            ["SeekToEnd(null element)"] = (c => c.SeekToEnd(s_nullElement), c => c.SeekToEnd(s_nullElement)),
+            ["Position(null)"] = (c => c.Position(null!), c => c.Position(null!)),
+            ["Position(null, timeout)"] = (c => c.Position(null!, s_second), c => c.Position(null!, s_second)),
+            ["Seek(null, offset)"] = (c => c.Seek(null!, 0L), c => c.Seek(null!, 0L)),
+            ["Seek(null, negative offset)"] = (c => c.Seek(null!, -1L), c => c.Seek(null!, -1L)),
+            ["Seek(null, offsetAndMetadata)"] = (
+                    c => c.Seek(null!, new OffsetAndMetadata(1)), c => c.Seek(null!, new OffsetAndMetadata(1))),
+            ["Seek(null, offsetAndMetadata with a leader epoch)"] = (
+                    c => c.Seek(null!, new OffsetAndMetadata(1, 2, "")), c => c.Seek(null!, new OffsetAndMetadata(1, 2, ""))),
+            ["Seek(null, null)"] = (c => c.Seek(null!, (OffsetAndMetadata)null!), c => c.Seek(null!, (OffsetAndMetadata)null!)),
+            ["CurrentLag(null)"] = (c => c.CurrentLag(null!), c => c.CurrentLag(null!)),
+            ["Committed(null element)"] = (c => c.Committed(s_nullElement), c => c.Committed(s_nullElement)),
+            ["Committed(null element, timeout)"] = (
+                    c => c.Committed(s_nullElement, s_second), c => c.Committed(s_nullElement, s_second)),
+            ["OffsetsForTimes(null key)"] = (c => c.OffsetsForTimes(s_nullKeyTimestamps), c => c.OffsetsForTimes(s_nullKeyTimestamps)),
+            ["OffsetsForTimes(null key, timeout)"] = (
+                    c => c.OffsetsForTimes(s_nullKeyTimestamps, s_second), c => c.OffsetsForTimes(s_nullKeyTimestamps, s_second)),
+            ["BeginningOffsets(null element)"] = (c => c.BeginningOffsets(s_nullElement), c => c.BeginningOffsets(s_nullElement)),
+            ["BeginningOffsets(null element, timeout)"] = (
+                    c => c.BeginningOffsets(s_nullElement, s_second), c => c.BeginningOffsets(s_nullElement, s_second)),
+            ["EndOffsets(null element)"] = (c => c.EndOffsets(s_nullElement), c => c.EndOffsets(s_nullElement)),
+            ["EndOffsets(null element, timeout)"] = (
+                    c => c.EndOffsets(s_nullElement, s_second), c => c.EndOffsets(s_nullElement, s_second)),
+            ["Commit(null key)"] = (c => c.Commit(s_nullKeyOffsets), c => c.Commit(s_nullKeyOffsets)),
+            ["Commit(null key, timeout)"] = (c => c.Commit(s_nullKeyOffsets, s_second), c => c.Commit(s_nullKeyOffsets, s_second)),
+            ["CommitAsync(null key)"] = (
+                    c => c.CommitAsync(s_nullKeyOffsets, null), c => c.CommitAsync(s_nullKeyOffsets, (IOffsetCommitCallback?)null)),
+            ["CommitAsync(null key, callback)"] = (
+                    c => c.CommitAsync(s_nullKeyOffsets, s_callback), c => c.CommitAsync(s_nullKeyOffsets, s_callback)),
         });
 
     // Java's KafkaConsumer checks these arguments after acquireAndEnsureOpen(); the listener of subscribe(topics,
@@ -786,6 +867,7 @@ public sealed class PublicConsumerCheckOrderTests
             ["CommitAsync(null async callback)"] = c => c.CommitAsync((IAsyncOffsetCommitCallback)null!),
             ["CommitAsync(null, async callback)"] = c => c.CommitAsync(null!, s_asyncCallback),
             ["CommitAsync(offsets, null async callback)"] = c => c.CommitAsync(Offsets(), (IAsyncOffsetCommitCallback)null!),
+            ["CommitAsync(null key, async callback)"] = c => c.CommitAsync(s_nullKeyOffsets, s_asyncCallback),
         };
 
     private static Dictionary<string, (Action<IConsumer<byte[], byte[]>>, Func<IAsyncConsumer<byte[], byte[]>, Task>)> NegativePartitionCalls() =>

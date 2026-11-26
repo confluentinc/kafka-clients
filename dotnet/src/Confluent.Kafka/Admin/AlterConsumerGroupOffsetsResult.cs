@@ -49,17 +49,17 @@ public sealed class AlterConsumerGroupOffsetsResult
     /// an <see cref="ArgumentException"/>, as Java's does.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// <paramref name="partition"/> has a topic with a NUL character. One with a null topic was not attempted, so its
-    /// future fails with Java's <see cref="Confluent.Kafka.IllegalArgumentException"/>.
+    /// <paramref name="partition"/> has a topic with a NUL character. A null one, or one with a null topic, was not
+    /// attempted, so its future fails with Java's <see cref="Confluent.Kafka.IllegalArgumentException"/>.
     /// </exception>
     public KafkaFuture PartitionResult(TopicPartition partition) =>
-        new KafkaFuture(NativeAdminClient.AlterConsumerGroupOffsetsPartitionResult(_native, partition));
+        SyncAdminFutures.Of(NativeAdminClient.AlterConsumerGroupOffsetsPartitionResult(_native, partition, AdminFlavour.Sync));
 
     /// <summary>
     /// Completes when every partition's offset was altered, and fails otherwise — Java's <c>all()</c>.
     /// </summary>
     /// <returns>A new future over the whole request; its failure is the core's, naming every failed partition.</returns>
-    public KafkaFuture All() => new KafkaFuture(NativeAdminClient.AlterConsumerGroupOffsetsAll(_native));
+    public KafkaFuture All() => SyncAdminFutures.Of(NativeAdminClient.AlterConsumerGroupOffsetsAll(_native, AdminFlavour.Sync));
 
     internal static AlterConsumerGroupOffsetsResult OfClient(SafeAdminResultHandle native) => new AlterConsumerGroupOffsetsResult(native);
 }

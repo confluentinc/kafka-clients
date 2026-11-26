@@ -159,7 +159,7 @@ public sealed class PublicConsumerReentrancyHandleTests
     public async Task AsyncKafkaConsumer_AHandle_ReadsItsAssignment()
     {
         AsyncKafkaConsumer<byte[], byte[]> consumer =
-            new AsyncKafkaConsumer<byte[], byte[]>(Config("p8-async-handle"), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+            await AsyncKafkaConsumer<byte[], byte[]>.Create(Config("p8-async-handle"), new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
         await using (TestTimeout.AsyncDisposal(consumer))
         {
             using NativeConsumerHandle handle = CoreConsumerHandles.Of(consumer);
@@ -624,8 +624,8 @@ public sealed class PublicConsumerReentrancyHandleTests
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         TopicPartition unassigned = new TopicPartition("unassigned-lag-topic", 0);
         consumer.Assign(new[] { s_tp0 });
-        consumer.UpdateEndOffset(s_tp0.Topic(), s_tp0.Partition(), 2);
-        consumer.UpdateEndOffset(unassigned.Topic(), unassigned.Partition(), 2);
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [s_tp0] = 2 });
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [unassigned] = 2 });
         consumer.Seek(s_tp0, 5);
         using NativeConsumerHandle handle = CoreConsumerHandles.Of(consumer);
         long? lag = null;
@@ -692,10 +692,10 @@ public sealed class PublicConsumerReentrancyHandleTests
     }
 
     private static MockConsumer<byte[], byte[]> NewMock() =>
-        new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        new MockConsumer<byte[], byte[]>("latest");
 
     private static AsyncMockConsumer<byte[], byte[]> NewAsyncMock() =>
-        new AsyncMockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        new AsyncMockConsumer<byte[], byte[]>("latest");
 
     private static Dictionary<string, object?> Config(string groupId) => new()
     {
@@ -705,7 +705,7 @@ public sealed class PublicConsumerReentrancyHandleTests
     };
 
     private static KafkaConsumer<byte[], byte[]> NewKafkaConsumer(string groupId) =>
-        new KafkaConsumer<byte[], byte[]>(Config(groupId), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        KafkaConsumer<byte[], byte[]>.Create(Config(groupId), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
 
     private static Dictionary<TopicPartition, OffsetAndMetadata> Empty() =>
         new Dictionary<TopicPartition, OffsetAndMetadata>();

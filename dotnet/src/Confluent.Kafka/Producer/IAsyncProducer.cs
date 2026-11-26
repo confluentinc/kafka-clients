@@ -18,6 +18,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Errors;
+using Confluent.Kafka.Common.Header;
+using Confluent.Kafka.Common.Serialization;
 
 namespace Confluent.Kafka.Producer;
 
@@ -41,6 +43,8 @@ namespace Confluent.Kafka.Producer;
 /// </code>
 /// </para>
 /// <para>
+/// A producer given two built-in serializers (<see cref="AsyncStringSerializer"/> and the other <c>Async</c>
+/// classes), which never wait, serializes inside the <c>Send</c> call, on the caller's thread.
 /// On <see cref="AsyncKafkaProducer{TKey, TValue}"/>, a serializer that throws an <see cref="ApiException"/> fails
 /// the record, as Java's <c>doSend</c> does: <c>Send</c> calls the delivery callback, if any, once on the caller's
 /// thread, with metadata whose offset is <c>-1</c> and that exception, and completes the first stage with a future
@@ -51,9 +55,39 @@ namespace Confluent.Kafka.Producer;
 /// <c>MockProducer</c> lets it.
 /// </para>
 /// <para>
+/// A producer given any other serializer awaits the key serializer and then the value serializer, each with
+/// <c>Send</c>'s token, and the first stage covers that wait too; a built-in on the other side is called without a
+/// wait. The differences from the paragraph above:
+/// <list type="bullet">
+/// <item><description>a serializer failure other than an <see cref="ApiException"/>, thrown by its call or
+/// carried by its <see cref="ValueTask{TResult}"/>, ends the first stage with the exception <c>Send</c> would have
+/// thrown, and an <see cref="OperationCanceledException"/> from a serializer ends it as cancelled. Nothing is
+/// sent, and the record's headers stay as the serializers left them, still writable. An
+/// <see cref="ApiException"/> from a serializer of an <see cref="AsyncKafkaProducer{TKey, TValue}"/> does not end
+/// the first stage with it: as on the built-in path, and as Java's <c>KafkaProducer.doSend</c>, it fails the
+/// record through its future, which the first stage hands back after the delivery callback has run on the thread
+/// that ended the serialization;</description></item>
+/// <item><description>the record's headers are the ones the serializers left, so a serializer may add headers.
+/// On <see cref="AsyncKafkaProducer{TKey, TValue}"/> they turn read-only once both serializers have completed,
+/// where the built-in path makes them read-only before <c>Send</c> returns. A record whose token is cancelled, or
+/// whose producer is closed, while a serializer is awaited is not sent, although its headers are then already
+/// read-only. On
+/// <see cref="AsyncMockProducer{TKey, TValue}"/> each awaited serializer gets a new, empty
+/// headers object that is then dropped, and the record's headers stay writable, as on
+/// <see cref="MockProducer{TKey, TValue}"/>;</description></item>
+/// <item><description>the bytes a serializer returns are pinned, not copied, from the end of the serialization
+/// until the producer has taken the record; <see langword="null"/> is a null key or value and an empty memory
+/// an empty one;</description></item>
+/// <item><description>every other exception of <c>Send</c>, except an <see cref="ArgumentNullException"/> and
+/// the <see cref="IllegalStateException"/> of a producer closed before the call, ends the first stage instead
+/// of being thrown by the call.</description></item>
+/// </list>
+/// </para>
+/// <para>
 /// Records reach the producer in <c>Send</c> order only when each first stage is awaited before the next
 /// <c>Send</c>, as Java's blocking <c>send</c> makes its caller wait. Without that await, a record the
-/// producer takes at once can overtake one that is still waiting.
+/// producer takes at once can overtake one that is still waiting, and records whose serializers are awaited
+/// enter the producer in the order their serialization completes.
 /// </para>
 /// <para>
 /// <see cref="Flush"/>, <c>Close</c> and the transaction methods cover the records whose first stage had completed
@@ -66,7 +100,7 @@ namespace Confluent.Kafka.Producer;
 /// The token passed to <c>Send</c> never cancels the record:
 /// <list type="bullet">
 /// <item><description>if it is already cancelled, <c>Send</c> throws <see cref="OperationCanceledException"/>
-/// and nothing is sent;</description></item>
+/// and nothing is sent; with an awaited serializer the first stage ends with it instead;</description></item>
 /// <item><description>if it fires while the first stage is pending, the first stage still waits until the
 /// producer takes or refuses the record (up to <c>max.block.ms</c>), then ends with an
 /// <see cref="OperationCanceledException"/> carrying the token, whatever the outcome. A record the producer
@@ -75,15 +109,17 @@ namespace Confluent.Kafka.Producer;
 /// <item><description>after the first stage has completed, it does nothing.</description></item>
 /// </list>
 /// To stop waiting for the delivery, pass a token to <see cref="AsyncKafkaFuture{T}.Get(CancellationToken)"/>.
-/// A send's future cannot be cancelled: <see cref="AsyncKafkaFuture{T}.Cancel(bool)"/> returns
+/// A send's future cannot be cancelled: <see cref="AsyncKafkaFuture.Cancel(bool)"/> returns
 /// <see langword="false"/>.
 /// </para>
 /// <para>
 /// <see cref="IAsyncDisposable.DisposeAsync"/> closes and then frees the producer;
-/// <see cref="IDisposable.Dispose"/> is its blocking form. Both swallow a close error and are idempotent.
+/// <see cref="IDisposable.Dispose"/> is its blocking form, so <c>await using</c> or <c>DisposeAsync</c> is the
+/// form to prefer. Both swallow a close error and are idempotent.
 /// What a delivery callback may call on its own producer is in <see cref="ICallback"/>.
-/// An <see cref="AsyncKafkaProducer{TKey, TValue}"/> disposes the serializers it was given when it closes, as its
-/// constructor says; an <see cref="AsyncMockProducer{TKey, TValue}"/> does not.
+/// An <see cref="AsyncKafkaProducer{TKey, TValue}"/> disposes its serializers, given or built from its configuration,
+/// when it closes, through <see cref="IAsyncDisposable"/> only, as its <c>Create</c> says; an
+/// <see cref="AsyncMockProducer{TKey, TValue}"/> does not.
 /// </para>
 /// </remarks>
 /// <typeparam name="TKey">The key type serialized on the send path.</typeparam>
@@ -172,12 +208,16 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// a call made again after a cancel, and what a call from inside a delivery callback does.
     /// </remarks>
     /// <param name="offsets">The offsets to commit with the transaction.</param>
-    /// <param name="groupMetadata">The consumer group metadata, from the consumer's <c>GroupMetadata()</c>.</param>
+    /// <param name="groupMetadata">The consumer group metadata, from the consumer's <c>GroupMetadata()</c> or an
+    /// implementation of your own, whose values are read once, at the call.</param>
     /// <param name="cancellationToken">Ends the wait, never the operation.</param>
     /// <returns>A task that completes when the coordinator has acknowledged the offsets.</returns>
     /// <exception cref="IllegalArgumentException"><paramref name="groupMetadata"/> is null ("Consumer group metadata
     /// could not be null"), or its generation id is above 0 while its member id is unknown.</exception>
-    /// <exception cref="ArgumentNullException"><paramref name="offsets"/> is null.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="offsets"/> is null, a key of it is null or has a null
+    /// topic, or a value is null. For a null key the <see cref="Task"/> faults with it, after the checks an empty
+    /// <paramref name="offsets"/> makes. A <paramref name="groupMetadata"/> of your own that returns a null group id
+    /// ("group.id can't be null") or member id ("member.id can't be null") throws at the call.</exception>
     /// <exception cref="IllegalStateException">No <c>transactional.id</c> has been configured, no transaction has
     /// been started, or the producer is closed.</exception>
     /// <exception cref="ConcurrentModificationException">Another transaction method is running on this
@@ -189,9 +229,13 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> fired.</exception>
     /// <exception cref="KafkaException">The producer has encountered a previous fatal or abortable error, or any
     /// other unexpected error.</exception>
+    /// <exception cref="ArgumentException">
+    /// A topic or a metadata string in <paramref name="offsets"/>, or a string of a <paramref name="groupMetadata"/> of
+    /// your own (thrown at the call), contains a NUL character, which the native client cannot receive unchanged.
+    /// </exception>
     Task SendOffsetsToTransaction(
         IReadOnlyDictionary<TopicPartition, Consumer.OffsetAndMetadata> offsets,
-        Consumer.ConsumerGroupMetadata groupMetadata,
+        Consumer.IConsumerGroupMetadata groupMetadata,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -251,8 +295,8 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     Task AbortTransaction(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Serializes <paramref name="record"/> on the caller's thread and sends it (Java <c>send(record)</c>);
-    /// the type's remarks describe the two stages.
+    /// Serializes <paramref name="record"/> and sends it (Java <c>send(record)</c>); the type's remarks describe
+    /// the two stages and where the serializers run.
     /// </summary>
     /// <remarks>
     /// Don't change or reuse the key and value buffers until <c>Send</c> throws or the
@@ -272,11 +316,11 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="record"/> is null.</exception>
     /// <exception cref="ArgumentException">The topic or a header key contains a NUL character, which the native client
-    /// cannot receive unchanged (thrown synchronously).</exception>
+    /// cannot receive unchanged (thrown synchronously, or ending the first stage when a serializer is awaited).</exception>
     /// <exception cref="SerializationException">On <c>AsyncKafkaProducer</c>, a serializer threw an
-    /// <see cref="InvalidCastException"/> while encoding the key or value (thrown synchronously); any other
-    /// serializer throw except an <see cref="ApiException"/>, and every serializer throw on
-    /// <c>AsyncMockProducer</c>, is rethrown unchanged (see the type's remarks).</exception>
+    /// <see cref="InvalidCastException"/> while encoding the key or value (thrown synchronously, or ending the first
+    /// stage when a serializer is awaited); any other serializer throw except an <see cref="ApiException"/>, and every
+    /// serializer throw on <c>AsyncMockProducer</c>, is rethrown unchanged (see the type's remarks).</exception>
     /// <exception cref="IllegalStateException">The producer is closed.</exception>
     ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(ProducerRecord<TKey, TValue> record, CancellationToken cancellationToken = default);
 
@@ -288,12 +332,13 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// <remarks>
     /// Don't change or reuse the key and value buffers until <c>Send</c> throws or the
     /// <see cref="ValueTask{TResult}"/> it returns has completed. A <see langword="null"/>
-    /// <paramref name="callback"/> is rejected, where Java accepts it:
-    /// <see cref="Send(ProducerRecord{TKey, TValue}, CancellationToken)"/> already sends without one. The
+    /// <paramref name="callback"/> means no callback: the record is sent as
+    /// <see cref="Send(ProducerRecord{TKey, TValue}, CancellationToken)"/> sends it, as in Java. A bare
+    /// <c>null</c> argument matches this overload and the <see cref="IAsyncCallback"/> one, so cast it. The
     /// callback's contract is in <see cref="ICallback"/>.
     /// </remarks>
     /// <param name="record">The record to publish.</param>
-    /// <param name="callback">The delivery callback (non-null).</param>
+    /// <param name="callback">The delivery callback, or <see langword="null"/> for none.</param>
     /// <param name="cancellationToken">
     /// Never cancels the record. If it fires while the first stage is pending, that stage ends with
     /// <see cref="OperationCanceledException"/> once the producer has taken or refused the record. See the
@@ -305,19 +350,17 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// <see cref="RecordMetadata"/>, or for an <c>ExecutionException</c> around the delivery failure. Await the
     /// <see cref="ValueTask{TResult}"/> once; call <see cref="ValueTask{TResult}.AsTask"/> to store it.
     /// </returns>
-    /// <exception cref="ArgumentNullException">
-    /// <paramref name="record"/> or <paramref name="callback"/> is null.
-    /// </exception>
+    /// <exception cref="ArgumentNullException"><paramref name="record"/> is null.</exception>
     /// <exception cref="ArgumentException">The topic or a header key contains a NUL character, which the native client
-    /// cannot receive unchanged (thrown synchronously).</exception>
+    /// cannot receive unchanged (thrown synchronously, or ending the first stage when a serializer is awaited).</exception>
     /// <exception cref="SerializationException">On <c>AsyncKafkaProducer</c>, a serializer threw an
-    /// <see cref="InvalidCastException"/> while encoding the key or value (thrown synchronously); any other
-    /// serializer throw except an <see cref="ApiException"/>, and every serializer throw on
-    /// <c>AsyncMockProducer</c>, is rethrown unchanged (see the type's remarks).</exception>
+    /// <see cref="InvalidCastException"/> while encoding the key or value (thrown synchronously, or ending the first
+    /// stage when a serializer is awaited); any other serializer throw except an <see cref="ApiException"/>, and every
+    /// serializer throw on <c>AsyncMockProducer</c>, is rethrown unchanged (see the type's remarks).</exception>
     /// <exception cref="IllegalStateException">The producer is closed.</exception>
     ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(
         ProducerRecord<TKey, TValue> record,
-        ICallback callback,
+        ICallback? callback,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -330,25 +373,25 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// <see cref="ValueTask{TResult}"/> it returns has completed.
     /// </remarks>
     /// <param name="record">The record to send.</param>
-    /// <param name="callback">The callback; not <c>null</c>.</param>
+    /// <param name="callback">The callback, or <see langword="null"/> for none, as with the <see cref="ICallback"/>
+    /// overload.</param>
     /// <param name="cancellationToken">
     /// Never cancels the record. If it fires while the first stage is pending, that stage ends with
     /// <see cref="OperationCanceledException"/> once the producer has taken or refused the record. See the
     /// type's remarks.
     /// </param>
     /// <returns>The first stage, which hands back the record's future.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="record"/> or <paramref name="callback"/> is
-    /// <c>null</c>.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="record"/> is <c>null</c>.</exception>
     /// <exception cref="ArgumentException">The topic or a header key contains a NUL character, which the native client
-    /// cannot receive unchanged (thrown synchronously).</exception>
+    /// cannot receive unchanged (thrown synchronously, or ending the first stage when a serializer is awaited).</exception>
     /// <exception cref="SerializationException">On <c>AsyncKafkaProducer</c>, a serializer threw an
-    /// <see cref="InvalidCastException"/> while encoding the key or value (thrown synchronously); any other
-    /// serializer throw except an <see cref="ApiException"/>, and every serializer throw on
-    /// <c>AsyncMockProducer</c>, is rethrown unchanged (see the type's remarks).</exception>
+    /// <see cref="InvalidCastException"/> while encoding the key or value (thrown synchronously, or ending the first
+    /// stage when a serializer is awaited); any other serializer throw except an <see cref="ApiException"/>, and every
+    /// serializer throw on <c>AsyncMockProducer</c>, is rethrown unchanged (see the type's remarks).</exception>
     /// <exception cref="IllegalStateException">The producer is closed.</exception>
     ValueTask<AsyncKafkaFuture<RecordMetadata>> Send(
         ProducerRecord<TKey, TValue> record,
-        IAsyncCallback callback,
+        IAsyncCallback? callback,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -417,6 +460,8 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// <see cref="KafkaException"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="topic"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="topic"/> contains a NUL character, which the native client
+    /// cannot receive unchanged, on <c>AsyncKafkaProducer</c> (thrown synchronously).</exception>
     Task<IReadOnlyList<PartitionInfo>> PartitionsFor(string topic, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -424,6 +469,13 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// synchronous on both producer interfaces. An <see cref="AsyncMockProducer{TKey, TValue}"/> returns an
     /// empty snapshot.
     /// </summary>
+    /// <remarks>
+    /// The snapshot holds the producer's own metrics. It lacks Java's network and app-info metrics, which the native
+    /// core does not register yet: the connection, authentication, request and I/O metrics Java's <c>Selector</c>
+    /// adds to <c>producer-metrics</c> (<c>connection-count</c>, <c>request-total</c>, ...), the per-node
+    /// <c>producer-node-metrics</c> group, and the <c>app-info</c> group (<c>version</c>, <c>commit-id</c>,
+    /// <c>start-time-ms</c>), so a dashboard or alert built on those Java names finds nothing.
+    /// </remarks>
     /// <returns>The producer's metrics, keyed by <see cref="MetricName"/> value identity.</returns>
     /// <exception cref="IllegalStateException">The producer is closed.</exception>
     IReadOnlyDictionary<MetricName, IMetric> Metrics();

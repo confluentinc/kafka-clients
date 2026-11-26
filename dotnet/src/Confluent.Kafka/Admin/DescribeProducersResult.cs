@@ -50,16 +50,17 @@ public sealed class DescribeProducersResult
     /// <param name="partition">A topic partition from the request.</param>
     /// <returns>That partition's future; every call returns an equal future.</returns>
     /// <exception cref="IllegalArgumentException">
-    /// The partition was not in the request, thrown at the call with Java's message.
+    /// The partition was not in the request (a <see langword="null"/> one included), thrown at the call with Java's
+    /// message.
     /// </exception>
     public KafkaFuture<PartitionProducerState> PartitionResult(TopicPartition partition) =>
-        _futures.TryGetValue(partition, out KafkaFuture<PartitionProducerState> future)
+        partition is not null && _futures.TryGetValue(partition, out KafkaFuture<PartitionProducerState>? future)
             ? future
             : throw new IllegalArgumentException(
                 string.Format(
                     CultureInfo.InvariantCulture,
                     "Topic partition {0} was not included in the request",
-                    partition));
+                    JavaText.ValueOf(partition)));
 
     /// <summary>
     /// Every partition's producers in one map, succeeding only if every partition did —
@@ -81,7 +82,7 @@ public sealed class DescribeProducersResult
             Dictionary<TopicPartition, PartitionProducerState> states = new Dictionary<TopicPartition, PartitionProducerState>(futures.Count);
             foreach (KeyValuePair<TopicPartition, KafkaFuture<PartitionProducerState>> entry in futures)
             {
-                states.Add(entry.Key, entry.Value.Impl.GetNow(null!));
+                states.Add(entry.Key, ((IKafkaFutureImpl<PartitionProducerState>)entry.Value).GetNowUnwrapped(null!));
             }
 
             return states;
@@ -89,13 +90,13 @@ public sealed class DescribeProducersResult
     }
 
     internal static DescribeProducersResult OfClient(
-        (IReadOnlyDictionary<TopicPartition, KafkaFutureImpl<PartitionProducerState>> Partitions, SafeAdminResultHandle Result) native)
+        (IReadOnlyDictionary<TopicPartition, IKafkaFutureImpl<PartitionProducerState>> Partitions, SafeAdminResultHandle Result) native)
     {
         Dictionary<TopicPartition, KafkaFuture<PartitionProducerState>> futures =
             new Dictionary<TopicPartition, KafkaFuture<PartitionProducerState>>(native.Partitions.Count);
-        foreach (KeyValuePair<TopicPartition, KafkaFutureImpl<PartitionProducerState>> entry in native.Partitions)
+        foreach (KeyValuePair<TopicPartition, IKafkaFutureImpl<PartitionProducerState>> entry in native.Partitions)
         {
-            futures.Add(entry.Key, new KafkaFuture<PartitionProducerState>(entry.Value));
+            futures.Add(entry.Key, SyncAdminFutures.Of(entry.Value));
         }
 
         return new DescribeProducersResult(futures, native.Result);
@@ -113,7 +114,7 @@ public sealed class DescribeProducersResult
         /// <summary>Creates a partition state — Java's public constructor.</summary>
         /// <param name="activeProducers">That partition's active producers.</param>
         /// <exception cref="ArgumentNullException"><paramref name="activeProducers"/> is null.</exception>
-        public PartitionProducerState(IEnumerable<ProducerState> activeProducers)
+        public PartitionProducerState(IReadOnlyList<ProducerState> activeProducers)
         {
             if (activeProducers is null)
             {

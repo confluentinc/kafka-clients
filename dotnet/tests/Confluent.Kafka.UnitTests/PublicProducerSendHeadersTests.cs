@@ -20,6 +20,7 @@ using System.Threading.Tasks;
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Errors;
 using Confluent.Kafka.Common.Header;
+using Confluent.Kafka.Common.Header.Internals;
 using Confluent.Kafka.Common.Serialization;
 using Confluent.Kafka.Producer;
 using Xunit;
@@ -53,11 +54,11 @@ public sealed class PublicProducerSendHeadersTests
     {
         List<(string Topic, string? Data)> calls = new List<(string Topic, string? Data)>();
         CallLog serializer = new CallLog(calls);
-        KafkaProducer<string, string> producer = new KafkaProducer<string, string>(Unreachable(), serializer, serializer);
+        KafkaProducer<string, string> producer = KafkaProducer<string, string>.Create(Unreachable(), serializer, serializer);
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
         ProducerRecord<string, string> record = new ProducerRecord<string, string>(Topic, value: "value", key: "key");
 
-        record.Headers().Add(new Header("test", Bytes("header2")));
+        record.Headers().Add(new RecordHeader("test", Bytes("header2")));
         TestTimeout.Run(() => _ = producer.Send(record), s_deadline);
 
         AssertSealedWithTheOriginalHeader(record);
@@ -71,10 +72,10 @@ public sealed class PublicProducerSendHeadersTests
         List<(string Topic, string? Data)> calls = new List<(string Topic, string? Data)>();
         CallLog serializer = new CallLog(calls);
         AsyncKafkaProducer<string, string> producer =
-            new AsyncKafkaProducer<string, string>(Unreachable(), serializer, serializer);
+            await AsyncKafkaProducer<string, string>.Create(Unreachable(), serializer.AsAsync(), serializer.AsAsync());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<string, string> record = new ProducerRecord<string, string>(Topic, value: "value", key: "key");
-        record.Headers().Add(new Header("test", Bytes("header2")));
+        record.Headers().Add(new RecordHeader("test", Bytes("header2")));
 
         ValueTask<AsyncKafkaFuture<RecordMetadata>> firstStage = producer.Send(record);
         AssertSealedWithTheOriginalHeader(record);
@@ -86,7 +87,7 @@ public sealed class PublicProducerSendHeadersTests
     [Fact]
     public void KafkaProducer_SerializerFailure_LeavesTheHeadersWritable()
     {
-        KafkaProducer<string, string> producer = new KafkaProducer<string, string>(
+        KafkaProducer<string, string> producer = KafkaProducer<string, string>.Create(
             Unreachable(), new ThrowingSerializer<string>(), Serdes.String().Serializer());
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
         ProducerRecord<string, string> record = Record();
@@ -99,12 +100,13 @@ public sealed class PublicProducerSendHeadersTests
     [Fact]
     public async Task AsyncKafkaProducer_SerializerFailure_LeavesTheHeadersWritable()
     {
-        AsyncKafkaProducer<string, string> producer = new AsyncKafkaProducer<string, string>(
-            Unreachable(), Serdes.String().Serializer(), new ThrowingSerializer<string>());
+        AsyncKafkaProducer<string, string> producer = await AsyncKafkaProducer<string, string>.Create(
+            Unreachable(), new AsyncStringSerializer(), new ThrowingSerializer<string>().AsAsync());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<string, string> record = Record();
 
-        Assert.Throws<ThrowingSerializer<string>.BoomException>(() => { _ = producer.Send(record); });
+        ValueTask<AsyncKafkaFuture<RecordMetadata>> firstStage = producer.Send(record);
+        await Assert.ThrowsAsync<ThrowingSerializer<string>.BoomException>(async () => await firstStage);
 
         AssertWritable(record);
     }
@@ -112,18 +114,18 @@ public sealed class PublicProducerSendHeadersTests
     [Fact]
     public void KafkaProducer_ASentRecord_IsSentAgain()
     {
-        KafkaProducer<string, string> producer = new KafkaProducer<string, string>(
+        KafkaProducer<string, string> producer = KafkaProducer<string, string>.Create(
             Unreachable(), Serdes.String().Serializer(), Serdes.String().Serializer());
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
         ProducerRecord<string, string> record = Record();
-        KafkaFuture<RecordMetadata> first = default;
+        KafkaFuture<RecordMetadata> first = null!;
         TestTimeout.Run(() => first = producer.Send(record), s_deadline);
-        Assert.True(record.Headers().IsReadOnly);
+        Assert.True(((RecordHeaders)record.Headers()).IsReadOnly());
 
-        KafkaFuture<RecordMetadata> again = default;
+        KafkaFuture<RecordMetadata> again = null!;
         TestTimeout.Run(() => again = producer.Send(record), s_deadline);
 
-        Assert.True(record.Headers().IsReadOnly);
+        Assert.True(((RecordHeaders)record.Headers()).IsReadOnly());
         AssertMetadataTimeout(first);
         AssertMetadataTimeout(again);
     }
@@ -131,16 +133,16 @@ public sealed class PublicProducerSendHeadersTests
     [Fact]
     public async Task AsyncKafkaProducer_ASentRecord_IsSentAgain()
     {
-        AsyncKafkaProducer<string, string> producer = new AsyncKafkaProducer<string, string>(
-            Unreachable(), Serdes.String().Serializer(), Serdes.String().Serializer());
+        AsyncKafkaProducer<string, string> producer = await AsyncKafkaProducer<string, string>.Create(
+            Unreachable(), new AsyncStringSerializer(), new AsyncStringSerializer());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<string, string> record = Record();
         ValueTask<AsyncKafkaFuture<RecordMetadata>> first = producer.Send(record);
-        Assert.True(record.Headers().IsReadOnly);
+        Assert.True(((RecordHeaders)record.Headers()).IsReadOnly());
 
         ValueTask<AsyncKafkaFuture<RecordMetadata>> again = producer.Send(record);
 
-        Assert.True(record.Headers().IsReadOnly);
+        Assert.True(((RecordHeaders)record.Headers()).IsReadOnly());
         await AssertMetadataTimeout(first);
         await AssertMetadataTimeout(again);
     }
@@ -156,7 +158,7 @@ public sealed class PublicProducerSendHeadersTests
         TestTimeout.Run(() => metadata = producer.Send(record).Get(), s_deadline);
 
         Assert.Equal(0L, metadata.Offset());
-        Assert.False(record.Headers().IsReadOnly);
+        Assert.False(((RecordHeaders)record.Headers()).IsReadOnly());
         record.Headers().Add("k", Bytes("after"));
     }
 
@@ -164,22 +166,22 @@ public sealed class PublicProducerSendHeadersTests
     public async Task AsyncMockProducer_LeavesTheHeadersWritable()
     {
         AsyncMockProducer<byte[], byte[]> producer =
-            new AsyncMockProducer<byte[], byte[]>(Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+            new AsyncMockProducer<byte[], byte[]>(new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         ProducerRecord<byte[], byte[]> record = new ProducerRecord<byte[], byte[]>("t", value: Bytes("v"));
 
         RecordMetadata metadata = await TestTimeout.Run(() => producer.Send(record).Delivery(), s_deadline);
 
         Assert.Equal(0L, metadata.Offset());
-        Assert.False(record.Headers().IsReadOnly);
+        Assert.False(((RecordHeaders)record.Headers()).IsReadOnly());
         record.Headers().Add("k", Bytes("after"));
     }
 
     private static void AssertSealedWithTheOriginalHeader(ProducerRecord<string, string> record)
     {
-        Assert.True(record.Headers().IsReadOnly);
+        Assert.True(((RecordHeaders)record.Headers()).IsReadOnly());
         IllegalStateException closed = Assert.Throws<IllegalStateException>(
-            () => record.Headers().Add(new Header("test", Bytes("test"))));
+            () => record.Headers().Add(new RecordHeader("test", Bytes("test"))));
         Assert.Equal(Closed, closed.Message);
 
         Assert.Equal(Bytes("header2"), record.Headers().LastHeader("test")?.Value());
@@ -188,7 +190,7 @@ public sealed class PublicProducerSendHeadersTests
 
     private static void AssertWritable(ProducerRecord<string, string> record)
     {
-        Assert.False(record.Headers().IsReadOnly);
+        Assert.False(((RecordHeaders)record.Headers()).IsReadOnly());
         record.Headers().Add("after", Bytes("x"));
         Assert.Equal(new[] { "h", "after" }, Array.ConvertAll(record.Headers().ToArray(), header => header.Key()));
     }
@@ -207,7 +209,7 @@ public sealed class PublicProducerSendHeadersTests
     }
 
     private static ProducerRecord<string, string> Record() =>
-        new ProducerRecord<string, string>(Topic, value: "value", key: "key", headers: new[] { new Header("h", Bytes("1")) }, partition: null);
+        new ProducerRecord<string, string>(Topic, value: "value", key: "key", headers: new[] { new RecordHeader("h", Bytes("1")) }, partition: null);
 
     private static Dictionary<string, object?> Unreachable() =>
         new Dictionary<string, object?>

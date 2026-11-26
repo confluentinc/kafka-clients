@@ -112,6 +112,16 @@ public sealed class PublicRecordMetadataTests
         Assert.Equal("topicPartition must not be null", e.Message);
     }
 
+    [Fact]
+    public void NullTopicInTheTopicPartition_IsReturnedAsGiven_AndPrintsAsJavaDoes()
+    {
+        RecordMetadata metadata = new RecordMetadata(new TopicPartition(null!, 3), 15L, 3, 2340234L, 3, 5);
+
+        Assert.Null(metadata.Topic());
+        Assert.Equal(3, metadata.Partition());
+        Assert.Equal("null-3@18", metadata.ToString());
+    }
+
     [Theory]
     [InlineData("t", 0, 5L, 123L, -1, 100)]
     [InlineData("orders", 7, -1L, -1L, 3, 0)]
@@ -121,7 +131,7 @@ public sealed class PublicRecordMetadataTests
     {
         TopicPartition tp = new TopicPartition(topic, partition);
 
-        RecordMetadata made = new RecordMetadata(tp, offset, timestamp, keySize, valueSize);
+        RecordMetadata made = new RecordMetadata(topic, partition, offset, timestamp, keySize, valueSize);
         RecordMetadata built = new RecordMetadata(tp, offset, 0, timestamp, keySize, valueSize);
 
         Assert.Equal(built.Topic(), made.Topic());
@@ -200,7 +210,7 @@ public sealed class PublicRecordMetadataTests
     private static RecordMetadata SendOnMockProducer(RecordingCallback callback, bool fail)
     {
         MockProducer<byte[], byte[]> producer =
-            new MockProducer<byte[], byte[]>(Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer(), autoComplete: !fail);
+            new MockProducer<byte[], byte[]>(autoComplete: !fail, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
         RecordMetadata metadata = null!;
         TestTimeout.Run(
@@ -224,7 +234,7 @@ public sealed class PublicRecordMetadataTests
     private static async Task<RecordMetadata> SendOnAsyncMockProducer(RecordingCallback callback, bool fail)
     {
         AsyncMockProducer<byte[], byte[]> producer =
-            new AsyncMockProducer<byte[], byte[]>(Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer(), autoComplete: !fail);
+            new AsyncMockProducer<byte[], byte[]>(autoComplete: !fail, new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
         RecordMetadata metadata = null!;
         await TestTimeout.Run(

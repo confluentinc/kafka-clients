@@ -1,6 +1,7 @@
 # .NET binding targets: `make -C dotnet <target>` from the repository root, or
 # `make <target>` from this directory. A target that needs the Rust library
-# builds it first (rust-lib, or pack's release build).
+# builds it first (rust-lib, or the release build of pack and the benchmarks,
+# rust/Makefile `build-cdylib`).
 # REPO_ROOT / RUST_PROJECT_ROOT follow python/Makefile and c/Makefile:
 # RUST_PROJECT_ROOT is the Rust workspace (rust/), NOT the repository root.
 #
@@ -15,6 +16,10 @@ RUST_PROJECT_ROOT ?= $(REPO_ROOT)/rust
 MULTILANG_IMAGE_TAG ?= dev
 GRPC_IMAGE_TAG ?= confluent-kafka-rust/dotnet-grpc-server:$(MULTILANG_IMAGE_TAG)
 GRPC_ASYNC_IMAGE_TAG ?= confluent-kafka-rust/dotnet-async-grpc-server:$(MULTILANG_IMAGE_TAG)
+# The Native AOT builds of the two images: the same repositories, under the tag
+# $(MULTILANG_IMAGE_TAG)-aot, which test-integration-aot runs the harness with.
+GRPC_AOT_IMAGE_TAG ?= confluent-kafka-rust/dotnet-grpc-server:$(MULTILANG_IMAGE_TAG)-aot
+GRPC_ASYNC_AOT_IMAGE_TAG ?= confluent-kafka-rust/dotnet-async-grpc-server:$(MULTILANG_IMAGE_TAG)-aot
 # Native (non-container) gRPC server build for the multilanguage harness,
 # written under the Rust target dir, where rust/tests/common/backend_pool.rs
 # looks for it in MULTILANG_BACKEND_MODE=native (rust/target/grpc-native/dotnet).
@@ -35,9 +40,12 @@ DOTNET_CONFIG ?= Release
 # library unit the Rust tests build (rust/Makefile `devel-build-all-features`).
 # CARGO_PROFILE_PROP points Confluent.Kafka.csproj's native copy at it, whatever
 # $(DOTNET_CONFIG) is; every build and test of the test paths passes it. pack-dotnet
-# and the perf benchmarks build and link the release library instead.
+# and the perf benchmarks build and link the library as the package ships it
+# instead: release-cdylib (rust/Makefile `build-cdylib`: the platform's
+# certificate verifier, no Mozilla bundle), which Confluent.Kafka.csproj reads in
+# its Release configuration.
 RUST_PROFILE ?= debug
-RUST_BUILD_TARGET = $(if $(filter release,$(RUST_PROFILE)),build,devel-build-all-features)
+RUST_BUILD_TARGET = $(if $(filter release-cdylib,$(RUST_PROFILE)),build-cdylib,$(if $(filter release,$(RUST_PROFILE)),build,devel-build-all-features))
 CARGO_PROFILE_PROP = -p:CargoProfileDir=$(RUST_PROFILE)
 SOLUTION := $(REPO_ROOT)/dotnet/Confluent.Kafka.sln
 
@@ -54,10 +62,11 @@ SOLUTION := $(REPO_ROOT)/dotnet/Confluent.Kafka.sln
 # through `env`.
 selected_run = (cd $(RUST_PROJECT_ROOT) && cargo -q xtask selected-run -C $(CURDIR) $(1))
 
-.PHONY: grpc-image grpc-image-async grpc-native rust-lib test-integration test-integration-ssl test-integration-sasl-ssl \
-	test-integration-native build-dotnet test-dotnet check-dotnet test-soak-dotnet test-grpc-server-dotnet \
-	test-examples-dotnet test-verifiable-clients-dotnet test-dotnet-macos verify verify-except-grpc-arm verify-macos \
-	pack-dotnet package-check-dotnet coverage-dotnet
+.PHONY: grpc-image grpc-image-async grpc-image-aot grpc-image-async-aot grpc-native grpc-native-aot rust-lib \
+	test-integration test-integration-ssl test-integration-sasl-ssl test-integration-aot \
+	test-integration-native test-integration-native-aot build-dotnet test-dotnet check-dotnet test-soak-dotnet test-grpc-server-dotnet \
+	test-examples-dotnet test-examples-integration-dotnet test-verifiable-clients-dotnet test-dotnet-macos verify verify-except-grpc-arm verify-macos \
+	pack-dotnet package-check-dotnet coverage-dotnet test-aot-dotnet
 
 # Build the .NET gRPC backend image (Producer + Consumer + Admin services) used
 # by the multilanguage integration test harness. The build context is the repo
@@ -85,12 +94,30 @@ grpc-image-async: rust-lib
 		-f $(REPO_ROOT)/dotnet/Dockerfile.grpc.async \
 		$(REPO_ROOT)
 
+# The Native AOT builds of the same two images (Dockerfile.grpc.aot,
+# Dockerfile.grpc.async.aot): the server and binding compiled to one native
+# executable, which runs in runtime-deps, an image with no .NET runtime. Same build
+# context and prerequisites as grpc-image; the async build reuses the sync one's
+# cached builder stage.
+grpc-image-aot: rust-lib
+	docker build \
+		-t $(GRPC_AOT_IMAGE_TAG) \
+		--build-arg RUST_PROFILE=$(RUST_PROFILE) \
+		-f $(REPO_ROOT)/dotnet/Dockerfile.grpc.aot \
+		$(REPO_ROOT)
+
+grpc-image-async-aot: rust-lib
+	docker build \
+		-t $(GRPC_ASYNC_AOT_IMAGE_TAG) \
+		--build-arg RUST_PROFILE=$(RUST_PROFILE) \
+		-f $(REPO_ROOT)/dotnet/Dockerfile.grpc.async.aot \
+		$(REPO_ROOT)
+
 # Build the .NET gRPC server for the native (host-process) multilanguage arm
-# (M17/P1): the net10.0 leg of grpc-server into rust/target/grpc-native/dotnet,
-# where rust/tests/common/backend_pool.rs runs it with `dotnet`. net10.0 because SDK 10
-# brings the ASP.NET Core 10 runtime but no ASP.NET Core 8 one; the Docker images
-# publish the net8.0 leg instead. rust-lib builds the debug all-features Rust
-# library first.
+# (M17/P1): grpc-server, whose one target framework is net10.0, into
+# rust/target/grpc-native/dotnet, where rust/tests/common/backend_pool.rs runs it with
+# `dotnet` on the ASP.NET Core 10 runtime SDK 10 brings; the Docker images publish it
+# too. rust-lib builds the debug all-features Rust library first.
 #
 # Confluent.Kafka.csproj's native-copy <Content> item copies
 # rust/target/$(CargoProfileDir)/libconfluent_kafka.* into the output, and
@@ -99,6 +126,15 @@ grpc-image-async: rust-lib
 # pinned to Release.
 grpc-native: rust-lib
 	$(DOTNET) build -c Release $(CARGO_PROFILE_PROP) -f net10.0 $(REPO_ROOT)/dotnet/grpc-server/Confluent.Kafka.GrpcServer.csproj -o $(GRPC_NATIVE_DIR)/dotnet
+
+# The Native AOT build of the same server (GrpcServerAot,
+# Confluent.Kafka.GrpcServer.csproj) into rust/target/grpc-native/dotnet-aot, for
+# test-integration-native-aot: one executable with the native library beside it,
+# which needs no .NET runtime. A Native AOT publish needs the platform's C
+# toolchain, and fails on a trim or AOT warning (TreatWarningsAsErrors). `-c
+# Release` and $(CARGO_PROFILE_PROP) are pinned for the reason given above.
+grpc-native-aot: rust-lib
+	$(DOTNET) publish -c Release $(CARGO_PROFILE_PROP) -f net10.0 --use-current-runtime -p:GrpcServerAot=true $(REPO_ROOT)/dotnet/grpc-server/Confluent.Kafka.GrpcServer.csproj -o $(GRPC_NATIVE_DIR)/dotnet-aot
 
 # The .NET-backend arms of the multilanguage suite: build the sync and async gRPC
 # server images, then run the `__grpc_dotnet` tests of the Rust harness against
@@ -151,6 +187,21 @@ test-integration-ssl:
 test-integration-sasl-ssl:
 	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(MAKE) test-integration
 
+# The same container arm against the Native AOT images (grpc-image-aot,
+# grpc-image-async-aot), which the harness runs under the tag
+# $(MULTILANG_IMAGE_TAG)-aot. Off Linux it skips, for test-integration's reason;
+# there the AOT arms run natively (test-integration-native-aot). The images go
+# with `MULTILANG_IMAGE_TAG=<tag>-aot make clean-grpc-images`.
+test-integration-aot: rust-lib
+	@if [ "$$(uname -s)" != "Linux" ]; then \
+		printf '\nSKIP .NET test-integration-aot: host is %s, not Linux. The AOT gRPC-server images COPY the\n' "$$(uname -s)"; \
+		printf 'host-built Linux rust/target/$(RUST_PROFILE)/libconfluent_kafka.so, as the regular images do.\n'; \
+		printf 'Run the AOT arms natively on this host with: make -C dotnet test-integration-native-aot\n\n'; \
+	else \
+		$(call selected_run,--section dotnet.grpc -- $(MAKE) -C $(CURDIR) grpc-image-aot grpc-image-async-aot) && \
+		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-dotnet MULTILANG_IMAGE_TAG=$(MULTILANG_IMAGE_TAG)-aot; \
+	fi
+
 # The .NET arms with the gRPC server as a host process instead of a container
 # (MULTILANG_BACKEND_MODE=native, rust/tests/common/backend_pool.rs): only the
 # broker runs in Docker. Used on macOS; also works on Linux. Needs the .NET 10
@@ -158,8 +209,15 @@ test-integration-sasl-ssl:
 test-integration-native: grpc-native
 	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-dotnet-native
 
+# The same arms against the Native AOT build of the server and binding
+# (grpc-native-aot), which the harness runs without the dotnet host. Besides the
+# .NET 10 SDK it needs the platform's C toolchain.
+test-integration-native-aot: grpc-native-aot
+	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-dotnet-native-aot
+
 # The Rust library the .NET binding loads, built by rust/Makefile: the debug
-# all-features build, or the release one for RUST_PROFILE=release; a cargo
+# all-features build, the shipped one for RUST_PROFILE=release-cdylib, or the
+# release one for RUST_PROFILE=release; a cargo
 # no-op once it is current.
 rust-lib:
 	$(MAKE) -C $(RUST_PROJECT_ROOT) $(RUST_BUILD_TARGET)
@@ -177,12 +235,12 @@ rust-lib:
 # $(RUST_PROJECT_ROOT) (see the header), so it works from any directory.
 #
 # The `dotnet build` compiles the full TFM matrix: the library
-# (net462;netstandard2.0;net8.0;net10.0), the unit-test project (net462;net8.0;net10.0)
-# and the integration-test project (net8.0;net10.0).
+# (net462;netstandard2.0;net10.0), the unit-test project (net462;net10.0), the
+# netstandard2.0 unit-test project (net10.0, against the library's netstandard2.0 build)
+# and the integration-test project (net10.0).
 # The net462 legs are BUILD-VERIFIED here (cross-platform via
 # Microsoft.NETFramework.ReferenceAssemblies, Decision 2a) but never RUN — net462
-# cannot execute on Linux; test execution is net8.0 + net10.0 only (see
-# test-dotnet).
+# cannot execute on Linux; test execution is net10.0 only (see test-dotnet).
 build-dotnet: rust-lib
 	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(SOLUTION)
 
@@ -193,18 +251,19 @@ build-dotnet: rust-lib
 # `check-dotnet` below; Directory.Build.props already makes analyzer and style
 # violations build errors (TreatWarningsAsErrors, EnforceCodeStyleInBuild).
 #
-# Tests RUN on net8.0 AND net10.0 (Decision 2): SDK 10 runs net10.0 natively; the
-# net8.0 leg needs the .NET 8 base runtime present (provisioned in CI by
-# install-dotnet.sh). net462 is build-verified by build-dotnet, not run here.
+# Tests RUN on net10.0, on the runtime SDK 10 brings (Decision 2 also ran net8.0,
+# which went with the library's net8.0 build: .NET 8 is out of Microsoft support). The solution's
+# Confluent.Kafka.UnitTests.NetStandard runs the unit tests against the library's
+# netstandard2.0 build, the one a .NET 8 application loads. net462 is build-verified
+# by build-dotnet, not run here.
 #
 # DOTNET_TEST_FILTER, empty by default, is a `dotnet test --filter` expression for
-# both test lines. test-dotnet-macos below sets it to leave the
+# the test line. test-dotnet-macos below sets it to leave the
 # integration tests out, as Python's macOS job runs only its unit tests. The
 # test selection's `dotnet.solution` narrows it further. The build always runs.
 DOTNET_TEST_FILTER ?=
 
 test-dotnet: build-dotnet
-	$(call selected_run,--section dotnet.solution --dotnet --dotnet-filter '$(DOTNET_TEST_FILTER)' -- $(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net8.0 $(SOLUTION) {})
 	$(call selected_run,--section dotnet.solution --dotnet --dotnet-filter '$(DOTNET_TEST_FILTER)' -- $(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net10.0 $(SOLUTION) {})
 	$(MAKE) test-soak-dotnet
 
@@ -214,36 +273,43 @@ test-dotnet: build-dotnet
 test-dotnet-macos:
 	$(MAKE) DOTNET_TEST_FILTER='FullyQualifiedName!~Confluent.Kafka.IntegrationTests' test-dotnet
 
-# The .NET gate (dotnet/CLAUDE.md §7.5): the tests, the gRPC container arms,
-# then the Docker-gated net10.0 p99 perf stage. Recipe lines rather than
-# prerequisites so each stage runs after the one before. The checks that are not
-# tests are check-dotnet, which CI runs in "check-dotnet (Linux amd64)".
+# The .NET gate (dotnet/CLAUDE.md §7.5): the tests, the gRPC container arms, the
+# admin examples against a broker, then the Docker-gated net10.0 p99 perf stage.
+# Recipe lines rather than prerequisites so each stage runs after the one before.
+# The checks that are not tests are check-dotnet, which CI runs in "check-dotnet
+# (Linux amd64)". CI runs the admin examples in "verify-dotnet (Linux amd64) —
+# admin examples".
 verify: test-dotnet
 	$(MAKE) test-integration
+	$(MAKE) test-examples-integration-dotnet
 	$(MAKE) test-integration-perf-dotnet
 
-# `verify` without the gRPC container arms: the CI job "verify-dotnet (Linux
-# amd64) — plaintext". CI runs the arms in "verify-dotnet (Linux amd64) —
-# plaintext gRPC arm" (`test-integration`), as it does for C and Python and as
-# it runs the ssl / sasl_ssl arms.
+# `verify` without the gRPC container arms and the admin examples: the CI job
+# "verify-dotnet (Linux amd64) — plaintext". CI runs the arms in "verify-dotnet
+# (Linux amd64) — plaintext gRPC arm" (`test-integration`), as it does for C and
+# Python and as it runs the ssl / sasl_ssl arms, and the admin examples in
+# "verify-dotnet (Linux amd64) — admin examples".
 verify-except-grpc-arm: test-dotnet
 	$(MAKE) test-integration-perf-dotnet
 
 # The macOS gate: the unit and soak tests, then the gRPC multilanguage arm with
-# the gRPC server as a native host process. No perf stage.
+# the gRPC server as a native host process, then the admin examples against a
+# broker. No perf stage.
 verify-macos: test-dotnet-macos
 	$(MAKE) test-integration-native
+	$(MAKE) test-examples-integration-dotnet
 
 # The checks that are not tests: `dotnet format --verify-no-changes`, which
 # enforces the checked-in .editorconfig, over the solution and over the soak
-# projects, which are outside it (built first, as the soak tests build them), then
-# the examples' build and format check. CI runs them in their own job,
-# "check-dotnet (Linux amd64)".
+# projects and tools/AotSmoke, which are outside it (the soak projects built
+# first, as the soak tests build them), then the examples' build and format
+# check. CI runs them in their own job, "check-dotnet (Linux amd64)".
 check-dotnet: build-dotnet
 	$(DOTNET) format $(SOLUTION) --verify-no-changes
 	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(SOAK_TESTS)
 	$(DOTNET) format $(SOAK_CLIENT) --verify-no-changes
 	$(DOTNET) format $(SOAK_TESTS) --verify-no-changes
+	$(DOTNET) format $(AOT_SMOKE) --verify-no-changes
 	$(MAKE) test-examples-dotnet
 
 # ---------------------------------------------------------------------------
@@ -263,9 +329,9 @@ check-dotnet: build-dotnet
 # fails loudly if cargo has not run. Both steps are incremental, so the re-entry
 # from test-dotnet costs almost nothing.
 #
-# Tests RUN on net8.0 AND net10.0 (the soak exe targets exactly those two; net462
-# is deliberately absent — the client is run by `dotnet <dll>` on a Linux box,
-# never on .NET Framework).
+# Tests RUN on net10.0 (the soak exe targets exactly that; net462 is deliberately
+# absent — the client is run by `dotnet <dll>` on a Linux box, never on .NET
+# Framework).
 # ---------------------------------------------------------------------------
 SOAK_DIR := $(REPO_ROOT)/dotnet/soak
 SOAK_CLIENT := $(SOAK_DIR)/SoakClient/SoakClient.csproj
@@ -273,21 +339,28 @@ SOAK_TESTS := $(SOAK_DIR)/SoakClient.Tests/SoakClient.Tests.csproj
 
 test-soak-dotnet: build-dotnet
 	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(SOAK_TESTS)
-	$(call selected_run,--section dotnet.soak --dotnet -- $(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net8.0 $(SOAK_TESTS) {})
 	$(call selected_run,--section dotnet.soak --dotnet -- $(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net10.0 $(SOAK_TESTS) {})
 
 # ---------------------------------------------------------------------------
 # The examples (dotnet/examples/README.md). Kept out of the solution, like the soak
-# client: they target net8.0 only, as a user's program would, while test-dotnet runs
-# the solution on net10.0 too. Their own solution holds them; this target builds it
-# and checks its format, so the examples cannot rot. They are run by hand, against a
-# broker, as the README shows.
+# client: they target net10.0 only, as a user's program would. Their own solution
+# holds them; test-examples-dotnet builds it and checks its format, so the examples
+# cannot rot.
+# test-examples-integration-dotnet runs the admin examples against brokers in Docker:
+# the Rust harness's admin examples test (rust/tests/integration/admin_examples_test.rs)
+# with ADMIN_EXAMPLES_LANGUAGE=dotnet starts AdminApis with the command line of each
+# scenario and checks its exit code and output, as it does for the Rust examples.
 # ---------------------------------------------------------------------------
 EXAMPLES_SOLUTION := $(REPO_ROOT)/dotnet/examples/Confluent.Kafka.Examples.sln
 
 test-examples-dotnet: build-dotnet
 	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(EXAMPLES_SOLUTION)
 	$(DOTNET) format $(EXAMPLES_SOLUTION) --verify-no-changes
+
+test-examples-integration-dotnet: rust-lib
+	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(EXAMPLES_SOLUTION)
+	ADMIN_EXAMPLES_DOTNET=$(REPO_ROOT)/dotnet/examples/AdminApis/bin/$(DOTNET_CONFIG)/net10.0/AdminApis.dll \
+		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-admin-examples-dotnet
 
 # ---------------------------------------------------------------------------
 # Unit-test coverage of the Confluent.Kafka library.
@@ -296,8 +369,9 @@ test-examples-dotnet: build-dotnet
 # collector that Microsoft.NET.Test.Sdk already brings, and turns its Cobertura
 # output into a report with ReportGenerator, a local tool pinned in
 # .config/dotnet-tools.json. Only the Confluent.Kafka assembly is counted, not
-# the test assembly. One TFM is enough: net8.0 runs the same code, and net462
-# cannot run outside Windows. -sourcedirs lets the HTML report find the sources
+# the test assembly. One TFM is enough: net462 cannot run outside Windows, and the
+# netstandard2.0 build is the same code but for a few #if branches. -sourcedirs lets
+# the HTML report find the sources
 # in a CI build, whose PDBs name them /_/... (Directory.Build.props).
 #
 # Writes artifacts/coverage/report (Summary.txt, printed at the end, and an HTML
@@ -328,14 +402,13 @@ coverage-dotnet: build-dotnet
 
 # ---------------------------------------------------------------------------
 # The verifiable clients (dotnet/tools/VerifiableClients), the producer and consumer
-# tools Kafka's system tests drive. Their tests alone, on net8.0 and net10.0. The
+# tools Kafka's system tests drive. Their tests alone, on net10.0. The
 # projects are in the solution, so test-dotnet runs these tests too; this target
 # does not need calling from it.
 # ---------------------------------------------------------------------------
 VERIFIABLE_CLIENTS_TESTS := $(REPO_ROOT)/dotnet/tools/VerifiableClients/VerifiableClients.Tests/VerifiableClients.Tests.csproj
 
 test-verifiable-clients-dotnet: build-dotnet
-	$(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net8.0 $(VERIFIABLE_CLIENTS_TESTS)
 	$(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net10.0 $(VERIFIABLE_CLIENTS_TESTS)
 
 # ---------------------------------------------------------------------------
@@ -350,7 +423,8 @@ test-verifiable-clients-dotnet: build-dotnet
 #
 # package-check-dotnet installs that package from a local feed into a project
 # outside the repository, with an empty NuGet cache, and runs the smoke program
-# on net8.0 and net10.0 (.semaphore/test-nupkg.sh --smoke): what the release's
+# on net10.0 and as a .NET 8 application (net8.0, run on .NET 10, which loads the
+# package's netstandard2.0 assembly) (.semaphore/test-nupkg.sh --smoke): what the release's
 # package verification runs, less the unit tests against the package, the Linux
 # distribution containers and the self-contained publish. CI runs it in the
 # macOS verify-dotnet job. The version is <Version> in Directory.Build.props;
@@ -359,12 +433,41 @@ test-verifiable-clients-dotnet: build-dotnet
 PACKAGE_DIR := $(REPO_ROOT)/dotnet/artifacts/package
 
 pack-dotnet:
-	$(MAKE) -C $(RUST_PROJECT_ROOT) build
+	$(MAKE) -C $(RUST_PROJECT_ROOT) build-cdylib
 	rm -rf $(PACKAGE_DIR)
 	cd $(REPO_ROOT) && sh .semaphore/pack-nupkg.sh --dev $(PACKAGE_DIR)
 
 package-check-dotnet: pack-dotnet
 	cd $(REPO_ROOT) && sh .semaphore/test-nupkg.sh --smoke $(PACKAGE_DIR)
+
+# ---------------------------------------------------------------------------
+# Native AOT check of the library (its net10.0 and netstandard2.0 builds).
+#
+# tools/AotSmoke is published with PublishAot for this machine's runtime, with the
+# whole Confluent.Kafka assembly rooted (TrimmerRootAssembly): the AOT compiler
+# analyzes every member of the library, and any trim or AOT warning fails the
+# publish (TreatWarningsAsErrors). It catches what the library's own analyzers
+# (IsAotCompatible) cannot see, such as a warning silenced with #pragma. It is
+# published twice, against the library's net10.0 build and, with
+# -p:ConfluentKafkaNetStandard=true, against its netstandard2.0 build, the one a .NET 8
+# Native AOT application compiles, which the analyzers do not check. Each
+# published executable then runs, and fails on a check that does not hold.
+#
+# Outside the solution, as a Native AOT publish needs the platform's C toolchain
+# (Xcode's command line tools on macOS; clang on Linux), so
+# `dotnet format $(SOLUTION)` does not reach it: check-dotnet formats it. Depends
+# on build-dotnet, as the executables P/Invoke the native library it builds
+# (CLAUDE.md §7.1); $(CARGO_PROFILE_PROP) makes the publish copy that library. No
+# test selection applies: like the builds, the check runs in full.
+# ---------------------------------------------------------------------------
+AOT_SMOKE := $(REPO_ROOT)/dotnet/tools/AotSmoke/AotSmoke.csproj
+AOT_SMOKE_OUT := $(REPO_ROOT)/dotnet/artifacts/aot-smoke
+
+test-aot-dotnet: build-dotnet
+	$(DOTNET) publish -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net10.0 --use-current-runtime $(AOT_SMOKE) -o $(AOT_SMOKE_OUT)/net10.0
+	$(DOTNET) publish -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net10.0 --use-current-runtime -p:ConfluentKafkaNetStandard=true $(AOT_SMOKE) -o $(AOT_SMOKE_OUT)/netstandard2.0
+	$(AOT_SMOKE_OUT)/net10.0/AotSmoke
+	$(AOT_SMOKE_OUT)/netstandard2.0/AotSmoke
 
 # ---------------------------------------------------------------------------
 # gRPC-server unit tests (M18/P1, PLAN §7.1): the chaos-harness service
@@ -381,9 +484,8 @@ package-check-dotnet: pack-dotnet
 # $(SOLUTION)` never reaches them; hence the two explicit format passes. The
 # server P/Invokes the same native, hence build-dotnet first (CLAUDE.md §7.1).
 #
-# net10.0 only: the server is a Microsoft.NET.Sdk.Web app, the ASP.NET Core 8
-# runtime is absent locally and in CI (M17/P1 D3), and the test project targets
-# net10.0 alone.
+# net10.0 only: the server's one target framework, which the test project targets
+# alone.
 # ---------------------------------------------------------------------------
 GRPC_SERVER_PROJECT := $(REPO_ROOT)/dotnet/grpc-server/Confluent.Kafka.GrpcServer.csproj
 GRPC_SERVER_TESTS := $(REPO_ROOT)/dotnet/tests/Confluent.Kafka.GrpcServer.UnitTests/Confluent.Kafka.GrpcServer.UnitTests.csproj
@@ -410,7 +512,7 @@ PERF_DIR := $(REPO_ROOT)/dotnet/tests/Performance
 PERF_TESTS := $(PERF_DIR)/Confluent.Kafka.PerformanceTests/Confluent.Kafka.PerformanceTests.csproj
 PERF_V3 := $(PERF_DIR)/PerfV3
 PERF_V2 := $(PERF_DIR)/PerfV2
-# TFM the manual perf runs execute on (both are built; pick one to run).
+# TFM the manual perf runs execute on (the perf projects' one TFM).
 PERF_TFM ?= net10.0
 # Cross-language client selector: 3 = our binding -> PerfV3 (default); 2 = ckd -> PerfV2.
 CLIENT_VERSION ?= 3
@@ -420,7 +522,7 @@ CLIENT_VERSION ?= 3
 # The perf suite's Docker-free automated gate: the CRC-32 self-check
 # (built_in_partitioner.rs golden vectors) plus the engine-level tests (readiness gate,
 # async-producer cancellation, 64-bit message count, PerfEnv's empty-value check). No
-# broker, no Docker, no client — runs on net8.0 AND net10.0. The empty-value check runs
+# broker, no Docker, no client — runs on net10.0. The empty-value check runs
 # the PerfV3 exe as a child process that stops in its configuration, before it makes a
 # client, so this target builds PerfV3 first, as the Docker target does. (The Docker
 # in-suite smoke is the separate test-integration-perf-dotnet target below.)
@@ -439,7 +541,6 @@ CLIENT_VERSION ?= 3
 # instead of silently running nowhere but the Docker target.
 perf-unit-test-dotnet: build-dotnet
 	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(PERF_V3)/PerfV3.csproj
-	$(call selected_run,--section dotnet.performance --dotnet --dotnet-filter 'FullyQualifiedName!~PerfV3SmokeTests' -- $(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net8.0 $(PERF_TESTS) {})
 	$(call selected_run,--section dotnet.performance --dotnet --dotnet-filter 'FullyQualifiedName!~PerfV3SmokeTests' -- $(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net10.0 $(PERF_TESTS) {})
 
 # Env-driven producer/consumer benchmarks (manual; need a reachable broker via
@@ -454,7 +555,7 @@ perf-unit-test-dotnet: build-dotnet
 # under `make -n`, so folding it into the `case` would make a dry run actually
 # `dotnet run` the benchmark.
 producer-perf-test-dotnet:
-	@if [ "$(CLIENT_VERSION)" = "3" ]; then $(MAKE) -C $(RUST_PROJECT_ROOT) build; fi
+	@if [ "$(CLIENT_VERSION)" = "3" ]; then $(MAKE) -C $(RUST_PROJECT_ROOT) build-cdylib; fi
 	@case "$(CLIENT_VERSION)" in \
 	  3) MODE=producer $(DOTNET) run -c $(DOTNET_CONFIG) -f $(PERF_TFM) --project $(PERF_V3) ;; \
 	  2) MODE=producer $(DOTNET) run -c $(DOTNET_CONFIG) -f $(PERF_TFM) --project $(PERF_V2) ;; \
@@ -462,7 +563,7 @@ producer-perf-test-dotnet:
 	esac
 
 consumer-perf-test-dotnet:
-	@if [ "$(CLIENT_VERSION)" = "3" ]; then $(MAKE) -C $(RUST_PROJECT_ROOT) build; fi
+	@if [ "$(CLIENT_VERSION)" = "3" ]; then $(MAKE) -C $(RUST_PROJECT_ROOT) build-cdylib; fi
 	@case "$(CLIENT_VERSION)" in \
 	  3) MODE=consumer $(DOTNET) run -c $(DOTNET_CONFIG) -f $(PERF_TFM) --project $(PERF_V3) ;; \
 	  2) MODE=consumer $(DOTNET) run -c $(DOTNET_CONFIG) -f $(PERF_TFM) --project $(PERF_V2) ;; \
@@ -471,12 +572,9 @@ consumer-perf-test-dotnet:
 
 # In-suite v3 perf smoke (xUnit + Testcontainers). v3-ONLY gate (PerfV2 is
 # manual-comparison only, never in this smoke). Two-stage native build first, then
-# build the PerfV3 exe for BOTH TFMs (the smoke subprocess-launches PerfV3 by path,
-# reusing the running test's config+TFM), then run the smoke on net10.0 ONLY. The
-# perf gate is a p99-latency check, not TFM coverage: net8.0 stays covered
-# functionally by test-dotnet (both TFMs); net10.0 is the designated execution gate
-# (PerfV3.csproj still builds for all TFMs). Wired into `verify` (mirroring
-# python/'s perf stage).
+# build the PerfV3 exe (the smoke subprocess-launches PerfV3 by path, reusing the
+# running test's config+TFM), then run the smoke on net10.0, the suite's one TFM.
+# Wired into `verify` (mirroring python/'s perf stage).
 #
 # PERF_REQUIRE_DOCKER=True makes a missing/broken Docker or a
 # broker that will not start a FAILURE here, not a skip: this target is what
@@ -489,7 +587,7 @@ consumer-perf-test-dotnet:
 # A latency smoke run at a fixed low rate (100 rps, p99 budget), like the Rust
 # perf tests, so it runs on the RUST_PROFILE library (debug by default) as the
 # other binding tests do; the PerfV2 / CLIENT_VERSION=2 benchmarks stay on
-# release.
+# the shipped library (release-cdylib).
 test-integration-perf-dotnet:
 	$(MAKE) -C $(RUST_PROJECT_ROOT) $(RUST_BUILD_TARGET)
 	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(PERF_V3)/PerfV3.csproj

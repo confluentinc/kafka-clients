@@ -137,9 +137,29 @@ public sealed class KafkaProducerTransactionTests
     {
     }
 
-    [Fact(Skip = "needs ConsumerGroupMetadata's deprecated public constructor, which the binding does not expose")]
+    [Fact]
     public void TestInvalidGenerationIdAndMemberIdCombinedInSendOffsets()
     {
+        // Java first initializes and begins a transaction against its MockClient. Java's sendOffsetsToTransaction checks
+        // the group metadata before the transaction state, so the check needs no broker here.
+        KafkaProducer<string, string> producer = KafkaProducer<string, string>.Create(
+            new Dictionary<string, object?>
+            {
+                ["transactional.id"] = "some.id",
+                ["bootstrap.servers"] = "localhost:9999",
+            },
+            Serdes.String().Serializer(),
+            Serdes.String().Serializer());
+        using IDisposable producerDisposal = TestTimeout.Disposal(producer);
+
+        IllegalArgumentException e = Assert.Throws<IllegalArgumentException>(
+            () => producer.SendOffsetsToTransaction(
+                new Dictionary<TopicPartition, OffsetAndMetadata>(),
+                new TestGroupMetadata("groupId", 1, string.Empty)));
+        Assert.Equal(
+            "Passed in group metadata GroupMetadata(groupId = groupId, generationId = 1, memberId = , groupInstanceId = ) "
+                + "has generationId > 0 but the member.id is unknown",
+            e.Message);
     }
 
     [Fact(Skip = NeedsMockClient)]
@@ -251,7 +271,7 @@ public sealed class KafkaProducerTransactionTests
 
         // Java mocks a ConsumerGroupMetadata whose groupId() is "test-group"; the binding takes a consumer's, which
         // needs no broker before it joins.
-        KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<byte[], byte[]>(
+        KafkaConsumer<byte[], byte[]> consumer = KafkaConsumer<byte[], byte[]>.Create(
             new Dictionary<string, object?>
             {
                 ["bootstrap.servers"] = "localhost:1",
@@ -261,13 +281,13 @@ public sealed class KafkaProducerTransactionTests
             Serdes.ByteArray().Deserializer(),
             Serdes.ByteArray().Deserializer());
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        ConsumerGroupMetadata groupMetadata = consumer.GroupMetadata();
+        IConsumerGroupMetadata groupMetadata = consumer.GroupMetadata();
 
         // The second call guards against the bootstrap error being cleared after the first failure.
         if (flavor == UnreachableProducers.SyncFlavor)
         {
             KafkaProducer<byte[], byte[]> producer =
-                new KafkaProducer<byte[], byte[]>(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+                KafkaProducer<byte[], byte[]>.Create(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
             using IDisposable producerDisposal = TestTimeout.Disposal(producer);
             for (int call = 0; call < 2; call++)
             {
@@ -284,7 +304,7 @@ public sealed class KafkaProducerTransactionTests
         else
         {
             AsyncKafkaProducer<byte[], byte[]> producer =
-                new AsyncKafkaProducer<byte[], byte[]>(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+                await AsyncKafkaProducer<byte[], byte[]>.Create(configs, new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
             await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
             for (int call = 0; call < 2; call++)
             {
@@ -333,6 +353,6 @@ public sealed class KafkaProducerTransactionTests
     private static KafkaProducer<byte[], byte[]> Producer(Dictionary<string, object?> configs)
     {
         configs["bootstrap.servers"] = "localhost:1";
-        return new KafkaProducer<byte[], byte[]>(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+        return KafkaProducer<byte[], byte[]>.Create(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
     }
 }
