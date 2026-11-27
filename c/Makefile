@@ -11,6 +11,11 @@ RUST_PROFILE ?= debug
 # all-features build.
 RUST_BUILD_TARGET = $(if $(filter release-cdylib,$(RUST_PROFILE)),build-cdylib,$(if $(filter release,$(RUST_PROFILE)),build-all-features,devel-build-all-features))
 BUILD_DIR = build
+# The job count of every `cmake --build`. Bounded: the unit tests and
+# producer_perf_test each link the static debug library, about 0.9 GB of linker
+# memory apiece, so an unbounded `--parallel` runs out of memory on an 8 GB
+# machine.
+BUILD_JOBS ?= 4
 # The tag of the gRPC image; rust/tests/common/backend_pool.rs reads the same
 # variable. Override it per worktree so concurrent sessions do not share images.
 MULTILANG_IMAGE_TAG ?= dev
@@ -38,11 +43,60 @@ CFLAGS_EXTRA ?= $(CFLAGS_NATIVE)
 # toolchain and the `xtask` alias, from leaking into the rest of the recipe.
 selected_run = (cd $(RUST_PROJECT_ROOT) && cargo -q xtask selected-run -C $(CURDIR) $(1))
 
+# ---------------------------------------------------------------------------
+# The examples (examples/README.md): the client and admin examples always, and
+# the Schema Registry examples when CMake finds libschemaregistry, which
+# `schemaregistry-deps` builds. REQUIRE_SCHEMAREGISTRY=ON makes a missing
+# libschemaregistry an error instead of skipping those examples (CI sets it).
+# ---------------------------------------------------------------------------
+REQUIRE_SCHEMAREGISTRY ?= OFF
+# libschemaregistry and its dependencies, built by `schemaregistry-deps`: vcpkg
+# under VCPKG_ROOT (cloned and bootstrapped there when missing), the
+# dependencies of examples/schemaregistry/vcpkg.json (its baseline pinned in
+# vcpkg-configuration.json) and libschemaregistry at LIBSCHEMAREGISTRY_COMMIT,
+# without Data Contract rules, whose KMS SDKs take hours to build. Outside the
+# build directory, so `clean` keeps it; CI caches it.
+SCHEMAREGISTRY_DEPS_DIR ?= $(HOME)/.cache/confluent-kafka-c/schemaregistry
+VCPKG_ROOT ?= $(HOME)/vcpkg
+# The vcpkg commit a missing VCPKG_ROOT is cloned at: it names the tool
+# bootstrap downloads, the scripts the ports call, the toolchain file and the
+# triplets, which the baseline does not pin. At or after the baseline; an
+# existing VCPKG_ROOT is used as it is.
+VCPKG_COMMIT = 9fa95bf687fa6ae7f2da0673a8067e5fc1515c27
+LIBSCHEMAREGISTRY_REPO = https://github.com/confluentinc/libschemaregistry.git
+LIBSCHEMAREGISTRY_COMMIT = 029895ca3054d3ecad5ff67e3854278d1ae64ad8
+ifeq ($(shell uname -s),Darwin)
+  VCPKG_TRIPLET ?= arm64-osx-release
+else ifeq ($(ARCH),x86_64)
+  VCPKG_TRIPLET ?= x64-linux-release
+else
+  VCPKG_TRIPLET ?= arm64-linux-release
+endif
+SCHEMAREGISTRY_PREFIX = $(SCHEMAREGISTRY_DEPS_DIR)/install
+SCHEMAREGISTRY_VCPKG_INSTALLED = $(SCHEMAREGISTRY_DEPS_DIR)/vcpkg_installed
+# The options of libschemaregistry's CMake build that change what it builds;
+# the recipe adds the paths. VCPKG_MANIFEST_MODE=OFF: the toolchain uses the
+# dependencies `vcpkg install` put in SCHEMAREGISTRY_VCPKG_INSTALLED, not
+# libschemaregistry's own vcpkg.json, which lists the rules' KMS SDKs.
+SCHEMAREGISTRY_CMAKE_OPTIONS = -DCMAKE_BUILD_TYPE=Release -DVCPKG_MANIFEST_MODE=OFF \
+	-DSCHEMAREGISTRY_WITH_RULES=OFF -DSCHEMAREGISTRY_BUILD_TESTS=OFF -DSCHEMAREGISTRY_BUILD_EXAMPLES=OFF
+# Names what was built: the libschemaregistry and vcpkg commits, the triplet and
+# a checksum of the vcpkg manifest and configuration and of the CMake options,
+# so a change to any of them rebuilds. Also the key CI caches the build under (`schemaregistry-key`),
+# which is why it does not depend on file times, which a checkout resets.
+SCHEMAREGISTRY_MANIFESTS = examples/schemaregistry/vcpkg.json examples/schemaregistry/vcpkg-configuration.json
+SCHEMAREGISTRY_KEY := libschemaregistry-$(LIBSCHEMAREGISTRY_COMMIT)-vcpkg-$(VCPKG_COMMIT)-$(VCPKG_TRIPLET)-$(shell { cat $(SCHEMAREGISTRY_MANIFESTS); echo '$(SCHEMAREGISTRY_CMAKE_OPTIONS)'; } | cksum | cut -d' ' -f1)
+SCHEMAREGISTRY_STAMP = $(SCHEMAREGISTRY_PREFIX)/.$(SCHEMAREGISTRY_KEY)
+# The prefixes CMake searches for libschemaregistry and the dependencies its
+# installed package leaves to its user.
+SCHEMAREGISTRY_PREFIX_PATH = $(SCHEMAREGISTRY_PREFIX);$(SCHEMAREGISTRY_VCPKG_INSTALLED)/$(VCPKG_TRIPLET)
+
 # Every target builds what it needs first: the Rust library of $(RUST_PROFILE)
 # (rust-lib) and, for the host build, the Unity submodule the unit tests use.
 .PHONY: rust-lib build devel-build test test-unit test-integration test-integration-ssl \
 	test-integration-sasl-ssl test-integration-native verify verify-except-grpc-arm verify-macos producer-perf-test \
-	grpc-image grpc-native docs docs-check clean
+	grpc-image grpc-native docs docs-check clean examples test-examples-integration-c \
+	schemaregistry-deps schemaregistry-key
 
 # The Rust library and its headers, built by rust/Makefile; a cargo no-op once
 # they are current.
@@ -54,8 +108,10 @@ build: rust-lib
 	cmake -S . -B $(BUILD_DIR) \
 		-DRUST_PROJECT_ROOT=$(RUST_PROJECT_ROOT) \
 		-DRUST_PROFILE=$(RUST_PROFILE) \
-		-DCMAKE_C_FLAGS="$(CFLAGS_EXTRA)"
-	cmake --build $(BUILD_DIR)
+		-DCMAKE_C_FLAGS="$(CFLAGS_EXTRA)" \
+		-DREQUIRE_SCHEMAREGISTRY=$(REQUIRE_SCHEMAREGISTRY) \
+		-DCMAKE_PREFIX_PATH="$(SCHEMAREGISTRY_PREFIX_PATH)"
+	cmake --build $(BUILD_DIR) --parallel $(BUILD_JOBS)
 
 devel-build: build
 
@@ -63,20 +119,28 @@ devel-build: build
 # integration suite.
 test: test-unit test-integration
 
-# The C gate: the unit tests, then the gRPC multilanguage arm.
+# The C gate: the unit tests, the gRPC multilanguage arm, then the admin
+# examples against a broker. Recipe lines rather than prerequisites so each
+# stage runs after the one before. CI runs the admin examples in "verify-c
+# (Linux amd64) — admin examples".
 verify: test
+	$(MAKE) test-examples-integration-c
 
-# `verify` without the gRPC multilanguage arm: the CI job "verify-c (Linux
-# amd64) — plaintext". CI runs the arm in "verify-c (Linux amd64) — plaintext
-# gRPC arm" (`test-integration`), as it runs the ssl / sasl_ssl arms in jobs of
-# their own.
+# `verify` without the gRPC multilanguage arm and the admin examples: the CI
+# job "verify-c (Linux amd64) — plaintext". CI runs the arm in "verify-c (Linux
+# amd64) — plaintext gRPC arm" (`test-integration`), as it runs the ssl /
+# sasl_ssl arms in jobs of their own, and the admin examples in "verify-c
+# (Linux amd64) — admin examples".
 verify-except-grpc-arm: test-unit
 
 # The macOS gate: the unit tests, then the gRPC multilanguage arm with the gRPC
 # server as a native host process, since the Linux container arm cannot run on
-# macOS.
+# macOS, then the admin examples against a broker, as dotnet/Makefile's
+# `verify-macos` runs .NET's. The Schema Registry examples are built only when
+# libschemaregistry is found (REQUIRE_SCHEMAREGISTRY stays OFF).
 verify-macos: test-unit
 	$(MAKE) test-integration-native
+	$(MAKE) test-examples-integration-c
 
 test-unit: build
 	$(call selected_run,--section c.unit --ctest -C $(CURDIR)/$(BUILD_DIR) -- ctest --output-on-failure {})
@@ -157,7 +221,7 @@ grpc-native: rust-lib
 		-DRUST_LIB_DIR=$(RUST_PROJECT_ROOT)/target/$(RUST_PROFILE) \
 		-DRUST_INCLUDE_DIR=$(RUST_PROJECT_ROOT)/target/include \
 		-DPROTO_DIR=$(GRPC_PROTO_DIR)
-	cmake --build $(GRPC_NATIVE_DIR)/c-build --parallel
+	cmake --build $(GRPC_NATIVE_DIR)/c-build --parallel $(BUILD_JOBS)
 	mkdir -p $(GRPC_NATIVE_DIR)/c
 	cp $(GRPC_NATIVE_DIR)/c-build/kafka_grpc_server $(GRPC_NATIVE_DIR)/c/kafka_grpc_server
 
@@ -178,6 +242,52 @@ docs docs-check: rust-lib
 	$(call doxygen_run,confluent_kafka.h,$(DOCS_DIR)/c,$(if $(filter docs-check,$@),FAIL_ON_WARNINGS,NO)) || status=1; \
 	$(call doxygen_run,confluent_kafka_bindings.h,$(DOCS_DIR)/bindings,$(if $(filter docs-check,$@),FAIL_ON_WARNINGS,NO)) || status=1; \
 	exit $$status
+
+schemaregistry-deps: $(SCHEMAREGISTRY_STAMP)
+
+# Prints the key of the libschemaregistry build, for CI's cache.
+schemaregistry-key:
+	@echo $(SCHEMAREGISTRY_KEY)
+
+$(SCHEMAREGISTRY_STAMP):
+	@if [ ! -x $(VCPKG_ROOT)/vcpkg ]; then \
+		if [ ! -d $(VCPKG_ROOT)/.git ]; then \
+			git clone https://github.com/microsoft/vcpkg.git $(VCPKG_ROOT) && \
+			git -C $(VCPKG_ROOT) checkout -q $(VCPKG_COMMIT) || exit 1; \
+		fi; \
+		$(VCPKG_ROOT)/bootstrap-vcpkg.sh -disableMetrics; \
+	fi
+	mkdir -p $(SCHEMAREGISTRY_DEPS_DIR)/vcpkg-binary-cache
+	$(VCPKG_ROOT)/vcpkg install --disable-metrics \
+		--x-manifest-root=$(CURDIR)/examples/schemaregistry \
+		--x-install-root=$(SCHEMAREGISTRY_VCPKG_INSTALLED) \
+		--triplet=$(VCPKG_TRIPLET) --host-triplet=$(VCPKG_TRIPLET) \
+		--binarysource='clear;files,$(SCHEMAREGISTRY_DEPS_DIR)/vcpkg-binary-cache,readwrite'
+	rm -rf $(SCHEMAREGISTRY_DEPS_DIR)/src $(SCHEMAREGISTRY_DEPS_DIR)/build $(SCHEMAREGISTRY_PREFIX)
+	git init -q $(SCHEMAREGISTRY_DEPS_DIR)/src
+	git -C $(SCHEMAREGISTRY_DEPS_DIR)/src fetch -q --depth 1 $(LIBSCHEMAREGISTRY_REPO) $(LIBSCHEMAREGISTRY_COMMIT)
+	git -C $(SCHEMAREGISTRY_DEPS_DIR)/src checkout -q FETCH_HEAD
+	cmake -S $(SCHEMAREGISTRY_DEPS_DIR)/src -B $(SCHEMAREGISTRY_DEPS_DIR)/build \
+		$(SCHEMAREGISTRY_CMAKE_OPTIONS) \
+		-DCMAKE_TOOLCHAIN_FILE=$(VCPKG_ROOT)/scripts/buildsystems/vcpkg.cmake \
+		-DVCPKG_INSTALLED_DIR=$(SCHEMAREGISTRY_VCPKG_INSTALLED) \
+		-DVCPKG_TARGET_TRIPLET=$(VCPKG_TRIPLET) \
+		-DCMAKE_INSTALL_PREFIX=$(SCHEMAREGISTRY_PREFIX)
+	cmake --build $(SCHEMAREGISTRY_DEPS_DIR)/build --parallel $(BUILD_JOBS)
+	cmake --install $(SCHEMAREGISTRY_DEPS_DIR)/build
+	touch $@
+
+# The examples, built with the rest of the C project into $(BUILD_DIR)/examples.
+examples: build
+
+# The admin examples against brokers in Docker: the Rust harness's admin
+# examples test (rust/tests/integration/admin_examples_test.rs) with
+# ADMIN_EXAMPLES_LANGUAGE=c starts each admin_<name> with the command line of
+# each scenario and checks its exit code and output, as it does for the Rust
+# examples.
+test-examples-integration-c: examples
+	ADMIN_EXAMPLES_C=$(CURDIR)/$(BUILD_DIR)/examples \
+		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-admin-examples-c
 
 clean:
 	rm -rf $(BUILD_DIR)
