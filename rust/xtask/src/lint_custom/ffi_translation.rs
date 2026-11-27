@@ -712,6 +712,14 @@ impl Mapper<'_> {
     }
 }
 
+/// Whether `attr` is `#[delegate(Display)]`, which generates `impl Display`.
+fn delegates_display(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident("delegate")
+        && attr
+            .parse_args::<syn::Path>()
+            .is_ok_and(|path| path.segments.last().is_some_and(|s| s.ident == "Display"))
+}
+
 /// Whether `bound` is a marker or utility trait that says nothing about the
 /// value's shape.
 fn is_marker_bound(bound: &syn::TypeParamBound) -> bool {
@@ -1359,6 +1367,14 @@ impl FfiTranslation {
                         if let Some(def) = super::error_macro_type_def(mac) {
                             surface.error_types.insert(def.name);
                         }
+                    },
+                    // `#[delegate(Display)]` (the `ambassador` crate) generates
+                    // the `impl Display` that `Error` forwards to its payloads.
+                    syn::Item::Enum(e)
+                        if public.contains(&(module.clone(), e.ident.to_string()))
+                            && e.attrs.iter().any(delegates_display) =>
+                    {
+                        surface.display.insert(e.ident.to_string());
                     },
                     syn::Item::Impl(i) => {
                         let Some((_, trait_path, _)) = &i.trait_ else { continue };
@@ -3712,6 +3728,32 @@ mod tests {
         assert_eq!(
             detail(&findings, "missing kafka_common_Uuid_to_string"),
             "expected `fn(self: *const kafka_common_Uuid_t) -> *mut c_char`"
+        );
+    }
+
+    /// `#[delegate(Display)]` implements `Display` as an `impl` does, so the
+    /// type's `_to_string` is expected (the `Error` enum's is).
+    #[test]
+    fn test_delegated_display_expects_to_string() {
+        let rust = r#"
+            pub mod common {
+                #[doc(alias = "rust-only")]
+                #[delegate(Display)]
+                pub enum Shape { Round(Round) }
+                impl Shape { pub fn new() -> Self { Shape::Round(Round) } }
+                #[doc(alias = "rust-only")]
+                pub struct Round;
+            }
+        "#;
+        let ffi = r#"
+            #[repr(C)] pub struct kafka_common_Shape_t { _p: [u8; 0] }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Shape_destroy(this: *mut kafka_common_Shape_t) {}
+        "#;
+        let findings = run("delegated_display", rust, ffi);
+        assert!(
+            keys(&findings).contains(&"missing kafka_common_Shape_to_string"),
+            "{:?}",
+            keys(&findings)
         );
     }
 

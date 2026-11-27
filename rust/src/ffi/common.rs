@@ -2579,6 +2579,33 @@ pub unsafe extern "C" fn kafka_common_Error_message(error: *const kafka_common_E
     unsafe { error_ref(error, "error") }.message_cstring.as_ptr()
 }
 
+/// Returns the text form of the error, as Java's `Throwable.toString()` renders
+/// it: the class name, `": "` and the message
+/// (`ElectionNotNeededError: Leader election not needed for topic partition.`),
+/// only the message for a bare `KafkaException`.
+///
+/// # Parameters
+///
+/// - `error` - The error handle.
+///
+/// # Returns
+///
+/// The text form of the error.
+///
+/// # Safety
+///
+/// `error` must be a valid handle from a function that returned an error, or one
+/// borrowed from such a handle (`kafka_common_Error_source`) whose owner is alive.
+/// The returned string is owned, freed with `kafka_string_destroy`.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_common_Error_to_string(error: *const kafka_common_Error_t) -> *mut c_char {
+    // SAFETY: Per this function's `# Safety`, `error` is a valid error handle, owned and not
+    // yet destroyed or borrowed from a live owner, as `error_ref` requires. The borrow lasts
+    // for this call only: `into_c_string` copies the text into an owned string.
+    crate::ffi::util::into_c_string(&unsafe { error_ref(error, "error") }.error.to_string())
+}
+
 /// Returns the error's cause (`Throwable.getCause()`), or null when it has
 /// none.
 ///
@@ -4098,6 +4125,31 @@ mod tests {
             let mut err = std::ptr::null_mut();
             assert!(!guarded_new(false, false, &mut err).is_null(), "success returns the value");
             assert!(err.is_null(), "and stores no error");
+        }
+    }
+
+    /// `kafka_common_Error_to_string` renders `Display`, Java's `Throwable.toString()`:
+    /// the class name and the message, or only the message for a bare `KafkaException`,
+    /// where `kafka_common_Error_message` gives only the message.
+    #[test]
+    fn error_to_string_renders_display() {
+        for (error, expected) in [
+            (
+                box_error(Error::local_illegal_argument("bad value")),
+                "LocalIllegalArgumentError: bad value",
+            ),
+            (box_error(Error::kafka_message("plain")), "plain"),
+        ] {
+            // SAFETY: Test: `error` is a fresh `box_error` handle, valid as the `# Safety`
+            // of `kafka_common_Error_to_string` requires; the owned string it returns is
+            // copied out, then freed once with `kafka_string_destroy`, and the handle is
+            // freed once with `kafka_common_Error_destroy`.
+            unsafe {
+                let text = kafka_common_Error_to_string(error);
+                assert_eq!(CStr::from_ptr(text).to_str().unwrap(), expected);
+                crate::ffi::util::kafka_string_destroy(text);
+                kafka_common_Error_destroy(error);
+            }
         }
     }
 }
