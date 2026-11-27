@@ -39,7 +39,8 @@
 //!   workspace package) -> libtest name filters;
 //! - `c.unit`: ctest names, or `<name>:<function>` for one test function of a
 //!   program (`c/tests/test_filter.h`); `c.integration`: filters of the
-//!   `__grpc_c` tests;
+//!   `__grpc_c` tests; `c.examples`: filters of the `admin_examples_test`
+//!   tests, run against the C admin examples;
 //! - `python.<suite>`: pytest paths or node ids, relative to `python/`;
 //!   `python.typecheck`: `[]` runs mypy; `python.grpc`: filters of the
 //!   `__grpc_python` tests;
@@ -1088,7 +1089,8 @@ Rules:
          P/Invoke declarations of dotnet/src/Confluent.Kafka and the FFI. The gRPC arms (c.integration, python.grpc, \
          dotnet.grpc) run the Rust integration harness (rust/tests/integration) against the C, Python and .NET bindings \
          (the .NET gRPC server is dotnet/grpc-server). dotnet.examples runs the harness's admin examples test against \
-         dotnet/examples/AdminApis, so through the .NET binding and the FFI.
+         dotnet/examples/AdminApis, so through the .NET binding and the FFI, and c.examples against c/examples/admin, \
+         so through the FFI.
 - When in doubt, include the test. A change to build files (Cargo.toml, Cargo.lock, build.rs, Makefiles, CMakeLists.txt, \
          pyproject.toml, setup.py, *.csproj, *.sln, Directory.Build.props), the code generator, shared test support, or anything you cannot trace includes every \
          suite it can reach.
@@ -1109,6 +1111,8 @@ Answer with one JSON object in a ```json block, and nothing after it. Every memb
   - \"unit\": ctest names, among: {ctest_names}; an entry `<name>:<function>` runs only that test function of \
          the program, one passed to `RUN_TEST` in c/tests/test_<name>.c
   - \"integration\": filters of the `__grpc_c` tests of the `integration` unit (names such as `producer::<case>__grpc_c`)
+  - \"examples\": filters of the `admin_examples_test::` tests of the `integration` unit, run against the C admin \
+         examples (c/examples/admin) instead of the Rust ones (rust/examples/admin)
 - \"python\": an object with
   - \"typecheck\": `[]` to run mypy --strict over python/confluent_kafka
 {python_suites}  - \"grpc\": filters of the `__grpc_python` tests of the `integration` unit
@@ -1211,7 +1215,8 @@ fn validate(answer: &Value, inventory: &Inventory) -> anyhow::Result<Map<String,
                                 }
                             }
                         },
-                        "integration" => {},
+                        // libtest filters of the `integration` unit.
+                        "integration" | "examples" => {},
                         other => bail!("c: unknown suite {other:?}"),
                     }
                 }
@@ -2351,7 +2356,7 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
         let inventory = inventory_fixture();
         let answer = json!({
             "rust": {"lib": ["producer::"], "admin": []},
-            "c": {"unit": ["mock_producer", "mock_producer:test_a"], "integration": []},
+            "c": {"unit": ["mock_producer", "mock_producer:test_a"], "integration": [], "examples": ["admin_examples_test::"]},
             "python": {"typecheck": [], "unit": ["test/unit"], "grpc": ["producer::"]},
             "dotnet": {
                 "solution": ["Confluent.Kafka.UnitTests.ProducerRecordTests", "Confluent.Kafka.IntegrationTests"],

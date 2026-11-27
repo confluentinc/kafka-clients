@@ -31,6 +31,7 @@ CARGO_TEST_GRPC_PYTHON = cargo xtask selected-cargo-test --section python.grpc -
 CARGO_TEST_GRPC_C = cargo xtask selected-cargo-test --section c.integration --
 CARGO_TEST_GRPC_DOTNET = cargo xtask selected-cargo-test --section dotnet.grpc --
 CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.examples --
+CARGO_TEST_C_EXAMPLES = cargo xtask selected-cargo-test --section c.examples --
 
 # The tag of the gRPC images the multilanguage arms run; tests/common/backend_pool.rs
 # reads it from the environment (see the root Makefile).
@@ -43,7 +44,7 @@ export MULTILANG_IMAGE_TAG
 	test-integration test-integration-plaintext test-integration-ssl test-integration-sasl-ssl \
 	test-integration-grpc-python test-integration-grpc-c test-integration-grpc-dotnet \
 	test-integration-grpc-python-native test-integration-grpc-c-native test-integration-grpc-dotnet-native \
-	test-integration-grpc-dotnet-native-aot test-integration-admin-examples-dotnet \
+	test-integration-grpc-dotnet-native-aot test-integration-admin-examples-dotnet test-integration-admin-examples-c \
 	test-integration-perf test-integration-perf-macos producer-perf-test verify verify-macos \
 	format-check check-generated lint clippy-default-features test-ssl-factory-default-features doc-check package-check check-api-compat audit bump-version install-rust-analyzer clean
 
@@ -291,6 +292,13 @@ test-integration-grpc-dotnet-native-aot:
 test-integration-admin-examples-dotnet:
 	ADMIN_EXAMPLES_LANGUAGE=dotnet \
 		$(CARGO_TEST_DOTNET_EXAMPLES) --all-features --test integration -- admin_examples_test::
+
+# The same test against the C examples (c/examples/admin): run by c/'s
+# `test-examples-integration-c`, which builds them first and passes their
+# directory in ADMIN_EXAMPLES_C.
+test-integration-admin-examples-c:
+	ADMIN_EXAMPLES_LANGUAGE=c \
+		$(CARGO_TEST_C_EXAMPLES) --all-features --test integration -- admin_examples_test::
 
 # Performance integration tests. Separated from the functional suites because
 # they assert latency and throughput budgets: run concurrently with ~138
