@@ -54,8 +54,8 @@ pub struct kafka_common_RecordDeserializationError_DeserializationErrorOrigin_t 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_RecordDeserializationError_DeserializationErrorOrigin_e {
-    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_KEY,
-    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_VALUE,
+    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_KEY = 0,
+    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_VALUE = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_common_RecordDeserializationError_DeserializationErrorOrigin_e`] returns beside the error it

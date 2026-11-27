@@ -38,10 +38,10 @@ pub struct kafka_common_security_auth_SecurityProtocol_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_security_auth_SecurityProtocol_e {
-    kafka_common_security_auth_SecurityProtocol_PLAINTEXT,
-    kafka_common_security_auth_SecurityProtocol_SSL,
-    kafka_common_security_auth_SecurityProtocol_SASL_PLAINTEXT,
-    kafka_common_security_auth_SecurityProtocol_SASL_SSL,
+    kafka_common_security_auth_SecurityProtocol_PLAINTEXT = 0,
+    kafka_common_security_auth_SecurityProtocol_SSL = 1,
+    kafka_common_security_auth_SecurityProtocol_SASL_PLAINTEXT = 2,
+    kafka_common_security_auth_SecurityProtocol_SASL_SSL = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_common_security_auth_SecurityProtocol_e`] returns beside the error it

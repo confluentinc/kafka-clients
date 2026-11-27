@@ -41,13 +41,13 @@ pub struct kafka_common_metrics_TimeUnit_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_metrics_TimeUnit_e {
-    kafka_common_metrics_TimeUnit_NANOSECONDS,
-    kafka_common_metrics_TimeUnit_MICROSECONDS,
-    kafka_common_metrics_TimeUnit_MILLISECONDS,
-    kafka_common_metrics_TimeUnit_SECONDS,
-    kafka_common_metrics_TimeUnit_MINUTES,
-    kafka_common_metrics_TimeUnit_HOURS,
-    kafka_common_metrics_TimeUnit_DAYS,
+    kafka_common_metrics_TimeUnit_NANOSECONDS = 0,
+    kafka_common_metrics_TimeUnit_MICROSECONDS = 1,
+    kafka_common_metrics_TimeUnit_MILLISECONDS = 2,
+    kafka_common_metrics_TimeUnit_SECONDS = 3,
+    kafka_common_metrics_TimeUnit_MINUTES = 4,
+    kafka_common_metrics_TimeUnit_HOURS = 5,
+    kafka_common_metrics_TimeUnit_DAYS = 6,
 }
 
 /// The value an `_err` twin returning [`kafka_common_metrics_TimeUnit_e`] returns beside the error it

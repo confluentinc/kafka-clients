@@ -56,13 +56,13 @@ pub struct kafka_common_MetricValue_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_MetricValue_e {
     /// `MetricValue::Double`: a measurable or double gauge reading.
-    kafka_common_MetricValue_DOUBLE,
+    kafka_common_MetricValue_DOUBLE = 0,
     /// `MetricValue::String`: a string gauge reading.
-    kafka_common_MetricValue_STRING,
+    kafka_common_MetricValue_STRING = 1,
     /// `MetricValue::Long`: a long gauge reading.
-    kafka_common_MetricValue_LONG,
+    kafka_common_MetricValue_LONG = 2,
     /// `MetricValue::Int`: an int gauge reading.
-    kafka_common_MetricValue_INT,
+    kafka_common_MetricValue_INT = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_common_MetricValue_e`] returns beside the error it

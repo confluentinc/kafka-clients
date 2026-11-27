@@ -48,9 +48,9 @@ pub struct kafka_admin_UserScramCredentialAlteration_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_UserScramCredentialAlteration_e {
     /// A `UserScramCredentialUpsertion`.
-    kafka_admin_UserScramCredentialAlteration_UPSERTION,
+    kafka_admin_UserScramCredentialAlteration_UPSERTION = 0,
     /// A `UserScramCredentialDeletion`.
-    kafka_admin_UserScramCredentialAlteration_DELETION,
+    kafka_admin_UserScramCredentialAlteration_DELETION = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_UserScramCredentialAlteration_e`] returns beside the error it

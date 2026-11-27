@@ -45,9 +45,9 @@ pub struct kafka_common_TopicCollection_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_TopicCollection_e {
     /// `TopicCollection::TopicIds`: Java's `TopicIdCollection`.
-    kafka_common_TopicCollection_TOPIC_IDS,
+    kafka_common_TopicCollection_TOPIC_IDS = 0,
     /// `TopicCollection::TopicNames`: Java's `TopicNameCollection`.
-    kafka_common_TopicCollection_TOPIC_NAMES,
+    kafka_common_TopicCollection_TOPIC_NAMES = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_common_TopicCollection_e`] returns beside the error it

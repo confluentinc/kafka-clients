@@ -50,15 +50,15 @@ pub struct kafka_admin_ConfigEntry_ConfigSource_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_ConfigEntry_ConfigSource_e {
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_TOPIC_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_LOGGER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_DEFAULT_BROKER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_CLIENT_METRICS_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_GROUP_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_STATIC_BROKER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DEFAULT_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_UNKNOWN,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_TOPIC_CONFIG = 0,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_LOGGER_CONFIG = 1,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_CONFIG = 2,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_DEFAULT_BROKER_CONFIG = 3,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_CLIENT_METRICS_CONFIG = 4,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_GROUP_CONFIG = 5,
+    kafka_admin_ConfigEntry_ConfigSource_STATIC_BROKER_CONFIG = 6,
+    kafka_admin_ConfigEntry_ConfigSource_DEFAULT_CONFIG = 7,
+    kafka_admin_ConfigEntry_ConfigSource_UNKNOWN = 8,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_ConfigEntry_ConfigSource_e`] returns beside the error it
@@ -296,16 +296,16 @@ pub struct kafka_admin_ConfigEntry_ConfigType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_ConfigEntry_ConfigType_e {
-    kafka_admin_ConfigEntry_ConfigType_UNKNOWN,
-    kafka_admin_ConfigEntry_ConfigType_BOOLEAN,
-    kafka_admin_ConfigEntry_ConfigType_STRING,
-    kafka_admin_ConfigEntry_ConfigType_INT,
-    kafka_admin_ConfigEntry_ConfigType_SHORT,
-    kafka_admin_ConfigEntry_ConfigType_LONG,
-    kafka_admin_ConfigEntry_ConfigType_DOUBLE,
-    kafka_admin_ConfigEntry_ConfigType_LIST,
-    kafka_admin_ConfigEntry_ConfigType_CLASS,
-    kafka_admin_ConfigEntry_ConfigType_PASSWORD,
+    kafka_admin_ConfigEntry_ConfigType_UNKNOWN = 0,
+    kafka_admin_ConfigEntry_ConfigType_BOOLEAN = 1,
+    kafka_admin_ConfigEntry_ConfigType_STRING = 2,
+    kafka_admin_ConfigEntry_ConfigType_INT = 3,
+    kafka_admin_ConfigEntry_ConfigType_SHORT = 4,
+    kafka_admin_ConfigEntry_ConfigType_LONG = 5,
+    kafka_admin_ConfigEntry_ConfigType_DOUBLE = 6,
+    kafka_admin_ConfigEntry_ConfigType_LIST = 7,
+    kafka_admin_ConfigEntry_ConfigType_CLASS = 8,
+    kafka_admin_ConfigEntry_ConfigType_PASSWORD = 9,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_ConfigEntry_ConfigType_e`] returns beside the error it

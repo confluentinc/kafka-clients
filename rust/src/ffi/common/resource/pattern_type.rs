@@ -36,15 +36,15 @@ pub struct kafka_common_resource_PatternType_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_resource_PatternType_e {
     /// `PatternType::Unknown`: Java's `UNKNOWN`.
-    kafka_common_resource_PatternType_UNKNOWN,
+    kafka_common_resource_PatternType_UNKNOWN = 0,
     /// `PatternType::Any`: Java's `ANY`.
-    kafka_common_resource_PatternType_ANY,
+    kafka_common_resource_PatternType_ANY = 1,
     /// `PatternType::Match`: Java's `MATCH`.
-    kafka_common_resource_PatternType_MATCH,
+    kafka_common_resource_PatternType_MATCH = 2,
     /// `PatternType::Literal`: Java's `LITERAL`.
-    kafka_common_resource_PatternType_LITERAL,
+    kafka_common_resource_PatternType_LITERAL = 3,
     /// `PatternType::Prefixed`: Java's `PREFIXED`.
-    kafka_common_resource_PatternType_PREFIXED,
+    kafka_common_resource_PatternType_PREFIXED = 4,
 }
 
 /// The value an `_err` twin returning [`kafka_common_resource_PatternType_e`] returns beside the error it

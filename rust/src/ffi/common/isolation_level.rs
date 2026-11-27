@@ -41,8 +41,8 @@ pub struct kafka_common_IsolationLevel_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_IsolationLevel_e {
-    kafka_common_IsolationLevel_READ_UNCOMMITTED,
-    kafka_common_IsolationLevel_READ_COMMITTED,
+    kafka_common_IsolationLevel_READ_UNCOMMITTED = 0,
+    kafka_common_IsolationLevel_READ_COMMITTED = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_common_IsolationLevel_e`] returns beside the error it

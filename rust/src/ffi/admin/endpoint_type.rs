@@ -35,9 +35,9 @@ pub struct kafka_admin_EndpointType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_EndpointType_e {
-    kafka_admin_EndpointType_UNKNOWN,
-    kafka_admin_EndpointType_BROKER,
-    kafka_admin_EndpointType_CONTROLLER,
+    kafka_admin_EndpointType_UNKNOWN = 0,
+    kafka_admin_EndpointType_BROKER = 1,
+    kafka_admin_EndpointType_CONTROLLER = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_EndpointType_e`] returns beside the error it

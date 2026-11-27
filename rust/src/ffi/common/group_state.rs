@@ -37,15 +37,15 @@ pub struct kafka_common_GroupState_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_GroupState_e {
-    kafka_common_GroupState_UNKNOWN,
-    kafka_common_GroupState_PREPARING_REBALANCE,
-    kafka_common_GroupState_COMPLETING_REBALANCE,
-    kafka_common_GroupState_STABLE,
-    kafka_common_GroupState_DEAD,
-    kafka_common_GroupState_EMPTY,
-    kafka_common_GroupState_ASSIGNING,
-    kafka_common_GroupState_RECONCILING,
-    kafka_common_GroupState_NOT_READY,
+    kafka_common_GroupState_UNKNOWN = 0,
+    kafka_common_GroupState_PREPARING_REBALANCE = 1,
+    kafka_common_GroupState_COMPLETING_REBALANCE = 2,
+    kafka_common_GroupState_STABLE = 3,
+    kafka_common_GroupState_DEAD = 4,
+    kafka_common_GroupState_EMPTY = 5,
+    kafka_common_GroupState_ASSIGNING = 6,
+    kafka_common_GroupState_RECONCILING = 7,
+    kafka_common_GroupState_NOT_READY = 8,
 }
 
 /// The value an `_err` twin returning [`kafka_common_GroupState_e`] returns beside the error it

@@ -42,10 +42,10 @@ pub struct kafka_admin_AlterConfigOp_OpType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_AlterConfigOp_OpType_e {
-    kafka_admin_AlterConfigOp_OpType_SET,
-    kafka_admin_AlterConfigOp_OpType_DELETE,
-    kafka_admin_AlterConfigOp_OpType_APPEND,
-    kafka_admin_AlterConfigOp_OpType_SUBTRACT,
+    kafka_admin_AlterConfigOp_OpType_SET = 0,
+    kafka_admin_AlterConfigOp_OpType_DELETE = 1,
+    kafka_admin_AlterConfigOp_OpType_APPEND = 2,
+    kafka_admin_AlterConfigOp_OpType_SUBTRACT = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_AlterConfigOp_OpType_e`] returns beside the error it

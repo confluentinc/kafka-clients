@@ -2922,6 +2922,7 @@ fn print_help() {
                     check-ffi-translation                 every public Rust item has its C counterpart
                     check-api-docs                        public API docs list parameters, returns and errors
                     check-ffi-null-checks                 no C argument is read before its NULL check
+                    check-ffi-enum-values                 every enumerator of a C enum has an explicit value
                   With a rule name only that rule runs; `--no-baseline` ignores
                   xtask/ffi-baseline.txt and xtask/doc-baseline.txt so every
                   finding is shown

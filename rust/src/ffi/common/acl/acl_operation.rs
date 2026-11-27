@@ -36,37 +36,37 @@ pub struct kafka_common_acl_AclOperation_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_acl_AclOperation_e {
     /// `AclOperation::Unknown`: Java's `UNKNOWN`.
-    kafka_common_acl_AclOperation_UNKNOWN,
+    kafka_common_acl_AclOperation_UNKNOWN = 0,
     /// `AclOperation::Any`: Java's `ANY`.
-    kafka_common_acl_AclOperation_ANY,
+    kafka_common_acl_AclOperation_ANY = 1,
     /// `AclOperation::All`: Java's `ALL`.
-    kafka_common_acl_AclOperation_ALL,
+    kafka_common_acl_AclOperation_ALL = 2,
     /// `AclOperation::Read`: Java's `READ`.
-    kafka_common_acl_AclOperation_READ,
+    kafka_common_acl_AclOperation_READ = 3,
     /// `AclOperation::Write`: Java's `WRITE`.
-    kafka_common_acl_AclOperation_WRITE,
+    kafka_common_acl_AclOperation_WRITE = 4,
     /// `AclOperation::Create`: Java's `CREATE`.
-    kafka_common_acl_AclOperation_CREATE,
+    kafka_common_acl_AclOperation_CREATE = 5,
     /// `AclOperation::Delete`: Java's `DELETE`.
-    kafka_common_acl_AclOperation_DELETE,
+    kafka_common_acl_AclOperation_DELETE = 6,
     /// `AclOperation::Alter`: Java's `ALTER`.
-    kafka_common_acl_AclOperation_ALTER,
+    kafka_common_acl_AclOperation_ALTER = 7,
     /// `AclOperation::Describe`: Java's `DESCRIBE`.
-    kafka_common_acl_AclOperation_DESCRIBE,
+    kafka_common_acl_AclOperation_DESCRIBE = 8,
     /// `AclOperation::ClusterAction`: Java's `CLUSTER_ACTION`.
-    kafka_common_acl_AclOperation_CLUSTER_ACTION,
+    kafka_common_acl_AclOperation_CLUSTER_ACTION = 9,
     /// `AclOperation::DescribeConfigs`: Java's `DESCRIBE_CONFIGS`.
-    kafka_common_acl_AclOperation_DESCRIBE_CONFIGS,
+    kafka_common_acl_AclOperation_DESCRIBE_CONFIGS = 10,
     /// `AclOperation::AlterConfigs`: Java's `ALTER_CONFIGS`.
-    kafka_common_acl_AclOperation_ALTER_CONFIGS,
+    kafka_common_acl_AclOperation_ALTER_CONFIGS = 11,
     /// `AclOperation::IdempotentWrite`: Java's `IDEMPOTENT_WRITE`.
-    kafka_common_acl_AclOperation_IDEMPOTENT_WRITE,
+    kafka_common_acl_AclOperation_IDEMPOTENT_WRITE = 12,
     /// `AclOperation::CreateTokens`: Java's `CREATE_TOKENS`.
-    kafka_common_acl_AclOperation_CREATE_TOKENS,
+    kafka_common_acl_AclOperation_CREATE_TOKENS = 13,
     /// `AclOperation::DescribeTokens`: Java's `DESCRIBE_TOKENS`.
-    kafka_common_acl_AclOperation_DESCRIBE_TOKENS,
+    kafka_common_acl_AclOperation_DESCRIBE_TOKENS = 14,
     /// `AclOperation::TwoPhaseCommit`: Java's `TWO_PHASE_COMMIT`.
-    kafka_common_acl_AclOperation_TWO_PHASE_COMMIT,
+    kafka_common_acl_AclOperation_TWO_PHASE_COMMIT = 15,
 }
 
 /// The value an `_err` twin returning [`kafka_common_acl_AclOperation_e`] returns beside the error it

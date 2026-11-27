@@ -36,11 +36,11 @@ pub struct kafka_common_GroupType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_GroupType_e {
-    kafka_common_GroupType_UNKNOWN,
-    kafka_common_GroupType_CONSUMER,
-    kafka_common_GroupType_CLASSIC,
-    kafka_common_GroupType_SHARE,
-    kafka_common_GroupType_STREAMS,
+    kafka_common_GroupType_UNKNOWN = 0,
+    kafka_common_GroupType_CONSUMER = 1,
+    kafka_common_GroupType_CLASSIC = 2,
+    kafka_common_GroupType_SHARE = 3,
+    kafka_common_GroupType_STREAMS = 4,
 }
 
 /// The value an `_err` twin returning [`kafka_common_GroupType_e`] returns beside the error it
