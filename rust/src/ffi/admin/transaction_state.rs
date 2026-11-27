@@ -36,14 +36,14 @@ pub struct kafka_admin_TransactionState_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_TransactionState_e {
-    kafka_admin_TransactionState_ONGOING,
-    kafka_admin_TransactionState_PREPARE_ABORT,
-    kafka_admin_TransactionState_PREPARE_COMMIT,
-    kafka_admin_TransactionState_COMPLETE_ABORT,
-    kafka_admin_TransactionState_COMPLETE_COMMIT,
-    kafka_admin_TransactionState_EMPTY,
-    kafka_admin_TransactionState_PREPARE_EPOCH_FENCE,
-    kafka_admin_TransactionState_UNKNOWN,
+    kafka_admin_TransactionState_ONGOING = 0,
+    kafka_admin_TransactionState_PREPARE_ABORT = 1,
+    kafka_admin_TransactionState_PREPARE_COMMIT = 2,
+    kafka_admin_TransactionState_COMPLETE_ABORT = 3,
+    kafka_admin_TransactionState_COMPLETE_COMMIT = 4,
+    kafka_admin_TransactionState_EMPTY = 5,
+    kafka_admin_TransactionState_PREPARE_EPOCH_FENCE = 6,
+    kafka_admin_TransactionState_UNKNOWN = 7,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_TransactionState_e`] returns beside the error it

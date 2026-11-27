@@ -38,9 +38,9 @@ pub struct kafka_admin_ScramMechanism_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_ScramMechanism_e {
-    kafka_admin_ScramMechanism_UNKNOWN,
-    kafka_admin_ScramMechanism_SCRAM_SHA_256,
-    kafka_admin_ScramMechanism_SCRAM_SHA_512,
+    kafka_admin_ScramMechanism_UNKNOWN = 0,
+    kafka_admin_ScramMechanism_SCRAM_SHA_256 = 1,
+    kafka_admin_ScramMechanism_SCRAM_SHA_512 = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_ScramMechanism_e`] returns beside the error it

@@ -39,8 +39,8 @@ pub struct kafka_common_ElectionType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_ElectionType_e {
-    kafka_common_ElectionType_PREFERRED,
-    kafka_common_ElectionType_UNCLEAN,
+    kafka_common_ElectionType_PREFERRED = 0,
+    kafka_common_ElectionType_UNCLEAN = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_common_ElectionType_e`] returns beside the error it

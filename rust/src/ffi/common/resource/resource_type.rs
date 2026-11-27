@@ -36,21 +36,21 @@ pub struct kafka_common_resource_ResourceType_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_resource_ResourceType_e {
     /// `ResourceType::Unknown`: Java's `UNKNOWN`.
-    kafka_common_resource_ResourceType_UNKNOWN,
+    kafka_common_resource_ResourceType_UNKNOWN = 0,
     /// `ResourceType::Any`: Java's `ANY`.
-    kafka_common_resource_ResourceType_ANY,
+    kafka_common_resource_ResourceType_ANY = 1,
     /// `ResourceType::Topic`: Java's `TOPIC`.
-    kafka_common_resource_ResourceType_TOPIC,
+    kafka_common_resource_ResourceType_TOPIC = 2,
     /// `ResourceType::Group`: Java's `GROUP`.
-    kafka_common_resource_ResourceType_GROUP,
+    kafka_common_resource_ResourceType_GROUP = 3,
     /// `ResourceType::Cluster`: Java's `CLUSTER`.
-    kafka_common_resource_ResourceType_CLUSTER,
+    kafka_common_resource_ResourceType_CLUSTER = 4,
     /// `ResourceType::TransactionalId`: Java's `TRANSACTIONAL_ID`.
-    kafka_common_resource_ResourceType_TRANSACTIONAL_ID,
+    kafka_common_resource_ResourceType_TRANSACTIONAL_ID = 5,
     /// `ResourceType::DelegationToken`: Java's `DELEGATION_TOKEN`.
-    kafka_common_resource_ResourceType_DELEGATION_TOKEN,
+    kafka_common_resource_ResourceType_DELEGATION_TOKEN = 6,
     /// `ResourceType::User`: Java's `USER`.
-    kafka_common_resource_ResourceType_USER,
+    kafka_common_resource_ResourceType_USER = 7,
 }
 
 /// The value an `_err` twin returning [`kafka_common_resource_ResourceType_e`] returns beside the error it

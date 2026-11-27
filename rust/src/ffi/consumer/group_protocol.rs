@@ -39,8 +39,8 @@ pub struct kafka_consumer_GroupProtocol_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_consumer_GroupProtocol_e {
-    kafka_consumer_GroupProtocol_CLASSIC,
-    kafka_consumer_GroupProtocol_CONSUMER,
+    kafka_consumer_GroupProtocol_CLASSIC = 0,
+    kafka_consumer_GroupProtocol_CONSUMER = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_consumer_GroupProtocol_e`] returns beside the error it

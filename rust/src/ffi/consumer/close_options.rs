@@ -48,9 +48,9 @@ pub struct kafka_consumer_CloseOptions_GroupMembershipOperation_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_consumer_CloseOptions_GroupMembershipOperation_e {
-    kafka_consumer_CloseOptions_GroupMembershipOperation_LEAVE_GROUP,
-    kafka_consumer_CloseOptions_GroupMembershipOperation_REMAIN_IN_GROUP,
-    kafka_consumer_CloseOptions_GroupMembershipOperation_DEFAULT,
+    kafka_consumer_CloseOptions_GroupMembershipOperation_LEAVE_GROUP = 0,
+    kafka_consumer_CloseOptions_GroupMembershipOperation_REMAIN_IN_GROUP = 1,
+    kafka_consumer_CloseOptions_GroupMembershipOperation_DEFAULT = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_consumer_CloseOptions_GroupMembershipOperation_e`] returns beside the error it

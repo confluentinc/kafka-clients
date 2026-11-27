@@ -44,17 +44,17 @@ pub struct kafka_common_config_ConfigResource_Type_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_config_ConfigResource_Type_e {
     /// `Type::Group`: Java's `GROUP`.
-    kafka_common_config_ConfigResource_Type_GROUP,
+    kafka_common_config_ConfigResource_Type_GROUP = 0,
     /// `Type::ClientMetrics`: Java's `CLIENT_METRICS`.
-    kafka_common_config_ConfigResource_Type_CLIENT_METRICS,
+    kafka_common_config_ConfigResource_Type_CLIENT_METRICS = 1,
     /// `Type::BrokerLogger`: Java's `BROKER_LOGGER`.
-    kafka_common_config_ConfigResource_Type_BROKER_LOGGER,
+    kafka_common_config_ConfigResource_Type_BROKER_LOGGER = 2,
     /// `Type::Broker`: Java's `BROKER`.
-    kafka_common_config_ConfigResource_Type_BROKER,
+    kafka_common_config_ConfigResource_Type_BROKER = 3,
     /// `Type::Topic`: Java's `TOPIC`.
-    kafka_common_config_ConfigResource_Type_TOPIC,
+    kafka_common_config_ConfigResource_Type_TOPIC = 4,
     /// `Type::Unknown`: Java's `UNKNOWN`.
-    kafka_common_config_ConfigResource_Type_UNKNOWN,
+    kafka_common_config_ConfigResource_Type_UNKNOWN = 5,
 }
 
 /// The value an `_err` twin returning [`kafka_common_config_ConfigResource_Type_e`] returns beside the error it

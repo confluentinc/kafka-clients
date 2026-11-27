@@ -39,9 +39,9 @@ pub struct kafka_common_record_TimestampType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_record_TimestampType_e {
-    kafka_common_record_TimestampType_NO_TIMESTAMP_TYPE,
-    kafka_common_record_TimestampType_CREATE_TIME,
-    kafka_common_record_TimestampType_LOG_APPEND_TIME,
+    kafka_common_record_TimestampType_NO_TIMESTAMP_TYPE = 0,
+    kafka_common_record_TimestampType_CREATE_TIME = 1,
+    kafka_common_record_TimestampType_LOG_APPEND_TIME = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_common_record_TimestampType_e`] returns beside the error it

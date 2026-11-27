@@ -42,10 +42,10 @@ pub struct kafka_admin_FeatureUpdate_UpgradeType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_FeatureUpdate_UpgradeType_e {
-    kafka_admin_FeatureUpdate_UpgradeType_UNKNOWN,
-    kafka_admin_FeatureUpdate_UpgradeType_UPGRADE,
-    kafka_admin_FeatureUpdate_UpgradeType_SAFE_DOWNGRADE,
-    kafka_admin_FeatureUpdate_UpgradeType_UNSAFE_DOWNGRADE,
+    kafka_admin_FeatureUpdate_UpgradeType_UNKNOWN = 0,
+    kafka_admin_FeatureUpdate_UpgradeType_UPGRADE = 1,
+    kafka_admin_FeatureUpdate_UpgradeType_SAFE_DOWNGRADE = 2,
+    kafka_admin_FeatureUpdate_UpgradeType_UNSAFE_DOWNGRADE = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_FeatureUpdate_UpgradeType_e`] returns beside the error it

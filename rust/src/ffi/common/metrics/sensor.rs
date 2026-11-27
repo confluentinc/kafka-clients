@@ -55,9 +55,9 @@ pub struct kafka_common_metrics_Sensor_RecordingLevel_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_metrics_Sensor_RecordingLevel_e {
-    kafka_common_metrics_Sensor_RecordingLevel_INFO,
-    kafka_common_metrics_Sensor_RecordingLevel_DEBUG,
-    kafka_common_metrics_Sensor_RecordingLevel_TRACE,
+    kafka_common_metrics_Sensor_RecordingLevel_INFO = 0,
+    kafka_common_metrics_Sensor_RecordingLevel_DEBUG = 1,
+    kafka_common_metrics_Sensor_RecordingLevel_TRACE = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_common_metrics_Sensor_RecordingLevel_e`] returns beside the error it

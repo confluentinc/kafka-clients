@@ -36,13 +36,13 @@ pub struct kafka_common_acl_AclPermissionType_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_acl_AclPermissionType_e {
     /// `AclPermissionType::Unknown`: Java's `UNKNOWN`.
-    kafka_common_acl_AclPermissionType_UNKNOWN,
+    kafka_common_acl_AclPermissionType_UNKNOWN = 0,
     /// `AclPermissionType::Any`: Java's `ANY`.
-    kafka_common_acl_AclPermissionType_ANY,
+    kafka_common_acl_AclPermissionType_ANY = 1,
     /// `AclPermissionType::Deny`: Java's `DENY`.
-    kafka_common_acl_AclPermissionType_DENY,
+    kafka_common_acl_AclPermissionType_DENY = 2,
     /// `AclPermissionType::Allow`: Java's `ALLOW`.
-    kafka_common_acl_AclPermissionType_ALLOW,
+    kafka_common_acl_AclPermissionType_ALLOW = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_common_acl_AclPermissionType_e`] returns beside the error it

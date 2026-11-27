@@ -38,14 +38,14 @@ pub struct kafka_admin_OffsetSpec_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_OffsetSpec_e {
-    kafka_admin_OffsetSpec_EARLIEST,
-    kafka_admin_OffsetSpec_LATEST,
-    kafka_admin_OffsetSpec_MAX_TIMESTAMP,
-    kafka_admin_OffsetSpec_EARLIEST_LOCAL,
-    kafka_admin_OffsetSpec_LATEST_TIERED,
-    kafka_admin_OffsetSpec_EARLIEST_PENDING_UPLOAD,
+    kafka_admin_OffsetSpec_EARLIEST = 0,
+    kafka_admin_OffsetSpec_LATEST = 1,
+    kafka_admin_OffsetSpec_MAX_TIMESTAMP = 2,
+    kafka_admin_OffsetSpec_EARLIEST_LOCAL = 3,
+    kafka_admin_OffsetSpec_LATEST_TIERED = 4,
+    kafka_admin_OffsetSpec_EARLIEST_PENDING_UPLOAD = 5,
     /// `OffsetSpec.TimestampSpec`: the one kind carrying data.
-    kafka_admin_OffsetSpec_TIMESTAMP,
+    kafka_admin_OffsetSpec_TIMESTAMP = 6,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_OffsetSpec_e`] returns beside the error it

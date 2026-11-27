@@ -45,9 +45,9 @@ pub struct kafka_common_quota_ClientQuotaMatch_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_quota_ClientQuotaMatch_e {
-    kafka_common_quota_ClientQuotaMatch_DEFAULT,
-    kafka_common_quota_ClientQuotaMatch_ANY,
-    kafka_common_quota_ClientQuotaMatch_EXACT,
+    kafka_common_quota_ClientQuotaMatch_DEFAULT = 0,
+    kafka_common_quota_ClientQuotaMatch_ANY = 1,
+    kafka_common_quota_ClientQuotaMatch_EXACT = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_common_quota_ClientQuotaMatch_e`] returns beside the error it
