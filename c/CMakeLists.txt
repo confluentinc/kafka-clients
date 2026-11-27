@@ -127,6 +127,15 @@ add_executable(test_bindings_header tests/test_bindings_header.c)
 target_include_directories(test_bindings_header PRIVATE ${RUST_INCLUDE_DIR})
 target_link_libraries(test_bindings_header unity::framework ${CONFLUENT_KAFKA_RUST} ${SYSTEM_LIBS})
 
+# examples/debug_string.h, which the examples print strings with as Rust's
+# `{:?}` does; header-only, so the library is not linked.
+add_executable(test_debug_string tests/test_debug_string.c)
+target_include_directories(test_debug_string PRIVATE examples)
+target_link_libraries(test_debug_string unity::framework)
+
+# The examples (examples/README.md).
+add_subdirectory(examples)
+
 # Register tests with CTest
 add_test(NAME mock_producer COMMAND test_mock_producer)
 add_test(NAME kafka_producer COMMAND test_kafka_producer)
@@ -139,6 +148,7 @@ add_test(NAME serialization COMMAND test_serialization)
 add_test(NAME kafka_future COMMAND test_kafka_future)
 add_test(NAME bindings_header COMMAND test_bindings_header)
 add_test(NAME abort_on_null COMMAND test_abort_on_null)
+add_test(NAME debug_string COMMAND test_debug_string)
 
 # ---------------------------------------------------------------------------
 # Producer performance test (opt-in; intentionally NOT registered with CTest).

@@ -19,6 +19,9 @@ tools/java-perf-test/bin/
 !/dotnet/icon.png
 # The .NET local tools (ReportGenerator, for dotnet/Makefile's coverage-dotnet).
 !/dotnet/.config/dotnet-tools.json
+# The vcpkg manifest of the C Schema Registry examples' dependencies (c/Makefile's schemaregistry-deps).
+!/c/examples/schemaregistry/vcpkg.json
+!/c/examples/schemaregistry/vcpkg-configuration.json
 *.md.lock
 *.pyc
 bin
