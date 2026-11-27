@@ -56,9 +56,9 @@ name: build-test-release
 #      every workspace crate with warnings denied, plus clippy and the
 #      trust-store tests over the default features (doc-check); format-check, check-generated, the custom lint
 #      rules and clippy over --all-features (lint); the packaged crate's
-#      contents (package-check); the Rust API and the C ABI against the last
-#      release tag, where a breaking change fails unless the Cargo.toml version
-#      allows it (api-compat); rust/Cargo.lock against the RustSec advisory
+#      contents (package-check); the Rust API against the last release tag,
+#      where a breaking change fails unless the Cargo.toml version allows it
+#      (api-compat; the C ABI is experimental and not compared in CI); rust/Cargo.lock against the RustSec advisory
 #      database, where a vulnerable dependency fails (audit).
 #   4. "C additional checks (Linux amd64)" -- the C checks that are not the
 #      test suite: Doxygen over the two generated C headers, where any warning
@@ -646,8 +646,10 @@ blocks:
     #     new project that depends on it (`cargo xtask package-check`).
     #   - api-compat: compares the public surface with the last release tag
     #     (`cargo xtask api-compat`): the Rust API as crates.io publishes it
-    #     with cargo-semver-checks, the C ABI of the `ffi` shared library with
-    #     libabigail's abidiff. A breaking change fails the job unless the
+    #     with cargo-semver-checks. The C ABI of the `ffi` shared library is
+    #     not compared here, because the FFI layer is experimental; libabigail's
+    #     abidiff compares it locally with `make -C rust check-api-compat
+    #     C_ABI=1`. A breaking change fails the job unless the
     #     version in rust/Cargo.toml allows it over the tag's: a major bump, or
     #     a minor bump while the major version is 0. So the job stays red after
     #     a breaking change until the version is bumped (from 0.1.x, to 0.2.0).
@@ -702,7 +704,6 @@ blocks:
           execution_time_limit:
             minutes: 40
           commands:
-            - sudo apt install -y abigail-tools
             # The prebuilt release, pinned by version and checksum.
             - retry curl -sSfL -o /tmp/cargo-semver-checks.tar.gz https://github.com/obi1kenobi/cargo-semver-checks/releases/download/v0.51.0/cargo-semver-checks-x86_64-unknown-linux-gnu.tar.gz
             - echo "cacadafaa5cd27ae6d05a74a103266917ebab4c5e43c898360e177d4fbf06a65  /tmp/cargo-semver-checks.tar.gz" | sha256sum -c -

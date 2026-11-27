@@ -378,13 +378,14 @@ doc-check:
 package-check:
 	cargo --locked xtask package-check
 
-# Compare the Rust API (cargo-semver-checks) and the C ABI (libabigail's
-# abidiff) with a release tag, by default the highest one not above the
-# Cargo.toml version; a breaking change fails unless that version allows it.
-# API_COMPAT_BASELINE=<tag> picks another tag. Needs both tools installed and
-# the tags fetched; not part of `make verify`.
+# Compare the Rust API (cargo-semver-checks) with a release tag, by default the
+# highest one not above the Cargo.toml version; a breaking change fails unless
+# that version allows it. C_ABI=1 also compares the C ABI (libabigail's
+# abidiff), which is experimental and so not compared by default.
+# API_COMPAT_BASELINE=<tag> picks another tag. Needs the tools installed and the
+# tags fetched; not part of `make verify`.
 check-api-compat:
-	cargo xtask api-compat
+	cargo xtask api-compat $(if $(C_ABI),--c-abi)
 
 # Audit Cargo.lock, which covers every crate of the workspace, against the
 # RustSec advisory database with cargo-audit. A vulnerable dependency fails;
