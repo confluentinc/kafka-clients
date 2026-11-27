@@ -2966,12 +2966,14 @@ fn print_help() {
                     --msrv                install and build with the crate's minimum supported Rust version
                     --release             build and run the smoke test in release mode
   api-compat      Compare the public surface with a release tag: the Rust API with
-                  cargo-semver-checks (default features), the C ABI with libabigail's
-                  abidiff (an added function passes, any other change is breaking) and
-                  the header's callback typedefs; a breaking change fails unless the
-                  Cargo.toml version allows it over the tag's
+                  cargo-semver-checks (default features); a breaking change fails unless
+                  the Cargo.toml version allows it over the tag's
                     --baseline TAG (default $API_COMPAT_BASELINE, else the highest
                     rust/vX.Y.Z or vX.Y.Z tag not above the current version)
+                    --c-abi       also compare the C ABI, which is experimental, with
+                                  libabigail's abidiff (an added function passes, any
+                                  other change is breaking) and the header's callback
+                                  typedefs and prototypes
   bump-version    Set one version on the Rust crates released together, Cargo.lock and
                   the Python packages: semver in Cargo manifests, PEP 440 in Python
                     e.g. cargo xtask bump-version 0.3.0-rc.1 (Python gets 0.3.0rc1);
@@ -3085,7 +3087,7 @@ Usage:
   cargo xtask producer-perf-test
   cargo xtask integrity-test
   cargo xtask package-check
-  cargo xtask api-compat [--baseline TAG]
+  cargo xtask api-compat [--baseline TAG] [--c-abi]
   cargo xtask bump-version X.Y.Z[-alpha.N|-beta.N|-dev.N|-rc.N] [--python-version PEP440] [--dotnet-version SEMVER] [--javascript-version SEMVER]
                            [--agent COMMAND] [--model MODEL] [--timeout SECS] [--no-agent]
   cargo xtask chaos [FLAGS | --help]
