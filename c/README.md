@@ -42,6 +42,10 @@ the multilanguage tests.
 
 ```
 CMakeLists.txt          # Builds the test executables against the Rust library
+examples/               # One program per example of rust/examples (examples/README.md)
+├── producer.c, producer_callback.c, consumer.c, transactional_producer.c
+├── admin/              # admin_<name>: one per Admin RPC, sharing common.{h,c}
+└── schemaregistry/     # Avro, Protobuf and JSON Schema over libschemaregistry
 tests/
 ├── test_kafka_{producer,consumer,admin}.c   # Unity tests of the real clients
 ├── test_mock_{producer,consumer,admin}.c    # Unity tests of the mocks
@@ -84,6 +88,11 @@ cmake --build build
 ```
 
 - `-DLINK_TYPE=shared` links the shared library instead of the static one.
+  The examples always link the shared one.
+- The Schema Registry examples are built only when CMake finds
+  libschemaregistry (`make schemaregistry-deps` builds it; see
+  [examples/README.md](examples/README.md));
+  `-DREQUIRE_SCHEMAREGISTRY=ON` makes its absence an error.
 - `producer_perf_test` is built only when librdkafka is found through
   pkg-config: it compares the Rust client (`CLIENT_VERSION=3`, default) with
   librdkafka (`CLIENT_VERSION=2`).
@@ -111,6 +120,9 @@ make test-unit            # ctest only
 make test-integration     # gRPC image + the __grpc_c arm (Linux, Docker)
 make test-integration-ssl # the same over SSL (also -sasl-ssl)
 make test-integration-native  # the __grpc_c arm with a host-built server
+make examples             # the build above, which builds the examples into build/examples
+make test-examples-integration-c  # the admin examples against brokers (Docker)
+make schemaregistry-deps  # vcpkg + libschemaregistry, for the Schema Registry examples
 make verify               # what CI runs on Linux; verify-macos on macOS
 make producer-perf-test   # env-driven benchmark on the release library (needs a broker)
 make grpc-image
