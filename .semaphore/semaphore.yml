@@ -32,7 +32,8 @@ name: build-test-release
 #      __grpc_python / __grpc_dotnet); the PLAINTEXT arm of each binding runs
 #      in a job of its own, and the .NET one again against Native AOT builds of
 #      the .NET gRPC images; and the Rust admin examples test against the .NET
-#      admin examples, in a job of its own. The .NET gRPC images are built for
+#      and the C admin examples, in a job each (the C one also builds the C
+#      Schema Registry examples, over a cached libschemaregistry). The .NET gRPC images are built for
 #      linux/amd64: Grpc.Tools' linux_arm64 protoc SIGSEGVs during C# codegen
 #      inside an arm64 Linux container, so they need an amd64 Linux agent
 #      (which this block uses anyway).
@@ -43,7 +44,8 @@ name: build-test-release
 #      the C and Python jobs followed by the
 #      gRPC multilanguage arm with the gRPC server running as a native host
 #      process (MULTILANG_BACKEND_MODE=native), which tests the macOS build of
-#      each binding; the .NET arm runs in a job of its own, and a third .NET job
+#      each binding, and the C job then by the Rust admin examples test against
+#      the C admin examples; the .NET arm runs in a job of its own, and a third .NET job
 #      runs the Native AOT check and the .NET arms against a Native AOT build of
 #      the server. dependencies-macos.sh brings
 #      up Docker via Colima for the broker. The native .NET server is the
@@ -256,8 +258,8 @@ blocks:
     #     the gRPC arm (ctest; the pytest unit and broker-backed binding tests,
     #     the soak and verifiable-clients tests; the dotnet test unit and
     #     integration tests and the soak tests), and the Python and .NET perf
-    #     suites. Each folder's `verify` is that plus the arm (and, for .NET,
-    #     the admin examples). The Python and
+    #     suites. Each folder's `verify` is that plus the arm (and, for C and
+    #     .NET, the admin examples). The Python and
     #     .NET checks that are not tests (mypy, the static checks, dotnet
     #     format, the examples' build) run in "Python additional checks" and
     #     ".NET additional checks", in parallel, as Rust's do.
@@ -276,17 +278,28 @@ blocks:
     #     the PLAINTEXT job is enough. The four .NET gRPC arm
     #     jobs install no host .NET: the gRPC images, the Native AOT ones
     #     included, build inside a .NET SDK image, and the harness is Rust.
-    #   - Admin examples, for .NET only: `make -C dotnet
+    #   - Admin examples, for C and .NET: `make -C c
+    #     test-examples-integration-c` / `make -C dotnet
     #     test-examples-integration-dotnet` — the Rust harness's admin examples
     #     test (rust/tests/integration/admin_examples_test.rs) run against the
-    #     .NET admin examples, which it starts with the host .NET over the
-    #     PLAINTEXT listener; the verify-rust jobs run it against the Rust ones.
+    #     C admin examples, or the .NET ones, which it starts with the host .NET,
+    #     over the PLAINTEXT listener; the verify-rust jobs run it against the
+    #     Rust ones. The C job also builds every other C example, the Schema
+    #     Registry ones included (REQUIRE_SCHEMAREGISTRY=ON), so none can rot:
+    #     libschemaregistry and its vcpkg dependencies come from `make -C c
+    #     schemaregistry-deps`, kept in the Semaphore cache (the project's S3
+    #     store on these agents) under the key that names what they are built
+    #     from (`make -C c schemaregistry-key`: the libschemaregistry and vcpkg
+    #     commits, the vcpkg manifest and the build's CMake options), so only a
+    #     change to one of those rebuilds them. Only a non-PR build stores the
+    #     cache, as PR jobs may not write it.
     #
     # The block's 45 minutes is the Rust jobs' limit; each binding job sets its
     # own (a job's limit may not exceed its block's, see the note at the top of
     # this file): 30, or 45 for the Python and .NET gRPC-arm jobs (plaintext
     # gRPC arm, ssl, sasl_ssl, and .NET's plaintext Native AOT gRPC arm), which
-    # take about 27 minutes. verify-dotnet's
+    # take about 27 minutes, and for the C admin examples, whose first build of
+    # libschemaregistry, before its cache holds it, adds the vcpkg build. verify-dotnet's
     # plaintext job was 26 minutes on 2026-09-30 and 20 on 2026-10-01, against
     # about 11 for verify-c and verify-python, and reached 30 minutes in
     # November 2026, while it still ran the .NET gRPC arm; that arm now runs in
@@ -409,13 +422,39 @@ blocks:
             - export PATH="$HOME/.dotnet:$PATH"
             - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-examples-integration-dotnet
+        - name: "verify-c (Linux amd64) — admin examples"
+          execution_time_limit:
+            minutes: 45
+          commands:
+            # vcpkg's own needs, for a cache miss.
+            - sudo apt-get install -y zip unzip pkg-config
+            # The libschemaregistry build is kept in the Semaphore cache, which
+            # these s1- agents back with the project's S3 bucket
+            # (SEMAPHORE_CACHE_BACKEND, SEMAPHORE_CACHE_S3_BUCKET), under its
+            # key. A miss just rebuilds: about 13 minutes on 8 CPUs, which the
+            # job's 45 leave room for. Only a non-PR build stores it (PR jobs
+            # may not write the cache, so a PR's build never reaches master's),
+            # so a pull request never stores: every run of one that changes the
+            # key misses and rebuilds, until master's first run for the new key
+            # after the merge fills the cache. Only the install prefixes are
+            # kept, `cache store` skips a key it already has, and a failed store
+            # fails nothing.
+            - export SCHEMAREGISTRY_DIR="$HOME/.cache/confluent-kafka-c/schemaregistry"
+            - export SCHEMAREGISTRY_CACHE_KEY="c-$(make --no-print-directory -s -C c schemaregistry-key)"
+            - cache restore "$SCHEMAREGISTRY_CACHE_KEY"
+            - make -C c schemaregistry-deps
+            - 'if [ -z "${SEMAPHORE_GIT_PR_NUMBER:-}" ]; then rm -rf "$SCHEMAREGISTRY_DIR/src" "$SCHEMAREGISTRY_DIR/build" "$SCHEMAREGISTRY_DIR/vcpkg-binary-cache" && cache store "$SCHEMAREGISTRY_CACHE_KEY" "$SCHEMAREGISTRY_DIR" || echo "Could not store $SCHEMAREGISTRY_CACHE_KEY"; fi'
+            - make -C c test-examples-integration-c REQUIRE_SCHEMAREGISTRY=ON
 
   - name: "Verify Rust and language bindings (macOS arm64)"
     # verify-rust runs the native Rust unit, integration and perf tests
     # (`make -C rust verify-macos`). verify-c runs the C ctest suite and
     # verify-python pytest test/unit, each followed by its binding's gRPC
     # multilanguage arm (__grpc_c / __grpc_python); the jobs are named after the
-    # arm. "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
+    # arm. verify-c then runs the Rust admin examples test against the C admin
+    # examples (`make -C c verify-macos`, as `make -C dotnet verify-macos` does
+    # for .NET), building the Schema Registry examples only if libschemaregistry
+    # is installed, which the job does not do. "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
     # the NuGet package with this machine's native library and installs it
     # into a fresh project (make package-check-dotnet); neither needs Docker, so
     # the job skips Colima. "verify-dotnet (macOS arm64) — plaintext gRPC arm"
