@@ -15,7 +15,9 @@ commits, the review and the gate. P5 is **done** (2026-11-27): its phase plan, `
 PR #312's `c0adc2cf5`, 3(a) and 4(b), and its "Result" section has the commits, the review and the gate. The
 user accepted its deviation 1b and left 1a, the float's signaling NaN, open for their team. P7 is **done**
 (2026-11-28): its phase plan, `P7.md`, was approved with its choices 2(a), 3(a) and 4(b), and its "Result" section
-has the commits, the review and the gate. Its review withdrew ask 17 (§6).
+has the commits, the review and the gate. Its review withdrew ask 17 (§6). On 2026-11-28 the user decided to start
+P8 before the admin branch lands (decision 14), and P8's phase plan, `P8.md`, waits for the user's approval
+(decision 18).
 
 - Branch `dev/javascript-consumer-bindings`, on PR #312's head `f62d5fec9` (`origin/dev/javascript-producer-bindings`),
   an ancestor of the branch, and since 2026-11-27 merged with its newer `c0adc2cf5` (`34f8de73b`, P6.md, choice
@@ -309,7 +311,7 @@ the full gate before its hand-off (§7).
 | P5 Listeners and commit callbacks | 154 | the listener, `commitAsync` callbacks, the callback window | P4 |
 | P6 Deserializers and `create()` | 155 | the `Deserializer` interface, the built-ins, the config keys, `create()` | P5; the reviewer's answer on Q50, or line 127 as written (decision 4) |
 | P7 Broker tests, typing, docs | 156 | the remaining broker tests, type tests, docs, linter coverage, measurements | P6 |
-| P8 gRPC and verifiable consumer | 157 | `ConsumerService`, the `__grpc_js` consumer arm, the verifiable consumer | P7; the admin branch landed (decision 14) |
+| P8 gRPC and verifiable consumer | 157 | `ConsumerService`, the `__grpc_js` consumer arm, the verifiable consumer | P7; since 2026-11-28 not the admin branch (decision 14) |
 
 **P1 — value types and config (N=150).** No native code.
 - `ConsumerRecord`: a data class, added to the linter's list (`DATA_CLASSES` in `scripts/lint/java_ts.js`); Java's
@@ -466,7 +468,8 @@ the full gate before its hand-off (§7).
 - The README, the consumer's part of the migration guide, the CHANGELOG's consumer section (P1 to P6 write none),
   `examples/consumer.js` and the doc-examples test. The docs list the anti-patterns the JS conventions name (Q46).
 
-**P8 — gRPC backend and verifiable consumer (N=157).** After the admin branch has landed (decision 14).
+**P8 — gRPC backend and verifiable consumer (N=157).** Started before the admin branch lands, by the user's decision
+of 2026-11-28 (decision 14).
 - `ConsumerService` (30 RPCs, `rust/multilanguage-test-server/proto/consumer_service.proto`) in
   `javascript/grpc-server/`.
 - A `__grpc_js` arm in `multilanguage_consumer_test!` (`rust/tests/common/multilanguage_consumer_test_macro.rs`), a real consumer in
@@ -628,7 +631,8 @@ Fourteen FFI and core behaviours the binding lives with for now, ask 17 having b
 - Check that `origin/dev/javascript-producer-bindings` is still an ancestor of the branch (`f62d5fec9` on
   2026-11-26). If it moved, stop and report: the user moves the branch.
 - Fetch `origin/kraina-js-claude-rules` and diff its conventions against the branch's (§2).
-- Check whether the admin branch has landed (decision 14).
+- Check whether the admin branch has moved or landed, and what it changes in the files the phase touches (decision
+  14).
 
 **Environment notes for the subagents:**
 - Node v22.23.5 and npm 10.9.9 in `/opt/homebrew/bin`, on `PATH`; `javascript/Makefile`'s `NPM_NODE_GYP` fallback
@@ -687,7 +691,7 @@ still parked. Row 6 was settled by PR #312's conventions on 2026-11-25 (line 155
 | 11 | **Q61: the closed getters' error.** Line 184 says it isn't checked yet. It is now: `assignment()`, `subscription()`, `paused()` and `groupMetadata()` on a closed consumer throw `IllegalStateError('Rust panic caught at the FFI boundary in <function>: This consumer has already been closed.')`. | Accept it for the preview: the binding's notes record it, tests assert the exact text, and FFI ask 5 goes to the owner. | Hold P2's hand-off until the FFI passes Java's message through. |
 | 12 | **The FFI gaps of §6.** | Leave those members out, list them in the module docs, and send asks 1–6 to the FFI's owner. | Wait for the FFI before the affected phases. |
 | 13 | **Starting before decisions 1 and 4.** | Yes: P1 to P5 go ahead. Until P6, a deserializer argument or config key is refused with an explicit `UnsupportedOperationError` (root `CLAUDE.md` §7), tested, never released, and removed in P6. | Wait for both before P2. |
-| 14 | **The admin branch.** `origin/dev/javascript-admin-client` (`2ae721f97`, 18 commits on `208abeb64`; since 2026-11-25 `0cd327cf5`, 20 commits on `f62d5fec9`) edits the same shared files: `native/addon.c`, `binding.gyp`, `util.h` and `producer.c`; `src/internal/args.ts`, `config.ts`, `native.ts`, `java_object.ts` and others; 16 linter rules and `scripts/lint/java_ts.js` (`DATA_CLASSES`); the xtask config generators; `grpc-server/`; the generated API, index and baseline files; the root, `javascript/` and `rust/` Makefiles; the docs; and "The binding's notes" (not the conventions). It adds `src/internal/options.ts` (`applyOptionKeys`). | The user picks the merge order. Where both need a helper, the consumer follows the admin branch's shape, and the second branch to land removes the duplicate (DoD #6). P1 copies `options.ts` unchanged, to the same path (`P1.md`). P8 waits for the admin branch. Nobody rebases on their own. | Base this branch on the admin branch now, which ties the consumer to an unmerged branch. |
+| 14 | **The admin branch.** `origin/dev/javascript-admin-client` (`2ae721f97`, 18 commits on `208abeb64`; since 2026-11-25 `0cd327cf5`, 20 commits on `f62d5fec9`) edits the same shared files: `native/addon.c`, `binding.gyp`, `util.h` and `producer.c`; `src/internal/args.ts`, `config.ts`, `native.ts`, `java_object.ts` and others; 16 linter rules and `scripts/lint/java_ts.js` (`DATA_CLASSES`); the xtask config generators; `grpc-server/`; the generated API, index and baseline files; the root, `javascript/` and `rust/` Makefiles; the docs; and "The binding's notes" (not the conventions). It adds `src/internal/options.ts` (`applyOptionKeys`). | The user picks the merge order. Where both need a helper, the consumer follows the admin branch's shape, and the second branch to land removes the duplicate (DoD #6). P1 copies `options.ts` unchanged, to the same path (`P1.md`). P8 waited for the admin branch until 2026-11-28, when the user decided to start it at once ("start P8 now, don't wait for admin"), so the second branch to land also reworks the structure P8 shares with it and removes the duplicate helpers (`P8.md` §5). Nobody rebases on their own. | Base this branch on the admin branch now, which ties the consumer to an unmerged branch. |
 | 15 | **The environment.** Node and npm weren't installed, so `make verify-javascript` failed at `build-javascript`. | Done: Node v22.23.5 and npm 10.9.9 are in `/opt/homebrew/bin` (§7). | — |
 | 16 | **Commit trailer and hooks.** The session's reminder asks for an AI co-author line. | None, as the approved producer plan says, and the hooks stay on: no `--no-verify`, no breakglass. | Add the line. |
 | 17 | **Agent numbers.** | 150 to 157, one per phase, as the Manager's rules ask. | 150 for the whole milestone, as the producer used 100. |
@@ -697,6 +701,7 @@ still parked. Row 6 was settled by PR #312's conventions on 2026-11-25 (line 155
 ## 9. Risks
 
 1. The admin branch and this one edit the same shared files; whichever lands second has merge work (decision 14).
+   P8 starts before the admin branch lands (2026-11-28), and adds seven files to that work (`P8.md` §5).
 2. PR #312 has been force-pushed twice in two days, and the base moved again, by five commits, on 2026-11-25
    (`675c9a99d` to `208abeb64`), then was rewritten the same day (`f62d5fec9`), and the user moved the branch onto
    it. If the base moves, work stops until the user moves the branch.
