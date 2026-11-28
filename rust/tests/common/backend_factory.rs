@@ -715,15 +715,16 @@ mod grpc_backends {
         }
     }
 
-    /// Backend that drives the Node.js producer (`javascript/src/producer`)
-    /// through `javascript/grpc-server/grpc_server.js`, natively or in the
+    /// Backend that drives the Node.js producer (`javascript/src/producer`) and
+    /// consumer (`javascript/src/consumer`) through
+    /// `javascript/grpc-server/grpc_server.js`, natively or in the
     /// `confluent-kafka-rust/javascript-grpc-server:<MULTILANG_IMAGE_TAG>`
     /// Docker image.
     ///
-    /// Producer only. The JavaScript binding has no consumer or admin client
-    /// yet, so the server registers only `ProducerService` and there is no
-    /// [`AdminBackendFactory`] impl (the admin and consumer macros have no
-    /// `__grpc_js` arm).
+    /// The JavaScript binding has no admin client yet, so the server registers
+    /// `ProducerService` and `ConsumerService` but not `AdminService`, there is
+    /// no [`AdminBackendFactory`] impl, and the admin macro has no `__grpc_js`
+    /// arm.
     pub struct JsGrpcFactory {
         channel: Channel,
         /// The same backend without the channel's per-request timeout, for the
@@ -760,12 +761,12 @@ mod grpc_backends {
         }
     }
 
-    /// Present only so the producer test bodies bounded on
-    /// `ProducerBackendFactory + ConsumerBackendFactory` (the transaction
-    /// tests that read back through a consumer) instantiate for the
-    /// `__grpc_js` arm. The JavaScript server does not register
-    /// `ConsumerService`, so every call fails with gRPC `UNIMPLEMENTED`; those
-    /// tests are skipped through `JS_GRPC_SKIPS` in `rust/Makefile`.
+    /// The consumer of the JavaScript server's `ConsumerService`
+    /// (`javascript/grpc-server/grpc_consumer.js`, over the binding's
+    /// `KafkaConsumer` and `MockConsumer`), for the consumer scenarios'
+    /// `__grpc_js` arm and the producer test bodies that read back through a
+    /// consumer; wired as [`CGrpcFactory`]'s consumer impl, only the backend
+    /// label differs.
     impl ConsumerBackendFactory for JsGrpcFactory {
         async fn create(
             &self,
