@@ -15,25 +15,27 @@
 
 'use strict';
 
-// gRPC server exposing the Node.js producer (dist/producer, compiled from
-// src/producer) over the ProducerService of
+// gRPC server exposing the Node.js clients over the services of
 // rust/multilanguage-test-server/proto, the JavaScript twin of
-// python/grpc_server_async.py's ProducerService: the Rust multilanguage
-// integration tests run each producer test body against a `__grpc_js` backend
-// that tunnels every Producer call to this server (rust/tests/common/
-// backend_pool.rs, BackendKind::Js).
+// python/grpc_server_async.py: the Rust multilanguage integration tests run
+// each producer and consumer test body against a `__grpc_js` backend that
+// tunnels every call to this server (rust/tests/common/backend_pool.rs,
+// BackendKind::Js).
 //
-// Only ProducerService is registered: the binding has no consumer or admin
-// client yet. Within it, the RPCs for what the JS producer does not have yet
-// are deliberately left out, so grpc-js answers them with UNIMPLEMENTED rather
-// than this server inventing a result: InitTransactions, BeginTransaction,
-// CommitTransaction, AbortTransaction and SendOffsetsToTransaction, as there
-// is no transaction surface.
+// ProducerService serves the producer (dist/producer, compiled from
+// src/producer), ConsumerService the consumer (dist/consumer,
+// grpc_consumer.js), every one of its RPCs, and ChaosWorkloadService the chaos
+// harness. AdminService is not registered: the binding has no admin client
+// yet. Within ProducerService, the RPCs for what the JS producer does not have
+// yet are deliberately left out, so grpc-js answers them with UNIMPLEMENTED
+// rather than this server inventing a result: InitTransactions,
+// BeginTransaction, CommitTransaction, AbortTransaction and
+// SendOffsetsToTransaction, as there is no transaction surface.
 // The tests needing them are skipped for this backend only, by JS_GRPC_SKIPS in
 // rust/Makefile, each with the condition for removing its skip.
 //
 // Everything runs on the one JS thread (the delivery callbacks too), so the
-// producer map and the callback log need no lock; ids are allocated without an
+// client maps and the callback log need no lock; ids are allocated without an
 // intervening await.
 //
 // Environment:
@@ -69,11 +71,12 @@ const {
   unknownProducer,
 } = require('./grpc_translate');
 const { ChaosWorkloadService } = require('../verifiable_clients/chaos_workload');
+const { ConsumerService } = require('./grpc_consumer');
 
 const PROTO_FILES = ['producer_service.proto', 'consumer_service.proto', 'admin_service.proto', 'chaos_service.proto'];
 // How long Send waits for a record's future, as python's servers do.
 const SEND_TIMEOUT_MS = 120_000;
-// How long a shutdown waits for each producer still open to close.
+// How long a shutdown waits for each client still open to close.
 const SHUTDOWN_CLOSE_TIMEOUT_MS = 5_000;
 
 function log(message) {
@@ -356,6 +359,8 @@ function main() {
   const server = new grpc.Server();
   server.addService(pkg.ProducerService.service, service.handlers());
   server.addService(pkg.ChaosWorkloadService.service, chaos.handlers());
+  const consumers = new ConsumerService();
+  server.addService(pkg.ConsumerService.service, consumers.handlers());
 
   server.bindAsync(`${host}:${port}`, grpc.ServerCredentials.createInsecure(), (err, boundPort) => {
     if (err) {
@@ -369,11 +374,11 @@ function main() {
   const shutdown = (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log(`${signal}: closing producers and shutting down`);
-    // The chaos workloads stop first, before the producers close.
+    log(`${signal}: closing the clients and shutting down`);
+    // The chaos workloads stop first, before the clients close.
     chaos
       .stopAll()
-      .then(() => service.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS))
+      .then(() => Promise.all([service.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS), consumers.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS)]))
       .finally(() => {
         // In-flight calls (a Send awaiting delivery) would hold tryShutdown open.
         setTimeout(() => {
