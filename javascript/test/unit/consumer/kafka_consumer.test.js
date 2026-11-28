@@ -1479,12 +1479,14 @@ test('commitAsync: its three forms, a null callback, and their errors', async ()
   // auto-commit, close() sends the commit manager its close signal
   // (CommitOnClose), after which the background fails an unsent commit while
   // the coordinator is unknown (CommitRequestManager#poll), and then waits for
-  // the last pending async commit with the time left, none. Which comes first
-  // is a race, in Java's client as here. If the commit is still pending then,
-  // close(0) rejects with its timeout (the cause's text is the core's: Java's
-  // is the toString() of a TimeoutException with no message,
-  // "java.util.concurrent.TimeoutException"); if the background failed it
-  // first, close() resolves and the commit's callback has its failure.
+  // the last pending async commit with the time left, none. If the commit is
+  // still pending then, close(0) rejects with its timeout (the cause's text is
+  // the core's: Java's is the toString() of a TimeoutException with no
+  // message, "java.util.concurrent.TimeoutException"); if the background
+  // failed it first, close() resolves and the commit's callback has its
+  // failure. Java's client has given both outcomes here; the core has given
+  // only the timeout with no time left. The test before this one pins the
+  // other outcome, with time left.
   /** @type {unknown} */
   let closeError = null;
   try {
