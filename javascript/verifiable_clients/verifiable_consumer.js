@@ -481,10 +481,29 @@ async function main(args) {
     process.stderr.write(`${parser.prog}: error: ${error.message}\n`);
     return 1;
   }
-  const hook = new ShutdownHook(() => consumer.close());
+  await runWithShutdownHook(consumer);
+  return 0;
+}
+
+/**
+ * Runs `consumer` with Java's shutdown hook (consumer::close), which the JVM
+ * runs at the signal or, after a normal end, at exit, so a run that reaches
+ * --max-messages prints shutdown_requested after shutdown_complete. Here the
+ * signal's hook or the end of run() runs it, whichever comes first: once.
+ * `installHook` installs the signal handlers; the tests pass a stand-in, as a
+ * signal handler in the test runner's worker would outlive the test.
+ */
+async function runWithShutdownHook(consumer, installHook = (/** @type {() => void} */ body) => new ShutdownHook(body)) {
+  let requested = false;
+  const requestShutdown = () => {
+    if (requested) return;
+    requested = true;
+    consumer.close();
+  };
+  const hook = installHook(requestShutdown);
   try {
     await consumer.run();
-    return 0;
+    requestShutdown();
   } finally {
     await hook.finish();
   }
@@ -502,6 +521,7 @@ module.exports = {
   partitionsRevoked,
   recordData,
   recordsConsumed,
+  runWithShutdownHook,
   shutdownComplete,
   shutdownRequested,
   startupComplete,

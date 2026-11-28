@@ -50,6 +50,7 @@ const {
   partitionsRevoked,
   recordData,
   recordsConsumed,
+  runWithShutdownHook,
   shutdownComplete,
   shutdownRequested,
   startupComplete,
@@ -582,6 +583,35 @@ test('run closes with the close timeout', async () => {
   assert.equal(option.timeout(), 15000);
   assert.equal(option.groupMembershipOperation(), CloseOptions.GroupMembershipOperation.DEFAULT);
   assert.equal(mock.closed(), true);
+});
+
+test('a run that ends at --max-messages prints shutdown_requested after shutdown_complete, once', async () => {
+  // Java's VerifiableConsumer#main registers consumer::close as a shutdown
+  // hook, which the JVM runs at its exit too.
+  const mock = new MockConsumer();
+  let wakeups = 0;
+  const wakeup = mock.wakeup.bind(mock);
+  mock.wakeup = () => {
+    wakeups += 1;
+    wakeup();
+  };
+  mock.schedulePollTask(() => assignAndAdd(mock, [0]));
+  /** @type {(() => void) | null} */
+  let hookBody = null;
+  const installHook = (/** @type {() => void} */ body) => {
+    hookBody = body;
+    return { finish: async () => {} };
+  };
+  const lines = await captured(async () => {
+    await runWithShutdownHook(verifiable(mock, { maxMessages: 1 }), /** @type {any} */ (installHook));
+    // A signal after the normal end runs the hook's body again: it prints nothing.
+    /** @type {() => void} */ (/** @type {unknown} */ (hookBody))();
+  });
+  assert.deepEqual(
+    lines.map((line) => line.name),
+    ['startup_complete', 'partitions_assigned', 'records_consumed', 'offsets_committed', 'shutdown_complete', 'shutdown_requested'],
+  );
+  assert.equal(wakeups, 1);
 });
 
 test('close announces the shutdown and wakes the consumer', async () => {

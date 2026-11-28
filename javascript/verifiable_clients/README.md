@@ -88,7 +88,9 @@ As Java's, it subscribes with itself as the rebalance listener, polls with no
 time limit, commits each poll's offsets with `commitSync` unless
 `--enable-autocommit` is given, and on SIGTERM or SIGINT prints
 `shutdown_requested` and wakes the consumer, which then closes within
-`--close-timeout`.
+`--close-timeout`. A run that ends at `--max-messages` prints
+`shutdown_requested` after `shutdown_complete`, as Java's shutdown hook runs
+at the JVM's exit.
 
 Where the JavaScript tool differs from Java's:
 
