@@ -165,15 +165,18 @@ class ArgumentParser {
   }
 
   /**
-   * Adds an option. `spec`: `dest`, `type` (`'int'` or `'string'`, the
-   * default), `defaultValue`, `required`, `choices`, `metavar`, `help`.
+   * Adds an option. `spec`: `dest`, `type` (`'int'`, `'string'`, the
+   * default, or `'flag'`, an option that takes no value and is `true` when
+   * given, argparse4j's `storeTrue()`), `defaultValue`, `required`,
+   * `choices`, `metavar`, `help`.
    */
   addArgument(flag, spec = {}) {
+    const type = spec.type || 'string';
     const option = {
       flag,
       dest: spec.dest || flag.replace(/^--/, '').replace(/[-.]/g, '_'),
-      type: spec.type || 'string',
-      defaultValue: spec.defaultValue === undefined ? null : spec.defaultValue,
+      type,
+      defaultValue: spec.defaultValue === undefined ? (type === 'flag' ? false : null) : spec.defaultValue,
       required: Boolean(spec.required),
       choices: spec.choices || null,
       metavar: spec.metavar || flag.replace(/^--/, '').toUpperCase(),
@@ -215,7 +218,7 @@ class ArgumentParser {
         continue;
       }
       shown.add(option);
-      const text = `${option.flag} ${option.metavar}`;
+      const text = option.type === 'flag' ? option.flag : `${option.flag} ${option.metavar}`;
       parts.push(option.required ? text : `[${text}]`);
     }
     return `usage: ${this.prog} ${parts.join(' ')}\n`;
@@ -225,8 +228,15 @@ class ArgumentParser {
   formatHelp() {
     const lines = [this.formatUsage(), this.description, '', 'options:', '  -h, --help            show this help message and exit'];
     const describe = (option) => {
-      const shownDefault = option.defaultValue === null ? 'None' : String(option.defaultValue);
-      lines.push(`  ${option.flag} ${option.metavar}`);
+      const shownDefault =
+        option.defaultValue === null
+          ? 'None'
+          : typeof option.defaultValue === 'boolean'
+            ? option.defaultValue
+              ? 'True'
+              : 'False'
+            : String(option.defaultValue);
+      lines.push(option.type === 'flag' ? `  ${option.flag}` : `  ${option.flag} ${option.metavar}`);
       lines.push(`                        ${option.help} (default: ${shownDefault})`);
     };
     for (const option of this.options) if (option.group === null) describe(option);
@@ -259,6 +269,12 @@ class ArgumentParser {
       const option = byFlag.get(flag);
       if (option === undefined) {
         unrecognized.push(token);
+        continue;
+      }
+      if (option.type === 'flag') {
+        if (eq > 0) throw new ArgumentParserError(`argument ${option.flag}: ignored explicit argument '${token.slice(eq + 1)}'`);
+        result[option.dest] = true;
+        seen.add(option);
         continue;
       }
       let raw;

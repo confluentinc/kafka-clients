@@ -16,16 +16,18 @@ limitations under the License.
 
 # Verifiable clients, chaos and soak
 
-The JavaScript binding has a producer only, so the tools here are the
-producer's: the verifiable producer for Kafka's system tests, the producer
-workload of the chaos harness, and a producer soak. Each runs over the public
-API (`@confluentinc/kafka-javascript/producer`), which the files import by the
+The tools here run the JavaScript binding's producer and consumer: the
+verifiable producer and consumer for Kafka's system tests, the producer and
+consumer workloads of the chaos harness, and a producer soak. Each runs over
+the public API (`@confluentinc/kafka-javascript/producer`,
+`@confluentinc/kafka-javascript/consumer`), which the files import by the
 package's own name (Node's self-reference), so they run from this checkout
 once the package is built (`make -C javascript build`).
 
 | File | What it is | Python counterpart |
 |---|---|---|
 | `verifiable_producer.js` | `org.apache.kafka.tools.VerifiableProducer` | `python/verifiable_clients/verifiable_producer.py` |
+| `verifiable_consumer.js` | `org.apache.kafka.tools.VerifiableConsumer` | `python/verifiable_clients/verifiable_consumer.py` |
 | `throughput_throttler.js` | `org.apache.kafka.server.util.ThroughputThrottler` | `python/verifiable_clients/throughput_throttler.py` |
 | `_common.js` | argument parser, properties reader, `printJson`, shutdown hook | `python/verifiable_clients/_common.py` |
 | `chaos_workload.js` | the chaos harness's `ChaosWorkloadService`, producer and consumer | `python/grpc_chaos.py` |
@@ -50,9 +52,7 @@ place of the Java tool through `VerifiableClientApp`:
 Copy a Linux build of `javascript/` (its `package.json`, `dist/`,
 `native/build/Release/` and this directory) under the Kafka checkout's `tests/`,
 built as `python/verifiable_clients/README.md` describes for the Python tools;
-the nodes need Node.js 22.14 or later. There is no verifiable consumer: the
-binding has no consumer yet, so the consumer side of a system test must use
-the Java, Python or Rust tool.
+the nodes need Node.js 22.14 or later.
 
 Where the JavaScript tool differs from Java's:
 
@@ -66,8 +66,47 @@ Where the JavaScript tool differs from Java's:
 - Command-line errors carry Python's argparse messages, since argparse4j is a
   port of argparse.
 
+## Verifiable consumer
+
+`verifiable_consumer.js` takes Java's arguments and prints Java's JSON events
+(`startup_complete`, `partitions_assigned`, `partitions_revoked`,
+`records_consumed`, `record_data`, `offsets_committed`, `shutdown_requested`
+and `shutdown_complete`, with Java's fields in Java's order), so the ducktape
+`VerifiableConsumer` service runs it in place of the Java tool through
+`VerifiableClientApp`:
+
+    {
+      "VerifiableConsumer": {
+        "class": "kafkatest.services.verifiable_client.VerifiableClientApp",
+        "exec_cmd": "node /opt/kafka-dev/tests/js-clients/javascript/verifiable_clients/verifiable_consumer.js",
+        "pids": "pgrep -f /opt/kafka-dev/tests/js-clients/javascript/verifiable_clients/verifiable_consumer.js",
+        "kill_signal": 15
+      }
+    }
+
+As Java's, it subscribes with itself as the rebalance listener, polls with no
+time limit, commits each poll's offsets with `commitSync` unless
+`--enable-autocommit` is given, and on SIGTERM or SIGINT prints
+`shutdown_requested` and wakes the consumer, which then closes within
+`--close-timeout`.
+
+Where the JavaScript tool differs from Java's:
+
+- The client implements only the KIP-848 `consumer` group protocol, so
+  `--group-protocol classic`, Java's default, fails when the consumer is built
+  with `UnsupportedOperationError`; the system tests pass
+  `--group-protocol consumer`.
+- `shutdown_complete` comes at least 3 seconds after `startup_complete` (as
+  the Rust and Python tools do): a consumer fenced on its first heartbeat
+  closes too fast for the ducktape service to see it started. The consumer is
+  closed before the wait.
+- An error closing the consumer is logged and `shutdown_complete` still
+  printed, where it ends Java's `run()` without one (as the Rust and Python
+  tools do).
+- Command-line errors carry Python's argparse messages, as the producer's do.
+
 `VERIFIABLE_CLIENT_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`, the default, or
-`ERROR`) sets the tool's own log level on stderr; the core logs to stderr
+`ERROR`) sets the tools' own log level on stderr; the core logs to stderr
 under `RUST_LOG`.
 
 ## Chaos
@@ -131,5 +170,7 @@ and the EC2, bootstrap, build and supervisor scripts.
 builds the package and runs `test/*.test.js`. They need no broker: the
 producer logic runs over a stand-in for Java's `MockProducer`
 (`test/_mock_producer.js`), whose pending completions the tests reach into,
-which the client's `MockProducer` does not expose, and the scripts run end to
-end against an unreachable broker.
+which the client's `MockProducer` does not expose; the consumer logic runs
+over a stand-in for Java's `MockConsumer` (`test/_mock_consumer.js`), whose
+`schedulePollTask` the client's `MockConsumer` does not have; and the scripts
+run end to end against an unreachable broker.
