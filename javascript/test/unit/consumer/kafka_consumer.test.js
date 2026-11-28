@@ -150,6 +150,7 @@ const {
 } = require('@confluentinc/kafka-javascript/common/errors');
 const {
   CloseOptions,
+  CommitFailedError,
   ConsumerGroupMetadata,
   ConsumerRecords,
   KafkaConsumer,
@@ -1408,6 +1409,22 @@ test('commitSync: its four forms, bare and by name, and their errors', async () 
   await assert.rejects(consumer.commitSync({ offsets, timeout: null }), { constructor: TypeError, message: 'timeout must not be null' });
 });
 
+test('close() with time left fails a pending async commit, as the coordinator is unknown, and runs its callback', async () => {
+  // Without auto-commit, close() sends CommitOnClose at once, and while it
+  // waits for the last pending async commit the background fails the unsent
+  // commit (CommitRequestManager#poll: coordinator unknown and closing).
+  const consumer = newConsumer(GROUP_ID, { 'enable.auto.commit': false });
+  await consumer.assign({ partitions: [TP0] });
+  /** @type {unknown[]} */
+  const outcomes = [];
+  const offsets = new TopicPartitionMap([[TP0, new OffsetAndMetadata(1)]]);
+  await consumer.commitAsync({ offsets, callback: ({ exception }) => void outcomes.push(exception) });
+  await consumer.close({ option: CloseOptions.timeout({ timeout: 60000 }) });
+  assert.equal(outcomes.length, 1);
+  assert.ok(outcomes[0] instanceof CommitFailedError);
+  assert.equal(outcomes[0].message, 'Failed to commit offsets: Coordinator unknown and consumer is closing');
+});
+
 test('commitAsync: its three forms, a null callback, and their errors', async () => {
   const consumer = newConsumer();
   const forms = 'commitAsync() takes one of (), (callback), (offsets, callback)';
@@ -1418,10 +1435,13 @@ test('commitAsync: its three forms, a null callback, and their errors', async ()
   await consumer.commitAsync();
   await consumer.commitAsync({ callback });
   await consumer.commitAsync(callback);
-  await consumer.commitAsync({ offsets, callback });
   // Java's commitAsync() is commitAsync(null): a null callback commits without one.
   await consumer.commitAsync({ callback: null });
   await consumer.commitAsync(null);
+  // The last async commit before close: the offsets'.
+  /** @type {unknown[]} */
+  const offsetsOutcomes = [];
+  await consumer.commitAsync({ offsets, callback: ({ exception }) => void offsetsOutcomes.push(exception) });
   // The FFI refuses a null callback with offsets, where Java's takes it.
   // @ts-expect-error a null callback with offsets
   await assert.rejects(consumer.commitAsync({ offsets, callback: null }), { constructor: TypeError, message: 'callback must not be null' });
@@ -1453,17 +1473,35 @@ test('commitAsync: its three forms, a null callback, and their errors', async ()
     constructor: IllegalArgumentError,
     message: `${forms}; got 2 arguments, not one object of named parameters`,
   });
-  // The commit of the offsets never completes with no broker: close(0)
-  // reports it, as Java's close records the timeout of the last pending
-  // async commit. The cause's text is the core's: Java's is the toString() of
-  // a TimeoutException with no message, "java.util.concurrent.TimeoutException".
-  await assert.rejects(consumer.close({ option: CloseOptions.timeout({ timeout: 0 }) }), (error) => {
-    assert.ok(error instanceof KafkaError);
-    assert.equal(error.message, 'Failed to close kafka consumer');
-    assert.ok(error.cause instanceof KafkaTimeoutError);
-    assert.equal(error.cause.message, 'Timed out waiting for last pending async commit to complete');
-    return true;
-  });
+  // The calls the checks above refuse submit no commit, so the commit of the
+  // offsets, which no broker answers, is the last pending async commit, and
+  // close(0) reports it one of the two ways Java's close can: after its
+  // auto-commit, close() sends the commit manager its close signal
+  // (CommitOnClose), after which the background fails an unsent commit while
+  // the coordinator is unknown (CommitRequestManager#poll), and then waits for
+  // the last pending async commit with the time left, none. Which comes first
+  // is a race, in Java's client as here. If the commit is still pending then,
+  // close(0) rejects with its timeout (the cause's text is the core's: Java's
+  // is the toString() of a TimeoutException with no message,
+  // "java.util.concurrent.TimeoutException"); if the background failed it
+  // first, close() resolves and the commit's callback has its failure.
+  /** @type {unknown} */
+  let closeError = null;
+  try {
+    await consumer.close({ option: CloseOptions.timeout({ timeout: 0 }) });
+  } catch (error) {
+    closeError = error;
+  }
+  if (closeError !== null) {
+    assert.ok(closeError instanceof KafkaError);
+    assert.equal(closeError.message, 'Failed to close kafka consumer');
+    assert.ok(closeError.cause instanceof KafkaTimeoutError);
+    assert.equal(closeError.cause.message, 'Timed out waiting for last pending async commit to complete');
+  } else {
+    assert.equal(offsetsOutcomes.length, 1);
+    assert.ok(offsetsOutcomes[0] instanceof CommitFailedError);
+    assert.equal(offsetsOutcomes[0].message, 'Failed to commit offsets: Coordinator unknown and consumer is closing');
+  }
 });
 
 test('seek: its two forms and their errors', async () => {
