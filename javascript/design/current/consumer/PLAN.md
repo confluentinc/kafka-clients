@@ -16,8 +16,9 @@ PR #312's `c0adc2cf5`, 3(a) and 4(b), and its "Result" section has the commits, 
 user accepted its deviation 1b and left 1a, the float's signaling NaN, open for their team. P7 is **done**
 (2026-11-28): its phase plan, `P7.md`, was approved with its choices 2(a), 3(a) and 4(b), and its "Result" section
 has the commits, the review and the gate. Its review withdrew ask 17 (§6). On 2026-11-28 the user decided to start
-P8 before the admin branch lands (decision 14). P8's phase plan, `P8.md`, was approved on 2026-11-28 as one phase,
-with its choices 2(a), 3(a) and 4(b), and P8 is in progress.
+P8 before the admin branch lands (decision 14). P8 is **done** (2026-11-28): its phase plan, `P8.md`, was
+approved as one phase with its choices 2(a), 3(a) and 4(b), and its "Result" section has the commits, the review
+and the gate. All eight phases are done; the merge with the admin branch is left (decision 14).
 
 - Branch `dev/javascript-consumer-bindings`, on PR #312's head `f62d5fec9` (`origin/dev/javascript-producer-bindings`),
   an ancestor of the branch, and since 2026-11-27 merged with its newer `c0adc2cf5` (`34f8de73b`, P6.md, choice
@@ -701,7 +702,7 @@ still parked. Row 6 was settled by PR #312's conventions on 2026-11-25 (line 155
 ## 9. Risks
 
 1. The admin branch and this one edit the same shared files; whichever lands second has merge work (decision 14).
-   P8 starts before the admin branch lands (2026-11-28), and adds seven files to that work (`P8.md` §5).
+   P8 started before the admin branch lands (2026-11-28), and added nine files to that work (`P8.md`, Result).
 2. PR #312 has been force-pushed twice in two days, and the base moved again, by five commits, on 2026-11-25
    (`675c9a99d` to `208abeb64`), then was rewritten the same day (`f62d5fec9`), and the user moved the branch onto
    it. If the base moves, work stops until the user moves the branch.
@@ -743,3 +744,12 @@ Decided, and not built in this milestone:
   spike measures its cost first, since send callbacks run once per record (line 213). The user asked on 2026-11-25
   for it to be fixed last, after P8. Not built until then: line 213 lists it as a future improvement, which an
   agent builds only once a rule takes its place, and that rule belongs to the rules branch.
+- Checking a negative `close()` timeout in the binding, as Python does. Java's `AsyncKafkaConsumer.close` throws
+  `IllegalArgumentException("The timeout cannot be negative.")` before it closes, so the consumer stays open, and
+  Python's binding throws `IllegalArgumentError` with the same message, one of its listed checks, because a caller's
+  negative value can't cross the FFI's millisecond timeouts. Rust can't be given one, since `CloseOptions` holds a
+  `Duration`. The JavaScript consumer passes it to the FFI, whose `duration_ms()` reads it as zero, so `close` closes
+  at once, a deviation line 81 records. The admin client has the same deviation (line 83), and the producer already
+  gets Java's error from its FFI (line 82). The check would be one of the binding's listed checks (line 183), with
+  Python's Why and the Goes when "the FFI returns Java's error", and would replace those two deviations. Not built:
+  line 183 allows only listed checks, and adding one belongs to the rules branch. The user decided it on 2026-11-28.
