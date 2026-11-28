@@ -640,10 +640,11 @@ function startScript(args) {
 
 test('the script shuts down cleanly on SIGTERM', async () => {
   // --throughput 0 parks the loop in throttle() after the second send, until
-  // the shutdown hook wakes it, as in Python's test. Not after the first: its
-  // start is the throttler's start, so shouldThrottle(0, ...) is false and the
-  // loop starts a second send, which waits max.block.ms for metadata; only
-  // then has time passed (shouldThrottle(1, ...)). Signalled after the second
+  // the shutdown hook wakes it, as in Python's test. Not after the first:
+  // with nothing counted yet, shouldThrottle(0, ...) is 0 / elapsed, never
+  // above a target of 0, so the loop starts a second send, which waits
+  // max.block.ms for metadata; then one record is counted and time has passed
+  // (shouldThrottle(1, ...)). Signalled after the second
   // failed send, no send is in flight, so nothing prints between the hook's
   // shutdown_complete and tool_data. The blocked-send case is the next test.
   const config = tmpFile('p.properties', 'max.block.ms=200\n');
