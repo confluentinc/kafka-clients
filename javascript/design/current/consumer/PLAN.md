@@ -16,8 +16,8 @@ PR #312's `c0adc2cf5`, 3(a) and 4(b), and its "Result" section has the commits, 
 user accepted its deviation 1b and left 1a, the float's signaling NaN, open for their team. P7 is **done**
 (2026-11-28): its phase plan, `P7.md`, was approved with its choices 2(a), 3(a) and 4(b), and its "Result" section
 has the commits, the review and the gate. Its review withdrew ask 17 (§6). On 2026-11-28 the user decided to start
-P8 before the admin branch lands (decision 14), and P8's phase plan, `P8.md`, waits for the user's approval
-(decision 18).
+P8 before the admin branch lands (decision 14). P8's phase plan, `P8.md`, was approved on 2026-11-28 as one phase,
+with its choices 2(a), 3(a) and 4(b), and P8 is in progress.
 
 - Branch `dev/javascript-consumer-bindings`, on PR #312's head `f62d5fec9` (`origin/dev/javascript-producer-bindings`),
   an ancestor of the branch, and since 2026-11-27 merged with its newer `c0adc2cf5` (`34f8de73b`, P6.md, choice
