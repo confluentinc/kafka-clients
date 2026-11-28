@@ -266,6 +266,24 @@ test("the metrics file holds one window per line in the Python soak's schema", (
   assert.deepEqual(second.counters, { 'producer.send': { total: 3, delta: 1 } });
 });
 
+test("the latency gauges keep their percentiles, in milliseconds, as python's LATENCY_GAUGES", () => {
+  // The JSONL half of python's test_latency_gauges_record_ms_and_export_seconds
+  // (this soak exports no OpenTelemetry, so it has no seconds half).
+  const file = path.join(tmpDir(), 'm.jsonl');
+  const metrics = new SoakMetrics({ path: file, baseTags: { host: 'h', testid: 't', variant: 'v' }, prefix: METRIC_PFX });
+  // 17 ms, the order of magnitude a healthy soak reports.
+  metrics.setGauge('producer.latency', 17, { partition: '0' });
+  metrics.setGauge('consumer.e2e_latency', 17, { partition: '0' });
+  metrics.setGauge('consumer.recovery_ms', 17);
+  metrics.setGauge('consumer.assignment_size', 2);
+  const gauges = /** @type {Record<string, Record<string, string>>} */ (metrics.rollover().gauges);
+  metrics.close();
+  for (const key of ['producer.latency{partition=0}', 'consumer.e2e_latency{partition=0}', 'consumer.recovery_ms']) {
+    assert.deepEqual([gauges[key].p50, gauges[key].p90, gauges[key].p99, gauges[key].p999], ['17', '17', '17', '17'], key);
+  }
+  assert.equal('p50' in gauges['consumer.assignment_size'], false);
+});
+
 // ---------------------------------------------------------------------------
 // Delivery accounting
 // ---------------------------------------------------------------------------
