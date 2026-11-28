@@ -156,6 +156,7 @@ const {
   OffsetAndMetadata,
   SubscriptionPattern,
 } = require('@confluentinc/kafka-javascript/consumer');
+const { settledAfterGc } = require('../../_internal');
 
 /** @typedef {import('@confluentinc/kafka-javascript/consumer').ConsumerConfigs} ConsumerConfigs */
 
@@ -829,9 +830,9 @@ test('a deserializer config function that throws fails the build with KafkaError
   assert.equal(closed, 0);
 });
 
-test('a consumer the core fails to build closes the deserializers the config functions made, and frees its parsed configuration', () => {
+test('a consumer the core fails to build closes the deserializers the config functions made, and frees its parsed configuration', async () => {
   const native = require('../../../dist/internal/native');
-  const before = native.configStats();
+  const before = await settledAfterGc(() => native.configStats());
   let closed = 0;
   const make = () => ({ deserialize: () => null, close: () => void closed++ });
   // The classic protocol: the core refuses the consumer once the functions ran.
@@ -930,7 +931,7 @@ test("create() awaits each deserializer config function in turn, the key's first
 test('create() rejects with "Failed to construct kafka consumer" for a function that rejects, closes what was made, and frees the parsed configuration', async () => {
   const native = require('../../../dist/internal/native');
   for (const rejected of [new Error('no schema'), null, undefined]) {
-    const before = native.configStats();
+    const before = await settledAfterGc(() => native.configStats());
     let closed = 0;
     await assert.rejects(
       KafkaConsumer.create({

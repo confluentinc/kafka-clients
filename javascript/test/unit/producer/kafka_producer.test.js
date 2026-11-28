@@ -34,7 +34,7 @@ const errors = require('@confluentinc/kafka-javascript/common/errors');
 const { RecordHeader } = require('@confluentinc/kafka-javascript/common/header');
 const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { KafkaProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/kafka-javascript/producer');
-const { createFuture } = require('../../_internal');
+const { createFuture, settledAfterGc } = require('../../_internal');
 // Every probe child runs with the allocator's poisoning (freed memory filled,
 // guard pages around large blocks), so a use after free or a double free in
 // the native layer, at a collection or a destroy, fails the probe.
@@ -3775,7 +3775,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test("send() resolves for an accepted record whose slot can't be made, its callback run once", async () => {
     const p = new KafkaProducer({ configs: UNREACHABLE });
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     native.faultNext('slot');

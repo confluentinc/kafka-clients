@@ -44,6 +44,7 @@ const { MockProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/
 // guard pages around large blocks), so a use after free or a double free in
 // the native layer, at a collection or a destroy, fails the probe.
 const { POISON } = require('../../memory/_probe');
+const { settledAfterGc } = require('../../_internal');
 
 /** @typedef {import('@confluentinc/kafka-javascript/common').KafkaFuture<unknown>} AnyFuture */
 /** @template T @typedef {import('@confluentinc/kafka-javascript/common/serialization').Serializer<T>} Serializer */
@@ -1571,7 +1572,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test("send() resolves for an accepted record whose slot can't be made, its future completed by the delivery", async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     native.faultNext('slot');
@@ -1657,7 +1658,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test("a delivery whose metadata can't be built still waits for its turn, then runs once with the failure", async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     /** @type {() => void} */
@@ -1749,7 +1750,7 @@ describe("a call whose answer the addon can't build", () => {
     const form = timeout === null ? 'an untimed' : 'a timed';
     test(`${form} wait that does not time out warns of a failure it can't build, and leaves the future's outcome`, async () => {
       const m = new MockProducer();
-      const base = nativeHeld();
+      const base = await settledAfterGc(nativeHeld);
       const future = await m.send({
         record: new ProducerRecord({ topic: 't', value: Buffer.from('v') }),
         // The delivery's own metadata is built: the wait's, next, is not.
@@ -1800,7 +1801,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test('a timed get() that times out rejects with the failure at its deadline, and leaves the future to the delivery', async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     const future = await m.send({
@@ -1825,7 +1826,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test("a timed get() that timed out warns of a failure it can't build once the delivery completed the future first", async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {Array<Promise<RecordMetadata>>} */
     const gets = [];
     const future = await m.send({

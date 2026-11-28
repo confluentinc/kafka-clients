@@ -156,6 +156,40 @@ function ffiId(cls) {
   return /** @type {{ _ffiId?: unknown }} */ (/** @type {unknown} */ (cls))._ffiId;
 }
 
+/**
+ * Collects the garbage until `read()` stops changing, and returns its value:
+ * a process-wide native count read as a test's base, once the objects earlier
+ * tests left (a closed producer and its slots, freed by its finalizer) are
+ * gone, so that a collection later in the test cannot lower the count below
+ * the base. A Node-API finalizer runs after the collection that found its
+ * object, and an object a finalized one held is found by a later collection,
+ * so each round collects, then turns the event loop ten times, until three
+ * rounds in a row read the same count. Without
+ * `--expose-gc`, `gc` is taken from a new context once V8's flag is set.
+ *
+ * @template T
+ * @param {() => T} read the count
+ * @returns {Promise<T>} the count once it is stable (at most 20 rounds)
+ */
+async function settledAfterGc(read) {
+  const gc = /** @type {() => void} */ (
+    typeof globalThis.gc === 'function'
+      ? globalThis.gc
+      : (require('node:v8').setFlagsFromString('--expose-gc'), require('node:vm').runInNewContext('gc'))
+  );
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  let previous = '';
+  let stable = 0;
+  for (let round = 0; round < 20 && stable < 3; round++) {
+    gc();
+    for (let i = 0; i < 10; i++) await turn();
+    const current = JSON.stringify(read());
+    stable = current === previous ? stable + 1 : 0;
+    previous = current;
+  }
+  return read();
+}
+
 module.exports = {
   createFuture,
   internalFuture,
@@ -164,4 +198,5 @@ module.exports = {
   createRecordMetadata,
   createConsumerGroupMetadata,
   ffiId,
+  settledAfterGc,
 };
