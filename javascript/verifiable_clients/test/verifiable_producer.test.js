@@ -639,27 +639,29 @@ function startScript(args) {
 }
 
 test('the script shuts down cleanly on SIGTERM', async () => {
-  // --throughput 0 parks the loop in throttle() once time has passed since
-  // the start (each send waits max.block.ms for metadata), until the shutdown
-  // hook wakes it.
+  // --throughput 0 parks the loop in throttle() after the second send, until
+  // the shutdown hook wakes it, as in Python's test. Not after the first: its
+  // start is the throttler's start, so shouldThrottle(0, ...) is false and the
+  // loop starts a second send, which waits max.block.ms for metadata; only
+  // then has time passed (shouldThrottle(1, ...)). Signalled after the second
+  // failed send, no send is in flight, so nothing prints between the hook's
+  // shutdown_complete and tool_data. The blocked-send case is the next test.
   const config = tmpFile('p.properties', 'max.block.ms=200\n');
   const script = startScript(['--topic', 't', '--bootstrap-server', 'localhost:1', '--throughput', '0', '--command-config', config]);
   try {
     assert.equal((await script.next()).name, 'startup_complete');
     assert.equal((await script.next()).name, 'producer_send_error');
+    assert.equal((await script.next()).name, 'producer_send_error');
     script.child.kill('SIGTERM');
     const { code, rest, stderr } = await script.end(60_000);
     assert.equal(code, 0, stderr);
-    const names = rest.map((line) => line.name);
-    assert.deepEqual(names.slice(-2), ['shutdown_complete', 'tool_data'], stderr);
-    // Every line before them is a send that failed, and each was counted.
-    const failed = 1 + names.filter((name) => name === 'producer_send_error').length;
-    assert.ok(
-      names.slice(0, -2).every((name) => name === 'producer_send_error'),
-      names.join(','),
+    assert.deepEqual(
+      rest.map((line) => line.name),
+      ['shutdown_complete', 'tool_data'],
+      stderr,
     );
-    const summary = rest[rest.length - 1];
-    assert.deepEqual([summary.sent, summary.acked, summary.target_throughput], [failed, 0, 0]);
+    const summary = rest[1];
+    assert.deepEqual([summary.sent, summary.acked, summary.target_throughput], [2, 0, 0]);
   } finally {
     script.child.kill('SIGKILL');
   }
