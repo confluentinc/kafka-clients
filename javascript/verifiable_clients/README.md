@@ -28,7 +28,7 @@ once the package is built (`make -C javascript build`).
 | `verifiable_producer.js` | `org.apache.kafka.tools.VerifiableProducer` | `python/verifiable_clients/verifiable_producer.py` |
 | `throughput_throttler.js` | `org.apache.kafka.server.util.ThroughputThrottler` | `python/verifiable_clients/throughput_throttler.py` |
 | `_common.js` | argument parser, properties reader, `printJson`, shutdown hook | `python/verifiable_clients/_common.py` |
-| `chaos_workload.js` | the chaos harness's `ChaosWorkloadService`, producer only | `python/grpc_chaos.py` |
+| `chaos_workload.js` | the chaos harness's `ChaosWorkloadService`, producer and consumer | `python/grpc_chaos.py` |
 | `soak/soakclient.js`, `soak/soak_metrics.js` | the producer half of the soak | `python/soak/soakclient.py`, `soak_metrics.py` |
 | `test/` | their tests (Jest, `make test-verifiable-clients`) | `python/verifiable_clients/test/`, `python/soak/test/` |
 
@@ -78,19 +78,26 @@ gRPC server (`javascript/grpc-server/`, image
 `confluent-kafka-rust/javascript-grpc-server`, which copies the module in).
 Its producer loop is the asyncio Python server's, step for step: it sends on
 the harness's schedule, awaiting each `send()` to its hand-over only, and
-reports every record from its delivery callback. The harness runs it as
+reports every record from its delivery callback. Its consumer loop is the
+asyncio Python server's too: it subscribes with a listener that reports each
+callback and commits, then reads the commit back, in `onPartitionsRevoked`;
+it reports every record it polls as `Consumed`, or `Corrupted` when it is not
+what a producer wrote, and commits after each non-empty poll, synchronously
+or with `commitAsync`, as the harness asks. The harness runs them as
 
     cargo xtask chaos --workload producer:javascript --workload consumer:rust --cycles 3
+    cargo xtask chaos --workload producer:rust --workload consumer:javascript --cycles 3
 
-(`Backend::Js` in `rust/tests/chaos/workload.rs`, over `BackendKind::Js`);
-`consumer:javascript` is rejected before a run starts. The server registers
-the service with
+(`Backend::Js` in `rust/tests/chaos/workload.rs`, over `BackendKind::Js`).
+`make chaos-javascript` and `make chaos-javascript-native`, from the
+repository root, run each pairing under two schedules, leader movement and an
+unclean broker roll. The server registers the service with
 
     const { ChaosWorkloadService } = require('../verifiable_clients/chaos_workload');
     const chaos = new ChaosWorkloadService({ errorToProto: kafkaErrorToProto });
     server.addService(pkg.ChaosWorkloadService.service, chaos.handlers());
 
-and calls `await chaos.stopAll()` at shutdown, before it closes its producers.
+and calls `await chaos.stopAll()` at shutdown, before it closes its clients.
 
 ## Soak
 

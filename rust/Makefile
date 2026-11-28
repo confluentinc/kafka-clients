@@ -356,12 +356,14 @@ test-integration-grpc-js-native:
 		cargo test --all-features --test integration -- __grpc_js \
 		$(JS_GRPC_SKIPS)
 
-# ── Chaos runs of the JavaScript producer ─────────────────────────────────
+# ── Chaos runs of the JavaScript producer and consumer ───────────────────
 #
-# `cargo xtask chaos` (tests/chaos/README.md) with the Node.js producer
-# (`producer:javascript`, served by javascript/grpc-server/grpc_server.js) and
-# the Rust consumer, on the harness's dedicated three-broker cluster, each run
-# ending in the conservation verdict. Two runs:
+# `cargo xtask chaos` (tests/chaos/README.md) on the harness's dedicated
+# three-broker cluster, each run ending in the conservation verdict: first
+# with the Node.js producer (`producer:javascript`, served by
+# javascript/grpc-server/grpc_server.js) and the Rust consumer, then with the
+# Rust producer and the Node.js consumer (`consumer:javascript`), each under
+# two schedules:
 #
 #   - leader movement without broker restarts: a preferred-leader change and a
 #     partition reassignment every cycle, at replication factor 2 so the
@@ -378,11 +380,15 @@ test-integration-grpc-js-native:
 # `verify` or of a pull request's CI; .semaphore/chaos-javascript.yml runs the
 # container form as a scheduled task (service.yml).
 CHAOS_JAVASCRIPT_WORKLOADS = --workload producer:javascript --workload consumer:rust --reports
+CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS = --workload producer:rust --workload consumer:javascript --reports
 
 chaos-javascript:
 	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --no-broker-roll --change-leader \
 		--reassign-partitions --replication-factor 2 --cycles 3
 	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --unclean --cycles 3
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS) --no-broker-roll --change-leader \
+		--reassign-partitions --replication-factor 2 --cycles 3
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS) --unclean --cycles 3
 
 # Performance integration tests. Separated from the functional suites because
 # they assert latency and throughput budgets: run concurrently with ~138

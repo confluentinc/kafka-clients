@@ -261,7 +261,7 @@ build-grpc-native-javascript: build-javascript
 test-integration-javascript-native: build-grpc-native-javascript
 	$(MAKE) -C rust test-integration-grpc-js-native
 
-# The chaos runs of the Node.js producer (rust/Makefile `chaos-javascript`):
+# The chaos runs of the Node.js producer and consumer (rust/Makefile `chaos-javascript`):
 # the container backend, and the same runs with the server as a host process.
 # Long and destructive to their own cluster, so not part of `verify`;
 # .semaphore/chaos-javascript.yml runs the first as a scheduled task.

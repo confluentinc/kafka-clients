@@ -15,23 +15,27 @@
 'use strict';
 
 // ChaosWorkloadService for the JavaScript gRPC server: runs a chaos-harness
-// producer workload (rust/tests/chaos/, `--workload producer:javascript`)
-// inside the server's process, against the @confluentinc/kafka-javascript
-// producer, and streams its events back to the harness. See
+// workload (rust/tests/chaos/, `--workload producer:javascript` or
+// `--workload consumer:javascript`) inside the server's process, against the
+// @confluentinc/kafka-javascript producer or consumer, and streams its events
+// back to the harness. See
 // rust/multilanguage-test-server/proto/chaos_service.proto for the contract.
 //
-// The loop is the JavaScript counterpart of the asyncio Python server's
-// (python/grpc_chaos.py `_run_producer_async`), itself the Rust harness's
-// in-process ProducerWorkload (rust/tests/chaos/workload.rs), step for step:
-// it sends on an absolute schedule, awaiting each send() only to its
+// The producer loop is the JavaScript counterpart of the asyncio Python
+// server's (python/grpc_chaos.py `_run_producer_async`), itself the Rust
+// harness's in-process ProducerWorkload (rust/tests/chaos/workload.rs), step
+// for step: it sends on an absolute schedule, awaiting each send() only to its
 // hand-over (Java's send() returning), never to its delivery, so the client
 // batches and pipelines as an application's would, and reports each record's
 // outcome from its delivery callback; at StopWorkload it reports its stats,
 // closes the producer (every record settles first) and finishes.
 //
-// RunConsumer is not implemented: the binding has no consumer yet, so grpc-js
-// answers it UNIMPLEMENTED, and the harness rejects `consumer:javascript`
-// before it starts a run.
+// The consumer loop is python/grpc_chaos.py's `_run_consumer_async`, step for
+// step: it subscribes with a listener that reports each callback and, in
+// onPartitionsRevoked, commits (then reads the commit back); it polls, reports
+// each record as Consumed or Corrupted, and commits after each non-empty poll
+// as the harness asks; at StopWorkload it commits a last time, reads that
+// back, reports ConsumerClosing, closes the consumer and finishes.
 //
 // Every event is queued from the callback or loop step that observed it, and
 // MarkWorkload queues its marker on the same FIFO, so the harness can tell
@@ -50,6 +54,7 @@
 
 const grpc = require('@grpc/grpc-js');
 
+const { KafkaConsumer } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
 
 // Upper bound on events per stream message. The server flushes whatever it has
@@ -293,6 +298,245 @@ async function runProducer(request, emit, stop, errorToProto) {
   emit(finished());
 }
 
+// ---------------------------------------------------------------------------
+// The consumer workload
+// ---------------------------------------------------------------------------
+
+// Pause after a failed poll before polling again, so a persistent error does
+// not spin at full CPU (rust/tests/chaos/workload.rs POLL_ERROR_BACKOFF).
+const POLL_ERROR_BACKOFF_MS = 100;
+
+/** chaos_service.proto's CommitMode, RebalanceKind and ConsumerOp. */
+const COMMIT_MODE_SYNC = 0;
+const REBALANCE_KIND = { assigned: 0, revoked: 1, lost: 2 };
+const CONSUMER_OP_POLL = 0;
+const CONSUMER_OP_COMMIT = 1;
+const CONSUMER_OP_REVOKE_COMMIT = 2;
+const CONSUMER_OP_READ_COMMITTED = 3;
+const CONSUMER_OP_CLOSE = 4;
+
+/**
+ * The record's index if it is what a producer wrote: an 8-byte big-endian
+ * index key and that index's `valueOf` at `msgSize`. Otherwise throws a
+ * plain Error saying what is wrong. Mirrors the Rust harness's `check_record`
+ * (rust/tests/chaos/workload.rs), messages included, as python/grpc_chaos.py's
+ * `_check_record` does.
+ *
+ * @param {Buffer | null} key the record's key
+ * @param {Buffer | null} value the record's value
+ * @param {number} msgSize the producers' message size
+ * @returns {bigint} the index
+ */
+function checkRecord(key, value, msgSize) {
+  if (key === null) throw new Error('key is missing (expected the 8-byte index)');
+  if (key.length !== 8) throw new Error(`key is ${key.length} byte(s), expected the 8-byte index`);
+  const index = key.readBigUInt64BE(0);
+  if (value === null) {
+    if (msgSize === 0) return index;
+    throw new Error(`value is missing (expected ${msgSize} byte(s) encoding index ${index})`);
+  }
+  if (!value.equals(valueOf(index, msgSize))) {
+    throw new Error(`value of ${value.length} byte(s) does not match the producer's encoding of index ${index} (${msgSize} byte(s))`);
+  }
+  return index;
+}
+
+/**
+ * One event per record of a poll's batch: Consumed when it is what a producer
+ * wrote, Corrupted otherwise (see `checkRecord`). The consumer has no
+ * deserializers, so its keys and values are Buffers or null.
+ */
+function consumedEvents(records, msgSize) {
+  const events = [];
+  for (const r of records) {
+    let index;
+    try {
+      index = checkRecord(r.key, r.value, msgSize);
+    } catch (error) {
+      events.push({ corrupted: { topic: r.topic, partition: r.partition, offset: r.offset.toString(), detail: error.message } });
+      continue;
+    }
+    events.push({ consumed: { index: index.toString(), topic: r.topic, partition: r.partition, offset: r.offset.toString() } });
+  }
+  return events;
+}
+
+/**
+ * A Rebalance event, the partitions sorted, stamped with the wall-clock time
+ * the callback started (python/grpc_chaos.py `_rebalance`).
+ */
+function rebalance(kind, partitions) {
+  const observedAt = BigInt(Date.now()) * 1_000_000n;
+  const refs = [...partitions]
+    .map((tp) => ({ topic: tp.topic, partition: tp.partition }))
+    .sort((a, b) => (a.topic === b.topic ? a.partition - b.partition : a.topic < b.topic ? -1 : 1));
+  return { rebalance: { kind: REBALANCE_KIND[kind], partitions: refs, observed_at_unix_nanos: observedAt.toString() } };
+}
+
+/**
+ * One Committed per partition committed() reports an offset for; a partition
+ * with no committed offset maps to null and has no event, as the Rust
+ * workload's map leaves it out (python/grpc_chaos.py `_committed_events`).
+ */
+function committedEvents(offsets) {
+  const events = [];
+  for (const [tp, oam] of offsets.entries()) {
+    if (oam !== null) events.push({ committed: { topic: tp.topic, partition: tp.partition, offset: oam.offset.toString() } });
+  }
+  return events;
+}
+
+/**
+ * The rebalance listener of the chaos consumer (rust/tests/chaos/workload.rs
+ * ChaosRebalanceListener, python/grpc_chaos.py `_AsyncChaosRebalanceListener`).
+ *
+ * It reports each callback, and in onPartitionsRevoked commits through its
+ * consumer, which the client routes to the core's ConsumerHandle while the
+ * listener runs, then reads the commit back, unless the consumer is closing:
+ * once closing, the client only drains commits, so an offset fetch queued from
+ * this callback would wait out the API timeout, and the workload's own
+ * read-back after its final commit already covers that state.
+ * onPartitionsLost is its own method, not Java's default of revoking, so a
+ * fenced member's callback is reported as lost.
+ */
+class ChaosRebalanceListener {
+  constructor(emit, consumer, checkCommits, errorToProto) {
+    this.emit = emit;
+    this.consumer = consumer;
+    this.checkCommits = checkCommits;
+    this.errorToProto = errorToProto;
+    this.closing = false;
+  }
+
+  onPartitionsAssigned({ partitions }) {
+    this.emit(rebalance('assigned', partitions));
+  }
+
+  async onPartitionsRevoked({ partitions }) {
+    this.emit(rebalance('revoked', partitions));
+    try {
+      await this.consumer.commitSync();
+    } catch (error) {
+      this.emit(consumerError(CONSUMER_OP_REVOKE_COMMIT, error, this.errorToProto));
+      return;
+    }
+    if (this.checkCommits && !this.closing) {
+      try {
+        for (const event of committedEvents(await this.consumer.committed({ partitions }))) this.emit(event);
+      } catch (error) {
+        this.emit(consumerError(CONSUMER_OP_READ_COMMITTED, error, this.errorToProto));
+      }
+    }
+  }
+
+  onPartitionsLost({ partitions }) {
+    this.emit(rebalance('lost', partitions));
+  }
+}
+
+function consumerError(op, error, errorToProto) {
+  return { consumer_error: { op, error: errorToProto(error) } };
+}
+
+/**
+ * The consumer workload: subscribes, polls and commits until stopped, then
+ * commits a last time, closes the consumer and finishes. Emits `Failed` if
+ * the consumer cannot be built or subscribed.
+ */
+async function runConsumer(request, emit, stop, errorToProto) {
+  let consumer;
+  try {
+    // Forwarded verbatim; no deserializers, so keys and values are Buffers.
+    consumer = new KafkaConsumer({ configs: { ...(request.config || {}) } });
+  } catch (error) {
+    log(`consumer ${request.workload_id}: construction failed: ${error && error.stack}`);
+    emit({ failed: { error: errorToProto(error) } });
+    return;
+  }
+
+  // Whether to read committed offsets back after the revoke-time and final
+  // commits (both synchronous, so in either commit mode); the periodic
+  // poll-loop read-back also needs COMMIT_MODE_SYNC, as an async commit may
+  // not have reached the broker yet.
+  const checkCommits = Number(request.commit_check_interval_ms || 0) > 0;
+  const listener = new ChaosRebalanceListener(emit, consumer, checkCommits, errorToProto);
+  try {
+    await consumer.subscribe({ topics: [...(request.topics || [])], callback: listener });
+  } catch (error) {
+    await consumer.close();
+    emit({ failed: { error: errorToProto(error) } });
+    return;
+  }
+
+  const pollTimeout = Number(request.poll_timeout_ms || 0);
+  const checkInterval = Number(request.commit_check_interval_ms || 0);
+  const syncCommit = (request.commit_mode || COMMIT_MODE_SYNC) === COMMIT_MODE_SYNC;
+  const msgSize = Number(request.msg_size || 0);
+  // It runs inside a later awaited poll, commitSync or close.
+  const onCommit = ({ exception }) => {
+    if (exception !== null) emit(consumerError(CONSUMER_OP_COMMIT, exception, errorToProto));
+  };
+  let lastCheck = performance.now();
+
+  const readBack = async () => {
+    try {
+      for (const event of committedEvents(await consumer.committed({ partitions: consumer.assignment() }))) emit(event);
+    } catch (error) {
+      emit(consumerError(CONSUMER_OP_READ_COMMITTED, error, errorToProto));
+    }
+  };
+
+  while (!stop.stopped) {
+    let records;
+    try {
+      records = await consumer.poll({ timeout: pollTimeout });
+    } catch (error) {
+      emit(consumerError(CONSUMER_OP_POLL, error, errorToProto));
+      await sleep(POLL_ERROR_BACKOFF_MS, stop);
+      continue;
+    }
+    if (records.isEmpty()) continue;
+    for (const event of consumedEvents(records, msgSize)) emit(event);
+    try {
+      if (syncCommit) {
+        await consumer.commitSync();
+      } else {
+        // Java's commitAsync: resolves once the core has taken the commit;
+        // its failure arrives through onCommit, inside a later awaited poll,
+        // commitSync or close.
+        await consumer.commitAsync({ callback: onCommit });
+      }
+    } catch (error) {
+      emit(consumerError(CONSUMER_OP_COMMIT, error, errorToProto));
+      continue;
+    }
+    if (syncCommit && checkCommits && performance.now() - lastCheck >= checkInterval) {
+      lastCheck = performance.now();
+      await readBack();
+    }
+  }
+
+  let committed = true;
+  try {
+    await consumer.commitSync();
+  } catch (error) {
+    committed = false;
+    emit(consumerError(CONSUMER_OP_COMMIT, error, errorToProto));
+  }
+  if (committed && checkCommits) await readBack();
+  listener.closing = true;
+  emit({ consumer_closing: {} });
+  try {
+    // The close-time onPartitionsRevoked still commits through the consumer.
+    await consumer.close();
+  } catch (error) {
+    // The consumer's error, not the workload's: it drained and is closed.
+    emit(consumerError(CONSUMER_OP_CLOSE, error, errorToProto));
+  }
+  emit({ consumer_closed: {} });
+  emit(finished());
+}
+
 /**
  * The events of one workload's stream, in the order they were queued, written
  * in batches of at most MAX_BATCH, with the stream's flow control respected:
@@ -368,8 +612,8 @@ function stopSignal() {
 }
 
 /**
- * ChaosWorkloadService over the producer: each workload is a loop on the
- * server's event loop.
+ * ChaosWorkloadService over the producer and the consumer: each workload is a
+ * loop on the server's event loop.
  */
 class ChaosWorkloadService {
   // workload_id -> { stop, emit, done }
@@ -387,10 +631,11 @@ class ChaosWorkloadService {
     this.#errorToProto = errorToProto;
   }
 
-  /** The handlers, by RPC name, for grpc-js's addService (no RunConsumer). */
+  /** The handlers, by RPC name, for grpc-js's addService. */
   handlers() {
     return {
-      RunProducer: (call) => this.#runProducer(call),
+      RunProducer: (call) => this.#run(call, runProducer),
+      RunConsumer: (call) => this.#run(call, runConsumer),
       StopWorkload: (call, callback) => {
         this.#stop(call.request.workload_id);
         callback(null, {});
@@ -421,7 +666,7 @@ class ChaosWorkloadService {
     return true;
   }
 
-  #runProducer(call) {
+  #run(call, loop) {
     const request = call.request;
     const workloadId = request.workload_id;
     const stream = new EventStream(call);
@@ -453,12 +698,12 @@ class ChaosWorkloadService {
     // them (chaos_service.proto, lifecycle step 1).
     call.sendMetadata(new grpc.Metadata());
     // The harness going away stops the workload, which still drains and
-    // closes its producer.
+    // closes its client.
     call.on('cancelled', () => {
       stream.abandon();
       stop.set();
     });
-    workload.done = runProducer(request, emit, stop, this.#errorToProto)
+    workload.done = loop(request, emit, stop, this.#errorToProto)
       .catch((error) => {
         // Never leave the stream open.
         log(`workload ${workloadId} died: ${error && error.stack}`);
@@ -470,4 +715,15 @@ class ChaosWorkloadService {
   }
 }
 
-module.exports = { ChaosWorkloadService, keyOf, valueOf, RecordOutcomes, EventStream, runProducer };
+module.exports = {
+  ChaosRebalanceListener,
+  ChaosWorkloadService,
+  EventStream,
+  RecordOutcomes,
+  checkRecord,
+  consumedEvents,
+  keyOf,
+  runConsumer,
+  runProducer,
+  valueOf,
+};
