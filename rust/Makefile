@@ -199,7 +199,7 @@ test-all-features-sasl-ssl:
 #
 # The `multilanguage_test!` / `multilanguage_consumer_test!` macros expand each
 # case into one test per backend, named `<case>__rust`, `<case>__grpc_python`,
-# `<case>__grpc_python_async`, `<case>__grpc_c` and (producer only)
+# `<case>__grpc_python_async`, `<case>__grpc_c` and (producer and consumer only)
 # `<case>__grpc_js`. So a backend is selectable
 # with a plain libtest name filter -- no cargo feature or env var needed.
 #

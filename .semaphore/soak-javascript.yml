@@ -1,15 +1,16 @@
 version: v1.0
-name: Soak of the JavaScript producer
+name: Soak of the JavaScript producer and consumer
 
 # Run as a Semaphore Task (the `soak-javascript` task in service.yml), weekly or
-# by hand. `make -C javascript soak` runs the Node.js producer's soak client
-# (javascript/verifiable_clients/soak/soakclient.js) for SOAK_HOURS hours
-# against a scratch broker and judges its steady state
-# (verifiable_clients/soak/soak_check.js): after the warm-up, the RSS, the
-# JavaScript heap and the external memory may not keep growing, the open file
-# descriptors and the threads stay flat, and every record's delivery callback
-# ran exactly once. A failed verdict fails the job; the report and the client's
-# metrics are pushed as the job's artifacts.
+# by hand. `make -C javascript soak` runs the Node.js soak client
+# (javascript/verifiable_clients/soak/soakclient.js), its producer and its
+# consumer on the same topic, for SOAK_HOURS hours against a scratch broker and
+# judges its steady state (verifiable_clients/soak/soak_check.js): after the
+# warm-up, the RSS, the JavaScript heap and the external memory may not keep
+# growing, the open file descriptors and the threads stay flat, every record's
+# delivery callback ran exactly once, and the consumer missed no record. A
+# failed verdict fails the job; the report and the client's metrics are pushed
+# as the job's artifacts.
 #
 # This pipeline is not part of semaphore.yml, so none of its jobs is listed in
 # REQUIRED_CI_JOBS (create-release-tag.yml): a release does not wait for it.
