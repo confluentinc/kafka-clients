@@ -352,7 +352,7 @@ class SoakClient {
     this.logger.info(`consumer: using group.id ${cconf['group.id']}`);
     try {
       // No deserializers: a record's value is a Buffer over the fetched bytes,
-      // which SoakRecord.deserialize reads without a copy of its own.
+      // which SoakRecord.deserialize copies to parse, as Python's parse does.
       this.consumer = createConsumer(cconf);
     } catch (error) {
       // Built after the producer, which must not be left open.
