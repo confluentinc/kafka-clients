@@ -18,7 +18,7 @@ limitations under the License.
 
 The tools here run the JavaScript binding's producer and consumer: the
 verifiable producer and consumer for Kafka's system tests, the producer and
-consumer workloads of the chaos harness, and a producer soak. Each runs over
+consumer workloads of the chaos harness, and a soak. Each runs over
 the public API (`@confluentinc/kafka-javascript/producer`,
 `@confluentinc/kafka-javascript/consumer`), which the files import by the
 package's own name (Node's self-reference), so they run from this checkout
@@ -31,7 +31,7 @@ once the package is built (`make -C javascript build`).
 | `throughput_throttler.js` | `org.apache.kafka.server.util.ThroughputThrottler` | `python/verifiable_clients/throughput_throttler.py` |
 | `_common.js` | argument parser, properties reader, `printJson`, shutdown hook | `python/verifiable_clients/_common.py` |
 | `chaos_workload.js` | the chaos harness's `ChaosWorkloadService`, producer and consumer | `python/grpc_chaos.py` |
-| `soak/soakclient.js`, `soak/soak_metrics.js` | the producer half of the soak | `python/soak/soakclient.py`, `soak_metrics.py` |
+| `soak/soakclient.js`, `soak/soak_metrics.js` | the soak, its producer and consumer | `python/soak/soakclient.py`, `soak_metrics.py` |
 | `test/` | their tests (Jest, `make test-verifiable-clients`) | `python/verifiable_clients/test/`, `python/soak/test/` |
 
 ## Verifiable producer
@@ -140,25 +140,38 @@ and calls `await chaos.stopAll()` at shutdown, before it closes its clients.
 
 ## Soak
 
-`soak/soakclient.js` is the producer half of the Python soak, run the same way
-and with the same flags, configuration file and JSONL metrics schema (prefix
+`soak/soakclient.js` is the Python soak, run the same way and with the same
+flags, configuration file and JSONL metrics schema (prefix
 `kafka.client.soak.rust_javascript.`):
 
     node soak/soakclient.js -i soak1 -t my-soak-topic -r 80 -f ccloud.config \
         --variant 848-normal --payload-size 50
 
-With no consumer, it judges what a producer can: every record's delivery
-callback runs exactly once (a missing or a second report fails the run), and
-`close()` succeeds. A partition's delivered offsets that go backwards are
-counted (`producer.offset_regression`) but do not fail it, since a retry
-without idempotence may reorder batches. The records carry the Python soak's
-`SoakRecord` payload, so a Python or .NET soak consumer on the same topic does
-the end-to-end loss accounting. Its exit codes are the Python soak's (0 PASS,
-1 a delivery-report failure, 2 a configuration the client rejects, 4 a
-shutdown that wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s
-restart policy applies to it.
+Its producer and its consumer run side by side on the same topic. The
+configuration file routes a `producer.` or `consumer.` key to that client,
+prefix stripped, and an unprefixed key that only one client takes to that
+client alone, as the Python soak routes them; the consumer's
+`group.protocol` is `consumer` unless the file names one (the Python soak
+takes it from its configuration file alone). As the Python soak's, the
+consumer judges loss: each record's offset against its partition's high-water
+mark counts duplicates (reported) and missed records (a failure), and each
+record's `SoakRecord` payload gives its end-to-end latency
+(`consumer.e2e_latency`, per partition, in the latency buckets). It registers
+no rebalance listener, as the Python soak does not, and counts a rebalance
+when `assignment()` changes; it commits every `--commit-interval` seconds,
+classifies its errors (coordinator moves, disconnects), and gives up after
+`--max-poll-failures` consecutive failed polls (fewer when they are not
+retriable). The producer also judges what a producer alone can: every record's
+delivery callback runs exactly once (a missing or a second report fails the
+run), and `close()` succeeds. A partition's delivered offsets that go
+backwards are counted (`producer.offset_regression`) but do not fail it, since
+a retry without idempotence may reorder batches. Its exit codes are the
+Python soak's (0 PASS, 1 a missed record or a delivery-report failure, 2 a
+configuration the client rejects, 4 a consumer that gave up or a shutdown that
+wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s restart policy
+applies to it.
 
-Not ported from the Python soak: the consumer and its accounting, topic
+Not ported from the Python soak: topic
 creation (the binding has no admin client), the OpenTelemetry pipeline (the
 package has no OpenTelemetry dependency; the JSONL file is written always),
 and the EC2, bootstrap, build and supervisor scripts.

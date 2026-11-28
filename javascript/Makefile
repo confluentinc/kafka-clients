@@ -343,11 +343,12 @@ test-stress: build
 	  exit $$status; \
 	fi
 
-# The producer soak (verifiable_clients/soak/soak_check.js; JS conventions,
-# Tests, Q68): soakclient.js for SOAK_HOURS hours, judged on its steady state
-# after the warm-up: the RSS, the heap and the external memory may not keep
-# growing, the open file descriptors and threads stay flat, and every delivery
-# callback runs once. Against KAFKA_BOOTSTRAP_SERVERS when set, otherwise
+# The soak (verifiable_clients/soak/soak_check.js; JS conventions, Tests,
+# Q68): soakclient.js, its producer and its consumer, for SOAK_HOURS hours,
+# judged on its steady state after the warm-up: the RSS, the heap and the
+# external memory may not keep growing, the open file descriptors and threads
+# stay flat, every delivery callback runs once, and the consumer misses no
+# record. Against KAFKA_BOOTSTRAP_SERVERS when set, otherwise
 # against a scratch broker started and removed as for test-integration. Its
 # report and the client's metrics go to SOAK_OUT. By hand, or weekly
 # (.semaphore/soak-javascript.yml); never part of `test`. SOAK_ARGS goes to
