@@ -28,7 +28,7 @@
 #       the release: pypi/release/wheels, with `<sha256>  <wheel>` for each in
 #       pypi/release/SHA256SUMS. It loads no token and reads no index.
 #         - the build is of a Python release tag that still points at the
-#           commit the build checked out, and that commit is part of master;
+#           commit the build checked out;
 #         - the tag matches [project] version in python/pyproject.toml at that
 #           commit, and [project] name is ${PYPI_PACKAGE};
 #         - the wheels the wheel blocks recorded are exactly the wheels the
@@ -39,8 +39,8 @@
 #       Refuses unless all of the following hold, then copies the wheels to
 #       upload into /tmp/pypi-publish/upload and writes `<sha256>  <wheel>` for
 #       each to /tmp/pypi-publish/upload.sha256. It loads no token.
-#         - the tag still points at the commit the build checked out, and that
-#           commit is part of master (checked again, right before the upload);
+#         - the tag still points at the commit the build checked out (checked
+#           again, right before the upload);
 #         - the version is not yet on the index. The only exception is
 #           completing an interrupted publish of the same version from this
 #           workflow (see `upload`);
@@ -112,7 +112,7 @@ for file in page["files"]:
 release_version() {
     local release_tag_pattern='^python/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)((a|b|rc)(0|[1-9][0-9]*))?(\.dev(0|[1-9][0-9]*))?$'
     if [ "${SEMAPHORE_GIT_REF_TYPE:-}" != "tag" ]; then
-        refuse "only a release tag build can publish (ref type '${SEMAPHORE_GIT_REF_TYPE:-}'); push a tag python/v<version> for the master commit to release"
+        refuse "only a release tag build can publish (ref type '${SEMAPHORE_GIT_REF_TYPE:-}'); push a tag python/v<version> for the commit to release"
     fi
     if ! [[ "${SEMAPHORE_GIT_TAG_NAME:-}" =~ ${release_tag_pattern} ]]; then
         refuse "'${SEMAPHORE_GIT_TAG_NAME:-}' is not a Python release tag (python/v<major>.<minor>.<patch>, optionally followed by aN, bN or rcN, then optionally by .devN)"
@@ -152,7 +152,7 @@ new_work() {
 }
 
 # Because a version on PyPI can never be replaced, the tag must still point at
-# the commit this build tested, and that commit must be part of master.
+# the commit this build tested. The commit may be on any branch.
 # Checking immediately before the upload also catches a tag that was moved or
 # deleted while CI ran. `git ls-remote` reports a lightweight tag as the commit
 # itself, and an annotated tag as the tag object followed by `<tag>^{}`, the
@@ -169,10 +169,6 @@ check_tag() {
     if [ "${tag_sha}" != "${head_sha}" ]; then
         refuse "tag ${SEMAPHORE_GIT_TAG_NAME} now points at ${tag_sha}, not at ${head_sha}, which this build tested; the build of the moved tag publishes instead"
     fi
-    git fetch --quiet --no-tags origin master \
-        || refuse "could not fetch origin/master to confirm that ${SEMAPHORE_GIT_TAG_NAME} is on master"
-    git merge-base --is-ancestor "${head_sha}" FETCH_HEAD \
-        || refuse "${SEMAPHORE_GIT_TAG_NAME} (${head_sha}) is not on master; tag a master commit"
 }
 
 package() {
