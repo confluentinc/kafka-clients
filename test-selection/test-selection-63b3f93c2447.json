@@ -1,0 +1,28 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M .semaphore/ci-result.ps1",
+    "M .semaphore/ci-result.sh",
+    "M .semaphore/create-release-tag.yml",
+    "M .semaphore/job-start.sh",
+    "M .semaphore/publish-wheels.sh",
+    "M .semaphore/release-nupkg.sh",
+    "M .semaphore/release.yml",
+    "M .semaphore/semaphore.yml",
+    "M .semaphore/verify-dotnet-windows.ps1",
+    "M service.yml"
+  ],
+  "created": 1795937145,
+  "head": "63b3f93c2447cb3c8bb7a819d65ad38499eee0c7",
+  "merge_base": "a0a219d990e8f19209803f88efbe89f33c5506b6",
+  "reasons": {
+    "rust.xtask": "test_publish_pipeline_strips_the_same_lines reads .semaphore/release.yml, which this change modifies, to check that its sed commands match strip_ffi_macros."
+  },
+  "rust": {
+    "xtask": [
+      "test_publish_pipeline_strips_the_same_lines"
+    ]
+  },
+  "tree": "391084b08e32cc10cbb103018e216e9dd9857e80",
+  "version": 2
+}
