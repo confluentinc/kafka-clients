@@ -26,7 +26,7 @@
 #       nuget/release/SHA256SUMS. It loads no key, and reads nuget.org only to list the versions
 #       of the package.
 #         - the build is of a .NET release tag that still points at the commit the build
-#           checked out, and that commit is part of master;
+#           checked out;
 #         - the tag matches <Version> in dotnet/Directory.Build.props at that commit, which is
 #           4.0.0 or higher, and the library's <PackageId> is ${NUGET_PACKAGE};
 #         - nuget.org does not have that version yet, which it would refuse to take again;
@@ -62,7 +62,7 @@ sha256_of() {
 release_version() {
     local release_tag_pattern='^dotnet/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((alpha|beta|rc)\.(0|[1-9][0-9]*)(\.dev\.(0|[1-9][0-9]*))?|dev\.(0|[1-9][0-9]*)))?$'
     if [ "${SEMAPHORE_GIT_REF_TYPE:-}" != "tag" ]; then
-        refuse "only a release tag build records a release (ref type '${SEMAPHORE_GIT_REF_TYPE:-}'); push a tag dotnet/v<version> for the master commit to release"
+        refuse "only a release tag build records a release (ref type '${SEMAPHORE_GIT_REF_TYPE:-}'); push a tag dotnet/v<version> for the commit to release"
     fi
     if ! [[ "${SEMAPHORE_GIT_TAG_NAME:-}" =~ ${release_tag_pattern} ]]; then
         refuse "'${SEMAPHORE_GIT_TAG_NAME:-}' is not a .NET release tag (dotnet/v<major>.<minor>.<patch>, optionally followed by -alpha.N, -beta.N, -dev.N or -rc.N, an -alpha.N, -beta.N or -rc.N then optionally by .dev.M)"
@@ -81,7 +81,7 @@ release_version() {
 }
 
 # Because a version on nuget.org can never be replaced, the tag must still point at the commit
-# this build tested, and that commit must be part of master. `git ls-remote` reports a
+# this build tested. The commit may be on any branch. `git ls-remote` reports a
 # lightweight tag as the commit itself, and an annotated tag as the tag object followed by
 # `<tag>^{}`, the commit it references. Its patterns also match the end of longer ref names
 # (refs/tags/x/refs/tags/<tag>), so only the lines of exactly this tag count.
@@ -98,10 +98,6 @@ check_tag() {
     if [ "${tag_sha}" != "${head_sha}" ]; then
         refuse "tag ${SEMAPHORE_GIT_TAG_NAME} now points at ${tag_sha}, not at ${head_sha}, which this build tested; the build of the moved tag records the release instead"
     fi
-    git fetch --quiet --no-tags origin master \
-        || refuse "could not fetch origin/master to confirm that ${SEMAPHORE_GIT_TAG_NAME} is on master"
-    git merge-base --is-ancestor "${head_sha}" FETCH_HEAD \
-        || refuse "${SEMAPHORE_GIT_TAG_NAME} (${head_sha}) is not on master; tag a master commit"
 }
 
 release_version
