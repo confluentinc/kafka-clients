@@ -61,8 +61,8 @@ global_job_config:
   # path, and LC_ALL=C ensures that Linux and macOS (BSD tr) map multibyte
   # characters such as the em dash identically; create-release-tag.yml applies
   # the same mapping. A failed upload here produces only a warning: if the
-  # final result cannot be recorded, the job stays `running` (on a master or
-  # release branch build job-start.sh guarantees that it was recorded), and
+  # final result cannot be recorded, the job stays `running` (on a branch
+  # build job-start.sh guarantees that it was recorded), and
   # create-release-tag.yml refuses to tag the commit. On Windows these bash
   # commands fail in PowerShell, which does not change the job's result; the
   # Windows blocks record theirs in their own epilogue (.semaphore/ci-result.ps1),
@@ -218,8 +218,6 @@ blocks:
     # before the token is loaded, unless all of the following hold:
     #   - the build is of a release tag that still points at the commit the
     #     build checked out;
-    #   - the tagged commit is part of master, or of the release branch
-    #     <major>.<minor>.x of its version (rust/v1.0.1 on 1.0.x);
     #   - the tag matches [package] version in rust/Cargo.toml at that commit;
     #   - the version is not yet on crates.io and is higher than every
     #     published version. The only exception is completing an interrupted
@@ -296,12 +294,8 @@ blocks:
             fi
             export CRATE_VERSION="${SEMAPHORE_GIT_TAG_NAME#rust/v}"
           # Because a crates.io version can never be replaced, the tag must
-          # still point at the commit this build tested, and that commit must be
-          # part of master or of the release branch of its version,
-          # <major>.<minor>.x, where fixes are backported for patch and
-          # pre-release versions of an earlier line. A branch that does not
-          # exist is not an error: the commit must then be on master. Checking
-          # immediately before the upload also catches
+          # still point at the commit this build tested. The commit may be on
+          # any branch. Checking immediately before the upload also catches
           # a tag that was moved or deleted while CI ran. `git ls-remote`
           # reports a lightweight tag as the commit itself, and an annotated tag
           # as the tag object followed by `<tag>^{}`, the commit it references.
@@ -318,22 +312,6 @@ blocks:
             if [ "${tag_sha}" != "${head_sha}" ]; then
               refuse "tag ${SEMAPHORE_GIT_TAG_NAME} now points at ${tag_sha}, not at ${head_sha}, which this build tested; the build of the moved tag publishes instead"
             fi
-            release_branch="$(printf '%s' "${CRATE_VERSION}" | cut -d. -f1-2).x"
-            on_branch=""
-            for branch in master "${release_branch}"; do
-              remote_branch=$(git ls-remote --heads origin "refs/heads/${branch}") \
-                || refuse "could not read branch ${branch} from origin"
-              [ -n "${remote_branch}" ] || continue
-              git fetch --quiet --no-tags origin "refs/heads/${branch}" \
-                || refuse "could not fetch origin/${branch} to confirm that ${SEMAPHORE_GIT_TAG_NAME} is on it"
-              if git merge-base --is-ancestor "${head_sha}" FETCH_HEAD; then
-                on_branch=${branch}
-                break
-              fi
-            done
-            [ -n "${on_branch}" ] \
-              || refuse "${SEMAPHORE_GIT_TAG_NAME} (${head_sha}) is neither on master nor on ${release_branch}; tag a commit of one of them"
-            echo "${SEMAPHORE_GIT_TAG_NAME} (${head_sha}) is on ${on_branch}"
           # The tag must match [package] version in rust/Cargo.toml at the
           # tagged commit. /usr/bin/python3 is the image's system Python (3.12
           # on Ubuntu 24.04), which provides tomllib.
