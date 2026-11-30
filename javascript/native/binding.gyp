@@ -45,13 +45,17 @@
       "sources": [
         "addon.c",
         "callback_queue.c",
+        "config.c",
+        "consumer.c",
         "error.c",
         "error_payload.c",
         "headers.c",
         "metrics.c",
+        "mock_values.c",
         "producer.c",
         "record.c",
-        "record_spy.c"
+        "record_spy.c",
+        "values.c"
       ],
       "include_dirs": [
         "<(ck_include_dir)",

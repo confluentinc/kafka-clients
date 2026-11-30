@@ -58,10 +58,52 @@ missing clients.producer.MockProducer#transactionInitialized
 missing clients.producer.MockProducer#uncommittedOffsets
 missing clients.producer.MockProducer#uncommittedRecords
 missing clients.producer.MockProducer#unregisterMetricFromSubscription
-# Serializer: the JS conventions (Serialization) give a serde no
-# configure(): a serializer is given only as a constructor argument, for
+# Serializer and Deserializer: the JS conventions (Serialization) give a
+# serde no configure(): a serde is given only as a constructor argument, for
 # which Java does not call it either.
 missing common.serialization.Serializer#configure
+missing common.serialization.Deserializer#configure
+# The String and UUID serdes: UTF-8 only, with no configure(), which reads
+# Java's charset keys (javascript/CLAUDE.md, JavaScript Binding Conventions,
+# Serialization).
+missing common.serialization.StringSerializer#configure
+missing common.serialization.StringDeserializer#configure
+missing common.serialization.UUIDSerializer#configure
+missing common.serialization.UUIDDeserializer#configure
+# ConsumerRecords: the JS conventions (Scope, and Class family's table of JDK
+# interfaces) translate Java's Iterable iterator() as [Symbol.iterator](),
+# which this rule doesn't count as iterator().
+missing clients.consumer.ConsumerRecords#iterator
+# Consumer and KafkaConsumer: clientInstanceId and the metric-subscription
+# calls have no FFI entry point (the consumer package's documentation).
+missing clients.consumer.Consumer#clientInstanceId
+missing clients.consumer.Consumer#registerMetricForSubscription
+missing clients.consumer.Consumer#unregisterMetricFromSubscription
+missing clients.consumer.KafkaConsumer#clientInstanceId
+missing clients.consumer.KafkaConsumer#registerMetricForSubscription
+missing clients.consumer.KafkaConsumer#unregisterMetricFromSubscription
+# Consumer and KafkaConsumer: enforceRebalance, both forms, dropped by the
+# user on 2026-11-26, as Python drops it: under KIP-848, the only protocol
+# here, Java's consumer only logs it as unsupported. Kept for good.
+missing clients.consumer.Consumer#enforceRebalance
+missing clients.consumer.KafkaConsumer#enforceRebalance
+# MockConsumer: clientInstanceId, setClientInstanceId, the telemetry and
+# metric-subscription calls and schedulePollTask have no FFI entry point (the
+# consumer package's documentation).
+missing clients.consumer.MockConsumer#addedMetrics
+missing clients.consumer.MockConsumer#clientInstanceId
+missing clients.consumer.MockConsumer#disableTelemetry
+missing clients.consumer.MockConsumer#injectTimeoutException
+missing clients.consumer.MockConsumer#registerMetricForSubscription
+missing clients.consumer.MockConsumer#schedulePollTask
+missing clients.consumer.MockConsumer#setClientInstanceId
+missing clients.consumer.MockConsumer#unregisterMetricFromSubscription
+# MockConsumer: enforceRebalance, both forms, and the shouldRebalance and
+# resetShouldRebalance helpers that only track it, dropped by the user on
+# 2026-11-26, as Python drops them. Kept for good.
+missing clients.consumer.MockConsumer#enforceRebalance
+missing clients.consumer.MockConsumer#resetShouldRebalance
+missing clients.consumer.MockConsumer#shouldRebalance
 
 
 # check-overload-shape: gaps the user kept (PLAN.md §8 decision 11).
@@ -70,7 +112,24 @@ missing common.serialization.Serializer#configure
 # KafkaProducer's constructor: a Map and Properties are one configs type, so
 # Java's (Properties, Serializer, Serializer) form is the (Map, Serializer,
 # Serializer) one.
-overload-missing KafkaProducer.constructor/KafkaProducer(Properties,Serializer,Serializer)
 # RecordHeader's constructor takes Java's (String, byte[]) form: JavaScript has
 # no ByteBuffer (a Buffer is a Uint8Array, the byte[] of the other form).
 overload-missing RecordHeader.constructor/RecordHeader(ByteBuffer,ByteBuffer)
+
+
+# check-public-audience: members the JS conventions make public although
+# Java's are not, which this rule doesn't model.
+# CloseOptions: the JS conventions (Class family) give an option class a
+# constructor of one keyed object, though Java's constructor is private.
+member-not-public CloseOptions.constructor
+
+
+# check-type-mapping: types the JS conventions choose over the table's, which
+# this rule doesn't model.
+# ConsumerRebalanceListener: each method returns unknown, since the JS
+# conventions (Threads and callbacks) let it return a Promise, which the
+# consumer awaits, and it is handed its partitions as a TopicPartitionSet, the
+# Types table's Set<TopicPartition> the client builds.
+type-mismatch ConsumerRebalanceListener.onPartitionsRevoked
+type-mismatch ConsumerRebalanceListener.onPartitionsAssigned
+type-mismatch ConsumerRebalanceListener.onPartitionsLost

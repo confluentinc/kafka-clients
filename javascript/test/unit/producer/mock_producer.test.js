@@ -36,14 +36,15 @@ const path = require('node:path');
 
 const { ExecutionError, IllegalArgumentError, IllegalStateError } = require('@confluentinc/kafka-javascript');
 const { KafkaError } = require('@confluentinc/kafka-javascript/common');
-const { RecordTooLargeError } = require('@confluentinc/kafka-javascript/common/errors');
+const { RecordTooLargeError, SerializationError } = require('@confluentinc/kafka-javascript/common/errors');
 const { RecordHeader } = require('@confluentinc/kafka-javascript/common/header');
-const { stringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { IntegerSerializer, StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { MockProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/kafka-javascript/producer');
 // Every probe child runs with the allocator's poisoning (freed memory filled,
 // guard pages around large blocks), so a use after free or a double free in
 // the native layer, at a collection or a destroy, fails the probe.
 const { POISON } = require('../../memory/_probe');
+const { settledAfterGc } = require('../../_internal');
 
 /** @typedef {import('@confluentinc/kafka-javascript/common').KafkaFuture<unknown>} AnyFuture */
 /** @template T @typedef {import('@confluentinc/kafka-javascript/common/serialization').Serializer<T>} Serializer */
@@ -148,21 +149,17 @@ test('shouldThrowOnFlushProducerIfProducerIsClosed', async () => {
 
 test('shouldThrowClassCastException', async () => {
   // Java's IntegerSerializer (the key serializer) given the string "key1"
-  // throws ClassCastException; the JavaScript serializer of a type throws its
-  // TypeError, which rejects the send as it is. The key serializer runs first,
-  // so the value serializer is never reached.
+  // throws ClassCastException; the JavaScript IntegerSerializer throws its
+  // SerializationError for a value of another type, which the mock passes out
+  // as it is, as Java's mock does. The key serializer runs first, so the
+  // value serializer is never reached.
   /** @type {unknown[]} */
   const valueCalls = [];
-  const valueSerializer = stringSerializer();
+  const valueSerializer = new StringSerializer();
   const customProducer = new MockProducer({
     autoComplete: true,
     partitioner: null,
-    keySerializer: {
-      serialize: ({ data }) => {
-        if (typeof data !== 'number') throw new TypeError(`integerSerializer: data must be a number or null, not a ${typeof data}`);
-        return Buffer.alloc(4);
-      },
-    },
+    keySerializer: new IntegerSerializer(),
     valueSerializer: {
       serialize: (args) => {
         valueCalls.push(args.data);
@@ -170,17 +167,18 @@ test('shouldThrowClassCastException', async () => {
       },
     },
   });
+  // @ts-expect-error a string key for the IntegerSerializer: its type check throws SerializationError
   await assert.rejects(customProducer.send(new ProducerRecord({ topic, key: 'key1', value: 'value1' })), {
-    constructor: TypeError,
-    message: 'integerSerializer: data must be a number or null, not a string',
+    constructor: SerializationError,
+    message: 'IntegerSerializer takes a number or null, not a string',
   });
   assert.deepEqual(valueCalls, []);
   // The value serializer's own type check, as before: a number for the string serializer.
   const stringValued = new MockProducer({ autoComplete: true, partitioner: null, keySerializer: null, valueSerializer });
-  // @ts-expect-error a number for the string serializer: its type check throws TypeError
+  // @ts-expect-error a number for the string serializer: its type check throws SerializationError
   await assert.rejects(stringValued.send(new ProducerRecord({ topic, key: null, value: 2 })), {
-    constructor: TypeError,
-    message: 'stringSerializer: data must be a string or null, not a number',
+    constructor: SerializationError,
+    message: 'StringSerializer takes a string or null, not a number',
   });
   await customProducer.close();
   await stringValued.close();
@@ -251,10 +249,10 @@ test("the constructor takes Java's () and (autoComplete, partitioner, keySeriali
     constructor: TypeError,
     message: 'autoComplete must be a boolean',
   });
-  // @ts-expect-error the factory for a serializer: the serde check throws IllegalArgumentError
-  assert.throws(() => new MockProducer({ autoComplete: true, partitioner: null, keySerializer: stringSerializer, valueSerializer: null }), {
-    constructor: IllegalArgumentError,
-    message: "keySerializer: pass a serializer, not a function that makes one — did you forget '()'?",
+  // @ts-expect-error a class where an instance belongs: the serde check throws TypeError
+  assert.throws(() => new MockProducer({ autoComplete: true, partitioner: null, keySerializer: StringSerializer, valueSerializer: null }), {
+    constructor: TypeError,
+    message: 'keySerializer: pass an instance, not a function — did you forget `new`?',
   });
   // Java's MockProducer() does not complete sends on its own.
   const producer = new MockProducer();
@@ -1574,7 +1572,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test("send() resolves for an accepted record whose slot can't be made, its future completed by the delivery", async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     native.faultNext('slot');
@@ -1660,7 +1658,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test("a delivery whose metadata can't be built still waits for its turn, then runs once with the failure", async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     /** @type {() => void} */
@@ -1752,7 +1750,7 @@ describe("a call whose answer the addon can't build", () => {
     const form = timeout === null ? 'an untimed' : 'a timed';
     test(`${form} wait that does not time out warns of a failure it can't build, and leaves the future's outcome`, async () => {
       const m = new MockProducer();
-      const base = nativeHeld();
+      const base = await settledAfterGc(nativeHeld);
       const future = await m.send({
         record: new ProducerRecord({ topic: 't', value: Buffer.from('v') }),
         // The delivery's own metadata is built: the wait's, next, is not.
@@ -1803,7 +1801,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test('a timed get() that times out rejects with the failure at its deadline, and leaves the future to the delivery', async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     const future = await m.send({
@@ -1828,7 +1826,7 @@ describe("a call whose answer the addon can't build", () => {
 
   test("a timed get() that timed out warns of a failure it can't build once the delivery completed the future first", async () => {
     const m = new MockProducer();
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {Array<Promise<RecordMetadata>>} */
     const gets = [];
     const future = await m.send({
@@ -1917,3 +1915,51 @@ test("a wait that can't build its answer settles on a closed mock while nothing 
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^after the call: ExecutionError: Node-API call failed: converting a record future's answer \(/);
 }, 40000);
+
+// A KafkaProducer's send-callback mark (src/internal/callback_mark.ts; JS
+// conventions, Threads and callbacks) names that producer only: a
+// MockProducer makes no such check, as Java's doesn't, so its flush() inside a
+// KafkaProducer's callback, after an await, isn't refused.
+test("a mock's flush() inside a KafkaProducer's callback isn't refused", async () => {
+  const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
+  const producer = new KafkaProducer({
+    configs: {
+      'bootstrap.servers': '127.0.0.1:1',
+      'max.block.ms': 300,
+      'delivery.timeout.ms': 1000,
+      'request.timeout.ms': 500,
+      'linger.ms': 0,
+    },
+  });
+  const mock = new MockProducer({ autoComplete: true, partitioner: null, keySerializer: null, valueSerializer: null });
+  try {
+    /** @type {(value: Promise<string>) => void} */
+    let started = () => {};
+    /** @type {Promise<string>} */
+    const flushed = new Promise((resolve) => (started = resolve));
+    await producer.send({
+      record: new ProducerRecord({ topic: 'unit-mock-mark', value: Buffer.from('v') }),
+      callback: async () => {
+        await null;
+        const outcome = mock.flush().then(
+          () => 'resolved',
+          (/** @type {Error} */ e) => `${e.name}: ${e.message}`,
+        );
+        started(outcome);
+        await outcome;
+      },
+    });
+    /** @type {NodeJS.Timeout | undefined} */
+    let timer;
+    const bounded = new Promise(
+      (_, reject) => (timer = setTimeout(() => reject(new Error('the mock flush did not settle within 5000 ms')), 5000)),
+    );
+    try {
+      assert.equal(await Promise.race([flushed, bounded]), 'resolved');
+    } finally {
+      clearTimeout(timer);
+    }
+  } finally {
+    await Promise.all([producer.close(), mock.close()]);
+  }
+});

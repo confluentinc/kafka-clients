@@ -81,3 +81,27 @@ test('a message split across a + chain, across adjacent C literals or around a t
     ],
   );
 });
+
+test("the flush message of the send callback's mark is allowed only at its listed site, which must still write it", () => {
+  const FLUSH = "'KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.'";
+  // At its site: no finding.
+  let r = lint(project({ 'tsconfig.json': TSCONFIG, 'src/producer/kafka_producer.ts': `export const M = ${FLUSH};\n` }), [RULE]);
+  assert.equal(r.status, 0, r.text);
+  // Anywhere else, in TypeScript or in C: a finding, and the site that no
+  // longer writes it is one too.
+  r = lint(
+    project({
+      'tsconfig.json': TSCONFIG,
+      'src/producer/kafka_producer.ts': 'export const M = 1;\n',
+      'src/producer/mock_producer.ts': `export const M = ${FLUSH};\n`,
+      'native/a.c': 'const char* m = "KafkaProducer.flush() invocation inside a callback is not permitted";\n',
+    }),
+    [RULE],
+  );
+  assert.equal(r.status, 1);
+  assert.deepEqual(findings(r), [
+    'src/producer/mock_producer.ts:1: writes "invocation inside a callback is not permitted", the message of a precondition the binding does not repeat (flush() inside a send callback, which the core refuses in its drain (Q46))',
+    'native/a.c:1: writes "invocation inside a callback is not permitted", the message of a precondition the binding does not repeat (flush() inside a send callback, which the core refuses in its drain (Q46))',
+    'src/producer/kafka_producer.ts: is the one site allowed to write "invocation inside a callback is not permitted", and writes it no more',
+  ]);
+});

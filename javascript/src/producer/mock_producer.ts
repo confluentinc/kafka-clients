@@ -37,14 +37,16 @@
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way (the addon is loaded there alone, javascript/CLAUDE.md "Files and layout")
 import native = require('../internal/native');
 import { JavaForms } from '../internal/args';
+import { outsideMarks } from '../internal/callback_mark';
+import { isErrorOrNull } from '../internal/throwable';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
-import { checkSerializer, isThenable } from '../internal/serde';
+import { partitionInfoOf } from '../internal/metadata';
+import { checkSerde, isThenable, SERIALIZER } from '../internal/serde';
 import { KafkaFuture } from '../common/kafka_future';
 import type { Metric } from '../common/metric';
 import { MetricName } from '../common/metric_name';
 import { MetricNameMap } from '../common/metric_name_map';
-import { Node } from '../common/node';
-import { PartitionInfo } from '../common/partition_info';
+import type { PartitionInfo } from '../common/partition_info';
 import { TopicPartition } from '../common/topic_partition';
 import { Headers } from '../common/header/headers';
 import type { Serializer } from '../common/serialization/serializer';
@@ -74,7 +76,6 @@ const PARTITIONS_FOR_FORMS = new JavaForms('partitionsFor', [['topic']], {
 const HISTORY_FORMS = new JavaForms('history', [[]], { reader: true });
 const CLEAR_FORMS = new JavaForms('clear', [[]]);
 const COMPLETE_NEXT_FORMS = new JavaForms('completeNext', [[]]);
-const isErrorOrNull = (value: unknown): boolean => value === null || value instanceof Error;
 const ERROR_NEXT_FORMS = new JavaForms('errorNext', [['e']], { bareTypes: { e: isErrorOrNull } });
 const CLOSED_FORMS = new JavaForms('closed', [[]], { reader: true });
 const FLUSHED_FORMS = new JavaForms('flushed', [[]], { reader: true });
@@ -90,16 +91,6 @@ const SET_CLOSE_FORMS = new JavaForms('setCloseException', [['closeException']],
 // FAST_PATH_YIELD_EVERY), so a loop awaiting the mock's sends lets timers
 // and I/O run.
 const FAST_PATH_YIELD_EVERY = 1000;
-
-/**
- * The native layer's node fields as a Node, Java's five-parameter constructor.
- *
- * @param fields - the node's fields, or null
- * @returns the node, or null
- */
-function nodeOf(fields: { id: number; host: string | null; port: number; rack: string | null; isFenced: boolean } | null): Node | null {
-  return fields === null ? null : new Node(fields);
-}
 
 /**
  * The callback `send` was given, or null; throws a TypeError for a non-function.
@@ -246,10 +237,10 @@ export class MockProducer<K, V> implements Producer<K, V> {
    * @param options - the autoComplete setting, the partitioner and the
    *   serializers
    * @throws `IllegalArgumentError` when the given parameters are not `()` or
-   *   `{autoComplete, partitioner, keySerializer, valueSerializer}`, or a
-   *   serializer is a function that makes one ("did you forget '()'?")
+   *   `{autoComplete, partitioner, keySerializer, valueSerializer}`
    * @throws `TypeError` when `autoComplete` is not a boolean, or a serializer
-   *   is neither null nor an object with a `serialize` method
+   *   is a function ("did you forget `new`?") or neither null nor an object
+   *   with a `serialize` method
    *
    * @remarks The cluster is always empty, so the partitioner is never called.
    * A serializer runs on every send, with fresh empty headers.
@@ -279,13 +270,23 @@ export class MockProducer<K, V> implements Producer<K, V> {
       const given = CONSTRUCTOR_FORMS.value(options, 'autoComplete');
       if (typeof given !== 'boolean') throw new TypeError('autoComplete must be a boolean');
       autoComplete = given;
-      keySerializer = checkSerializer(CONSTRUCTOR_FORMS.value(options, 'keySerializer'), 'keySerializer');
-      valueSerializer = checkSerializer(CONSTRUCTOR_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
+      keySerializer = checkSerde(
+        SERIALIZER,
+        CONSTRUCTOR_FORMS.value(options, 'keySerializer'),
+        'keySerializer',
+      ) as Serializer<unknown> | null;
+      valueSerializer = checkSerde(
+        SERIALIZER,
+        CONSTRUCTOR_FORMS.value(options, 'valueSerializer'),
+        'valueSerializer',
+      ) as Serializer<unknown> | null;
     }
     this.#keySerializer = keySerializer;
     this.#valueSerializer = valueSerializer;
     this.#autoComplete = autoComplete;
-    this.#handle = native.mockProducerCreate(autoComplete);
+    // Outside every mark: its drains run in the context it is built in
+    // (src/internal/callback_mark.ts).
+    this.#handle = outsideMarks(() => native.mockProducerCreate(autoComplete));
   }
 
   /**
@@ -615,8 +616,9 @@ export class MockProducer<K, V> implements Producer<K, V> {
    * rejection, the others kept for later calls. Made from one of the mock's
    * callbacks, it waits for that callback, so a callback that awaits it
    * never settles, unless an error is set with `setFlushException`, which it
-   * rejects with at once; `KafkaProducer` refuses it before the first
-   * `await`, from a callback the core runs in its drain.
+   * rejects with at once; `KafkaProducer` refuses it in its own callbacks,
+   * before or after their first `await`, a check the mock doesn't make, as
+   * Java's mock doesn't.
    */
   flush(): Promise<void>;
   flush(options?: unknown): Promise<void> {
@@ -673,19 +675,7 @@ export class MockProducer<K, V> implements Producer<K, V> {
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with the error the core reported, a client Error src/internal/errors.ts built (typed unknown at the native boundary)
         if (error !== null) return reject(error);
         try {
-          resolve(
-            (partitions ?? []).map(
-              (fields) =>
-                new PartitionInfo({
-                  topic: fields.topic,
-                  partition: fields.partition,
-                  leader: nodeOf(fields.leader),
-                  replicas: fields.replicas === null ? null : fields.replicas.map((n) => nodeOf(n) as Node),
-                  inSyncReplicas: fields.inSyncReplicas === null ? null : fields.inSyncReplicas.map((n) => nodeOf(n) as Node),
-                  offlineReplicas: fields.offlineReplicas === null ? null : fields.offlineReplicas.map((n) => nodeOf(n) as Node),
-                }),
-            ),
-          );
+          resolve((partitions ?? []).map(partitionInfoOf));
         } catch (thrown) {
           // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what building the values threw (typed unknown by catch)
           reject(thrown);
@@ -733,7 +723,9 @@ export class MockProducer<K, V> implements Producer<K, V> {
    * mock stays open. It settles once the waiting callbacks ran, then rejects
    * with the oldest error kept. From a callback, before its first `await`, it
    * waits for no callback; after it, for that callback, so a callback that
-   * awaits it never settles.
+   * awaits it never settles: unlike `KafkaProducer`'s, which closes at once
+   * from its own callbacks, before or after their first `await`, the mock
+   * makes no such check, as Java's mock doesn't.
    */
   close(): Promise<void>;
   close(options: CloseArgs): Promise<void>;

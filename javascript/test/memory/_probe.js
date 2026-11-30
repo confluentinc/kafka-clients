@@ -19,7 +19,8 @@
 // pages around large blocks), so a use after free reads garbage and a
 // double free aborts, and it reads the addon's test-only counts
 // (native/producer.c producerStats(), native/error.c errorStats(),
-// native/headers.c headerStats(), native/metrics.c metricsStats()).
+// native/headers.c headerStats(), native/metrics.c metricsStats(),
+// native/consumer.c consumerStats(), native/config.c configStats()).
 //
 // The package a probe loads is this checkout's, or the one
 // CONFLUENT_KAFKA_JS_PROBE_ROOT names: a copy with a mutated addon, which the
@@ -69,6 +70,8 @@ function leaks() {
   const e = native.errorStats();
   const h = native.headerStats();
   const m = native.metricsStats();
+  const c = native.consumerStats();
+  const g = native.configStats();
   return {
     producers: s.producersMade - s.producersFreed,
     ownerUnits: s.ownerUnitsTaken - s.ownerUnitsReleased,
@@ -85,6 +88,14 @@ function leaks() {
     recordHeaders: h.made - h.freed,
     metricsViews: m.viewsMade - m.viewsFreed,
     metrics: m.metricsMade - m.metricsFreed,
+    consumers: c.consumersMade - c.consumersFreed,
+    batches: c.batchesMade - c.batchesDestroyed,
+    consumerBuffers: c.buffersMade - c.buffersFreed,
+    headerSources: c.sourcesMade - c.sourcesFreed,
+    listeners: c.listenersMade - c.listenersFreed,
+    commitCallbacks: c.commitCallbacksMade - c.commitCallbacksFreed,
+    consumerDeferrals: c.deferralsMade - c.deferralsFreed,
+    configs: g.configsMade - g.configsFreed,
   };
 }
 `;
@@ -106,6 +117,14 @@ const NO_LEAKS = {
   recordHeaders: 0,
   metricsViews: 0,
   metrics: 0,
+  consumers: 0,
+  batches: 0,
+  consumerBuffers: 0,
+  headerSources: 0,
+  listeners: 0,
+  commitCallbacks: 0,
+  consumerDeferrals: 0,
+  configs: 0,
 };
 
 /**

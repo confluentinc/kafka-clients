@@ -115,6 +115,26 @@ test('a callback that did not run once fails, read from the SUMMARY line', () =>
   ]);
 });
 
+test('a missed record fails, read from the consumer part of the SUMMARY line, and duplicates do not', () => {
+  const r = run(() => 100);
+  r.summary = summaryOf(
+    'SUMMARY variant=v testid=t topic=x produced=10 delivered=10 failed=0 missing_reports=0 duplicate_reports=0 offset_regressions=0 ' +
+      'consumed=12 duplicates=3 missed=1 errors=0 rebalances=1 disconnects=0 coordinator_moves=0 verdict=FAIL (message loss)',
+  );
+  r.exitCode = 1;
+  assert.deepEqual(judge(r, OPTIONS).failures, [
+    'the consumer missed 1 records',
+    "the client's verdict: FAIL (message loss)",
+    'the client exited with 1',
+  ]);
+  r.summary = summaryOf(
+    'SUMMARY variant=v testid=t topic=x produced=10 delivered=10 failed=0 missing_reports=0 duplicate_reports=0 offset_regressions=0 ' +
+      'consumed=12 duplicates=3 missed=0 errors=0 rebalances=1 disconnects=0 coordinator_moves=0 verdict=PASS',
+  );
+  r.exitCode = 0;
+  assert.deepEqual(judge(r, OPTIONS).failures, []);
+});
+
 test('a run with no SUMMARY line, or too few samples after the warm-up, fails', () => {
   const verdict = judge({ memory: [], handles: [], summary: summaryOf('no summary\n'), exitCode: 0, start: START }, OPTIONS);
   assert.deepEqual(verdict.failures, [

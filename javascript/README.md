@@ -18,8 +18,9 @@ hashes keys with CRC-32).
 
 The API follows the Java client's shape (`KafkaProducer`, `ProducerRecord`,
 `RecordMetadata`, `KafkaFuture`), with JavaScript idioms (a `Promise` for a
-blocking call, a `KafkaFuture` whose `get()` returns a `Promise`). This first
-slice covers the producer only.
+blocking call, a `KafkaFuture` whose `get()` returns a `Promise`). It has the
+producer and the consumer (`KafkaConsumer`, `ConsumerRecord`,
+`SubscriptionPattern`; "The consumer", below).
 
 The package is `@confluentinc/kafka-javascript`, the npm name of the
 librdkafka-based client, at version `4.4.0-beta.1`: like the Rust-based Python
@@ -223,12 +224,14 @@ src/producer/          KafkaProducer, ProducerRecord, RecordMetadata, Callback (
 src/common/            KafkaError, KafkaFuture; errors/ (Java's common.errors), config/
                        (SslConfigs, SaslConfigs, SecurityConfig, SslClientAuth, ConfigError),
                        security/auth/ (SecurityProtocol), ...
-src/consumer/          the consumer's errors only (no consumer yet)
+src/consumer/          KafkaConsumer, MockConsumer, ConsumerRecord, ConsumerRecords,
+                       ConsumerRebalanceListener and OffsetCommitCallback (types),
+                       SubscriptionPattern, CloseOptions, ConsumerConfig, the consumer's errors
 src/internal/          private helpers (not exported, not declared)
 dist/                  src/ compiled by tsc (tsconfig.json): .js, .d.ts and maps, the
                        package's entry points (git-ignored)
 native/                the addon: util.h, addon.c, callback_queue.c, error.c, record.c, producer.c,
-                       and binding.gyp (node-gyp runs here, never at install)
+                       consumer.c, ..., and binding.gyp (node-gyp runs here, never at install)
 test/static|unit|typing|integration
 npm/                   one folder per platform package (its package.json and README)
 ```
@@ -241,13 +244,13 @@ first and falls back to that development build; installing the package runs no b
 ## Example
 
 ```js
-const { stringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
 
 const producer = new KafkaProducer({
   configs: { 'bootstrap.servers': 'localhost:9092' },
-  keySerializer: stringSerializer(),     // string keys and values; without serializers they are bytes
-  valueSerializer: stringSerializer(),
+  keySerializer: new StringSerializer(), // string keys and values; without serializers they are bytes
+  valueSerializer: new StringSerializer(),
 });
 const future = await producer.send({                   // resolves at hand-over
   record: new ProducerRecord({ topic: 'demo', key: 'k1', value: 'hello' }),
@@ -279,8 +282,8 @@ Java's wait for the callback to return. A rejection is handled as a throw:
 the client logs it, and it reaches no caller, except the callback a
 serializer's `ApiError` runs inside `send()`, whose throw or rejection
 rejects `send()`, as Java's `onCompletion` throws out of `send()` there. Do not wait inside the
-callback's Promise for `flush()` or `close()` of the same producer: they wait
-for it.
+callback's Promise for the future of its own record, or of a record sent
+later: it waits for the callback (below).
 
 Callbacks run one at a time, in the order their records complete, as Java
 runs them one after another on its I/O thread: a later record's callback
@@ -294,18 +297,49 @@ number, is awaited too, so the callback that runs next may have waited for
 its turn behind it. A callback that need not be awaited returns nothing:
 `({ exception }) => { ... }`.
 
-Inside a callback the core runs in its drain, before its first `await`,
-`flush()` of the same producer is refused, as Java's throws, and `close()`
-does not wait: as Java's, it logs a warning and closes as
-`close({ timeout: 0 })`, failing the records still pending with "Producer is
-closed forcefully.". A callback that waited for its turn behind an earlier
-callback's Promise runs once that settled, outside the drain, and is as
-after its first `await`. After the first `await`, `flush()` and `close()`
-wait for the callback itself and can hang, and so does awaiting the future of
-the callback's own record or of a record sent later, each of which completes
-only once its callback ran. A callback Promise that never settles has no time
-limit, as in Java: it holds its record's future, the callbacks of the records
-after it, `flush()` and `close()`, `close({ timeout })` included.
+Inside one of a `KafkaProducer`'s own callbacks, before or after its first
+`await`, and in a callback that waited for its turn behind an earlier
+callback's Promise, the client answers `flush()` and `close()` of that
+producer itself, as Java's do on its I/O thread:
+
+- `flush()` rejects with Java's `KafkaError`, "KafkaProducer.flush()
+  invocation inside a callback is not permitted because it may lead to
+  deadlock.".
+- `close()`, and `close({ timeout })` with a timeout that isn't negative,
+  close as `close({ timeout: 0 })`, failing the records still pending with
+  "Producer is closed forcefully.", and resolve at once, before the
+  producer has finished closing. After the callback's first `await`, or in
+  a callback that waited for its turn, the producer finishes closing, and
+  closes its serializers, once the callback has returned or its Promise has
+  settled; in the callback's synchronous part it does so as soon as the
+  close ends. With no timeout or a positive one,
+  Java's warning ("Overriding close timeout … ms to 0 ms …") goes first to
+  `process.emitWarning`. A negative timeout still rejects with "The timeout
+  cannot be negative.".
+
+The client sees the callback through a mark, kept with Node's
+`AsyncLocalStorage`, that every `await` in the callback carries, and that
+ends once the callback has returned, thrown or settled. A timer or Promise
+the callback starts carries it too, until then: its `flush()` is refused
+while the callback is pending, and not after. Another producer's `flush()` and
+`close()`, and a `MockProducer`'s, are not refused, a client built inside the
+callback included, except in another producer's own callback that runs
+inside this one, from that producer's `send()` running its queued callbacks:
+that callback carries both producers' marks, so both producers' `flush()`
+are refused there. The mark costs
+throughput only with a callback, which measured on every record at 2.6% on
+Node 22, 6.5% with Node 24's way of carrying `AsyncLocalStorage`, and 8.3%
+for an `async` callback. On Node 22, once a process has run a marked
+callback, each `await` it runs costs about 50 ns more, and each Promise it
+makes about 16 to 25 ns, in a measurement outside the client.
+
+Awaiting the future of the callback's own record or of a record sent later
+still waits for the callback itself and can hang, as Java's untimed `get()`
+on its I/O thread does: each completes only once its callback ran, while a
+timed `get({ timeout })` rejects with `TimeoutError`. A callback Promise that
+never settles has no time limit, as in Java: it holds its record's future,
+the callbacks of the records after it, `flush()` and `close()`,
+`close({ timeout })` included.
 
 ### Parameters by name
 
@@ -364,22 +398,25 @@ is an object `{ serialize({ topic, headers, data }), close?() }` (Java's two
 `serialize` methods as one), given as a constructor argument, or made by a
 synchronous function `({ configs, isKey }) => serializer` in
 `key.serializer` / `value.serializer`, which the producer calls once with the
-whole configuration, in place of Java's class and its `configure()`. A key the
-function reads that the client's core doesn't know, such as
-`schema.registry.url`, doesn't reach the core, as Java marks it used; the
-producer's own keys always do. The function gets the configuration as given,
-without Java's computed `client.id`, and runs before the core checks it. A
-constructor argument wins, and its config key is then ignored.
-`stringSerializer()` writes a string as Java's `StringSerializer` does, and
-goes in a config key without `()`:
+whole configuration, in place of Java's class and its `configure()`. The
+function gets the configuration with the `client.id` the core generated, once
+the core has checked the configuration, as Java configures a serializer. The
+keys a serde config function reads reach the core, which lists the ones it
+doesn't use, such as `schema.registry.url` *(deviation: Java marks them used,
+so Java doesn't list them)*. A constructor argument wins, and its config key
+is then ignored. Java's built-in serializers are classes, built with `new`:
+`StringSerializer`, `ByteArraySerializer`, `ShortSerializer`,
+`IntegerSerializer`, `LongSerializer`, `FloatSerializer`, `DoubleSerializer`,
+`BooleanSerializer`, `UUIDSerializer` and `VoidSerializer`, in
+`common/serialization`, which write what Java's write, byte for byte:
 
 <!-- snippet: fragment -->
 ```js
-const { stringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 
-const producer = new KafkaProducer({ configs, keySerializer: stringSerializer(), valueSerializer: stringSerializer() });
+const producer = new KafkaProducer({ configs, keySerializer: new StringSerializer(), valueSerializer: new StringSerializer() });
 // or, the same through the configuration (both are a KafkaProducer<string, string> in TypeScript):
-const same = new KafkaProducer({ ...configs, 'key.serializer': stringSerializer, 'value.serializer': stringSerializer });
+const same = new KafkaProducer({ ...configs, 'key.serializer': () => new StringSerializer(), 'value.serializer': () => new StringSerializer() });
 ```
 
 A function in a config key may also return a Promise of the serializer, as a
@@ -403,19 +440,21 @@ const producer = await KafkaProducer.create({
     // A Schema Registry serializer would fetch its schema from
     // given['schema.registry.url'] here, before the producer is built.
     await Promise.resolve(given['schema.registry.url']);
-    return stringSerializer();
+    return new StringSerializer();
   },
 });
 ```
 
-`stringSerializer()` writes Java's six standard charsets (`US-ASCII`,
-`ISO-8859-1`, `UTF-8`, `UTF-16BE`, `UTF-16LE` and `UTF-16`, under Java's names
-and aliases) byte for byte as Java does, UTF-8 by default: a
+`StringSerializer` and `UUIDSerializer` write UTF-8 only, with no
+`configure()` *(deviation: Java's read a charset from
 `key.serializer.encoding`, `value.serializer.encoding` or
-`serializer.encoding` naming another charset throws `SerializationError`
-"Unsupported encoding <name>", as Node has no Java charset providers. A class name, a
-serializer object or a class in a config key throws `ConfigError`, a class
-with the hint "did you mean `() => new X()`?" naming it.
+`serializer.encoding`)*, so those keys are unknown keys, which the core lists.
+A built-in serializer given a value of another type throws
+`SerializationError`, and a number beyond its Java type `RangeError`. A
+function given as a serializer argument throws `TypeError` "did you forget
+`new`?". A class name, a serializer object or a class in a config key throws
+`ConfigError`, with the hint "did you mean `() => new X()`?" naming the
+class.
 
 What a serializer throws, or its Promise rejects with, is answered as Java's
 `KafkaProducer` answers it. An `ApiError` (any class from `common/errors`
@@ -423,10 +462,11 @@ whose Java class extends `ApiException`) does not reject `send()`: the
 callback runs once, with the error and metadata whose topic is the record's,
 whose partition is the record's or -1, and whose other fields are -1, and
 `send()` resolves to a done, failed `KafkaFuture`, whose `get()` rejects with
-an `ExecutionError` around the error. A `TypeError` rejects `send()` as a
-`SerializationError`, "Can't convert key of class Buffer to class
-stringSerializer specified in key.serializer" (or `value`), the `TypeError`
-its `cause`; the classes are JavaScript's names, not Java's. Anything else
+an `ExecutionError` around the error. A `TypeError`, or a built-in
+serializer's `SerializationError` for a value of another type, rejects
+`send()` as a `SerializationError`, "Can't convert key of class Buffer to
+class StringSerializer specified in key.serializer" (or `value`), what was
+thrown its `cause`; the classes are JavaScript's names, not Java's. Anything else
 rejects `send()` as it is. `MockProducer` passes every serializer error out
 as it is, as Java's mock does.
 
@@ -528,8 +568,8 @@ as after that `await`. After that `await`,
 `close()` waits for that callback, and a `flush()` from a callback does
 too, unless a flush error is set, which it rejects with at once, as Java's;
 so a callback that awaits either otherwise never settles (`KafkaProducer`
-refuses a `flush()` made before the first `await`, from a callback the core
-runs in its drain).
+refuses a `flush()` and closes at once in its own callbacks, before or after
+their first `await`, a check the mock doesn't make, as Java's mock doesn't).
 Java's public error fields are
 setters, and each call throws the very error it was given:
 
@@ -664,7 +704,7 @@ the Buffer's memory, they mustn't write to it until then either. Header
 values are copied during `send()`.
 
 **Strings are encoded as Java encodes them.** A string key or value needs a
-serializer: `stringSerializer()` encodes it to UTF-8 as Java's
+serializer: `new StringSerializer()` encodes it to UTF-8 as Java's
 `StringSerializer` does (`String.getBytes(UTF_8)`), and without one a string
 key or value throws `TypeError` pointing to it. A lone surrogate, which UTF-8
 cannot hold, becomes `?`, where Node's own `Buffer.from` writes U+FFFD.
@@ -712,6 +752,270 @@ venv/bin/python python/verifiable_clients/verifiable_consumer.py --bootstrap-ser
   --reset-policy earliest
 ```
 
+## The consumer
+
+`KafkaConsumer` (`@confluentinc/kafka-javascript/consumer`) is Java's
+consumer, of the KIP-848 group protocol, over the Rust client's C FFI. Its
+waiting methods return Promises (`poll()`, `subscribe()`, `assign()`, the
+commits, the seeks, the offset and metadata queries, `close()`), while
+`assignment()`, `subscription()`, `paused()`, `groupMetadata()`,
+`metrics()` and `wakeup()` answer at once, as their Java counterparts do.
+Every consumer sets `group.protocol: 'consumer'`, the only group protocol
+the client has.
+
+```js
+const { StringDeserializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { KafkaConsumer } = require('@confluentinc/kafka-javascript/consumer');
+
+const consumer = new KafkaConsumer({
+  configs: {
+    'bootstrap.servers': 'localhost:9092',
+    'group.id': 'demo-group',
+    'group.protocol': 'consumer',
+    'auto.offset.reset': 'earliest',
+  },
+  keyDeserializer: new StringDeserializer(), // without deserializers keys and values are Buffers
+  valueDeserializer: new StringDeserializer(),
+});
+await consumer.subscribe(['demo']);
+let printed = 0;
+while (printed === 0) {
+  const records = await consumer.poll(1000); // waits up to a second; 0 means "don't wait"
+  for (const record of records) {
+    console.log(record.topic, record.partition, record.offset, record.key, record.value);
+    printed++;
+  }
+}
+await consumer.commitSync(); // the offsets after the records poll() returned
+await consumer.close();
+```
+
+A consumer keeps Node running from its creation until `close()` closes it,
+and no garbage collection closes one, as with the producer: close every
+consumer, or `await using` it. A waiting call made on a closed consumer
+rejects with Java's `IllegalStateError` "This consumer has already been
+closed.", and the synchronous getters throw an `IllegalStateError` with the
+core's text of it (Limitations). The consumer takes one call at a time, as
+Java's does: a call made while another is pending rejects with
+`ConcurrentModificationError` "KafkaConsumer is not safe for multi-threaded
+access.", `wakeup()` and `metrics()` excepted. `examples/consumer.js` subscribes, polls, prints and
+commits.
+
+### Deserializers
+
+A consumer runs its deserializers in JavaScript, inside `poll()`, after the
+core returned the records. A deserializer is an object
+`{ deserialize({ topic, headers, data }), close?() }`, given as a constructor
+argument, or made by a function `({ configs, isKey }) => deserializer` in
+`key.deserializer` / `value.deserializer`, as the producer's serializers are.
+Java's built-in deserializers are classes, built with `new`:
+`StringDeserializer`, `ByteArrayDeserializer`, `ShortDeserializer`,
+`IntegerDeserializer`, `LongDeserializer`, `FloatDeserializer`,
+`DoubleDeserializer`, `BooleanDeserializer`, `UUIDDeserializer` and
+`VoidDeserializer`, in `common/serialization`, which read what Java's read.
+A deserializer is not called for a `null` key or value, and it gets the
+record's own `Headers` and a `Buffer` over the fetched bytes. It may return a
+Promise, which `poll()` awaits. The consumer closes both deserializers when
+it is closed. The keys a serde config function reads reach the core, which
+lists the ones it doesn't use *(deviation: Java marks them used, so Java
+doesn't list them)*. A function that returns a Promise in a
+config key needs `await KafkaConsumer.create(...)`, which awaits each such
+function, the key's first, and then builds the consumer as the constructor
+does *(js-only)*:
+
+<!-- snippet: fragment -->
+```js
+const typed = await KafkaConsumer.create({
+  ...configs,
+  'key.deserializer': () => new StringDeserializer(),
+  'value.deserializer': async ({ configs: given }) => {
+    // A Schema Registry deserializer would fetch what it needs here.
+    await Promise.resolve(given['schema.registry.url']);
+    return new StringDeserializer();
+  },
+});
+```
+
+When a deserializer throws or rejects, `poll()` returns the records before
+the one that failed, or, when there are none, rejects with
+`RecordDeserializationError`, with Java's message and payload (`err.offset()`,
+`err.topicPartition()`, ...) and what was thrown as its `cause`. The consumer
+seeks back, so each later poll fails on that record again until the app
+seeks past it: `await consumer.seek({ partition: err.topicPartition(), offset:
+err.offset() + 1n })` *(deviation, as in Python: Java's consumer never moves
+past the record; here the core's poll has, and the binding seeks back)*.
+
+**The deserializer window** *(deviation, accepted on 2026-11-27)*. While
+`poll()` awaits a deserializer's Promise, or seeks back after a failure, the
+core has already answered its poll, so another call on the consumer goes
+through meanwhile, where Java's `poll()` holds the consumer until it returns:
+`position()` answers past the whole batch, and `assignment()`, `pause()`,
+`resume()` and a second `poll()` go through. Code that needs Java's guarantee
+makes no other call on the consumer while such a `poll()` is pending.
+
+### `poll()` and the records
+
+`poll(timeout)` resolves to a `ConsumerRecords`: iterate it, or read
+`records.records(tp)` / `records.records(topic)`, `count()`, `isEmpty()`,
+`partitions()` and `nextOffsets()`. A `ConsumerRecord` is a frozen data
+object, read through fields (`record.topic`, `record.offset`, a `bigint`,
+`record.key`, `record.headers`, a `Headers` of its own, never `null`).
+
+**Keys and values are not copied.** A key or value from `poll()` points into
+the memory the client fetched, and a value you keep holds that whole fetch in
+memory. To keep a value for long, copy it with `Buffer.from(value)`. For
+example, a consumer that kept one 100-byte value of each poll, with the default
+settings, held about 210 KiB of memory per value kept (424 MiB for 2,064
+values), against 0.2 MiB for their copies (Apple M5 Max, Node.js 22,
+`tools/consumer-measurements/measure.js`). A deserializer's result holds nothing of the fetch unless it keeps the
+`Buffer` it was given (`ByteArrayDeserializer` returns that very `Buffer`).
+Electron doesn't allow external buffers, so on Electron the client copies each
+consumed key and value. Header values are always copies.
+
+### `subscribe()`, `assign()` and `SubscriptionPattern`
+
+`subscribe(topics)` (any iterable of topic names) and
+`subscribe({ topics, callback })` join the group named by `group.id`;
+`assign(partitions)` reads the partitions given, with no group, its commits
+still needing a `group.id`. A pattern is a `SubscriptionPattern`, which the
+broker matches against the whole topic name with RE2/J (KIP-848): a `RegExp`
+throws `TypeError` pointing to it, so `/^orders-/` becomes
+`new SubscriptionPattern('orders-.*')`. `unsubscribe()` leaves the group.
+
+### The rebalance listener
+
+A `ConsumerRebalanceListener` is an object with `onPartitionsRevoked`,
+`onPartitionsAssigned` and the optional `onPartitionsLost`, each taking one
+object, `({ partitions })`, a `TopicPartitionSet`. A listener without
+`onPartitionsLost` gets Java's default, which calls `onPartitionsRevoked`.
+The methods run on the JavaScript thread inside the waiting call that
+delivers them (`poll()`, `unsubscribe()`, `close()`), which settles only
+after they finish, as Java's `poll()` returns only after its listener
+returned: a method may return a Promise, which that call awaits, and the
+rebalance does not go on until it settles. So a listener must finish, and
+must await what it starts, such as the commit of the offsets it is about to
+lose:
+
+<!-- snippet: fragment -->
+```js
+await consumer.subscribe({
+  topics: ['orders'],
+  callback: {
+    onPartitionsRevoked: async ({ partitions }) => {
+      await consumer.commitSync(); // runs while the listener's Promise is pending
+    },
+    onPartitionsAssigned: ({ partitions }) => console.log(`assigned ${partitions}`),
+  },
+});
+```
+
+**The window.** While a listener's or commit callback's Promise is pending,
+from any code (a timer's included), the calls a listener needs work:
+`commitSync()`, `commitAsync()`, the seeks, `pause()`, `resume()`,
+`position()`, `committed()`, `partitionsFor()`, `listTopics()`,
+`offsetsForTimes()`, `beginningOffsets()`, `endOffsets()`, `currentLag()`,
+`assignment()`, `paused()`, `groupMetadata()` and `wakeup()`, and
+`metrics()` answers. `poll()`, `subscribe()`, `assign()`, `unsubscribe()`,
+`close()` and `subscription()` reject or throw with
+`ConcurrentModificationError` *(deviation, as in Python: Java's listener may
+call them; the core's callback handle has no form of them, KIP-1306)*.
+
+What a listener throws, or rejects with, comes back as the very same value,
+where Java's consumer has it: from `poll()` and `unsubscribe()` a
+`KafkaError` as itself and anything else as the `cause` of
+`KafkaError('User rebalance callback throws an error')`, and from `close()`
+inside `KafkaError('Failed to close kafka consumer')`. A listener whose
+Promise never settles has no time limit, as in Java: it holds the call that
+runs it, and `wakeup()` doesn't end it.
+
+### Commits
+
+`commitSync()` and `commitAsync()` keep Java's names, and both return
+Promises. `commitSync()` (with no offsets, the offsets after what `poll()`
+returned; or `commitSync(offsets)`, a `TopicPartitionMap` of
+`OffsetAndMetadata`) settles when the broker answers, retrying until it
+succeeds, fails with an error that can't be retried, or runs out of time.
+`commitAsync()` settles once the core has taken the commit, and the
+broker's answer goes to its optional `callback`, `({ offsets, exception }) =>
+...`, which runs inside the next waiting call (`poll()`, `commitSync()`,
+`close()`). Without a callback, a failed `commitAsync()` reaches no caller,
+as in Java, which only logs it. Await both: a commit that isn't awaited
+keeps the consumer busy. A callback's `offsets` is `null` for a failed commit
+and for an empty map committed, as Java's is; it may return a Promise, which
+the call that runs it awaits. What it throws comes back from `commitSync()`
+and `commitAsync()` as itself, from `poll()` a `KafkaError` as itself and
+anything else inside a `KafkaError` built from it, and from `close()` as the
+`cause` of `KafkaError('Failed to close kafka consumer')`.
+`commitAsync({ offsets, callback: null })` rejects with a `TypeError`, where
+Java's commits without a callback *(deviation)*: pass a callback with the
+offsets, or commit them with `commitSync(offsets)`.
+
+### `wakeup()` and stopping the poll loop
+
+`wakeup()` is a plain synchronous method, callable from any code on the
+consumer's thread, such as a signal handler: the waiting call, or the next
+one, rejects with `WakeupError`, once. `close()` during a pending `poll()`
+fails, as in Java, so stop the loop first:
+
+<!-- snippet: fragment -->
+```js
+const { WakeupError } = require('@confluentinc/kafka-javascript/common/errors');
+
+process.once('SIGINT', () => consumer.wakeup());
+try {
+  for (;;) {
+    for (const record of await consumer.poll(1000)) handle(record);
+  }
+} catch (e) {
+  if (!(e instanceof WakeupError)) throw e;
+} finally {
+  await consumer.close(); // once the loop has ended
+}
+```
+
+### Calls inside a callback
+
+- **Don't wait for the call that runs the callback.** A listener or commit
+  callback runs inside the waiting call that delivers it, which settles only
+  once the callback has. A callback that awaits that call, or anything that
+  happens only after it (the poll loop's next round, a Promise the loop
+  resolves), never settles, and neither does the call.
+- **Await every call you make on a consumer**: a call that isn't awaited
+  keeps the consumer busy, and the next call is refused (Commits, above). A
+  consumer with a call still waiting stays reachable until that call's answer
+  has run, a call made after `close()` included, so garbage collection never
+  frees it under a pending call and runs no JavaScript.
+
+### MockConsumer
+
+`MockConsumer` is Java's mock of the consumer, for testing code that uses
+Kafka. It implements `Consumer` and is the client core's own mock, reached
+as `KafkaConsumer` is: its waiting methods return Promises, it takes one call
+at a time, and it keeps Node running until `close()`, so a test closes every
+mock. It takes no deserializers, so its type arguments are written, as
+Java's are:
+
+```js
+const { TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
+const { ConsumerRecord, MockConsumer } = require('@confluentinc/kafka-javascript/consumer');
+
+/** @type {MockConsumer<string, string>} */
+const mock = new MockConsumer('earliest');
+const tp = new TopicPartition({ topic: 'orders', partition: 0 });
+await mock.assign([tp]);
+mock.updateBeginningOffsets(new TopicPartitionMap([[tp, 0n]])); // where 'earliest' starts, as Java's mock needs
+mock.addRecord(new ConsumerRecord({ topic: 'orders', partition: 0, offset: 0, key: 'k', value: 'v' }));
+const records = await mock.poll(0);
+console.log(records.count(), [...records][0].value); // 1 v
+await mock.close();
+```
+
+`poll()` returns the very records `addRecord()` was given, and an error given
+to `setPollException()` or `setOffsetsException()` comes back as the very
+same object, once. `rebalance()` and `losePartitions()` run the listener.
+Where the core's mock differs from Java's, it does as the core's does: the
+consumer package's documentation lists each place.
+
 ## Migrating from the earlier development builds
 
 (For 1.x and KafkaJS, see [`MIGRATION.md`](MIGRATION.md).)
@@ -753,7 +1057,7 @@ code relying on them keeps running with another meaning: check each.
 | `send()` threw on a closed producer or a bad argument | every method returning a Promise rejects instead, and never throws |
 | an argument to `flush()` | it is refused: Java's `flush()` takes none |
 | a lone surrogate in a string was written as U+FFFD | it is written as `?`, as Java's `StringSerializer` writes it |
-| a string key or value was sent as UTF-8 without a serializer | it throws `TypeError` pointing to `stringSerializer()`: pass `keySerializer: stringSerializer()` / `valueSerializer: stringSerializer()`, or bytes |
+| a string key or value was sent as UTF-8 without a serializer | it throws `TypeError` pointing to `StringSerializer`: pass `keySerializer: new StringSerializer()` / `valueSerializer: new StringSerializer()`, or bytes |
 | an idle producer let the process exit | a producer keeps Node running until `close()` closes it, and no garbage collection closes one: close every producer (or `await using` it) |
 | `KafkaFuture` had `get()`, `isDone()`, `isCompletedExceptionally()`, `isCancelled()`, `cancel()` | Java's whole `KafkaFuture`: also `get(timeout)`, `getNow`, `thenApply`, `whenComplete`, `toCompletionStage()`, `completedFuture` and `allOf`; `cancel(mayInterruptIfRunning)` takes a boolean |
 | the enums guarded their constructors with a run-time token (`RecordMetadata`'s was TypeScript `private` only) | their constructors are TypeScript `private`, with no run-time guard |
@@ -807,6 +1111,33 @@ package root.
 
   A delivered record's `RecordMetadata` is a data object: `{ ...metadata }`
   is plain data too.
+
+- **The consumer has the KIP-848 group protocol only.** A consumer without
+  `group.protocol: 'consumer'`, or with Java's default, `'classic'`, is
+  refused at construction with `UnsupportedOperationError` "Classic group
+  protocol is not yet supported in this client; set group.protocol=consumer
+  (KIP-848).". Java's `enforceRebalance()`, which Java's KIP-848 consumer only
+  logs as unsupported, is not translated *(deviation, as in Python)*.
+- **Members left out until the core's C API has them**: the consumer's
+  `clientInstanceId()`, `registerMetricForSubscription()` and
+  `unregisterMetricFromSubscription()`, and the mock's `schedulePollTask()`,
+  `setClientInstanceId()`, `disableTelemetry()`, `injectTimeoutException()`
+  and `addedMetrics()`.
+- **Where the consumer's core differs from Java's**, the client does as the
+  core does:
+  - the keys a deserializer config function reads are listed by the core as
+    unused, where Java marks them used;
+  - `assignment()`, `subscription()`, `paused()` and `groupMetadata()` on a
+    closed consumer throw `IllegalStateError` "Rust panic caught at the FFI
+    boundary in kafka_consumer_Consumer_assignment: This consumer has
+    already been closed." (with that getter's name), where Java's message is
+    "This consumer has already been closed." alone; the waiting calls reject
+    with Java's message;
+  - a negative timeout rejects with `IllegalArgumentError` "Timeout must not
+    be negative", where Java's `poll()`, `commitSync()` and `position()` say
+    "Invalid negative timeout <ms>" and its other calls wait without a time
+    limit, and a negative `CloseOptions` timeout is read as zero, where Java's
+    `close()` throws.
 
 ## Security
 

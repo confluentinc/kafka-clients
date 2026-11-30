@@ -20,28 +20,23 @@
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way (the addon is loaded there alone, javascript/CLAUDE.md "Files and layout")
 import native = require('../internal/native');
 import { JavaForms } from '../internal/args';
-import { checkConfigs, configEntries } from '../internal/config';
+import { construct, prepare, type Prepared } from '../internal/client_construction';
+import { checkConfigs } from '../internal/config';
 import { finalStatics } from '../internal/static_finals';
+import { endMark, inCallbackOf, newMark, outsideMarks, runMarked, type CallbackMark } from '../internal/callback_mark';
 import { debug } from '../internal/debug';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
 import { liveMetrics } from '../internal/live_metrics';
 import { warnPreview } from '../internal/lifecycle';
-import {
-  awaitedSerializers,
-  checkSerializer,
-  closeSerializer,
-  configuredSerializer,
-  isThenable,
-  serializedBytes,
-  serializerFailure,
-} from '../internal/serde';
+import { partitionInfoOf } from '../internal/metadata';
+import { checkSerde, closeSerde, isThenable, SERIALIZER, serializedBytes, serializerFailure } from '../internal/serde';
 import { ApiError } from '../common/errors/api_error';
-import { KafkaError } from '../common/kafka_error';
 import { KafkaFuture } from '../common/kafka_future';
+import { KafkaError } from '../common/kafka_error';
+import { warn } from '../internal/warn';
 import type { Metric } from '../common/metric';
 import type { MetricNameMap } from '../common/metric_name_map';
-import { Node } from '../common/node';
-import { PartitionInfo } from '../common/partition_info';
+import type { PartitionInfo } from '../common/partition_info';
 import { TopicPartition } from '../common/topic_partition';
 import type { Serializer } from '../common/serialization/serializer';
 import type { Duration } from '../duration';
@@ -84,10 +79,11 @@ type SerdeConfigs<K, V> = {
 };
 
 /**
- * The serializers `create()` awaited, handed to the constructor it calls
- * next, and the keys their functions read; null outside that call.
+ * What `create()` made, handed to the constructor it calls next: the parsed
+ * configuration and the serializers its functions made; null outside that
+ * call.
  */
-let awaited: { key: Serializer<unknown> | null; value: Serializer<unknown> | null; read: Set<string> } | null = null;
+let awaited: Prepared | null = null;
 
 /** The native producer handle (`internal/native.ts`). */
 type ProducerHandle = ReturnType<typeof native.producerCreate>;
@@ -118,15 +114,11 @@ const PARTITIONS_FOR_FORMS = new JavaForms('partitionsFor', [['topic']], {
   bareTypes: { topic: (value) => value === null || typeof value === 'string' },
 });
 
-/**
- * The native layer's node fields as a Node, Java's five-parameter constructor.
- *
- * @param fields - the node's fields, or null
- * @returns the node, or null
- */
-function nodeOf(fields: { id: number; host: string | null; port: number; rack: string | null; isFenced: boolean } | null): Node | null {
-  return fields === null ? null : new Node(fields);
-}
+/** Java's message for a flush() made from one of the producer's callbacks (KafkaProducer#flush). */
+const FLUSH_IN_CALLBACK = 'KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.';
+
+/** Java's close() timeout, Long.MAX_VALUE milliseconds, as its warning prints it. */
+const UNTIMED_CLOSE_MS = 9223372036854775807n;
 
 /** send()'s mark of a value its serializer has not run on yet. */
 const NOT_SERIALIZED: unique symbol = Symbol('not serialized');
@@ -148,20 +140,6 @@ const FAST_PATH_YIELD_EVERY = 1000;
 // callbacks run and their state is released in batches of at most this many
 // records (Python's AsyncProducer._PUMP_EVERY).
 const PUMP_EVERY = 64;
-
-// The core's relabelled failure of the producer's construction, Java's
-// KafkaException("Failed to construct kafka producer", t).
-const CONSTRUCTION_FAILED = 'Failed to construct kafka producer';
-
-/**
- * Whether `error` is the construction failure Java's constructor throws from its catch.
- *
- * @param error - the error thrown
- * @returns whether it is the construction failure
- */
-function isConstructionFailure(error: unknown): boolean {
-  return error instanceof KafkaError && error.constructor === KafkaError && error.message === CONSTRUCTION_FAILED;
-}
 
 /**
  * The callback `send` was given, or null; throws a TypeError for a non-function.
@@ -207,6 +185,7 @@ function completeRecord(
  * @param future - the record's future
  * @param metadata - the record's metadata
  * @param error - the delivery's error, or null
+ * @param mark - the callback's mark, ended once the result settled, before the delivery is recorded
  * @returns a Promise of the text of the rejection, or of undefined
  */
 function completeWhenSettled(
@@ -214,10 +193,17 @@ function completeWhenSettled(
   future: KafkaFuture<RecordMetadata>,
   metadata: RecordMetadata,
   error: Error | null,
+  mark: CallbackMark,
 ): Promise<string | undefined> {
   return Promise.resolve(returned).then(
-    () => completeRecord(future, metadata, error, undefined),
-    (reason: unknown) => completeRecord(future, metadata, error, thrownMessage(reason)),
+    () => {
+      endMark(mark);
+      return completeRecord(future, metadata, error, undefined);
+    },
+    (reason: unknown) => {
+      endMark(mark);
+      return completeRecord(future, metadata, error, thrownMessage(reason));
+    },
   );
 }
 
@@ -346,6 +332,9 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
   // each a settle function, then the value it settles with.
   #deferred: unknown[] | null = null;
 
+  /** The token the marks of this producer's callbacks name: never the producer itself. */
+  readonly #markToken: object = Object.freeze({});
+
   /**
    * A producer is instantiated by providing a set of key-value pairs as
    * configuration. Valid configuration strings are documented in Java's
@@ -358,22 +347,20 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
    *   function) or the producer cannot be built ("Failed to construct kafka
    *   producer", also when a serializer function throws)
    * @throws `IllegalArgumentError` when the given parameters are not
-   *   `{configs}` or `{configs, keySerializer, valueSerializer}`, the configs
-   *   are not an object, or a serializer is a function that makes one
-   *   ("did you forget '()'?")
+   *   `{configs}` or `{configs, keySerializer, valueSerializer}`, or the
+   *   configs are not an object
    * @throws `TypeError` when `configs` is null, `undefined` or not a plain
-   *   object (a `Map` included), a config key or value holds a null byte,
-   *   which the C ABI would read as the end of the string, or a serializer is
-   *   neither null nor an object with a `serialize` method
+   *   object (a `Map` included), a config key or value holds a null byte, or
+   *   a serializer is a function ("did you forget `new`?") or neither null
+   *   nor an object with a `serialize` method
    *
    * @remarks Java's `Map` and `Properties` forms are `configs`.
    * `key.serializer` and `value.serializer` take a synchronous function
    * `({ configs, isKey }) => serializer` *(deviation: Java takes a class)*,
-   * or, through `create()`, one returning a Promise; these keys don't reach
-   * the core. *(deviation)* The function gets the configuration as given,
-   * without Java's `client.id`, before the core checks it. Without
-   * serializers, keys and values are sent as bytes *(deviation)*. Once per
-   * process it emits an `ExperimentalWarning`.
+   * or, through `create()`, one returning a Promise, called with the
+   * generated `client.id`, as Java's; these keys don't reach the core.
+   * Without serializers, keys and values are sent as bytes *(deviation)*.
+   * Once per process it emits an `ExperimentalWarning`.
    */
   constructor(options: {
     /** The producer configs: a plain object of Java's ProducerConfig keys. */
@@ -420,45 +407,29 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
    */
   constructor(configs: ProducerConfigs & SerdeConfigs<K, V>);
   constructor(options: unknown) {
-    // The serializers create() awaited for this construction, taken before
-    // anything else runs.
-    const given = awaited;
+    // What create() made for this construction, taken before anything else
+    // runs: the constructor frees its parsed configuration.
+    const prepared = awaited;
     awaited = null;
-    const form = CONSTRUCTOR_FORMS.match(options, arguments.length);
-    const configs = checkConfigs(CONSTRUCTOR_FORMS.value(options, 'configs'));
-    const keyArgument = form === 0 ? null : checkSerializer(CONSTRUCTOR_FORMS.value(options, 'keySerializer'), 'keySerializer');
-    const valueArgument = form === 0 ? null : checkSerializer(CONSTRUCTOR_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
-    // A serializer given wins, and its config key is ignored; a null one (or
-    // none) is the config key's, as Java's `if (keySerializer == null)`. The
-    // keys the config functions read stay out of the core's configuration.
-    const read = given?.read ?? new Set<string>();
-    let keyConfigured: Serializer<unknown> | null = given?.key ?? null;
-    let valueConfigured: Serializer<unknown> | null = given?.value ?? null;
-    // How many serializers construction has taken, key first: Java's
-    // constructor assigns the key serializer's plugin, then the value's, and
-    // its catch closes only those already assigned.
-    let taken = 0;
+    let built;
     try {
-      if (keyArgument === null && given === null) keyConfigured = configuredSerializer(configs, 'key.serializer', read);
-      taken = 1;
-      if (valueArgument === null && given === null) valueConfigured = configuredSerializer(configs, 'value.serializer', read);
-      taken = 2;
-      this.#keySerializer = keyArgument ?? keyConfigured;
-      this.#valueSerializer = valueArgument ?? valueConfigured;
-      this.#handle = native.producerCreate(configEntries(configs, read));
+      const form = CONSTRUCTOR_FORMS.match(options, arguments.length);
+      const configs = checkConfigs(CONSTRUCTOR_FORMS.value(options, 'configs'));
+      const keyArgument = form === 0 ? null : checkSerde(SERIALIZER, CONSTRUCTOR_FORMS.value(options, 'keySerializer'), 'keySerializer');
+      const valueArgument =
+        form === 0 ? null : checkSerde(SERIALIZER, CONSTRUCTOR_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
+      built = construct(SERIALIZER, configs, [keyArgument, valueArgument], prepared, (config) =>
+        // Outside every mark: its drains run in the context it is built in.
+        outsideMarks(() => native.producerCreate(config)),
+      );
     } catch (error) {
-      // Java's constructor closes the serializers it has taken in the catch
-      // around its body, whose failure it relabels "Failed to construct kafka
-      // producer" (the core's KafkaError, or the config function's failure).
-      // A ConfigError of the configuration's check is thrown before that
-      // catch: the serializers given stay open, as in Java. Those the config
-      // functions made are the producer's own, and nobody else can close
-      // them.
-      const construction = isConstructionFailure(error);
-      if (taken >= 1) closeSerializer(construction ? (keyArgument ?? keyConfigured) : keyConfigured, 'keySerializer');
-      if (taken >= 2) closeSerializer(construction ? (valueArgument ?? valueConfigured) : valueConfigured, 'valueSerializer');
+      // A check that failed before construct() took the parsed configuration.
+      if (prepared !== null) native.configFree(prepared.config);
       throw error;
     }
+    this.#keySerializer = built.key as Serializer<unknown> | null;
+    this.#valueSerializer = built.value as Serializer<unknown> | null;
+    this.#handle = built.handle;
     warnPreview();
     debug('KafkaProducer created');
   }
@@ -523,13 +494,16 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       // The arguments as checked now, so that the constructor gets the same
       // ones once the functions have returned.
       const configs = { ...checkConfigs(CREATE_FORMS.value(options, 'configs')) };
-      const keySerializer = form === 0 ? null : checkSerializer(CREATE_FORMS.value(options, 'keySerializer'), 'keySerializer');
-      const valueSerializer = form === 0 ? null : checkSerializer(CREATE_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
-      const read = new Set<string>();
-      return awaitedSerializers(configs, [keySerializer, valueSerializer], read).then(([key, value]) => {
-        awaited = { key, value, read };
+      const keySerializer = form === 0 ? null : checkSerde(SERIALIZER, CREATE_FORMS.value(options, 'keySerializer'), 'keySerializer');
+      const valueSerializer = form === 0 ? null : checkSerde(SERIALIZER, CREATE_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
+      return prepare(SERIALIZER, configs, [keySerializer, valueSerializer]).then((made) => {
+        awaited = made;
         try {
-          return new KafkaProducer<unknown, unknown>({ configs: configs as ProducerConfigs, keySerializer, valueSerializer });
+          return new KafkaProducer<unknown, unknown>({
+            configs: configs as ProducerConfigs,
+            keySerializer: keySerializer as Serializer<unknown> | null,
+            valueSerializer: valueSerializer as Serializer<unknown> | null,
+          });
         } finally {
           awaited = null;
         }
@@ -542,8 +516,8 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
 
   // Java's close closes both serializers; a failure is a process warning.
   #closeSerializers(): void {
-    closeSerializer(this.#keySerializer, 'keySerializer');
-    closeSerializer(this.#valueSerializer, 'valueSerializer');
+    closeSerde(SERIALIZER, this.#keySerializer, 'keySerializer');
+    closeSerde(SERIALIZER, this.#valueSerializer, 'valueSerializer');
   }
 
   send(options: {
@@ -728,7 +702,14 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     // the thenable did, and the core's report waits for that
     // (native/producer.c, send_defer). A callback returning nothing allocates
     // no Promise. The addon calls this in the callback's turn: one callback at
-    // a time, in completion order (native/producer.c, send_on_completion).
+    // a time, in completion order (native/producer.c, send_on_completion), in
+    // the drain or, for a callback that waited for its turn, from
+    // send_run_queued. Either way the callback runs under its mark
+    // (src/internal/callback_mark.ts), which names this producer by its token
+    // and ends once the callback has reported: when it returns or throws, or
+    // when its Promise settles (completeWhenSettled). So flush() and close()
+    // see it before and after the callback's first await (JS conventions,
+    // Threads and callbacks).
     // Metadata the addon could not build is null, its error the failure: the
     // callback gets Java's metadata of a failed record, with the partition
     // the core gave the record (`assigned`) when the addon could read it.
@@ -744,16 +725,18 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       let failure: string | undefined;
       let returned: unknown;
       if (userCallback !== null) {
+        const mark = newMark(this.#markToken);
         try {
-          returned = userCallback({ metadata, exception: error });
+          returned = runMarked(mark, userCallback, { metadata, exception: error });
           // Java's void: reported at once, with no Promise (the common case).
           // Any other result is Promise.resolve(result), reported once it
           // settled (javascript/CLAUDE.md, JavaScript Binding Conventions, Threads
           // and callbacks).
-          if (returned !== undefined) return completeWhenSettled(returned, future, metadata, error);
+          if (returned !== undefined) return completeWhenSettled(returned, future, metadata, error, mark);
         } catch (thrown) {
           failure = thrownMessage(thrown);
         }
+        endMark(mark);
       }
       return completeRecord(future, metadata, error, failure);
     };
@@ -800,6 +783,12 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       // Java's flush() takes nothing: an argument (1.x's flush(timeout,
       // callback)) is refused, never dropped, and so is flush(undefined).
       FLUSH_FORMS.match(options, arguments.length);
+      // The mark of a send callback, one of the binding's listed checks (JS
+      // conventions, Threads and callbacks): inside one of this
+      // producer's own callbacks, before or after an await, flush() would
+      // wait for that callback, so it rejects as Java's flush() does on its
+      // I/O thread.
+      if (inCallbackOf(this.#markToken)) throw new KafkaError({ message: FLUSH_IN_CALLBACK });
     } catch (error) {
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the check threw: an Error of the client's (typed unknown by catch)
       return Promise.reject(error);
@@ -831,19 +820,7 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with the error the core reported, a client Error src/internal/errors.ts built (typed unknown at the native boundary)
         if (error !== null) return reject(error);
         try {
-          resolve(
-            (partitions ?? []).map(
-              (fields) =>
-                new PartitionInfo({
-                  topic: fields.topic,
-                  partition: fields.partition,
-                  leader: nodeOf(fields.leader),
-                  replicas: fields.replicas === null ? null : fields.replicas.map((n) => nodeOf(n) as Node),
-                  inSyncReplicas: fields.inSyncReplicas === null ? null : fields.inSyncReplicas.map((n) => nodeOf(n) as Node),
-                  offlineReplicas: fields.offlineReplicas === null ? null : fields.offlineReplicas.map((n) => nodeOf(n) as Node),
-                }),
-            ),
-          );
+          resolve((partitions ?? []).map(partitionInfoOf));
         } catch (thrown) {
           // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what building the values threw (typed unknown by catch)
           reject(thrown);
@@ -879,6 +856,12 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the checks threw: an Error of the client's or JavaScript's (typed unknown by catch)
       return Promise.reject(error);
     }
+    // The mark of a send callback (JS conventions, Threads and callbacks):
+    // inside one of this producer's own callbacks the core's close would wait
+    // for that callback's report, so it closes with a zero timeout and
+    // resolves at once. A negative timeout goes on to the FFI, which
+    // rejects it first, as Java checks it first.
+    if ((timeoutMs === null || timeoutMs >= 0) && inCallbackOf(this.#markToken)) return this.#closeInCallback(timeoutMs);
     debug('KafkaProducer closing, timeout %s', form === 0 ? 'none' : String(timeoutMs));
     return new Promise<void>((resolve, reject) => {
       native.producerClose(this.#handle, timeoutMs, (error, closedNow) => {
@@ -893,6 +876,38 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
         else resolve();
       });
     });
+  }
+
+  // Java's close(Duration) on its I/O thread (KafkaProducer#close): the
+  // warning for a timeout above zero, Java's close() naming Long.MAX_VALUE,
+  // then a close with a zero timeout, which does not join. The Promise
+  // resolves at once, before the core's answer: after the callback's first
+  // await, or in a callback that waited for its turn, that answer waits for
+  // the callback's report, while in the drain's synchronous part the core
+  // sees the callback and answers once the close ends. The answer closes the
+  // serializers, and an error in it has nowhere else to go.
+  #closeInCallback(timeoutMs: number | bigint | null): Promise<void> {
+    try {
+      const shown = timeoutMs ?? UNTIMED_CLOSE_MS;
+      if (shown > 0) {
+        process.emitWarning(
+          `Overriding close timeout ${String(shown)} ms to 0 ms in order to prevent useless blocking due to self-join. ` +
+            'This means you have incorrectly invoked close with a non-zero timeout from the producer call-back.',
+        );
+      }
+      debug('KafkaProducer closing from its callback, timeout 0');
+      native.producerClose(this.#handle, 0, (error, closedNow) => {
+        if (closedNow) {
+          this.#closeSerializers();
+          debug('KafkaProducer closed');
+        }
+        if (error !== null) warn(error);
+      });
+    } catch (error) {
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the addon threw (typed unknown by catch)
+      return Promise.reject(error);
+    }
+    return Promise.resolve();
   }
 
   [Symbol.asyncDispose](): Promise<void> {

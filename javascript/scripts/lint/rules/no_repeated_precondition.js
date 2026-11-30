@@ -22,10 +22,14 @@
 // of a precondition the FFI or the core checks (`repeated-precondition`), so
 // the binding cannot raise it itself. The binding's own listed checks (the
 // argument forms, run-time types, the 2^53 and integer range checks, the
-// serde config keys, `new.target`, the `group.id` check of groupMetadata())
-// write their own messages, none of them below. The closed-client messages
-// are check-no-closed-flag's. Not checked: a precondition repeated under
-// another message, or with none.
+// serde config keys, `new.target`, the `group.id` check of groupMetadata(),
+// and the mark of a send callback, for flush() and close()) write their
+// own messages, none of them below, except where a listed check gives Java's
+// own answer to a call the core cannot see: such a message is allowed at its
+// one site, the file of that check, and a site that exists but writes it no
+// more is a finding (`precondition-unused-site`). The closed-client messages are
+// check-no-closed-flag's. Not checked: a precondition repeated under another
+// message, or with none.
 
 const { tsLiterals, cLiterals, holds } = require('../literals');
 
@@ -35,7 +39,13 @@ const PRECONDITIONS = [
   ['Invalid negative timeout', "Java's Timer; the consumer FFI checks a negative timeout"],
   ['Timeout must not be negative', "the core's _with_timeout check, which the consumer FFI reports"],
   ['is not safe for multi-threaded access', "the consumer's busy check, which the FFI reports (Q48)"],
-  ['invocation inside a callback is not permitted', 'flush() inside a send callback, which the core refuses (Q46)'],
+  [
+    'invocation inside a callback is not permitted',
+    'flush() inside a send callback, which the core refuses in its drain (Q46)',
+    // The binding's own listed check: KafkaProducer.flush() under its send
+    // callback's mark, before or after the callback's first await.
+    'src/producer/kafka_producer.ts',
+  ],
   [
     'Consumer is not subscribed to any topics or assigned any partitions',
     'poll() on a consumer with nothing to fetch, which the core checks',
@@ -44,7 +54,7 @@ const PRECONDITIONS = [
 
 module.exports = {
   name: 'check-no-repeated-precondition',
-  kinds: ['repeated-precondition'],
+  kinds: ['repeated-precondition', 'precondition-unused-site'],
   needs: ['program'],
   PRECONDITIONS,
   hint:
@@ -53,14 +63,30 @@ module.exports = {
   check(ctx) {
     const findings = [];
     let checked = 0;
+    const used = new Set();
     for (const lit of [...tsLiterals(ctx), ...cLiterals(ctx)]) {
       checked++;
-      const hit = PRECONDITIONS.find(([text]) => holds(lit, text));
+      const hit = PRECONDITIONS.find(([text, , site]) => {
+        if (!holds(lit, text)) return false;
+        if (lit.rel !== site) return true;
+        used.add(text);
+        return false;
+      });
       if (hit) {
         findings.push({
           kind: 'repeated-precondition',
           subject: `${lit.rel}:${lit.line}`,
           message: `writes "${hit[0]}", the message of a precondition the binding does not repeat (${hit[1]})`,
+        });
+      }
+    }
+    for (const [text, , site] of PRECONDITIONS) {
+      // Only where the site exists: a project without it allows nothing there.
+      if (site !== undefined && !used.has(text) && ctx.files([site]).length > 0) {
+        findings.push({
+          kind: 'precondition-unused-site',
+          subject: site,
+          message: `is the one site allowed to write "${text}", and writes it no more`,
         });
       }
     }
