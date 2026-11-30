@@ -19,7 +19,7 @@
 // included. Without pairs every configured entity is described. With --strict only entities made of exactly the given types match;
 // otherwise entities with further types do too.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeClientQuotas user alice client-id ANY
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeClientQuotas user alice client-id ANY
 
 using System;
 using System.Collections.Generic;

@@ -16,7 +16,7 @@
 // members: the broker rejects the change while consumers are in the group. A group that does not exist yet
 // is created with the given offsets.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterConsumerGroupOffsets orders-app \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterConsumerGroupOffsets orders-app \
 //         orders 0 42 orders 1 17
 
 using System;

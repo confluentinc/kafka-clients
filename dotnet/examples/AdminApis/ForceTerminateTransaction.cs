@@ -17,7 +17,7 @@
 // targets one id and also aborts a prepared two-phase-commit transaction, which a producer with
 // transaction.two.phase.commit.enable leaves open on purpose until its external coordinator decides.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ForceTerminateTransaction my-transactional-id
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ForceTerminateTransaction my-transactional-id
 
 using System;
 using Confluent.Kafka.Admin;

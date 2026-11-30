@@ -22,7 +22,7 @@
 // The broker must have delegation tokens enabled (delegation.token.secret.key) and the connection must be
 // authenticated with SASL (not with a delegation token) or two-way TLS.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 CreateDelegationToken \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreateDelegationToken \
 //         -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=PLAIN \
 //         -X 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="secret";' \
 //         --renewer=User:bob

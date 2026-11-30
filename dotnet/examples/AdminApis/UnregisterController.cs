@@ -20,8 +20,8 @@
 // A broker forwards the request to the active controller. With -X bootstrap.controllers=... the client sends
 // it to the controllers directly; the first argument is then not used:
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 UnregisterController 3001
-//     dotnet run -c Release --project AdminApis -- - UnregisterController \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 UnregisterController 3001
+//     dotnet run -c Release -f net10.0 --project AdminApis -- - UnregisterController \
 //         -X bootstrap.controllers=localhost:9093 3001
 
 using System;

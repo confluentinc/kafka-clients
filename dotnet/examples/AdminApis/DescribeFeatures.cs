@@ -16,7 +16,7 @@
 // cluster currently runs, and the version ranges the answering node supports. With --node-id that node
 // answers, otherwise any broker does.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeFeatures
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeFeatures
 
 using System;
 using System.Collections.Generic;

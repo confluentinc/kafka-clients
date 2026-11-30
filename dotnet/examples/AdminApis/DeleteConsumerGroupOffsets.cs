@@ -15,7 +15,7 @@
 // Deletes a group's committed offsets for the given partitions with IAdmin.DeleteConsumerGroupOffsets. The
 // broker refuses to delete the offsets of a topic the group is still subscribed to.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DeleteConsumerGroupOffsets orders-app \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DeleteConsumerGroupOffsets orders-app \
 //         orders 0 orders 1
 
 using System;

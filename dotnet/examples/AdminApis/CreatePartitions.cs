@@ -16,7 +16,7 @@
 // number of partitions it should have, which must be larger than its current count: Kafka never removes
 // partitions. The broker places the new partitions' replicas.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 CreatePartitions orders 6 payments 4
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreatePartitions orders 6 payments 4
 
 using System;
 using System.Collections.Generic;

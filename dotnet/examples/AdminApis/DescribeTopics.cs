@@ -16,7 +16,7 @@
 // replicas and in-sync replicas. With --authorized-operations the broker also returns the operations the
 // caller may perform on each topic.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeTopics --authorized-operations orders
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeTopics --authorized-operations orders
 
 using System;
 using System.Collections.Generic;

@@ -18,7 +18,7 @@
 // default (num.partitions, default.replication.factor). With --validate-only the broker checks the request
 // without creating anything.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 CreateTopics orders:3:1 payments
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreateTopics orders:3:1 payments
 
 using System;
 using System.Collections.Generic;

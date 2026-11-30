@@ -18,7 +18,7 @@
 // Without users every user with a credential is described. A given user without one fails with a
 // resource-not-found error.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeUserScramCredentials alice bob
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeUserScramCredentials alice bob
 
 using System;
 using System.Collections.Generic;

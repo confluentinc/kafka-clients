@@ -18,7 +18,7 @@
 // record at or after that time). With read_committed the latest offset stops at the last stable offset,
 // before any open transaction.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListOffsets read_uncommitted \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListOffsets read_uncommitted \
 //         orders 0 earliest orders 1 timestamp:1700000000000
 
 using System;

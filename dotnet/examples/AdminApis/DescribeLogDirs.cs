@@ -16,7 +16,7 @@
 // bytes and, per replica it holds, the replica's size and offset lag. A future replica is one the broker is
 // moving into that directory.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeLogDirs 0 1 2
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeLogDirs 0 1 2
 
 using System;
 using System.Collections.Generic;
