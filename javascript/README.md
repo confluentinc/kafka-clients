@@ -326,8 +326,8 @@ while the callback is pending, and not after. Another producer's `flush()` and
 throughput only with a callback, which measured on every record at 2.6% on
 Node 22, 6.5% with Node 24's way of carrying `AsyncLocalStorage`, and 8.3%
 for an `async` callback. On Node 22, once a process has run a marked
-callback, each Promise it makes costs a little more, about 48 ns in a
-measurement outside the client.
+callback, each `await` it runs costs about 50 ns more, and each Promise it
+makes about 16 to 25 ns, in a measurement outside the client.
 
 Awaiting the future of the callback's own record or of a record sent later
 still waits for the callback itself and can hang, as Java's untimed `get()`
