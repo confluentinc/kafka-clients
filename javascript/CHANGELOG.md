@@ -130,7 +130,8 @@ newer.
   it, or from a callback that waited for its turn, `close()` waits for that
   callback, and a `flush()` from a callback does too, unless a flush error is
   set, which it rejects with at once, so a callback that awaits either
-  otherwise never settles. A serializer's error, an
+  otherwise never settles: the mock makes no check of `KafkaProducer`'s
+  callback mark, as Java's mock doesn't. A serializer's error, an
   `ApiError` or a `TypeError` included, rejects the mock's `send()` as it is,
   as Java's mock serializes with no `try`. A mock keeps Node running until
   it is closed, and a call made on a closed mock until that call settles, as
@@ -217,6 +218,21 @@ newer.
   Callbacks run one at a time, in the order their records complete, as
   Java's do: a later record's callback starts only once an earlier callback's
   Promise has settled.
+- Inside one of a `KafkaProducer`'s own callbacks, before or after its first
+  `await`, and in a callback that waited for its turn, `flush()` rejects with
+  Java's `KafkaError` "KafkaProducer.flush() invocation inside a callback is
+  not permitted because it may lead to deadlock.", and `close()`, and
+  `close({ timeout })` with a timeout that isn't negative, close as
+  `close({ timeout: 0 })` and resolve at once, after Java's "Overriding close
+  timeout" warning through `process.emitWarning` for no timeout or a positive
+  one. The client marks each callback with `AsyncLocalStorage`: every
+  `await` in it, and every timer and Promise it starts, carry the mark until
+  the callback has returned or its Promise has settled. A `MockProducer`
+  makes no such check, as Java's mock doesn't. With a callback on every
+  record the mark costs 2.6% of send throughput on Node 22, 6.5% under
+  `--experimental-async-context-frame` (Node 24's default) and 8.3% for an
+  `async` callback, by median over 11 runs of 3 million records; without a
+  callback it costs nothing.
 - `KafkaFuture` has Java's members: `completedFuture`, `allOf`,
   `toCompletionStage()` (a `Promise`), `thenApply`, `whenComplete`, `cancel`,
   `get()` and `get(timeout)`, `getNow`, `isCancelled`,

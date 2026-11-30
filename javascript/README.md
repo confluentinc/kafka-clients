@@ -297,18 +297,42 @@ number, is awaited too, so the callback that runs next may have waited for
 its turn behind it. A callback that need not be awaited returns nothing:
 `({ exception }) => { ... }`.
 
-Inside a callback the core runs in its drain, before its first `await`,
-`flush()` of the same producer is refused, as Java's throws, and `close()`
-does not wait: as Java's, it logs a warning and closes as
-`close({ timeout: 0 })`, failing the records still pending with "Producer is
-closed forcefully.". A callback that waited for its turn behind an earlier
-callback's Promise runs once that settled, outside the drain, and is as
-after its first `await`. After the first `await`, `flush()` and `close()`
-wait for the callback itself and can hang, and so does awaiting the future of
-the callback's own record or of a record sent later, each of which completes
-only once its callback ran. A callback Promise that never settles has no time
-limit, as in Java: it holds its record's future, the callbacks of the records
-after it, `flush()` and `close()`, `close({ timeout })` included.
+Inside one of a `KafkaProducer`'s own callbacks, before or after its first
+`await`, and in a callback that waited for its turn behind an earlier
+callback's Promise, the client answers `flush()` and `close()` of that
+producer itself, as Java's do on its I/O thread:
+
+- `flush()` rejects with Java's `KafkaError`, "KafkaProducer.flush()
+  invocation inside a callback is not permitted because it may lead to
+  deadlock.".
+- `close()`, and `close({ timeout })` with a timeout that isn't negative,
+  close as `close({ timeout: 0 })`, failing the records still pending with
+  "Producer is closed forcefully.", and resolve at once: the producer
+  finishes closing, and closes its serializers, once the callback has
+  returned or its Promise has settled. With no timeout or a positive one,
+  Java's warning ("Overriding close timeout … ms to 0 ms …") goes first to
+  `process.emitWarning`. A negative timeout still rejects with "The timeout
+  cannot be negative.".
+
+The client sees the callback through a mark, kept with Node's
+`AsyncLocalStorage`, that every `await` in the callback carries, and that
+ends once the callback has returned, thrown or settled. A timer or Promise
+the callback starts carries it too, until then: its `flush()` is refused
+while the callback is pending, and not after. Another producer's `flush()` and
+`close()`, and a `MockProducer`'s, are not refused. The mark costs
+throughput only with a callback, which measured on every record at 2.6% on
+Node 22, 6.5% with Node 24's way of carrying `AsyncLocalStorage`, and 8.3%
+for an `async` callback. On Node 22, once a process has run a marked
+callback, each Promise it makes costs a little more, about 48 ns in a
+measurement outside the client.
+
+Awaiting the future of the callback's own record or of a record sent later
+still waits for the callback itself and can hang, as Java's untimed `get()`
+on its I/O thread does: each completes only once its callback ran, while a
+timed `get({ timeout })` rejects with `TimeoutError`. A callback Promise that
+never settles has no time limit, as in Java: it holds its record's future,
+the callbacks of the records after it, `flush()` and `close()`,
+`close({ timeout })` included.
 
 ### Parameters by name
 
@@ -537,8 +561,8 @@ as after that `await`. After that `await`,
 `close()` waits for that callback, and a `flush()` from a callback does
 too, unless a flush error is set, which it rejects with at once, as Java's;
 so a callback that awaits either otherwise never settles (`KafkaProducer`
-refuses a `flush()` made before the first `await`, from a callback the core
-runs in its drain).
+refuses a `flush()` and closes at once in its own callbacks, before or after
+their first `await`, a check the mock doesn't make, as Java's mock doesn't).
 Java's public error fields are
 setters, and each call throws the very error it was given:
 

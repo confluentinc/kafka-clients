@@ -613,8 +613,9 @@ export class MockProducer<K, V> implements Producer<K, V> {
    * rejection, the others kept for later calls. Made from one of the mock's
    * callbacks, it waits for that callback, so a callback that awaits it
    * never settles, unless an error is set with `setFlushException`, which it
-   * rejects with at once; `KafkaProducer` refuses it before the first
-   * `await`, from a callback the core runs in its drain.
+   * rejects with at once; `KafkaProducer` refuses it in its own callbacks,
+   * before or after their first `await`, a check the mock doesn't make, as
+   * Java's mock doesn't.
    */
   flush(): Promise<void>;
   flush(options?: unknown): Promise<void> {
@@ -719,7 +720,9 @@ export class MockProducer<K, V> implements Producer<K, V> {
    * mock stays open. It settles once the waiting callbacks ran, then rejects
    * with the oldest error kept. From a callback, before its first `await`, it
    * waits for no callback; after it, for that callback, so a callback that
-   * awaits it never settles.
+   * awaits it never settles: unlike `KafkaProducer`'s, which closes at once
+   * from its own callbacks, before or after their first `await`, the mock
+   * makes no such check, as Java's mock doesn't.
    */
   close(): Promise<void>;
   close(options: CloseArgs): Promise<void>;
