@@ -19,7 +19,9 @@ has the commits, the review and the gate. Its review withdrew ask 17 (§6). On 2
 P8 before the admin branch lands (decision 14). P8 is **done** (2026-11-28): its phase plan, `P8.md`, was
 approved as one phase with its choices 2(a), 3(a) and 4(b), and its "Result" section has the commits, the review
 and the gate. All eight phases are done; the merge with the admin branch is left (decision 14). P9, the fix of
-§10's second item (Q46), which the user approved on 2026-11-30, is planned in `P9.md`, for the user's approval.
+§10's second item (Q46), which the user approved on 2026-11-30, is planned in `P9.md`, and its plan was approved the
+same day with the answers recorded there: no merge of the rules branch, whose Q46 bullet at `0927b761e` governs P9,
+a 5% bar for the spike, choice 4(a), and no `size` property.
 
 - Branch `dev/javascript-consumer-bindings`, on PR #312's head `f62d5fec9` (`origin/dev/javascript-producer-bindings`),
   an ancestor of the branch, and since 2026-11-27 merged with its newer `c0adc2cf5` (`34f8de73b`, P6.md, choice
