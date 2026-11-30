@@ -19,10 +19,11 @@
 // A partition whose preferred replica already leads fails with ElectionNotNeededException, which only means
 // there was nothing to do; when no partition is given, the broker leaves such partitions out of the result.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ElectLeaders preferred orders 0 orders 1
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ElectLeaders preferred orders 0 orders 1
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
 
@@ -44,7 +45,7 @@ internal static class ElectLeaders
             positional[0],
             ("preferred", ElectionType.PREFERRED),
             ("unclean", ElectionType.UNCLEAN));
-        List<TopicPartition> partitions = Cli.ParseTopicPartitions(positional[1..], required: false);
+        List<TopicPartition> partitions = Cli.ParseTopicPartitions(positional.Skip(1).ToArray(), required: false);
 
         // Null partitions elects on every partition; an empty collection would elect on none.
         ElectLeadersResult result = admin.ElectLeaders(electionType, partitions.Count == 0 ? null : partitions);

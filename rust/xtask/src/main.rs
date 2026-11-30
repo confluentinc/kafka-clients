@@ -2951,7 +2951,8 @@ fn print_help() {
                     after an agent fills in the missing entries from the commits since
                     the last release: --agent COMMAND (claude), --model MODEL (opus),
                     --timeout SECS (1200); --no-agent releases the sections as they are;
-                    the release of a pre-release renames the pre-release's section
+                    a later pre-release of the same release, or the release itself,
+                    renames the pre-release's section
   select-tests    Ask an agent which tests the changes from a base branch can affect and write
                   them to ../test-selection/test-selection-<HEAD>.json, keeping the four most
                   recent files there (or to $TEST_SELECTION, relative to the repository root, when

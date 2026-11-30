@@ -20,7 +20,7 @@
 // deletes is printed. The broker must have an authorizer configured (authorizer.class.name), otherwise every
 // filter fails with a security-disabled error.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DeleteAcls \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DeleteAcls \
 //         topic orders literal User:alice ANY any any
 
 using System;

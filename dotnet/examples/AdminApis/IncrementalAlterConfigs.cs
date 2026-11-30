@@ -17,7 +17,7 @@
 // key=SET:value sets a value, key=APPEND:value and key=SUBTRACT:value add items to or remove items from a
 // list value, and key=DELETE reverts the key to its default. Keys not named keep their current value.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 IncrementalAlterConfigs \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 IncrementalAlterConfigs \
 //         topic orders 'retention.ms=SET:86400000;cleanup.policy=APPEND:compact'
 
 using System;
@@ -71,7 +71,7 @@ internal static class IncrementalAlterConfigs
     private static List<AlterConfigOp> ParseOperations(string text)
     {
         List<AlterConfigOp> operations = [];
-        foreach (string spec in text.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        foreach (string spec in text.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
         {
             int equals = spec.IndexOf('=');
             if (equals < 0)
@@ -79,8 +79,8 @@ internal static class IncrementalAlterConfigs
                 throw new UsageException($"invalid operation \"{spec}\": expected key=OP:value or key=DELETE");
             }
 
-            string key = spec[..equals];
-            string operation = spec[(equals + 1)..];
+            string key = spec.Substring(0, equals);
+            string operation = spec.Substring(equals + 1);
             OpType opType;
             string? value;
             if (operation.Equals("delete", StringComparison.OrdinalIgnoreCase))
@@ -98,11 +98,11 @@ internal static class IncrementalAlterConfigs
 
                 opType = Cli.Choose(
                     "operation",
-                    operation[..colon],
+                    operation.Substring(0, colon),
                     ("set", OpType.SET),
                     ("append", OpType.APPEND),
                     ("subtract", OpType.SUBTRACT));
-                value = operation[(colon + 1)..];
+                value = operation.Substring(colon + 1);
             }
 
             operations.Add(new AlterConfigOp(new ConfigEntry(key, value), opType));

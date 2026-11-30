@@ -16,7 +16,7 @@
 // states and --types only the groups of the given types. The call asks every broker; a broker that fails is
 // reported and the listings of the others are still printed.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListGroups --states=stable,empty \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListGroups --states=stable,empty \
 //         --types=consumer,classic
 
 using System;
