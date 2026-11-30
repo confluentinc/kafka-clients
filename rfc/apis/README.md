@@ -22,7 +22,7 @@ than holding them all back for a single large proposal.
 | --- | --- | --- |
 | Rust | `rust.md` | Proposed |
 | Python | `python.md` | Draft |
-| .NET | `dotnet.md` | Planned |
+| .NET | `dotnet.md` | Draft |
 | JavaScript | `javascript.md` | Planned |
 | C / C++ | `c-cpp.md` | Planned |
 | Go | `go.md` | Planned |
