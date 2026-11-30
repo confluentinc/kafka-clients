@@ -16,7 +16,7 @@
 // given offset is removed and the partition's low watermark moves to it; offset -1 deletes up to the high
 // watermark, that is every record currently in the partition.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DeleteRecords orders 0 100 orders 1 -1
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DeleteRecords orders 0 100 orders 1 -1
 
 using System;
 using System.Collections.Generic;

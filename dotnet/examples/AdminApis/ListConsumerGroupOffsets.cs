@@ -18,7 +18,7 @@
 // is still open is left out of the listing, also when it was asked for by name; without it, that partition
 // is listed with its last committed offset. The call does not wait for the transaction either way.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListConsumerGroupOffsets orders-app \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListConsumerGroupOffsets orders-app \
 //         orders 0 orders 1
 
 using System;

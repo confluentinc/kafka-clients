@@ -17,7 +17,7 @@
 // or PrepareCommit, in any case), by producer id, by transactional id regular expression, or with
 // --duration-ms to keep only transactions running for longer than that.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListTransactions --states=Ongoing \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListTransactions --states=Ongoing \
 //         --duration-ms=60000
 
 using System;

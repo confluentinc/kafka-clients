@@ -15,8 +15,8 @@
 // One example per Admin API. The first argument is the brokers, the second names the example to run, and
 // the rest are that example's own:
 //
-//     dotnet run -c Release --project AdminApis -- <bootstrap-brokers> <example> [-X key=value]... [options] [--] <args>
-//     dotnet run -c Release --project AdminApis -- <bootstrap-brokers> <example> --help
+//     dotnet run -c Release -f net10.0 --project AdminApis -- <bootstrap-brokers> <example> [-X key=value]... [options] [--] <args>
+//     dotnet run -c Release -f net10.0 --project AdminApis -- <bootstrap-brokers> <example> --help
 //
 // Each example is one file, named after the IAdmin method it calls. Every admin call returns its Result at
 // once; the Result's KafkaFutures are read with Get(), which throws ExecutionException for a failed one.

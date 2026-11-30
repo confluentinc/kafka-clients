@@ -20,7 +20,7 @@
 // The controller applies the updates in one request; each feature still reports its own outcome. The
 // DescribeFeatures example prints the current levels and the supported ranges.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 UpdateFeatures --validate-only \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 UpdateFeatures --validate-only \
 //         metadata.version 27 upgrade
 
 using System;

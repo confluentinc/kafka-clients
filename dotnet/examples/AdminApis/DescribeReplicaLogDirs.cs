@@ -16,7 +16,7 @@
 // partition and broker id, the log directory that holds it and, while the broker moves it, the directory it
 // moves to.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeReplicaLogDirs orders 0 1 orders 1 2
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeReplicaLogDirs orders 0 1 orders 1 2
 
 using System;
 using System.Collections.Generic;

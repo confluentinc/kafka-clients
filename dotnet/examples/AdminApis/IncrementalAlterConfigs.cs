@@ -17,7 +17,7 @@
 // key=SET:value sets a value, key=APPEND:value and key=SUBTRACT:value add items to or remove items from a
 // list value, and key=DELETE reverts the key to its default. Keys not named keep their current value.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 IncrementalAlterConfigs \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 IncrementalAlterConfigs \
 //         topic orders 'retention.ms=SET:86400000;cleanup.policy=APPEND:compact'
 
 using System;

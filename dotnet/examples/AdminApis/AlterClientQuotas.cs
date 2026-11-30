@@ -19,7 +19,7 @@
 // producer_byte_rate=1048576) and key=REMOVE removes it. With --validate-only the broker checks the
 // alteration without applying it.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterClientQuotas user=alice,client-id=app \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterClientQuotas user=alice,client-id=app \
 //         producer_byte_rate=1048576 request_percentage=REMOVE
 
 using System;

@@ -64,6 +64,32 @@ internal static class Cli
     /// Parses <paramref name="text"/> as a <typeparamref name="T"/>, naming it in the usage error. Only a sign
     /// and digits are a number: no white space around it and no thousands separator, whatever the culture.
     /// </summary>
+#if NETFRAMEWORK
+    public static T Parse<T>(string what, string text, NumberStyles styles = NumberStyles.AllowLeadingSign)
+    {
+        // .NET Framework has no generic math (INumberBase<T>), so each type the examples parse is named here.
+        CultureInfo invariant = CultureInfo.InvariantCulture;
+        object? value = null;
+        if (typeof(T) == typeof(int) && int.TryParse(text, styles, invariant, out int intValue))
+        {
+            value = intValue;
+        }
+        else if (typeof(T) == typeof(long) && long.TryParse(text, styles, invariant, out long longValue))
+        {
+            value = longValue;
+        }
+        else if (typeof(T) == typeof(short) && short.TryParse(text, styles, invariant, out short shortValue))
+        {
+            value = shortValue;
+        }
+        else if (typeof(T) == typeof(double) && double.TryParse(text, styles, invariant, out double doubleValue))
+        {
+            value = doubleValue;
+        }
+
+        return value is T parsed ? parsed : throw new UsageException($"invalid {what}: \"{text}\"");
+    }
+#else
     public static T Parse<T>(string what, string text, NumberStyles styles = NumberStyles.AllowLeadingSign)
         where T : INumberBase<T>
     {
@@ -71,6 +97,7 @@ internal static class Cli
             ? value
             : throw new UsageException($"invalid {what}: \"{text}\"");
     }
+#endif
 
     /// <summary>Picks the value whose name matches <paramref name="text"/>, ignoring case and reading - as _.</summary>
     public static T Choose<T>(string what, string text, params (string Name, T Value)[] choices)
@@ -123,7 +150,11 @@ internal static class Cli
     /// <summary>Lowercase hexadecimal encoding.</summary>
     public static string ToHex(byte[] bytes)
     {
+#if NETFRAMEWORK
+        return BitConverter.ToString(bytes).Replace("-", string.Empty).ToLowerInvariant();
+#else
         return Convert.ToHexString(bytes).ToLowerInvariant();
+#endif
     }
 
     /// <summary>
@@ -134,7 +165,23 @@ internal static class Cli
     {
         try
         {
+#if NETFRAMEWORK
+            // Convert.FromHexString's rules: an even number of hexadecimal digits, nothing else.
+            if (text.Length % 2 != 0)
+            {
+                throw new FormatException();
+            }
+
+            byte[] bytes = new byte[text.Length / 2];
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                bytes[i] = byte.Parse(text.Substring(2 * i, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+            }
+
+            return bytes;
+#else
             return Convert.FromHexString(text);
+#endif
         }
         catch (FormatException)
         {

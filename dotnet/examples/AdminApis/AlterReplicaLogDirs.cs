@@ -19,7 +19,7 @@
 //
 // Needs a broker configured with several log.dirs.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterReplicaLogDirs \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterReplicaLogDirs \
 //         orders 0 1 /var/lib/kafka/data-2
 
 using System;

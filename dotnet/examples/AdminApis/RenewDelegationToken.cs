@@ -19,7 +19,7 @@
 // Only the owner or a renewer may renew a token, over a connection authenticated with SASL (not with a
 // delegation token) or two-way TLS.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 RenewDelegationToken \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 RenewDelegationToken \
 //         -X security.protocol=SASL_PLAINTEXT ... --period-ms=3600000 <hmac_hex>
 
 using System;
