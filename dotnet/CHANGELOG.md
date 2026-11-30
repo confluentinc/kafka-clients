@@ -4,6 +4,16 @@ All notable changes to the `Confluent.Kafka` .NET package are documented in this
 
 Before GA the public API is not stable, and an interface may change even in a minor release.
 
+## [Unreleased]
+
+### Common
+
+- Each client (`KafkaProducer`, `KafkaConsumer`, `KafkaAdminClient` and their
+  async peers) writes a preview warning when it is created: to
+  `System.Diagnostics.Trace`, and to standard error when the application has
+  added no trace listener of its own. The `Confluent.Kafka.DisablePreviewWarning`
+  switch turns it off. The mock clients write none.
+
 ## [4.4.0-beta.0.dev.1] - 2026-11-27
 
 First preview release of the 4.4.0 .NET client, built on the Confluent Kafka

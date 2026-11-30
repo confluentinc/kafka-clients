@@ -83,7 +83,9 @@ internal sealed partial class NativeAdminClient : IDisposable
     {
         IReadOnlyList<KeyValuePair<string, string>> prepared = ClientConfigs.Prepare(configs, ClientKind.Admin);
         IntPtr admin = ConfigMarshal.NewClient(prepared, ClientKind.Admin);
-        return Start(new SafeKafkaAdminClientHandle(admin), isMock: false, flavour);
+        NativeAdminClient client = Start(new SafeKafkaAdminClientHandle(admin), isMock: false, flavour);
+        PreviewWarning.Log();
+        return client;
     }
 
     internal static NativeAdminClient CreateMock(int numBrokers, AdminFlavour flavour = AdminFlavour.Sync)
