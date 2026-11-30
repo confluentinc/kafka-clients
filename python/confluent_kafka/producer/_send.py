@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from types import FunctionType, MethodType
+from types import CodeType, FunctionType, MethodType
 from typing import TYPE_CHECKING, cast
 
 from confluent_kafka._errors import from_ffi_error
@@ -60,16 +60,17 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 __all__ = ["MetadataTuple", "call_callback", "check_callback", "completion_to_python",
-           "failure_metadata",
-           "in_any_callback", "in_callback", "invoke_callback", "mark_completion_thread",
-           "reject_coroutine_callback", "run_callback"]
+           "enter_scope", "failure_metadata",
+           "in_any_callback", "in_callback", "invoke_callback", "leave_scope",
+           "mark_completion_thread", "reject_coroutine_callback", "run_callback"]
 
 # A coroutine callback given to the synchronous producer.
 _COROUTINE_CALLBACK_MESSAGE = "a coroutine send() callback requires an AsyncProducer"
 _CO_COROUTINE = inspect.CO_COROUTINE
 
-# The producer whose completion thread the current thread is, or whose delivery
-# callback runs on it, if any: Java tests ``Thread.currentThread() ==
+# The producer whose completion thread the current thread is, whose delivery
+# callback runs on it, or whose completions it runs (the asyncio producer's
+# loop, see enter_scope), if any: Java tests ``Thread.currentThread() ==
 # this.ioThread`` in ``flush()`` and ``close()``, so any user code the
 # completion thread runs (a callback, a record future's dependants) counts.
 _callback_scope = threading.local()
@@ -142,12 +143,32 @@ def reject_coroutine_callback(callback: Callable[..., object]) -> None:
         raise TypeError(_COROUTINE_CALLBACK_MESSAGE)
 
 
+# The code object of the last plain function check_callback accepted. Read and
+# written whole, so whatever it holds is the code of a function that passed.
+_accepted_code: CodeType | None = None
+
+
 def check_callback(callback: Callable[..., object]) -> None:
     """The ``send()`` callback's keyword contract: it is called as
     ``callback(metadata=..., exception=...)`` and must accept ``**kwargs``, or
     ``send()`` raises ``IllegalArgumentError("callback must accept **kwargs")``
     (CLAUDE.md, Python Binding Conventions, Signatures). One look at the code
-    object for a function or a bound method (``_kwargs.require_kwargs``)."""
+    object for a function or a bound method (``_kwargs.require_kwargs``).
+
+    It runs on every ``send()`` with a callback. For a plain function without
+    ``__wrapped__`` the answer is its code object's (``accepts_kwargs``
+    follows ``__wrapped__`` when there is one), so the code of the last such
+    function accepted is kept, and a function with that code -- the same
+    ``def`` or ``lambda``, a closure made per send included -- passes without
+    the check."""
+    global _accepted_code
+    if type(callback) is FunctionType and getattr(callback, "__wrapped__", None) is None:
+        code = callback.__code__
+        if code is _accepted_code:
+            return
+        require_kwargs(callback, "callback")
+        _accepted_code = code
+        return
     require_kwargs(callback, "callback")
 
 
@@ -209,16 +230,37 @@ def mark_completion_thread(producer: object) -> None:
     _callback_scope.producer = producer
 
 
+def enter_scope(producer: object) -> object:
+    """Mark the current thread as running ``producer``'s completions until
+    :func:`leave_scope` gets what this returns: the asyncio producer's
+    completions on its event loop (``AsyncProducer._pump``), whose user code,
+    the ``send()`` callbacks and the ``then_apply`` functions and
+    ``when_complete`` actions of the records' futures, then sees
+    :func:`in_callback` true, as on the sync producer's completion thread
+    (:func:`mark_completion_thread`). ``None`` clears the mark."""
+    previous = getattr(_callback_scope, "producer", None)
+    _callback_scope.producer = producer
+    return previous
+
+
+def leave_scope(previous: object) -> None:
+    """End :func:`enter_scope`, restoring the mark it returned."""
+    _callback_scope.producer = previous
+
+
 def in_callback(producer: object) -> bool:
     """Whether the current thread is ``producer``'s completion thread (see
-    :func:`mark_completion_thread`) or is running a delivery callback of
-    ``producer`` elsewhere (Java's ``Thread.currentThread() ==
-    this.ioThread``)."""
+    :func:`mark_completion_thread`), is running a delivery callback of
+    ``producer`` elsewhere, or is completing the asyncio ``producer``'s
+    records (see :func:`enter_scope`): Java's ``Thread.currentThread() ==
+    this.ioThread``."""
     return getattr(_callback_scope, "producer", None) is producer
 
 
 def in_any_callback() -> bool:
     """Whether the current thread is a producer's completion thread (see
-    :func:`mark_completion_thread`) or is running a delivery callback of any
-    producer, and so blocks a thread some producer's completions run on."""
+    :func:`mark_completion_thread`), is running a delivery callback of any
+    producer or is completing an asyncio producer's records (see
+    :func:`enter_scope`), and so blocks a thread some producer's completions
+    run on."""
     return getattr(_callback_scope, "producer", None) is not None
