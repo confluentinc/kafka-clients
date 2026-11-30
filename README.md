@@ -1,7 +1,7 @@
 # Rust-Based Kafka Clients
 
 > [!WARNING]
-> **Rust client: Generally Available. Python client: Preview. .NET client: Preview** The Python and .NET clients are not yet recommended for production use, and their public API is not stable before its GA release and may change. We welcome your feedback while the design is still open, see [RFCs and feedback](#rfcs-and-feedback).
+> **Rust client: Generally Available. Python client: Preview. .NET client: Preview** The Python and .NET clients are not yet recommended for production use, and their public API is not stable before the GA release and may change. We welcome your feedback while the design is still open, see [RFCs and feedback](#rfcs-and-feedback).
 
 A high-fidelity, architecture-preserving Rust translation of the Apache Kafka Java client (client only), generated instruction-by-instruction from the original Java sources. This project aims to provide a native Rust Kafka client with the same API, structure, and semantics as the official Java client, following Rust idioms and conventions where appropriate.
 

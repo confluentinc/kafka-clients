@@ -69,6 +69,11 @@ Kafka Java client's (4.4.0), in C# form.
 - Builds for .NET 10, .NET Framework 4.6.2 and .NET Standard 2.0, with Native
   AOT on .NET 10. Native libraries for Linux x64 and arm64 (glibc 2.28 or
   later), macOS arm64, and Windows x64 and x86.
+- Each client (`KafkaProducer`, `KafkaConsumer`, `KafkaAdminClient` and their
+  async peers) writes a preview warning when it is created: to
+  `System.Diagnostics.Trace`, and to standard error when the application has
+  added no trace listener of its own. The `Confluent.Kafka.DisablePreviewWarning`
+  switch turns it off. The mock clients write none.
 
 ### Known limitations
 

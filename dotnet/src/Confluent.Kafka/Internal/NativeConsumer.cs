@@ -356,11 +356,13 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             KafkaException.ThrowIfFfiFailed(ref outErr);
         }
 
-        return Start(
+        NativeConsumer consumer = Start(
             new SafeKafkaConsumerHandle(view, classPointer),
             groupIdDefined: ConfigMarshal.TextOf(prepared, GroupIdConfig) is not null,
             withPump,
             disposal);
+        PreviewWarning.Log();
+        return consumer;
     }
 
     // A null strategy crosses as NULL, which the core refuses with Java's IllegalArgumentException
