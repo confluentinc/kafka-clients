@@ -21,7 +21,9 @@ approved as one phase with its choices 2(a), 3(a) and 4(b), and its "Result" sec
 and the gate. All eight phases are done; the merge with the admin branch is left (decision 14). P9, the fix of
 §10's second item (Q46), which the user approved on 2026-11-30, is planned in `P9.md`, and its plan was approved the
 same day with the answers recorded there: no merge of the rules branch, whose Q46 bullet at `0927b761e` governs P9,
-a 5% bar for the spike, choice 4(a), and no `size` property.
+a 5% bar for the spike, choice 4(a), and no `size` property. The user then accepted the spike's measured cost, about
+9% at worst. P9 is **done** (2026-12-01): its "Result" section has the commits, the review, the gate and the final
+A/B, and the branch is to be autosquashed before it merges (P9.md, Result).
 
 - Branch `dev/javascript-consumer-bindings`, on PR #312's head `f62d5fec9` (`origin/dev/javascript-producer-bindings`),
   an ancestor of the branch, and since 2026-11-27 merged with its newer `c0adc2cf5` (`34f8de73b`, P6.md, choice
@@ -707,7 +709,9 @@ still parked. Row 6 was settled by PR #312's conventions on 2026-11-25 (line 155
 ## 9. Risks
 
 1. The admin branch and this one edit the same shared files; whichever lands second has merge work (decision 14).
-   P8 started before the admin branch lands (2026-11-28), and added nine files to that work (`P8.md`, Result).
+   P8 started before the admin branch lands (2026-11-28), and added nine files to that work (`P8.md`, Result). P9
+   adds `completion_order.js`'s header comment, and the admin client's native construction then needs
+   `outsideMarks` too (`P9.md`, Result).
 2. PR #312 has been force-pushed twice in two days, and the base moved again, by five commits, on 2026-11-25
    (`675c9a99d` to `208abeb64`), then was rewritten the same day (`f62d5fec9`), and the user moved the branch onto
    it. If the base moves, work stops until the user moves the branch.
@@ -721,8 +725,10 @@ still parked. Row 6 was settled by PR #312's conventions on 2026-11-25 (line 155
 9. Two future improvements the consumer could reach aren't built (producer DECISIONS 3). The first is Q49, a
    closed consumer collected with an answer still queued. P7's review found the consumer can't meet it: each
    waiting call keeps the consumer reachable until its answer has run, and the README says so. The second is Q46,
-   a call inside a callback that, after the callback's first `await`, waits for that callback and hangs. The docs
-   list it as an anti-pattern.
+   a call inside a callback that, after the callback's first `await`, waits for that callback and hangs. P9 built
+   it for send callbacks (2026-12-01). The consumer doesn't meet it: its callback window lasts until the report, so
+   the core refuses the calls that would wait (`ConcurrentModificationError`). Its remaining hang is a listener that
+   awaits the call delivering it, which no mark can see, and the README lists it.
 10. The rows still parked in the conventions (decisions 4 to 6) may be decided against the recommendation, which
     reshapes P2 or P6.
 11. Python's split of `KafkaConsumerTest` is only a starting point. Python's mock is pure Python, while this one
@@ -749,7 +755,8 @@ Decided, and not built in this milestone:
   spike measures its cost first, since send callbacks run once per record (line 213). The user asked on 2026-11-25
   for it to be fixed last, after P8. Not built until then: line 213 lists it as a future improvement, which an
   agent builds only once a rule takes its place, and that rule belongs to the rules branch. On 2026-11-30 the rules
-  branch's `34c539893` took its place, for send callbacks, and the user approved the fix: P9 (`P9.md`).
+  branch's `34c539893` took its place, for send callbacks, and the user approved the fix: P9 (`P9.md`), done on
+  2026-12-01.
 - Checking a negative `close()` timeout in the binding, as Python does. Java's `AsyncKafkaConsumer.close` throws
   `IllegalArgumentException("The timeout cannot be negative.")` before it closes, so the consumer stays open, and
   Python's binding throws `IllegalArgumentError` with the same message, one of its listed checks, because a caller's

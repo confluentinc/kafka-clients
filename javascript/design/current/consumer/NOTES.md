@@ -36,6 +36,12 @@ rule rather than repeat it. "Line N" is line N of `javascript/CLAUDE.md` at `8a2
   (`LOCAL_NULL_POINTER`, "options must not be null").
 - A RegExp given as a pattern is refused with a `TypeError` that names `SubscriptionPattern` (JS conventions,
   Signatures, Q15).
+- `KafkaConsumer` and `MockConsumer` build their native consumer through `outsideMarks`
+  (`src/internal/callback_mark.ts`, `marks.exit`), as the producers do (P9, 158-1).
+  - Why: on Node 22 the threadsafe function a construction makes takes the async context of the code that builds it,
+    and the consumer's drain runs its listeners and commit callbacks in that context.
+  - So a consumer built inside a pending send callback would otherwise run them under that callback's mark, and a
+    `flush()` or `close()` of that producer made there would be refused.
 
 ## The deserializers and the configuration
 
