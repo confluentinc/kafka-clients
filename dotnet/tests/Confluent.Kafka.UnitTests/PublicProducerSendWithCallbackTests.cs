@@ -108,7 +108,16 @@ public sealed class PublicProducerSendWithCallbackTests
     [Theory]
     [InlineData(Sync)]
     [InlineData(Async)]
-    public async Task ARefusedSend_KeepsItsStateUntilTheDestroyHasReturned(string flavour)
+    public async Task ARefusedSend_KeepsItsStateUntilTheDestroy_WhichTheCollectorRuns(string flavour)
+    {
+        WeakReference callback = await RefusedThenDisposed(flavour);
+
+        AssertCollected(callback, "the destroy did not release the state of a refused send");
+    }
+
+    // Not inlined, so the producer is unreachable once it returns: only the collector destroys it.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference> RefusedThenDisposed(string flavour)
     {
         IDisposable producer = flavour == Sync ? SyncUnreachable(60000) : await AsyncUnreachable(60000);
         WeakReference callback;
@@ -127,7 +136,8 @@ public sealed class PublicProducerSendWithCallbackTests
             TestTimeout.Run(producer.Dispose, s_deadline);
         }
 
-        AssertCollected(callback, "the destroy did not release the state of a refused send");
+        AssertAlive(callback, "the state of a refused send was released by the Dispose, before the destroy");
+        return callback;
     }
 
     [Fact]
@@ -400,7 +410,7 @@ public sealed class PublicProducerSendWithCallbackTests
 
     private static void AssertCollected(WeakReference reference, string message)
     {
-        for (int i = 0; i < 5 && reference.IsAlive; i++)
+        for (int i = 0; i < 100 && reference.IsAlive; i++)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();

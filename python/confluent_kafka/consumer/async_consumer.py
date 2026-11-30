@@ -692,8 +692,8 @@ class AsyncConsumer(Generic[K, V], _ConsumerState):
         already reported, so one landing after the report is harmless. The
         ``KeyboardInterrupt`` is returned for the task to raise.
 
-        Under the lifecycle lock: ``close()`` clears the handle under it before
-        it frees the handle, so a live handle is not freed meanwhile."""
+        Under the lifecycle lock: ``close()`` clears the handle under it, so no
+        report reaches a closed consumer."""
         interrupted: KeyboardInterrupt | None = None
         while True:
             try:

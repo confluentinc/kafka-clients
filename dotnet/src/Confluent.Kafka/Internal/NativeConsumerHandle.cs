@@ -25,6 +25,8 @@ namespace Confluent.Kafka.Internal;
 /// </summary>
 internal sealed class NativeConsumerHandle : IDisposable
 {
+    private const string ConsumerDestroyedMessage = "consumer destroyed";
+
     private readonly NativeConsumer _owner;
     private readonly SafeConsumerReentrancyHandle _handle;
 
@@ -88,6 +90,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal void Seek(string topic, int partition, long offset)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr outErr = IntPtr.Zero;
         NativeMethods.ConsumerHandleSeekWithOffset(_handle, arguments.TopicPartition(topic, partition), offset, IntPtr.Zero, ref outErr);
@@ -96,6 +99,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal void SeekWithMetadata(string topic, int partition, OffsetAndMetadata offsetAndMetadata)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr outErr = IntPtr.Zero;
         NativeMethods.ConsumerHandleSeekWithOffsetAndMetadata(
@@ -110,6 +114,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal long Position(string topic, int partition, long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr topicPartition = arguments.TopicPartition(topic, partition);
         while (true)
@@ -130,6 +135,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal long? CurrentLag(string topic, int partition)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr outErr = IntPtr.Zero;
         sbyte present = NativeMethods.ConsumerHandleCurrentLag(
@@ -141,6 +147,7 @@ internal sealed class NativeConsumerHandle : IDisposable
     internal IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?> Committed(
         (string Topic, int Partition)[] partitions, long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr list = arguments.TopicPartitionList(partitions);
         while (true)
@@ -162,6 +169,7 @@ internal sealed class NativeConsumerHandle : IDisposable
     internal IReadOnlyDictionary<TopicPartition, long> BeginningOffsets(
         (string Topic, int Partition)[] partitions, long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr list = arguments.TopicPartitionList(partitions);
         IntPtr outErr = IntPtr.Zero;
@@ -174,6 +182,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal IReadOnlyDictionary<TopicPartition, long> EndOffsets((string Topic, int Partition)[] partitions, long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr list = arguments.TopicPartitionList(partitions);
         IntPtr outErr = IntPtr.Zero;
@@ -187,6 +196,7 @@ internal sealed class NativeConsumerHandle : IDisposable
     internal IReadOnlyDictionary<TopicPartition, OffsetAndTimestamp?> OffsetsForTimes(
         NativeConsumer.TimestampsSnapshot timestampsToSearch, long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr timestamps = arguments.LongMap(
             timestampsToSearch.Topics, timestampsToSearch.Partitions, timestampsToSearch.Timestamps, timestampsToSearch.Count);
@@ -200,6 +210,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal IReadOnlyList<PartitionInfo> PartitionsFor(string topic, long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr topicPointer = arguments.Utf8(topic);
         while (true)
@@ -220,6 +231,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal IReadOnlyDictionary<string, IReadOnlyList<PartitionInfo>> ListTopics(long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         while (true)
         {
             IntPtr outErr = IntPtr.Zero;
@@ -246,6 +258,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal void CommitSync(long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using ConsumerCallbackReporter.HandleCommitScope commit = _owner.EnterHandleCommit();
         while (true)
         {
@@ -271,6 +284,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal void CommitSync(OffsetsSnapshot offsets, long? timeoutMs)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr map = arguments.OffsetMap(offsets);
         using ConsumerCallbackReporter.HandleCommitScope commit = _owner.EnterHandleCommit();
@@ -298,6 +312,7 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     internal void CommitAsync()
     {
+        ThrowIfOwnerTornDown();
         using ConsumerCallbackReporter.HandleCommitScope commit = _owner.EnterHandleCommit();
         IntPtr outErr = IntPtr.Zero;
         NativeMethods.ConsumerHandleCommitAsync(_handle, IntPtr.Zero, ref outErr);
@@ -307,6 +322,11 @@ internal sealed class NativeConsumerHandle : IDisposable
     internal void CommitAsync(IOffsetCommitCallback callback) =>
         _owner.CommitWithRegistration(callback, emptyOffsets: false, callbackHandle =>
         {
+            if (_owner.IsTornDown)
+            {
+                return ConsumerDestroyed();
+            }
+
             using ConsumerCallbackReporter.HandleCommitScope commit = _owner.EnterHandleCommit();
             IntPtr outErr = IntPtr.Zero;
             NativeMethods.ConsumerHandleCommitAsyncWithCallback(_handle, callbackHandle, IntPtr.Zero, ref outErr);
@@ -319,6 +339,11 @@ internal sealed class NativeConsumerHandle : IDisposable
         IntPtr map = arguments.OffsetMap(offsets);
         _owner.CommitWithRegistration(callback, offsets.Count == 0, callbackHandle =>
         {
+            if (_owner.IsTornDown)
+            {
+                return ConsumerDestroyed();
+            }
+
             using ConsumerCallbackReporter.HandleCommitScope commit = _owner.EnterHandleCommit();
             IntPtr outErr = IntPtr.Zero;
             NativeMethods.ConsumerHandleCommitAsyncWithOffsetsCallback(_handle, map, callbackHandle, IntPtr.Zero, ref outErr);
@@ -329,6 +354,11 @@ internal sealed class NativeConsumerHandle : IDisposable
     internal void CommitAsync(IAsyncOffsetCommitCallback callback) =>
         _owner.CommitWithRegistration(callback, emptyOffsets: false, callbackHandle =>
         {
+            if (_owner.IsTornDown)
+            {
+                return ConsumerDestroyed();
+            }
+
             using ConsumerCallbackReporter.HandleCommitScope commit = _owner.EnterHandleCommit();
             IntPtr outErr = IntPtr.Zero;
             NativeMethods.ConsumerHandleCommitAsyncWithCallback(_handle, callbackHandle, IntPtr.Zero, ref outErr);
@@ -341,6 +371,11 @@ internal sealed class NativeConsumerHandle : IDisposable
         IntPtr map = arguments.OffsetMap(offsets);
         _owner.CommitWithRegistration(callback, offsets.Count == 0, callbackHandle =>
         {
+            if (_owner.IsTornDown)
+            {
+                return ConsumerDestroyed();
+            }
+
             using ConsumerCallbackReporter.HandleCommitScope commit = _owner.EnterHandleCommit();
             IntPtr outErr = IntPtr.Zero;
             NativeMethods.ConsumerHandleCommitAsyncWithOffsetsCallback(_handle, map, callbackHandle, IntPtr.Zero, ref outErr);
@@ -350,11 +385,33 @@ internal sealed class NativeConsumerHandle : IDisposable
 
     public void Dispose() => _handle.Dispose();
 
+    // The core's error for a blocking operation once the consumer is destroyed: the consumer's teardown ends its use
+    // the same way, though the collector destroys the native consumer only later, so what a handle the user still
+    // holds sees after the consumer's Dispose does not change. Its reads and its wakeup go on, as after the destroy.
+    private static IntPtr ConsumerDestroyed()
+    {
+        using Utf8Marshal.PinnedUtf8String message = Utf8Marshal.Pin(ConsumerDestroyedMessage);
+        IntPtr outErr = IntPtr.Zero;
+        IntPtr error = NativeMethods.ErrorLocalIllegalState(message.Pointer, ref outErr);
+        KafkaException.ThrowIfFfiFailed(ref outErr);
+        return error;
+    }
+
+    private void ThrowIfOwnerTornDown()
+    {
+        if (_owner.IsTornDown)
+        {
+            IntPtr error = ConsumerDestroyed();
+            KafkaException.ThrowIfFfiFailed(ref error);
+        }
+    }
+
     private delegate void PartitionsCall(
         SafeConsumerReentrancyHandle handle, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     private void RunPartitions((string Topic, int Partition)[] partitions, PartitionsCall call)
     {
+        ThrowIfOwnerTornDown();
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr outErr = IntPtr.Zero;
         call(_handle, arguments.TopicPartitionList(partitions), IntPtr.Zero, ref outErr);

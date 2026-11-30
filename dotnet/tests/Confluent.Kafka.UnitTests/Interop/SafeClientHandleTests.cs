@@ -14,9 +14,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
+using Confluent.Kafka.Internal;
 using Confluent.Kafka.Internal.Interop;
 
 using Xunit;
@@ -24,15 +26,21 @@ using Xunit;
 namespace Confluent.Kafka.UnitTests.Interop;
 
 /// <summary>
-/// Tests the <see cref="SafeClientHandle"/> base's destroy, leak warning and class-call reference, over a subclass
-/// whose destroy records the pointer it is given.
+/// Tests the <see cref="SafeClientHandle"/> base's destroy, over a subclass whose destroy records the pointer it is
+/// given: the release destroys, finalization included; a destroy the core refuses while the notify hook runs is
+/// retried on a helper thread, never on the finalizer thread; and the action after the destroy runs once.
 /// </summary>
 public sealed class SafeClientHandleTests
 {
+    private const string RefusedText =
+        "kafka_producer_KafkaProducer_destroy called while a function of the caller's runs on one of the client's threads";
+
+    private static readonly TimeSpan s_deadline = TimeSpan.FromSeconds(30);
+
     private static long s_nextPointer = 0x7A0000;
 
     [Fact]
-    public void CloseExplicitly_DestroysWithTheClassPointer_NeverTheView()
+    public void Release_DestroysWithTheClassPointer_NeverTheView()
     {
         (IntPtr view, IntPtr classPointer) = FakePointers();
         var destroyed = new List<IntPtr>();
@@ -41,55 +49,89 @@ public sealed class SafeClientHandleTests
         Assert.Equal(view, handle.DangerousGetHandle());
 #pragma warning restore CKRDA0005
 
-        handle.CloseExplicitly();
+        handle.Dispose();
 
         Assert.True(handle.IsClosed);
         Assert.Equal(new[] { classPointer }, destroyed);
     }
 
     [Fact]
-    public void Dispose_WithoutTheExplicitTeardown_DoesNotDestroy_AndTracesOneWarning()
+    public void Finalization_DestroysOnce_AndRunsTheActionAfterTheDestroy()
     {
         (IntPtr view, IntPtr classPointer) = FakePointers();
-        using TraceCapture trace = TraceCapture.Start();
         var destroyed = new List<IntPtr>();
-        var handle = new RecordingClientHandle(view, classPointer, destroyed);
+        var after = new List<IntPtr>();
 
-        handle.Dispose();
-        handle.Dispose();
+        WeakReference abandoned = Abandon(view, classPointer, destroyed, after, refusals: 0);
+        CollectUntil(() => Count(after) == 1);
 
-        Assert.True(handle.IsClosed);
-        Assert.Empty(destroyed);
-        string line = Assert.Single(trace.LinesContaining(Marker(classPointer)));
-        Assert.Contains(" Warning: ", line, StringComparison.Ordinal);
-        Assert.Contains(
-            "Confluent.Kafka: " + Marker(classPointer) + " was released without Close or Dispose; the native client is leaked.",
-            line,
-            StringComparison.Ordinal);
+        Assert.False(abandoned.IsAlive);
+        lock (destroyed)
+        {
+            Assert.Equal(new[] { classPointer }, destroyed);
+        }
+
+        Assert.Equal(new[] { classPointer }, Snapshot(after));
     }
 
     [Fact]
-    public void Finalization_DoesNotDestroy_AndTracesOneWarning()
+    public void ARefusedDestroy_IsRetriedOnAHelperThread_WithoutBlockingTheFinalizerThread()
     {
         (IntPtr view, IntPtr classPointer) = FakePointers();
-        using TraceCapture trace = TraceCapture.Start();
         var destroyed = new List<IntPtr>();
+        var after = new List<IntPtr>();
+        var threads = new List<string?>();
 
-        WeakReference abandoned = Abandon(view, classPointer, destroyed);
-        for (int attempt = 0; attempt < 10 && trace.LinesContaining(Marker(classPointer)).Count == 0; attempt++)
+        WeakReference abandoned = Abandon(view, classPointer, destroyed, after, refusals: 3, threads);
+        Stopwatch finalizers = Stopwatch.StartNew();
+        for (int attempt = 0; attempt < 10 && abandoned.IsAlive; attempt++)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
         }
 
+        finalizers.Stop();
         Assert.False(abandoned.IsAlive);
-        lock (destroyed)
+        Assert.True(
+            finalizers.Elapsed < TimeSpan.FromSeconds(5),
+            "The finalizers took " + finalizers.Elapsed + ": a refused destroy blocked the finalizer thread.");
+
+        Stopwatch waited = Stopwatch.StartNew();
+        while (Count(after) == 0 && waited.Elapsed < s_deadline)
         {
-            Assert.Empty(destroyed);
+            Thread.Sleep(1);
         }
 
-        string line = Assert.Single(trace.LinesContaining(Marker(classPointer)));
-        Assert.Contains(" Warning: ", line, StringComparison.Ordinal);
+        Assert.Equal(new[] { classPointer }, Snapshot(after));
+        lock (destroyed)
+        {
+            Assert.Equal(new[] { classPointer }, destroyed);
+        }
+
+        lock (threads)
+        {
+            // Four attempts: the finalizer's, refused, then the helper thread's until one is accepted.
+            Assert.Equal(4, threads.Count);
+            Assert.All(threads.GetRange(1, 3), name => Assert.Equal("confluent-kafka-destroy", name));
+            Assert.NotEqual("confluent-kafka-destroy", threads[0]);
+        }
+    }
+
+    [Fact]
+    public void Counts_CountEachCreatedAndEachDestroyedHandle()
+    {
+        (IntPtr view, IntPtr classPointer) = FakePointers();
+        var destroyed = new List<IntPtr>();
+        (long created, long destroyedBefore) = SafeClientHandle.Counts;
+
+        var handle = new RecordingClientHandle(view, classPointer, destroyed);
+        Assert.True(SafeClientHandle.Counts.Created > created);
+
+        handle.Dispose();
+        handle.Dispose();
+
+        Assert.True(SafeClientHandle.Counts.Destroyed > destroyedBefore);
+        Assert.Equal(new[] { classPointer }, destroyed);
     }
 
     [Fact]
@@ -105,7 +147,7 @@ public sealed class SafeClientHandleTests
             Assert.Equal(classPointer, handle.DangerousAddRefClass(ref added));
             Assert.True(added);
 
-            handle.CloseExplicitly();
+            handle.Dispose();
 
             Assert.False(handle.IsClosed);
             Assert.Empty(destroyed);
@@ -128,7 +170,7 @@ public sealed class SafeClientHandleTests
         (IntPtr view, IntPtr classPointer) = FakePointers();
         var destroyed = new List<IntPtr>();
         var handle = new RecordingClientHandle(view, classPointer, destroyed);
-        handle.CloseExplicitly();
+        handle.Dispose();
 
         bool added = false;
 #pragma warning disable CKRDA0006 // The handle is closed, so each call throws before it takes a reference.
@@ -142,50 +184,109 @@ public sealed class SafeClientHandleTests
         Assert.Equal(new[] { classPointer }, destroyed);
     }
 
-    [Fact]
-    public void ASecondTeardown_DestroysNothingMore()
-    {
-        (IntPtr view, IntPtr classPointer) = FakePointers();
-        var destroyed = new List<IntPtr>();
-        var handle = new RecordingClientHandle(view, classPointer, destroyed);
-
-        handle.CloseExplicitly();
-        handle.CloseExplicitly();
-        handle.Dispose();
-
-        Assert.Equal(new[] { classPointer }, destroyed);
-    }
-
     private static (IntPtr View, IntPtr ClassPointer) FakePointers()
     {
         long view = Interlocked.Add(ref s_nextPointer, 0x100);
         return (new IntPtr(view), new IntPtr(view + 0x10));
     }
 
-    private static string Marker(IntPtr classPointer) =>
-        nameof(RecordingClientHandle) + " 0x" + classPointer.ToInt64().ToString("X");
+    private static int Count(List<IntPtr> list)
+    {
+        lock (list)
+        {
+            return list.Count;
+        }
+    }
+
+    private static IntPtr[] Snapshot(List<IntPtr> list)
+    {
+        lock (list)
+        {
+            return list.ToArray();
+        }
+    }
+
+    private static void CollectUntil(Func<bool> done)
+    {
+        Stopwatch waited = Stopwatch.StartNew();
+        while (!done() && waited.Elapsed < s_deadline)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            Thread.Sleep(1);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static WeakReference Abandon(IntPtr view, IntPtr classPointer, List<IntPtr> destroyed) =>
-        new WeakReference(new RecordingClientHandle(view, classPointer, destroyed));
+    private static WeakReference Abandon(
+        IntPtr view,
+        IntPtr classPointer,
+        List<IntPtr> destroyed,
+        List<IntPtr> after,
+        int refusals,
+        List<string?>? threads = null)
+    {
+        var handle = new RecordingClientHandle(view, classPointer, destroyed, refusals, threads);
+        handle.ReleaseAfterDestroy(() =>
+        {
+            lock (after)
+            {
+                after.Add(classPointer);
+            }
+        });
+        return new WeakReference(handle);
+    }
 
-    /// <summary>A client handle over fake pointers whose destroy records the pointer it is given.</summary>
+    /// <summary>
+    /// A client handle over fake pointers whose destroy records the pointer it is given, after refusing the first
+    /// <c>refusals</c> calls as the core refuses a destroy while the notify hook runs.
+    /// </summary>
     private sealed class RecordingClientHandle : SafeClientHandle
     {
         private readonly List<IntPtr> _destroyed;
+        private readonly List<string?>? _threads;
+        private int _refusals;
 
-        internal RecordingClientHandle(IntPtr view, IntPtr classPointer, List<IntPtr> destroyed)
+        internal RecordingClientHandle(
+            IntPtr view, IntPtr classPointer, List<IntPtr> destroyed, int refusals = 0, List<string?>? threads = null)
             : base(view, classPointer)
         {
             _destroyed = destroyed;
+            _refusals = refusals;
+            _threads = threads;
         }
 
-        protected override void Destroy(IntPtr classPointer)
+        protected override IntPtr DestroyOnce(IntPtr classPointer)
         {
+            if (_threads is not null)
+            {
+                lock (_threads)
+                {
+                    _threads.Add(Thread.CurrentThread.Name);
+                }
+            }
+
+            if (_refusals > 0)
+            {
+                _refusals--;
+                return Refused();
+            }
+
             lock (_destroyed)
             {
                 _destroyed.Add(classPointer);
             }
+
+            return IntPtr.Zero;
+        }
+
+        private static IntPtr Refused()
+        {
+            using Utf8Marshal.PinnedUtf8String message = Utf8Marshal.Pin(RefusedText);
+            IntPtr outErr = IntPtr.Zero;
+            IntPtr error = NativeMethods.ErrorLocalIllegalState(message.Pointer, ref outErr);
+            Assert.Equal(IntPtr.Zero, outErr);
+            return error;
         }
     }
 }

@@ -15,6 +15,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Internal.Interop;
@@ -24,7 +25,8 @@ namespace Confluent.Kafka.Internal;
 /// <summary>
 /// The value source of a future engine of the admin client's flavor, over a native <c>kafka_common_KafkaFuture_t</c>:
 /// one <c>get_cb</c> settles it and then releases the handle; until then every read asks the handle, and a read that
-/// finds it released reads the settled managed state.
+/// finds it released reads the settled managed state. Until the <c>get_cb</c> delivered, the source holds its admin
+/// client's handle, from the root its issue allocates, since the client's destroy would drop the delivery.
 /// </summary>
 internal sealed class NativeFutureSource<T> : IFutureValueSource<T>
 {
@@ -38,10 +40,18 @@ internal sealed class NativeFutureSource<T> : IFutureValueSource<T>
 
     private readonly Action<IntPtr>? _onDelivered;
 
+    // The admin client's handle, until the get_cb delivered.
+    private object? _client;
+
     private NativeFutureSource(
-        SafeKafkaFutureHandle handle, Func<IntPtr, T> convert, AdminFlavour flavour, Action<IntPtr>? onDelivered)
+        SafeKafkaFutureHandle handle,
+        Func<IntPtr, T> convert,
+        AdminFlavour flavour,
+        object? client,
+        Action<IntPtr>? onDelivered)
     {
         _handle = handle;
+        _client = client;
         _convert = convert;
         _onDelivered = onDelivered;
         _future = flavour == AdminFlavour.Sync
@@ -75,16 +85,22 @@ internal sealed class NativeFutureSource<T> : IFutureValueSource<T>
         }
     }
 
-    internal static IKafkaFutureImpl<T> Start(SafeKafkaFutureHandle handle, Func<IntPtr, T> convert, AdminFlavour flavour)
+    // client: the handle of the admin client the future belongs to, held until the get_cb delivered.
+    internal static IKafkaFutureImpl<T> Start(
+        SafeKafkaFutureHandle handle, Func<IntPtr, T> convert, AdminFlavour flavour, object? client)
     {
-        NativeFutureSource<T> source = Create(handle, convert, flavour);
+        NativeFutureSource<T> source = Create(handle, convert, flavour, client);
         source.Issue();
         return source._future;
     }
 
     internal static NativeFutureSource<T> Create(
-        SafeKafkaFutureHandle handle, Func<IntPtr, T> convert, AdminFlavour flavour, Action<IntPtr>? onDelivered = null) =>
-        new NativeFutureSource<T>(handle, convert, flavour, onDelivered);
+        SafeKafkaFutureHandle handle,
+        Func<IntPtr, T> convert,
+        AdminFlavour flavour,
+        object? client,
+        Action<IntPtr>? onDelivered = null) =>
+        new NativeFutureSource<T>(handle, convert, flavour, client, onDelivered);
 
     internal void Issue()
     {
@@ -96,6 +112,7 @@ internal sealed class NativeFutureSource<T> : IFutureValueSource<T>
         catch
         {
             self.Free();
+            _client = null;
             _handle.Dispose();
             throw;
         }
@@ -204,6 +221,7 @@ internal sealed class NativeFutureSource<T> : IFutureValueSource<T>
         finally
         {
             _handle.Dispose();
+            GC.KeepAlive(Interlocked.Exchange(ref _client, null));
         }
     }
 

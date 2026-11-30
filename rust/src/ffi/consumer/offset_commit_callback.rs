@@ -137,6 +137,11 @@ impl OffsetCommitCallback for CCommitCallback {
         offsets: &HashMap<TopicPartition, OffsetAndMetadata>,
         error: Option<&Error>,
     ) -> Result<(), Error> {
+        // The consumer's handle was destroyed: what it left running invokes no commit callback,
+        // as if it had returned.
+        if self.delivery.is_released() {
+            return Ok(());
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let registration = self.registration;
         let offsets = offsets.clone();

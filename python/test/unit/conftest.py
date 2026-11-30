@@ -15,8 +15,10 @@
 """Fixtures shared by the unit test modules."""
 
 import asyncio
+import gc
 import sys
 import threading
+import time
 from collections.abc import Callable, Coroutine, Iterator
 from typing import Any
 
@@ -25,6 +27,73 @@ import pytest
 
 # How long a held completion waits for its release.
 _HOLD_TIMEOUT = 10.0
+
+
+# How long the session's end waits for the collected clients' threads and
+# destroys to settle.
+_SESSION_SETTLE_S = 10.0
+
+
+# What the xfail-marked tests may leave behind: CPython gh-148874 (see
+# test_use_count_interrupt.py) can leave a use counted, so close() never ends
+# and the client, its threads and pytest's record of the failure keep it.
+_XFAIL_LEFTOVERS: dict[str, Any] = {"clients": 0, "threads": set()}
+
+
+@pytest.fixture(autouse=True)
+def _xfail_leftovers(request: pytest.FixtureRequest) -> Iterator[None]:
+    if request.node.get_closest_marker("xfail") is None:
+        yield
+        return
+    gc.collect()
+    created, _, freed = _lib._lifetime_counters()  # noqa: SLF001
+    threads = {t.ident for t in threading.enumerate()}
+    yield
+    gc.collect()
+    created_after, _, freed_after = _lib._lifetime_counters()  # noqa: SLF001
+    _XFAIL_LEFTOVERS["clients"] += (created_after - freed_after) - (created - freed)
+    _XFAIL_LEFTOVERS["threads"] |= {t.ident for t in threading.enumerate()} - threads
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_client_outlives_the_session() -> Iterator[None]:
+    """Every native client the session created is destroyed and freed by its
+    end, once nothing refers to it (the garbage collector destroys a client,
+    never ``close()``: ``confluent_kafka._lifetime``), and the threads the
+    clients started have ended, back to the session's baseline (but for what
+    an xfail-marked test left, ``_xfail_leftovers``)."""
+    baseline = {t.ident for t in threading.enumerate()}
+    yield
+    deadline = time.monotonic() + _SESSION_SETTLE_S
+    while True:
+        gc.collect()
+        created, destroyed, freed = _lib._lifetime_counters()  # noqa: SLF001
+        allowed = max(_XFAIL_LEFTOVERS["clients"], 0)
+        extra = [t for t in threading.enumerate() if t.ident not in baseline
+                 and t.ident not in _XFAIL_LEFTOVERS["threads"] and t.is_alive()]
+        if destroyed == freed and created - freed <= allowed and not extra:
+            return
+        if time.monotonic() > deadline:
+            pytest.fail(f"clients outlived the session: created {created}, destroyed {destroyed}, "
+                        f"freed {freed} (xfail tests may leave {allowed}); threads left: "
+                        f"{[t.name for t in extra]}", pytrace=False)
+        time.sleep(0.05)
+
+
+@pytest.fixture(autouse=True)
+def _forget_raised_parameters(request: pytest.FixtureRequest) -> Iterator[None]:
+    """An exception a test raises from a parameter (a ``parametrize`` value,
+    alive for the whole session) keeps the traceback of its last raise, whose
+    frames hold the client that raised it: dropped after the test, so the
+    session's end sees the clients the tests dropped collected."""
+    yield
+    callspec = getattr(request.node, "callspec", None)
+    for value in (callspec.params.values() if callspec is not None else ()):
+        if isinstance(value, BaseException):
+            value.__traceback__ = None
+            for linked in (value.__cause__, value.__context__):
+                if linked is not None:
+                    linked.__traceback__ = None
 
 
 @pytest.fixture

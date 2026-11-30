@@ -71,7 +71,11 @@ The client examples are:
 
 They follow the C API's conventions (`../README.md`): a fallible function
 takes a trailing `kafka_common_Error_t **out_err` pointing to `NULL`, every
-owned handle is freed with its `_destroy`, and an error is printed with
+owned handle is freed with its `_destroy` (a client is closed, and its
+`__execute_callbacks` run, first: `_destroy` runs no callback, and it is
+called once those calls returned, never from inside a callback or another
+call of the same client, which aborts), and an error
+is printed with
 `kafka_common_Error_to_string`, which renders it as the Rust client's
 `Display` does (`TopicExistsError: Topic 'orders' already exists.`).
 

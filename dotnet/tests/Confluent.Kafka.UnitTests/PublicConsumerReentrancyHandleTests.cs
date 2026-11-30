@@ -388,7 +388,10 @@ public sealed class PublicConsumerReentrancyHandleTests
         SafeConsumerHandle native = consumer.Handle;
         NativeConsumerHandle handle = NativeConsumerHandle.Create(consumer);
 
+        // The consumer leaves its native handle to the collector; released here, it is destroyed only once no call
+        // holds it.
         TestTimeout.Dispose(consumer);
+        native.Dispose();
         Assert.True(native.IsClosed, "a live reentrancy handle must not defer the consumer's destroy");
 
         handle.Dispose();
@@ -405,7 +408,8 @@ public sealed class PublicConsumerReentrancyHandleTests
         Assert.False(native.IsClosed, "disposing a handle must not release its consumer");
 
         TestTimeout.Dispose(consumer);
-        Assert.True(native.IsClosed, "the consumer must release on its own Dispose");
+        native.Dispose();
+        Assert.True(native.IsClosed, "the consumer must be releasable once disposed");
     }
 
     [Fact]
@@ -476,6 +480,7 @@ public sealed class PublicConsumerReentrancyHandleTests
         }
 
         TestTimeout.Dispose(consumer);
+        native.Dispose();
         Assert.True(native.IsClosed, "200 handle round-trips must leave the consumer releasable");
     }
 

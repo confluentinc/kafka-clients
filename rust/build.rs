@@ -393,8 +393,9 @@ mod bindings_header {
  *   - a fallible function f, whose last parameter is already out_err, is
  *     declared as f;
  *   - a `_cb` function is declared as itself: its completion reports every
- *     outcome exactly once, a caught panic included, whether the panic happens
- *     on the calling thread or later on the task running the operation. A
+ *     outcome once, a caught panic included, whether the panic happens on the
+ *     calling thread or later on the task running the operation, unless the
+ *     client is destroyed first. A
  *     completion with no error parameter (kafka_admin_Admin_close_cb,
  *     kafka_admin_Admin_close_with_timeout_cb,
  *     kafka_producer_Callback_on_completion_cb) fires with opaque alone, the
@@ -418,11 +419,46 @@ mod bindings_header {
  * `"Rust panic caught at the FFI boundary in <function>"`,
  * naming the twin for a twin.
  *
+ * A client's _destroy_err (a KafkaProducer's, a KafkaConsumer's, an admin
+ * client's, a mock's) never blocks and never runs a callback: it releases
+ * the handle and drops the callbacks and _cb completions still queued,
+ * which never fire. It never waits, and it is a violated precondition,
+ * reported as a kafka_common_Error_LOCAL_ILLEGAL_STATE with the handle
+ * staying valid, in two cases. One is destroying a client while one of the
+ * caller's functions runs on one of the client's threads (its notify hook, a
+ * C partitioner, serializer or deserializer): destroy it once that function
+ * returned. The other is destroying it on a thread that is inside the
+ * client: from inside a callback the client runs (one that a blocking call
+ * such as flush, close, a transaction call, poll, a commit or unsubscribe
+ * runs on the calling thread, one run by __execute_callbacks, one run by a
+ * blocking kafka_common_KafkaFuture_get of one of its futures, a listener
+ * run by a MockConsumer's rebalance or lose_partitions), from inside its
+ * notify hook or one of its C serializers, deserializers or partitioners, or
+ * from inside any other call on its handle. Java never collects a client
+ * while one of its calls or callbacks runs, and the call around the destroy
+ * would go on with the freed handle. Destroying another client from there is
+ * allowed, and so is destroying this one once the call or the drain
+ * returned. Once _destroy_err returned, none of the caller's
+ * functions runs on a client thread and none starts. Any
+ * use of the handle afterwards, a late __set_callback_result included, is the
+ * caller's error and cannot be detected. The client's event loop then finishes by
+ * itself, as Java's I/O thread outlives a collected client: a producer sends
+ * the records it holds and aborts an open transaction, a consumer leaves its
+ * group, an admin client's pending calls complete or time out; a serializer,
+ * deserializer or partitioner is not called after the destroy. A
+ * kafka_common_KafkaFuture_t of the client stays valid and keeps that work
+ * running, so its blocking get still answers. A binding keeps the client
+ * reachable while a future is outstanding or a callback delivered by its pump
+ * has not fired, so its garbage collector destroys the client only when
+ * nobody is listening; its close() closes the client and pumps
+ * __execute_callbacks until __pending_callbacks reads 0 (with no call of its
+ * own in flight) before it destroys it: each callback fires at most once, and
+ * exactly once that way.
+ *
  * A panic that is a bug may leave the handle it happened on in an
  * inconsistent state: destroy that handle and create a new one. Later calls
  * on it can keep failing, because a poisoned lock is never cleared; its
- * `_destroy_err` still frees it and runs its pending callbacks, each exactly
- * once.
+ * `_destroy_err` still frees it.
  *
  * A blocking function f that has a `_cb` twin, and the twin, take a
  * const kafka_CancellationToken_t *cancellation_token: f before out_err (last
@@ -454,16 +490,16 @@ mod bindings_header {
  * leaves its result for a retry of the same call). A blocking call running
  * the queued callbacks on its thread starts none after the cancel and
  * returns once the running one returned. Those
- * callbacks still fire exactly once, later: keep calling
+ * callbacks still fire once, later, unless the client is destroyed
+ * first: keep calling
  * kafka_producer_Producer__execute_callbacks to receive them, keep each
  * callback's self_ alive until it fired, and report each through
  * kafka_producer_Producer__set_callback_result as usual. A second, ordinary
  * close joins the I/O task. A MockProducer has no interrupt point there.
  * kafka_admin_Admin_close and kafka_admin_Admin_close_with_timeout, and
  * their _err twins, stop waiting and return without an error, as Java's
- * admin close does, while the close finishes in the background
- * (kafka_admin_Admin_destroy waits for it); their _cb twins queue
- * cb(opaque), which carries no error, at once.
+ * admin close does, while the close finishes in the background; their _cb
+ * twins queue cb(opaque), which carries no error, at once.
  * Passing a token that is already cancelled is a mistake, reported as a
  * kafka_common_Error_LOCAL_ILLEGAL_STATE error like a caught panic, by the two
  * admin closes' _err twins too; their _cb twins log it and still queue

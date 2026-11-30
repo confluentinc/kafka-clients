@@ -38,7 +38,7 @@ public abstract class NativeFutureSourceTestBase
     {
         SafeKafkaFutureHandle handle = SafeKafkaFutureHandle.Owned(Completed(s_value, IntPtr.Zero));
 
-        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, value => value.ToInt64(), Flavour);
+        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, value => value.ToInt64(), Flavour, client: null);
 
         Assert.IsAssignableFrom(Flavour == AdminFlavour.Sync ? typeof(KafkaFuture<long>) : typeof(AsyncKafkaFuture<long>), future);
         Assert.True(future.IsSettled);
@@ -53,7 +53,7 @@ public abstract class NativeFutureSourceTestBase
         IntPtr error = Native.ErrorKafkaMessage("boom");
         SafeKafkaFutureHandle handle = SafeKafkaFutureHandle.Owned(Completed(IntPtr.Zero, error));
 
-        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, value => value.ToInt64(), Flavour);
+        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, value => value.ToInt64(), Flavour, client: null);
 
         Assert.True(handle.IsClosed);
         Assert.True(future.IsCompletedExceptionally());
@@ -67,7 +67,7 @@ public abstract class NativeFutureSourceTestBase
         InvalidOperationException thrown = new InvalidOperationException("converter");
         SafeKafkaFutureHandle handle = SafeKafkaFutureHandle.Owned(Completed(s_value, IntPtr.Zero));
 
-        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, _ => throw thrown, Flavour);
+        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, _ => throw thrown, Flavour, client: null);
 
         Assert.True(handle.IsClosed);
         Assert.Same(thrown, future.Failure);
@@ -77,7 +77,7 @@ public abstract class NativeFutureSourceTestBase
     public void AReleasedHandle_ReadsAsDone_AndTryReadLeavesTheSettledStateToTheFuture()
     {
         SafeKafkaFutureHandle handle = SafeKafkaFutureHandle.Owned(Completed(s_value, IntPtr.Zero));
-        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, value => value.ToInt64(), Flavour);
+        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(handle, value => value.ToInt64(), Flavour, client: null);
         IFutureValueSource<long> source = SourceOf(future);
 
         Assert.True(handle.IsClosed);
@@ -99,7 +99,7 @@ public abstract class NativeFutureSourceTestBase
         owner.Dispose();
         Assert.False(owner.IsClosed);
 
-        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(borrowed, value => value.ToInt64(), Flavour);
+        IKafkaFutureImpl<long> future = NativeFutureSource<long>.Start(borrowed, value => value.ToInt64(), Flavour, client: null);
 
         Assert.Equal(42L, future.GetNowUnwrapped(-1L));
         Assert.True(borrowed.IsClosed);

@@ -31,8 +31,9 @@ hook signals it (Threads and callbacks): the ``then_apply`` functions and
 ``when_complete`` actions of the futures run there, so one that blocks blocks the
 client's callbacks, as in Java; reading a sibling future that is already done
 (``get()``, ``get_now()``) is safe there, but waiting there on a pending one never
-ends. The client is thread-safe; ``close()`` frees the native handle only after
-every call using it has returned. After ``close()`` every call raises
+ends. The client is thread-safe; ``close()`` ends only after every call using
+the native handle has returned, and the handle is destroyed once the client is
+collected (``_lifetime``). After ``close()`` every call raises
 ``IllegalStateError("Cannot accept new calls when AdminClient is closing.")``,
 Java's own message for a call on a closing client.
 
@@ -76,14 +77,18 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, overload
 
 import _confluentkafka as _lib  # type: ignore[import-not-found]
 
 from confluent_kafka._args import MISSING, Form, java_forms, reject_str
+from confluent_kafka._async import OffLoopPump
 from confluent_kafka._config import duration_to_ms
 from confluent_kafka._errors import from_ffi_error
+from confluent_kafka._lifetime import attach_destroy
 from confluent_kafka._preview import log_preview_warning
 from confluent_kafka._wait import WAIT_SLICE_S
 from confluent_kafka.admin import _conversions
@@ -263,15 +268,22 @@ class _AdminState:
     """The native admin handle, the closed flag and the uses in flight, shared by
     ``Admin`` and ``AsyncAdmin``.
 
-    The handle lives until the teardown frees it. Every RPC is one *use* of it,
+    The handle lives until the client is collected: its ``weakref.finalize``
+    destroys it then (``_lifetime``), never ``close()``. Every RPC is one *use* of it,
     counted under ``_lifecycle_lock`` around its extension call, which returns at
     once with the call's C result; a use cannot start once ``_closed`` is set. A
     run of the client's queued callbacks is a use too (:meth:`_pump_use`), which can
     start until the teardown begins, so the close's own completion still runs.
     ``close()`` sets ``_closed`` under the same lock, so exactly one ``close()``
-    tears the client down; the teardown waits until no use is left, then frees the
-    handle (``Admin_destroy``), which fires the ``get_cb`` deliveries still pending
-    with ``LOCAL_ILLEGAL_STATE``.
+    tears the client down; the teardown waits until no use is left and runs the
+    callbacks still queued (the ``get_cb`` deliveries of the futures the close
+    completed), which the finalizer's ``Admin_destroy`` would drop.
+
+    Keep-alive: every future an RPC returns holds the client until it is seen
+    done (its delivery ran), through the extension's result object
+    (``AdminResult.set_client``), so a client dropped with a future pending
+    still delivers it; the pump thread and the notify hook hold the client
+    weakly, so an idle client, closed or not, is collected.
     """
 
     def __init__(self) -> None:
@@ -285,8 +297,11 @@ class _AdminState:
         self._lifecycle = threading.Condition(self._lifecycle_lock)
         self._uses = 0
         # The use of every RPC, built once: a call use holds no per-use state,
-        # so one serves every RPC at once.
-        self._rpc_use = _lib.Use(self, _lib.USE_CALL, "_c_admin", error=_closed_error)
+        # so one serves every RPC at once. It reaches the client through a weak
+        # proxy, so a dropped client is in no reference cycle and is freed (and
+        # destroyed by its finalizer) as soon as its last reference goes.
+        self._rpc_use = _lib.Use(weakref.proxy(self), _lib.USE_CALL, "_c_admin",
+                                 error=_closed_error)
 
     def _start(self, configs: dict[str, Any]) -> None:
         """Java's ``KafkaAdminClient.createInternal(new AdminClientConfig(configs,
@@ -301,7 +316,20 @@ class _AdminState:
             raise from_ffi_error(error)
         self._c_admin = c_admin
         _lib.Admin__set_callbacks_notify(c_admin, self._notify_hook())
+        attach_destroy(self, self._native_destroy(c_admin))
         log_preview_warning(_LOG)
+
+    def _native_destroy(self, c_admin: int) -> Callable[[], bool]:
+        """What the client's finalizer runs once it is collected:
+        ``Admin_destroy``, which never blocks and runs no callback (the
+        keep-alive rule leaves none a future waits for), answering ``False``
+        when the core refused it for the moment (``_lifetime`` retries it).
+        It refers to the handle only, never to the client."""
+
+        def destroy() -> bool:
+            return _lib.Admin_destroy(c_admin) is not False
+
+        return destroy
 
     def _notify_hook(self) -> Callable[[], None]:
         """The callable the C API's notify hook fires (from a Rust task, the GIL
@@ -329,21 +357,53 @@ class _AdminState:
             return True
 
     def _teardown(self) -> None:
-        """Wait until no use is left (none can start any more), then free the
-        handle, which runs the callbacks still pending on this thread."""
+        """Wait until no use is left (none can start any more), then run the
+        callbacks the client still owes on this thread, since the finalizer's
+        ``Admin_destroy`` runs none (CLAUDE.md §4): every call has completed
+        with the close, and the ``get_cb`` deliveries of its futures are run
+        here, the ones still on their way included (``Admin__pending_callbacks``
+        counts them until they ran). The handle is destroyed once the client is
+        collected."""
         with self._lifecycle_lock:
             self._tearing_down = True
             while self._uses:
                 self._lifecycle.wait()
             c_admin = self._c_admin
         if c_admin:
-            _lib.Admin_destroy(c_admin)
+            while True:
+                if _lib.Admin__execute_callbacks(c_admin) > 0:
+                    continue
+                if _lib.Admin__pending_callbacks(c_admin) == 0:
+                    break
+                time.sleep(_SETTLE_WAIT_S)
+        # The handle lives on until the client is collected: a delivery asked
+        # for later (a get_cb on a future the core completes just after the
+        # close) is run by a later pump (the sync client's helper, see
+        # _Pump.notify; the asyncio client's loop or helper).
+        with self._lifecycle_lock:
+            self._tearing_down = False
+        # One more run: a delivery queued between the last look above and the
+        # flag's reset had its pump refused.
+        if c_admin:
+            with self._pump_use() as counted:
+                if counted:
+                    _lib.Admin__execute_callbacks(c_admin)
 
     def _call(self, entry: Callable[..., Any], *args: Any) -> Any:
         """One RPC: ``entry(handle, *args)``, an ``Admin_<rpc>`` of the extension,
         which returns the C result at once (Java's RPCs return at once)."""
         with self._rpc_use as c_admin:
-            return entry(c_admin, *args)
+            result = entry(c_admin, *args)
+        # The keep-alive rule: each future of the result holds the client
+        # until it is seen done.
+        result.set_client(self)
+        return result
+
+
+# How long the teardown's last drain sleeps when nothing is queued yet but the
+# client still owes a callback (a `get_cb` delivery of a future the close
+# completed, on its way to the queue).
+_SETTLE_WAIT_S = 0.001
 
 
 class _Pump:
@@ -355,21 +415,44 @@ class _Pump:
     never ends, as its delivery needs this thread. At ``close()`` it stops after
     its current run."""
 
-    __slots__ = ("_state", "_event", "_stopping", "_after", "_thread")
+    __slots__ = ("_state", "_c_admin", "_event", "_stopping", "_after", "_thread", "_late")
 
     def __init__(self, state: _AdminState) -> None:
-        self._state = state
+        # Weakly: an idle client is collected, and its finalizer stops this
+        # thread (stop()). The C struct is held through a reference of the
+        # thread's own (Admin_retain), released when it ends.
+        self._state = weakref.ref(state)
+        self._c_admin = state._c_admin
         self._event = threading.Event()
         self._stopping = False
         self._after: Callable[[], None] | None = None
         self._thread = threading.Thread(target=self._run, name=_PUMP_THREAD_NAME, daemon=True)
+        self._late = OffLoopPump(self._late_pump, _PUMP_THREAD_NAME + "-late")
 
     def start(self) -> None:
-        self._thread.start()
+        _lib.Admin_retain(self._c_admin)
+        try:
+            self._thread.start()
+        except BaseException:
+            _lib.Admin_release(self._c_admin)
+            raise
 
     def notify(self) -> None:
-        """The notify hook: only signals the thread."""
+        """The notify hook: only signals the thread, or, once close() stopped
+        it, starts a helper thread that runs what was queued since (a delivery
+        asked for after the close) and ends."""
+        if self._stopping:
+            self._late.start()
+            return
         self._event.set()
+
+    def _late_pump(self) -> None:
+        state = self._state()
+        if state is None:
+            return
+        with state._pump_use() as counted:
+            if counted:
+                _lib.Admin__execute_callbacks(self._c_admin)
 
     def is_current(self) -> bool:
         """Whether this is the pump thread (a callback calling into the client)."""
@@ -386,22 +469,29 @@ class _Pump:
             self._thread.join()
 
     def _run(self) -> None:
-        state = self._state
-        while True:
-            self._event.wait()
-            self._event.clear()
-            if self._stopping:
-                break
-            with state._pump_use() as counted:
-                if not counted:
+        try:
+            while True:
+                self._event.wait()
+                self._event.clear()
+                if self._stopping:
                     break
-                try:
-                    _lib.Admin__execute_callbacks(state._c_admin)
-                except Exception:  # noqa: BLE001 - the pump thread has no caller
-                    _LOG.exception("Error running the admin client's callbacks")
-        after = self._after
-        if after is not None:
-            after()
+                state = self._state()
+                if state is None:
+                    break
+                with state._pump_use() as counted:
+                    if not counted:
+                        break
+                    try:
+                        _lib.Admin__execute_callbacks(self._c_admin)
+                    except Exception:  # noqa: BLE001 - the pump thread has no caller
+                        _LOG.exception("Error running the admin client's callbacks")
+                # Not held across the wait: an idle client is collectable.
+                del state
+            after, self._after = self._after, None
+            if after is not None:
+                after()
+        finally:
+            _lib.Admin_release(self._c_admin)
 
 
 def close_timeout_ms(timeout: Duration | None) -> int:
@@ -450,6 +540,21 @@ class Admin(_AdminState):
         pump.start()
         return pump.notify
 
+    def _native_destroy(self, c_admin: int) -> Callable[[], bool]:
+        """``_AdminState._native_destroy``, then the pump thread ends (it
+        holds the client weakly, and nothing is left for it to run)."""
+        destroy_client = super()._native_destroy(c_admin)
+        pump = self._pump
+
+        def destroy() -> bool:
+            if not destroy_client():
+                return False
+            if pump is not None:
+                pump.stop()
+            return True
+
+        return destroy
+
     @staticmethod
     def create(*, configs: dict[str, Any]) -> Admin:
         """Create a new Admin with the given configuration.
@@ -479,10 +584,11 @@ class Admin(_AdminState):
         Closing twice is harmless. A negative ``timeout`` raises
         ``IllegalArgumentError``, except that a second ``close()`` returns before
         checking it *(deviation)*. The wait is in short slices: Ctrl+C re-raises at
-        once, the close going on in the core, and the handle is freed when it ends.
-        Called from a callback on the client's pump thread, it does not wait, as
-        Java's ``close`` does not join its own thread: the pump thread frees the
-        handle once the close completed.
+        once, the close going on in the core, and the callbacks still owed run when
+        it ends. Called from a callback on the client's pump thread, it does not
+        wait, as Java's ``close`` does not join its own thread: the pump thread
+        runs what is still owed once the close completed. The native client is
+        destroyed once the client is collected.
         """
         if self._closed:
             return
@@ -507,7 +613,7 @@ class Admin(_AdminState):
 
     def _finish_close(self, closed: threading.Event) -> None:
         """Once the core's close completed: stop the pump thread after its current
-        run, then free the handle (:meth:`_AdminState._teardown`)."""
+        run, then run what is still owed (:meth:`_AdminState._teardown`)."""
         closed.wait()
         pump = self._pump
         if pump is not None:

@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import weakref
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, overload
 
@@ -77,6 +78,7 @@ from confluent_kafka.common.kafka_future import _KafkaFutureImpl
 from ._base import (
     FLUSH_IN_CALLBACK_MESSAGE,
     LONG_MAX_VALUE,
+    WAIT_SLICE_S,
     Completion,
     _ProducerState,
     close_timeout_ms,
@@ -133,6 +135,8 @@ def _free_partitions_payload(payload: tuple[Any, ...]) -> None:
 
 # A record's handover not yet resolved (see _Completion.outcome).
 _HANDOVER_PENDING: Any = object()
+# A record whose handover error send() raised (see _Completion.outcome).
+_HANDOVER_RETHROWN: Any = object()
 
 
 class _Completion:
@@ -141,7 +145,7 @@ class _Completion:
     :meth:`resolve` at its handover.
 
     The delivery callback runs on the producer's callback pump (the completion
-    thread, or the thread ``close()`` runs the callbacks still pending on), one
+    thread, which also runs the ones still queued when ``close()`` ends), one
     at a time, with the GIL held; :meth:`resolve` runs there for a record that
     waited in the core, and on the sending thread, inside
     ``Producer_send_cb``, for one the producer takes or refuses at once. It
@@ -161,13 +165,22 @@ class _Completion:
     scan.
     """
 
-    __slots__ = ("_producer", "_callback", "_future", "_topic", "_partition", "_untrack",
+    __slots__ = ("_producer", "_keep", "_callback", "_future", "_topic", "_partition", "_untrack",
                  "outcome", "_waiter", "_fired", "completed")
 
-    def __init__(self, producer: object, callback: Callback | None,
+    def __init__(self, producer: Producer[Any, Any], callback: Callback | None,
                  future: _KafkaFutureImpl[RecordMetadata], topic: str | None, partition: int | None,
                  untrack: Callable[[_KafkaFutureImpl[RecordMetadata]], None]) -> None:
-        self._producer = producer
+        # The producer's scope token (_send.mark_completion_thread), which the
+        # callback runs under.
+        self._producer = producer._callback_token
+        # The keep-alive rule: the record holds the producer until its callback
+        # fired (the extension's delivery context holds this object until then),
+        # so a producer dropped with records in flight still delivers them. A
+        # record send() rethrew holds it only while the core owes its callback,
+        # until it fires or the close completed (resolve,
+        # _ProducerState._hold_rethrown).
+        self._keep: Producer[Any, Any] | None = producer
         self._callback = callback
         self._future = future
         self._topic = topic
@@ -212,8 +225,18 @@ class _Completion:
         rejected before the append never does. Runs on the sending thread, inside
         Producer_send_cb, for a record the producer takes or refuses at
         once, and on the pump for one that waited in the core for its topic's
-        metadata or for buffer space."""
-        self.outcome = from_ffi_error(error) if error else None
+        metadata or for buffer space. A rethrown record keeps holding the
+        producer only while the core owes its callback (``callback_owed``),
+        until it fires or the producer's close completed, when no callback can
+        fire any more
+        (:meth:`_ProducerState._hold_rethrown`); send() lets go of the error,
+        whose traceback holds the producer."""
+        outcome = from_ffi_error(error) if error else None
+        if outcome is not None:
+            keep = self._keep
+            if keep is not None and not keep._hold_rethrown(self, outcome):
+                self._keep = None
+        self.outcome = outcome
         waiter = self._waiter
         if waiter is not None:
             waiter.set()
@@ -243,7 +266,78 @@ class _Completion:
         complete_record(future, metadata, exception)
         self.completed = True
         self._untrack(future)
+        keep = self._keep
+        self._keep = None
+        if keep is not None and self.outcome is not None:
+            keep._rethrown.discard(self)
         return failure
+
+    def _let_go(self) -> None:
+        """A rethrown record whose callback can no longer fire (the close
+        completed) lets go of the producer."""
+        self._keep = None
+
+
+def _wait_for_completion(c_producer: int) -> None:
+    """The completion thread's wait in :meth:`_ProducerState._settle`: until
+    the notify hook fires, or a moment passes (``Producer_poll`` runs what is
+    queued then)."""
+    _lib.Producer_poll(c_producer, _SETTLE_WAIT_MS)
+
+
+# How long the completion thread's last drain waits for a completion still on
+# its way before it looks again at what the producer owes.
+_SETTLE_WAIT_MS = 5
+
+
+def _run_completions(ref: weakref.ReferenceType[Producer[Any, Any]], c_producer: int,
+                     token: object) -> None:
+    """The completion thread: run the producer's queued callbacks
+    (``Producer_wait`` waits for the notify hook between runs) until ``close()``
+    stops it or the producer is collected, one at a time in completion order.
+
+    It holds the producer strongly while it runs callbacks, so the collector
+    cannot destroy the producer under a callback (one that drops the last
+    reference to it, or one that releases the GIL while another thread
+    collects), and weakly (``ref``) while it waits between two runs, and the C
+    struct through its own reference, released when it ends: an idle producer
+    is collected, and its finalizer's destroy makes ``Producer_wait`` answer
+    -1. The callbacks themselves hold the producer while they are owed (the
+    keep-alive rule).
+
+    The thread is marked as the producer's for its whole life
+    (:func:`mark_completion_thread`, by the producer's token): a call into the
+    producer from any user code it runs, a record future's dependants as well
+    as a ``send()`` callback, is a call from a callback, as Java tests
+    ``Thread.currentThread() == ioThread``."""
+    mark_completion_thread(token)
+    try:
+        while True:
+            producer = ref()
+            if producer is None:
+                return
+            if producer._stop_completions:
+                # close() has completed: every callback the producer still owes
+                # runs here, on this thread, since the finalizer's
+                # Producer_destroy runs none, including one queued by a call
+                # that ends after the close (see _settle).
+                producer._settle(_wait_for_completion)
+                return
+            if producer._teardown_on_completion_thread:
+                producer._teardown_on_completion_thread_now(c_producer)
+                return
+            with producer._pump_use() as counted:
+                if not counted:
+                    return
+            # Held across the run, as .NET's drain holds its SafeHandle.
+            ran = _lib.Producer__execute_callbacks(c_producer)
+            # Not held across the wait: an idle producer is collectable (and,
+            # once no cycle holds it, freed here, its finalizer destroying it).
+            del producer
+            if _lib.Producer_wait(c_producer, 0 if ran else _PUMP_WAIT_MS) < 0:
+                return
+    finally:
+        _lib.Producer_release(c_producer)
 
 
 class Producer(Generic[K, V], _ProducerState):
@@ -266,39 +360,59 @@ class Producer(Generic[K, V], _ProducerState):
         self._teardown_on_completion_thread = False
 
     def _after_start(self) -> None:
-        thread = threading.Thread(target=self._run_completions, name=_COMPLETION_THREAD_NAME,
-                                  daemon=True)
-        self._completion_thread = thread
-        thread.start()
-
-    def _run_completions(self) -> None:
-        """The completion thread: run the producer's queued callbacks
-        (``Producer_poll`` waits for the notify hook between runs) until
-        ``close()`` stops it, one at a time in completion order.
-
-        The thread is marked as the producer's for its whole life
-        (:func:`mark_completion_thread`): a call into the producer from any user
-        code it runs, a record future's dependants as well as a ``send()``
-        callback, is a call from a callback, as Java tests
-        ``Thread.currentThread() == ioThread``."""
-        mark_completion_thread(self)
+        # The thread holds the producer weakly and the C struct strongly (the
+        # struct outlives the producer's finalizer while the thread waits on it).
         c_producer = self._c_producer
-        while not self._stop_completions:
+        _lib.Producer_retain(c_producer)
+        thread = threading.Thread(target=_run_completions,
+                                  args=(weakref.ref(self), c_producer, self._callback_token),
+                                  name=_COMPLETION_THREAD_NAME, daemon=True)
+        self._completion_thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            _lib.Producer_release(c_producer)
+            raise
+
+    def _teardown_on_completion_thread_now(self, c_producer: int) -> None:
+        """The close() a callback asked for has completed (see close). It did
+        not join the I/O task, as Java's close(0) from the I/O thread does
+        not: an ordinary close joins it here, pumping the callbacks of the
+        records it aborts, which the finalizer's Producer_destroy would drop."""
+        joined = threading.Event()
+
+        def closed(error: int) -> None:
+            free_error(error)
+            joined.set()
+
+        _lib.Producer_close_cb(c_producer, closed)
+        while not joined.is_set():
             with self._pump_use() as counted:
                 if not counted:
-                    return
+                    break
                 _lib.Producer_poll(c_producer, _PUMP_WAIT_MS)
-            if self._teardown_on_completion_thread:
-                # The close() a callback asked for has completed (see close).
-                self._destroy()
-                self._close_serializers()
-                return
+        self._settle(_wait_for_completion)
+        self._retire()
+        self._close_serializers()
 
-    def _stop_completion_thread(self) -> None:
+    def _stop_completion_thread(self) -> KeyboardInterrupt | None:
+        """Stop the completion thread and wait for it to end, which it does
+        once it ran every callback the producer owes (see :meth:`_settle`). A
+        Ctrl+C meanwhile does not end the wait, which would let the destroy
+        drop those callbacks: it is returned, for the caller to raise once the
+        close is done."""
         self._stop_completions = True
         thread = self._completion_thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join()
+        if thread is None or thread is threading.current_thread():
+            return None
+        interrupted: KeyboardInterrupt | None = None
+        while thread.is_alive():
+            try:
+                thread.join(WAIT_SLICE_S)
+            except KeyboardInterrupt as exc:
+                if interrupted is None:
+                    interrupted = exc
+        return interrupted
 
     def _run_queued(self, operation: str, entry: Callable[..., None], *args: Any,
                     free: Callable[[tuple[Any, ...]], None] = free_error_payload
@@ -537,7 +651,15 @@ class Producer(Generic[K, V], _ProducerState):
             # thread the other's callback blocks. The blocking C send hands the
             # record over on this thread instead (see the module docstring).
             with self._send_use as c_producer:
-                raise_if_error(_lib.Producer_send(c_producer, native, cb))
+                error = _lib.Producer_send(c_producer, native, cb)
+            if error:
+                # As a rethrown handover on the other path: the record holds the
+                # producer only while the core owes its callback, until the
+                # close completed.
+                cb.resolve(error)
+                outcome = cb.outcome
+                cb.outcome = _HANDOVER_RETHROWN
+                raise outcome
             self._track_sent(cb, future)
             return RecordFuture._of_impl(future)
         with self._send_use as c_producer:
@@ -553,6 +675,10 @@ class Producer(Generic[K, V], _ProducerState):
                 # record is handed over.
                 outcome = cb.wait_handover()
             if outcome is not None:
+                # The core may still hold the completion (the record's callback
+                # may fire later): it must not keep the error, whose traceback
+                # holds this producer, alive.
+                cb.outcome = _HANDOVER_RETHROWN
                 raise outcome
             return RecordFuture._of_impl(future)
         finally:
@@ -684,19 +810,22 @@ class Producer(Generic[K, V], _ProducerState):
                 _lib.Producer_close_with_timeout_cb(c_producer, timeout_ms, completion)
             payload = completion.wait(on_interrupt=force)
         finally:
-            # The completion thread ends, the calls in flight end, then the
-            # handle is freed (running the callbacks still pending here).
-            self._stop_completion_thread()
-            self._destroy()
+            # The completion thread runs every callback the producer still
+            # owes, once the calls in flight ended, and ends; then the handle
+            # is freed (which runs no callback).
+            interrupted = self._stop_completion_thread()
+            self._retire()
             self._close_serializers()
+            if interrupted is not None:
+                raise interrupted
         assert payload is not None
         raise_if_error(payload[0])
 
     def _close_from_callback(self) -> None:
         """Java's ``close(0)`` from the I/O thread, which does not join itself:
         queue a close with a zero timeout and return; once it completes, the
-        completion thread -- the one this callback blocks -- frees the producer
-        and ends (see :meth:`_run_completions`)."""
+        completion thread -- the one this callback blocks -- runs what is
+        still owed and ends (see :func:`_run_completions`)."""
 
         def closed(error: int) -> None:
             free_error(error)

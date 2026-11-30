@@ -25,7 +25,8 @@
 //! are: the mock never reads them, and `history` returns records carrying the
 //! same pointers.
 
-use crate::ffi::precondition::{require_mut, require_ref};
+use crate::ffi::client_gate::ClientGate;
+use crate::ffi::precondition::{self, require_mut, require_ref};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -50,7 +51,7 @@ use crate::ffi::consumer::{
 use crate::ffi::ffi_guard;
 use crate::ffi::producer::kafka_producer::ArcSerializer;
 use crate::ffi::producer::partitioner::{
-    SharedPartitioner, SharedPartitionerAdapter, kafka_producer_Partitioner_t, take_partitioner,
+    SharedPartitioner, SharedPartitionerAdapter, kafka_producer_Partitioner_t, partitioner_is_c, take_partitioner,
 };
 use crate::ffi::producer::producer_record::{box_producer_record, kafka_producer_ProducerRecord_destroy};
 use crate::ffi::producer::{ProducerHandle, kafka_producer_Producer_t};
@@ -94,25 +95,29 @@ struct OptionsInner {
     cluster: Cluster,
     auto_complete: bool,
     partitioner: Option<Arc<SharedPartitioner>>,
+    /// Whether `partitioner` is a C implementation ([`partitioner_is_c`]).
+    partitioner_is_c: bool,
     key_serializer: Option<Arc<SerializerInner>>,
     value_serializer: Option<Arc<SerializerInner>>,
 }
 
 impl OptionsInner {
-    fn build(&self) -> GenericOptions {
+    /// The options of one producer, whose gate is `gate` (see
+    /// [`ProducerHandle::new`]).
+    fn build(&self, gate: &Arc<ClientGate>) -> GenericOptions {
         MockProducerOptions {
             cluster: self.cluster.clone(),
             auto_complete: self.auto_complete,
             partitioner: self.partitioner.as_ref().map(|p| {
-                Box::new(SharedPartitionerAdapter(Arc::clone(p)))
+                Box::new(SharedPartitionerAdapter::for_producer(p, self.partitioner_is_c, gate))
                     as Box<dyn crate::producer::Partitioner<GenericValue, GenericValue>>
             }),
             key_serializer: self.key_serializer.as_ref().map(|s| {
-                Box::new(ArcSerializer(Arc::clone(s)))
+                Box::new(ArcSerializer::for_producer(s, gate))
                     as Box<dyn crate::common::serialization::DynSerializer<GenericValue>>
             }),
             value_serializer: self.value_serializer.as_ref().map(|s| {
-                Box::new(ArcSerializer(Arc::clone(s)))
+                Box::new(ArcSerializer::for_producer(s, gate))
                     as Box<dyn crate::common::serialization::DynSerializer<GenericValue>>
             }),
         }
@@ -126,6 +131,7 @@ struct BuilderInner {
     cluster: Option<Cluster>,
     auto_complete: Option<bool>,
     partitioner: Option<Arc<SharedPartitioner>>,
+    partitioner_is_c: bool,
     key_serializer: Option<Arc<SerializerInner>>,
     value_serializer: Option<Arc<SerializerInner>>,
 }
@@ -157,14 +163,30 @@ unsafe fn mock<'a>(
     unsafe { handle(self_, param) }.producer()
 }
 
+/// The mock behind a handle, owned, so a test can read it after a callback
+/// destroyed the handle.
+///
+/// # Safety
+///
+/// `self_` must be a live handle.
+#[cfg(test)]
+pub(crate) unsafe fn mock_arc(
+    self_: *const kafka_producer_MockProducer_t,
+) -> Arc<MockProducer<GenericValue, GenericValue>> {
+    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `handle` requires; the
+    // reference is used only to clone the `Arc`, within this statement.
+    unsafe { handle(self_, "self_") }.producer_arc()
+}
+
 /// Boxes the mock in its class handle; `tries_send_inline` is false when a
 /// serializer is a C implementation (see [`ProducerHandle::new`]).
 fn box_mock(
     producer: MockProducer<GenericValue, GenericValue>,
     tries_send_inline: bool,
+    gate: Arc<ClientGate>,
 ) -> *mut kafka_producer_MockProducer_t {
     let handle: Box<Handle> =
-        ProducerHandle::new(|| Ok(producer), false, tries_send_inline).expect("the mock constructor cannot fail");
+        ProducerHandle::new(|| Ok(producer), false, tries_send_inline, gate).expect("the mock constructor cannot fail");
     Box::into_raw(handle) as *mut kafka_producer_MockProducer_t
 }
 
@@ -193,7 +215,7 @@ fn box_mock(
 pub extern "C" fn kafka_producer_MockProducer_with_auto_complete(
     auto_complete: i8,
 ) -> *mut kafka_producer_MockProducer_t {
-    box_mock(MockProducer::with_auto_complete(auto_complete != 0), true)
+    box_mock(MockProducer::with_auto_complete(auto_complete != 0), true, Arc::default())
 }
 
 /// `new MockProducer(Cluster, boolean autoComplete, Serializer, Serializer)`
@@ -229,6 +251,7 @@ pub unsafe extern "C" fn kafka_producer_MockProducer_with_cluster_auto_complete(
             auto_complete != 0,
         ),
         true,
+        Arc::default(),
     )
 }
 
@@ -258,7 +281,8 @@ pub unsafe extern "C" fn kafka_producer_MockProducer_with_options(
     // within this call, is sound.
     let options = unsafe { require_ref::<_, OptionsInner>(options, "options") };
     let has_c_serializer = options.key_serializer.iter().chain(&options.value_serializer).any(|s| s.is_c());
-    box_mock(MockProducer::with_options(options.build()), !has_c_serializer)
+    let gate = Arc::new(ClientGate::new());
+    box_mock(MockProducer::with_options(options.build(&gate)), !has_c_serializer, gate)
 }
 
 /// The class as a `Producer`.
@@ -285,27 +309,43 @@ pub unsafe extern "C" fn kafka_producer_MockProducer__as_Producer(
 /// Frees the handle; `NULL` is a no-op. Every `__as_Producer` view of it is
 /// invalid afterwards.
 ///
-/// It waits for the tasks spawned by `_cb` calls, then stops the submission
-/// task and waits for it and for the records it left waiting on tasks of their
-/// own, runs the still-pending callbacks so each fires exactly once, and drops
-/// the producer; the `kafka_common_KafkaFuture_get_cb` calls still waiting on
-/// its futures fire last, once each. The delivery callbacks it runs may report
-/// inline; once it ran them it completes the ones still unreported as if each
-/// had reported success, so nothing waits forever, and
-/// `kafka_producer_Producer__set_callback_result` must not be called for it
-/// from elsewhere once this call began. It does not close the producer: one
-/// destroyed without `close` is force-closed with a warning, so a caller that
-/// wants a graceful shutdown calls `close` first. Called inside a tokio
-/// runtime, where it cannot wait, it returns at once and does all of this on a
-/// new thread, the pending callbacks included.
+/// It never blocks and never runs a callback: the callbacks and `_cb`
+/// completions still queued are dropped without being invoked, so a caller
+/// that wants them calls `close` and pumps
+/// `kafka_producer_Producer__execute_callbacks` first. Nothing may be called
+/// on the handle afterwards, a late
+/// `kafka_producer_Producer__set_callback_result` included. Its C
+/// serializers and partitioner are not called any more. The futures
+/// handed out stay valid (see the module docs, "Destroy").
+///
+/// # Panics
+///
+/// - `LocalIllegalStateError` if the calling thread is inside a call on the same producer: a
+///   callback that a blocking call, `__execute_callbacks` or a get of one of its futures runs, its
+///   notify hook, a C serializer or partitioner, or any other function called on its handle; or if
+///   one of the caller's functions (its notify hook, a C serializer or partitioner) runs on one of
+///   the producer's threads. `_destroy` does not wait, and the handle stays valid, to be destroyed
+///   once that call or function returned. Once `_destroy` returned, none of the caller's functions
+///   runs on a producer thread and none starts.
 ///
 /// # Safety
 ///
-/// `self_` must be null or a handle not yet destroyed.
+/// `self_` must be null or a handle not yet destroyed, which no call on another
+/// thread uses at the same time (one on the calling thread makes the destroy
+/// fail, see `# Panics`).
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_MockProducer_destroy(self_: *mut kafka_producer_MockProducer_t) {
     if !self_.is_null() {
+        // SAFETY: Per this function's `# Safety`, `self_` (non-null, checked above) is a handle not
+        // yet destroyed, alive for this statement, as `handle` requires.
+        if let Err(error) = unsafe { handle(self_, "self_") }.release("kafka_producer_MockProducer_destroy") {
+            // The calling thread is inside a call, callback or C function of the
+            // client, or a C function of the caller's runs on one of the client's
+            // threads: a type precondition, reported without waiting; the handle
+            // stays valid.
+            precondition::fail(error);
+        }
         // SAFETY: `self_` is non-null (checked above) and, per this function's `# Safety`, a handle
         // not yet destroyed, i.e. the `Box::into_raw` of `box_mock`, so `Box::from_raw` reclaims it
         // exactly once; its `__as_Producer` views, addresses inside it, go with it.
@@ -1078,8 +1118,11 @@ pub unsafe extern "C" fn kafka_producer_MockProducerOptionsBuilder_set_partition
     // the same time, as `builder` requires; the exclusive reference is used only within this
     // statement; `partitioner`, when non-null (checked in the closure), is a live handle, as
     // `take_partitioner` requires, and an owned one is consumed, as the rustdoc states.
-    unsafe { builder(self_, "self_") }.partitioner =
-        (!partitioner.is_null()).then(|| unsafe { take_partitioner(partitioner) });
+    let builder = unsafe { builder(self_, "self_") };
+    // SAFETY: As above.
+    builder.partitioner_is_c = !partitioner.is_null() && unsafe { partitioner_is_c(partitioner) };
+    // SAFETY: As above.
+    builder.partitioner = (!partitioner.is_null()).then(|| unsafe { take_partitioner(partitioner) });
 }
 
 /// `set_key_serializer`.
@@ -1179,6 +1222,7 @@ pub unsafe extern "C" fn kafka_producer_MockProducerOptionsBuilder_build(
         cluster: validated.cluster,
         auto_complete: validated.auto_complete,
         partitioner: builder.partitioner.clone(),
+        partitioner_is_c: builder.partitioner_is_c,
         key_serializer: builder.key_serializer.clone(),
         value_serializer: builder.value_serializer.clone(),
     };
@@ -1707,29 +1751,31 @@ mod tests {
         }
     }
 
-    /// A destroy inside a tokio runtime, where `teardown`'s `block_on` would
-    /// panic, returns at once and tears the handle down on its own thread: the
-    /// queued `close_cb` completion fires there, once.
+    /// A destroy inside a tokio runtime returns at once and fires nothing: the
+    /// queued `close_cb` completion is dropped, and the runtime stops.
     #[test]
-    fn destroy_inside_a_tokio_runtime_tears_down_on_its_own_thread() {
-        use crate::ffi::common::teardown_probe::{Fired, on_fired};
+    fn destroy_inside_a_tokio_runtime_returns_at_once_and_fires_nothing() {
+        use crate::ffi::common::release_probe::{Fired, on_fired, wait_stopped};
         use crate::ffi::producer::kafka_producer_Producer_close_cb;
-        let fired = Fired::new();
+        let fired = Fired::default();
         let mock = kafka_producer_MockProducer_with_auto_complete(1);
         // SAFETY: Test code: the mock is live until it is destroyed, once, inside the runtime;
-        // `fired` outlives the completion it waits for.
-        unsafe {
+        // `fired` outlives the client's runtime.
+        let stopped = unsafe {
             kafka_producer_Producer_close_cb(
                 kafka_producer_MockProducer__as_Producer(mock),
                 std::ptr::null(),
                 Some(on_fired),
                 fired.as_opaque(),
             );
+            let stopped = handle(mock, "mock").runtime_for_test();
             let mock = mock as usize;
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             runtime.block_on(async move { kafka_producer_MockProducer_destroy(mock as *mut _) });
-        }
-        assert_eq!(fired.wait(), (Some("kafka-producer-destroy".to_string()), true));
+            stopped
+        };
+        wait_stopped(stopped);
+        assert_eq!(fired.count(), 0, "no callback runs after the destroy");
     }
 
     /// The id an asynchronous C serializer was called with, left for the
@@ -1750,6 +1796,63 @@ mod tests {
         unsafe { &*(self_ as *const PendingSerialize) }
             .id
             .store(callback_id, Ordering::SeqCst);
+    }
+
+    /// A record still queued for a C serializer when the producer is
+    /// destroyed fails without the serializer being called: its caller may
+    /// free it once `_destroy` returned. The submission task is parked
+    /// (`Client::submission_gate`) until after the destroy, and the record's
+    /// completion is dropped, never fired.
+    #[test]
+    fn destroy_calls_no_c_serializer_after_it() {
+        use crate::ffi::common::release_probe::wait_stopped;
+        use crate::ffi::common::serialization::serializer::kafka_common_serialization_Serializer_new_async;
+        use crate::ffi::producer::client_ref;
+
+        let pending = PendingSerialize { id: AtomicI64::new(-1) };
+        let seen = Seen::new();
+        let topic = CString::new("topic").unwrap();
+        let value = 7i32;
+        // SAFETY: Test code: the serializer is consumed by the options, the options and the record
+        // are destroyed once, the mock is destroyed once and not used after; `pending` and `seen`
+        // outlive the client's runtime.
+        unsafe {
+            let serializer = kafka_common_serialization_Serializer_new_async(
+                &pending as *const _ as *mut c_void,
+                Some(serialize_later),
+                None,
+                None,
+                None,
+            );
+            let builder = kafka_producer_MockProducerOptionsBuilder_new();
+            kafka_producer_MockProducerOptionsBuilder_set_auto_complete(builder, 1);
+            kafka_producer_MockProducerOptionsBuilder_set_value_serializer(builder, serializer);
+            let mut err = std::ptr::null_mut();
+            let options = kafka_producer_MockProducerOptionsBuilder_build(builder, &raw mut err);
+            assert!(err.is_null());
+            kafka_producer_MockProducerOptionsBuilder_destroy(builder);
+            let mock = kafka_producer_MockProducer_with_options(options);
+            kafka_producer_MockProducerOptions_destroy(options);
+            let view = kafka_producer_MockProducer__as_Producer(mock);
+            let client = Arc::clone(client_ref(view, "view"));
+            let stopped = Arc::downgrade(&client.runtime);
+            let gate = client.submission_gate.try_lock().expect("the gate is free");
+            let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), &value as *const i32 as *const c_void);
+            kafka_producer_Producer_send_cb(
+                view,
+                record,
+                std::ptr::null(),
+                Some(on_sent),
+                &seen as *const Seen as *mut c_void,
+            );
+            kafka_producer_MockProducer_destroy(mock);
+            drop(gate);
+            drop(client);
+            wait_stopped(stopped);
+            assert_eq!(pending.id.load(Ordering::SeqCst), -1, "the serializer was not called");
+            assert_eq!(seen.sends.load(Ordering::SeqCst), 0, "no completion fires after the destroy");
+            kafka_producer_ProducerRecord_destroy(record);
+        }
     }
 
     /// `send_cb` neither invokes nor waits for a C serializer on the calling

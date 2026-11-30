@@ -13,7 +13,6 @@
 // limitations under the License.
 
 using System;
-using Confluent.Kafka.Common;
 
 namespace Confluent.Kafka.Internal.Interop;
 
@@ -28,10 +27,10 @@ internal sealed class SafeKafkaAdminClientHandle : SafeAdminClientHandle
     {
     }
 
-    private protected override void DestroyClass(IntPtr classPointer)
+    protected override IntPtr DestroyOnce(IntPtr classPointer)
     {
         IntPtr outErr = IntPtr.Zero;
         NativeMethods.AdminDestroy(classPointer, ref outErr);
-        KafkaException.ThrowIfFfiFailed(ref outErr);
+        return outErr;
     }
 }

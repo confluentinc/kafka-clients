@@ -2997,18 +2997,6 @@ impl<K, V> KafkaProducer<K, V> {
         self.running.load(Ordering::Acquire)
     }
 
-    /// The handle of a sender task that a close left running: one invoked from a
-    /// delivery callback does not join it, as Java's does not join its I/O thread
-    /// there (`KafkaProducer#close`). `None` when no close started, or once a
-    /// close joined it.
-    #[cfg(feature = "ffi")]
-    pub(crate) fn take_unjoined_sender(&self) -> Option<JoinHandle<()>> {
-        if self.is_running() {
-            return None;
-        }
-        self.sender_handle.lock().unwrap().take()
-    }
-
     /// Force-close the sender, aborting all pending batches.
     fn force_close(&self) {
         self.force_close.store(true, Ordering::Release);
@@ -3059,9 +3047,8 @@ impl<K, V> KafkaProducer<K, V> {
     /// Called after force-close to ensure the sender task has exited.
     /// Corresponds to Java's `ioThread.join()` (no timeout), an interrupt
     /// point: interrupted, it returns the `InterruptError` and puts the handle
-    /// back, so a later close, or the C binding's `destroy`
-    /// (`take_unjoined_sender`), joins the task, which aborts its
-    /// batches on its own meanwhile, as Java's force-closed I/O thread does.
+    /// back, so a later close joins the task, which aborts its batches on its
+    /// own meanwhile, as Java's force-closed I/O thread does.
     async fn await_sender_handle_indefinitely(&self) -> Result<(), Error> {
         let handle = self.sender_handle.lock().unwrap().take();
         let Some(mut join_handle) = handle else {
@@ -3072,6 +3059,19 @@ impl<K, V> KafkaProducer<K, V> {
             *self.sender_handle.lock().unwrap() = Some(join_handle);
         }
         joined.map(|_| ())
+    }
+
+    /// Awaits the sender task a close left unjoined (one stopped at its join
+    /// by an interrupt, or a close from a delivery callback, which does not
+    /// join), so the batches it aborts complete first; returns at once when no
+    /// close left one. No interrupt point: what the C binding's `destroy`
+    /// leaves running calls it before it reports the client stopped.
+    #[cfg(feature = "ffi")]
+    pub(crate) async fn join_unjoined_sender(&self) {
+        let handle = self.sender_handle.lock().unwrap().take();
+        if let Some(join_handle) = handle {
+            let _ = join_handle.await;
+        }
     }
 }
 
@@ -3510,8 +3510,8 @@ impl<K: 'static, V: 'static> Drop for CloseSerializersOnError<K, V> {
 /// A producer closed from a delivery callback of the C binding left its force-closed
 /// sender task unjoined, as Java's close leaves its I/O thread there. Dropping it
 /// detaches the task, which then aborts the batches it holds and invokes their
-/// callbacks, for as long as its runtime runs. The C binding's `destroy` joins it
-/// before it stops the runtime.
+/// callbacks, for as long as its runtime runs. What the C binding's `destroy`
+/// leaves running joins it before it reports the client stopped.
 impl<K, V> Drop for KafkaProducer<K, V> {
     fn drop(&mut self) {
         if self.is_running() {

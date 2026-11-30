@@ -306,6 +306,6 @@ internal sealed partial class NativeAdminClient
         SafeAdminResultHandle result, ResultFuture accessor, Func<IntPtr, T> convert, AdminFlavour flavour)
     {
         IntPtr future = CallAccessor(result, accessor);
-        return NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Owned(future), convert, flavour);
+        return NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Owned(future), convert, flavour, result.Client);
     }
 }

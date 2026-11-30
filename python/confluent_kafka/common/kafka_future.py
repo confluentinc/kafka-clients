@@ -41,7 +41,9 @@ made by the first operation that needs the completion delivered: a wait,
 ``to_completion_stage()``, ``cancel``, or becoming a source of ``all_of``.
 Until then ``is_done()`` reads the handle, and the other state reads settle
 the Python state from a done handle at once (the C future cannot be
-cancelled, so a handle not done answers ``False`` to both).
+cancelled, so a handle not done answers ``False`` to both), without running
+the listeners already registered: the ``get_cb`` delivery runs them, where
+the completion runs.
 
 The extension wraps only C futures whose C ``get`` does not drain a client's
 callback queue (every admin future): a done handle is then read at once
@@ -154,10 +156,15 @@ class _FutureState(Generic[T]):
             self._outcome = outcome
             listeners = self._listeners
             self._listeners = None  # type: ignore[misc]
+        self._run(listeners)
+        return True
+
+    def _run(self, listeners: list[Callable[[_FutureState[T]], None]] | None) -> None:
+        """Runs the listeners of a settled state. Every listener runs, so
+        sibling dependants, the inner future and all_of's count always
+        complete; the first error a listener let through (a
+        KeyboardInterrupt) is raised after the last one."""
         if listeners:
-            # Every listener runs, so sibling dependants, the inner future and
-            # all_of's count always complete; the first error a listener let
-            # through (a KeyboardInterrupt) is raised after the last one.
             first: BaseException | None = None
             for listener in listeners:
                 try:
@@ -167,7 +174,6 @@ class _FutureState(Generic[T]):
                         first = error
             if first is not None:
                 raise first
-        return True
 
     def complete(self, value: T) -> bool:
         """If not already completed, sets the value returned by ``get()`` and
@@ -190,13 +196,30 @@ class _FutureState(Generic[T]):
     def _deliver_from_c(self, value: Any, error: Any) -> None:
         """The ``get_cb`` completion of the extension's future object: the
         converted value, or the error as an owned FFI handle (an ``int``) or
-        the exception the value's converter raised."""
-        if error is None:
-            self.complete(value)
-        elif isinstance(error, BaseException):
-            self.complete_with_error(error)
-        else:
-            self.complete_with_error(_error_from_c(error))
+        the exception the value's converter raised. It runs where the
+        completion runs, so it also runs the listeners a state read left
+        waiting when it settled the state first (:meth:`_settle_read`)."""
+        state, outcome = _outcome_from_c(value, error)
+        with self._lock:
+            if self._state == _PENDING:
+                self._state = state  # type: ignore[misc]
+                self._outcome = outcome
+            listeners = self._listeners
+            self._listeners = None  # type: ignore[misc]
+        self._run(listeners)
+
+    def _settle_read(self, value: Any, error: Any) -> None:
+        """A state read of a done C handle whose delivery has not run yet:
+        settles the state from it, as Java's ``CompletableFuture`` is read
+        once its completer set it, but leaves the listeners registered so far
+        to the delivery, which runs them where the completion runs (the
+        client's event loop, the admin client's pump thread), never on the
+        reading thread."""
+        state, outcome = _outcome_from_c(value, error)
+        with self._lock:
+            if self._state == _PENDING:
+                self._state = state  # type: ignore[misc]
+                self._outcome = outcome
 
     # -- state -----------------------------------------------------------------
 
@@ -326,6 +349,19 @@ def _to_string(state: int, outcome: Any) -> str:
     shown_error = "None" if error is None else _throwable.to_string(error)
     done = "True" if (error is not None or value is not None) else "False"
     return f"KafkaFuture{{value={shown_value},exception={shown_error},done={done}}}"
+
+
+def _outcome_from_c(value: Any, error: Any) -> tuple[int, Any]:
+    """The state and outcome of a C future's completion (see
+    :meth:`_FutureState._deliver_from_c`); a ``CancelledError`` cancels, as
+    :meth:`_FutureState.complete_with_error` reads it."""
+    if error is None:
+        return _VALUE, value
+    if not isinstance(error, BaseException):
+        error = _error_from_c(error)
+    if isinstance(error, _CANCELLED_ERRORS):
+        return _CANCELLED, error
+    return _ERROR, error
 
 
 def _error_from_c(handle: int) -> BaseException:
@@ -458,9 +494,22 @@ class _KafkaFutureBase(Generic[T]):
                 return impl
             impl = _KafkaFutureImpl()
             self._impl = impl
-        # Outside the lock: a future of no client delivers inline.
-        self._native.get_cb(impl._deliver_from_c)
+        native = self._native
+        # Outside the lock. A future already done is settled from its handle at
+        # once, as a future of no client delivers inline: no pump of the client
+        # needs to run for it (one closed has stopped its pump).
+        if native.is_done():
+            outcome = native.get_if_done()
+            if outcome is not None:
+                impl._deliver_from_c(*outcome)
+                return impl
+        native.get_cb(self._delivery(impl))
         return impl
+
+    def _delivery(self, impl: _FutureState[T]) -> Callable[[Any, Any], None]:
+        """What the handle's ``get_cb`` delivery calls: ``impl`` completed on
+        the thread that runs the client's callbacks."""
+        return impl._deliver_from_c
 
     def _new_inner(self) -> Any:
         raise NotImplementedError
@@ -500,10 +549,11 @@ class _KafkaFutureBase(Generic[T]):
         """The Python state, settled at once from a done C handle when it is
         missing or still pending (its ``get_cb`` delivery not yet run), as
         Java's ``CompletableFuture`` reads a completed state directly: the
-        handle's ``get_if_done`` does not wait, and the value is the one the
-        later delivery hands over, which then finds the state settled. A
-        ``when_complete`` action registered before may still be pending when
-        this answers, as in Java."""
+        handle's ``get_if_done`` does not wait. It never runs a listener: the
+        ``then_apply`` functions and ``when_complete`` actions registered
+        before run where the completion runs, when the delivery does, so they
+        may still be pending when this answers, as Java's run on the
+        completing thread (:meth:`_FutureState._settle_read`)."""
         impl = self._impl
         native = self._native
         if native is None or (impl is not None and impl._state != _PENDING):
@@ -511,16 +561,21 @@ class _KafkaFutureBase(Generic[T]):
         if not native.is_done():
             return impl
         if impl is None:
+            # Done already: a state settled before it is published, so no
+            # listener can be waiting on it and no get_cb is needed.
+            fresh: _KafkaFutureImpl[T] = _KafkaFutureImpl()
+            outcome = native.get_if_done()
+            if outcome is not None:
+                fresh._deliver_from_c(*outcome)
             with _LAZY_LOCK:
                 impl = self._impl
                 if impl is None:
-                    # Done already: settled below, so no get_cb is needed.
-                    impl = _KafkaFutureImpl()
+                    impl = fresh
                     self._impl = impl
         if impl._state == _PENDING:
             outcome = native.get_if_done()
             if outcome is not None:
-                impl._deliver_from_c(*outcome)
+                impl._settle_read(*outcome)
         return impl
 
     def _get_now(self, value_if_absent: T) -> T:
@@ -925,6 +980,30 @@ class AsyncKafkaFuture(_KafkaFutureBase[T]):
         return super().is_done()
 
     # -- private ---------------------------------------------------------------------
+
+    def _delivery(self, impl: _FutureState[T]) -> Callable[[Any, Any], None]:
+        """The handle's ``get_cb`` delivery completes ``impl`` on the client's
+        event loop, so its ``then_apply`` functions and ``when_complete``
+        actions run there, also when another thread ran the client's callbacks
+        (an asyncio admin client's close drains them off the loop). The error
+        handle is converted at once, on the delivering thread, so nothing
+        owned waits on the loop. A stopped loop runs the completion once it
+        runs again, as it runs everything else scheduled on it; with no loop
+        bound, or once it has closed, the completion runs on the delivering
+        thread, the helper that runs the client's callbacks then."""
+        def deliver(value: Any, error: Any) -> None:
+            if error is not None and not isinstance(error, BaseException):
+                error = _error_from_c(error)
+            loop = self._loop
+            if loop is not None and not loop.is_closed() and not _on_loop_thread(loop):
+                try:
+                    loop.call_soon_threadsafe(impl._deliver_from_c, value, error)
+                    return
+                except RuntimeError:  # the loop closed since the check
+                    pass
+            impl._deliver_from_c(value, error)
+
+        return deliver
 
     def _new_inner(self) -> asyncio.Future[T]:
         loop = self._loop

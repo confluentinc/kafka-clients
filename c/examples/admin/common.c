@@ -677,6 +677,8 @@ int admin_main(int argc, char **argv, const char *usage_text, admin_run_fn run) 
         } else {
             run(admin, &args);
             kafka_admin_Admin_close(admin, NULL);
+            /* _destroy runs no callback: run those the close left queued first. */
+            kafka_admin_Admin__execute_callbacks(admin);
             kafka_admin_Admin_destroy(admin);
         }
     }

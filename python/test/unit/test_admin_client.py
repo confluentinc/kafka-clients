@@ -300,8 +300,8 @@ def test_close_waits_for_calls_in_flight() -> None:
 
 
 def test_close_fires_pending_deliveries() -> None:
-    """A future still waiting for its delivery when the client is freed gets it
-    from ``Admin_destroy`` (``kafka_common_KafkaFuture`` module docs): a pending
+    """A future still waiting for its delivery when the client closes gets it
+    from the close's teardown, which runs every callback still owed: a pending
     ``get()`` ends."""
     admin = _admin()
     names = admin.list_topics(options=ListTopicsOptions(timeout_ms=20000)).names()
@@ -565,24 +565,27 @@ def test_ctrl_c_ends_a_get_at_once() -> None:
         assert str(assert_future_throws(names, KafkaTimeoutError)) == LIST_ABORTED
 
 
-def test_ctrl_c_during_close_re_raises_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ctrl_c_during_close_re_raises_at_once() -> None:
     """Ctrl+C during ``close()`` re-raises at once; the close goes on in the core
-    and the client is freed when it ends."""
-    destroyed = threading.Event()
-    destroy = _lib.Admin_destroy
-
-    def counted_destroy(handle: int) -> None:
-        destroy(handle)
-        destroyed.set()
-
-    monkeypatch.setattr(_lib, "Admin_destroy", counted_destroy)
+    and its teardown (the callbacks still owed) runs when it ends. The handle
+    itself is destroyed only once the client is collected."""
+    torn_down = threading.Event()
     admin = _admin()
+    teardown = admin._teardown  # noqa: SLF001
+
+    def counted_teardown() -> None:
+        teardown()
+        torn_down.set()
+
+    admin._teardown = counted_teardown  # type: ignore[method-assign]  # noqa: SLF001
+    destroyed = _lib._lifetime_counters()[1]  # noqa: SLF001
     names = admin.list_topics(options=ListTopicsOptions(timeout_ms=1500)).names()
     assert _with_sigint(0.2, admin.close) < 1.2
-    assert not destroyed.is_set()
-    assert destroyed.wait(10)
+    assert not torn_down.is_set()
+    assert torn_down.wait(10)
     assert names.is_done()
     assert str(assert_future_throws(names, KafkaTimeoutError)) == LIST_TIMED_OUT
+    assert _lib._lifetime_counters()[1] == destroyed  # noqa: SLF001
 
 
 # ---- the async peers --------------------------------------------------------

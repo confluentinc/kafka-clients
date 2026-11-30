@@ -408,7 +408,20 @@ static void v3_pump_start(const kafka_producer_Producer_t *view) {
     v3_pump_running = true;
 }
 
-// Joined before the producer is destroyed, which runs what is still queued.
+// Joined before the producer is destroyed; `v3_drain_owed` then runs what is
+// still queued, since the destroy runs none.
+// Runs the producer's queued callbacks on this thread until
+// `__pending_callbacks` reads 0, which also counts a notify hook call until it
+// returned: a `_destroy` while the hook runs aborts.
+static void v3_drain_owed(const kafka_producer_Producer_t *view) {
+    while (kafka_producer_Producer__pending_callbacks(view) > 0) {
+        if (kafka_producer_Producer__execute_callbacks(view) == 0) {
+            struct timespec pause = {0, 1000 * 1000};
+            nanosleep(&pause, NULL);
+        }
+    }
+}
+
 static void v3_pump_stop_and_join(void) {
     if (!v3_pump_running) return;
     pthread_mutex_lock(&v3_pump_mutex);
@@ -1785,6 +1798,7 @@ end:
                 kafka_common_Error_destroy(error);
             }
             v3_pump_stop_and_join();
+            v3_drain_owed(v3_producer_view);
             kafka_producer_KafkaProducer_destroy((kafka_producer_KafkaProducer_t *)producer);
             v3_producer_view = NULL;
         }

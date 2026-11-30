@@ -25,9 +25,11 @@ using Confluent.Kafka.Internal.Interop;
 namespace Confluent.Kafka.Internal;
 
 /// <summary>
-/// The <c>self_</c> of one offset-commit callback registration: rooted by a <see cref="GCHandle"/> until its
+/// The <c>self_</c> of one offset-commit callback registration, held by its consumer's reporter until its
 /// <c>onComplete</c> has reported, it runs the user's callback, or none, and reports the call's end once through
-/// its consumer's reporter.
+/// its consumer's reporter. Its <see cref="GCHandle"/> is weak: a consumer callback keeps nothing alive, so a callback
+/// that refers to its consumer does not keep the consumer from the collector. A consumer nobody refers to runs no
+/// callback any more, and its destroy counts one still owed as returned.
 /// </summary>
 internal sealed class CommitCallbackRegistration
 {
@@ -72,7 +74,8 @@ internal sealed class CommitCallbackRegistration
 
     private static CommitCallbackRegistration Root(CommitCallbackRegistration registration)
     {
-        registration._gcHandle = GCHandle.Alloc(registration, GCHandleType.Normal);
+        registration._gcHandle = GCHandle.Alloc(registration, GCHandleType.Weak);
+        registration._reporter.Hold(registration);
         return registration;
     }
 
@@ -98,6 +101,7 @@ internal sealed class CommitCallbackRegistration
     {
         if (Interlocked.Exchange(ref _released, 1) == 0 && _gcHandle.IsAllocated)
         {
+            _reporter.Drop(this);
             _gcHandle.Free();
         }
     }

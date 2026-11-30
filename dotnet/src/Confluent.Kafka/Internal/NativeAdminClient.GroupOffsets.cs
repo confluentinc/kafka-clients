@@ -351,7 +351,7 @@ internal sealed partial class NativeAdminClient
                 }
 
                 futures[groupId] = NativeFutureSource<IReadOnlyDictionary<TopicPartition, OffsetAndMetadata?>>.Start(
-                    SafeKafkaFutureHandle.Owned(future), s_copyOutGroupOffsets, _flavour);
+                    SafeKafkaFutureHandle.Owned(future), s_copyOutGroupOffsets, _flavour, _handle);
             }
 
             return futures;

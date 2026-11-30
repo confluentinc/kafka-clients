@@ -67,9 +67,20 @@ static void fixture_init(fixture_t *f, int8_t auto_complete) {
     callback_pump_install(&f->pump, f->producer);
 }
 
-static void fixture_destroy(fixture_t *f) {
+/* Destroys the mock once `__pending_callbacks` reads `owed`
+ * (`callback_pump_settle`, test_support.h): a notify hook may still run on a
+ * Rust thread after the callbacks it announced ran here, and a destroy while
+ * it runs aborts. `owed` is 0, every callback then running here first, except
+ * in a test that destroys with callbacks pending on purpose, which the
+ * destroy drops. */
+static void fixture_destroy_owing(fixture_t *f, int32_t owed) {
+    TEST_ASSERT_TRUE(callback_pump_settle(&f->pump, owed));
     kafka_producer_MockProducer_destroy(f->mock);
     callback_pump_destroy(&f->pump);
+}
+
+static void fixture_destroy(fixture_t *f) {
+    fixture_destroy_owing(f, 0);
 }
 
 static const uint8_t KEY_BYTES[] = "my-key";
@@ -639,17 +650,21 @@ void test_close_drains_async_queued_send(void) {
 }
 
 void test_send_async_then_destroy(void) {
-    /* B3: destroy right after a queued send must not use freed memory, and
-     * the completion must fire exactly once — destroy awaits the `_cb` tasks
-     * and runs the pending callbacks (never on a Rust thread, but on the
-     * destroying one). auto_complete=0 leaves the send itself pending, the
-     * teardown window the fix addressed. Repeated to widen the race window. */
+    /* B3: destroy right after a send whose record is still pending must not
+     * use freed memory, and the `send_cb` completion fires exactly once. The
+     * mock hands the record over inside `send_cb`, so the completion has fired
+     * and nothing is owed before the destroy; the destroy, which runs no
+     * callback, does not fire it again. auto_complete=0 leaves the record
+     * itself pending, the teardown window the fix addressed. Repeated to widen
+     * the race window. */
     for (int i = 0; i < 50; i++) {
         fixture_t f;
         fixture_init(&f, 0);
         send_result_t result;
         memset(&result, 0, sizeof(result));
         send_cb_one(f.producer, "topic", -1, &result);
+        TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
+        TEST_ASSERT_EQUAL_INT32(0, kafka_producer_Producer__pending_callbacks(f.producer));
         fixture_destroy(&f);
         TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
         if (result.future != NULL) {
@@ -658,9 +673,10 @@ void test_send_async_then_destroy(void) {
     }
 }
 
-void test_destroy_with_pending_cb_fires_once(void) {
-    /* A completion still queued when the mock is destroyed is delivered by
-     * `_destroy`, exactly once: the notify hook announced it, nobody pumped. */
+void test_destroy_with_pending_cb_drops_it(void) {
+    /* A completion still queued when the mock is destroyed is dropped, never
+     * fired: `_destroy` runs no callback. The notify hook announced it,
+     * nobody pumped. */
     fixture_t f;
     fixture_init(&f, 1);
 
@@ -670,10 +686,10 @@ void test_destroy_with_pending_cb_fires_once(void) {
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&flushed.fired));
 
-    fixture_destroy(&f);
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&flushed.fired));
-    TEST_ASSERT_FALSE(flushed.had_error);
-    TEST_ASSERT_TRUE(pthread_equal(pthread_self(), flushed.thread_id));
+    /* The queued completion; the hook that announced it has returned once
+     * this reads 1. */
+    fixture_destroy_owing(&f, 1);
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&flushed.fired));
 }
 
 // ---------------------------------------------------------------------------
@@ -2660,7 +2676,7 @@ int main(void) {
     RUN_TEST(test_flush_drains_async_queued_send);
     RUN_TEST(test_close_drains_async_queued_send);
     RUN_TEST(test_send_async_then_destroy);
-    RUN_TEST(test_destroy_with_pending_cb_fires_once);
+    RUN_TEST(test_destroy_with_pending_cb_drops_it);
 
     /* Flush */
     RUN_TEST(test_flush);

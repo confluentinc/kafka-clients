@@ -1834,7 +1834,7 @@ mod tests {
         // SAFETY: Test code: `handle` is the live owned handle above, taken once, not used after but
         // for the report below.
         let serializer =
-            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") });
+            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") }, None);
         let alive = Arc::downgrade(&serializer.0);
         let mut close = Box::pin(async move { Serializer::close(&serializer).await });
         assert!(poll_once(close.as_mut()).is_pending(), "the close waits for its report");
@@ -2028,7 +2028,7 @@ mod tests {
         // The Rust trait methods of the handle, as a producer calls them.
         // SAFETY: Test code: `handle` is the live owned handle above, taken once, not used after.
         let mut serializer =
-            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") });
+            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") }, None);
         let configs = HashMap::from([("b".to_string(), "2".to_string()), ("a".to_string(), "1".to_string())]);
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
             Serializer::configure(&mut serializer, &configs, false)
@@ -2078,7 +2078,7 @@ mod tests {
 
         // SAFETY: Test code: `handle` is the live owned handle above, taken once, not used after.
         let mut serializer =
-            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") });
+            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") }, None);
         let (configured, closed) = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
             let configured = Serializer::configure(&mut serializer, &HashMap::new(), true).await;
             (configured, Serializer::close(&serializer).await)
@@ -2522,7 +2522,7 @@ mod tests {
         for inline in [true, false] {
             let imp = HeaderAdder::new(inline);
             // SAFETY: Test code: the handle comes from its constructor and is consumed once, here.
-            let serializer = ArcSerializer(unsafe { take_serializer(imp.register(), "serializer") });
+            let serializer = ArcSerializer(unsafe { take_serializer(imp.register(), "serializer") }, None);
             let producer: MockProducer<GenericValue, GenericValue> = MockProducer::with_options(
                 MockProducerOptionsBuilder::new()
                     .set_cluster(cluster.clone())

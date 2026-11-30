@@ -204,6 +204,9 @@ struct Slab<K> {
     /// Of each epoch's count in `outstanding`, the sinks registered with
     /// [`CallbackResults::register_inline`]: the same epochs, never more.
     outstanding_inline: VecDeque<usize>,
+    /// Set by [`CallbackResults::release`]: a sink registered later runs at
+    /// once, as reported.
+    released: bool,
 }
 
 impl<K: KeepAlive> Slab<K> {
@@ -364,6 +367,7 @@ impl<K: KeepAlive> CallbackResults<K> {
                 epoch_base: 0,
                 outstanding,
                 outstanding_inline,
+                released: false,
             }),
             in_sink: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
@@ -403,6 +407,12 @@ impl<K: KeepAlive> CallbackResults<K> {
 
     fn register_sink(&self, sink: ResultSink, inline: bool) -> i64 {
         let mut slab = self.lock();
+        if slab.released {
+            drop(slab);
+            sink(Ok(std::ptr::null_mut()));
+            // Generation 0 is never issued, so this id names no registration.
+            return self.tag | i64::from(u32::MAX);
+        }
         let seq = slab.next_seq;
         slab.next_seq += 1;
         let epoch = slab.current_epoch();
@@ -623,6 +633,20 @@ impl<K: KeepAlive> CallbackResults<K> {
             Scope::Deferred => counts.into_iter().all(|(&count, &inline)| count == inline),
         };
         done && self.in_sink.load(Ordering::SeqCst) == 0
+    }
+
+    /// Releases the registry, for a client's `_destroy`: the callbacks still
+    /// queued are dropped, so no report can arrive for them. Every sink still
+    /// awaiting a report runs now, in registration order, as if its callback
+    /// had reported success, and every sink registered later runs at once
+    /// the same way, so nothing waits for a report that cannot come: a
+    /// producer's record future completes with the record's own outcome, a
+    /// consumer's listener counts as returned.
+    pub(crate) fn release(&self) {
+        self.lock().released = true;
+        for sink in self.drain() {
+            sink(Ok(std::ptr::null_mut()));
+        }
     }
 
     /// Takes every sink still awaiting a report, in registration order, for

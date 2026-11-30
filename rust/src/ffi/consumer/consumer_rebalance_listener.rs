@@ -170,6 +170,11 @@ struct CRebalanceListener {
 
 impl CRebalanceListener {
     async fn invoke(&self, method: Method, partitions: &[TopicPartition]) -> Result<(), Error> {
+        // The consumer's handle was destroyed: what it left running invokes no listener, as if
+        // the method had returned.
+        if self.delivery.is_released() {
+            return Ok(());
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let registration = self.registration;
         let partitions = partitions.to_vec();
