@@ -111,8 +111,13 @@
  * `NaN` as Java's null. Goes when: the FFI carries the null separately.
  *
  * *(deviation)* `alterReplicaLogDirs` with a null log directory sends the empty
- * string, where Java's request carries a null path, which fails it. Why: the
- * FFI reads a `NULL` log directory as `""`. Goes when: the FFI carries the
+ * string, which the broker refuses: the replica's future fails with
+ * `LogDirNotFoundError`. Java's request cannot be serialized: its admin thread
+ * throws `NullPointerException` and exits, the call's futures never complete,
+ * and every later call fails with `TimeoutError` "The AdminClient thread has
+ * exited.". On `MockAdminClient` the future fails with `KafkaStorageError`
+ * "Log directory  is offline", where Java's mock names the directory null. Why:
+ * the FFI reads a `NULL` log directory as `""`. Goes when: the FFI carries the
  * null.
  *
  * *(deviation)* `MockAdminClient.updateFeatures` with a null feature name
@@ -174,12 +179,14 @@
  *   where Java's mock adds a topic named null; `Builder.clusterId(null)` and
  *   `Builder.brokerLogDirs(null)` throw `TypeError`, where Java's builder
  *   stores the null and builds a mock with it;
- * - `alterReplicaLogDirs` with a broker id beyond the log dirs,
- *   `listPartitionReassignments` after the topic is deleted or shrinks, and a
- *   `ConfigResource.Type.BROKER` resource whose name is not a number (`abc`)
- *   in `describeConfigs` and `incrementalAlterConfigs` fail their futures,
- *   where Java's mock throws `IndexOutOfBoundsException`, a bare
- *   `RuntimeException` or `NumberFormatException` from the call;
+ * - `alterReplicaLogDirs` with a broker id beyond the log dirs, and
+ *   `listPartitionReassignments` after the topic is deleted or shrinks, fail
+ *   their futures, where Java's mock throws `IndexOutOfBoundsException` or a
+ *   bare `RuntimeException` from the call;
+ * - a `ConfigResource.Type.BROKER` resource whose name is not a number
+ *   (`abc`) in `describeConfigs` and `incrementalAlterConfigs` fails its
+ *   future with `InvalidRequestError` ("Broker abc not found.", "no such
+ *   broker as abc"), where Java's mock fails it with `NumberFormatException`;
  * - `listOffsets` on a partition never seeded answers offset -1,
  *   `listConsumerGroupOffsets(groupId)` with seeded offsets answers every
  *   offset, and `describeDelegationToken()` with the default options lists
@@ -206,9 +213,14 @@
  * description was built with a null map, where Java's `replicaInfos()` throws
  * `NullPointerException`. Why: it is a field, set at construction. Permanent.
  *
+ * *(deviation)* `ClassicGroupDescription.isSimpleConsumerGroup` reads `false`
+ * for a null `protocol`, where Java's `isSimpleConsumerGroup()` throws
+ * `NullPointerException`. Why: it is a field, set at construction. Permanent.
+ *
  * *(deviation)* `RemoveMembersFromConsumerGroupResult.memberResult` for a
- * member not in a client's request fails with the core's message, "Member
- * <id> was not included in the original request", where Java's names the
+ * member not in a client's request throws `IllegalArgumentError` with the
+ * core's message, "Member <group instance id> was not included in the original
+ * request", where Java's names the
  * member by its `Object.toString()`; a Result built through the constructor
  * uses Java's text. Why: the core builds the client's Result. Goes when: the
  * core's message is Java's.

@@ -244,7 +244,7 @@ let adopting: AdminHandle | null = null;
  * throws from the call; the admin package's documentation lists them.
  *
  * *(deviation)* `createDelegationToken` with no renewer fails its future with
- * `IllegalArgumentError`, where Java's mock throws `IndexOutOfBoundsError` from
+ * `IllegalArgumentError`, where Java's mock throws `IndexOutOfBoundsException` from
  * the call, as it makes the first renewer the owner. Why: the core's mock
  * answers so, since the C FFI's error enum has no id for Java's
  * `IndexOutOfBoundsException`. Goes when: the FFI has that id and the core's
