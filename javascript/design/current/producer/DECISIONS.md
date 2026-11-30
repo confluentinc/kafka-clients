@@ -1,7 +1,7 @@
 # JavaScript producer: decisions log
 
 What was decided while aligning and completing the JavaScript producer (PRs #312 and #333), and while building the
-admin client (its own PR, stacked on #312: entries 35 to 53), why, and where each decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
+admin client (its own PR, stacked on #312: entries 36 to 54), why, and where each decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
 `05abb9564`. The plan is `PLAN-producer-completion.md` in this folder. `javascript/CLAUDE.md` holds the binding's own
 rules and readings. Newest entries are at the end; dates are in IST.
 

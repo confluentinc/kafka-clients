@@ -341,7 +341,29 @@ newer.
 - Maps and sets keyed by value classes *(js-only)*, as `TopicPartitionMap`:
   `UuidMap`, `TopicPartitionReplicaMap`, `ConfigResourceMap`,
   `AclBindingMap`, `AclBindingFilterMap`, `ClientQuotaEntityMap` and
-  `MemberToRemoveSet`.
+  `MemberToRemoveSet`, each with `size` a property, as on `Map`.
+- `ListGroupsResult.errors()` yields an `Error[]` and
+  `ElectLeadersResult.partitions()` a `TopicPartitionMap<Error | null>`, so
+  `e.message` reads with no check, as in Java; they were typed `unknown`.
+- The admin description classes' collections (`TopicDescription.partitions`
+  and `authorizedOperations`, the group descriptions' `members` and
+  `authorizedOperations`, `UserScramCredentialsDescription.credentialInfos`,
+  `LogDirDescription.replicaInfos`, `TransactionDescription.topicPartitions`)
+  are plain collections a caller may change; `NewTopic.replicasAssignments()`
+  and `configs()`, the Results' map accessors and the descriptions'
+  `toJSON()` build new collections on each call, and `ListGroupsResult`'s
+  futures yield plain arrays.
+- A null argument of an admin call now reaches the core: its `TypeError`
+  names the C parameter (`new_topics must not be null` where it said
+  `newTopics must not be null`). `NewTopic` takes a null replica list, the
+  group description Results a null key or future, `TopicDescription` null
+  partitions, and the descriptions a null authorized operation, as Java's
+  constructors do. `LogDirDescription` takes null `replicaInfos` too, and its
+  field then reads `null`, where Java's `replicaInfos()` throws
+  `NullPointerException` (a deviation the admin package doc lists).
+- `KafkaAdminClient.close()` rejects a negative timeout with
+  `IllegalArgumentError("The timeout cannot be negative.")` and stays open,
+  as Java's does; it used to close at once.
 - `MockAdminClient`, Java's mock, over the Rust client's own mock: its
   constructors, its `Builder` and the mock methods the FFI has (`addTopic`,
   `markTopicForDeletion`, `controller`, `setFetchesRemainingUntilVisible`,

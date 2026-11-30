@@ -801,8 +801,9 @@ Like a producer, an admin client keeps Node running from its creation until
 `close()` closes it, so close every one. `close()` waits without a time
 limit for the calls in flight, as Java's `close()` does; `close(timeout)` or
 `close({ timeout })` waits at most that long, milliseconds or a
-`Temporal.Duration`, and a negative timeout is read as zero *(deviation:
-Java's throws `IllegalArgumentException`)*. A call made after `close()`
+`Temporal.Duration`, and a negative timeout rejects with
+`IllegalArgumentError("The timeout cannot be negative.")`, the client staying
+open, as Java's throws. A call made after `close()`
 still returns its Result, whose futures fail with the core's error.
 
 On Node.js 24 and later, `await using` closes the client when the block
@@ -861,8 +862,8 @@ and `TopicPartitionReplicaMap` (`common`), `ConfigResourceMap`
 (`common/acl`) and `ClientQuotaEntityMap` (`common/quota`), with the set
 `MemberToRemoveSet` (`admin`). Each compares keys by the fields Java's
 `equals` compares, keeps the original key objects, and has
-`TopicPartitionMap`'s methods (`MemberToRemoveSet` has
-`TopicPartitionSet`'s). Where Java takes such a map, pass its class
+`TopicPartitionMap`'s methods, `size` a property as on `Map`
+(`MemberToRemoveSet` has `TopicPartitionSet`'s). Where Java takes such a map, pass its class
 (a `Map` throws `TypeError` with a hint):
 
 ```js
@@ -888,8 +889,13 @@ The seven `*Description` classes are data objects, as `RecordMetadata` is:
 `TopicDescription`, `ConsumerGroupDescription`, `ClassicGroupDescription`,
 `MemberDescription`, `TransactionDescription`, `LogDirDescription` and
 `UserScramCredentialsDescription`. Java's getters are frozen `readonly`
-fields (`description.name`, `description.partitions`), and a collection they
-hold is read-only. Every other admin class keeps Java's methods, so fields
+fields (`description.name`, `description.partitions`). A collection they hold
+is a plain one, built with the object, which you may change: the change shows
+to everyone holding that object, as with Java's `TopicDescription`. A method
+that returns a collection builds a new one on each call:
+`NewTopic.replicasAssignments()` and `configs()`, the Results' map accessors
+(`values()`, `topicNameValues()`, `topicIdValues()`, `lowWatermarks()`,
+`descriptions()`), and the description classes' `toJSON()`. Every other admin class keeps Java's methods, so fields
 and methods meet in one expression:
 `description.partitions[0].leader().host` (`TopicPartitionInfo.leader()` is a
 method; `Node` is a data object). The admin calls also take and return the
@@ -906,7 +912,10 @@ A key's error is the class of its Java exception, the `cause` of `get()`'s
 `GroupIdNotFoundError`, `SecurityDisabledError` (an ACL call to a broker with
 no authorizer), ... (`common/errors`). A wrong form or argument type throws
 from the call: `IllegalArgumentError` for a form Java has not, `TypeError`
-for a value of the wrong type. A `null` that Java stores and reads only later
+for a value of the wrong type. A null argument goes to the core, whose
+`TypeError` names the C parameter, such as "new_topics must not be null" or
+"group_ids must not contain null". Where Java takes the null and fails the
+future later, this client refuses it at the call. A `null` that Java stores and reads only later
 (a null group id, a `TopicPartition` with a null topic, ...) is a
 `TypeError` at the call *(deviation: the C API cannot carry it; the admin
 package's documentation lists each)*.

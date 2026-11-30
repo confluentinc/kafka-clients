@@ -324,6 +324,12 @@ These decide every question, in this order:
      its synchronous part in its drain, and its close waits for every
      callback's report unless it sees the callback. Goes when: never, as
      only JavaScript sees a callback's `await`s.
+   - **A negative admin `close` timeout** (`KafkaAdminClient.close`,
+     `src/internal/admin_calls.ts` `close`). Why: the FFI's `close_timeout()`
+     reads a negative value as zero, so the client would close at once and
+     fail the calls in flight. Goes when: the FFI returns Java's
+     `IllegalArgumentError("The timeout cannot be negative.")`.
+     `check-no-repeated-precondition` allows Java's message in that one file.
 
    No precondition of Java's is repeated (JS conventions, Q35): a negative
    timeout goes to the FFI as it is, and the form called, not the value,
@@ -333,7 +339,17 @@ These decide every question, in this order:
    number or a `Temporal.Duration` needs: `NaN`, a count beyond 2^53 - 1 and
    a calendar unit are `RangeError`s, and `null` is a `TypeError`
    (`src/internal/duration.ts`). A `ProducerRecord` is frozen, so `send()`
-   checks no field again ("Java shape, JS idiom", the data objects).
+   checks no field again ("Java shape, JS idiom", the data objects). On the
+   admin client, Java's null checks are the FFI's: the addon passes a JS
+   `null` for a collection, an element, a map key or value as a C `NULL`,
+   and the FFI's `LocalNullPointerError` comes back as a `TypeError` naming
+   the C parameter (`fromNative`). The checks the binding keeps are the nulls
+   the C API cannot carry (a `TopicPartition` with a null topic, a value the
+   addon builds through a C constructor that refuses it, an HMAC passed as
+   bytes), each a temporary check that reports null options first where Java
+   reads them first (`throwKept`, `src/internal/admin_calls.ts`);
+   `design/current/producer/DECISIONS.md` entry 54 lists every check and
+   what Java and the FFI do with its null.
 2. **The notify hook only signals.** `cbq_notify` (`native/callback_queue.c`)
    calls `napi_call_threadsafe_function(..., napi_tsfn_nonblocking)` and
    nothing else, under the client queue's `notify_mtx` and only while
@@ -1459,7 +1475,11 @@ adds:
   `__execute_callbacks_err` (`admin_execute`), so boundary rules 2, 3, 9 and
   10 hold as they do for the producer: one drain, the notify hook only
   signals, `close()` goes to `close_cb` or `close_with_timeout_cb` every time
-  (the form called picks the call) and keeps the handle, and the handle
+  (the form called picks the call); a negative timeout on a
+  `KafkaAdminClient` rejects before any call with Java's
+  `IllegalArgumentError("The timeout cannot be negative.")` and the client
+  stays open (`calls.close`'s `negativeRefused`), a temporary check until the
+  FFI's `close_timeout()` returns Java's error; and it keeps the handle, and the handle
   object's finalizer (`admin_finalize`) destroys only a closed client
   (`admin_destroy`), running no JS. Each RPC is one native function
   (`adminCreateTopics`, ...): it reads plain JS values, builds the C inputs
@@ -1552,15 +1572,22 @@ adds:
   read, since `uuid_set.ts` reads `Uuid`, by a non-configurable getter that
   gives the same set every time). A map keyed by strings that a
   call takes is a `Map` or a plain object (entry 49); one a Result returns is
-  a `Map`, keyed by `number` for broker ids (a `ReadonlyMap` for Java's
-  unmodifiable view) **(not decided yet in the JS conventions**: the
-  Types table has no row for `Map<Integer, V>`, `OptionalLong` or a
-  returned `Throwable`, typed here `Map<number, V>`, `bigint | null` and
-  `unknown`; entry 52**)**.
+  a `Map`, keyed by `number` for broker ids, as the JS conventions' Types
+  table has it ("A map keyed by strings or numbers returned | A `Map`"); the
+  table also gives an `OptionalLong` as `bigint | null` and a returned
+  `Throwable` as `Error` (`ListGroupsResult.errors()` an `Error[]`,
+  `ElectLeadersResult.partitions()` a `TopicPartitionMap<Error | null>`).
+  Their `size` is a read-only property, as on `Map` and `Set`, as
+  `TopicPartitionMap`'s is.
 - **The data classes** are the seven `*Description` classes (entry 39), in
-  `DATA_CLASSES`; a collection they hold is read-only
-  (`internalSetReadOnly` on `TopicPartitionMap` and `TopicPartitionSet`,
-  `src/internal/read_only_map.ts`). A getter Java computes from a field is a
+  `DATA_CLASSES`; a collection they hold is a plain one, copied in the
+  constructor, which a caller may change (the JS conventions, Class family):
+  arrays, `Set`s, and plain `TopicPartitionMap` / `TopicPartitionSet`s.
+  `Object.freeze(this)` stays, so a field cannot be reassigned.
+  `NewTopic.replicasAssignments()` builds a new `Map`, with new arrays, on
+  each call, and `ListGroupsResult`'s three futures yield plain arrays.
+  Constants stay frozen (`Uuid.RESERVED`, `MockAdminClient.DEFAULT_LOG_DIRS`,
+  the read-only statics). A getter Java computes from a field is a
   field computed once: `ClassicGroupDescription.isSimpleConsumerGroup` reads
   a null protocol as `false`, where Java's getter throws
   `NullPointerException` *(deviation. Why: a data class's field is set when

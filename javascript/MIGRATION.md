@@ -276,7 +276,8 @@ Maps keyed by value classes are classes of their own *(js-only)*, as
 `TopicPartitionMap` is: `UuidMap`, `TopicPartitionReplicaMap`,
 `ConfigResourceMap`, `AclBindingMap`, `AclBindingFilterMap`,
 `ClientQuotaEntityMap` and the set `MemberToRemoveSet`. Their `keys()` are
-the key objects, and `get()` with an equal new key finds the entry.
+the key objects, `get()` with an equal new key finds the entry, and `size`
+is a property, as on `Map`.
 `README.md` ("The admin client") is the reference, and
 `examples/admin/` has one example per call.
 
