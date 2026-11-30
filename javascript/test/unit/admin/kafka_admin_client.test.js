@@ -597,12 +597,36 @@ test("the RPCs' forms: nothing, the options on their own or by name; Java's null
   }
 });
 
-test("close()'s forms: a negative timeout is read as zero, a form Java has not is refused", async () => {
+test("close()'s forms: a negative timeout is Java's IllegalArgumentError, a form Java has not is refused", async () => {
   const client = admin();
   // @ts-expect-error a string: the form check rejects it
   await assert.rejects(client.close('1'), { name: 'IllegalArgumentError', message: 'close() takes one of (), (timeout); got a string' });
-  await client.close(-1);
   await client.close({ timeout: Infinity });
+});
+
+test("close() with a negative timeout rejects with Java's message and leaves the client open", async () => {
+  const { Temporal } = require('@js-temporal/polyfill');
+  const client = admin();
+  const negative = { name: 'IllegalArgumentError', message: 'The timeout cannot be negative.' };
+  for (const close of [
+    () => client.close(-1),
+    () => client.close({ timeout: -1 }),
+    () => client.close(Temporal.Duration.from({ milliseconds: -1 })),
+    () => client.close({ timeout: Temporal.Duration.from({ seconds: -5 }) }),
+  ]) {
+    await assert.rejects(close(), (/** @type {unknown} */ error) => {
+      assert.ok(error instanceof IllegalArgumentError);
+      assert.deepEqual({ name: error.name, message: error.message }, negative);
+      return true;
+    });
+  }
+  // Still open: a call waits for a node, as an open client's does, and is not
+  // refused as a closed client's would be.
+  const cause = await failure(client.describeCluster(new DescribeClusterOptions({ timeoutMs: 300 })).nodes());
+  assert.ok(cause instanceof TimeoutError, String(cause));
+  await client.close({ timeout: 0 });
+  // A closed client still checks the timeout first, as Java's close does.
+  await assert.rejects(client.close(-1), negative);
 });
 
 test('an open admin client keeps the process running until close() closes it, and a closed one lets it exit', () => {

@@ -454,7 +454,7 @@ export class MockAdminClient implements Admin {
   close(options: CloseArgs): Promise<void>;
   close(timeout: Duration): Promise<void>;
   close(options?: unknown): Promise<void> {
-    return calls.close(this.#handle, options, arguments.length);
+    return calls.close(this.#handle, options, arguments.length, false);
   }
 
   [Symbol.asyncDispose](): Promise<void> {

@@ -517,8 +517,11 @@ rules and readings. Newest entries are at the end; dates are in IST.
     on the value classes. They are listed in `lint-mapping.json`.
 47. **An RPC after `close()` returns its Result, whose futures fail with the core's error.** The binding keeps no
     closed flag (JS conventions, Q61: "Python's deviations for the admin calls … don't carry over").
-48. **A negative `close` timeout is read as zero by the FFI**, a deviation the JS conventions already list, and a negative
-    `timeoutMs` in the options is sent as `0`, which Java's `calcDeadlineMs` makes of it; `null` is
+48. **A negative `close` timeout rejects with `IllegalArgumentError("The timeout cannot be negative.")`** on a
+    `KafkaAdminClient`, Java's message, and the client stays open: a temporary check of the binding's, as the JS
+    conventions now say (Signatures, from #327's `5f4732c10`), since the FFI's `close_timeout()` reads a negative value
+    as zero (2026-11-30; it was read as zero until then). `MockAdminClient.close()` makes none, as Java's mock's
+    `close(Duration)` is empty. A negative `timeoutMs` in the options is sent as `0`, which Java's `calcDeadlineMs` makes of it; `null` is
     `default.api.timeout.ms` (JS conventions, Signatures, Q22).
 49. **A map keyed by strings that a call takes** (`createPartitions`, `updateFeatures`, the specs of
     `listConsumerGroupOffsets`) is a `Map` or a plain object. A plain object given alone is the options object, so

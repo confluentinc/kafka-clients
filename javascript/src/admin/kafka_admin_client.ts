@@ -201,16 +201,14 @@ export class KafkaAdminClient implements Admin {
 
   close(): Promise<void>;
   /**
-   * @remarks A negative timeout, given here or bare (`close(timeout)`), is
-   * read as zero *(deviation: Java's `KafkaAdminClient.close` throws
-   * `IllegalArgumentException("The timeout cannot be negative.")`. Why: the
-   * binding repeats no precondition. Goes when: the FFI returns Java's
-   * error)*.
+   * @remarks A negative timeout, given here or bare (`close(timeout)`),
+   * rejects with `IllegalArgumentError` "The timeout cannot be negative.", as
+   * Java's `KafkaAdminClient.close` throws, and the client stays open.
    */
   close(options: CloseArgs): Promise<void>;
   close(timeout: Duration): Promise<void>;
   close(options?: unknown): Promise<void> {
-    return calls.close(this.#handle, options, arguments.length);
+    return calls.close(this.#handle, options, arguments.length, true);
   }
 
   [Symbol.asyncDispose](): Promise<void> {

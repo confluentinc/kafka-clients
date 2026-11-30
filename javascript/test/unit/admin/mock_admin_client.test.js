@@ -2641,3 +2641,11 @@ describe('null arguments', () => {
     }
   });
 });
+
+test("MockAdminClient.close makes no check of the timeout, as Java's mock's close(Duration) is empty", async () => {
+  const mock = new MockAdminClient();
+  await mock.close(-1);
+  await mock.close({ timeout: -1 });
+  // Java's mock stays usable after close.
+  assert.deepEqual([...(await mock.listTopics().names().get())], []);
+});

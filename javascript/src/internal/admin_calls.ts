@@ -30,6 +30,7 @@ import { Node } from '../common/node';
 import { TopicCollection } from '../common/topic_collection';
 import { TopicPartition } from '../common/topic_partition';
 import { TopicPartitionInfo } from '../common/topic_partition_info';
+import { IllegalArgumentError } from '../illegal_argument_error';
 import { TopicPartitionMap } from '../common/topic_partition_map';
 import { Uuid } from '../common/uuid';
 import { UuidMap } from '../common/uuid_map';
@@ -606,19 +607,26 @@ export function deleteRecords(handle: AdminHandle, args: unknown, count: number)
 }
 
 /**
- * `close()` and `close(timeout)`: the form picks the FFI's call; a negative
- * timeout goes to it as it is, which reads it as zero.
+ * `close()` and `close(timeout)`: the form picks the FFI's call. On a
+ * `KafkaAdminClient` (`negativeRefused`) a negative timeout rejects with
+ * Java's `IllegalArgumentError`, and the client stays open (a temporary check:
+ * the FFI's `close_timeout()` reads a negative value as zero, so the client
+ * would close at once and fail the calls in flight; goes when the FFI returns
+ * Java's error). Java's `MockAdminClient.close(Duration)` makes no check, so
+ * the mock passes it on as it is.
  *
  * @param handle - the client's handle
  * @param args - the call's argument
  * @param count - how many arguments the call passed
+ * @param negativeRefused - whether a negative timeout is refused
  * @returns a Promise settling once the client closed
  */
-export function close(handle: AdminHandle, args: unknown, count: number): Promise<void> {
+export function close(handle: AdminHandle, args: unknown, count: number, negativeRefused: boolean): Promise<void> {
   let timeoutMs: number | bigint | null;
   try {
     const form = CLOSE_FORMS.match(args, count);
     timeoutMs = form === 0 ? null : durationToMillis(CLOSE_FORMS.value(args, 'timeout'), 'timeout');
+    if (negativeRefused && timeoutMs !== null && timeoutMs < 0) throw new IllegalArgumentError('The timeout cannot be negative.');
   } catch (error) {
     // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the checks threw: an Error of the client's or JavaScript's (typed unknown by catch)
     return Promise.reject(error);
