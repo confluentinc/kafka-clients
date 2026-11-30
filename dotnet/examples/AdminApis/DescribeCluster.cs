@@ -16,7 +16,7 @@
 // --authorized-operations the broker also returns the operations the caller may perform on the cluster,
 // and with --fenced the brokers list includes the fenced ones.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeCluster --authorized-operations
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeCluster --authorized-operations
 
 using System;
 using System.Linq;
@@ -53,7 +53,7 @@ internal static class DescribeCluster
         // Absent unless the operations were asked for.
         if (result.AuthorizedOperations().Get() is { } operations)
         {
-            Console.WriteLine($"Authorized operations: {string.Join(", ", operations.Order())}");
+            Console.WriteLine($"Authorized operations: {string.Join(", ", operations.OrderBy(operation => operation))}");
         }
     }
 

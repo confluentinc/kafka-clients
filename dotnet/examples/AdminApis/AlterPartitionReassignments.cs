@@ -17,7 +17,7 @@
 // becomes the preferred leader, or by cancel to stop an ongoing reassignment. The controller moves the
 // replicas in the background; the ListPartitionReassignments example shows the ones still in progress.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterPartitionReassignments \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterPartitionReassignments \
 //         orders 0 1,2,3 orders 1 cancel
 
 using System;
@@ -46,7 +46,7 @@ internal static class AlterPartitionReassignments
                 List<int> replicas = [];
                 foreach (string text in Cli.CommaList(group[2]))
                 {
-                    replicas.Add(Cli.Parse<int>("broker id", text));
+                    replicas.Add(Cli.ParseInt("broker id", text));
                 }
 
                 if (replicas.Count == 0)

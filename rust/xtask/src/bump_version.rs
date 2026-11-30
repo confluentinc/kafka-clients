@@ -60,10 +60,12 @@
 //!     filled in the entries it is missing ([`changelog`]). The agent is
 //!     chosen as for the test selection: `--agent <command>` (default
 //!     `claude`), `--model <model>` (default `opus`) and `--timeout <seconds>`
-//!     (default 1200); `--no-agent` releases the sections as they are. The
-//!     release of a pre-release (`1.1.0` after `1.1.0-rc.1`) makes no new
-//!     section: it renames the pre-release's, the `[Unreleased]` entries
-//!     folded in.
+//!     (default 1200); `--no-agent` releases the sections as they are. A
+//!     version that continues a pre-release, a later pre-release of the same
+//!     release or the release itself (`1.1.0-rc.2` or `1.1.0` after
+//!     `1.1.0-rc.1`), makes no new section: it renames the pre-release's, the
+//!     `[Unreleased]` entries folded in, so a release keeps one section from
+//!     its first pre-release on.
 
 mod changelog;
 
@@ -112,8 +114,8 @@ const USAGE: &str =
      The [Unreleased] section of rust/CHANGELOG.md, python/CHANGELOG.md and dotnet/CHANGELOG.md\n\
      becomes the section of the version their package moves to, dated today in PST, after the agent\n\
      (--agent, default claude, with --model, default opus, and --timeout, default 1200 s) has\n\
-     filled in the missing entries; --no-agent releases the sections as they are. The release of a\n\
-     pre-release renames the pre-release's section instead.";
+     filled in the missing entries; --no-agent releases the sections as they are. A later\n\
+     pre-release of the same release, or the release itself, renames the pre-release's section instead.";
 
 /// A pre-release stage, in semver precedence order (its labels compare as
 /// ASCII text).
@@ -203,6 +205,13 @@ impl PackageVersion {
 
     pub(crate) fn is_pre_release(self) -> bool {
         self.pre_release.is_some()
+    }
+
+    /// Whether this version continues `previous`, a pre-release, toward the
+    /// same release: a later pre-release of it, or the release itself
+    /// (`1.1.0-rc.2` and `1.1.0` after `1.1.0-rc.1`).
+    fn continues(self, previous: Self) -> bool {
+        previous.is_pre_release() && previous.release() == self.release()
     }
 
     /// The PEP 440 form, for Python packages.
@@ -434,8 +443,9 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
 /// The changelogs this bump releases: the crate's when its version moves, the
 /// Python package's when `python/pyproject.toml`'s does, the .NET package's
 /// when `dotnet` (its current version and the new one) moves, a dev build
-/// included. A move from a pre-release to its release names the pre-release,
-/// whose section the release's replaces.
+/// included. A move from a pre-release to a later pre-release of the same
+/// release, or to the release itself, names the pre-release, whose section
+/// the new version's replaces.
 fn changelog_releases(
     (current, new): (PackageVersion, PackageVersion),
     (python_current, python, target): (&str, &str, &Pep440),
@@ -449,8 +459,7 @@ fn changelog_releases(
                       (the C library). Not the Python, .NET or C++ bindings",
             tag_prefix: "rust/v",
             version: new.to_string(),
-            pre_release: (current.is_pre_release() && !new.is_pre_release() && current.release() == new.release())
-                .then(|| current.to_string()),
+            pre_release: new.continues(current).then(|| current.to_string()),
         });
     }
     if python != python_current {
@@ -461,7 +470,7 @@ fn changelog_releases(
             tag_prefix: "python/v",
             version: python.to_string(),
             pre_release: Pep440::parse(python_current)
-                .is_some_and(|current| target.is_release_of(&current))
+                .is_some_and(|current| target.continues(&current))
                 .then(|| python_current.to_string()),
         });
     }
@@ -472,7 +481,7 @@ fn changelog_releases(
                       built on",
             tag_prefix: "dotnet/v",
             version: new.to_string(),
-            pre_release: new.is_release_of(current).then(|| current.to_string()),
+            pre_release: new.continues(current).then(|| current.to_string()),
         });
     }
     releases
@@ -524,13 +533,12 @@ impl DotnetVersion {
 }
 
 impl DotnetVersion {
-    /// Whether this is the release `pre`, a pre-release or a dev build of
-    /// one, leads up to (`4.4.0` of `4.4.0-beta.1.dev.1`).
-    fn is_release_of(self, pre: DotnetVersion) -> bool {
-        !self.version.is_pre_release()
-            && self.dev.is_none()
-            && pre.version.is_pre_release()
-            && pre.version.release() == self.version.release()
+    /// Whether this version continues `previous`, a pre-release or a dev
+    /// build of one, toward the same release: a later pre-release or dev
+    /// build, or the release itself (`4.4.0-beta.0.dev.2`, `4.4.0-rc.1` and
+    /// `4.4.0` after `4.4.0-beta.0.dev.1`).
+    fn continues(self, previous: DotnetVersion) -> bool {
+        previous.version.is_pre_release() && previous.version.release() == self.version.release()
     }
 }
 
@@ -657,15 +665,16 @@ struct Pep440 {
 }
 
 impl Pep440 {
-    /// Whether this is the final release `pre`, a pre-release or a dev
-    /// release of the same release, leads up to (`4.4.0` of `4.4.0b1`,
-    /// `4.4.0b2.dev1` and `4.4.0.dev1`).
-    fn is_release_of(&self, pre: &Pep440) -> bool {
+    /// Whether this version continues `previous`, a pre-release or a dev
+    /// release, toward the same final release: a later pre-release or dev
+    /// release of it, or the final release itself (`4.4.0b2.dev2`, `4.4.0rc1`
+    /// and `4.4.0` after `4.4.0b2.dev1`). A post-release continues nothing.
+    fn continues(&self, previous: &Pep440) -> bool {
         let is_final = |version: &Pep440| version.pre.0 == 2 && version.post.is_none() && version.dev.0 == 1;
-        is_final(self)
-            && !is_final(pre)
-            && pre.post.is_none()
-            && (self.epoch, &self.release) == (pre.epoch, &pre.release)
+        !is_final(previous)
+            && previous.post.is_none()
+            && self.post.is_none()
+            && (self.epoch, &self.release) == (previous.epoch, &previous.release)
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -1200,7 +1209,7 @@ version = \"9.9.9\"
             released("1.0.0", "1.1.0-rc.1", "4.4.0b1", "4.4.0b2"),
             [
                 (RUST_CHANGELOG, s("1.1.0-rc.1"), None),
-                (PYTHON_CHANGELOG, s("4.4.0b2"), None)
+                (PYTHON_CHANGELOG, s("4.4.0b2"), Some(s("4.4.0b1")))
             ]
         );
         assert_eq!(
@@ -1225,18 +1234,34 @@ version = \"9.9.9\"
             [(RUST_CHANGELOG, s("1.2.0"), None), (PYTHON_CHANGELOG, s("4.5.0"), None)]
         );
         assert_eq!(
-            released("1.1.0-rc.1", "1.1.0-rc.2", "4.4.0b1", "4.4.0rc1"),
+            released("1.1.0-rc.2", "1.2.0-rc.1", "4.4.0rc1", "4.5.0b1"),
             [
-                (RUST_CHANGELOG, s("1.1.0-rc.2"), None),
-                (PYTHON_CHANGELOG, s("4.4.0rc1"), None)
+                (RUST_CHANGELOG, s("1.2.0-rc.1"), None),
+                (PYTHON_CHANGELOG, s("4.5.0b1"), None)
             ]
         );
-        // A dev build gets a section, and so does the release after it.
+        // A later pre-release of the same release renames the pre-release's section too, so a release keeps one
+        // section from its first pre-release on.
+        assert_eq!(
+            released("1.1.0-rc.1", "1.1.0-rc.2", "4.4.0b1", "4.4.0rc1"),
+            [
+                (RUST_CHANGELOG, s("1.1.0-rc.2"), Some(s("1.1.0-rc.1"))),
+                (PYTHON_CHANGELOG, s("4.4.0rc1"), Some(s("4.4.0b1")))
+            ]
+        );
+        assert_eq!(
+            released("1.1.0-rc.1", "1.1.0-rc.2", "4.4.0b2.dev1", "4.4.0b2.dev2"),
+            [
+                (RUST_CHANGELOG, s("1.1.0-rc.2"), Some(s("1.1.0-rc.1"))),
+                (PYTHON_CHANGELOG, s("4.4.0b2.dev2"), Some(s("4.4.0b2.dev1")))
+            ]
+        );
+        // A dev build continues a pre-release as any pre-release does; after a release it starts a section.
         assert_eq!(
             released("1.0.0", "1.1.0-dev.1", "4.4.0b1", "4.4.0b2.dev1"),
             [
                 (RUST_CHANGELOG, s("1.1.0-dev.1"), None),
-                (PYTHON_CHANGELOG, s("4.4.0b2.dev1"), None)
+                (PYTHON_CHANGELOG, s("4.4.0b2.dev1"), Some(s("4.4.0b1")))
             ]
         );
         assert_eq!(
@@ -1248,7 +1273,11 @@ version = \"9.9.9\"
         );
         assert_eq!(
             released("1.0.0", "1.0.0", "4.4.0b2.dev1", "4.4.0b2"),
-            [(PYTHON_CHANGELOG, s("4.4.0b2"), None)]
+            [(PYTHON_CHANGELOG, s("4.4.0b2"), Some(s("4.4.0b2.dev1")))]
+        );
+        assert_eq!(
+            released("1.0.0", "1.0.0", "4.4.0", "4.4.1b1"),
+            [(PYTHON_CHANGELOG, s("4.4.1b1"), None)]
         );
         assert!(released("1.0.0", "1.0.0", "4.4.0b1", "4.4.0b1").is_empty());
     }
@@ -1269,7 +1298,15 @@ version = \"9.9.9\"
         let s = |text: &str| text.to_string();
         assert_eq!(
             released("4.4.0-alpha.1", "4.4.0-beta.1.dev.1"),
-            [(DOTNET_CHANGELOG, s("4.4.0-beta.1.dev.1"), None)]
+            [(DOTNET_CHANGELOG, s("4.4.0-beta.1.dev.1"), Some(s("4.4.0-alpha.1")))]
+        );
+        assert_eq!(
+            released("4.4.0-beta.0.dev.1", "4.4.0-beta.0.dev.2"),
+            [(DOTNET_CHANGELOG, s("4.4.0-beta.0.dev.2"), Some(s("4.4.0-beta.0.dev.1")))]
+        );
+        assert_eq!(
+            released("4.4.0", "4.4.1-alpha.1"),
+            [(DOTNET_CHANGELOG, s("4.4.1-alpha.1"), None)]
         );
         assert_eq!(
             released("4.4.0-beta.1.dev.1", "4.4.0"),

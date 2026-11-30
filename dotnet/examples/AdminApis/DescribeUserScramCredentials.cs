@@ -18,7 +18,7 @@
 // Without users every user with a credential is described. A given user without one fails with a
 // resource-not-found error.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeUserScramCredentials alice bob
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeUserScramCredentials alice bob
 
 using System;
 using System.Collections.Generic;
@@ -39,7 +39,7 @@ internal static class DescribeUserScramCredentials
         {
             IReadOnlyDictionary<string, UserScramCredentialsDescription> descriptions =
                 admin.DescribeUserScramCredentials().All().Get();
-            foreach (string name in descriptions.Keys.Order(StringComparer.Ordinal))
+            foreach (string name in descriptions.Keys.OrderBy(value => value, StringComparer.Ordinal))
             {
                 PrintDescription(descriptions[name]);
             }
@@ -66,7 +66,7 @@ internal static class DescribeUserScramCredentials
     {
         IEnumerable<string> credentials = description.CredentialInfos()
             .Select(info => $"{info.Mechanism().MechanismName()} iterations={info.Iterations()}")
-            .Order(StringComparer.Ordinal);
+            .OrderBy(value => value, StringComparer.Ordinal);
         Console.WriteLine($"User {description.Name()}: {string.Join(", ", credentials)}");
     }
 }

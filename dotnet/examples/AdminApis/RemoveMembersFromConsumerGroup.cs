@@ -16,7 +16,7 @@
 // ids, it removes those static members; given none, it removes every member of the group, failing when the
 // group has none. --reason is sent to the broker with the request.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 RemoveMembersFromConsumerGroup \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 RemoveMembersFromConsumerGroup \
 //         --reason=maintenance orders-app instance-1
 
 using System;
@@ -40,7 +40,7 @@ internal static class RemoveMembersFromConsumerGroup
         }
 
         string group = positional[0];
-        List<MemberToRemove> members = [.. positional[1..].Select(instanceId => new MemberToRemove(instanceId))];
+        List<MemberToRemove> members = [.. positional.Skip(1).Select(instanceId => new MemberToRemove(instanceId))];
 
         // The parameterless options remove every member of the group.
         RemoveMembersFromConsumerGroupOptions options = members.Count == 0

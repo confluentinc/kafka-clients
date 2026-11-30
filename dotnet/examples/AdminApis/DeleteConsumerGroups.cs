@@ -15,7 +15,7 @@
 // Deletes consumer groups, with their committed offsets, with IAdmin.DeleteConsumerGroups. Only a group
 // without active members can be deleted.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DeleteConsumerGroups orders-app payments-app
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DeleteConsumerGroups orders-app payments-app
 
 using System;
 using System.Collections.Generic;
