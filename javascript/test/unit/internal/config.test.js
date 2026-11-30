@@ -157,36 +157,21 @@ test('numbers are written in decimal, never in exponent form', () => {
   }
 });
 
-test("the producer's own serde keys and the keys a serde function read never reach the core; the consumer's do", () => {
+test("the producer's own serde keys never reach the core; every other key does, the consumer's serde keys included", () => {
   const make = () => ({ serialize: () => null });
   assert.deepEqual(
-    configEntries({ 'key.serializer': make, 'value.serializer': 'org.example.Serializer', 'key.deserializer': 'org.example.D', a: 1 }),
+    configEntries({
+      'key.serializer': make,
+      'value.serializer': 'org.example.Serializer',
+      'key.deserializer': 'org.example.D',
+      'schema.registry.url': 'http://sr',
+      a: 1,
+    }),
     [
       ['key.deserializer', 'org.example.D'],
+      ['schema.registry.url', 'http://sr'],
       ['a', '1'],
     ],
-  );
-  // A read key the core doesn't know is left out; a producer key of Java's
-  // reaches the core all the same, as Java only marks it used.
-  const read = new Set(['schema.registry.url', 'bootstrap.servers', 'client.id']);
-  assert.deepEqual(
-    entriesAsBytes({ 'schema.registry.url': 'http://sr', 'bootstrap.servers': 'b:1', 'client.id': 'c', b: 2 }, read).map(([k, v]) => [
-      k.toString(),
-      v.toString(),
-    ]),
-    [
-      ['bootstrap.servers', 'b:1'],
-      ['client.id', 'c'],
-      ['b', '2'],
-    ],
-  );
-  // So does a producer key only the core defines.
-  assert.deepEqual(
-    entriesAsBytes({ 'partitioner.type': 'RoundRobinPartitioner' }, new Set(['partitioner.type'])).map(([k, v]) => [
-      k.toString(),
-      v.toString(),
-    ]),
-    [['partitioner.type', 'RoundRobinPartitioner']],
   );
 });
 

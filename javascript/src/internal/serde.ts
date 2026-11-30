@@ -121,16 +121,13 @@ type ConfiguredMaker = {
  * not set (`null` or `undefined`): a function `({ configs, isKey }) =>
  * serializer`, called once with the whole configuration, in place of Java's
  * class and its `configure(configs, isKey)` (javascript/CLAUDE.md,
- * JavaScript Binding Conventions, Serialization). The configuration it gets
- * records each of its keys the function reads, into `read`, so that the
- * producer leaves those the core doesn't know out of the configuration it
- * sends to the core, as Java's `originals()` marks them used. The
- * configuration is the user's, without Java's computed `client.id`, and the
- * function runs before the core checks it.
+ * JavaScript Binding Conventions, Serialization). The configuration is the
+ * user's, without Java's computed `client.id`, and the function runs before
+ * the core checks it. Every key it reads still reaches the core, which lists
+ * those it doesn't use, as a `schema.registry.url`.
  *
  * @param configs - the producer's configuration
  * @param key - the serde config key
- * @param read - collects the keys the function reads
  * @param awaits - whether the function may return a Promise (`create()`)
  * @returns the checked function, or null
  *
@@ -140,7 +137,6 @@ type ConfiguredMaker = {
 function configuredMaker(
   configs: Readonly<Record<string, unknown>>,
   key: 'key.serializer' | 'value.serializer',
-  read: Set<string>,
   awaits: boolean,
 ): ConfiguredMaker | null {
   const value: unknown = configs[key];
@@ -164,15 +160,8 @@ function configuredMaker(
     const hint = name === null ? '' : ` (did you mean \`() => new ${name}()\`?)`;
     throw invalid(`a class is not called${hint}; ${pass}`);
   }
-  // Java's RecordingMap: a key the function reads is marked used.
-  const recording = new Proxy(configs, {
-    get(target, property, receiver): unknown {
-      if (typeof property === 'string' && Object.hasOwn(target, property)) read.add(property);
-      return Reflect.get(target, property, receiver) as unknown;
-    },
-  });
   return {
-    call: () => make({ configs: recording, isKey }),
+    call: () => make({ configs, isKey }),
     check: (out) => {
       if (!isSerializer(out)) {
         throw invalid(`the function returned ${kind(out)}, not a serializer: an object with a serialize({ topic, headers, data }) method`);
@@ -201,7 +190,6 @@ function constructionFailure(cause: unknown): KafkaError {
  *
  * @param configs - the producer's configuration
  * @param key - the serde config key
- * @param read - collects the keys the function reads
  * @returns the serializer, or null
  *
  * @throws `ConfigError` when the value is a class name (a string), a
@@ -215,9 +203,8 @@ function constructionFailure(cause: unknown): KafkaError {
 export function configuredSerializer(
   configs: Readonly<Record<string, unknown>>,
   key: 'key.serializer' | 'value.serializer',
-  read: Set<string>,
 ): Serializer<unknown> | null {
-  const maker = configuredMaker(configs, key, read, false);
+  const maker = configuredMaker(configs, key, false);
   if (maker === null) return null;
   let out: unknown;
   try {
@@ -254,7 +241,6 @@ export function configuredSerializer(
  *
  * @param configs - the producer's configuration
  * @param given - the key and the value serializers given, or null
- * @param read - collects the keys the functions read
  * @returns the key's and the value's serializers made, null where none is
  *
  * @throws `ConfigError` (a rejection) as `configuredSerializer`, except for a
@@ -266,7 +252,6 @@ export function configuredSerializer(
 export async function awaitedSerializers(
   configs: Readonly<Record<string, unknown>>,
   given: readonly [Serializer<unknown> | null, Serializer<unknown> | null],
-  read: Set<string>,
 ): Promise<[Serializer<unknown> | null, Serializer<unknown> | null]> {
   const made: [Serializer<unknown> | null, Serializer<unknown> | null] = [null, null];
   const keys = ['key.serializer', 'value.serializer'] as const;
@@ -275,7 +260,7 @@ export async function awaitedSerializers(
     let maker: ConfiguredMaker | null = null;
     let out: unknown;
     try {
-      maker = configuredMaker(configs, keys[index], read, true);
+      maker = configuredMaker(configs, keys[index], true);
       if (maker === null) continue;
       try {
         out = await maker.call();

@@ -30,13 +30,10 @@
 //   object as `[object Object]`), for the core to check.
 // - Unknown keys pass, and the core lists the ones it does not use.
 // - The producer's own serde keys, `key.serializer` and `value.serializer`,
-//   never reach the core, and neither does a key a serde config function read
-//   (src/internal/serde.ts) that is no producer key, Java's or the core's (a
-//   `schema.registry.url`), so the core does not list it as unused, as Java's
-//   `originals()` marks it used (javascript/CLAUDE.md, JavaScript Binding
-//   Conventions, Serialization). A producer key the function read still
-//   reaches the core, since Java only marks it (javascript/CLAUDE.md, the
-//   serde config keys, a conventions conflict). The consumer's serde keys
+//   never reach the core. Every other key does, the keys a serde config
+//   function reads included, so the core lists a `schema.registry.url` as
+//   unused, where Java's `originals()` marks it used (javascript/CLAUDE.md,
+//   JavaScript Binding Conventions, Serialization). The consumer's serde keys
 //   (`key.deserializer`, ...) pass, and the core lists them as unused.
 // - Keys and values cross as bytes, encoded once per client by
 //   `encodeLikeJava` (src/internal/encode.ts): a lone surrogate becomes `?`,
@@ -44,7 +41,6 @@
 
 import { ConfigError } from '../common/config/config_error';
 import { encodeLikeJava } from './encode';
-import { isProducerConfigKey } from './producer_config_keys';
 
 function typeName(value: unknown): string {
   if (value === null) return 'null';
@@ -76,9 +72,6 @@ function shown(value: unknown): string {
 function isSerializerKey(key: string): boolean {
   return key === 'key.serializer' || key === 'value.serializer';
 }
-
-/** No key left out. */
-const NONE: ReadonlySet<string> = new Set();
 
 /**
  * `n` written in decimal, never in exponent form (`1e21` is
@@ -175,21 +168,17 @@ export function checkConfigs(configs: unknown): Readonly<Record<string, unknown>
  * The `[key, value]` byte pairs of `configs` (`encodeLikeJava`'s bytes of the
  * strings), checked as `checkConfigs` checks them, each value written as a
  * string. `null` and `undefined` values are dropped, as an absent key, and so
- * are the producer's own serde keys and the keys in `leftOut`, those a serde
- * config function read, except the producer keys of Java's, which the core
- * uses.
+ * are the producer's own serde keys.
  *
  * @param configs - the configuration given
- * @param leftOut - the keys not to send to the core
  * @returns the keys and values to send, encoded
  */
-export function configEntries(configs: unknown, leftOut: ReadonlySet<string> = NONE): Array<[Buffer, Buffer]> {
+export function configEntries(configs: unknown): Array<[Buffer, Buffer]> {
   const checked = checkConfigs(configs);
   const out: Array<[Buffer, Buffer]> = [];
   for (const key of Object.keys(checked)) {
     const value = checked[key];
     if (value === null || value === undefined || isSerializerKey(key)) continue;
-    if (leftOut.has(key) && !isProducerConfigKey(key)) continue;
     // Encoded once per client, as Java encodes a string (src/internal/encode.ts).
     out.push([encodeLikeJava(key), encodeLikeJava(configValue(value))]);
   }

@@ -2783,11 +2783,11 @@ test('stringSerializer goes in a serde config key without (), configured by its 
   await producer.close();
 });
 
-test('a serde config function that reads the whole configuration leaves out only the keys the core does not know', () => {
-  // The function spreads the configuration, reading every key: the producer
-  // keys still reach the core (the producer has its bootstrap servers and
-  // client id), and only schema.registry.url, which no producer key is, is
-  // kept from the core, so the core lists nothing as unused.
+test('a serde config function that reads the whole configuration leaves every key to the core', () => {
+  // The function spreads the configuration, reading every key: they all reach
+  // the core (the producer has its bootstrap servers and client id), and the
+  // core lists schema.registry.url, which it doesn't use, in its one INFO
+  // line, where Java's originals() marks it used.
   const script = `
     const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
     let seen;
@@ -2808,10 +2808,10 @@ test('a serde config function that reads the whole configuration leaves out only
   const r = runNode(script, 120000, [], { RUST_LOG: 'info' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, 'bootstrap.servers,client.id,max.block.ms,schema.registry.url,value.serializer\nspread-client\nclosed\n');
-  assert.ok(!r.stderr.includes('were supplied but are not used'), r.stderr);
+  assert.ok(r.stderr.includes("These configurations '[schema.registry.url]' were supplied but are not used yet."), r.stderr);
 });
 
-test("the keys a serde config function reads don't reach the core, nor do the serde keys; the consumer's serde keys do", () => {
+test("the keys a serde config function reads reach the core, the serde keys don't; the consumer's serde keys do", () => {
   // The core lists the keys it does not use in one INFO line, at the RUST_LOG
   // level read when its first client is built, so a fresh process builds it.
   const script = `
@@ -2836,10 +2836,14 @@ test("the keys a serde config function reads don't reach the core, nor do the se
   const r = runNode(script, 120000, [], { RUST_LOG: 'info' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, 'closed\n');
-  // serializer.encoding is not read: value.serializer.encoding is set, so
-  // Java's StringSerializer does not fall back to it.
+  // The keys the functions read reach the core, which doesn't use them, and
+  // so does serializer.encoding, which nothing reads: value.serializer.encoding
+  // is set, so Java's StringSerializer does not fall back to it.
   assert.ok(
-    r.stderr.includes("These configurations '[key.deserializer, serializer.encoding]' were supplied but are not used yet."),
+    r.stderr.includes(
+      "These configurations '[key.deserializer, schema.registry.url, serializer.encoding, value.serializer.encoding]' " +
+        'were supplied but are not used yet.',
+    ),
     r.stderr,
   );
 });

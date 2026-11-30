@@ -85,9 +85,9 @@ type SerdeConfigs<K, V> = {
 
 /**
  * The serializers `create()` awaited, handed to the constructor it calls
- * next, and the keys their functions read; null outside that call.
+ * next; null outside that call.
  */
-let awaited: { key: Serializer<unknown> | null; value: Serializer<unknown> | null; read: Set<string> } | null = null;
+let awaited: { key: Serializer<unknown> | null; value: Serializer<unknown> | null } | null = null;
 
 /** The native producer handle (`internal/native.ts`). */
 type ProducerHandle = ReturnType<typeof native.producerCreate>;
@@ -429,9 +429,7 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     const keyArgument = form === 0 ? null : checkSerializer(CONSTRUCTOR_FORMS.value(options, 'keySerializer'), 'keySerializer');
     const valueArgument = form === 0 ? null : checkSerializer(CONSTRUCTOR_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
     // A serializer given wins, and its config key is ignored; a null one (or
-    // none) is the config key's, as Java's `if (keySerializer == null)`. The
-    // keys the config functions read stay out of the core's configuration.
-    const read = given?.read ?? new Set<string>();
+    // none) is the config key's, as Java's `if (keySerializer == null)`.
     let keyConfigured: Serializer<unknown> | null = given?.key ?? null;
     let valueConfigured: Serializer<unknown> | null = given?.value ?? null;
     // How many serializers construction has taken, key first: Java's
@@ -439,13 +437,13 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     // its catch closes only those already assigned.
     let taken = 0;
     try {
-      if (keyArgument === null && given === null) keyConfigured = configuredSerializer(configs, 'key.serializer', read);
+      if (keyArgument === null && given === null) keyConfigured = configuredSerializer(configs, 'key.serializer');
       taken = 1;
-      if (valueArgument === null && given === null) valueConfigured = configuredSerializer(configs, 'value.serializer', read);
+      if (valueArgument === null && given === null) valueConfigured = configuredSerializer(configs, 'value.serializer');
       taken = 2;
       this.#keySerializer = keyArgument ?? keyConfigured;
       this.#valueSerializer = valueArgument ?? valueConfigured;
-      this.#handle = native.producerCreate(configEntries(configs, read));
+      this.#handle = native.producerCreate(configEntries(configs));
     } catch (error) {
       // Java's constructor closes the serializers it has taken in the catch
       // around its body, whose failure it relabels "Failed to construct kafka
@@ -525,9 +523,8 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       const configs = { ...checkConfigs(CREATE_FORMS.value(options, 'configs')) };
       const keySerializer = form === 0 ? null : checkSerializer(CREATE_FORMS.value(options, 'keySerializer'), 'keySerializer');
       const valueSerializer = form === 0 ? null : checkSerializer(CREATE_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
-      const read = new Set<string>();
-      return awaitedSerializers(configs, [keySerializer, valueSerializer], read).then(([key, value]) => {
-        awaited = { key, value, read };
+      return awaitedSerializers(configs, [keySerializer, valueSerializer]).then(([key, value]) => {
+        awaited = { key, value };
         try {
           return new KafkaProducer<unknown, unknown>({ configs: configs as ProducerConfigs, keySerializer, valueSerializer });
         } finally {
