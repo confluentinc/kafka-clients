@@ -18,7 +18,8 @@ user accepted its deviation 1b and left 1a, the float's signaling NaN, open for 
 has the commits, the review and the gate. Its review withdrew ask 17 (§6). On 2026-11-28 the user decided to start
 P8 before the admin branch lands (decision 14). P8 is **done** (2026-11-28): its phase plan, `P8.md`, was
 approved as one phase with its choices 2(a), 3(a) and 4(b), and its "Result" section has the commits, the review
-and the gate. All eight phases are done; the merge with the admin branch is left (decision 14).
+and the gate. All eight phases are done; the merge with the admin branch is left (decision 14). P9, the fix of
+§10's second item (Q46), which the user approved on 2026-11-30, is planned in `P9.md`, for the user's approval.
 
 - Branch `dev/javascript-consumer-bindings`, on PR #312's head `f62d5fec9` (`origin/dev/javascript-producer-bindings`),
   an ancestor of the branch, and since 2026-11-27 merged with its newer `c0adc2cf5` (`34f8de73b`, P6.md, choice
@@ -26,8 +27,9 @@ and the gate. All eight phases are done; the merge with the admin branch is left
   through unchanged, under new hashes.
 - Rules: the base holds `origin/kraina-js-claude-rules` up to `31910fe32`. The rules branch is at `aa551943e`, three
   commits ahead (lines 97, 101, 106, 131 and 160 of its file); the consumer follows them where they apply (P2.md,
-  choice 8(a)).
-- Agent numbers 150–157, one per phase (decision 17).
+  choice 8(a)). On 2026-11-30 it is at `34c539893`, 12 commits ahead, the Q46 rule among them; `P9.md`, choice 2,
+  says how they reach this branch.
+- Agent numbers 150–158, one per phase (decision 17); 158 is P9's.
 - The owner deleted an earlier draft of this plan. This one is written fresh and doesn't use it.
 - Line numbers below are those of `javascript/CLAUDE.md` at `208abeb64`. At `8a25205a3` they are the same up to line
   218; the row of old line 219 is gone, so old lines 220 and 221 are 219 and 220, and the notes start at 227.
@@ -313,6 +315,7 @@ the full gate before its hand-off (§7).
 | P6 Deserializers and `create()` | 155 | the `Deserializer` interface, the built-ins, the config keys, `create()` | P5; the reviewer's answer on Q50, or line 127 as written (decision 4) |
 | P7 Broker tests, typing, docs | 156 | the remaining broker tests, type tests, docs, linter coverage, measurements | P6 |
 | P8 gRPC and verifiable consumer | 157 | `ConsumerService`, the `__grpc_js` consumer arm, the verifiable consumer | P7; since 2026-11-28 not the admin branch (decision 14) |
+| P9 A send callback's mark | 158 | the producer's mark that answers `flush()` and `close()` inside a send callback after its first `await`, and its spike (`P9.md`) | P8; the rule `34c539893` on this branch (`P9.md`, choice 2) |
 
 **P1 — value types and config (N=150).** No native code.
 - `ConsumerRecord`: a data class, added to the linter's list (`DATA_CLASSES` in `scripts/lint/java_ts.js`); Java's
@@ -743,7 +746,8 @@ Decided, and not built in this milestone:
   `await`s with Node's `AsyncLocalStorage`, so the binding throws instead, as Python does with a `ContextVar`. A
   spike measures its cost first, since send callbacks run once per record (line 213). The user asked on 2026-11-25
   for it to be fixed last, after P8. Not built until then: line 213 lists it as a future improvement, which an
-  agent builds only once a rule takes its place, and that rule belongs to the rules branch.
+  agent builds only once a rule takes its place, and that rule belongs to the rules branch. On 2026-11-30 the rules
+  branch's `34c539893` took its place, for send callbacks, and the user approved the fix: P9 (`P9.md`).
 - Checking a negative `close()` timeout in the binding, as Python does. Java's `AsyncKafkaConsumer.close` throws
   `IllegalArgumentException("The timeout cannot be negative.")` before it closes, so the consumer stays open, and
   Python's binding throws `IllegalArgumentError` with the same message, one of its listed checks, because a caller's
