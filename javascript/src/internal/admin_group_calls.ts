@@ -315,7 +315,7 @@ export function listGroups(handle: AdminHandle, args: unknown, count: number): L
   return ListGroupsResult.internalOfClient(
     adminFuture(handle, box, 'all', null, listings),
     adminFuture(handle, box, 'valid', null, listings),
-    adminFuture(handle, box, 'errors', null, (raw) => raw as unknown[]),
+    adminFuture(handle, box, 'errors', null, (raw) => raw as Error[]),
   );
 }
 

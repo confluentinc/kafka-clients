@@ -169,7 +169,7 @@ export function electLeaders(handle: AdminHandle, args: unknown, count: number):
   );
   return ElectLeadersResult.internalCreate(
     adminFuture(handle, box, 'partitions', null, (raw) => {
-      const out = new TopicPartitionMap<unknown>();
+      const out = new TopicPartitionMap<Error | null>();
       for (const [key, error] of raw as Array<[unknown, Error | null]>) out.set(topicPartitionOf(key), error);
       return out;
     }),

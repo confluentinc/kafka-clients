@@ -312,6 +312,8 @@ test('testListGroupsMetadataFailure and its consumer, share and streams forms: n
       assert.deepEqual(await result.valid().get(), []);
       const errors = await result.errors().get();
       assert.equal(errors.length, 1);
+      // Java's Throwable is an Error: every element the client gives is one.
+      assert.ok(errors.every((e) => e instanceof Error));
       const [error] = errors;
       assert.ok(error instanceof KafkaError);
       assert.equal(error.message, 'Failed to find brokers to send ListGroups');

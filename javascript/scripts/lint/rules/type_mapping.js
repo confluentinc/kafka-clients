@@ -45,7 +45,7 @@
 // | Future<T>, KafkaFuture<T>                    | KafkaFuture<T>                          |
 // | CompletionStage<T>                           | Promise<T>                              |
 // | KafkaFuture.BaseFunction<A, B>, BiConsumer   | the alias of the same name: KafkaFuture.BaseFunction<A, B> |
-// | Throwable                                    | unknown (anything a function may throw)  |
+// | Throwable                                    | Error; unknown in a whenComplete action  |
 // | RuntimeException, Exception, taken           | Error                                    |
 // | MetricValueProvider, MetricConfig, Measurable, Partitioner (placeholders) | unknown    |
 // | Time (not a public Java type)                | unknown                                 |
@@ -327,10 +327,18 @@ module.exports = {
         return (
           alias !== undefined &&
           alias.name === j.name &&
-          (j.args.length === 0 || (args.length === j.args.length && j.args.every((a, i) => matches(a, args[i]) === true)))
+          (j.args.length === 0 ||
+            (args.length === j.args.length &&
+              j.args.every(
+                // The error a whenComplete action gets may be any value the
+                // user's code threw, so it stays unknown (Types).
+                (a, i) => (a.name === 'Throwable' ? (args[i].flags & ts.TypeFlags.Unknown) !== 0 : matches(a, args[i]) === true),
+              )))
         );
       }
-      if (j.name === 'Throwable') return (t.flags & ts.TypeFlags.Unknown) !== 0;
+      // Java's Throwable is Error, which every error the client makes
+      // extends (javascript/CLAUDE.md, JavaScript Binding Conventions, Types).
+      if (j.name === 'Throwable') return symbolName(t) === 'Error';
       // An error the user gives the client (MockProducer's error fields,
       // errorNext): a JavaScript Error.
       if (j.name === 'RuntimeException' || j.name === 'Exception') return symbolName(t) === 'Error';

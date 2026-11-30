@@ -1593,7 +1593,9 @@ test("listGroups lists one CONSUMER / consumer / STABLE group per seeded group c
   assert.equal(listing.isSimpleConsumerGroup(), false);
   assert.equal(String(listing), "(groupId='g1', type=Consumer, protocol='consumer', groupState=Stable)");
   assert.deepEqual(await mock.listGroups().valid().get(), [listing]);
-  assert.deepEqual(await mock.listGroups().errors().get(), []);
+  const errors = await mock.listGroups().errors().get();
+  assert.ok(errors.every((e) => e instanceof Error));
+  assert.deepEqual(errors, []);
   await mock.close();
 });
 

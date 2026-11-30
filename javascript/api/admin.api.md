@@ -1392,7 +1392,7 @@ export class ElectLeadersOptions extends AbstractOptions {
 // @public
 export class ElectLeadersResult {
     all(): KafkaFuture<void>;
-    partitions(): KafkaFuture<TopicPartitionMap<unknown>>;
+    partitions(): KafkaFuture<TopicPartitionMap<Error | null>>;
 }
 
 // @public
@@ -2171,7 +2171,7 @@ export class ListGroupsOptions extends AbstractOptions {
 // @public
 export class ListGroupsResult {
     all(): KafkaFuture<GroupListing[]>;
-    errors(): KafkaFuture<unknown[]>;
+    errors(): KafkaFuture<Error[]>;
     valid(): KafkaFuture<GroupListing[]>;
 }
 

@@ -1187,7 +1187,7 @@ async function adminConfigsOffsetsGroups(): Promise<void> {
 
   // Leaders, reassignments and offsets.
   const elected = mock.electLeaders({ electionType: common.ElectionType.PREFERRED, partitions: null });
-  expectTypeOf(elected.partitions()).toEqualTypeOf<KafkaFutureOf<TopicPartitionMapOf<unknown>>>();
+  expectTypeOf(elected.partitions()).toEqualTypeOf<KafkaFutureOf<TopicPartitionMapOf<Error | null>>>();
   expectTypeOf(elected.all()).toEqualTypeOf<KafkaFutureOf<void>>();
   const reassigned = mock.alterPartitionReassignments({
     reassignments: new common.TopicPartitionMap([[tp, new admin.NewPartitionReassignment([0])]]),
@@ -1205,7 +1205,7 @@ async function adminConfigsOffsetsGroups(): Promise<void> {
   // Groups.
   const groups = mock.listGroups({ options: admin.ListGroupsOptions.forConsumerGroups() });
   expectTypeOf(groups.all()).toEqualTypeOf<KafkaFutureOf<GroupListingType[]>>();
-  expectTypeOf(groups.errors()).toEqualTypeOf<KafkaFutureOf<unknown[]>>();
+  expectTypeOf(groups.errors()).toEqualTypeOf<KafkaFutureOf<Error[]>>();
   const described = mock.describeConsumerGroups({ groupIds: ['g'] });
   expectTypeOf(described.describedGroups()).toEqualTypeOf<Map<string, KafkaFutureOf<ConsumerGroupDescriptionType>>>();
   expectTypeOf(described.all()).toEqualTypeOf<KafkaFutureOf<Map<string, ConsumerGroupDescriptionType>>>();

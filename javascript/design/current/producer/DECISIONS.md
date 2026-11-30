@@ -606,12 +606,13 @@ rules and readings. Newest entries are at the end; dates are in IST.
       `null`, as in Python. The class keeps the three for `equals`, `hashCode`, `toString`, `toJSON` and the wire. Is
       a Types row wanted, or is the loss accepted?
     - **`OptionalLong` typed `bigint | null`**, the composition of the JS conventions' `long` and `Optional<T>` rows (Python's
-      table lists `OptionalLong` with `Optional`). The JS conventions have no row; nor for `OptionalInt`, a returned
-      `Set<MemberToRemove>` or `Map<Integer, V>` (a `Map<number, V>`, a `ReadonlyMap` for Java's unmodifiable
-      view).
-    - **`Throwable` typed `unknown`** (`ElectLeadersResult.partitions()`, `ListGroupsResult.errors()`), as the binding
-      types a failure elsewhere (`whenComplete`'s error), although the core only puts `Error`s there. One row of the JS conventions for
-      every `Throwable` in the API is wanted, `unknown` or `Error`.
+      table lists `OptionalLong` with `Optional`), and a returned `Map<Integer, V>` as a `Map<number, V>` (a
+      `ReadonlyMap` for Java's unmodifiable view). Answered by #327's Types table (`86fe9bb7f`), which has both rows;
+      a returned `Set<MemberToRemove>` still has none of its own (entry 38).
+    - **`Throwable` typed `unknown`** (`ElectLeadersResult.partitions()`, `ListGroupsResult.errors()`). Answered by
+      #327's Types row (`72696c244`): a returned `Throwable` is `Error`, and only a place that can hold what the user's
+      code threw (an error's `cause`, the error a `whenComplete` action gets) stays `unknown`; both methods now resolve
+      to `Error`s (2026-11-30).
     - **The invented names, for the JS conventions' list:** `MemberToRemoveSet` and the other six classes of entry 38, and the
       seven data classes of entry 39 for the JS conventions' data-class list.
     - **For the rules' owner, smaller points:** whether an `*Options` class whose Java class has a public constructor

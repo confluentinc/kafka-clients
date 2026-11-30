@@ -33,7 +33,7 @@ const ERRORS_FORMS = new JavaForms('errors', [[]], { reader: true });
 export class ListGroupsResult {
   readonly #all: KafkaFuture<GroupListing[]>;
   readonly #valid: KafkaFuture<GroupListing[]>;
-  readonly #errors: KafkaFuture<unknown[]>;
+  readonly #errors: KafkaFuture<Error[]>;
 
   /**
    * Instances come from the admin client's `listGroups()`.
@@ -42,7 +42,7 @@ export class ListGroupsResult {
    * @param valid - the future of `valid()`
    * @param errors - the future of `errors()`
    */
-  private constructor(all: KafkaFuture<GroupListing[]>, valid: KafkaFuture<GroupListing[]>, errors: KafkaFuture<unknown[]>) {
+  private constructor(all: KafkaFuture<GroupListing[]>, valid: KafkaFuture<GroupListing[]>, errors: KafkaFuture<Error[]>) {
     this.#all = all;
     this.#valid = valid;
     this.#errors = errors;
@@ -59,18 +59,18 @@ export class ListGroupsResult {
   static internalCreate(future: KafkaFuture<Iterable<unknown>>): ListGroupsResult {
     const all = KafkaFuture.internalCreate<GroupListing[]>(false);
     const valid = KafkaFuture.internalCreate<GroupListing[]>(false);
-    const errors = KafkaFuture.internalCreate<unknown[]>(false);
+    const errors = KafkaFuture.internalCreate<Error[]>(false);
     future.thenApply((results) => {
-      const curErrors: unknown[] = [];
+      const curErrors: Error[] = [];
       const curValid: GroupListing[] = [];
       for (const result of results) {
         if (result instanceof GroupListing) curValid.push(result);
-        else curErrors.push(result);
+        else curErrors.push(result as Error);
       }
       if (curErrors.length > 0) all.internalComplete(null as unknown as GroupListing[], curErrors[0]);
       else all.internalComplete(Object.freeze([...curValid]) as GroupListing[], null);
       valid.internalComplete(Object.freeze([...curValid]) as GroupListing[], null);
-      errors.internalComplete(Object.freeze([...curErrors]) as unknown[], null);
+      errors.internalComplete(Object.freeze([...curErrors]) as Error[], null);
       return null;
     });
     return new ListGroupsResult(all, valid, errors);
@@ -88,7 +88,7 @@ export class ListGroupsResult {
   static internalOfClient(
     all: KafkaFuture<GroupListing[]>,
     valid: KafkaFuture<GroupListing[]>,
-    errors: KafkaFuture<unknown[]>,
+    errors: KafkaFuture<Error[]>,
   ): ListGroupsResult {
     return new ListGroupsResult(all, valid, errors);
   }
@@ -139,7 +139,7 @@ export class ListGroupsResult {
    * @returns the future
    * @throws `TypeError` when it is given an argument: it only reads
    */
-  errors(): KafkaFuture<unknown[]> {
+  errors(): KafkaFuture<Error[]> {
     if (arguments.length !== 0) ERRORS_FORMS.match(undefined, arguments.length);
     return this.#errors;
   }

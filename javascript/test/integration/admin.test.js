@@ -445,6 +445,8 @@ async function retryUntil(call, accept) {
         .partitions()
         .get();
       assert.ok(elections.get(tp) instanceof ElectionNotNeededError, String(elections.get(tp)));
+      // Java's Optional<Throwable> is Error | null: every value is one.
+      assert.ok([...elections.values()].every((e) => e === null || e instanceof Error));
       await assert.rejects(
         admin
           .electLeaders({ electionType: ElectionType.PREFERRED, partitions: [tp] })
@@ -515,6 +517,8 @@ async function retryUntil(call, accept) {
 
       // The group is listed, as an empty classic group with no protocol.
       const listings = await admin.listGroups().all().get();
+      // Java's Throwable is an Error: every element errors() gives is one.
+      assert.ok((await admin.listGroups().errors().get()).every((e) => e instanceof Error));
       const listing = listings.find((l) => l.groupId() === groupId);
       assert.ok(listing instanceof GroupListing, JSON.stringify(listings));
       assert.equal(listing.groupState(), GroupState.EMPTY);

@@ -32,14 +32,14 @@ const VOID = null as unknown as void;
  * The result of `Admin.electLeaders(electionType, partitions, options)`.
  */
 export class ElectLeadersResult {
-  readonly #electionFuture: KafkaFuture<TopicPartitionMap<unknown>>;
+  readonly #electionFuture: KafkaFuture<TopicPartitionMap<Error | null>>;
 
   /**
    * Instances come from the admin client's `electLeaders()`.
    *
    * @param electionFuture - the future of the elections' outcomes
    */
-  private constructor(electionFuture: KafkaFuture<TopicPartitionMap<unknown>>) {
+  private constructor(electionFuture: KafkaFuture<TopicPartitionMap<Error | null>>) {
     this.#electionFuture = electionFuture;
   }
 
@@ -50,7 +50,7 @@ export class ElectLeadersResult {
    * @returns the result
    * @internal
    */
-  static internalCreate(electionFuture: KafkaFuture<TopicPartitionMap<unknown>>): ElectLeadersResult {
+  static internalCreate(electionFuture: KafkaFuture<TopicPartitionMap<Error | null>>): ElectLeadersResult {
     return new ElectLeadersResult(electionFuture);
   }
 
@@ -63,7 +63,7 @@ export class ElectLeadersResult {
    * @returns the future of the outcomes, by partition
    * @throws `TypeError` when it is given an argument: it only reads
    */
-  partitions(): KafkaFuture<TopicPartitionMap<unknown>> {
+  partitions(): KafkaFuture<TopicPartitionMap<Error | null>> {
     if (arguments.length !== 0) PARTITIONS_FORMS.match(undefined, arguments.length);
     return this.#electionFuture;
   }
@@ -82,7 +82,7 @@ export class ElectLeadersResult {
         result.internalComplete(VOID, throwable);
         return;
       }
-      for (const error of (topicPartitions as TopicPartitionMap<unknown>).values()) {
+      for (const error of (topicPartitions as TopicPartitionMap<Error | null>).values()) {
         if (error !== null) {
           result.internalComplete(VOID, error);
           return;

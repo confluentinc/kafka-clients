@@ -179,6 +179,26 @@ test('a union holding the translated class and more is a mismatch', () => {
   assert.deepEqual(findings(r), ['Typed.future: return: Java Future<Rec> is not TypeScript KafkaFuture<string | Rec>']);
 });
 
+test("Java's Throwable returned is Error, never unknown", () => {
+  const failures = javaClass('clients.producer.Failures', {
+    overloads: [method('errors', [], { return_type: 'Collection<Throwable>' })],
+  });
+  const files = (/** @type {string} */ type) =>
+    project({
+      'tsconfig.json': TSCONFIG,
+      'java-index.json': javaIndex([...classes, failures]),
+      ...FILES,
+      ...LIB,
+      'src/producer/typed.ts': TYPED_TS,
+      'src/common/kafka_future.ts': FUTURE_TS,
+      'src/producer/failures.ts': `export class Failures {\n  errors(): ${type} { return []; }\n}\n`,
+    });
+  let r = lint(files('Error[]'), [RULE]);
+  assert.equal(r.status, 0, r.text);
+  r = lint(files('unknown[]'), [RULE]);
+  assert.deepEqual(findings(r), ['Failures.errors: return: Java Collection<Throwable> is not TypeScript unknown[]']);
+});
+
 test("KafkaFuture's rows: CompletionStage, its nested function types, Throwable, a nullable or narrowed T, ? and get(long, TimeUnit)", () => {
   const futureClass = javaClass('common.KafkaFuture', {
     abstract: true,

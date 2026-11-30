@@ -473,8 +473,8 @@ MUTATIONS.push(
   },
   {
     // The index keeps whenComplete's parameter as written,
-    // BiConsumer<? super T, ? super Throwable>: an Error is not Throwable's
-    // `unknown`.
+    // BiConsumer<? super T, ? super Throwable>: the error a whenComplete
+    // action gets stays `unknown`, never Error.
     rule: 'check-type-mapping',
     what: "whenComplete's error parameter typed Error",
     apply: (root) =>
