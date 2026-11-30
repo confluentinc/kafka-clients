@@ -143,6 +143,32 @@ test('one completion site reached from two paths counts once: a Promise the call
   ]);
 });
 
+test("a callback handed to an AsyncLocalStorage's run() is the user callback run", () => {
+  // As node:async_hooks declares it, for a fixture without Node's types.
+  const STORAGE =
+    '\nclass AsyncLocalStorage<T> {\n  run<R, A extends unknown[]>(store: T, fn: (...args: A) => R, ...args: A): R {\n    void store;\n    return fn(...args);\n  }\n}\n' +
+    'const MARK = new AsyncLocalStorage<object>();\n';
+  const ORIGINAL =
+    '    const onComplete = (m: unknown, e: unknown): void => {\n      callback(m, e);\n      future.internalSetDelivery(m);\n    };';
+  let r = runN(RULE, {
+    'src/producer/producer.ts':
+      PRODUCER_TS.replace(
+        ORIGINAL,
+        '    const onComplete = (m: unknown, e: unknown): void => {\n      MARK.run({}, callback, m, e);\n      future.internalSetDelivery(m);\n    };',
+      ) + STORAGE,
+  });
+  assert.equal(r.status, 0, r.text);
+  assert.ok(r.out.includes('✅ check-completion-order: 2 item(s) checked'), r.text);
+  r = runN(RULE, {
+    'src/producer/producer.ts':
+      PRODUCER_TS.replace(
+        ORIGINAL,
+        '    const onComplete = (m: unknown, e: unknown): void => {\n      future.internalSetDelivery(m);\n      MARK.run({}, callback, m, e);\n    };',
+      ) + STORAGE,
+  });
+  assert.deepEqual(findings(r), ['src/producer/producer.ts:11: records the delivery before running the user callback']);
+});
+
 test('an unlisted completion and an unused entry are findings', () => {
   const r = runN(RULE, {}, { COMPLETIONS: [{ key: 'send_gone', reason: 'the test' }] });
   assert.deepEqual(findings(r), [

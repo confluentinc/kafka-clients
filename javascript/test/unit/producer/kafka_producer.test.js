@@ -487,6 +487,138 @@ test('flush inside a callback rejects with the core error', async () => {
   }
 });
 
+// Each send callback runs under its producer's mark until it has reported,
+// so flush() answers as Java's does on the I/O thread after the callback's
+// first await too, and in a callback that waited for its turn.
+test("a send callback's mark refuses its producer's flush() after an await and in a waiting callback, until it has reported", async () => {
+  const producer = new KafkaProducer({ configs: UNREACHABLE });
+  const other = new KafkaProducer({ configs: UNREACHABLE });
+  /** @type {Record<string, Promise<string>>} */
+  const outcomes = {};
+  /** @param {Promise<void>} flush */
+  const settle = (flush) =>
+    flush.then(
+      () => 'resolved',
+      (/** @type {Error} */ e) => {
+        assert.ok(e instanceof KafkaError);
+        assert.equal(e.constructor, KafkaError);
+        return e.message;
+      },
+    );
+  let release = /** @type {((value?: unknown) => void) | undefined} */ (undefined);
+  const released = new Promise((res) => (release = res));
+  try {
+    const first = producer.send({
+      record: new ProducerRecord({ topic: 'unit-mark-1', value: Buffer.from('v') }),
+      callback: async () => {
+        outcomes.synchronousPart = settle(producer.flush());
+        await Promise.resolve();
+        outcomes.afterAwait = settle(producer.flush());
+        // Another producer's flush is not this callback's.
+        outcomes.otherProducer = settle(other.flush());
+        await released;
+        outcomes.afterSecondAwait = settle(producer.flush());
+        // A timer the callback starts runs after the callback has reported.
+        setTimeout(() => (outcomes.timer = settle(producer.flush())), 0);
+      },
+    });
+    await gap();
+    const second = producer.send({
+      record: new ProducerRecord({ topic: 'unit-mark-2', value: Buffer.from('v') }),
+      // Its turn comes once the first callback's Promise settled.
+      callback: () => {
+        outcomes.waiting = settle(producer.flush());
+      },
+    });
+    await first;
+    await new Promise((res) => setTimeout(res, 100));
+    assert.equal(await outcomes.afterAwait, FLUSH_IN_CALLBACK);
+    assert.equal(await outcomes.otherProducer, 'resolved');
+    release?.();
+    await second;
+    await producer.flush();
+    await new Promise((res) => setTimeout(res, 50));
+    assert.deepEqual(
+      {
+        synchronousPart: await outcomes.synchronousPart,
+        afterSecondAwait: await outcomes.afterSecondAwait,
+        waiting: await outcomes.waiting,
+        timer: await outcomes.timer,
+      },
+      { synchronousPart: FLUSH_IN_CALLBACK, afterSecondAwait: FLUSH_IN_CALLBACK, waiting: FLUSH_IN_CALLBACK, timer: 'resolved' },
+    );
+  } finally {
+    release?.();
+    await Promise.all([producer.close(), other.close()]);
+  }
+}, 30000);
+
+// Under its producer's mark, close() and close({ timeout }) with a timeout
+// that isn't negative start a close with a zero timeout and resolve at once,
+// after Java's warning for any timeout but zero, as Java's close() returns
+// from a callback without joining its I/O thread.
+test("close() under its own send callback's mark resolves at once and closes the producer, with Java's warning", () => {
+  const r = runNode(
+    `
+    const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
+    const warnings = [];
+    process.on('warning', (w) => { if (w.name === 'Warning') warnings.push(w.message); });
+    const configs = { 'bootstrap.servers': '127.0.0.1:1', 'max.block.ms': 200 };
+    const cases = [
+      ['untimed, synchronous part', false, (p) => p.close()],
+      ['untimed', true, (p) => p.close()],
+      ['timed', true, (p) => p.close({ timeout: 1500 })],
+      ['bare timed', true, (p) => p.close(1500)],
+      ['zero', true, (p) => p.close({ timeout: 0 })],
+      ['negative', true, (p) => p.close({ timeout: -1 })],
+    ];
+    (async () => {
+      for (const [name, awaits, close] of cases) {
+        const p = new KafkaProducer({ configs });
+        let outcome;
+        const record = () => new ProducerRecord({ topic: 'mark-close', value: Buffer.from('v') });
+        const future = await p.send({
+          record: record(),
+          callback: async () => {
+            if (awaits) await Promise.resolve();
+            outcome = await close(p).then(() => 'resolved', (e) => e.name + ': ' + e.message);
+          },
+        });
+        await future.get().catch(() => undefined);
+        await new Promise((res) => setTimeout(res, 300));
+        const after = await p.send(record()).then(() => 'open', (e) => e.message);
+        console.log(name + ': ' + outcome + '; ' + after);
+        if (after === 'open') await p.close();
+      }
+      for (const w of warnings) console.log(w);
+    })();
+  `,
+    60000,
+  );
+  assert.equal(r.status, 0, r.stderr);
+  const CLOSED = 'Cannot perform operation after producer has been closed';
+  /** @param {string} ms */
+  const warning = (ms) =>
+    `Overriding close timeout ${ms} ms to 0 ms in order to prevent useless blocking due to self-join. ` +
+    'This means you have incorrectly invoked close with a non-zero timeout from the producer call-back.';
+  assert.equal(
+    r.stdout,
+    [
+      `untimed, synchronous part: resolved; ${CLOSED}`,
+      `untimed: resolved; ${CLOSED}`,
+      `timed: resolved; ${CLOSED}`,
+      `bare timed: resolved; ${CLOSED}`,
+      `zero: resolved; ${CLOSED}`,
+      'negative: IllegalArgumentError: The timeout cannot be negative.; open',
+      warning('9223372036854775807'),
+      warning('9223372036854775807'),
+      warning('1500'),
+      warning('1500'),
+      '',
+    ].join('\n'),
+  );
+});
+
 test('a hand-over failure rejects send() and never reaches the callback', async () => {
   const producer = new KafkaProducer({
     configs: { 'bootstrap.servers': 'does-not-exist.invalid:9092', 'bootstrap.resolve.timeout.ms': 1000 },
@@ -3713,9 +3845,11 @@ describe("a call whose answer the addon can't build", () => {
     assert.deepEqual(native.faultNext(null), []);
   }, 10000);
 
-  test("flush() rejects with the failure when its error can't be built", async () => {
+  // The flush whose error the addon can't build is MockProducer's: it shares
+  // native.producerFlush, and a KafkaProducer's flush has no core error to
+  // build outside a send callback, where the binding answers.
+  test("flush() under its send callback's mark answers before the core: an armed fault stays armed", async () => {
     const p = new KafkaProducer({ configs: UNREACHABLE });
-    // A flush made from a send callback is refused by the core with an error.
     /** @type {(value: { flush: Promise<void> }) => void} */
     let started = () => {};
     /** @type {Promise<{ flush: Promise<void> }>} */
@@ -3729,8 +3863,8 @@ describe("a call whose answer the addon can't build", () => {
         started({ flush: p.flush() });
       },
     });
-    await assert.rejects((await flushed).flush, { name: 'Error', message: ERROR_FAILED });
-    assert.deepEqual(native.faultNext(null), []);
+    await assert.rejects((await flushed).flush, { name: 'KafkaError', message: FLUSH_IN_CALLBACK });
+    assert.deepEqual(native.faultNext(null), ['error']);
     await assert.rejects(future.get(), ExecutionError);
     await p.close();
   }, 10000);

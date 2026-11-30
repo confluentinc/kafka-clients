@@ -22,8 +22,9 @@
 // of a precondition the FFI or the core checks (`repeated-precondition`), so
 // the binding cannot raise it itself. The binding's own listed checks (the
 // argument forms, run-time types, the 2^53 and integer range checks, the
-// serde config keys, `new.target`, the `group.id` check of groupMetadata())
-// write their own messages, none of them below. The closed-client messages
+// serde config keys, `new.target`, the `group.id` check of groupMetadata(),
+// the send callback's mark for flush() and close()) write their own
+// messages, none of them below. The closed-client messages
 // are check-no-closed-flag's. Not checked: a precondition repeated under
 // another message, or with none.
 
@@ -35,7 +36,6 @@ const PRECONDITIONS = [
   ['Invalid negative timeout', "Java's Timer; the consumer FFI checks a negative timeout"],
   ['Timeout must not be negative', "the core's _with_timeout check, which the consumer FFI reports"],
   ['is not safe for multi-threaded access', "the consumer's busy check, which the FFI reports (Q48)"],
-  ['invocation inside a callback is not permitted', 'flush() inside a send callback, which the core refuses (Q46)'],
   [
     'Consumer is not subscribed to any topics or assigned any partitions',
     'poll() on a consumer with nothing to fetch, which the core checks',

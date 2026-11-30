@@ -31,8 +31,9 @@
 //     call that records a delivery on a future,
 //     `future.internalSetDelivery(...)`, which completes the future, as Java
 //     completes it once onCompletion returned) runs the user
-//     callback (a value of the `Callback` type) before it records the
-//     delivery, each once, the functions it calls in src/ followed; a
+//     callback (a value of the `Callback` type, called, or handed with its
+//     arguments to an `AsyncLocalStorage`'s `run`, which calls it under a
+//     store) before it records the delivery, each once, the functions it calls in src/ followed; a
 //     delivery callback the rule cannot resolve to a function is a finding. A
 //     recording site is counted once however many calls reach it: a callback
 //     that returns a Promise records the delivery at the same site once the
@@ -179,6 +180,14 @@ module.exports = {
       );
     // A value of the `Callback` type itself (not a function taking one).
     const isCallback = (t) => (t.aliasSymbol && t.aliasSymbol.name === 'Callback') || checker.typeToString(t) === 'Callback';
+    // `storage.run(store, callback, ...args)`, which calls the callback.
+    const runsCallback = (call) => {
+      const e = call.expression;
+      if (!ts.isPropertyAccessExpression(e) || e.name.text !== 'run' || call.arguments.length < 2) return false;
+      const storage = checker.getNonNullableType(checker.getTypeAtLocation(e.expression));
+      if (!storage.symbol || storage.symbol.name !== 'AsyncLocalStorage') return false;
+      return isCallback(checker.getNonNullableType(checker.getTypeAtLocation(call.arguments[1])));
+    };
     /**
      * The user-callback runs and delivery recordings of function `fn`, in call
      * order, each recording site once (`sites`, shared by the functions followed).
@@ -193,7 +202,7 @@ module.exports = {
           if (sites.has(n)) return;
           sites.add(n);
           out.push({ what: 'complete', node: n });
-        } else if (isCallback(checker.getNonNullableType(checker.getTypeAtLocation(e)))) {
+        } else if (isCallback(checker.getNonNullableType(checker.getTypeAtLocation(e))) || runsCallback(n)) {
           out.push({ what: 'user', node: n });
         } else {
           const callee = fnOf(e);
