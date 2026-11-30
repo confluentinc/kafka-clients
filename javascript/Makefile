@@ -452,7 +452,7 @@ test-integration-ssl: build security-certs
 	status=0; \
 	KAFKA_SECURITY_DIR='$(SECURITY_DIR)' KAFKA_SSL_PLAINTEXT_BOOTSTRAP_SERVERS=localhost:$$p \
 	  KAFKA_SSL_BOOTSTRAP_SERVERS=localhost:$$tls KAFKA_MTLS_BOOTSTRAP_SERVERS=localhost:$$mtls \
-	  $(NODE) $(JEST) --ci $(or $(JEST_ARGS),test/integration/ssl.test.js) --selectProjects integration --runInBand || status=$$?; \
+	  $(NODE) $(JEST) --ci $(or $(JEST_ARGS),test/integration/ssl.test.js test/integration/admin_ssl.test.js) --selectProjects integration --runInBand || status=$$?; \
 	docker rm -f $(KAFKA_SSL_CONTAINER) >/dev/null 2>&1 || true; \
 	exit $$status
 
