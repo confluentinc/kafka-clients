@@ -586,6 +586,11 @@ test("flush() in a callback that waited for its turn rejects with Java's KafkaEr
     /** @type {Promise<string>} */
     const second = new Promise((resolve) => (started = resolve));
     let firstRan = false;
+    // Whether the first callback's Promise had settled when the second ran:
+    // the test's premise, that the second waited for its turn.
+    let released = false;
+    /** @type {boolean | undefined} */
+    let waited;
     // Two records that fail together, whichever first: the first callback's
     // Promise holds the second callback, which runs once it settled, after
     // the drain.
@@ -594,6 +599,7 @@ test("flush() in a callback that waited for its turn rejects with Java's KafkaEr
         firstRan = true;
         return held;
       }
+      waited = released;
       started(outcome(producer.flush(), 'flush()'));
       return undefined;
     };
@@ -601,8 +607,12 @@ test("flush() in a callback that waited for its turn rejects with Java's KafkaEr
       producer.send({ record: new ProducerRecord({ topic: 'unit-wait', value: Buffer.from('v') }), callback }),
     );
     await Promise.all(sends);
-    setTimeout(release, 100);
+    setTimeout(() => {
+      released = true;
+      release();
+    }, 100);
     assert.equal(await within(second, 'the waiting callback'), `KafkaError: ${FLUSH_IN_CALLBACK}`);
+    assert.equal(waited, true, "the second callback ran only once the first callback's Promise settled");
   } finally {
     await producer.close();
   }
@@ -680,6 +690,37 @@ test("close() in the callback's synchronous part resolves at once too, with the 
     [CLOSE_OVERRIDE('9223372036854775807')],
   );
   await within(producer.close(), 'a second close()');
+});
+
+test("a close() after the callback's first await closes the serializers once each, only once the callback has settled", async () => {
+  /** @type {string[]} */
+  const closed = [];
+  const producer = new KafkaProducer({
+    configs: UNREACHABLE,
+    keySerializer: { serialize: () => null, close: () => void closed.push('key') },
+    valueSerializer: { serialize: () => null, close: () => void closed.push('value') },
+  });
+  /** @type {string[][]} */
+  const seen = [];
+  await inCallback(producer, async () => {
+    await null;
+    await within(producer.close(), 'close()');
+    // close() resolved at once; the core's answer waits for this callback's report.
+    seen.push([...closed]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    seen.push([...closed]);
+  });
+  assert.deepEqual(seen, [[], []]);
+  await within(
+    (async () => {
+      while (closed.length < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+    })(),
+    "the serializers' close",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(closed, ['key', 'value']);
+  await within(producer.close(), 'a second close()');
+  assert.deepEqual(closed, ['key', 'value']);
 });
 
 test("a negative close timeout inside a callback still rejects with Java's error and leaves the producer open", async () => {
@@ -4104,6 +4145,43 @@ describe("a call whose answer the addon can't build", () => {
       name: 'IllegalStateError',
       message: CLOSED_MESSAGE,
     });
+  }, 10000);
+
+  test("a close() made from a callback resolves, and a failure in the core's later answer goes to process.emitWarning", async () => {
+    const p = new KafkaProducer({ configs: UNREACHABLE });
+    /** @type {Error[]} */
+    const warnings = [];
+    /** @param {Error} w */
+    const listener = (w) => void (/preview/.test(w.message) || warnings.push(w));
+    process.on('warning', listener);
+    try {
+      const closed = await inCallback(p, async () => {
+        await null;
+        native.faultNext('close');
+        return outcome(p.close({ timeout: 0 }), 'close({ timeout: 0 })');
+      });
+      assert.equal(closed, 'resolved');
+      // The core's answer comes once the callback has reported.
+      await within(
+        (async () => {
+          while (warnings.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+        })(),
+        "the core's answer",
+      );
+      assert.deepEqual(native.faultNext(null), []);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.deepEqual(
+        warnings.map((w) => [w.name, w.message]),
+        [['Error', "Node-API call failed: converting a close's answer (unknown error)"]],
+      );
+    } finally {
+      process.off('warning', listener);
+    }
+    await assert.rejects(p.send(new ProducerRecord({ topic: 't', value: Buffer.from('v') })), {
+      name: 'IllegalStateError',
+      message: CLOSED_MESSAGE,
+    });
+    await p.close();
   }, 10000);
 
   test("send() resolves for an accepted record whose slot can't be made, its callback run once", async () => {
