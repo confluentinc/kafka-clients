@@ -3416,7 +3416,10 @@ async function withBrokerPaused(body) {
         // Only a flush sends the triggers out of the lingering batch; it
         // settles once their callbacks reported.
         const outer = producer.flush().catch(() => {});
-        const r = await Promise.race([result, new Promise((resolve) => setTimeout(() => resolve('the callback hung'), 30000))]);
+        let hangTimer;
+        const r = await Promise.race([result, new Promise((resolve) => (hangTimer = setTimeout(() => resolve('the callback hung'), 30000)))]);
+        // The bound is cleared, so it keeps the child alive no longer.
+        clearTimeout(hangTimer);
         await outer;
         const deadline = Date.now() + 30000;
         while (errors.length < 50 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
