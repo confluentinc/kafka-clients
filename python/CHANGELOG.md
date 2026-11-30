@@ -4,7 +4,7 @@ All notable changes to the `confluent-kafka` Python package are documented in th
 
 Before GA the public API is not stable, and an interface may change even in a minor release.
 
-## [4.4.0b2.dev2] - 2026-11-30
+## [4.4.0b2] - 2026-11-30
 
 ### Security
 
