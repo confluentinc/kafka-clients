@@ -17,11 +17,14 @@
 //! `## [<version>] - <date>`, the date in PST (UTC-8), and an agent first
 //! fills in the entries the section is missing.
 //!
-//! The release of a pre-release (`1.1.0` after `1.1.0-rc.1`) makes no new
-//! section: the pre-release's section is renamed to the release's, dated
-//! today, the `[Unreleased]` entries folded into its subsections and the
-//! `[Unreleased]` section removed. Without a section for the pre-release, the
-//! `[Unreleased]` section is released as for any other version.
+//! A version that continues a pre-release, a later pre-release of the same
+//! release or the release itself (`1.1.0-rc.2` or `1.1.0` after
+//! `1.1.0-rc.1`), makes no new section: the pre-release's section is renamed
+//! to the new version's, dated today, the `[Unreleased]` entries folded into
+//! its subsections and the `[Unreleased]` section removed. So a release keeps
+//! one section from its first pre-release on. Without a section for the
+//! pre-release, the `[Unreleased]` section is released as for any other
+//! version.
 //!
 //! The agent is a command taking Claude Code's options, as for the test
 //! selection (`--agent`, `--model`, `--timeout`, by default a local Claude Code
@@ -62,7 +65,8 @@ pub(super) struct Release {
     /// The new version, in the form the changelog's headings use.
     pub(super) version: String,
     /// The pre-release, in the same form, whose section the new version's
-    /// replaces, when the new version is its release.
+    /// replaces, when the new version continues it: a later pre-release of
+    /// the same release, or the release itself.
     pub(super) pre_release: Option<String>,
 }
 
@@ -88,7 +92,7 @@ struct Changelog<'r> {
     path: PathBuf,
     text: String,
     unreleased: Option<Section>,
-    /// The pre-release's section the release renames, when there is one.
+    /// The pre-release's section the new version renames, when there is one.
     renamed: Option<Section>,
     /// The section's body before the agent fills it in: the `[Unreleased]`
     /// entries, folded into the renamed section's when there is one.
@@ -253,9 +257,10 @@ fn release_base(root: &Path, changelog: &Changelog) -> anyhow::Result<(String, S
 fn prompt(root: &Path, changelogs: &[Changelog], ranges: &[(String, String)], date: &str) -> anyhow::Result<String> {
     let mut prompt = String::from(
         "You prepare a release of Confluent's Kafka clients (this repository). Each changelog below has a \
-         section that becomes the section of the new version: its `## [Unreleased]` section or, for the \
-         release of a pre-release, the pre-release's section, into which the [Unreleased] entries are \
-         already folded; the version heading is written for you. Your task is to fill in the entries the \
+         section that becomes the section of the new version: its `## [Unreleased]` section or, when the \
+         new version continues a pre-release (a later pre-release of the same release, or the release \
+         itself), the pre-release's section, into which the [Unreleased] entries are already folded; the \
+         version heading is written for you. Your task is to fill in the entries the \
          section is missing.\n\n\
          Read every commit in the changelog's range (`git log`, `git show`, `git diff`), and for each change a \
          user of the package the changelog documents can see, and that no entry covers yet, add an entry: new or \
@@ -295,7 +300,7 @@ fn prompt(root: &Path, changelogs: &[Changelog], ranges: &[(String, String)], da
         }
         if changelog.renamed.is_some() {
             prompt.push_str(&format!(
-                "{version} is the release of the pre-release {previous}: no new section is made, the {previous} \
+                "{version} continues the pre-release {previous}: no new section is made, the {previous} \
                  section becomes {version}'s, and what is missing is what changed since {previous}.\n\n",
                 version = release.version,
             ));
@@ -707,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn the_release_of_a_pre_release_renames_its_section() {
+    fn a_version_that_continues_a_pre_release_renames_its_section() {
         let rc = version_section(AT_RC, "1.1.0-rc.1").unwrap();
         let unreleased = unreleased(AT_RC);
         let body = merge_bodies(
@@ -718,6 +723,12 @@ mod tests {
             rename_section(AT_RC, &rc, unreleased.as_ref(), "1.1.0", "2026-11-27", &body),
             "# C\n\n## [1.1.0] - 2026-11-27\n\nIntro.\n\n### Common\n\n- In rc.\n- Since rc.\n\n### C FFI\n\n- FFI.\n\n\
              ### Python\n\n- New subsection.\n\n## [1.0.0] - 2026-10-30\n\n- Old.\n"
+        );
+        // A later pre-release of the same release takes the section over the same way.
+        assert_eq!(
+            rename_section(AT_RC, &rc, unreleased.as_ref(), "1.1.0-rc.2", "2026-11-27", &body),
+            "# C\n\n## [1.1.0-rc.2] - 2026-11-27\n\nIntro.\n\n### Common\n\n- In rc.\n- Since rc.\n\n### C FFI\n\n\
+             - FFI.\n\n### Python\n\n- New subsection.\n\n## [1.0.0] - 2026-10-30\n\n- Old.\n"
         );
         let only_rc = "# C\n\n## [1.1.0-rc.1] - 2026-11-20\n\n- In rc.\n";
         let rc = version_section(only_rc, "1.1.0-rc.1").unwrap();

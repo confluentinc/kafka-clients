@@ -20,7 +20,7 @@
 // Only the owner or a renewer may expire a token, over a connection authenticated with SASL (not with a
 // delegation token) or two-way TLS.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ExpireDelegationToken \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ExpireDelegationToken \
 //         -X security.protocol=SASL_PLAINTEXT ... <hmac_hex>
 
 using System;
@@ -33,7 +33,7 @@ internal static class ExpireDelegationToken
 
     public static void Run(IAdmin admin, Args args)
     {
-        long? periodMs = args.Value("period-ms") is { } text ? Cli.Parse<long>("expiry period", text) : null;
+        long? periodMs = args.Value("period-ms") is { } text ? Cli.ParseLong("expiry period", text) : null;
         string[] positional = args.Positional();
         if (positional.Length != 1)
         {

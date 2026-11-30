@@ -19,7 +19,7 @@
 // id, producer epoch and coordinator epoch are what the AbortTransaction example takes to abort a hanging
 // transaction; an absent coordinator epoch or start offset prints as -1.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeProducers orders 0 orders 1
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeProducers orders 0 orders 1
 
 using System;
 using System.Collections.Generic;
@@ -34,7 +34,7 @@ internal static class DescribeProducers
 
     public static void Run(IAdmin admin, Args args)
     {
-        int? brokerId = args.Value("broker") is { } broker ? Cli.Parse<int>("broker id", broker) : null;
+        int? brokerId = args.Value("broker") is { } broker ? Cli.ParseInt("broker id", broker) : null;
         List<TopicPartition> partitions = Cli.ParseTopicPartitions(args.Positional(), required: true);
 
         DescribeProducersOptions options = new();

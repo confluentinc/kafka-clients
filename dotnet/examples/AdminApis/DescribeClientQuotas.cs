@@ -19,7 +19,7 @@
 // included. Without pairs every configured entity is described. With --strict only entities made of exactly the given types match;
 // otherwise entities with further types do too.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeClientQuotas user alice client-id ANY
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeClientQuotas user alice client-id ANY
 
 using System;
 using System.Collections.Generic;
@@ -64,11 +64,13 @@ internal static class DescribeClientQuotas
         IReadOnlyDictionary<ClientQuotaEntity, IReadOnlyDictionary<string, double>> entities =
             admin.DescribeClientQuotas(filter).Entities().Get();
         List<string> lines = [];
-        foreach ((ClientQuotaEntity entity, IReadOnlyDictionary<string, double> quotas) in entities)
+        foreach (KeyValuePair<ClientQuotaEntity, IReadOnlyDictionary<string, double>> entry in entities)
         {
+            ClientQuotaEntity entity = entry.Key;
+            IReadOnlyDictionary<string, double> quotas = entry.Value;
             IEnumerable<string> values = quotas
                 .Select(quota => $"{quota.Key}={quota.Value.ToString(CultureInfo.InvariantCulture)}")
-                .Order(StringComparer.Ordinal);
+                .OrderBy(value => value, StringComparer.Ordinal);
             lines.Add($"{EntityText(entity)}: {string.Join(", ", values)}");
         }
 
@@ -89,6 +91,6 @@ internal static class DescribeClientQuotas
     {
         return string.Join(
             ",",
-            entity.Entries().Select(entry => $"{entry.Key}={entry.Value ?? "<default>"}").Order(StringComparer.Ordinal));
+            entity.Entries().Select(entry => $"{entry.Key}={entry.Value ?? "<default>"}").OrderBy(value => value, StringComparer.Ordinal));
     }
 }
