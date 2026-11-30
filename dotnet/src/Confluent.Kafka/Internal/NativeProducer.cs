@@ -229,7 +229,10 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             KafkaException.ThrowIfFfiFailed(ref outErr);
         }
 
-        return Start(new SafeKafkaProducerHandle(view, classPointer), completionThreadName, MaxBlockMsOf(prepared), disposal);
+        NativeProducer producer =
+            Start(new SafeKafkaProducerHandle(view, classPointer), completionThreadName, MaxBlockMsOf(prepared), disposal);
+        PreviewWarning.Log();
+        return producer;
     }
 
     internal static NativeProducer CreateMock(

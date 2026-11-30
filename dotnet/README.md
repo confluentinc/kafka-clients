@@ -14,6 +14,33 @@ and `clients`: `KafkaProducer` is in `Confluent.Kafka.Producer`, `Serdes` in
 > Confluent.SchemaRegistry.Serdes packages, still restores beside this version, but it does not
 > work with it.
 
+## Status
+
+**Preview:** the .NET client is in preview and not yet recommended for production use. The public
+API is not stable before the GA release and may change. We welcome your feedback while the design
+is still open.
+
+Each `KafkaProducer`, `KafkaConsumer` and `KafkaAdminClient`, and each async peer, writes this
+note as a warning when it is created: to `System.Diagnostics.Trace`, and to standard error when the
+application has added no trace listener of its own (a `DefaultTraceListener` with a `LogFileName`
+counts as one). The mock clients write none. To turn the note off, set the
+`Confluent.Kafka.DisablePreviewWarning` switch before creating a client, in code:
+
+```csharp
+AppContext.SetSwitch("Confluent.Kafka.DisablePreviewWarning", true);
+```
+
+or in the application's project file:
+
+```xml
+<ItemGroup>
+  <RuntimeHostConfigurationOption Include="Confluent.Kafka.DisablePreviewWarning" Value="true" />
+</ItemGroup>
+```
+
+On .NET Framework the project-file form is the `app.config` entry
+`<runtime><AppContextSwitchOverrides value="Confluent.Kafka.DisablePreviewWarning=true" /></runtime>`.
+
 ## Platforms
 
 - .NET 10, and .NET Framework 4.6.2 or later on Windows
