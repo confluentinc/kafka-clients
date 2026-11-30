@@ -282,8 +282,8 @@ Java's wait for the callback to return. A rejection is handled as a throw:
 the client logs it, and it reaches no caller, except the callback a
 serializer's `ApiError` runs inside `send()`, whose throw or rejection
 rejects `send()`, as Java's `onCompletion` throws out of `send()` there. Do not wait inside the
-callback's Promise for `flush()` or `close()` of the same producer: they wait
-for it.
+callback's Promise for the future of its own record, or of a record sent
+later: it waits for the callback (below).
 
 Callbacks run one at a time, in the order their records complete, as Java
 runs them one after another on its I/O thread: a later record's callback
