@@ -16,7 +16,8 @@
 // (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family; the admin
 // descriptions, decided by the owner on 2026-11-20): Java's getters are
 // readonly fields, set once in the constructor, and the object is frozen; its
-// map of replicas is a read-only TopicPartitionMap, Java's unmodifiable view.
+// map of replicas is a plain TopicPartitionMap copied with the object, which a
+// caller may change (Java's getter returns an unmodifiable view).
 // Java's three constructors are one, taking the union of their parameters;
 // toString is Java's.
 
@@ -63,7 +64,7 @@ export class LogDirDescription {
 
   /**
    * A map from topic partition to replica information for that partition in
-   * this log directory, read-only.
+   * this log directory.
    */
   readonly replicaInfos: TopicPartitionMap<ReplicaInfo>;
 
@@ -182,7 +183,7 @@ export class LogDirDescription {
     const cordoned = form === 2 ? FORMS.value(options, 'isCordoned') : false;
     if (typeof cordoned !== 'boolean') throw new TypeError(`isCordoned must be a boolean, not ${kind(cordoned)}`);
     this.error = error;
-    this.replicaInfos = copy.internalSetReadOnly();
+    this.replicaInfos = copy;
     this.totalBytes = total === UNKNOWN_VOLUME_BYTES ? null : total;
     this.usableBytes = usable === UNKNOWN_VOLUME_BYTES ? null : usable;
     this.isCordoned = cordoned;

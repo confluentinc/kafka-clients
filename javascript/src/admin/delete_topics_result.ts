@@ -21,7 +21,7 @@
 import { JavaForms } from '../internal/args';
 import { IllegalArgumentError } from '../illegal_argument_error';
 import { KafkaFuture } from '../common/kafka_future';
-import type { UuidMap } from '../common/uuid_map';
+import { UuidMap } from '../common/uuid_map';
 
 const TOPIC_ID_VALUES_FORMS = new JavaForms('topicIdValues', [[]], { reader: true });
 const TOPIC_NAME_VALUES_FORMS = new JavaForms('topicNameValues', [[]], { reader: true });
@@ -84,7 +84,9 @@ export class DeleteTopicsResult {
    */
   topicIdValues(): UuidMap<KafkaFuture<void>> | null {
     if (arguments.length !== 0) TOPIC_ID_VALUES_FORMS.match(undefined, arguments.length);
-    return this.#topicIdFutures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return this.#topicIdFutures === null ? null : new UuidMap(this.#topicIdFutures);
   }
 
   /**
@@ -98,7 +100,7 @@ export class DeleteTopicsResult {
    */
   topicNameValues(): Map<string, KafkaFuture<void>> | null {
     if (arguments.length !== 0) TOPIC_NAME_VALUES_FORMS.match(undefined, arguments.length);
-    return this.#nameFutures;
+    return this.#nameFutures === null ? null : new Map(this.#nameFutures);
   }
 
   /**

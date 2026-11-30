@@ -62,7 +62,9 @@ export class DescribeLogDirsResult {
    */
   descriptions(): Map<number, KafkaFuture<Map<string, LogDirDescription>>> {
     if (arguments.length !== 0) DESCRIPTIONS_FORMS.match(undefined, arguments.length);
-    return this.#futures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return new Map(this.#futures);
   }
 
   /**

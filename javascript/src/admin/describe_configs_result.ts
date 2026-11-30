@@ -63,7 +63,9 @@ export class DescribeConfigsResult {
    */
   values(): ConfigResourceMap<KafkaFuture<Config>> {
     if (arguments.length !== 0) VALUES_FORMS.match(undefined, arguments.length);
-    return this.#futures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return (this.#futures === null ? null : new ConfigResourceMap(this.#futures)) as ConfigResourceMap<KafkaFuture<Config>>;
   }
 
   /**

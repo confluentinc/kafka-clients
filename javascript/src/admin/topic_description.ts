@@ -16,14 +16,15 @@
 // (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family; the admin
 // descriptions, decided by the owner on 2026-11-20): Java's getters are
 // readonly fields, set once in the constructor, and the object is frozen; the
-// collections it holds are read-only (a frozen array of partitions, a
-// read-only set of operations). Java's three constructors are one, taking
+// collections it holds are copies made with the object, a plain array of
+// partitions and a plain set of operations, which a caller may change: the
+// change shows to everyone holding the object, as with Java's. Java's three
+// constructors are one, taking
 // the union of their parameters; equals, hashCode and toString are Java's.
 
 import { JavaForms, kind } from '../internal/args';
 import { listEquals, listHashCode, objectHashCode, objectsEquals, sameClass, setEquals, setHashCode } from '../internal/java_object';
 import { javaString } from '../internal/java_string';
-import { readOnlySet } from '../internal/read_only_set';
 import { AclOperation } from '../common/acl/acl_operation';
 import { TopicPartitionInfo } from '../common/topic_partition_info';
 import { Uuid } from '../common/uuid';
@@ -56,10 +57,10 @@ export class TopicDescription {
    * A list of partitions where the index represents the partition id and the
    * element contains leadership and replica information for that partition.
    */
-  readonly partitions: readonly TopicPartitionInfo[];
+  readonly partitions: TopicPartitionInfo[];
 
   /** Authorized operations for this topic, or null if this is not known. */
-  readonly authorizedOperations: ReadonlySet<AclOperation> | null;
+  readonly authorizedOperations: Set<AclOperation> | null;
 
   /**
    * Create an instance with the specified parameters.
@@ -138,7 +139,7 @@ export class TopicDescription {
       if (!(p instanceof TopicPartitionInfo)) throw new TypeError(`partitions must contain only TopicPartitionInfo, not ${kind(p)}`);
     }
     const operations = form === 0 ? [] : FORMS.value(options, 'authorizedOperations');
-    let operationSet: ReadonlySet<AclOperation> | null = null;
+    let operationSet: Set<AclOperation> | null = null;
     if (operations !== null) {
       if (typeof operations !== 'object' || !(Symbol.iterator in operations)) {
         throw new TypeError(`authorizedOperations must be an iterable of AclOperation or null, not ${kind(operations)}`);
@@ -147,14 +148,14 @@ export class TopicDescription {
       for (const op of members) {
         if (!(op instanceof AclOperation)) throw new TypeError(`authorizedOperations must contain only AclOperation, not ${kind(op)}`);
       }
-      operationSet = readOnlySet(members as AclOperation[]);
+      operationSet = new Set(members as AclOperation[]);
     }
     const topicId = form === 2 ? FORMS.value(options, 'topicId') : Uuid.ZERO_UUID;
     if (topicId !== null && !(topicId instanceof Uuid)) throw new TypeError(`topicId must be a Uuid or null, not ${kind(topicId)}`);
     this.name = name;
     this.isInternal = internal;
     this.topicId = topicId;
-    this.partitions = Object.freeze(list as TopicPartitionInfo[]);
+    this.partitions = list as TopicPartitionInfo[];
     this.authorizedOperations = operationSet;
     Object.freeze(this);
   }
@@ -214,7 +215,7 @@ export class TopicDescription {
       name: this.name,
       isInternal: this.isInternal,
       topicId: this.topicId,
-      partitions: this.partitions,
+      partitions: [...this.partitions],
       authorizedOperations: this.authorizedOperations === null ? null : [...this.authorizedOperations],
     };
   }

@@ -16,8 +16,8 @@
 // (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family; the admin
 // descriptions, decided by the owner on 2026-11-20): Java's getters are
 // readonly fields, set once in the constructor, and the object is frozen; its
-// set of partitions is a read-only TopicPartitionSet (null stored, as Java's
-// constructor stores it). Its `OptionalLong` is `bigint | null` (Types);
+// set of partitions is a plain TopicPartitionSet copied with the object, which
+// a caller may change (null stored, as Java's constructor stores it). Its `OptionalLong` is `bigint | null` (Types);
 // `equals`, `hashCode` and `toString` are Java's.
 
 import { JavaForms, kind } from '../internal/args';
@@ -55,7 +55,7 @@ export class TransactionDescription {
   /** The start time of the transaction, in milliseconds, or null when it is empty. */
   readonly transactionStartTimeMs: bigint | null;
 
-  /** The partitions in the transaction, read-only, or null. */
+  /** The partitions in the transaction, or null. */
   readonly topicPartitions: TopicPartitionSet | null;
 
   /**
@@ -108,7 +108,6 @@ export class TransactionDescription {
           throw new TypeError(`topicPartitions must contain only TopicPartition, not ${kind(tp)}`);
         partitions.add(tp);
       }
-      partitions.internalSetReadOnly();
     }
     this.coordinatorId = coordinatorId;
     this.state = state;

@@ -28,7 +28,7 @@ test("a data class: frozen fields, Java's equals and toString", () => {
   const d = new UserScramCredentialsDescription({ name: 'alice', credentialInfos: infos });
   infos.push(INFO);
   assert.equal(d.credentialInfos.length, 1);
-  assert.ok(Object.isFrozen(d) && Object.isFrozen(d.credentialInfos));
+  assert.ok(Object.isFrozen(d) && !Object.isFrozen(d.credentialInfos));
   assert.equal(d.name, 'alice');
   assert.equal(
     d.toString(),
@@ -55,4 +55,42 @@ test("Java's null checks: the name, the list and an element (List.copyOf)", () =
     name: 'TypeError',
     message: 'credentialInfos must not contain null',
   });
+});
+
+// The collections a data object holds (javascript/CLAUDE.md, JavaScript
+// Binding Conventions, Class family): a plain collection built with the
+// object, which a caller may change, while the object stays frozen; a change
+// made to the input afterwards does not reach the object.
+describe('collections a caller may change', () => {
+  /**
+   * Checks that a data object is frozen: a field cannot be reassigned.
+   *
+   * @param {object} object - the data object
+   * @param {string} field - one of its fields
+   */
+  function assertFrozen(object, field) {
+    assert.ok(Object.isFrozen(object));
+    assert.throws(() => {
+      /** @type {Record<string, unknown>} */ (object)[field] = null;
+    }, TypeError);
+  }
+
+  test('UserScramCredentialsDescription: its list can be changed, its input changed later is not seen, it is frozen', () => {
+    const credential = new ScramCredentialInfo({ mechanism: ScramMechanism.SCRAM_SHA_256, iterations: 4096 });
+    const infos = [credential];
+    const d = new UserScramCredentialsDescription({ name: 'alice', credentialInfos: infos });
+    infos.pop();
+    assert.equal(d.credentialInfos.length, 1);
+    d.credentialInfos.push(credential);
+    assert.equal(d.credentialInfos.length, 2);
+    assertFrozen(d, 'credentialInfos');
+  });
+});
+
+test('toJSON() hands out a new array, not the field', () => {
+  const d = new UserScramCredentialsDescription({ name: 'alice', credentialInfos: [INFO] });
+  const json = d.toJSON();
+  assert.notEqual(json.credentialInfos, d.credentialInfos);
+  json.credentialInfos.length = 0;
+  assert.equal(d.credentialInfos.length, 1);
 });

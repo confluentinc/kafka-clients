@@ -17,12 +17,12 @@
 // LogDirDescription, an admin data class (DECISIONS.md entry 39), and ReplicaInfo. Java
 // has no test of its own for them; KafkaAdminClientTopicTest's isCordoned
 // assertions are ported in kafka_admin_client.test.js. These check the
-// frozen readonly fields, Java's three constructors as one, the read-only
-// map of replicas, toString and toJSON.
+// frozen readonly fields, Java's three constructors as one, the map of
+// replicas, a copy a caller may change, toString and toJSON.
 
 const assert = require('node:assert/strict');
 
-const { IllegalArgumentError, UnsupportedOperationError } = require('@confluentinc/kafka-javascript');
+const { IllegalArgumentError } = require('@confluentinc/kafka-javascript');
 const { LogDirDescription, ReplicaInfo } = require('@confluentinc/kafka-javascript/admin');
 const { TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
 const { KafkaStorageError } = require('@confluentinc/kafka-javascript/common/errors');
@@ -50,10 +50,9 @@ test("LogDirDescription: Java's three constructors, -1 an unknown size, frozen f
   // The map is copied: a change to the one given is not seen.
   infos.clear();
   assert.equal(unknown.replicaInfos.size, 1);
-  // Java's unmodifiable view.
-  assert.throws(() => unknown.replicaInfos.clear(), UnsupportedOperationError);
-  assert.throws(() => unknown.replicaInfos.set(tp, new ReplicaInfo({ size: 1, offsetLag: 1, isFuture: true })), UnsupportedOperationError);
-  assert.throws(() => unknown.replicaInfos.delete(tp), UnsupportedOperationError);
+  // A data object's map is a plain one, which a caller may change.
+  unknown.replicaInfos.delete(tp);
+  assert.equal(unknown.replicaInfos.size, 0);
 
   const sized = new LogDirDescription({ error: null, replicaInfos: new TopicPartitionMap(), totalBytes: 1000, usableBytes: 500n });
   assert.equal(sized.totalBytes, 1000n);
@@ -90,5 +89,36 @@ test("LogDirDescription: Java's three constructors, -1 an unknown size, frozen f
   assert.throws(() => new LogDirDescription({ error: null, replicaInfos: new Map() }), {
     name: 'TypeError',
     message: 'replicaInfos must be a TopicPartitionMap, not a Map: build one with new TopicPartitionMap()',
+  });
+});
+
+// The collections a data object holds (javascript/CLAUDE.md, JavaScript
+// Binding Conventions, Class family): a plain collection built with the
+// object, which a caller may change, while the object stays frozen; a change
+// made to the input afterwards does not reach the object.
+describe('collections a caller may change', () => {
+  const tp = new TopicPartition({ topic: 't', partition: 0 });
+
+  /**
+   * Checks that a data object is frozen: a field cannot be reassigned.
+   *
+   * @param {object} object - the data object
+   * @param {string} field - one of its fields
+   */
+  function assertFrozen(object, field) {
+    assert.ok(Object.isFrozen(object));
+    assert.throws(() => {
+      /** @type {Record<string, unknown>} */ (object)[field] = null;
+    }, TypeError);
+  }
+
+  test('LogDirDescription: its map can be changed, its input changed later is not seen, it is frozen', () => {
+    const infos = new TopicPartitionMap([[tp, new ReplicaInfo({ size: 1, offsetLag: 0, isFuture: false })]]);
+    const d = new LogDirDescription({ error: null, replicaInfos: infos });
+    infos.clear();
+    assert.equal(d.replicaInfos.size, 1);
+    d.replicaInfos.set(new TopicPartition({ topic: 't', partition: 1 }), new ReplicaInfo({ size: 2, offsetLag: 0, isFuture: false }));
+    assert.equal(d.replicaInfos.size, 2);
+    assertFrozen(d, 'replicaInfos');
   });
 });

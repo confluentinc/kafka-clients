@@ -212,12 +212,13 @@ export class NewTopic {
    * A map from partition id to replica ids (i.e. broker ids) or null if the
    * number of partitions and replication factor have been specified instead.
    *
-   * @returns the read-only map, or null
+   * @returns a new map, with new arrays, on each call, or null
    * @throws `TypeError` when it is given an argument: it only reads
    */
-  replicasAssignments(): ReadonlyMap<number, readonly number[]> | null {
+  replicasAssignments(): Map<number, number[]> | null {
     if (arguments.length !== 0) REPLICAS_ASSIGNMENTS_FORMS.match(undefined, arguments.length);
-    return this.#replicasAssignments;
+    const assignments = this.#replicasAssignments;
+    return assignments === null ? null : new Map([...assignments].map(([partition, brokers]) => [partition, [...brokers]]));
   }
 
   /**
@@ -247,7 +248,8 @@ export class NewTopic {
     configs: ReadonlyMap<string, string> | Readonly<Record<string, string>> | null;
   }): this;
   configs(options?: unknown): Map<string, string> | null | this {
-    if (arguments.length === 0) return this.#configs;
+    // The reader builds a new map on each call (Class family).
+    if (arguments.length === 0) return this.#configs === null ? null : new Map(this.#configs);
     if (CONFIGS_FORMS.match(options, arguments.length) === 0) {
       throw new TypeError('configs() takes the value to set: leave the argument out to read it');
     }

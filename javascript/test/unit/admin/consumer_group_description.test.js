@@ -54,7 +54,7 @@ const member = new MemberDescription({
   upgraded: null,
 });
 
-test("a data class: frozen fields and collections, Java's defaults, equals, toString and toJSON", () => {
+test("a data class: frozen fields, collections a caller may change, Java's defaults, equals, toString and toJSON", () => {
   const d = new ConsumerGroupDescription({
     groupId: null,
     isSimpleConsumerGroup: false,
@@ -68,12 +68,10 @@ test("a data class: frozen fields and collections, Java's defaults, equals, toSt
     targetAssignmentEpoch: 5,
   });
   assert.ok(Object.isFrozen(d));
-  assert.ok(Object.isFrozen(d.members));
+  assert.ok(!Object.isFrozen(d.members));
   assert.equal(d.groupId, '');
   assert.equal(d.partitionAssignor, '');
   assert.ok(d.authorizedOperations !== null && d.authorizedOperations.has(AclOperation.READ));
-  const loose = /** @type {Set<unknown>} */ (/** @type {unknown} */ (d.authorizedOperations));
-  assert.throws(() => loose.add(AclOperation.WRITE), { name: 'UnsupportedOperationError' });
   const same = new ConsumerGroupDescription({
     groupId: '',
     isSimpleConsumerGroup: false,
@@ -137,3 +135,119 @@ function fields(d) {
     targetAssignmentEpoch: d.targetAssignmentEpoch,
   };
 }
+
+// The collections a data object holds (javascript/CLAUDE.md, JavaScript
+// Binding Conventions, Class family): a plain collection built with the
+// object, which a caller may change, while the object stays frozen; a change
+// made to the input afterwards does not reach the object.
+describe('collections a caller may change', () => {
+  const { ClassicGroupDescription } = require('@confluentinc/kafka-javascript/admin');
+  const { ClassicGroupState } = require('@confluentinc/kafka-javascript/common');
+  const node = new Node({ id: 1, host: 'h', port: 9092 });
+  const memberOf = () =>
+    new MemberDescription({
+      memberId: 'm',
+      groupInstanceId: null,
+      rackId: null,
+      clientId: 'c',
+      host: 'h',
+      assignment: new MemberAssignment(null),
+      targetAssignment: null,
+      memberEpoch: 2,
+      upgraded: null,
+    });
+
+  /**
+   * Checks that a data object is frozen: a field cannot be reassigned.
+   *
+   * @param {object} object - the data object
+   * @param {string} field - one of its fields
+   */
+  function assertFrozen(object, field) {
+    assert.ok(Object.isFrozen(object));
+    assert.throws(() => {
+      /** @type {Record<string, unknown>} */ (object)[field] = null;
+    }, TypeError);
+  }
+
+  test('ConsumerGroupDescription and ClassicGroupDescription: members and operations can be changed, it is frozen', () => {
+    const members = [memberOf()];
+    const operations = [AclOperation.READ];
+    const consumer = new ConsumerGroupDescription({
+      groupId: 'g',
+      isSimpleConsumerGroup: false,
+      members,
+      partitionAssignor: 'uniform',
+      type: GroupType.CONSUMER,
+      groupState: GroupState.STABLE,
+      coordinator: node,
+      authorizedOperations: operations,
+      groupEpoch: 1,
+      targetAssignmentEpoch: 1,
+    });
+    const classic = new ClassicGroupDescription({
+      groupId: 'g',
+      protocol: 'consumer',
+      protocolData: 'range',
+      members,
+      state: ClassicGroupState.STABLE,
+      coordinator: node,
+      authorizedOperations: operations,
+    });
+    members.push(memberOf());
+    operations.push(AclOperation.WRITE);
+    for (const d of [consumer, classic]) {
+      assert.equal(d.members.length, 1);
+      assert.deepEqual([...(d.authorizedOperations ?? [])], [AclOperation.READ]);
+      d.members.push(memberOf());
+      assert.equal(d.members.length, 2);
+      d.authorizedOperations?.add(AclOperation.DELETE);
+      assert.ok(d.authorizedOperations?.has(AclOperation.DELETE));
+      assertFrozen(d, 'members');
+    }
+    // Java's shorter ClassicGroupDescription constructor: an empty set, which can be changed too.
+    const short = new ClassicGroupDescription({
+      groupId: 'g',
+      protocol: '',
+      protocolData: '',
+      members: null,
+      state: ClassicGroupState.EMPTY,
+      coordinator: null,
+    });
+    short.authorizedOperations?.add(AclOperation.READ);
+    short.members.push(memberOf());
+    assert.equal(short.members.length, 1);
+  });
+});
+
+test('toJSON() hands out new member arrays, not the fields', () => {
+  const { ClassicGroupDescription } = require('@confluentinc/kafka-javascript/admin');
+  const { ClassicGroupState } = require('@confluentinc/kafka-javascript/common');
+  const consumer = new ConsumerGroupDescription({
+    groupId: 'g',
+    isSimpleConsumerGroup: false,
+    members: [member],
+    partitionAssignor: 'uniform',
+    type: GroupType.CONSUMER,
+    groupState: GroupState.STABLE,
+    coordinator: null,
+    authorizedOperations: [AclOperation.READ],
+    groupEpoch: null,
+    targetAssignmentEpoch: null,
+  });
+  const classic = new ClassicGroupDescription({
+    groupId: 'g',
+    protocol: 'consumer',
+    protocolData: 'range',
+    members: [member],
+    state: ClassicGroupState.STABLE,
+    coordinator: null,
+    authorizedOperations: [AclOperation.READ],
+  });
+  for (const d of [consumer, classic]) {
+    const json = /** @type {{ members: unknown[] }} */ (d.toJSON());
+    assert.notEqual(json.members, d.members);
+    json.members.length = 0;
+    assert.equal(d.members.length, 1);
+  }
+});

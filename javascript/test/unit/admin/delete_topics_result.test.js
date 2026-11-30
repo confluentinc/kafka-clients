@@ -47,7 +47,9 @@ test('testDeleteTopicsResultWithNames', () => {
   const future = KafkaFuture.completedFuture({ value: null });
   const topicNames = new Map([['foo', future]]);
   const topicNameFutures = factories.internalOfTopicNames(topicNames);
-  assert.equal(topicNameFutures.topicNameValues(), topicNames);
+  // Java's assertEquals compares the maps' contents; each call returns a new map.
+  assert.deepEqual(topicNameFutures.topicNameValues(), topicNames);
+  assert.notEqual(topicNameFutures.topicNameValues(), topicNameFutures.topicNameValues());
   assert.equal(topicNameFutures.topicIdValues(), null);
   assert.ok(topicNameFutures.all().isDone());
 });
@@ -56,7 +58,8 @@ test('testDeleteTopicsResultWithIds', () => {
   const future = KafkaFuture.completedFuture({ value: null });
   const topicIds = new UuidMap([[Uuid.randomUuid(), future]]);
   const topicIdFutures = factories.internalOfTopicIds(topicIds);
-  assert.equal(topicIdFutures.topicIdValues(), topicIds);
+  assert.deepEqual([...(topicIdFutures.topicIdValues() ?? [])], [...topicIds]);
+  assert.notEqual(topicIdFutures.topicIdValues(), topicIdFutures.topicIdValues());
   assert.equal(topicIdFutures.topicNameValues(), null);
   assert.ok(topicIdFutures.all().isDone());
 });

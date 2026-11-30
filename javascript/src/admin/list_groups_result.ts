@@ -68,9 +68,9 @@ export class ListGroupsResult {
         else curErrors.push(result as Error);
       }
       if (curErrors.length > 0) all.internalComplete(null as unknown as GroupListing[], curErrors[0]);
-      else all.internalComplete(Object.freeze([...curValid]) as GroupListing[], null);
-      valid.internalComplete(Object.freeze([...curValid]) as GroupListing[], null);
-      errors.internalComplete(Object.freeze([...curErrors]) as Error[], null);
+      else all.internalComplete([...curValid], null);
+      valid.internalComplete([...curValid], null);
+      errors.internalComplete([...curErrors], null);
       return null;
     });
     return new ListGroupsResult(all, valid, errors);

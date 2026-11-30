@@ -90,7 +90,9 @@ export class DescribeTopicsResult {
    */
   topicIdValues(): UuidMap<KafkaFuture<TopicDescription>> | null {
     if (arguments.length !== 0) TOPIC_ID_VALUES_FORMS.match(undefined, arguments.length);
-    return this.#topicIdFutures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return this.#topicIdFutures === null ? null : new UuidMap(this.#topicIdFutures);
   }
 
   /**
@@ -104,7 +106,7 @@ export class DescribeTopicsResult {
    */
   topicNameValues(): Map<string, KafkaFuture<TopicDescription>> | null {
     if (arguments.length !== 0) TOPIC_NAME_VALUES_FORMS.match(undefined, arguments.length);
-    return this.#nameFutures;
+    return this.#nameFutures === null ? null : new Map(this.#nameFutures);
   }
 
   /**

@@ -32,7 +32,8 @@ test('all() is allOf over the futures; a null map is stored and all() dereferenc
     [entity, /** @type {import('@confluentinc/kafka-javascript/common').KafkaFuture<void>} */ (f)],
   ]);
   const result = new AlterClientQuotasResult(futures);
-  assert.equal(result.values(), futures);
+  assert.deepEqual([...result.values()], [...futures]);
+  assert.notEqual(result.values(), result.values());
   const all = result.all();
   assert.equal(all.isDone(), false);
   f.internalComplete(undefined, null);

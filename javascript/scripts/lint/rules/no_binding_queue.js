@@ -287,6 +287,18 @@ const ALLOWED = [
     reason: "the protocol types to list (Java's Set<String>), not a store of records",
   },
   {
+    key: 'TopicDescription.authorizedOperations',
+    reason: "a data object's authorized operations (Java's Set<AclOperation>), not a store of records",
+  },
+  {
+    key: 'ConsumerGroupDescription.authorizedOperations',
+    reason: "a data object's authorized operations (Java's Set<AclOperation>), not a store of records",
+  },
+  {
+    key: 'ClassicGroupDescription.authorizedOperations',
+    reason: "a data object's authorized operations (Java's Set<AclOperation>), not a store of records",
+  },
+  {
     key: 'RemoveMembersFromConsumerGroupOptions.#members',
     reason: "the members to remove (Java's Set<MemberToRemove>), not a store of records",
   },

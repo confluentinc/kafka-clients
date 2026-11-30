@@ -20,7 +20,7 @@
 
 import { JavaForms } from '../internal/args';
 import { KafkaFuture } from '../common/kafka_future';
-import type { TopicPartitionReplicaMap } from '../common/topic_partition_replica_map';
+import { TopicPartitionReplicaMap } from '../common/topic_partition_replica_map';
 
 const VALUES_FORMS = new JavaForms('values', [[]], { reader: true });
 const ALL_FORMS = new JavaForms('all', [[]], { reader: true });
@@ -81,7 +81,9 @@ export class AlterReplicaLogDirsResult {
    */
   values(): TopicPartitionReplicaMap<KafkaFuture<void>> {
     if (arguments.length !== 0) VALUES_FORMS.match(undefined, arguments.length);
-    return this.#futures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return new TopicPartitionReplicaMap(this.#futures);
   }
 
   /**

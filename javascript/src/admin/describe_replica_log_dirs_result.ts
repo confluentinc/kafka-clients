@@ -69,7 +69,9 @@ export class DescribeReplicaLogDirsResult {
    */
   values(): TopicPartitionReplicaMap<KafkaFuture<DescribeReplicaLogDirsResult.ReplicaLogDirInfo>> {
     if (arguments.length !== 0) VALUES_FORMS.match(undefined, arguments.length);
-    return this.#futures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return new TopicPartitionReplicaMap(this.#futures);
   }
 
   /**

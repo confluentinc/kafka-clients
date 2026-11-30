@@ -15,7 +15,9 @@
 // (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family; the admin
 // descriptions, decided by the owner on 2026-11-20): Java's getters are
 // readonly fields, set once in the constructor, and the object is frozen; its
-// members are a frozen array and its operations a read-only set. Java's
+// members are a plain array and its operations a plain set, copies made
+// with the object that a caller may change (the change shows to everyone
+// holding it). Java's
 // `Optional<Integer>`s are `number | null` (Types). Only Java's constructor
 // that is not deprecated is translated, and not the deprecated `state()`
 // (root §3); equals, hashCode and toString are Java's.
@@ -24,7 +26,6 @@ import { JavaForms, kind } from '../internal/args';
 import { checkInt } from '../internal/java_number';
 import { listEquals, listHashCode, objectHashCode, objectsEquals, sameClass, setEquals, setHashCode } from '../internal/java_object';
 import { javaString } from '../internal/java_string';
-import { readOnlySet } from '../internal/read_only_set';
 import { AclOperation } from '../common/acl/acl_operation';
 import { Node } from '../common/node';
 import { MemberDescription } from './member_description';
@@ -64,10 +65,10 @@ function stringOrNull(value: unknown, name: string): string | null {
  * The members, Java's `List.copyOf` (null: none).
  *
  * @param value - the members given
- * @returns a frozen array of them
+ * @returns a new array of them
  */
-function membersOf(value: unknown): readonly MemberDescription[] {
-  if (value === null) return Object.freeze([]);
+function membersOf(value: unknown): MemberDescription[] {
+  if (value === null) return [];
   if (typeof value !== 'object' || !(Symbol.iterator in value)) {
     throw new TypeError(`members must be an iterable of MemberDescription or null, not ${kind(value)}`);
   }
@@ -77,16 +78,16 @@ function membersOf(value: unknown): readonly MemberDescription[] {
     if (m === null) throw new TypeError('members must not contain null');
     if (!(m instanceof MemberDescription)) throw new TypeError(`members must contain only MemberDescription, not ${kind(m)}`);
   }
-  return Object.freeze(list as MemberDescription[]);
+  return list as MemberDescription[];
 }
 
 /**
- * The authorized operations, a read-only set, or null.
+ * The authorized operations, a new set, or null.
  *
  * @param value - the operations given
  * @returns the set, or null
  */
-function operationsOf(value: unknown): ReadonlySet<AclOperation> | null {
+function operationsOf(value: unknown): Set<AclOperation> | null {
   if (value === null) return null;
   if (typeof value !== 'object' || !(Symbol.iterator in value)) {
     throw new TypeError(`authorizedOperations must be an iterable of AclOperation or null, not ${kind(value)}`);
@@ -95,7 +96,7 @@ function operationsOf(value: unknown): ReadonlySet<AclOperation> | null {
   for (const op of members) {
     if (!(op instanceof AclOperation)) throw new TypeError(`authorizedOperations must contain only AclOperation, not ${kind(op)}`);
   }
-  return readOnlySet(members as AclOperation[]);
+  return new Set(members as AclOperation[]);
 }
 
 /**
@@ -132,7 +133,7 @@ export class ConsumerGroupDescription {
   readonly isSimpleConsumerGroup: boolean;
 
   /** A list of the members of the consumer group. */
-  readonly members: readonly MemberDescription[];
+  readonly members: MemberDescription[];
 
   /** The consumer group partition assignor. */
   readonly partitionAssignor: string;
@@ -150,7 +151,7 @@ export class ConsumerGroupDescription {
   readonly coordinator: Node | null;
 
   /** authorizedOperations for this group, or null if that information is not known. */
-  readonly authorizedOperations: ReadonlySet<AclOperation> | null;
+  readonly authorizedOperations: Set<AclOperation> | null;
 
   /**
    * The epoch of the consumer group. It is set to an integer if it is a
@@ -299,7 +300,7 @@ export class ConsumerGroupDescription {
     return {
       groupId: this.groupId,
       isSimpleConsumerGroup: this.isSimpleConsumerGroup,
-      members: this.members,
+      members: [...this.members],
       partitionAssignor: this.partitionAssignor,
       type: this.type,
       groupState: this.groupState,

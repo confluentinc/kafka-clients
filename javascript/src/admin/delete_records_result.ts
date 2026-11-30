@@ -70,7 +70,7 @@ export class DeleteRecordsResult {
   lowWatermarks(): TopicPartitionMap<KafkaFuture<DeletedRecords>> {
     if (arguments.length !== 0) LOW_WATERMARKS_FORMS.match(undefined, arguments.length);
     // Java only stores a null map, so the type is the non-null one.
-    return this.#futures as TopicPartitionMap<KafkaFuture<DeletedRecords>>;
+    return (this.#futures === null ? null : new TopicPartitionMap(this.#futures)) as TopicPartitionMap<KafkaFuture<DeletedRecords>>;
   }
 
   /**

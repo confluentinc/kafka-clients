@@ -58,7 +58,9 @@ export class CreatePartitionsResult {
    */
   values(): Map<string, KafkaFuture<void>> {
     if (arguments.length !== 0) VALUES_FORMS.match(undefined, arguments.length);
-    return this.#values;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return new Map(this.#values);
   }
 
   /**

@@ -68,7 +68,7 @@ export class AlterClientQuotasResult {
   values(): ClientQuotaEntityMap<KafkaFuture<void>> {
     if (arguments.length !== 0) VALUES_FORMS.match(undefined, arguments.length);
     // Java only stores a null map, so the type is the non-null one.
-    return this.#futures as ClientQuotaEntityMap<KafkaFuture<void>>;
+    return (this.#futures === null ? null : new ClientQuotaEntityMap(this.#futures)) as ClientQuotaEntityMap<KafkaFuture<void>>;
   }
 
   /**

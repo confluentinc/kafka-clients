@@ -16,8 +16,9 @@
 // data class (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family;
 // the admin descriptions, decided by the owner on 2026-11-20): Java's getters
 // are readonly fields, set once in the constructor, and the object is frozen,
-// its list a frozen array (Java's `List.copyOf`). equals, hashCode and
-// toString are Java's.
+// its list a plain array copied with the object, which a caller may change
+// (Java's is `List.copyOf`'s unmodifiable list). equals, hashCode and toString
+// are Java's.
 
 import { JavaForms, kind } from '../internal/args';
 import { listEquals, listHashCode, sameClass, stringHashCode } from '../internal/java_object';
@@ -39,8 +40,8 @@ export class UserScramCredentialsDescription {
   /** The user name. */
   readonly name: string;
 
-  /** The always non-null/unmodifiable list of SASL/SCRAM credential representations for the user. */
-  readonly credentialInfos: readonly ScramCredentialInfo[];
+  /** The always non-null list of SASL/SCRAM credential representations for the user, which a caller may change. */
+  readonly credentialInfos: ScramCredentialInfo[];
 
   /**
    * A user's credentials.
@@ -74,7 +75,7 @@ export class UserScramCredentialsDescription {
       out.push(info);
     }
     this.name = name;
-    this.credentialInfos = Object.freeze(out);
+    this.credentialInfos = out;
     Object.freeze(this);
   }
 
@@ -123,7 +124,7 @@ export class UserScramCredentialsDescription {
    * @remarks *(js-only)* JavaScript's JSON protocol, whose output is frozen
    * once released.
    */
-  toJSON(): { name: string; credentialInfos: readonly ScramCredentialInfo[] } {
-    return { name: this.name, credentialInfos: this.credentialInfos };
+  toJSON(): { name: string; credentialInfos: ScramCredentialInfo[] } {
+    return { name: this.name, credentialInfos: [...this.credentialInfos] };
   }
 }

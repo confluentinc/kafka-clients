@@ -71,10 +71,15 @@ test('testConfigsNull', () => {
   assert.equal(newTopic.configs(), null);
 });
 
+// Java's test checks that the returned map cannot be changed; here a returned
+// collection is a new one the caller may change (javascript/CLAUDE.md,
+// JavaScript Binding Conventions, Class family), so the change does not reach
+// the topic.
 test('testUnmodifiableReplicasAssignments', () => {
   const newTopic = new NewTopic({ name: TEST_TOPIC, replicasAssignments: new Map([[0, BROKER_IDS]]) });
   const returnedAssignments = /** @type {Map<number, number[]>} */ (newTopic.replicasAssignments());
-  assert.throws(() => returnedAssignments.set(1, [3, 4]), { name: 'UnsupportedOperationError' });
+  returnedAssignments.set(1, [3, 4]);
+  assert.deepEqual(newTopic.replicasAssignments(), new Map([[0, BROKER_IDS]]));
 });
 
 test('testConvertToCreatableTopicWithPartitionsAndReplicationFactor', () => {
@@ -154,4 +159,24 @@ test("the JSON form: the fields, Java's sentinels for a default", () => {
   });
   const assigned = new NewTopic({ name: 't', replicasAssignments: new Map([[0, [1, 2]]]) });
   assert.deepEqual(JSON.parse(JSON.stringify(assigned)).replicasAssignments, { 0: [1, 2] });
+});
+
+// The collections a data object holds (javascript/CLAUDE.md, JavaScript
+// Binding Conventions, Class family): a plain collection built with the
+// object, which a caller may change, while the object stays frozen; a change
+// made to the input afterwards does not reach the object.
+describe('collections a caller may change', () => {
+  test('NewTopic.replicasAssignments(): a new map, with new arrays, on each call, which the caller may change', () => {
+    const brokers = [1, 2];
+    const topic = new NewTopic({ name: 't', replicasAssignments: new Map([[0, brokers]]) });
+    brokers.push(3);
+    const first = /** @type {Map<number, number[]>} */ (topic.replicasAssignments());
+    const second = /** @type {Map<number, number[]>} */ (topic.replicasAssignments());
+    assert.notEqual(first, second);
+    assert.notEqual(first.get(0), second.get(0));
+    assert.deepEqual(first, new Map([[0, [1, 2]]]));
+    first.set(1, [4]);
+    /** @type {number[]} */ (first.get(0)).push(9);
+    assert.deepEqual(topic.replicasAssignments(), new Map([[0, [1, 2]]]));
+  });
 });

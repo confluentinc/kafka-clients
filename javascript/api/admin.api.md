@@ -684,13 +684,13 @@ export class ClassicGroupDescription {
         coordinator: Node | null;
         authorizedOperations: Iterable<AclOperation> | null;
     });
-    readonly authorizedOperations: ReadonlySet<AclOperation> | null;
+    readonly authorizedOperations: Set<AclOperation> | null;
     readonly coordinator: Node | null;
     equals(o: unknown): boolean;
     readonly groupId: string;
     hashCode(): number;
     readonly isSimpleConsumerGroup: boolean;
-    readonly members: readonly MemberDescription[];
+    readonly members: MemberDescription[];
     readonly protocol: string | null;
     readonly protocolData: string;
     readonly state: ClassicGroupState | null;
@@ -825,7 +825,7 @@ export class ConsumerGroupDescription {
         groupEpoch: number | null;
         targetAssignmentEpoch: number | null;
     });
-    readonly authorizedOperations: ReadonlySet<AclOperation> | null;
+    readonly authorizedOperations: Set<AclOperation> | null;
     readonly coordinator: Node | null;
     equals(o: unknown): boolean;
     readonly groupEpoch: number | null;
@@ -833,7 +833,7 @@ export class ConsumerGroupDescription {
     readonly groupState: GroupState | null;
     hashCode(): number;
     readonly isSimpleConsumerGroup: boolean;
-    readonly members: readonly MemberDescription[];
+    readonly members: MemberDescription[];
     readonly partitionAssignor: string;
     readonly targetAssignmentEpoch: number | null;
     toJSON(): Record<string, unknown>;
@@ -3134,7 +3134,7 @@ export class NewTopic {
     hashCode(): number;
     name(): string;
     numPartitions(): number;
-    replicasAssignments(): ReadonlyMap<number, readonly number[]> | null;
+    replicasAssignments(): Map<number, number[]> | null;
     replicationFactor(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
@@ -3389,12 +3389,12 @@ export class TopicDescription {
         authorizedOperations: Iterable<AclOperation> | null;
         topicId: Uuid | null;
     });
-    readonly authorizedOperations: ReadonlySet<AclOperation> | null;
+    readonly authorizedOperations: Set<AclOperation> | null;
     equals(o: unknown): boolean;
     hashCode(): number;
     readonly isInternal: boolean;
     readonly name: string | null;
-    readonly partitions: readonly TopicPartitionInfo[];
+    readonly partitions: TopicPartitionInfo[];
     toJSON(): Record<string, unknown>;
     readonly topicId: Uuid | null;
     toString(): string;
@@ -3541,13 +3541,13 @@ export class UserScramCredentialsDescription {
         name: string;
         credentialInfos: Iterable<ScramCredentialInfo>;
     });
-    readonly credentialInfos: readonly ScramCredentialInfo[];
+    readonly credentialInfos: ScramCredentialInfo[];
     equals(o: unknown): boolean;
     hashCode(): number;
     readonly name: string;
     toJSON(): {
         name: string;
-        credentialInfos: readonly ScramCredentialInfo[];
+        credentialInfos: ScramCredentialInfo[];
     };
     toString(): string;
 }

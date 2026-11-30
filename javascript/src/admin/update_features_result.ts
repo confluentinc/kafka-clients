@@ -61,7 +61,9 @@ export class UpdateFeaturesResult {
    */
   values(): Map<string, KafkaFuture<void>> {
     if (arguments.length !== 0) VALUES_FORMS.match(undefined, arguments.length);
-    return this.#futures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return new Map(this.#futures);
   }
 
   /**

@@ -20,7 +20,7 @@
 
 import { JavaForms } from '../internal/args';
 import { KafkaFuture } from '../common/kafka_future';
-import type { ConfigResourceMap } from '../common/config/config_resource_map';
+import { ConfigResourceMap } from '../common/config/config_resource_map';
 
 const VALUES_FORMS = new JavaForms('values', [[]], { reader: true });
 const ALL_FORMS = new JavaForms('all', [[]], { reader: true });
@@ -60,7 +60,9 @@ export class AlterConfigsResult {
    */
   values(): ConfigResourceMap<KafkaFuture<void>> {
     if (arguments.length !== 0) VALUES_FORMS.match(undefined, arguments.length);
-    return this.#futures;
+    // A new map on each call (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    return new ConfigResourceMap(this.#futures);
   }
 
   /**

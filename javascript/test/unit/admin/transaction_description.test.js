@@ -15,7 +15,7 @@
 'use strict';
 
 // TransactionDescription, a data class Java ships without tests: its readonly
-// fields, frozen, its read-only set of partitions (null stored, as Java's
+// fields, frozen, its set of partitions, a copy a caller may change (null stored, as Java's
 // constructor stores it), Java's equals, hashCode and toString, and toJSON.
 
 const assert = require('node:assert/strict');
@@ -37,7 +37,7 @@ const description = (over = {}) =>
     ...over,
   });
 
-test('the fields are readonly, the object frozen and its set read-only', () => {
+test('the fields are readonly, the object frozen and its set one a caller may change', () => {
   const d = description();
   assert.equal(d.coordinatorId, 1);
   assert.equal(d.state, TransactionState.ONGOING);
@@ -47,12 +47,9 @@ test('the fields are readonly, the object frozen and its set read-only', () => {
   assert.equal(d.transactionStartTimeMs, 1000n);
   assert.ok(d.topicPartitions instanceof TopicPartitionSet);
   assert.ok(Object.isFrozen(d));
-  // Java's unmodifiable set throws UnsupportedOperationException with no message.
-  assert.throws(() => d.topicPartitions?.add(new TopicPartition({ topic: 'u', partition: 1 })), {
-    name: 'UnsupportedOperationError',
-    message: '',
-  });
-  assert.throws(() => d.topicPartitions?.clear(), { name: 'UnsupportedOperationError', message: '' });
+  // A data object's set is a plain one, which a caller may change.
+  d.topicPartitions?.add(new TopicPartition({ topic: 'u', partition: 1 }));
+  assert.equal(d.topicPartitions?.size, 2);
   assert.equal(description({ topicPartitions: null }).topicPartitions, null);
   assert.equal(description({ transactionStartTimeMs: null }).transactionStartTimeMs, null);
 });
@@ -81,5 +78,44 @@ test('toJSON writes each long as a decimal string', () => {
     transactionTimeoutMs: '60000',
     transactionStartTimeMs: '1000',
     topicPartitions: [{ topic: 't', partition: 0 }],
+  });
+});
+
+// The collections a data object holds (javascript/CLAUDE.md, JavaScript
+// Binding Conventions, Class family): a plain collection built with the
+// object, which a caller may change, while the object stays frozen; a change
+// made to the input afterwards does not reach the object.
+describe('collections a caller may change', () => {
+  /**
+   * Checks that a data object is frozen: a field cannot be reassigned.
+   *
+   * @param {object} object - the data object
+   * @param {string} field - one of its fields
+   */
+  function assertFrozen(object, field) {
+    assert.ok(Object.isFrozen(object));
+    assert.throws(() => {
+      /** @type {Record<string, unknown>} */ (object)[field] = null;
+    }, TypeError);
+  }
+
+  test('TransactionDescription: its set can be changed, its input changed later is not seen, it is frozen', () => {
+    const partitions = [tp];
+    const d = new TransactionDescription({
+      coordinatorId: 1,
+      state: TransactionState.ONGOING,
+      producerId: 1n,
+      producerEpoch: 0,
+      transactionTimeoutMs: 1000n,
+      transactionStartTimeMs: null,
+      topicPartitions: partitions,
+    });
+    partitions.push(new TopicPartition({ topic: 'u', partition: 0 }));
+    const set = /** @type {InstanceType<typeof TopicPartitionSet>} */ (d.topicPartitions);
+    assert.equal(set.size, 1);
+    set.add(new TopicPartition({ topic: 'v', partition: 0 }));
+    set.delete(tp);
+    assert.equal(set.size, 1);
+    assertFrozen(d, 'topicPartitions');
   });
 });

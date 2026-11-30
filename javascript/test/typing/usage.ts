@@ -1107,6 +1107,16 @@ async function adminTopics(): Promise<void> {
   expectTypeOf(created.numPartitions('t')).toEqualTypeOf<KafkaFutureOf<number>>();
   void new NewTopic({ name: 't', numPartitions: null, replicationFactor: null });
   void new NewTopic({ name: 't', replicasAssignments: new Map([[0, [1, 2]]]) });
+  // A data object's collections, and the one a method returns, are plain ones a
+  // caller may change.
+  type TopicPartitionInfoType = import('@confluentinc/kafka-javascript/common').TopicPartitionInfo;
+  type AclOperationOf = import('@confluentinc/kafka-javascript/common/acl').AclOperation;
+  expectTypeOf<TopicDescriptionType['partitions']>().toEqualTypeOf<TopicPartitionInfoType[]>();
+  expectTypeOf<TopicDescriptionType['authorizedOperations']>().toEqualTypeOf<Set<AclOperationOf> | null>();
+  expectTypeOf(new NewTopic({ name: 't', replicasAssignments: new Map([[0, [1]]]) }).replicasAssignments()).toEqualTypeOf<Map<
+    number,
+    number[]
+  > | null>();
   // @ts-expect-error the two forms' keys mixed
   void new NewTopic({ name: 't', numPartitions: 1, replicationFactor: 1, replicasAssignments: new Map() });
   const byName = admin.describeTopics(['t']);
@@ -1210,6 +1220,12 @@ async function adminConfigsOffsetsGroups(): Promise<void> {
   expectTypeOf(described.describedGroups()).toEqualTypeOf<Map<string, KafkaFutureOf<ConsumerGroupDescriptionType>>>();
   expectTypeOf(described.all()).toEqualTypeOf<KafkaFutureOf<Map<string, ConsumerGroupDescriptionType>>>();
   const classic = mock.describeClassicGroups({ groupIds: ['g'] });
+  type MemberDescriptionType = import('@confluentinc/kafka-javascript/admin').MemberDescription;
+  type AclOperationOf = import('@confluentinc/kafka-javascript/common/acl').AclOperation;
+  expectTypeOf<ConsumerGroupDescriptionType['members']>().toEqualTypeOf<MemberDescriptionType[]>();
+  expectTypeOf<ConsumerGroupDescriptionType['authorizedOperations']>().toEqualTypeOf<Set<AclOperationOf> | null>();
+  expectTypeOf<ClassicGroupDescriptionType['members']>().toEqualTypeOf<MemberDescriptionType[]>();
+  expectTypeOf<ClassicGroupDescriptionType['authorizedOperations']>().toEqualTypeOf<Set<AclOperationOf> | null>();
   expectTypeOf(classic.all()).toEqualTypeOf<KafkaFutureOf<Map<string, ClassicGroupDescriptionType>>>();
   const groupOffsets = mock.listConsumerGroupOffsets({ groupId: 'g' });
   expectTypeOf(groupOffsets.partitionsToOffsetAndMetadata()).toEqualTypeOf<
@@ -1294,6 +1310,8 @@ async function adminSecurity(): Promise<void> {
   const auth = await import('@confluentinc/kafka-javascript/common/security/auth');
   type ClientQuotaEntityMapOf<V> = import('@confluentinc/kafka-javascript/common/quota').ClientQuotaEntityMap<V>;
   type DescriptionType = import('@confluentinc/kafka-javascript/admin').UserScramCredentialsDescription;
+  type ScramCredentialInfoType = import('@confluentinc/kafka-javascript/admin').ScramCredentialInfo;
+  expectTypeOf<DescriptionType['credentialInfos']>().toEqualTypeOf<ScramCredentialInfoType[]>();
   type DelegationTokenType = import('@confluentinc/kafka-javascript/common/security/token/delegation').DelegationToken;
   const entity = new quota.ClientQuotaEntity(new Map([[quota.ClientQuotaEntity.USER, 'a']]));
   const quotas = mock.describeClientQuotas(quota.ClientQuotaFilter.all());
