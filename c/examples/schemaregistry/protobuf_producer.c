@@ -127,12 +127,12 @@ static kafka_common_Error_t *produce_records(const kafka_producer_Producer_t *pr
          * has acknowledged it (or the delivery has failed) before the next
          * record is sent. */
         kafka_common_Error_t *error = NULL;
-        kafka_common_KafkaFuture_t *future = kafka_producer_Producer_send(producer, record, &error);
+        kafka_common_KafkaFuture_t *future = kafka_producer_Producer_send(producer, record, NULL, &error);
         kafka_producer_ProducerRecord_destroy(record);
         if (error != NULL) {
             return error;
         }
-        const kafka_producer_RecordMetadata_t *metadata = kafka_common_KafkaFuture_get(future, &error);
+        const kafka_producer_RecordMetadata_t *metadata = kafka_common_KafkaFuture_get(future, NULL, &error);
         if (error == NULL) {
             printf("Delivered record %d to topic %s, partition %d at offset %" PRId64 "\n", i,
                    kafka_producer_RecordMetadata_topic(metadata), kafka_producer_RecordMetadata_partition(metadata),
@@ -169,7 +169,7 @@ int main(void) {
         error = produce_records(view);
         /* The first error is the one reported; closing still runs. */
         kafka_common_Error_t *close_error = NULL;
-        kafka_producer_Producer_close(view, &close_error);
+        kafka_producer_Producer_close(view, NULL, &close_error);
         if (error == NULL) {
             error = close_error;
         } else {

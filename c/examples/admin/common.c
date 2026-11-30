@@ -676,7 +676,7 @@ int admin_main(int argc, char **argv, const char *usage_text, admin_run_fn run) 
             admin_error(error);
         } else {
             run(admin, &args);
-            kafka_admin_Admin_close(admin);
+            kafka_admin_Admin_close(admin, NULL);
             kafka_admin_Admin_destroy(admin);
         }
     }

@@ -90,7 +90,8 @@ typedef struct {
 } delivery_callback_t;
 
 static void on_completion(void *self, const kafka_producer_RecordMetadata_t *metadata,
-                          const kafka_common_Error_t *error, int64_t callback_id) {
+                          const kafka_common_Error_t *error, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     delivery_callback_t *callback = self;
     /* Per the `Callback` contract, on failure `metadata` still points to a
      * placeholder with a -1 offset (and a -1 partition if none could be
@@ -131,7 +132,7 @@ static kafka_common_Error_t *produce_records(const kafka_producer_Producer_t *pr
         kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&callbacks[i], on_completion);
         kafka_common_Error_t *error = NULL;
         kafka_common_KafkaFuture_t *future =
-            kafka_producer_Producer_send_with_callback(producer, record, callback, &error);
+            kafka_producer_Producer_send_with_callback(producer, record, callback, NULL, &error);
         kafka_producer_ProducerRecord_destroy(record);
         if (error != NULL) {
             return error;
@@ -162,7 +163,7 @@ int main(void) {
 
         error = produce_records(view, callbacks);
         kafka_common_Error_t *close_error = NULL;
-        kafka_producer_Producer_close(view, &close_error);
+        kafka_producer_Producer_close(view, NULL, &close_error);
         kafka_producer_KafkaProducer_destroy(producer);
         /* The first failure is the one reported: the send, then a delivery,
          * then the close. */

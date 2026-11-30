@@ -94,6 +94,7 @@ use tokio::task::JoinHandle;
 use crate::admin::{Admin, MockAdminClient};
 use crate::common::{Error, KafkaFuture};
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr};
+use crate::ffi::cancellation_token::{Cancellation, kafka_CancellationToken_t, register};
 use crate::ffi::common::{
     catch_task_panic, deliver_panic_opaque, in_tokio_runtime, init_default_logger, spawn_callback_task, spawn_teardown,
     take_error,
@@ -262,12 +263,92 @@ impl Client {
         block_on(&self.runtime, op)
     }
 
-    /// Runs `op` on the runtime and queues `cb(opaque)` once it completes.
-    /// A panic in `op` is logged as the panic of `fn_name`, the entry point,
-    /// and `cb(opaque)` is still queued: the callback carries no error.
+    /// Runs the close `op` on the calling thread, which stops waiting when
+    /// `cancellation` is cancelled, as Java's `close` stops at an interrupt of
+    /// its join, logs it and returns without an exception
+    /// (`KafkaAdminClient#close`): the close then finishes on a task of its
+    /// own, which `destroy` waits for.
+    fn close_blocking<F, Fut>(self: &Arc<Self>, cancellation: Cancellation, op: F)
+    where
+        F: FnOnce(Arc<dyn Admin>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if !cancellation.is_registered() {
+            return self.block_on(op(Arc::clone(&self.admin)));
+        }
+        let closed = self.spawn_close("kafka_admin_Admin_close", op(Arc::clone(&self.admin)));
+        self.block_on(Self::wait_for_close(closed, &cancellation));
+    }
+
+    /// Spawns the close `close` on a task `destroy` waits for; the receiver
+    /// completes once it ended. A panic in it is logged as the panic of
+    /// `fn_name`, the entry point.
+    ///
+    /// The close is first polled once on the calling thread, so that what
+    /// it does before its first wait (publishing the hard-shutdown deadline,
+    /// which refuses new calls) is done when this returns, as Java's `close`
+    /// does it before its join: a call made after a cancelled close returned
+    /// is refused.
+    fn spawn_close<Fut>(self: &Arc<Self>, fn_name: &'static str, close: Fut) -> tokio::sync::oneshot::Receiver<()>
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (done, closed) = tokio::sync::oneshot::channel();
+        let mut close = Box::pin(close);
+        let polled = {
+            let _runtime = self.runtime.enter();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                close
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_ready()
+            }))
+        };
+        match polled {
+            Ok(false) => {},
+            Ok(true) => {
+                let _ = done.send(());
+                return closed;
+            },
+            Err(payload) => {
+                // Logged as on the task below; a close has no error to carry.
+                let _ = crate::ffi::common::caught_panic_error(fn_name, payload);
+                let _ = done.send(());
+                return closed;
+            },
+        }
+        // The task polls it again with its own waker, which replaces the no-op one.
+        self.spawn(async move {
+            // The error is already logged by `catch_task_panic`, and a close has no error to carry.
+            let _ = catch_task_panic(fn_name, async {
+                close.await;
+                Ok(())
+            })
+            .await;
+            let _ = done.send(());
+        });
+        closed
+    }
+
+    /// Waits for a close spawned by [`Self::spawn_close`], or for
+    /// `cancellation`, which ends the wait: Java's interrupted join.
+    async fn wait_for_close(closed: tokio::sync::oneshot::Receiver<()>, cancellation: &Cancellation) {
+        tokio::select! {
+            biased;
+            _ = closed => {},
+            () = cancellation.cancelled() => log::debug!("Interrupted while joining I/O thread"),
+        }
+    }
+
+    /// Runs `op` on the runtime and then queues `cb(opaque)`, which carries
+    /// no error; a cancellation of `cancellation` queues it at once, the
+    /// close going on on its own, as for [`Self::close_blocking`]. A panic in
+    /// `op` is logged as the panic of `fn_name`, the entry point, and
+    /// `cb(opaque)` is still queued: the callback carries no error.
     fn run_cb<F, Fut>(
         self: &Arc<Self>,
         fn_name: &'static str,
+        cancellation: Cancellation,
         cb: Required<kafka_admin_Admin_close_cb_t>,
         opaque: *mut c_void,
         op: F,
@@ -278,22 +359,20 @@ impl Client {
         #[cfg(test)]
         crate::ffi::common::fail_point::hit();
         let opaque = SendPtr(opaque);
-        let admin = Arc::clone(&self.admin);
+        let closed = self.spawn_close(fn_name, op(Arc::clone(&self.admin)));
         let queue = Arc::clone(&self.queue);
         self.spawn(async move {
-            // The error is already logged by `catch_task_panic`, and the
-            // callback has no error parameter to carry it.
-            let _ = catch_task_panic(fn_name, async {
-                op(admin).await;
-                Ok(())
-            })
-            .await;
-            // SAFETY: `cb` and `opaque` are the pair the C caller passed to the `_cb` entry point
-            // (`kafka_admin_Admin_close_cb` or `kafka_admin_Admin_close_with_timeout_cb`), passed
-            // on unchanged and moved into this one task, which pushes this one job, so calling `cb`
-            // with `opaque` is the completion the caller is waiting for. The job is a `FnOnce`, so
-            // `cb` fires exactly once.
-            queue.push(Box::new(move || unsafe { cb(opaque.get()) }));
+            Self::wait_for_close(closed, &cancellation).await;
+            drop(cancellation);
+            let cb = move || {
+                // SAFETY: `cb` and `opaque` are the pair the C caller passed to the `_cb` entry point
+                // (`kafka_admin_Admin_close_cb` or `kafka_admin_Admin_close_with_timeout_cb`), passed
+                // on unchanged and moved into this one task, which pushes this one job, so calling `cb`
+                // with `opaque` is the completion the caller is waiting for. The job is a `FnOnce`, so
+                // `cb` fires exactly once.
+                queue.push(Box::new(move || unsafe { cb(opaque.get()) }));
+            };
+            cb();
         });
     }
 }
@@ -678,7 +757,7 @@ pub(crate) unsafe fn resolved_future<T: Clone + Send + Sync + 'static>(
     let mut error = std::ptr::null_mut();
     // SAFETY: Per this function's `# Safety`, `future` is a valid future handle, and `&mut error`
     // points at a local null, so it is a valid slot, as `kafka_common_KafkaFuture_get` requires.
-    let value = unsafe { kafka_common_KafkaFuture_get(future, &mut error) };
+    let value = unsafe { kafka_common_KafkaFuture_get(future, std::ptr::null(), &mut error) };
     // SAFETY: `error` is null or the owned error handle `kafka_common_KafkaFuture_get` just
     // returned, not yet destroyed, as `take_error` requires; nothing uses it afterwards.
     let result = match unsafe { take_error(error) } {
@@ -763,18 +842,27 @@ pub type kafka_admin_Admin_callbacks_notify_fn_t = Option<unsafe extern "C" fn(o
 // ---------------------------------------------------------------------------
 
 /// `Admin.close()`, blocking: waits for the background task to finish its
-/// in-flight work (`Long.MAX_VALUE` milliseconds, as Java).
+/// in-flight work (`Long.MAX_VALUE` milliseconds, as Java). A cancelled
+/// `cancellation_token` stops the wait, as an interrupt stops Java's: this
+/// function returns without an error, and the close finishes in the
+/// background (`kafka_admin_Admin_destroy` waits for it).
 ///
 /// # Safety
 ///
 /// `self_` must be a live handle or view.
 #[ffi_guard]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kafka_admin_Admin_close(self_: *const kafka_admin_Admin_t) {
+pub unsafe extern "C" fn kafka_admin_Admin_close(
+    self_: *const kafka_admin_Admin_t,
+    cancellation_token: *const kafka_CancellationToken_t,
+) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle or view, as `client_ref`
     // requires; the reference is used only during this call.
     let client = unsafe { client_ref(self_, "self_") };
-    client.block_on(client.admin.close());
+    client.close_blocking(cancellation, |admin| async move { admin.close().await });
 }
 
 /// `Admin.close()`, completion queued.
@@ -788,6 +876,8 @@ pub unsafe extern "C" fn kafka_admin_Admin_close(self_: *const kafka_admin_Admin
 ///
 /// None: Java's `close()` throws nothing and `cb` receives no error. A panic caught at the boundary
 /// is logged and `cb` still fires.
+/// A cancelled `cancellation_token` queues `cb` at once, still without an error, the close
+/// finishing in the background.
 ///
 /// # Safety
 ///
@@ -803,15 +893,23 @@ pub unsafe extern "C" fn kafka_admin_Admin_close(self_: *const kafka_admin_Admin
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_admin_Admin_close_cb(
     self_: *const kafka_admin_Admin_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_admin_Admin_close_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle or view, as `client_ref`
     // requires; the reference is used only during this call, the task getting its own `Arc`s.
-    unsafe { client_ref(self_, "self_") }.run_cb("kafka_admin_Admin_close_cb", cb, opaque, |admin| async move {
-        admin.close().await
-    });
+    unsafe { client_ref(self_, "self_") }.run_cb(
+        "kafka_admin_Admin_close_cb",
+        cancellation,
+        cb,
+        opaque,
+        |admin| async move { admin.close().await },
+    );
 }
 
 /// Close the Admin client and release all associated resources.
@@ -827,19 +925,30 @@ pub unsafe extern "C" fn kafka_admin_Admin_close_cb(
 ///
 /// # Translation notes
 ///
-/// Blocks until the background task finishes. A negative `timeout` is clamped to `0`: close
-/// without waiting for in-flight work.
+/// A cancelled `cancellation_token` stops the wait without an error; the close goes on.
+/// A negative `timeout` is clamped to `0`: close without waiting for in-flight work.
 ///
 /// # Safety
 ///
 /// `self_` must be a live handle or view.
 #[ffi_guard]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kafka_admin_Admin_close_with_timeout(self_: *const kafka_admin_Admin_t, timeout: i64) {
+pub unsafe extern "C" fn kafka_admin_Admin_close_with_timeout(
+    self_: *const kafka_admin_Admin_t,
+    timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
+) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle or view, as `client_ref`
     // requires; the reference is used only during this call.
     let client = unsafe { client_ref(self_, "self_") };
-    client.block_on(client.admin.close_with_timeout(close_timeout(timeout)));
+    let timeout = close_timeout(timeout);
+    client.close_blocking(
+        cancellation,
+        move |admin| async move { admin.close_with_timeout(timeout).await },
+    );
 }
 
 /// `Admin.close(Duration timeout)`, completion queued; `timeout` as in
@@ -855,6 +964,8 @@ pub unsafe extern "C" fn kafka_admin_Admin_close_with_timeout(self_: *const kafk
 ///
 /// None: Java's `close(Duration)` throws nothing and `cb` receives no error. A panic caught at the
 /// boundary is logged and `cb` still fires.
+/// A cancelled `cancellation_token` queues `cb` at once, still without an error, the close
+/// finishing in the background.
 ///
 /// # Safety
 ///
@@ -871,15 +982,20 @@ pub unsafe extern "C" fn kafka_admin_Admin_close_with_timeout(self_: *const kafk
 pub unsafe extern "C" fn kafka_admin_Admin_close_with_timeout_cb(
     self_: *const kafka_admin_Admin_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_admin_Admin_close_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     let timeout = close_timeout(timeout);
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle or view, as `client_ref`
     // requires; the reference is used only during this call, the task getting its own `Arc`s.
     unsafe { client_ref(self_, "self_") }.run_cb(
         "kafka_admin_Admin_close_with_timeout_cb",
+        cancellation,
         cb,
         opaque,
         move |admin| async move { admin.close_with_timeout(timeout).await },
@@ -991,6 +1107,7 @@ mod tests {
         unsafe {
             kafka_admin_Admin_close_cb(
                 std::ptr::null(),
+                std::ptr::null(),
                 Some(record_opaque_delivery),
                 &delivered as *const Delivered as *mut c_void,
             )
@@ -1081,10 +1198,16 @@ mod tests {
 
             let close = Probe::default();
             fail_point::arm();
-            kafka_admin_Admin_close_cb(admin, Some(on_opaque), close.as_opaque());
+            kafka_admin_Admin_close_cb(admin, std::ptr::null(), Some(on_opaque), close.as_opaque());
             let close_with_timeout = Probe::default();
             fail_point::arm();
-            kafka_admin_Admin_close_with_timeout_cb(admin, 0, Some(on_opaque), close_with_timeout.as_opaque());
+            kafka_admin_Admin_close_with_timeout_cb(
+                admin,
+                0,
+                std::ptr::null(),
+                Some(on_opaque),
+                close_with_timeout.as_opaque(),
+            );
 
             assert!(close.fired().is_empty(), "queued, not fired");
             assert!(close_with_timeout.fired().is_empty(), "queued, not fired");
@@ -1114,7 +1237,7 @@ mod tests {
 
             let result = kafka_admin_Admin_unregister_controller(admin, 0);
             let all = kafka_admin_UnregisterControllerResult_all(result);
-            assert!(kafka_common_KafkaFuture_get(all, &mut err).is_null());
+            assert!(kafka_common_KafkaFuture_get(all, std::ptr::null(), &mut err).is_null());
             assert_eq!(kafka_common_Error_is_unsupported_version_error(err), 1);
             assert_eq!(std::ffi::CStr::from_ptr(kafka_common_Error_message(err)).to_str(), Ok(""));
             kafka_common_Error_destroy(err);
@@ -1133,7 +1256,7 @@ mod tests {
             let result = kafka_admin_Admin_unregister_controller_with_options(admin, 0, options);
             kafka_admin_UnregisterControllerOptions_destroy(options);
             let all = kafka_admin_UnregisterControllerResult_all(result);
-            assert!(kafka_common_KafkaFuture_get(all, &mut err).is_null());
+            assert!(kafka_common_KafkaFuture_get(all, std::ptr::null(), &mut err).is_null());
             assert!(err.is_null());
             kafka_common_KafkaFuture_destroy(all);
             kafka_admin_UnregisterControllerResult_destroy(result);
@@ -1196,11 +1319,20 @@ mod tests {
             let result = kafka_admin_Admin_list_topics(admin);
             let names = kafka_admin_ListTopicsResult_names(result);
             let fired = Fired::default();
-            kafka_common_KafkaFuture_get_cb(names, Some(record_completion), &fired as *const Fired as *mut c_void);
+            kafka_common_KafkaFuture_get_cb(
+                names,
+                std::ptr::null(),
+                Some(record_completion),
+                &fired as *const Fired as *mut c_void,
+            );
             let blocking = names as usize;
             let getter = std::thread::spawn(move || {
                 let mut err = std::ptr::null_mut();
-                let value = kafka_common_KafkaFuture_get(blocking as *const kafka_common_KafkaFuture_t, &mut err);
+                let value = kafka_common_KafkaFuture_get(
+                    blocking as *const kafka_common_KafkaFuture_t,
+                    std::ptr::null(),
+                    &mut err,
+                );
                 assert!(value.is_null());
                 let message = std::ffi::CStr::from_ptr(kafka_common_Error_message(err))
                     .to_string_lossy()
@@ -1315,7 +1447,12 @@ mod tests {
             let result = kafka_admin_Admin_list_topics(admin);
             let names = kafka_admin_ListTopicsResult_names(result);
             let fired = Fired::default();
-            kafka_common_KafkaFuture_get_cb(names, Some(record_completion), &fired as *const Fired as *mut c_void);
+            kafka_common_KafkaFuture_get_cb(
+                names,
+                std::ptr::null(),
+                Some(record_completion),
+                &fired as *const Fired as *mut c_void,
+            );
             let blocking = names as usize;
             let (got_tx, got_rx) = std::sync::mpsc::channel();
             // A `get` and a `get_with_timeout`.
@@ -1327,8 +1464,10 @@ mod tests {
                         let future = blocking as *const kafka_common_KafkaFuture_t;
                         let mut err = std::ptr::null_mut();
                         let value = match timeout {
-                            None => kafka_common_KafkaFuture_get(future, &mut err),
-                            Some(timeout) => kafka_common_KafkaFuture_get_with_timeout(future, timeout, &mut err),
+                            None => kafka_common_KafkaFuture_get(future, std::ptr::null(), &mut err),
+                            Some(timeout) => {
+                                kafka_common_KafkaFuture_get_with_timeout(future, timeout, std::ptr::null(), &mut err)
+                            },
                         };
                         assert!(value.is_null());
                         let message = std::ffi::CStr::from_ptr(kafka_common_Error_message(err))
@@ -1367,7 +1506,7 @@ mod tests {
             assert_eq!(*fired.lock().unwrap(), [Some((1, 0, exited.to_string()))]);
 
             let started = std::time::Instant::now();
-            assert!(kafka_common_KafkaFuture_get(names, &mut err).is_null());
+            assert!(kafka_common_KafkaFuture_get(names, std::ptr::null(), &mut err).is_null());
             assert!(
                 started.elapsed() < Duration::from_secs(1),
                 "a get after the destroy waits for nothing"
@@ -1410,7 +1549,7 @@ mod tests {
             let result = kafka_admin_Admin_list_topics(admin);
             let close = Probe::default();
             let started = std::time::Instant::now();
-            kafka_admin_Admin_close_with_timeout_cb(admin, 1500, Some(on_opaque), close.as_opaque());
+            kafka_admin_Admin_close_with_timeout_cb(admin, 1500, std::ptr::null(), Some(on_opaque), close.as_opaque());
             kafka_admin_Admin_destroy(admin);
             let elapsed = started.elapsed();
             assert!(
@@ -1437,6 +1576,7 @@ mod tests {
             assert!(err.is_null());
             kafka_admin_Admin_close_cb(
                 kafka_admin_MockAdminClient__as_Admin(mock),
+                std::ptr::null(),
                 Some(complete_close),
                 fired.as_opaque(),
             );
@@ -1486,6 +1626,181 @@ mod tests {
             kafka_common_KafkaFuture_destroy(value);
             kafka_common_KafkaFuture_destroy(failed);
             kafka_common_KafkaFuture_destroy(pending);
+        }
+    }
+
+    /// A new admin client whose broker is unreachable, with a `listTopics`
+    /// still waiting, so a close waits out its grace period.
+    ///
+    /// # Safety
+    ///
+    /// Test code: the caller destroys the returned handles once.
+    unsafe fn admin_with_a_pending_call() -> (
+        *mut kafka_admin_Admin_t,
+        *mut crate::ffi::admin::list_topics_result::kafka_admin_ListTopicsResult_t,
+    ) {
+        // SAFETY: Test code: every handle is live until destroyed once; `err` is a valid slot.
+        unsafe {
+            let props = kafka_Map_new();
+            let (bootstrap, address) = (c"bootstrap.servers", c"127.0.0.1:1");
+            kafka_Map_put(props, bootstrap.as_ptr() as *mut c_void, address.as_ptr() as *mut c_void);
+            let mut err = std::ptr::null_mut();
+            let config = kafka_admin_AdminClientConfig_new(props, &mut err);
+            assert!(err.is_null());
+            kafka_Map_destroy(props);
+            let admin = kafka_admin_AdminClient_create(config, &mut err);
+            assert!(err.is_null());
+            kafka_admin_AdminClientConfig_destroy(config);
+            (admin, kafka_admin_Admin_list_topics(admin))
+        }
+    }
+
+    /// Cancels `token` after `ms` milliseconds, from another thread.
+    fn cancel_after(
+        token: *mut crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        ms: u64,
+    ) -> std::thread::JoinHandle<()> {
+        let token_ptr = SendPtr(token as *mut c_void);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            let token_ptr = token_ptr;
+            // SAFETY: Test code: the token outlives this thread, joined before it is destroyed.
+            unsafe { crate::ffi::cancellation_token::kafka_CancellationToken_cancel(token_ptr.get() as *const _) };
+        })
+    }
+
+    /// A cancelled close stops waiting, as Java's `KafkaAdminClient#close` stops at an
+    /// interrupt of its join and throws nothing: the blocking form and its `_err` twin return
+    /// at once without an error, the `_cb` twin queues `cb` at once, and the close finishes in
+    /// the background, which `_destroy` waits for.
+    #[test]
+    fn a_cancelled_close_stops_waiting_without_an_error() {
+        use crate::ffi::cancellation_token::{kafka_CancellationToken_destroy, kafka_CancellationToken_new};
+        const GRACE: Duration = Duration::from_millis(3000);
+        for form in ["plain", "err", "cb"] {
+            // SAFETY: Test code: every handle is live until destroyed once below; `err` is a
+            // valid slot; `close` outlives the destroy.
+            unsafe {
+                let (admin, result) = admin_with_a_pending_call();
+                let token = kafka_CancellationToken_new();
+                let canceller = cancel_after(token, 100);
+                let close = Probe::default();
+                let started = std::time::Instant::now();
+                match form {
+                    "plain" => kafka_admin_Admin_close_with_timeout(admin, GRACE.as_millis() as i64, token),
+                    "err" => {
+                        let mut err = std::ptr::null_mut();
+                        kafka_admin_Admin_close_with_timeout_err(admin, GRACE.as_millis() as i64, token, &mut err);
+                        assert!(err.is_null(), "Java's interrupted close throws nothing");
+                    },
+                    _ => {
+                        kafka_admin_Admin_close_with_timeout_cb(
+                            admin,
+                            GRACE.as_millis() as i64,
+                            token,
+                            Some(on_opaque),
+                            close.as_opaque(),
+                        );
+                        while close.fired().is_empty() && started.elapsed() < GRACE * 3 {
+                            kafka_admin_Admin__execute_callbacks(admin);
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        assert_eq!(close.fired(), ["<no error>"]);
+                    },
+                }
+                let stopped = started.elapsed();
+                canceller.join().unwrap();
+                assert!(stopped < GRACE / 2, "the wait stopped at the cancel ({form}): {stopped:?}");
+                let destroyed = std::time::Instant::now();
+                kafka_admin_Admin_destroy(admin);
+                assert!(
+                    started.elapsed() >= GRACE - Duration::from_millis(200),
+                    "the destroy waited for the close's grace period ({form}): {:?}",
+                    destroyed.elapsed()
+                );
+                if form == "cb" {
+                    assert_eq!(close.fired(), ["<no error>"], "exactly once");
+                }
+                kafka_CancellationToken_destroy(token);
+                kafka_admin_ListTopicsResult_destroy(result);
+            }
+        }
+    }
+
+    /// A close cancelled before it starts returns once it published its
+    /// hard-shutdown deadline, as Java's `KafkaAdminClient#close` publishes
+    /// `hardShutdownTimeMs` before its join: a call made right after is
+    /// refused, for the blocking close and its `_cb` twin alike.
+    #[test]
+    fn a_cancelled_close_returns_after_refusing_new_calls() {
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new, register,
+        };
+        const GRACE: Duration = Duration::from_millis(3000);
+        unsafe extern "C" fn ignore(_opaque: *mut c_void) {}
+        for blocking in [true, false] {
+            // SAFETY: Test code: every handle is live until destroyed once below.
+            unsafe {
+                let (admin, result) = admin_with_a_pending_call();
+                let client = client_ref(admin, "admin");
+                let token = kafka_CancellationToken_new();
+                let cancellation = register(token);
+                kafka_CancellationToken_cancel(token);
+                let close = |admin: Arc<dyn Admin>| async move { admin.close_with_timeout(GRACE).await };
+                if blocking {
+                    client.close_blocking(cancellation, close);
+                } else {
+                    client.run_cb("kafka_admin_Admin_close_cb", cancellation, ignore, std::ptr::null_mut(), close);
+                }
+                let refused = client.block_on(client.admin.list_topics().names().get());
+                assert_eq!(
+                    refused.expect_err("refused").message(),
+                    "Cannot accept new calls when AdminClient is closing.",
+                    "{blocking}"
+                );
+                kafka_admin_Admin_destroy(admin);
+                kafka_CancellationToken_destroy(token);
+                kafka_admin_ListTopicsResult_destroy(result);
+            }
+        }
+    }
+
+    /// A close given a token that is already cancelled: the `_err` twin of the
+    /// blocking form stores the `LocalIllegalStateError` (the blocking form, which
+    /// cannot report it, aborts in `confluent_kafka.h`), the `_cb` twin logs it
+    /// and still fires `cb` once, and the admin client stays open.
+    #[test]
+    fn a_close_with_an_already_cancelled_token_is_refused() {
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        use crate::ffi::error_predicates::kafka_common_Error_is_local_illegal_state_error;
+        // SAFETY: Test code: every handle is live until destroyed once below; `err` is a valid
+        // slot; `close` outlives the destroy.
+        unsafe {
+            let (admin, result) = admin_with_a_pending_call();
+            let token = kafka_CancellationToken_new();
+            kafka_CancellationToken_cancel(token);
+            let mut err = std::ptr::null_mut();
+            kafka_admin_Admin_close_err(admin, token, &mut err);
+            assert!(!err.is_null());
+            assert_eq!(kafka_common_Error_is_local_illegal_state_error(err), 1);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(kafka_common_Error_message(err)).to_str().unwrap(),
+                "cancellation_token is already cancelled: an operation cannot be registered on it"
+            );
+            kafka_common_Error_destroy(err);
+            let close = Probe::default();
+            kafka_admin_Admin_close_cb(admin, token, Some(on_opaque), close.as_opaque());
+            kafka_admin_Admin__execute_callbacks(admin);
+            assert_eq!(close.fired(), ["<no error>"]);
+            // Still open: a new call is accepted.
+            let again = kafka_admin_Admin_list_topics(admin);
+            kafka_admin_Admin_destroy(admin);
+            assert_eq!(close.fired(), ["<no error>"], "exactly once");
+            kafka_CancellationToken_destroy(token);
+            kafka_admin_ListTopicsResult_destroy(again);
+            kafka_admin_ListTopicsResult_destroy(result);
         }
     }
 }

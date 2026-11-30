@@ -919,6 +919,8 @@ impl<C: KafkaClient> Sender<C> {
         while self.running.load(Ordering::Acquire) {
             self.run_once_logging_errors().await;
         }
+        #[cfg(test)]
+        shutdown_hold::hold(self.log_context.prefix()).await;
 
         kafka_debug!(
             self.log_context,
@@ -3062,6 +3064,39 @@ struct RequestBatchInfo {
     /// when the batch is drained for the same reason: by the time the request is sent,
     /// such a batch is no longer in `in_flight_batches`.
     identity: Arc<ProduceRequestResult>,
+}
+
+/// A test hook standing for the waits a force close does not end, Java's too
+/// (`NetworkClientUtils#awaitReady`, the retry sleep of
+/// `Sender#maybeSendAndPollTransactionalRequest`): the sender of a producer
+/// whose log prefix contains a registered fragment sleeps for its time once its
+/// main loop ends, before it aborts what it holds.
+#[cfg(test)]
+pub(crate) mod shutdown_hold {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// The registered fragments and their times.
+    static HOLDS: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+    /// Holds the sender of every producer whose `client.id` is `client_id` for
+    /// `time` once its main loop ends.
+    pub(crate) fn register(client_id: &str, time: Duration) {
+        HOLDS.lock().unwrap().push((format!("clientId={client_id}]"), time));
+    }
+
+    /// Sleeps for the time registered for `prefix`, if any.
+    pub(crate) async fn hold(prefix: &str) {
+        let time = HOLDS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(fragment, _)| prefix.contains(fragment.as_str()))
+            .map(|(_, time)| *time);
+        if let Some(time) = time {
+            tokio::time::sleep(time).await;
+        }
+    }
 }
 
 #[cfg(test)]

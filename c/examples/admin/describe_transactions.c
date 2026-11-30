@@ -77,7 +77,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             kafka_admin_DescribeTransactionsResult_description(result, transactional_ids[i], &error);
         const kafka_admin_TransactionDescription_t *description = NULL;
         if (error == NULL) {
-            description = kafka_common_KafkaFuture_get(future, &error);
+            description = kafka_common_KafkaFuture_get(future, NULL, &error);
         }
         if (error == NULL) {
             print_description(transactional_ids[i], description);

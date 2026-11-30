@@ -49,7 +49,7 @@ static int by_id(const void *left, const void *right) {
 static int describe(const kafka_admin_DescribeClusterResult_t *result) {
     kafka_common_Error_t *error = NULL;
     kafka_common_KafkaFuture_t *future = kafka_admin_DescribeClusterResult_cluster_id(result);
-    const char *cluster_id = kafka_common_KafkaFuture_get(future, &error);
+    const char *cluster_id = kafka_common_KafkaFuture_get(future, NULL, &error);
     if (error != NULL) {
         kafka_common_KafkaFuture_destroy(future);
         return admin_error(error);
@@ -58,7 +58,7 @@ static int describe(const kafka_admin_DescribeClusterResult_t *result) {
     kafka_common_KafkaFuture_destroy(future);
 
     future = kafka_admin_DescribeClusterResult_controller(result);
-    const kafka_common_Node_t *controller = kafka_common_KafkaFuture_get(future, &error);
+    const kafka_common_Node_t *controller = kafka_common_KafkaFuture_get(future, NULL, &error);
     if (error != NULL) {
         kafka_common_KafkaFuture_destroy(future);
         return admin_error(error);
@@ -73,7 +73,7 @@ static int describe(const kafka_admin_DescribeClusterResult_t *result) {
     kafka_common_KafkaFuture_destroy(future);
 
     future = kafka_admin_DescribeClusterResult_nodes(result);
-    const kafka_List_t *nodes = kafka_common_KafkaFuture_get(future, &error);
+    const kafka_List_t *nodes = kafka_common_KafkaFuture_get(future, NULL, &error);
     if (error != NULL) {
         kafka_common_KafkaFuture_destroy(future);
         return admin_error(error);
@@ -94,7 +94,7 @@ static int describe(const kafka_admin_DescribeClusterResult_t *result) {
 
     /* Absent unless the operations were asked for. */
     future = kafka_admin_DescribeClusterResult_authorized_operations(result);
-    const kafka_List_t *operations = kafka_common_KafkaFuture_get(future, &error);
+    const kafka_List_t *operations = kafka_common_KafkaFuture_get(future, NULL, &error);
     if (error != NULL) {
         kafka_common_KafkaFuture_destroy(future);
         return admin_error(error);

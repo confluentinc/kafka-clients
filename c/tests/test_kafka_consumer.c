@@ -158,14 +158,16 @@ typedef struct {
     atomic_llong close_id;
 } late_close_deserializer_t;
 
-static void late_close_deserialize(void *self, const char *topic, kafka_Bytes_t data, int64_t callback_id) {
+static void late_close_deserialize(void *self, const char *topic, kafka_Bytes_t data, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     (void)topic;
     (void)data;
     late_close_deserializer_t *imp = self;
     kafka_common_serialization_Deserializer__set_callback_result(imp->handle, callback_id, NULL, NULL);
 }
 
-static void late_close_close(void *self, int64_t callback_id) {
+static void late_close_close(void *self, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     late_close_deserializer_t *imp = self;
     atomic_store(&imp->close_id, callback_id);
     atomic_fetch_add(&imp->close_calls, 1);
@@ -231,7 +233,7 @@ static void test_kafka_consumer_subscribe(void) {
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)"test-topic");
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, &err);
+    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, NULL, &err);
     TEST_ASSERT_NULL(err);
     kafka_List_destroy(topics);
 
@@ -253,12 +255,12 @@ static void test_kafka_consumer_wakeup_before_poll(void) {
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)"test-topic");
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, &err);
+    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, NULL, &err);
     TEST_ASSERT_NULL(err);
     kafka_List_destroy(topics);
 
     kafka_consumer_Consumer_wakeup(consumer);
-    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, 1000, &err);
+    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, 1000, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(records);
     TEST_ASSERT_TRUE(kafka_common_Error_is_wakeup_error(err));
@@ -280,13 +282,13 @@ static void test_kafka_consumer_wakeup_from_other_thread(void) {
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)"test-topic");
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, &err);
+    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, NULL, &err);
     TEST_ASSERT_NULL(err);
     kafka_List_destroy(topics);
 
     pthread_t thread;
     TEST_ASSERT_EQUAL_INT(0, pthread_create(&thread, NULL, wakeup_after_delay, consumer));
-    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, 10000, &err);
+    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, 10000, NULL, &err);
     pthread_join(thread, NULL);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(records);
@@ -319,18 +321,18 @@ static void test_kafka_consumer_poll_cb_interrupted_by_wakeup(void) {
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)"test-topic");
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, &err);
+    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, NULL, &err);
     TEST_ASSERT_NULL(err);
     kafka_List_destroy(topics);
 
     poll_completion_t completion;
     memset(&completion, 0, sizeof(completion));
     atomic_init(&completion.fired, 0);
-    kafka_consumer_Consumer_poll_cb(consumer, 10000, on_poll, &completion);
+    kafka_consumer_Consumer_poll_cb(consumer, 10000, NULL, on_poll, &completion);
 
     /* In flight: a blocking call is Java's ConcurrentModificationException. */
     sleep_ms(100);
-    kafka_consumer_Consumer_commit_sync(consumer, &err);
+    kafka_consumer_Consumer_commit_sync(consumer, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_concurrent_modification_error(err));
     TEST_ASSERT_EQUAL_STRING("KafkaConsumer is not safe for multi-threaded access.", kafka_common_Error_message(err));
@@ -377,14 +379,14 @@ static void test_kafka_consumer_destroy_wakes_a_waiting_poll_cb(void) {
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)"test-topic");
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, &err);
+    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, NULL, &err);
     TEST_ASSERT_NULL(err);
     kafka_List_destroy(topics);
 
     poll_completion_t completion;
     memset(&completion, 0, sizeof(completion));
     atomic_init(&completion.fired, 0);
-    kafka_consumer_Consumer_poll_cb(consumer, 60000, on_poll, &completion);
+    kafka_consumer_Consumer_poll_cb(consumer, 60000, NULL, on_poll, &completion);
     sleep_ms(100);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&completion.fired));
 
@@ -395,6 +397,65 @@ static void test_kafka_consumer_destroy_wakes_a_waiting_poll_cb(void) {
     TEST_ASSERT_NOT_NULL(completion.error);
     TEST_ASSERT_TRUE(kafka_common_Error_is_wakeup_error(completion.error));
     kafka_common_Error_destroy(completion.error);
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation token
+// ---------------------------------------------------------------------------
+
+// A new token is not cancelled until kafka_CancellationToken_cancel, and a
+// second cancel changes nothing.
+static void test_cancellation_token_cancel_and_is_cancelled(void) {
+    kafka_CancellationToken_t *token = kafka_CancellationToken_new();
+    TEST_ASSERT_NOT_NULL(token);
+    TEST_ASSERT_EQUAL_INT8(0, kafka_CancellationToken_is_cancelled(token));
+    kafka_CancellationToken_cancel(token);
+    TEST_ASSERT_EQUAL_INT8(1, kafka_CancellationToken_is_cancelled(token));
+    kafka_CancellationToken_cancel(token);
+    TEST_ASSERT_EQUAL_INT8(1, kafka_CancellationToken_is_cancelled(token));
+    kafka_CancellationToken_destroy(token);
+    kafka_CancellationToken_destroy(NULL);
+}
+
+static void *cancel_after_delay(void *arg) {
+    sleep_ms(200);
+    kafka_CancellationToken_cancel((const kafka_CancellationToken_t *)arg);
+    return NULL;
+}
+
+// Cancelling the token from another thread ends a blocking poll that would
+// wait 60s on the unreachable broker, with an interrupt error; a token already
+// cancelled is refused with an illegal-state error.
+static void test_kafka_consumer_poll_cancelled_from_other_thread(void) {
+    kafka_consumer_KafkaConsumer_t *kc = create_consumer();
+    kafka_consumer_Consumer_t *consumer = kafka_consumer_KafkaConsumer__as_Consumer(kc);
+    kafka_List_t *topics = kafka_List_new();
+    kafka_List_add(topics, (void *)"test-topic");
+    kafka_common_Error_t *err = NULL;
+    kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, NULL, &err);
+    TEST_ASSERT_NULL(err);
+    kafka_List_destroy(topics);
+
+    kafka_CancellationToken_t *token = kafka_CancellationToken_new();
+    pthread_t thread;
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&thread, NULL, cancel_after_delay, token));
+    long started = now_ms();
+    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, 60000, token, &err);
+    TEST_ASSERT_TRUE(now_ms() - started < 10000);
+    pthread_join(thread, NULL);
+    TEST_ASSERT_NULL(records);
+    TEST_ASSERT_NOT_NULL(err);
+    TEST_ASSERT_TRUE(kafka_common_Error_is_interrupt_error(err));
+    kafka_common_Error_destroy(err);
+    err = NULL;
+
+    records = kafka_consumer_Consumer_poll(consumer, 0, token, &err);
+    TEST_ASSERT_NULL(records);
+    TEST_ASSERT_NOT_NULL(err);
+    TEST_ASSERT_EQUAL_INT(kafka_common_Error_LOCAL_ILLEGAL_STATE, kafka_common_Error__enum(err));
+    kafka_common_Error_destroy(err);
+    kafka_CancellationToken_destroy(token);
+    kafka_consumer_KafkaConsumer_destroy(kc);
 }
 
 int main(void) {
@@ -410,5 +471,7 @@ int main(void) {
     RUN_TEST(test_kafka_consumer_poll_cb_interrupted_by_wakeup);
     RUN_TEST(test_kafka_consumer_destroy_without_close);
     RUN_TEST(test_kafka_consumer_destroy_wakes_a_waiting_poll_cb);
+    RUN_TEST(test_cancellation_token_cancel_and_is_cancelled);
+    RUN_TEST(test_kafka_consumer_poll_cancelled_from_other_thread);
     return UNITY_END();
 }

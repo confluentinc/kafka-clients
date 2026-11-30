@@ -261,7 +261,8 @@ struct sr_deserializer {
 
 namespace {
 
-void serialize_async(void *self, const char *topic, const void *data, int64_t callback_id) {
+void serialize_async(void *self, const char *topic, const void *data, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     auto *serializer = static_cast<sr_serializer *>(self);
     // A null value stays null, as Java's serializers recommend.
     if (data == nullptr) {
@@ -289,7 +290,8 @@ std::vector<uint8_t> payload(kafka_Bytes_t data) {
     return std::vector<uint8_t>(data.data, data.data + data.len);
 }
 
-void deserialize_async(void *self, const char *topic, kafka_Bytes_t data, int64_t callback_id) {
+void deserialize_async(void *self, const char *topic, kafka_Bytes_t data, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     auto *deserializer = static_cast<sr_deserializer *>(self);
     const std::string format = format_name(deserializer->format);
     auto context = value_context(topic, deserializer->format);

@@ -472,6 +472,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::internals::thread_interrupt;
     use crate::common::protocol::Errors;
     use crate::common::serialization::Deserializer;
     use crate::consumer::CloseOptions;
@@ -1186,5 +1187,188 @@ mod tests {
     fn consumer_handle_is_send_and_sync() {
         assert!(is_send!(ConsumerHandle));
         assert!(is_sync!(ConsumerHandle));
+    }
+
+    /// What [`InterruptingDeserializer`] does on each call.
+    #[derive(Clone)]
+    enum OnDeserialize {
+        /// Cancels the token on the first call and waits a little, as a C
+        /// deserializer that is running when its call is cancelled.
+        Cancel(tokio_util::sync::CancellationToken),
+        /// Reports an interrupt, as a C deserializer that saw the cancel.
+        ReportInterrupt,
+    }
+
+    /// A value deserializer standing for a C one, for the interrupt tests.
+    struct InterruptingDeserializer {
+        on_call: OnDeserialize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Deserializer<String> for InterruptingDeserializer {
+        async fn deserialize(&self, _topic: &str, data: &[u8]) -> Result<String, Error> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.on_call {
+                OnDeserialize::Cancel(token) => {
+                    if call == 0 {
+                        token.cancel();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(String::from_utf8_lossy(data).into_owned())
+                },
+                OnDeserialize::ReportInterrupt => Err(Error::Interrupt(crate::common::errors::InterruptError::new(
+                    "stopped for the cancel",
+                ))),
+            }
+        }
+    }
+
+    /// A consumer of [`tp0`] at offset 50 whose value deserializer does
+    /// `on_call`, against `broker`, which answers the next fetch with 5
+    /// records when `records` is set.
+    async fn interrupting_consumer(
+        broker: &FakeBroker,
+        on_call: OnDeserialize,
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> KafkaConsumer<String, String> {
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), broker.bootstrap()),
+            ("group.protocol".to_string(), "consumer".to_string()),
+            ("auto.offset.reset".to_string(), "earliest".to_string()),
+        ]);
+        let mut consumer = KafkaConsumer::new(
+            ConsumerConfig::new(&props).expect("config validates"),
+            StringDeserializer,
+            InterruptingDeserializer { on_call, calls: Arc::clone(calls) },
+        )
+        .expect("constructs against the fake broker");
+        consumer.assign(vec![tp0()]).await.expect("assign");
+        consumer.seek_with_offset(tp0(), 50).await.expect("seek");
+        consumer
+    }
+
+    /// Nothing after Java's `FetchBuffer#awaitWakeup` checks the interrupt:
+    /// a `poll` cancelled while it deserializes returns its records, and the
+    /// next one stops at its wait for fetched data.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_poll_interrupted_while_deserializing_returns_its_records() {
+        let broker = FakeBroker::start("fake-cluster", TOPIC).await;
+        broker.answer_fetch(FetchAnswer { log_first_offset: 1, log_last_offset: 99, offset: 50, count: 5 });
+        let token = tokio_util::sync::CancellationToken::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut consumer = interrupting_consumer(&broker, OnDeserialize::Cancel(token.clone()), &calls).await;
+        let records = thread_interrupt::scope(token.clone(), "interrupted", consumer.poll(Duration::from_secs(15)))
+            .await
+            .expect("the poll returns its records");
+        assert_eq!(5, records.count());
+        assert_eq!(5, calls.load(std::sync::atomic::Ordering::SeqCst), "every record deserialized");
+        assert!(token.is_cancelled());
+        assert_eq!(55, consumer.position(&tp0()).await.expect("position"));
+
+        let started = std::time::Instant::now();
+        let error = thread_interrupt::scope(token, "interrupted", consumer.poll(Duration::from_secs(15)))
+            .await
+            .expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "Interrupted waiting for results from fetching records");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        consumer
+            .close_with_options(CloseOptions::new_with_timeout(Duration::ZERO))
+            .await
+            .expect("close");
+    }
+
+    /// A deserializer that reports an interrupt fails the `poll` with a
+    /// `RecordDeserializationError` whose cause is the interrupt, the
+    /// position left on that record, as `CompletedFetch#parseRecord` wraps
+    /// any `RuntimeException`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deserializer_reporting_an_interrupt_fails_the_poll_on_its_record() {
+        let broker = FakeBroker::start("fake-cluster", TOPIC).await;
+        broker.answer_fetch(FetchAnswer { log_first_offset: 1, log_last_offset: 99, offset: 50, count: 5 });
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut consumer = interrupting_consumer(&broker, OnDeserialize::ReportInterrupt, &calls).await;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let error = loop {
+            assert!(tokio::time::Instant::now() < deadline, "no record was fetched");
+            match consumer.poll(Duration::from_millis(100)).await {
+                Ok(records) => assert!(records.is_empty()),
+                Err(error) => break error,
+            }
+        };
+        let Error::RecordDeserialization(error) = &error else {
+            panic!("a RecordDeserializationError: {error:?}");
+        };
+        let source = error.source().expect("the deserializer's error");
+        assert!(source.is_interrupt_error(), "{source:?}");
+        assert_eq!(source.message(), "stopped for the cancel");
+        assert_eq!(50, error.offset());
+        assert_eq!(50, consumer.position(&tp0()).await.expect("position"), "left on that record");
+        consumer
+            .close_with_options(CloseOptions::new_with_timeout(Duration::ZERO))
+            .await
+            .expect("close");
+    }
+
+    /// Java's `ConsumerUtils#getResult` is an interrupt point: a `commitSync` waiting for an
+    /// unanswered OffsetCommit stops with an `InterruptError`; a `close` records it at its first
+    /// such wait (the pending asynchronous commit's), goes on, its later waits stopping at once
+    /// (the interrupt status stays set) until `ConsumerNetworkThread#closeInternal`'s join, which
+    /// stops waiting and clears it, and throws it unwrapped (`AsyncKafkaConsumer#close`). So it
+    /// returns at the interrupt, not at its timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupt_stops_a_wait_on_the_background_task_and_a_close_records_it() {
+        /// Runs `op` with an interrupt cancelled 100 ms in, and how long it took.
+        async fn interrupted<F: std::future::Future>(op: F) -> (F::Output, Duration) {
+            let token = tokio_util::sync::CancellationToken::new();
+            let cancel = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.cancel();
+            });
+            let started = std::time::Instant::now();
+            let output = thread_interrupt::scope(token, "interrupted", op).await;
+            (output, started.elapsed())
+        }
+
+        let broker = FakeBroker::start("fake-cluster", TOPIC).await;
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), broker.bootstrap()),
+            ("group.protocol".to_string(), "consumer".to_string()),
+            ("group.id".to_string(), "interrupted-group".to_string()),
+            ("enable.auto.commit".to_string(), "false".to_string()),
+        ]);
+        let mut consumer = KafkaConsumer::new(
+            ConsumerConfig::new(&props).expect("config validates"),
+            StringDeserializer,
+            StringDeserializer,
+        )
+        .expect("constructs against the fake broker");
+        consumer.assign(vec![tp0()]).await.expect("assign");
+        let offsets = HashMap::from([(tp0(), OffsetAndMetadata::new(50).expect("valid offset"))]);
+
+        // The fake broker never answers an OffsetCommit.
+        let (committed, took) = interrupted(consumer.commit_sync_with_offsets(offsets.clone())).await;
+        let error = committed.expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "interrupted");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+
+        let callback = crate::consumer::offset_commit_callback::new(|_, _| Ok(()));
+        consumer
+            .commit_async_with_offsets_callback(offsets, Arc::new(callback))
+            .await
+            .expect("submitted");
+        let (closed, took) =
+            interrupted(consumer.close_with_options(CloseOptions::new_with_timeout(Duration::from_secs(10)))).await;
+        let error = closed.expect_err("the recorded interrupt");
+        assert!(error.is_interrupt_error(), "unwrapped, as Java's close throws it: {error:?}");
+        assert_eq!(error.message(), "interrupted");
+        assert!(
+            took < Duration::from_secs(3),
+            "returned at the interrupt, not the timeout: {took:?}"
+        );
+        let error = consumer.current_lag(&tp0()).await.expect_err("closed");
+        assert_eq!("This consumer has already been closed.", error.message());
     }
 }

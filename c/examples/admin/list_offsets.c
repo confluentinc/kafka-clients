@@ -145,7 +145,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             status = admin_error(error);
             break;
         }
-        const kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_t *info = kafka_common_KafkaFuture_get(future, &error);
+        const kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_t *info = kafka_common_KafkaFuture_get(future, NULL, &error);
         if (error == NULL) {
             int32_t epoch = kafka_admin_ListOffsetsResult_ListOffsetsResultInfo_leader_epoch(info);
             char epoch_text[16] = "none";

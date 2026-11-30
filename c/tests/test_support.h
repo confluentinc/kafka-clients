@@ -231,7 +231,7 @@ static inline int64_t consumer_current_lag(kafka_consumer_Consumer_t *consumer,
                                            const kafka_common_TopicPartition_t *tp) {
     kafka_common_Error_t *err = NULL;
     int64_t out = 0;
-    int8_t present = kafka_consumer_Consumer_current_lag(consumer, tp, &out, &err);
+    int8_t present = kafka_consumer_Consumer_current_lag(consumer, tp, &out, NULL, &err);
     assert_ok(err, "current_lag");
     TEST_ASSERT_EQUAL_INT8(1, present);
     return out;

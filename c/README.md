@@ -32,6 +32,60 @@ the multilanguage tests.
   `<Client>__set_callbacks_notify` installs a hook fired once each time the
   queue goes from empty to non-empty, which may only schedule a pump, never
   run callbacks. `_destroy` runs whatever is still pending, exactly once.
+- **Cancellation:** both forms of a blocking operation take a
+  `const kafka_CancellationToken_t *cancellation_token`, before `out_err` in
+  the blocking function and before the `*_cb_t` in the `*_cb` variant; pass
+  NULL for none. Create one with `kafka_CancellationToken_new`, call
+  `kafka_CancellationToken_cancel` from any thread to interrupt the calls
+  registered on it, as Java's `Thread.interrupt()` does, check it with
+  `kafka_CancellationToken_is_cancelled` and free it with
+  `kafka_CancellationToken_destroy` once no call uses it. A call stops only at
+  the points where the Java client throws `InterruptException` (a wait on the
+  consumer's background thread or on fetched data, on metadata, on buffer
+  memory, on a transactional result, `flush`, `KafkaFuture` get): it returns,
+  or its completion fires once, with an error for which
+  `kafka_common_Error_is_interrupt_error` answers 1. What Java does before that
+  point still happens, and a result that is ready wins where Java's wait
+  returns it first (an admin `KafkaFuture` get), the interrupt where Java
+  checks it first (flush, a transactional result, a send's `KafkaFuture`
+  get). A serializer,
+  deserializer, listener or callback that is running is never interrupted:
+  what you handed it stays yours to keep valid until it reports, so a `send`
+  goes on through its serializers and a `poll` that is deserializing returns
+  its records. As Java's interrupt status stays set, a consumer's or
+  producer's close goes on after that point, its later points stopping at
+  once, and reports the interrupt unless an earlier error came first (a
+  cancel after its last point leaves its outcome). As Java's, an interrupted
+  `KafkaProducer` `flush`, `close`, `commit_transaction` or
+  `abort_transaction`, or a get of a send's future, returns at once, waiting
+  neither for the I/O task nor for the delivery callbacks that have not
+  reported yet; an interrupted commit or abort leaves its result for a retry
+  of the same call. A blocking call that runs the queued callbacks on its
+  thread starts none after the cancel and returns once the running one
+  returned. Those
+  callbacks still fire exactly once, later: keep pumping
+  `kafka_producer_Producer__execute_callbacks` to receive them, and keep each
+  callback's `self_` alive until it fired; a second, ordinary `close` joins
+  the I/O task. A `MockProducer` has no interrupt point there;
+  the admin
+  client's closes stop waiting and return without an error, the close
+  finishing in the background (`kafka_admin_Admin_destroy` waits for it). A
+  token already cancelled is refused with a
+  `kafka_common_Error_LOCAL_ILLEGAL_STATE` error (the admin closes, which
+  cannot report it, abort the process). The interface methods you implement
+  receive, before `callback_id`, the token of the call that runs them, NULL
+  when it has none (always NULL for a `Callback`, which runs once its `send`
+  returned, for `configure`, and through an invoker), valid until they report.
+  One that sees the cancel stops itself by reporting
+  `kafka_common_Error_interrupt(message)`, as a Java listener throws
+  `InterruptException`, and the call fails with its first error. To learn of
+  the cancel, register a hook with
+  `kafka_CancellationToken_on_cancel(token, fn, opaque)`: `cancel` runs
+  `fn(opaque)` once, on its own thread, in registration order (at once if the
+  token is already cancelled). Remove it with
+  `kafka_CancellationToken_remove_on_cancel(token, id)` before freeing
+  `opaque`; it waits if `cancel` is running the hook. A hook may only signal,
+  never block nor call into a client.
 
 ## Status
 

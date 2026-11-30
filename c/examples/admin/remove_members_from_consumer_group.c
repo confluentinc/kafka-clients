@@ -61,7 +61,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             kafka_admin_Admin_remove_members_from_consumer_group_with_options(admin, group, options);
         if (kafka_List_size(members) == 0) {
             kafka_common_KafkaFuture_t *future = kafka_admin_RemoveMembersFromConsumerGroupResult_all(result);
-            kafka_common_KafkaFuture_get(future, &error);
+            kafka_common_KafkaFuture_get(future, NULL, &error);
             if (error != NULL) {
                 admin_fail(error, "Failed to remove all members from group %s", group);
                 kafka_common_Error_destroy(error);
@@ -77,7 +77,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             kafka_common_KafkaFuture_t *future =
                 kafka_admin_RemoveMembersFromConsumerGroupResult_member_result(result, member, &error);
             if (error == NULL) {
-                kafka_common_KafkaFuture_get(future, &error);
+                kafka_common_KafkaFuture_get(future, NULL, &error);
             }
             if (error != NULL) {
                 admin_fail(error, "Failed to remove member %s from group %s", instance_id, group);

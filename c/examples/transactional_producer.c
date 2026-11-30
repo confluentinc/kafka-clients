@@ -85,7 +85,7 @@ static void print_error(const char *prefix, const kafka_common_Error_t *error) {
 /* Returns the error that ended the transaction, or NULL once it is committed. */
 static kafka_common_Error_t *produce_in_transaction(const kafka_producer_Producer_t *producer) {
     kafka_common_Error_t *error = NULL;
-    kafka_producer_Producer_begin_transaction(producer, &error);
+    kafka_producer_Producer_begin_transaction(producer, NULL, &error);
     if (error != NULL) {
         return error;
     }
@@ -100,7 +100,7 @@ static kafka_common_Error_t *produce_in_transaction(const kafka_producer_Produce
         printf("Producing record: key=%s, value=%s\n", key, value);
         kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_with_key(TOPIC_NAME, key, value);
         /* The future is not waited on: `commit_transaction` fails if any send failed. */
-        kafka_common_KafkaFuture_t *future = kafka_producer_Producer_send(producer, record, &error);
+        kafka_common_KafkaFuture_t *future = kafka_producer_Producer_send(producer, record, NULL, &error);
         kafka_producer_ProducerRecord_destroy(record);
         if (error != NULL) {
             return error;
@@ -109,13 +109,13 @@ static kafka_common_Error_t *produce_in_transaction(const kafka_producer_Produce
     }
     printf("Sent %d records, committing the transaction.\n", NUM_RECORDS);
 
-    kafka_producer_Producer_commit_transaction(producer, &error);
+    kafka_producer_Producer_commit_transaction(producer, NULL, &error);
     return error;
 }
 
 static kafka_common_Error_t *produce_transactionally(const kafka_producer_Producer_t *producer) {
     kafka_common_Error_t *error = NULL;
-    kafka_producer_Producer_init_transactions(producer, &error);
+    kafka_producer_Producer_init_transactions(producer, NULL, &error);
     if (error != NULL) {
         return error;
     }
@@ -126,7 +126,7 @@ static kafka_common_Error_t *produce_transactionally(const kafka_producer_Produc
     if (error != NULL && kafka_common_Error_is_transaction_abortable_error(error)) {
         print_error("Aborting transaction", error);
         kafka_common_Error_t *abort_error = NULL;
-        kafka_producer_Producer_abort_transaction(producer, &abort_error);
+        kafka_producer_Producer_abort_transaction(producer, NULL, &abort_error);
         if (abort_error != NULL) {
             kafka_common_Error_destroy(error);
             error = abort_error;
@@ -164,7 +164,7 @@ int main(void) {
         error = produce_transactionally(view);
         /* The first error is the one reported; closing still runs. */
         kafka_common_Error_t *close_error = NULL;
-        kafka_producer_Producer_close(view, &close_error);
+        kafka_producer_Producer_close(view, NULL, &close_error);
         if (error == NULL) {
             error = close_error;
         } else {

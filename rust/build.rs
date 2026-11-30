@@ -180,6 +180,11 @@ mod doxygen {
     /// `.claude/rules/documentation.md` §1 leaves out of the Rust docs.
     pub(super) const OUT_ERR_DOC: &str = "Receives an owned error on failure; see the header preamble.";
 
+    /// The fixed `@param` of a blocking function's or `_cb` twin's
+    /// `cancellation_token`.
+    const CANCELLATION_TOKEN_DOC: &str =
+        "NULL, or a token whose cancellation interrupts the call as the header preamble describes.";
+
     /// The `@param` entry of an interface constructor's `void *self_`, whose
     /// meaning CLAUDE.md §4 fixes for every interface.
     const INTERFACE_SELF_DOC: &str = "The caller's object, passed as the first argument of every function pointer; the caller keeps it alive until the registration is released.";
@@ -311,8 +316,8 @@ mod doxygen {
             .collect()
     }
 
-    /// The `@param` entries of `self_`, a handle to an exported `*_t`, and of
-    /// `out_err`, when the doc leaves them out.
+    /// The `@param` entries of `self_`, a handle to an exported `*_t`, of
+    /// `cancellation_token` and of `out_err`, when the doc leaves them out.
     fn add_fixed_params(function: &mut Function, links: &BTreeMap<String, String>) {
         let doc = &mut function.documentation.doc_comment;
         for arg in &function.args {
@@ -325,6 +330,9 @@ mod doxygen {
                     }
                 },
                 Some("out_err") => c_doc::add_param(doc, "out_err", OUT_ERR_DOC, false),
+                Some("cancellation_token") => {
+                    c_doc::add_param(doc, "cancellation_token", CANCELLATION_TOKEN_DOC, false)
+                },
                 // cbindgen appends `_` to a parameter named after a C or C++
                 // keyword (`template`), which the Rust doc names as written.
                 Some(name) if name.strip_suffix('_').is_some_and(|rust| is_renamed(rust, &function.args)) => {
@@ -415,6 +423,70 @@ mod bindings_header {
  * on it can keep failing, because a poisoned lock is never cleared; its
  * `_destroy_err` still frees it and runs its pending callbacks, each exactly
  * once.
+ *
+ * A blocking function f that has a `_cb` twin, and the twin, take a
+ * const kafka_CancellationToken_t *cancellation_token: f before out_err (last
+ * when it has none), f_cb before cb. NULL means no cancellation. The token,
+ * made with kafka_CancellationToken_new and freed with
+ * kafka_CancellationToken_destroy, is thread-safe:
+ * kafka_CancellationToken_cancel may run on any thread while a call waits on
+ * it. Cancelling it acts as Java's Thread.interrupt(): a call stops at the
+ * first point where the Java client throws InterruptException (a wait on the
+ * consumer's background thread or on fetched data, on metadata, on buffer
+ * memory, on a transactional result, flush, KafkaFuture get): f returns a
+ * kafka_common_Error_is_interrupt_error error, and f_cb queues its
+ * completion, exactly once, with it. What Java does before that point still
+ * happens, what it does after it does not, and the request goes on in the
+ * background as in Java. A result that is ready wins where Java's wait
+ * returns it first (an admin KafkaFuture get, a consumer call's result,
+ * metadata, a join); where Java checks the interrupt first (a consumer call
+ * submitting its request, a transactional result, flush, buffer memory, a
+ * send's KafkaFuture get) the interrupt wins. Nothing else is interrupted: a serializer, deserializer, listener
+ * or callback that is running finishes and reports, its arguments valid
+ * until then, so a send goes on through its serializers and a poll that is
+ * deserializing returns its records. As Java's interrupt status stays set, a consumer's or
+ * producer's close goes on after the interrupt, its later points stopping at
+ * once, and reports it unless an earlier error of the close came first; a
+ * cancel after its last point leaves its outcome. As Java's, an interrupted
+ * KafkaProducer flush, close, commit or abort, or a get of a send's future,
+ * returns at once: it waits neither for the I/O task nor for the delivery
+ * callbacks that have not reported yet (an interrupted commit or abort
+ * leaves its result for a retry of the same call). A blocking call running
+ * the queued callbacks on its thread starts none after the cancel and
+ * returns once the running one returned. Those
+ * callbacks still fire exactly once, later: keep calling
+ * kafka_producer_Producer__execute_callbacks to receive them, keep each
+ * callback's self_ alive until it fired, and report each through
+ * kafka_producer_Producer__set_callback_result as usual. A second, ordinary
+ * close joins the I/O task. A MockProducer has no interrupt point there.
+ * kafka_admin_Admin_close and kafka_admin_Admin_close_with_timeout, and
+ * their _err twins, stop waiting and return without an error, as Java's
+ * admin close does, while the close finishes in the background
+ * (kafka_admin_Admin_destroy waits for it); their _cb twins queue
+ * cb(opaque), which carries no error, at once.
+ * Passing a token that is already cancelled is a mistake, reported as a
+ * kafka_common_Error_LOCAL_ILLEGAL_STATE error like a caught panic, by the two
+ * admin closes' _err twins too; their _cb twins log it and still queue
+ * cb(opaque).
+ * f borrows the token for the call, f_cb until its completion is queued.
+ * The invokers of an interface a caller implements take no token: the
+ * caller's own method decides how long they wait. The methods a caller
+ * implements (a rebalance listener's, an OffsetCommitCallback's, a
+ * serializer's, a deserializer's, a Callback's) receive, before callback_id,
+ * the token of the client call that runs them, NULL when it has none, valid
+ * until they report; a Callback, which runs once the send that triggered it
+ * returned, configure, and a method run through its invoker receive NULL.
+ * Such a method that sees the cancel stops itself by reporting
+ * kafka_common_Error_interrupt(message), as a Java listener throws
+ * InterruptException: the call then fails with its first error.
+ * kafka_CancellationToken_on_cancel registers a hook, fn(opaque), that
+ * kafka_CancellationToken_cancel runs once, on its own thread, in
+ * registration order, after marking the token cancelled (at once, on the
+ * registering thread, on a token already cancelled); it returns an id for
+ * kafka_CancellationToken_remove_on_cancel, which waits for the hook when
+ * cancel is running it on another thread. A hook may only signal: it must
+ * not block nor call into a client. A method that received the token learns
+ * of the cancel through one, and reports from where it runs.
  *
  * Include either this header or confluent_kafka.h, never both: they declare
  * the same types. C programs use confluent_kafka.h, whose infallible functions

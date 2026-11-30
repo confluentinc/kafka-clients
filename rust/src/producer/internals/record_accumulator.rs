@@ -2613,8 +2613,15 @@ impl RecordAccumulator {
     /// calls `awaitAllDependents()` on each one. We replicate the same blocking
     /// behavior here: obtain a snapshot of incomplete results, then `.await` each
     /// one (including its dependents from batch splitting).
+    ///
+    /// # Errors
+    ///
+    /// An `InterruptError` describing the interrupt when the call is
+    /// interrupted (`thread_interrupt`): each wait is Java's
+    /// `ProduceRequestResult#awaitAllDependents`, whose `CountDownLatch#await`
+    /// throws `InterruptedException`, checked before the count.
     #[doc(alias = "org.apache.kafka.clients.producer.internals.RecordAccumulator#awaitFlushCompletion")]
-    pub async fn await_flush_completion(&self) {
+    pub async fn await_flush_completion(&self) -> Result<(), Error> {
         // Java's `finally { this.flushesInProgress.decrementAndGet(); }` in
         // `org.apache.kafka.clients.producer.internals.RecordAccumulator#awaitFlushCompletion`, which covers the
         // `InterruptedException` the method declares. In Rust the uncovered exit is
@@ -2637,8 +2644,13 @@ impl RecordAccumulator {
         // ProducerBatch(s) so that the sender can complete and remove them.
         let results = self.incomplete.request_results();
         for result in results {
-            result.await_all_dependents().await;
+            crate::common::internals::thread_interrupt::interruptible_checked_first(
+                result.await_all_dependents(),
+                crate::common::internals::thread_interrupt::cause_message,
+            )
+            .await?;
         }
+        Ok(())
     }
 
     /// Abort any batches which have not been drained.
@@ -3860,7 +3872,7 @@ mod tests {
         }
 
         // should be complete with no unsent records.
-        accum.await_flush_completion().await;
+        accum.await_flush_completion().await.expect("not interrupted");
         assert!(!accum.has_undrained());
         assert!(!accum.flush_in_progress());
     }
@@ -4913,7 +4925,7 @@ mod tests {
             }
         }
 
-        accum.await_flush_completion().await;
+        accum.await_flush_completion().await.expect("not interrupted");
         assert!(!accum.flush_in_progress(), "flushInProgress count should be decremented");
     }
 
@@ -6313,6 +6325,34 @@ mod tests {
             !accum.flush_in_progress(),
             "the drop path must run the finally's decrement, or linger.ms batching is disabled forever"
         );
+    }
+
+    /// `ProduceRequestResult#awaitAllDependents`'s `CountDownLatch#await`
+    /// checks the interrupt before the count: a flush interrupted before it
+    /// waits fails even when every result it waits for is already done.
+    #[tokio::test]
+    async fn an_interrupt_wins_over_a_flush_result_already_done() {
+        let accum = create_test_accumulator(1024, 10 * 1024, Compression::none().build(), 1_000);
+        let metadata = make_metadata_snapshot(&[node1()], TOPIC, &[(0, Some(node1().id()))]);
+        let now = 0i64;
+        append_one(&accum, metadata.cluster(), now).await;
+        accum.begin_flush();
+        let result = accum.ready(&metadata, now);
+        let mut drained = accum.drain(&metadata, &result.ready_nodes, i32::MAX, now).expect("drain");
+        // Done, but still among the incomplete batches the flush snapshots.
+        for batch in drained.values_mut().flat_map(|batches| batches.iter_mut()) {
+            batch.complete(0, 100);
+        }
+        assert!(!accum.incomplete.request_results().is_empty());
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let error =
+            crate::common::internals::thread_interrupt::scope(token, "interrupted", accum.await_flush_completion())
+                .await
+                .expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "interrupted");
+        assert!(!accum.flush_in_progress(), "the finally's decrement runs on the interrupt");
     }
 
     /// `append` must hand the user callback back on every failure path so the

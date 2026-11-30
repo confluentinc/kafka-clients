@@ -249,7 +249,8 @@ static void async_serializer_report(async_upper_serializer_t *imp, int64_t id, c
     memset(buffer, 'x', sizeof(buffer));
 }
 
-static void async_upper_serialize(void *self, const char *topic, const void *data, int64_t callback_id) {
+static void async_upper_serialize(void *self, const char *topic, const void *data, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     async_upper_serializer_t *imp = self;
     imp->serialize_calls++;
     if (imp->inline_report) {
@@ -264,15 +265,16 @@ static void async_upper_serialize(void *self, const char *topic, const void *dat
 
 static void async_upper_serialize_with_headers(void *self, const char *topic,
                                                kafka_common_header_internals_RecordHeaders_t *headers,
-                                               const void *data, int64_t callback_id) {
+                                               const void *data, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
     async_upper_serializer_t *imp = self;
     imp->with_headers_calls++;
     TEST_ASSERT_NOT_NULL(headers);
-    async_upper_serialize(self, topic, data, callback_id);
+    async_upper_serialize(self, topic, data, cancellation_token, callback_id);
 }
 
 static void async_upper_serializer_configure(void *self, const kafka_Map_t *configs, int8_t is_key,
-                                             int64_t callback_id) {
+                                             const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     async_upper_serializer_t *imp = self;
     imp->configured_entries = kafka_Map_size(configs);
     imp->configured_is_key = is_key;
@@ -280,7 +282,8 @@ static void async_upper_serializer_configure(void *self, const kafka_Map_t *conf
         imp->handle, callback_id, NULL, imp->fail_lifecycle ? kafka_common_Error_serialization("configure failed") : NULL);
 }
 
-static void async_upper_serializer_close(void *self, int64_t callback_id) {
+static void async_upper_serializer_close(void *self, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     async_upper_serializer_t *imp = self;
     imp->close_calls++;
     kafka_common_serialization_Serializer__set_callback_result(
@@ -491,7 +494,8 @@ static void async_deserializer_report(async_upper_deserializer_t *imp, int64_t i
     kafka_common_serialization_Deserializer__set_callback_result(imp->handle, id, text, NULL);
 }
 
-static void async_upper_deserialize(void *self, const char *topic, kafka_Bytes_t data, int64_t callback_id) {
+static void async_upper_deserialize(void *self, const char *topic, kafka_Bytes_t data, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     async_upper_deserializer_t *imp = self;
     imp->deserialize_calls++;
     if (imp->inline_report) {
@@ -506,7 +510,7 @@ static void async_upper_deserialize(void *self, const char *topic, kafka_Bytes_t
 
 static void async_upper_deserialize_with_headers(void *self, const char *topic,
                                                  kafka_common_header_internals_RecordHeaders_t *headers,
-                                                 kafka_Bytes_t data, int64_t callback_id) {
+                                                 kafka_Bytes_t data, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
     async_upper_deserializer_t *imp = self;
     imp->with_headers_calls++;
     TEST_ASSERT_NOT_NULL(headers);
@@ -515,10 +519,11 @@ static void async_upper_deserialize_with_headers(void *self, const char *topic,
     kafka_common_header_Headers_add_with_key_value(kafka_common_header_internals_RecordHeaders__as_Headers(headers),
                                                    "seen", bytes_of("v"), &error);
     TEST_ASSERT_NULL(error);
-    async_upper_deserialize(self, topic, data, callback_id);
+    async_upper_deserialize(self, topic, data, cancellation_token, callback_id);
 }
 
-static void async_upper_configure(void *self, const kafka_Map_t *configs, int8_t is_key, int64_t callback_id) {
+static void async_upper_configure(void *self, const kafka_Map_t *configs, int8_t is_key, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     async_upper_deserializer_t *imp = self;
     imp->configured_entries = kafka_Map_size(configs);
     imp->configured_is_key = is_key;
@@ -526,7 +531,8 @@ static void async_upper_configure(void *self, const kafka_Map_t *configs, int8_t
         imp->handle, callback_id, NULL, imp->fail_lifecycle ? kafka_common_Error_serialization("configure failed") : NULL);
 }
 
-static void async_upper_close(void *self, int64_t callback_id) {
+static void async_upper_close(void *self, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     async_upper_deserializer_t *imp = self;
     imp->close_calls++;
     kafka_common_serialization_Deserializer__set_callback_result(

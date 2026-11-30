@@ -78,7 +78,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         kafka_common_KafkaFuture_t *future = kafka_admin_DescribeProducersResult_partition_result(result, partition, &error);
         const kafka_admin_DescribeProducersResult_PartitionProducerState_t *state = NULL;
         if (error == NULL) {
-            state = kafka_common_KafkaFuture_get(future, &error);
+            state = kafka_common_KafkaFuture_get(future, NULL, &error);
         }
         if (error == NULL) {
             print_state(name, state);

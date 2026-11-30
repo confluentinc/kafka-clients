@@ -98,7 +98,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         const kafka_common_TopicPartitionReplica_t *replica = kafka_List_get(replicas, i);
         const char *name = admin_owned(kafka_common_TopicPartitionReplica_to_string(replica));
         kafka_common_Error_t *error = NULL;
-        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)replica), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)replica), NULL, &error);
         if (error != NULL) {
             admin_fail(error, "Failed to move replica %s to %s", name, log_dirs[i]);
             kafka_common_Error_destroy(error);

@@ -119,7 +119,7 @@ static kafka_common_Error_t *consume_loop(kafka_consumer_Consumer_t *consumer) {
     for (;;) {
         /* The value deserializer decodes every record inside `poll`. */
         kafka_common_Error_t *error = NULL;
-        kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, 30000, &error);
+        kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, 30000, NULL, &error);
         if (error != NULL) {
             if (kafka_common_Error_is_retriable_error(error)) {
                 char *text = kafka_common_Error_to_string(error);
@@ -164,7 +164,7 @@ static kafka_common_Error_t *consume_loop(kafka_consumer_Consumer_t *consumer) {
         }
         kafka_List_destroy(list);
         kafka_consumer_ConsumerRecords_destroy(records);
-        kafka_consumer_Consumer_commit_sync(consumer, &error);
+        kafka_consumer_Consumer_commit_sync(consumer, NULL, &error);
         if (error != NULL) {
             return error;
         }
@@ -200,7 +200,7 @@ int main(void) {
         kafka_consumer_Consumer_t *consumer = kafka_consumer_KafkaConsumer__as_Consumer(kafka_consumer);
         kafka_List_t *topics = kafka_List_new();
         kafka_List_add(topics, TOPIC_NAME);
-        kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, &error);
+        kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, NULL, &error);
         kafka_List_destroy(topics);
         if (error == NULL) {
             printf("Subscribed to topic: %s\n", TOPIC_NAME);
@@ -216,7 +216,7 @@ int main(void) {
             error = consume_loop(consumer);
             /* The first error is the one reported; closing still runs. */
             kafka_common_Error_t *close_error = NULL;
-            kafka_consumer_Consumer_close(consumer, &close_error);
+            kafka_consumer_Consumer_close(consumer, NULL, &close_error);
             if (error == NULL) {
                 error = close_error;
             } else {

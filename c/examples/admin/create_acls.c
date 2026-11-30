@@ -157,7 +157,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         kafka_common_acl_AclBinding_t *binding = kafka_List_get(bindings, i);
         char *text = binding_text(binding);
         kafka_common_Error_t *error = NULL;
-        kafka_common_KafkaFuture_get(kafka_Map_get(values, binding), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(values, binding), NULL, &error);
         if (error == NULL) {
             printf("Created ACL %s\n", text);
         } else {

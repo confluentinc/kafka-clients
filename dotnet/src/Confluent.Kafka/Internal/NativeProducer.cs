@@ -287,7 +287,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         AsyncCompletion<IntPtr> done = new AsyncCompletion<IntPtr>(FreeError);
         Submit(
             new Action<IntPtr>(done.Complete),
-            opaque => NativeMethods.ProducerFlushCb(_handle, s_voidCompletion, opaque));
+            opaque => NativeMethods.ProducerFlushCb(_handle, IntPtr.Zero, s_voidCompletion, opaque));
         return AwaitVoid(done, timeout, format, "flush", cancellationToken);
     }
 
@@ -317,7 +317,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             IntPtr topicPointer = topicPin.Pointer;
             Submit(
                 new Action<IntPtr, IntPtr>((value, error) => done.Complete((value, error))),
-                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, s_listCompletion, opaque));
+                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, IntPtr.Zero, s_listCompletion, opaque));
         }
 
         return AwaitPartitions(done, timeout, format, topic, cancellationToken);
@@ -430,7 +430,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         IntPtr error = WaitQueued(
             done,
             new Action<IntPtr>(done.Complete),
-            opaque => NativeMethods.ProducerFlushCb(_handle, s_voidCompletion, opaque),
+            opaque => NativeMethods.ProducerFlushCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
             "flush",
             waitsForReports: true);
         KafkaException.ThrowIfFfiFailed(ref error);
@@ -458,7 +458,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             payload = WaitQueued(
                 done,
                 new Action<IntPtr, IntPtr>((value, error) => done.Complete((value, error))),
-                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, s_listCompletion, opaque),
+                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, IntPtr.Zero, s_listCompletion, opaque),
                 MetadataOf(topic));
         }
 
@@ -968,7 +968,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         EnterUse();
         try
         {
-            NativeMethods.ProducerFlush(_handle, ref outErr);
+            NativeMethods.ProducerFlush(_handle, IntPtr.Zero, ref outErr);
         }
         finally
         {
@@ -1027,7 +1027,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         try
         {
             using Utf8Marshal.PinnedUtf8String topicPin = Utf8Marshal.Pin(topic);
-            list = NativeMethods.ProducerPartitionsFor(_handle, topicPin.Pointer, ref outErr);
+            list = NativeMethods.ProducerPartitionsFor(_handle, topicPin.Pointer, IntPtr.Zero, ref outErr);
         }
         finally
         {
@@ -1131,11 +1131,11 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             {
                 if (timeoutMs is long ms)
                 {
-                    NativeMethods.ProducerCloseWithTimeoutCb(_handle, ms, s_voidCompletion, opaque);
+                    NativeMethods.ProducerCloseWithTimeoutCb(_handle, ms, IntPtr.Zero, s_voidCompletion, opaque);
                 }
                 else
                 {
-                    NativeMethods.ProducerCloseCb(_handle, s_voidCompletion, opaque);
+                    NativeMethods.ProducerCloseCb(_handle, IntPtr.Zero, s_voidCompletion, opaque);
                 }
             });
 
@@ -1163,7 +1163,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
                 FreeError(error);
                 _completion.RequestTeardown(TearDown);
             }),
-            opaque => NativeMethods.ProducerCloseWithTimeoutCb(_handle, 0, s_voidCompletion, opaque));
+            opaque => NativeMethods.ProducerCloseWithTimeoutCb(_handle, 0, IntPtr.Zero, s_voidCompletion, opaque));
 
     private void CloseAndTearDown(long? timeoutMs)
     {

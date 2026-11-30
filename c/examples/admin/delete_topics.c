@@ -49,7 +49,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     if (futures != NULL) {
         for (size_t i = 0; i < count; i++) {
             kafka_common_Error_t *error = NULL;
-            kafka_common_KafkaFuture_get(kafka_Map_get(futures, topics[i]), &error);
+            kafka_common_KafkaFuture_get(kafka_Map_get(futures, topics[i]), NULL, &error);
             if (error == NULL) {
                 printf("Topic %s deleted\n", topics[i]);
             } else {

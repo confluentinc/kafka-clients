@@ -212,7 +212,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_common_quota_ClientQuotaFilter_destroy(filter);
     kafka_common_Error_t *error = NULL;
     const kafka_Map_t *entities =
-        kafka_common_KafkaFuture_get(kafka_admin_DescribeClientQuotasResult_entities(result), &error);
+        kafka_common_KafkaFuture_get(kafka_admin_DescribeClientQuotasResult_entities(result), NULL, &error);
     if (error != NULL) {
         kafka_admin_DescribeClientQuotasResult_destroy(result);
         return admin_error(error);

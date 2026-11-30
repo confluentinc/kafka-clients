@@ -53,7 +53,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_admin_ListTopicsOptions_destroy(options);
     kafka_common_KafkaFuture_t *future = kafka_admin_ListTopicsResult_listings(result);
     kafka_common_Error_t *error = NULL;
-    const kafka_List_t *listings = kafka_common_KafkaFuture_get(future, &error);
+    const kafka_List_t *listings = kafka_common_KafkaFuture_get(future, NULL, &error);
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);

@@ -140,7 +140,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_admin_ListTransactionsOptions_destroy(options);
     kafka_common_KafkaFuture_t *all = kafka_admin_ListTransactionsResult_all(result);
     kafka_common_Error_t *error = NULL;
-    const kafka_List_t *listings = kafka_common_KafkaFuture_get(all, &error);
+    const kafka_List_t *listings = kafka_common_KafkaFuture_get(all, NULL, &error);
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);

@@ -111,7 +111,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_Map_t *values = kafka_admin_UpdateFeaturesResult_values(result);
     for (size_t i = 0; i < groups; i++) {
         const char *name = positional[3 * i];
-        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)name), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)name), NULL, &error);
         if (error == NULL) {
             printf("Feature %s %s: max level %d\n", name, validate_only ? "validated" : "updated",
                    kafka_admin_FeatureUpdate_max_version_level(updates[i]));

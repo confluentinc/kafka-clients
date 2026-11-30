@@ -38,6 +38,39 @@
 //! crate-private `callback_queue` module. The C types and functions are
 //! documented in the generated header rather than here.
 //!
+//! A blocking function `f` that has a `_cb` twin, and the twin, take a
+//! `const kafka_CancellationToken_t *cancellation_token`: `f` before `out_err`
+//! (last when it has none), `f_cb` before `cb`. `NULL` means no cancellation.
+//! The token (`cancellation_token`) is thread-safe; cancelling it acts as
+//! Java's `Thread.interrupt()`: the call stops at the first point where the
+//! Java client throws `InterruptException` (`cancellation_token` lists them),
+//! `f` returning an `InterruptError` and `f_cb` queuing its completion, exactly
+//! once, with it; what Java does before that point still happens, the request
+//! goes on in the background, and a ready result wins where Java's wait
+//! returns it first. Nothing else is interrupted: a serializer, deserializer,
+//! listener or callback that runs finishes and reports. As Java's interrupt
+//! status stays set, a consumer's or producer's close goes on after that
+//! point, its later points stopping at once, and reports the interrupt unless
+//! an earlier error came first, a cancel after its last point leaving its
+//! outcome. As in Java, an interrupted `KafkaProducer` `flush` or `close`
+//! returns at once, waiting neither for the I/O task nor for the delivery
+//! callbacks not reported yet: those fire later, once each, through
+//! `__execute_callbacks`, and a second, ordinary close joins the I/O task (a
+//! `MockProducer` has no interrupt point there); the admin
+//! client's closes stop waiting and return without an error, the close
+//! finishing in the background. Passing a token that is already cancelled
+//! reports a `kafka_common_Error_LOCAL_ILLEGAL_STATE` like a caught panic (the
+//! admin closes abort in `confluent_kafka.h`). `f` borrows the token for the
+//! call, `f_cb` until its completion is queued. The invokers of an interface a
+//! caller implements take no token; the methods a caller implements receive,
+//! before `callback_id`, the token of the client call that runs them, `NULL`
+//! when it has none (always for a `Callback`, for `configure` and through an
+//! invoker), valid until they report; one that sees the cancel stops itself by
+//! reporting `kafka_common_Error_interrupt`, and the call fails with its first
+//! error. `kafka_CancellationToken_on_cancel` registers a hook that `cancel`
+//! runs once, on its thread, in order (at once on a cancelled token), removed
+//! by `kafka_CancellationToken_remove_on_cancel`; a hook may only signal.
+//!
 //! A nullable Java collection crosses as a null `kafka_List_t *` /
 //! `kafka_Map_t *` (distinct from an empty one); `kafka_List_size` and
 //! `kafka_Map_size` are never negative, since a size feeds straight into
@@ -127,6 +160,7 @@
 pub(crate) mod admin;
 pub(crate) mod callback_queue;
 pub(crate) mod callback_result;
+pub(crate) mod cancellation_token;
 pub(crate) mod common;
 pub(crate) mod consumer;
 mod error_predicates;

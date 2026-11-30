@@ -139,7 +139,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_common_KafkaFuture_t *valid = kafka_admin_ListGroupsResult_valid(result);
     kafka_common_KafkaFuture_t *errors_future = kafka_admin_ListGroupsResult_errors(result);
     kafka_common_Error_t *error = NULL;
-    const kafka_List_t *listings = kafka_common_KafkaFuture_get(valid, &error);
+    const kafka_List_t *listings = kafka_common_KafkaFuture_get(valid, NULL, &error);
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);
@@ -161,7 +161,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             free(protocol);
         }
         free(sorted);
-        const kafka_List_t *errors = kafka_common_KafkaFuture_get(errors_future, &error);
+        const kafka_List_t *errors = kafka_common_KafkaFuture_get(errors_future, NULL, &error);
         if (error != NULL) {
             status = admin_error(error);
         } else {

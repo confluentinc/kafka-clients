@@ -75,7 +75,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             kafka_admin_Admin_describe_user_scram_credentials(admin);
         kafka_common_KafkaFuture_t *all = kafka_admin_DescribeUserScramCredentialsResult_all(result);
         /* The map is sorted by user name. */
-        const kafka_Map_t *descriptions = kafka_common_KafkaFuture_get(all, &error);
+        const kafka_Map_t *descriptions = kafka_common_KafkaFuture_get(all, NULL, &error);
         if (error == NULL) {
             for (int32_t i = 0; i < kafka_Map_size(descriptions); i++) {
                 print_description(kafka_Map_value(descriptions, i));
@@ -95,7 +95,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_List_destroy(user_list);
     for (size_t i = 0; i < count; i++) {
         kafka_common_KafkaFuture_t *future = kafka_admin_DescribeUserScramCredentialsResult_description(result, users[i]);
-        const kafka_admin_UserScramCredentialsDescription_t *description = kafka_common_KafkaFuture_get(future, &error);
+        const kafka_admin_UserScramCredentialsDescription_t *description = kafka_common_KafkaFuture_get(future, NULL, &error);
         if (error == NULL) {
             print_description(description);
         } else {

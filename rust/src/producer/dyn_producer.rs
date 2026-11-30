@@ -41,6 +41,8 @@ use crate::consumer::ConsumerGroupMetadata;
 use crate::consumer::OffsetAndMetadata;
 use crate::producer::Callback;
 #[cfg(feature = "ffi")]
+use crate::producer::EndTransactionWait;
+#[cfg(feature = "ffi")]
 use crate::producer::KafkaProducer;
 #[cfg(feature = "ffi")]
 use crate::producer::MockProducer;
@@ -444,6 +446,33 @@ pub(crate) trait DynTrySend<K, V>: DynProducer<K, V> {
     /// `KafkaProducer` not closed yet. The C binding's `destroy` closes such a
     /// producer before dropping it. The mock has no sender.
     fn has_unclosed_sender(&self) -> bool;
+
+    /// The sender task a close left running, which nothing joined: see
+    /// [`KafkaProducer::take_unjoined_sender`]. The C binding's `destroy` joins it
+    /// before it stops the runtime. The mock has no sender.
+    fn take_unjoined_sender(&self) -> Option<tokio::task::JoinHandle<()>>;
+
+    /// `commitTransaction` (`committed`) or `abortTransaction`, up to the
+    /// completion of its EndTxn result: for a `KafkaProducer`
+    /// [`KafkaProducer::end_transaction_completed`], whose result the C binding
+    /// acknowledges with [`Self::acknowledge_end_transaction`] once the C
+    /// delivery callbacks reported; the mock's operation, which has no such
+    /// wait, ends here.
+    fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>>;
+
+    /// See [`KafkaProducer::acknowledge_end_transaction`].
+    fn acknowledge_end_transaction(&self, completed: &EndTransactionWait) -> Result<(), Error>;
+}
+
+/// How far [`DynTrySend::end_transaction`] went.
+///
+/// No Java counterpart (DoD #7), as [`EndTransactionWait`].
+#[cfg(feature = "ffi")]
+pub(crate) enum EndTransaction {
+    /// The operation is over (the mock's).
+    Ended,
+    /// The result completed and waits to be acknowledged.
+    Completed(EndTransactionWait),
 }
 
 #[cfg(feature = "ffi")]
@@ -466,6 +495,18 @@ where
 
     fn has_unclosed_sender(&self) -> bool {
         self.is_running()
+    }
+
+    fn take_unjoined_sender(&self) -> Option<tokio::task::JoinHandle<()>> {
+        KafkaProducer::take_unjoined_sender(self)
+    }
+
+    fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {
+        Box::pin(async move { self.end_transaction_completed(committed).await.map(EndTransaction::Completed) })
+    }
+
+    fn acknowledge_end_transaction(&self, completed: &EndTransactionWait) -> Result<(), Error> {
+        KafkaProducer::acknowledge_end_transaction(self, completed)
     }
 }
 
@@ -496,6 +537,25 @@ where
 
     fn has_unclosed_sender(&self) -> bool {
         false
+    }
+
+    fn take_unjoined_sender(&self) -> Option<tokio::task::JoinHandle<()>> {
+        None
+    }
+
+    fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {
+        Box::pin(async move {
+            match committed {
+                true => Producer::commit_transaction(self).await,
+                false => Producer::abort_transaction(self).await,
+            }
+            .map(|()| EndTransaction::Ended)
+        })
+    }
+
+    /// Never called: the mock's [`Self::end_transaction`] ends the operation.
+    fn acknowledge_end_transaction(&self, _completed: &EndTransactionWait) -> Result<(), Error> {
+        Ok(())
     }
 }
 

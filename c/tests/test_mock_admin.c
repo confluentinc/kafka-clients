@@ -115,7 +115,7 @@ static void assert_error_message(kafka_common_Error_t *err, const char *expected
 static void *get_ok(const kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(future, &err);
+    void *value = kafka_common_KafkaFuture_get(future, NULL, &err);
     if (err != NULL) {
         char message[512];
         snprintf(message, sizeof message, "future failed: %s", kafka_common_Error_message(err));
@@ -129,7 +129,7 @@ static void *get_ok(const kafka_common_KafkaFuture_t *future) {
 static kafka_common_Error_t *get_err(const kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(future, &err);
+    void *value = kafka_common_KafkaFuture_get(future, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(value);
     return err;
@@ -191,7 +191,7 @@ static void on_future_done(void *value, kafka_common_Error_t *error, void *opaqu
 static void get_cb_pumped(fixture_t *f, const kafka_common_KafkaFuture_t *future, cb_result_t *r) {
     memset(r, 0, sizeof(*r));
     int notified_before = atomic_load(&f->pump.notified);
-    kafka_common_KafkaFuture_get_cb(future, on_future_done, r);
+    kafka_common_KafkaFuture_get_cb(future, NULL, on_future_done, r);
     TEST_ASSERT_TRUE(callback_pump_until(&f->pump, &r->fired, 1));
     TEST_ASSERT_TRUE(atomic_load(&f->pump.notified) > notified_before);
     /* Nothing is left to run, and the completion is not delivered twice. */
@@ -335,11 +335,11 @@ static void update_offsets(fixture_t *f,
 static void test_mock_admin_create_close_destroy(void) {
     fixture_t f;
     fixture_init(&f, 1);
-    kafka_admin_Admin_close(f.admin);
+    kafka_admin_Admin_close(f.admin, NULL);
     /* Idempotent, and a negative timeout is clamped to 0 rather than rejected
      * (Java's Duration cannot be negative). */
-    kafka_admin_Admin_close_with_timeout(f.admin, 1000);
-    kafka_admin_Admin_close_with_timeout(f.admin, -1);
+    kafka_admin_Admin_close_with_timeout(f.admin, 1000, NULL);
+    kafka_admin_Admin_close_with_timeout(f.admin, -1, NULL);
     fixture_destroy(&f);
 }
 
@@ -996,14 +996,14 @@ static void test_mock_admin_close_async(void) {
     fixture_init(&f, 1);
     close_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_admin_Admin_close_cb(f.admin, on_closed, &result);
+    kafka_admin_Admin_close_cb(f.admin, NULL, on_closed, &result);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
     TEST_ASSERT_TRUE(atomic_load(&f.pump.notified) >= 1);
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
     /* The timed form, after the client is already closed, still completes. */
     close_result_t timed;
     memset(&timed, 0, sizeof(timed));
-    kafka_admin_Admin_close_with_timeout_cb(f.admin, 1000, on_closed, &timed);
+    kafka_admin_Admin_close_with_timeout_cb(f.admin, 1000, NULL, on_closed, &timed);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &timed.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&timed.fired));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired)); /* not fired again */
@@ -1017,7 +1017,7 @@ static void test_mock_admin_destroy_runs_pending_close_callback(void) {
     fixture_init(&f, 1);
     close_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_admin_Admin_close_cb(f.admin, on_closed, &result);
+    kafka_admin_Admin_close_cb(f.admin, NULL, on_closed, &result);
     /* Wait for the completion to be queued, without running it. */
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));

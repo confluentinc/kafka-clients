@@ -46,7 +46,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_admin_TerminateTransactionResult_t *result = kafka_admin_Admin_force_terminate_transaction(admin, positional[0]);
     kafka_common_KafkaFuture_t *future = kafka_admin_TerminateTransactionResult_result(result);
     kafka_common_Error_t *error = NULL;
-    kafka_common_KafkaFuture_get(future, &error);
+    kafka_common_KafkaFuture_get(future, NULL, &error);
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);

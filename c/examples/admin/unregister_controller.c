@@ -52,7 +52,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_admin_UnregisterControllerResult_t *result = kafka_admin_Admin_unregister_controller(admin, controller_id);
     kafka_common_KafkaFuture_t *future = kafka_admin_UnregisterControllerResult_all(result);
     kafka_common_Error_t *error = NULL;
-    kafka_common_KafkaFuture_get(future, &error);
+    kafka_common_KafkaFuture_get(future, NULL, &error);
     kafka_common_KafkaFuture_destroy(future);
     kafka_admin_UnregisterControllerResult_destroy(result);
     if (error != NULL) {

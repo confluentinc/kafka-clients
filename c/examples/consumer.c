@@ -79,22 +79,25 @@ typedef struct {
     const kafka_consumer_ConsumerHandle_t *handle;
 } commit_on_revoke_listener_t;
 
-static void on_partitions_revoked(void *self, const kafka_List_t *partitions, int64_t callback_id) {
+static void on_partitions_revoked(void *self, const kafka_List_t *partitions, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     commit_on_revoke_listener_t *listener = self;
     print_partitions("Partitions revoked", partitions);
     kafka_common_Error_t *error = NULL;
-    kafka_consumer_ConsumerHandle_commit_sync(listener->handle, &error);
+    kafka_consumer_ConsumerHandle_commit_sync(listener->handle, NULL, &error);
     /* A failed commit is the listener's failure, which `poll` reports. */
     kafka_consumer_Consumer__set_callback_result(listener->consumer, callback_id, NULL, error);
 }
 
-static void on_partitions_assigned(void *self, const kafka_List_t *partitions, int64_t callback_id) {
+static void on_partitions_assigned(void *self, const kafka_List_t *partitions, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     commit_on_revoke_listener_t *listener = self;
     print_partitions("Partitions assigned", partitions);
     kafka_consumer_Consumer__set_callback_result(listener->consumer, callback_id, NULL, NULL);
 }
 
-static void on_partitions_lost(void *self, const kafka_List_t *partitions, int64_t callback_id) {
+static void on_partitions_lost(void *self, const kafka_List_t *partitions, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     commit_on_revoke_listener_t *listener = self;
     /* Lost partitions may already belong to another member, so a commit
      * could fail or overwrite theirs: only report them. */
@@ -177,7 +180,7 @@ static void print_records(const kafka_consumer_ConsumerRecords_t *records) {
 static kafka_common_Error_t *consume_loop(kafka_consumer_Consumer_t *consumer) {
     for (;;) {
         kafka_common_Error_t *error = NULL;
-        kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, POLL_TIMEOUT_MS, &error);
+        kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(consumer, POLL_TIMEOUT_MS, NULL, &error);
         if (error != NULL) {
             if (kafka_common_Error_is_retriable_error(error)) {
                 print_error("transient poll error, retrying", error);
@@ -199,7 +202,7 @@ static kafka_common_Error_t *consume_loop(kafka_consumer_Consumer_t *consumer) {
 
         print_records(records);
         kafka_consumer_ConsumerRecords_destroy(records);
-        kafka_consumer_Consumer_commit_sync(consumer, &error);
+        kafka_consumer_Consumer_commit_sync(consumer, NULL, &error);
         if (error != NULL) {
             return error;
         }
@@ -230,7 +233,7 @@ int main(void) {
             &state, on_partitions_revoked, on_partitions_assigned, on_partitions_lost);
         kafka_List_t *topics = kafka_List_new();
         kafka_List_add(topics, TOPIC_NAME);
-        kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, &error);
+        kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, NULL, &error);
         kafka_List_destroy(topics);
 
         pthread_t watcher_thread;
@@ -243,7 +246,7 @@ int main(void) {
         }
 
         kafka_common_Error_t *close_error = NULL;
-        kafka_consumer_Consumer_close(consumer, &close_error);
+        kafka_consumer_Consumer_close(consumer, NULL, &close_error);
         if (error == NULL) {
             error = close_error;
         } else {

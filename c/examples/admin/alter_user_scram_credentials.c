@@ -185,7 +185,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_Map_t *values = kafka_admin_AlterUserScramCredentialsResult_values(result);
     for (size_t i = 0; i < user_count; i++) {
         kafka_common_Error_t *error = NULL;
-        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)users[i]), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)users[i]), NULL, &error);
         if (error == NULL) {
             printf("Altered SCRAM credentials of user %s\n", users[i]);
         } else {

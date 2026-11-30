@@ -68,7 +68,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_admin_AbortTransactionSpec_destroy(spec);
     kafka_common_KafkaFuture_t *all = kafka_admin_AbortTransactionResult_all(result);
     kafka_common_Error_t *error = NULL;
-    kafka_common_KafkaFuture_get(all, &error);
+    kafka_common_KafkaFuture_get(all, NULL, &error);
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);

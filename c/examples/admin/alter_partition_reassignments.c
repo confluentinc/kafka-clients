@@ -146,7 +146,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         const kafka_common_TopicPartition_t *partition = kafka_List_get(partitions, i);
         const char *name = admin_owned(kafka_common_TopicPartition_to_string(partition));
         kafka_common_Error_t *error = NULL;
-        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)partition), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)partition), NULL, &error);
         if (reassignments[i] != NULL) {
             char *targets = ids(reassignments[i]);
             if (error == NULL) {

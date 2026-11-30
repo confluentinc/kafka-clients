@@ -223,7 +223,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_Map_t *values = kafka_admin_AlterClientQuotasResult_values(result);
     char *text = entity_text(entity);
     kafka_common_Error_t *error = NULL;
-    kafka_common_KafkaFuture_get(kafka_Map_get(values, entity), &error);
+    kafka_common_KafkaFuture_get(kafka_Map_get(values, entity), NULL, &error);
     if (error == NULL) {
         printf("Client quotas of %s %s\n", text, validate_only ? "validated" : "altered");
     } else {

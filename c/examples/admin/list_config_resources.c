@@ -96,7 +96,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     int status = 0;
     kafka_common_KafkaFuture_t *future = kafka_admin_ListConfigResourcesResult_all(result);
     kafka_common_Error_t *error = NULL;
-    const kafka_List_t *resources = kafka_common_KafkaFuture_get(future, &error);
+    const kafka_List_t *resources = kafka_common_KafkaFuture_get(future, NULL, &error);
     if (error != NULL) {
         status = admin_error(error);
     } else {

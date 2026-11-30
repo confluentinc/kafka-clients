@@ -102,7 +102,7 @@ static kafka_admin_Admin_t *create_admin_no_broker(void) {
 
 /* Closes with the short timeout and destroys the handle. */
 static void close_and_destroy(kafka_admin_Admin_t *admin) {
-    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS);
+    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS, NULL);
     kafka_admin_Admin_destroy(admin);
 }
 
@@ -113,7 +113,7 @@ static void close_and_destroy(kafka_admin_Admin_t *admin) {
 static int await_either_outcome(kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    (void)kafka_common_KafkaFuture_get(future, &err);
+    (void)kafka_common_KafkaFuture_get(future, NULL, &err);
     int ok;
     if (err != NULL) {
         TEST_ASSERT_NOT_NULL(kafka_common_Error_message(err));
@@ -131,7 +131,7 @@ static int await_either_outcome(kafka_common_KafkaFuture_t *future) {
 static kafka_common_Error_t *await_failure(kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(future, &err);
+    void *value = kafka_common_KafkaFuture_get(future, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(value);
     kafka_common_KafkaFuture_destroy(future);
@@ -142,7 +142,7 @@ static kafka_common_Error_t *await_failure(kafka_common_KafkaFuture_t *future) {
 static void await_void_ok(kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(future, &err);
+    void *value = kafka_common_KafkaFuture_get(future, NULL, &err);
     assert_ok(err, "KafkaFuture_get");
     TEST_ASSERT_NULL(value);
     kafka_common_KafkaFuture_destroy(future);
@@ -237,9 +237,9 @@ static void test_kafka_admin_close_then_destroy(void) {
  * since nothing is in flight. */
 static void test_kafka_admin_close_idempotent(void) {
     kafka_admin_Admin_t *admin = create_admin();
-    kafka_admin_Admin_close(admin);
-    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS);
-    kafka_admin_Admin_close(admin);
+    kafka_admin_Admin_close(admin, NULL);
+    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS, NULL);
+    kafka_admin_Admin_close(admin, NULL);
     kafka_admin_Admin_destroy(admin);
 }
 
@@ -252,7 +252,7 @@ static void test_kafka_admin_close_async(void) {
     install_pump(&pump, admin);
     close_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_admin_Admin_close_with_timeout_cb(admin, RPC_TIMEOUT_MS, on_closed, &r);
+    kafka_admin_Admin_close_with_timeout_cb(admin, RPC_TIMEOUT_MS, NULL, on_closed, &r);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &r.fired, 1));
     TEST_ASSERT_TRUE(atomic_load(&pump.notified) >= 1);
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
@@ -268,7 +268,7 @@ static void test_kafka_admin_destroy_runs_pending_close_callback(void) {
     install_pump(&pump, admin);
     close_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_admin_Admin_close_cb(admin, on_closed, &r);
+    kafka_admin_Admin_close_cb(admin, NULL, on_closed, &r);
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&r.fired));
     kafka_admin_Admin_destroy(admin);
@@ -287,7 +287,7 @@ typedef struct {
 static void *blocking_get(void *arg) {
     blocking_get_t *g = (blocking_get_t *)arg;
     kafka_common_Error_t *err = NULL;
-    g->had_value = kafka_common_KafkaFuture_get(g->future, &err) != NULL;
+    g->had_value = kafka_common_KafkaFuture_get(g->future, NULL, &err) != NULL;
     if (err != NULL) {
         g->timeout = kafka_common_Error_is_timeout_error(err);
         snprintf(g->message, sizeof g->message, "%s", kafka_common_Error_message(err));
@@ -340,7 +340,7 @@ static void test_kafka_admin_destroy_fails_the_rpc_still_waiting(void) {
     kafka_common_KafkaFuture_t *names = kafka_admin_ListTopicsResult_names(result);
     failed_cb_t queued;
     memset(&queued, 0, sizeof(queued));
-    kafka_common_KafkaFuture_get_cb(names, on_future_failed, &queued);
+    kafka_common_KafkaFuture_get_cb(names, NULL, on_future_failed, &queued);
     blocking_get_t blocked;
     memset(&blocked, 0, sizeof(blocked));
     blocked.future = names;
@@ -396,7 +396,7 @@ static void test_kafka_admin_list_topics_async_fires_once(void) {
     kafka_common_KafkaFuture_t *names = kafka_admin_ListTopicsResult_names(result);
     cb_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_common_KafkaFuture_get_cb(names, on_future_done, &r);
+    kafka_common_KafkaFuture_get_cb(names, NULL, on_future_done, &r);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &r.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
     TEST_ASSERT_EQUAL_INT(1, r.had_value + r.had_error);
@@ -496,7 +496,7 @@ static void test_kafka_admin_describe_cluster_async_fires_once(void) {
     kafka_common_KafkaFuture_t *cluster_id = kafka_admin_DescribeClusterResult_cluster_id(result);
     cb_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_common_KafkaFuture_get_cb(cluster_id, on_future_done, &r);
+    kafka_common_KafkaFuture_get_cb(cluster_id, NULL, on_future_done, &r);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &r.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
     TEST_ASSERT_EQUAL_INT(1, r.had_value + r.had_error);
@@ -627,7 +627,7 @@ static void test_kafka_admin_reassignment_empty_batches_need_no_broker(void) {
     TEST_ASSERT_NOT_NULL(offsets);
     kafka_common_KafkaFuture_t *all = kafka_admin_ListOffsetsResult_all(offsets);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(all, &err);
+    void *value = kafka_common_KafkaFuture_get(all, NULL, &err);
     assert_ok(err, "KafkaFuture_get");
     TEST_ASSERT_EQUAL_INT32(0, kafka_Map_size((const kafka_Map_t *)value));
     kafka_common_KafkaFuture_destroy(all);
@@ -812,12 +812,12 @@ static void test_kafka_admin_scram_empty_password_is_a_per_user_error(void) {
     TEST_ASSERT_EQUAL_STRING("alice", (const char *)kafka_Map_key(values, 0));
     TEST_ASSERT_EQUAL_STRING("bob", (const char *)kafka_Map_key(values, 1));
     kafka_common_Error_t *err = NULL;
-    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 0), &err);
+    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 0), NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NOT_NULL(kafka_common_Error_message(err));
     kafka_common_Error_destroy(err);
     err = NULL;
-    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 1), &err);
+    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 1), NULL, &err);
     if (err != NULL) {
         kafka_common_Error_destroy(err);
     }

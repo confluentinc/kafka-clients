@@ -103,13 +103,13 @@ internal sealed class ListenerRegistration
         return registration;
     }
 
-    private static void OnRevoked(IntPtr self, IntPtr partitions, long callbackId) =>
+    private static void OnRevoked(IntPtr self, IntPtr partitions, IntPtr cancellationToken, long callbackId) =>
         Fire(self, partitions, callbackId, Method.Revoked);
 
-    private static void OnAssigned(IntPtr self, IntPtr partitions, long callbackId) =>
+    private static void OnAssigned(IntPtr self, IntPtr partitions, IntPtr cancellationToken, long callbackId) =>
         Fire(self, partitions, callbackId, Method.Assigned);
 
-    private static void OnLost(IntPtr self, IntPtr partitions, long callbackId) =>
+    private static void OnLost(IntPtr self, IntPtr partitions, IntPtr cancellationToken, long callbackId) =>
         Fire(self, partitions, callbackId, Method.Lost);
 
     private static void Fire(IntPtr self, IntPtr partitions, long callbackId, Method method)

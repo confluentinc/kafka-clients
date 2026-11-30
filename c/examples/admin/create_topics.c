@@ -160,7 +160,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             continue;
         }
         const char *name = kafka_admin_NewTopic_name(topics[i].topic);
-        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)name), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)name), NULL, &error);
         if (error != NULL) {
             admin_fail(error, "Failed to create topic %s", name);
             kafka_common_Error_destroy(error);
@@ -173,14 +173,14 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         kafka_common_KafkaFuture_t *topic_id_future = kafka_admin_CreateTopicsResult_topic_id(result, name);
         kafka_common_KafkaFuture_t *partitions_future = kafka_admin_CreateTopicsResult_num_partitions(result, name);
         kafka_common_KafkaFuture_t *replication_future = kafka_admin_CreateTopicsResult_replication_factor(result, name);
-        const kafka_common_Uuid_t *topic_id = kafka_common_KafkaFuture_get(topic_id_future, &error);
+        const kafka_common_Uuid_t *topic_id = kafka_common_KafkaFuture_get(topic_id_future, NULL, &error);
         const int32_t *num_partitions = NULL;
         const int32_t *replication_factor = NULL;
         if (error == NULL) {
-            num_partitions = kafka_common_KafkaFuture_get(partitions_future, &error);
+            num_partitions = kafka_common_KafkaFuture_get(partitions_future, NULL, &error);
         }
         if (error == NULL) {
-            replication_factor = kafka_common_KafkaFuture_get(replication_future, &error);
+            replication_factor = kafka_common_KafkaFuture_get(replication_future, NULL, &error);
         }
         if (error == NULL) {
             printf("Topic %s %s: id %s, %d partitions, replication factor %d\n", name, verb,

@@ -33,7 +33,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{self, ThreadId};
 
 use tokio::sync::Notify;
@@ -83,6 +83,10 @@ pub(crate) struct CallbackQueue {
     /// Held for the whole of [`execute`](Self::execute), so two drains of one
     /// queue never run callbacks concurrently.
     running: Mutex<()>,
+    /// Signalled (to every waiter) each time a drain releases `running`, for a
+    /// wait that found another thread draining
+    /// ([`execute_unless`](Self::execute_unless)) and must not block on it.
+    idle: Notify,
     /// The thread currently inside [`execute`](Self::execute), so a nested
     /// call from within a callback returns instead of deadlocking.
     owner: Mutex<Option<ThreadId>>,
@@ -141,6 +145,23 @@ impl Drop for Executing<'_> {
     }
 }
 
+/// The queue's `running` lock, held by a drain: on every exit, a panicking
+/// job's included, it releases the lock and then wakes the waits for the
+/// drain's end ([`CallbackQueue::idle`]).
+///
+/// No Java counterpart, as [`Executing`].
+struct Running<'a> {
+    queue: &'a CallbackQueue,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.queue.idle.notify_waiters();
+    }
+}
+
 impl Default for CallbackQueue {
     fn default() -> Self {
         Self::new()
@@ -154,6 +175,7 @@ impl CallbackQueue {
             notify: Mutex::new(None),
             pushed: Notify::new(),
             running: Mutex::new(()),
+            idle: Notify::new(),
             owner: Mutex::new(None),
             closed: AtomicBool::new(false),
             client_stopping: CancellationToken::new(),
@@ -288,20 +310,56 @@ impl CallbackQueue {
     /// owner and puts the jobs it left unrun back at the front of the vector,
     /// so the next drain runs each of them once.
     pub(crate) fn execute(&self) -> i32 {
-        let me = thread::current().id();
-        if *lock(&self.owner) == Some(me) {
+        if self.is_executing_on_current_thread() {
             return 0;
         }
-        let _running = lock(&self.running);
-        *lock(&self.owner) = Some(me);
+        let _running = Running { queue: self, guard: Some(lock(&self.running)) };
+        self.run_snapshot(&|| false)
+    }
+
+    /// [`execute`](Self::execute) for a wait that a cancel stops: checks
+    /// `stop` before each callback and, once it holds, runs no further one,
+    /// leaving those not run at the front of the vector for a later drain
+    /// (each still fires once). A callback already running finishes first.
+    /// When another thread is draining, returns `None` at once instead of
+    /// waiting for it: the caller then waits for [`idle`](Self::idle), its
+    /// own stop signal, or what that thread's callbacks complete. Otherwise
+    /// returns how many callbacks ran.
+    pub(crate) fn execute_unless(&self, stop: &dyn Fn() -> bool) -> Option<i32> {
+        if self.is_executing_on_current_thread() {
+            return Some(0);
+        }
+        let guard = match self.running.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        let _running = Running { queue: self, guard: Some(guard) };
+        Some(self.run_snapshot(stop))
+    }
+
+    /// Runs the vector's current snapshot on the calling thread, which holds
+    /// `running`, until `stop` holds; returns how many callbacks ran.
+    fn run_snapshot(&self, stop: &dyn Fn() -> bool) -> i32 {
+        *lock(&self.owner) = Some(thread::current().id());
         let snapshot: Vec<CallbackJob> = lock(&self.pending).drain(..).collect();
-        let count = snapshot.len();
+        let mut count = 0_i32;
         let mut executing = Executing { queue: self, remaining: snapshot.into_iter() };
-        for job in executing.remaining.by_ref() {
+        while !stop() {
+            let Some(job) = executing.remaining.next() else { break };
             job();
+            count = count.saturating_add(1);
         }
         drop(executing);
-        i32::try_from(count).unwrap_or(i32::MAX)
+        count
+    }
+
+    /// A wait for the end of the drain running on another thread
+    /// ([`execute_unless`](Self::execute_unless) returned `None`). Create it,
+    /// and [`enable`](tokio::sync::futures::Notified::enable) it, before
+    /// calling `execute_unless`, so a drain ending in between is not missed.
+    pub(crate) fn idle(&self) -> tokio::sync::futures::Notified<'_> {
+        self.idle.notified()
     }
 
     /// Whether the calling thread is inside [`execute`](Self::execute), that
@@ -322,6 +380,12 @@ impl CallbackQueue {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         lock(&self.pending).is_empty()
+    }
+
+    /// How many callbacks are queued.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.pending).len()
     }
 }
 

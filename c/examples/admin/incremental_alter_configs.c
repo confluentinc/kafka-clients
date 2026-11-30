@@ -189,7 +189,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         kafka_Map_t *values = kafka_admin_AlterConfigsResult_values(result);
         for (size_t i = 0; i < resource_count; i++) {
             kafka_common_Error_t *error = NULL;
-            kafka_common_KafkaFuture_get(kafka_Map_get(values, resources[i]), &error);
+            kafka_common_KafkaFuture_get(kafka_Map_get(values, resources[i]), NULL, &error);
             if (error == NULL) {
                 printf("Altered configs of %s\n", label(resources[i]));
             } else {
