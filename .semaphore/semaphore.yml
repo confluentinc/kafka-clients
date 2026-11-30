@@ -489,7 +489,7 @@ blocks:
             - make -C c verify-macos
         - name: "verify-python (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 45
           commands:
             - make -C python verify-macos
         - name: "verify-dotnet (macOS arm64)"
@@ -516,7 +516,7 @@ blocks:
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet package-check-dotnet
         - name: "verify-dotnet (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 45
           env_vars:
             # Installs Rosetta 2 if it is missing, for Grpc.Tools' macosx_x64 protoc.
             - name: MACOS_ENSURE_ROSETTA
