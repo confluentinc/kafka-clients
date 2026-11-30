@@ -878,9 +878,11 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
   // Java's close(Duration) on its I/O thread (KafkaProducer#close): the
   // warning for a timeout above zero, Java's close() naming Long.MAX_VALUE,
   // then a close with a zero timeout, which does not join. The Promise
-  // resolves at once: the core's answer comes only once the callback has
-  // reported, so it closes the serializers then, and an error in it has
-  // nowhere else to go.
+  // resolves at once, before the core's answer: after the callback's first
+  // await, or in a callback that waited for its turn, that answer waits for
+  // the callback's report, while in the drain's synchronous part the core
+  // sees the callback and answers once the close ends. The answer closes the
+  // serializers, and an error in it has nowhere else to go.
   #closeInCallback(timeoutMs: number | bigint | null): Promise<void> {
     try {
       const shown = timeoutMs ?? UNTIMED_CLOSE_MS;
