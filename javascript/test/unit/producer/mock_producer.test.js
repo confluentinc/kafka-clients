@@ -1915,3 +1915,51 @@ test("a wait that can't build its answer settles on a closed mock while nothing 
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^after the call: ExecutionError: Node-API call failed: converting a record future's answer \(/);
 }, 40000);
+
+// A KafkaProducer's send-callback mark (src/internal/callback_mark.ts; JS
+// conventions, Threads and callbacks) names that producer only: a
+// MockProducer makes no such check, as Java's doesn't, so its flush() inside a
+// KafkaProducer's callback, after an await, isn't refused.
+test("a mock's flush() inside a KafkaProducer's callback isn't refused", async () => {
+  const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
+  const producer = new KafkaProducer({
+    configs: {
+      'bootstrap.servers': '127.0.0.1:1',
+      'max.block.ms': 300,
+      'delivery.timeout.ms': 1000,
+      'request.timeout.ms': 500,
+      'linger.ms': 0,
+    },
+  });
+  const mock = new MockProducer({ autoComplete: true, partitioner: null, keySerializer: null, valueSerializer: null });
+  try {
+    /** @type {(value: Promise<string>) => void} */
+    let started = () => {};
+    /** @type {Promise<string>} */
+    const flushed = new Promise((resolve) => (started = resolve));
+    await producer.send({
+      record: new ProducerRecord({ topic: 'unit-mock-mark', value: Buffer.from('v') }),
+      callback: async () => {
+        await null;
+        const outcome = mock.flush().then(
+          () => 'resolved',
+          (/** @type {Error} */ e) => `${e.name}: ${e.message}`,
+        );
+        started(outcome);
+        await outcome;
+      },
+    });
+    /** @type {NodeJS.Timeout | undefined} */
+    let timer;
+    const bounded = new Promise(
+      (_, reject) => (timer = setTimeout(() => reject(new Error('the mock flush did not settle within 5000 ms')), 5000)),
+    );
+    try {
+      assert.equal(await Promise.race([flushed, bounded]), 'resolved');
+    } finally {
+      clearTimeout(timer);
+    }
+  } finally {
+    await Promise.all([producer.close(), mock.close()]);
+  }
+});

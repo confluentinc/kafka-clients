@@ -38,7 +38,9 @@
 //     call that records a delivery on a future,
 //     `future.internalSetDelivery(...)`, which completes the future, as Java
 //     completes it once onCompletion returned) runs the user
-//     callback (a value of the `Callback` type) before it records the
+//     callback (a value of the `Callback` type, called directly or run
+//     under its mark through `runMarked` of src/internal/callback_mark.ts,
+//     whose `callback` argument is that value) before it records the
 //     delivery, each once, the functions it calls in src/ followed; a
 //     delivery callback the rule cannot resolve to a function is a finding. A
 //     recording site is counted once however many calls reach it: a callback
@@ -107,6 +109,13 @@ const COMPLETIONS = [
   { key: 'commit_on_complete', reason: "an OffsetCommitCallback's on_complete (kafka_consumer_OffsetCommitCallback_new_err)" },
 ];
 
+/**
+ * The helper that runs a send callback under its mark (JS conventions,
+ * Threads and callbacks): a call of it whose `callback` argument has the
+ * `Callback` type is a run of the user callback.
+ */
+const MARKED_RUN = { file: 'src/internal/callback_mark.ts', name: 'runMarked', param: 'callback' };
+
 /** The native functions whose function argument completes a wait on a record's future, not a delivery. */
 const WAITS = new Set(['recordFutureGet']);
 
@@ -122,6 +131,7 @@ module.exports = {
   ],
   needs: ['program', 'native', 'header'],
   COMPLETIONS,
+  MARKED_RUN,
   hint:
     'Run the user callback, then record the delivery on the future, then report __set_callback_result once ' +
     '(javascript/CLAUDE.md boundary rule 6).',
@@ -229,6 +239,20 @@ module.exports = {
       );
     // A value of the `Callback` type itself (not a function taking one).
     const isCallback = (t) => (t.aliasSymbol && t.aliasSymbol.name === 'Callback') || checker.typeToString(t) === 'Callback';
+    // A call of MARKED_RUN, resolved to its declaration (not matched by name),
+    // whose `callback` argument is a `Callback`: the run of the user callback.
+    const runsMarked = (call) => {
+      const e = call.expression;
+      if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return false;
+      let symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(e) ? e.name : e);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const d = symbol && symbol.valueDeclaration;
+      if (!d || !ts.isFunctionDeclaration(d) || !d.name || d.name.text !== MARKED_RUN.name) return false;
+      if (ctx.rel(d.getSourceFile().fileName) !== MARKED_RUN.file) return false;
+      const at = d.parameters.findIndex((p) => ts.isIdentifier(p.name) && p.name.text === MARKED_RUN.param);
+      const arg = at >= 0 ? call.arguments[at] : undefined;
+      return arg !== undefined && isCallback(checker.getNonNullableType(checker.getTypeAtLocation(arg)));
+    };
     /**
      * The user-callback runs and delivery recordings of function `fn`, in call
      * order, each recording site once (`sites`, shared by the functions followed).
@@ -243,7 +267,7 @@ module.exports = {
           if (sites.has(n)) return;
           sites.add(n);
           out.push({ what: 'complete', node: n });
-        } else if (isCallback(checker.getNonNullableType(checker.getTypeAtLocation(e)))) {
+        } else if (isCallback(checker.getNonNullableType(checker.getTypeAtLocation(e))) || runsMarked(n)) {
           out.push({ what: 'user', node: n });
         } else {
           const callee = fnOf(e);
