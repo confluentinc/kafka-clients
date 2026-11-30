@@ -56,7 +56,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_admin_DescribeFeaturesOptions_destroy(options);
     kafka_common_KafkaFuture_t *future = kafka_admin_DescribeFeaturesResult_feature_metadata(result);
     kafka_common_Error_t *error = NULL;
-    const kafka_admin_FeatureMetadata_t *metadata = kafka_common_KafkaFuture_get(future, &error);
+    const kafka_admin_FeatureMetadata_t *metadata = kafka_common_KafkaFuture_get(future, NULL, &error);
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);

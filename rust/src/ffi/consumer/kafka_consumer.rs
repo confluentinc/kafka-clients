@@ -75,7 +75,9 @@ impl Deserializer<GenericValue> for BytesPassthroughDeserializer {
 /// `Arc` with any view of the handle, and keeps the handle pointer valid for
 /// an asynchronous implementation's reports, and every call goes through its Tokio
 /// mutex, awaited rather than blocked on, so a call waiting for it holds no
-/// thread.
+/// thread. A cancel never interrupts a call (no interrupt point runs while it
+/// is outstanding, see `ffi::cancellation_token`), so the next call never
+/// overlaps it, and the value it produces goes back in a record.
 struct ArcDeserializer(Arc<DeserializerInner>);
 
 impl Deserializer<GenericValue> for ArcDeserializer {
@@ -289,7 +291,14 @@ mod tests {
         use crate::ffi::common::serialization::string_deserializer::GenericStringDeserializer;
 
         // Never called: the futures are only built.
-        unsafe extern "C" fn async_fn(_: *mut c_void, _: *const c_char, _: kafka_Bytes_t, _: i64) {}
+        unsafe extern "C" fn async_fn(
+            _: *mut c_void,
+            _: *const c_char,
+            _: kafka_Bytes_t,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            _: i64,
+        ) {
+        }
 
         let built_in = ArcDeserializer(DeserializerInner::view(Arc::new(tokio::sync::Mutex::new(
             FfiDeserializer::String(GenericStringDeserializer::default()),
@@ -362,6 +371,7 @@ mod tests {
             _topic: *const c_char,
             _headers: *mut kafka_common_header_internals_RecordHeaders_t,
             _data: kafka_Bytes_t,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
             callback_id: i64,
         ) {
             // SAFETY: Test code: `self_` is the `AtomicPtr` holding the live handle, which the test
@@ -377,7 +387,13 @@ mod tests {
                 );
             }
         }
-        unsafe extern "C" fn unused(_: *mut c_void, _: *const c_char, _: kafka_Bytes_t, _: i64) {
+        unsafe extern "C" fn unused(
+            _: *mut c_void,
+            _: *const c_char,
+            _: kafka_Bytes_t,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            _: i64,
+        ) {
             unreachable!("the consumer calls the headers-and-bytes method")
         }
 
@@ -670,7 +686,7 @@ mod tests {
             let partitions = kafka_List_new();
             let tp = kafka_common_TopicPartition_new(c"t".as_ptr(), 0);
             kafka_List_add(partitions, tp as *mut std::ffi::c_void);
-            kafka_consumer_Consumer_assign(consumer, partitions, &mut err);
+            kafka_consumer_Consumer_assign(consumer, partitions, std::ptr::null(), &mut err);
             assert!(err.is_null());
             kafka_List_destroy(partitions);
             kafka_common_TopicPartition_destroy(tp);
@@ -679,6 +695,7 @@ mod tests {
             kafka_consumer_Consumer_poll_cb(
                 consumer,
                 60_000,
+                std::ptr::null(),
                 Some(record_poll),
                 &fired as *const Fired as *mut std::ffi::c_void,
             );
@@ -762,12 +779,12 @@ mod tests {
             let partitions = kafka_List_new();
             let tp = kafka_common_TopicPartition_new(c"t".as_ptr(), 0);
             kafka_List_add(partitions, tp as *mut std::ffi::c_void);
-            kafka_consumer_Consumer_assign(consumer, partitions, &mut err);
+            kafka_consumer_Consumer_assign(consumer, partitions, std::ptr::null(), &mut err);
             assert!(err.is_null());
             kafka_List_destroy(partitions);
 
             let mut out_lag = 42;
-            let present = kafka_consumer_Consumer_current_lag(consumer, tp, &mut out_lag, &mut err);
+            let present = kafka_consumer_Consumer_current_lag(consumer, tp, &mut out_lag, std::ptr::null(), &mut err);
             assert!(err.is_null(), "an empty lag is no failure");
             assert_eq!((present, out_lag), (0, 42), "empty: flag 0, *out_lag unwritten");
 
@@ -775,6 +792,7 @@ mod tests {
             kafka_consumer_Consumer_current_lag_cb(
                 consumer,
                 tp,
+                std::ptr::null(),
                 Some(record_lag),
                 &fired as *const LagFired as *mut std::ffi::c_void,
             );
@@ -789,5 +807,614 @@ mod tests {
             kafka_common_TopicPartition_destroy(tp);
             kafka_consumer_KafkaConsumer_destroy(class);
         }
+    }
+
+    /// A consumer on an unreachable broker with `t-0` assigned, so a `poll`
+    /// waits its whole timeout; the class handle and its `Consumer` view.
+    fn assigned_consumer(
+        group: &std::ffi::CStr,
+    ) -> (*mut kafka_consumer_KafkaConsumer_t, *mut kafka_consumer_Consumer_t) {
+        assigned_consumer_with(group, std::ptr::null_mut())
+    }
+
+    /// [`assigned_consumer`] with the value deserializer `value_deserializer`
+    /// (`NULL` for the default), which it consumes.
+    fn assigned_consumer_with(
+        group: &std::ffi::CStr,
+        value_deserializer: *mut crate::ffi::common::serialization::deserializer::kafka_common_serialization_Deserializer_t,
+    ) -> (*mut kafka_consumer_KafkaConsumer_t, *mut kafka_consumer_Consumer_t) {
+        use crate::ffi::common::topic_partition::{
+            kafka_common_TopicPartition_destroy, kafka_common_TopicPartition_new,
+        };
+        use crate::ffi::consumer::consumer_config::{
+            kafka_consumer_ConsumerConfig_destroy, kafka_consumer_ConsumerConfig_new,
+        };
+        use crate::ffi::consumer::kafka_consumer_Consumer_assign;
+        use crate::ffi::util::{
+            kafka_List_add, kafka_List_destroy, kafka_List_new, kafka_Map_destroy, kafka_Map_new, kafka_Map_put,
+        };
+        // SAFETY: Test code: every map, list, config and partition handle is live until it is
+        // destroyed once below; `err` is a valid slot pointing at null before each call.
+        unsafe {
+            let props = kafka_Map_new();
+            for (key, value) in [
+                (c"bootstrap.servers", c"127.0.0.1:1"),
+                (c"group.id", group),
+                (c"group.protocol", c"consumer"),
+            ] {
+                kafka_Map_put(
+                    props,
+                    key.as_ptr() as *mut std::ffi::c_void,
+                    value.as_ptr() as *mut std::ffi::c_void,
+                );
+            }
+            let mut err = std::ptr::null_mut();
+            let config = kafka_consumer_ConsumerConfig_new(props, &mut err);
+            assert!(err.is_null());
+            kafka_Map_destroy(props);
+            let class = kafka_consumer_KafkaConsumer_new(config, std::ptr::null_mut(), value_deserializer, &mut err);
+            assert!(err.is_null());
+            kafka_consumer_ConsumerConfig_destroy(config);
+            let consumer = kafka_consumer_KafkaConsumer__as_Consumer(class);
+            let partitions = kafka_List_new();
+            let tp = kafka_common_TopicPartition_new(c"t".as_ptr(), 0);
+            kafka_List_add(partitions, tp as *mut std::ffi::c_void);
+            kafka_consumer_Consumer_assign(consumer, partitions, std::ptr::null(), &mut err);
+            assert!(err.is_null());
+            kafka_List_destroy(partitions);
+            kafka_common_TopicPartition_destroy(tp);
+            (class, consumer)
+        }
+    }
+
+    /// `(is_interrupt_error, is_local_illegal_state_error, message)` of an
+    /// owned error, which it frees.
+    ///
+    /// # Safety
+    ///
+    /// `error` must be an owned error handle.
+    unsafe fn classify(error: *mut kafka_common_Error_t) -> (i8, i8, String) {
+        use crate::ffi::common::{kafka_common_Error_destroy, kafka_common_Error_message};
+        use crate::ffi::error_predicates::{
+            kafka_common_Error_is_interrupt_error, kafka_common_Error_is_local_illegal_state_error,
+        };
+        // SAFETY: Per this function's `# Safety`, `error` is an owned error handle, freed once here.
+        unsafe {
+            let message = std::ffi::CStr::from_ptr(kafka_common_Error_message(error))
+                .to_string_lossy()
+                .into_owned();
+            let classified = (
+                kafka_common_Error_is_interrupt_error(error),
+                kafka_common_Error_is_local_illegal_state_error(error),
+                message,
+            );
+            kafka_common_Error_destroy(error);
+            classified
+        }
+    }
+
+    /// The error Java's `FetchBuffer#awaitWakeup` throws, where a cancelled `poll` stops.
+    const FETCH_INTERRUPTED: &str = "Interrupted waiting for results from fetching records";
+
+    /// Cancelling a token from another thread ends a blocking `poll` waiting a
+    /// minute on an unreachable broker with an `InterruptError`, and leaves
+    /// the consumer usable: the single-owner flag is released.
+    #[test]
+    fn cancel_ends_a_waiting_blocking_poll_with_an_interrupt_error() {
+        use crate::ffi::cancellation_token::{kafka_CancellationToken_destroy, kafka_CancellationToken_new};
+        use crate::ffi::consumer::consumer_records::kafka_consumer_ConsumerRecords_destroy;
+        use crate::ffi::consumer::kafka_consumer_Consumer_poll;
+        let (class, consumer) = assigned_consumer(c"cancel-blocking-poll");
+        let token = kafka_CancellationToken_new();
+        let canceller = cancel_after(token, 300);
+        // SAFETY: Test code: the consumer and the token are live until destroyed below; `err` is a
+        // valid slot pointing at null before each call.
+        unsafe {
+            let mut err = std::ptr::null_mut();
+            let started = std::time::Instant::now();
+            let records = kafka_consumer_Consumer_poll(consumer, 60_000, token, &mut err);
+            let elapsed = started.elapsed();
+            assert!(records.is_null());
+            assert!(elapsed < std::time::Duration::from_secs(10), "poll took {elapsed:?}");
+            assert_eq!(classify(err), (1, 0, FETCH_INTERRUPTED.to_string()));
+            canceller.join().unwrap();
+
+            // The flag is released and NULL means no cancellation: a poll goes on as before.
+            let mut err = std::ptr::null_mut();
+            let records = kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), &mut err);
+            assert!(err.is_null(), "{:?}", classify(err));
+            kafka_consumer_ConsumerRecords_destroy(records);
+
+            kafka_CancellationToken_destroy(token);
+            kafka_consumer_KafkaConsumer_destroy(class);
+        }
+    }
+
+    /// Cancelling a token ends a waiting `poll_cb`: its completion fires once,
+    /// with the `InterruptError`, and not again when the consumer is destroyed.
+    #[test]
+    fn cancel_fires_a_waiting_poll_cb_once_with_an_interrupt_error() {
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        use crate::ffi::consumer::{kafka_consumer_Consumer__execute_callbacks, kafka_consumer_Consumer_poll_cb};
+        type Seen = std::sync::Mutex<Vec<(i8, i8, String)>>;
+        unsafe extern "C" fn record(
+            value: *mut crate::ffi::consumer::consumer_records::kafka_consumer_ConsumerRecords_t,
+            error: *mut kafka_common_Error_t,
+            opaque: *mut std::ffi::c_void,
+        ) {
+            assert!(value.is_null(), "a cancelled poll has no records");
+            // SAFETY: Test code: `opaque` is the live `Seen`; the completion owns `error`.
+            unsafe { (*(opaque as *const Seen)).lock().unwrap().push(classify(error)) };
+        }
+        let (class, consumer) = assigned_consumer(c"cancel-poll-cb");
+        let seen = Seen::default();
+        let token = kafka_CancellationToken_new();
+        // SAFETY: Test code: the consumer, the token and `seen` are live until destroyed below.
+        unsafe {
+            kafka_consumer_Consumer_poll_cb(consumer, 60_000, token, Some(record), &seen as *const Seen as *mut _);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            kafka_consumer_Consumer__execute_callbacks(consumer);
+            assert!(seen.lock().unwrap().is_empty(), "still polling");
+            kafka_CancellationToken_cancel(token);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+                kafka_consumer_Consumer__execute_callbacks(consumer);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            kafka_CancellationToken_destroy(token);
+            kafka_consumer_KafkaConsumer_destroy(class);
+        }
+        assert_eq!(*seen.lock().unwrap(), [(1, 0, FETCH_INTERRUPTED.to_string())], "exactly once");
+    }
+
+    /// A token cancelled before the call is a mistake of the caller: the
+    /// blocking form reports a `LocalIllegalStateError` in `out_err`, the
+    /// `_cb` twin through its completion, and nothing runs.
+    #[test]
+    fn an_already_cancelled_token_is_refused_with_an_illegal_state_error() {
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        use crate::ffi::consumer::{
+            kafka_consumer_Consumer__execute_callbacks, kafka_consumer_Consumer_commit_sync,
+            kafka_consumer_Consumer_poll_cb,
+        };
+        type Seen = std::sync::Mutex<Vec<(i8, i8, String)>>;
+        unsafe extern "C" fn record(
+            _value: *mut crate::ffi::consumer::consumer_records::kafka_consumer_ConsumerRecords_t,
+            error: *mut kafka_common_Error_t,
+            opaque: *mut std::ffi::c_void,
+        ) {
+            // SAFETY: Test code: `opaque` is the live `Seen`; the completion owns `error`.
+            unsafe { (*(opaque as *const Seen)).lock().unwrap().push(classify(error)) };
+        }
+        let refused = "cancellation_token is already cancelled: an operation cannot be registered on it".to_string();
+        let (class, consumer) = assigned_consumer(c"cancelled-token");
+        let token = kafka_CancellationToken_new();
+        let seen = Seen::default();
+        // SAFETY: Test code: the consumer, the token and `seen` are live until destroyed below;
+        // `err` is a valid slot pointing at null.
+        unsafe {
+            kafka_CancellationToken_cancel(token);
+            let mut err = std::ptr::null_mut();
+            kafka_consumer_Consumer_commit_sync(consumer, token, &mut err);
+            assert_eq!(classify(err), (0, 1, refused.clone()));
+            kafka_consumer_Consumer_poll_cb(consumer, 60_000, token, Some(record), &seen as *const Seen as *mut _);
+            kafka_consumer_Consumer__execute_callbacks(consumer);
+            kafka_CancellationToken_destroy(token);
+            kafka_consumer_KafkaConsumer_destroy(class);
+        }
+        assert_eq!(*seen.lock().unwrap(), [(0, 1, refused)]);
+    }
+
+    /// Cancels `token` after `ms` milliseconds, from another thread.
+    fn cancel_after(
+        token: *mut crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        ms: u64,
+    ) -> std::thread::JoinHandle<()> {
+        let token_ptr = crate::ffi::callback_queue::SendPtr(token as *mut std::ffi::c_void);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            let token_ptr = token_ptr;
+            // SAFETY: Test code: the token outlives this thread, joined before it is destroyed.
+            unsafe { crate::ffi::cancellation_token::kafka_CancellationToken_cancel(token_ptr.get() as *const _) };
+        })
+    }
+
+    /// A consumer whose close waits: an async commit to the unreachable
+    /// coordinator, which `close` awaits for up to its timeout.
+    ///
+    /// # Safety
+    ///
+    /// `consumer` must be a live consumer.
+    unsafe fn pending_async_commit(consumer: *mut kafka_consumer_Consumer_t) {
+        use crate::ffi::common::topic_partition::{
+            kafka_common_TopicPartition_destroy, kafka_common_TopicPartition_new,
+        };
+        use crate::ffi::consumer::kafka_consumer_Consumer_commit_async_with_offsets_callback;
+        use crate::ffi::consumer::offset_and_metadata::kafka_consumer_OffsetAndMetadata_new;
+        use crate::ffi::util::{kafka_Map_destroy, kafka_Map_new, kafka_Map_put};
+        // SAFETY: Per this function's `# Safety`; every handle is live until destroyed here.
+        unsafe {
+            let mut err = std::ptr::null_mut();
+            let offsets = kafka_Map_new();
+            let tp = kafka_common_TopicPartition_new(c"t".as_ptr(), 0);
+            let offset = kafka_consumer_OffsetAndMetadata_new(5, &mut err);
+            assert!(err.is_null());
+            kafka_Map_put(offsets, tp.cast(), offset.cast());
+            // A callback that reports at once.
+            unsafe extern "C" fn report(
+                self_: *mut std::ffi::c_void,
+                _offsets: *const crate::ffi::util::kafka_Map_t,
+                _error: *const kafka_common_Error_t,
+                _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+                callback_id: i64,
+            ) {
+                // SAFETY: Test code: `self_` is the live consumer that invoked the callback.
+                unsafe {
+                    crate::ffi::consumer::kafka_consumer_Consumer__set_callback_result(
+                        self_ as *const kafka_consumer_Consumer_t,
+                        callback_id,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+            }
+            let callback = crate::ffi::consumer::offset_commit_callback::kafka_consumer_OffsetCommitCallback_new(
+                consumer.cast(),
+                Some(report),
+            );
+            kafka_consumer_Consumer_commit_async_with_offsets_callback(
+                consumer,
+                offsets,
+                callback,
+                std::ptr::null(),
+                &mut err,
+            );
+            assert!(err.is_null(), "{:?}", classify(err));
+            kafka_Map_destroy(offsets);
+            kafka_common_TopicPartition_destroy(tp);
+            crate::ffi::consumer::kafka_consumer_OffsetAndMetadata_destroy(offset);
+        }
+    }
+
+    /// A cancelled `close` (both forms) goes on, as Java's
+    /// `AsyncKafkaConsumer#close`: its auto-commit, interrupted, is logged;
+    /// the interrupt status staying set, the leave group's `addAndGet` stops
+    /// at its check after the `add` and is recorded first, the later waits
+    /// stop at once, the close releases the consumer and then reports that
+    /// interrupt, once.
+    #[test]
+    fn a_cancelled_close_goes_on_and_reports_the_interrupt() {
+        use crate::ffi::cancellation_token::{kafka_CancellationToken_destroy, kafka_CancellationToken_new};
+        use crate::ffi::consumer::close_options::{
+            kafka_consumer_CloseOptions_destroy, kafka_consumer_CloseOptions_new_with_timeout,
+        };
+        use crate::ffi::consumer::{
+            kafka_consumer_Consumer__execute_callbacks, kafka_consumer_Consumer_close_with_options,
+            kafka_consumer_Consumer_close_with_options_cb, kafka_consumer_Consumer_poll,
+        };
+        type Seen = std::sync::Mutex<Vec<Option<(i8, i8, String)>>>;
+        unsafe extern "C" fn record(error: *mut kafka_common_Error_t, opaque: *mut std::ffi::c_void) {
+            // SAFETY: Test code: `opaque` is the live `Seen`; the completion owns `error`.
+            unsafe {
+                (*(opaque as *const Seen))
+                    .lock()
+                    .unwrap()
+                    .push((!error.is_null()).then(|| classify(error)))
+            };
+        }
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+        for blocking in [true, false] {
+            let (class, consumer) = assigned_consumer(c"cancel-close");
+            let seen = Seen::default();
+            // SAFETY: Test code: the consumer, the options, the token and `seen` are live until
+            // destroyed below; `err` is a valid slot pointing at null.
+            unsafe {
+                pending_async_commit(consumer);
+                let options = kafka_consumer_CloseOptions_new_with_timeout(TIMEOUT.as_millis() as i64);
+                let token = kafka_CancellationToken_new();
+                let canceller = cancel_after(token, 100);
+                let started = std::time::Instant::now();
+                if blocking {
+                    let mut err = std::ptr::null_mut();
+                    kafka_consumer_Consumer_close_with_options(consumer, options, token, &mut err);
+                    seen.lock().unwrap().push((!err.is_null()).then(|| classify(err)));
+                } else {
+                    kafka_consumer_Consumer_close_with_options_cb(
+                        consumer,
+                        options,
+                        token,
+                        Some(record),
+                        &seen as *const Seen as *mut _,
+                    );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+                        kafka_consumer_Consumer__execute_callbacks(consumer);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                let elapsed = started.elapsed();
+                canceller.join().unwrap();
+                assert!(
+                    elapsed < TIMEOUT / 2,
+                    "the close stopped waiting for the commit ({blocking}): {elapsed:?}"
+                );
+                // Java's `LeaveGroupOnCloseEvent#toString`, its times masked (`future=` left out, see
+                // `ApplicationEvent::fmt_java`).
+                let masked: Vec<_> = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|outcome| {
+                        outcome.as_ref().map(|(interrupt, illegal_state, message)| {
+                            let mut masked = String::new();
+                            for c in message.chars() {
+                                if !c.is_ascii_digit() {
+                                    masked.push(c);
+                                } else if !masked.ends_with('N') {
+                                    masked.push('N');
+                                }
+                            }
+                            (*interrupt, *illegal_state, masked)
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    masked,
+                    [Some((
+                        1,
+                        0,
+                        "Interrupted waiting for results for application event \
+                         LeaveGroupOnCloseEvent{type=LEAVE_GROUP_ON_CLOSE, enqueuedMs=N, deadlineMs=N}"
+                            .to_string()
+                    ))],
+                    "{blocking}"
+                );
+                kafka_consumer_Consumer__execute_callbacks(consumer);
+                assert_eq!(seen.lock().unwrap().len(), 1, "exactly once");
+                // The consumer is closed: a later call is refused as on a closed consumer.
+                let mut err = std::ptr::null_mut();
+                let records = kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), &mut err);
+                assert!(records.is_null());
+                let (_, _, message) = classify(err);
+                assert_eq!(message, "This consumer has already been closed.");
+                kafka_consumer_CloseOptions_destroy(options);
+                kafka_CancellationToken_destroy(token);
+                kafka_consumer_KafkaConsumer_destroy(class);
+            }
+        }
+    }
+
+    /// A `close` given a token that is already cancelled is refused (both
+    /// forms), and the consumer stays open.
+    #[test]
+    fn a_close_with_an_already_cancelled_token_is_refused() {
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        use crate::ffi::consumer::consumer_records::kafka_consumer_ConsumerRecords_destroy;
+        use crate::ffi::consumer::{
+            kafka_consumer_Consumer__execute_callbacks, kafka_consumer_Consumer_close,
+            kafka_consumer_Consumer_close_cb, kafka_consumer_Consumer_poll,
+        };
+        type Seen = std::sync::Mutex<Vec<(i8, i8, String)>>;
+        unsafe extern "C" fn record(error: *mut kafka_common_Error_t, opaque: *mut std::ffi::c_void) {
+            // SAFETY: Test code: `opaque` is the live `Seen`; the completion owns `error`.
+            unsafe { (*(opaque as *const Seen)).lock().unwrap().push(classify(error)) };
+        }
+        let refused = "cancellation_token is already cancelled: an operation cannot be registered on it".to_string();
+        let (class, consumer) = assigned_consumer(c"cancelled-close");
+        let seen = Seen::default();
+        // SAFETY: Test code: the consumer, the token and `seen` are live until destroyed below;
+        // `err` is a valid slot pointing at null before each call.
+        unsafe {
+            let token = kafka_CancellationToken_new();
+            kafka_CancellationToken_cancel(token);
+            let mut err = std::ptr::null_mut();
+            kafka_consumer_Consumer_close(consumer, token, &mut err);
+            assert_eq!(classify(err), (0, 1, refused.clone()));
+            kafka_consumer_Consumer_close_cb(consumer, token, Some(record), &seen as *const Seen as *mut _);
+            kafka_consumer_Consumer__execute_callbacks(consumer);
+            assert_eq!(*seen.lock().unwrap(), [(0, 1, refused)]);
+            let mut err = std::ptr::null_mut();
+            let records = kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), &mut err);
+            assert!(err.is_null(), "the consumer is still open: {:?}", classify(err));
+            kafka_consumer_ConsumerRecords_destroy(records);
+            kafka_CancellationToken_destroy(token);
+            kafka_consumer_KafkaConsumer_destroy(class);
+        }
+    }
+
+    /// A close whose cancel comes after its last interrupt point, while its
+    /// C deserializer closes, keeps its own outcome, as Java's
+    /// `AsyncKafkaConsumer#close` throws only what an interrupt point recorded;
+    /// a deserializer that reports the interrupt fails the close with it,
+    /// unwrapped (`Deserializers#close`).
+    #[test]
+    fn a_cancel_while_the_deserializer_closes_keeps_the_close_outcome() {
+        use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+            kafka_CancellationToken_t,
+        };
+        use crate::ffi::common::kafka_common_Error_interrupt;
+        use crate::ffi::common::serialization::deserializer::{
+            kafka_common_serialization_Deserializer__set_callback_result,
+            kafka_common_serialization_Deserializer_new_async, kafka_common_serialization_Deserializer_t,
+        };
+        use crate::ffi::consumer::close_options::{
+            kafka_consumer_CloseOptions_destroy, kafka_consumer_CloseOptions_new_with_timeout,
+        };
+        use crate::ffi::consumer::kafka_consumer_Consumer_close_with_options;
+
+        static HANDLE: AtomicPtr<kafka_common_serialization_Deserializer_t> = AtomicPtr::new(std::ptr::null_mut());
+        static REPORT_INTERRUPT: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn deserialize(
+            _self: *mut std::ffi::c_void,
+            _topic: *const std::ffi::c_char,
+            _data: kafka_Bytes_t,
+            _cancellation_token: *const kafka_CancellationToken_t,
+            _id: i64,
+        ) {
+            unreachable!("no record is fetched");
+        }
+        unsafe extern "C" fn close(
+            _self: *mut std::ffi::c_void,
+            cancellation_token: *const kafka_CancellationToken_t,
+            id: i64,
+        ) {
+            // SAFETY: Test code: the close's token, live until the close returns; the handle is
+            // live while the consumer is, and the error is handed over.
+            unsafe {
+                assert!(!cancellation_token.is_null(), "the token of the close");
+                kafka_CancellationToken_cancel(cancellation_token);
+                let error = if REPORT_INTERRUPT.load(Ordering::SeqCst) {
+                    kafka_common_Error_interrupt(c"closing interrupted".as_ptr())
+                } else {
+                    std::ptr::null_mut()
+                };
+                kafka_common_serialization_Deserializer__set_callback_result(
+                    HANDLE.load(Ordering::SeqCst),
+                    id,
+                    std::ptr::null_mut(),
+                    error,
+                );
+            }
+        }
+        for report_interrupt in [false, true] {
+            REPORT_INTERRUPT.store(report_interrupt, Ordering::SeqCst);
+            let handle = kafka_common_serialization_Deserializer_new_async(
+                std::ptr::null_mut(),
+                Some(deserialize),
+                None,
+                None,
+                None,
+                Some(close),
+            );
+            HANDLE.store(handle, Ordering::SeqCst);
+            let (class, consumer) = assigned_consumer_with(c"cancel-in-deserializer-close", handle);
+            // SAFETY: Test code: the consumer, the options and the token are live until destroyed
+            // below; `err` is a valid slot pointing at null.
+            unsafe {
+                let options = kafka_consumer_CloseOptions_new_with_timeout(0);
+                let token = kafka_CancellationToken_new();
+                let mut err = std::ptr::null_mut();
+                kafka_consumer_Consumer_close_with_options(consumer, options, token, &mut err);
+                if report_interrupt {
+                    assert_eq!(classify(err), (1, 0, "closing interrupted".to_string()), "unwrapped");
+                } else {
+                    assert!(err.is_null(), "the close's own outcome: {:?}", classify(err));
+                }
+                kafka_consumer_CloseOptions_destroy(options);
+                kafka_CancellationToken_destroy(token);
+                kafka_consumer_KafkaConsumer_destroy(class);
+            }
+        }
+    }
+
+    /// The C value a deserializer produces while the operation awaiting it is
+    /// cancelled: the call is no interrupt point, so it is never cut off, the
+    /// next call never overlaps it, and its value reaches the operation, which
+    /// stops at its next interrupt point.
+    #[test]
+    fn a_cancel_does_not_interrupt_a_pending_deserializer() {
+        use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new, register,
+        };
+        use crate::ffi::common::serialization::deserializer::{
+            kafka_common_serialization_Deserializer__set_callback_result,
+            kafka_common_serialization_Deserializer_new_async, kafka_common_serialization_Deserializer_t,
+            take_deserializer,
+        };
+
+        static HANDLE: AtomicPtr<kafka_common_serialization_Deserializer_t> = AtomicPtr::new(std::ptr::null_mut());
+        static IN_FLIGHT: AtomicI32 = AtomicI32::new(0);
+        static MAX_IN_FLIGHT: AtomicI32 = AtomicI32::new(0);
+        static CALLS: AtomicI32 = AtomicI32::new(0);
+        unsafe extern "C" fn deserialize_late(
+            _self: *mut std::ffi::c_void,
+            _topic: *const std::ffi::c_char,
+            _data: kafka_Bytes_t,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            id: i64,
+        ) {
+            let call = CALLS.fetch_add(1, Ordering::SeqCst);
+            MAX_IN_FLIGHT.fetch_max(IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let value = Box::into_raw(Box::new(call)).cast();
+                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                // SAFETY: Test code: the handle the deserializer below consumed, live while it is, and
+                // the pending call's id; the value is handed over.
+                unsafe {
+                    kafka_common_serialization_Deserializer__set_callback_result(
+                        HANDLE.load(Ordering::SeqCst),
+                        id,
+                        value,
+                        std::ptr::null_mut(),
+                    )
+                };
+            });
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = kafka_common_serialization_Deserializer_new_async(
+            std::ptr::null_mut(),
+            Some(deserialize_late),
+            None,
+            None,
+            None,
+            None,
+        );
+        HANDLE.store(handle, Ordering::SeqCst);
+        // SAFETY: Test code: the handle just made, consumed once.
+        let deserializer = Arc::new(ArcDeserializer(unsafe { take_deserializer(handle, "deserializer") }));
+        let token = kafka_CancellationToken_new();
+        // SAFETY: Test code: the live token, destroyed last.
+        let cancellation = unsafe { register(token) };
+        let values = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first = {
+            let (deserializer, values) = (Arc::clone(&deserializer), Arc::clone(&values));
+            runtime.spawn(async move {
+                cancellation
+                    .run(async move {
+                        let value = Deserializer::deserialize(&*deserializer, "t", b"v").await?;
+                        values.lock().unwrap().push(value.as_ptr() as usize);
+                        // The next interrupt point, where the cancellation lands.
+                        crate::common::internals::thread_interrupt::interruptible(
+                            std::future::pending::<()>(),
+                            crate::common::internals::thread_interrupt::cause_message,
+                        )
+                        .await
+                    })
+                    .await
+            })
+        };
+        while CALLS.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // SAFETY: Test code: the live token.
+        unsafe { kafka_CancellationToken_cancel(token) };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!first.is_finished(), "the pending call is not interrupted");
+        let error = runtime.block_on(first).unwrap().expect_err("cancelled once the call reported");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(values.lock().unwrap().len(), 1, "the value reached the operation");
+        // The next call starts after the first reported.
+        let second = runtime.block_on(Deserializer::deserialize(&*deserializer, "t", b"v")).unwrap();
+        assert_eq!(MAX_IN_FLIGHT.load(Ordering::SeqCst), 1, "one call at a time");
+        for value in values.lock().unwrap().iter().copied().chain([second.as_ptr() as usize]) {
+            // SAFETY: Test code: each value is the `Box<i32>` a report handed over, freed once.
+            drop(unsafe { Box::from_raw(value as *mut i32) });
+        }
+        drop(deserializer);
+        // SAFETY: Test code: no call uses the token any more.
+        unsafe { kafka_CancellationToken_destroy(token) };
     }
 }

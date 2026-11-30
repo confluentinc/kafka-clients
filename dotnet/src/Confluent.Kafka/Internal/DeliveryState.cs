@@ -180,7 +180,7 @@ internal class DeliveryState
         return false;
     }
 
-    private static void OnCompletion(IntPtr self, IntPtr metadata, IntPtr error, long callbackId)
+    private static void OnCompletion(IntPtr self, IntPtr metadata, IntPtr error, IntPtr cancellationToken, long callbackId)
     {
         try
         {

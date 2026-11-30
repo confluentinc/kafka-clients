@@ -106,7 +106,7 @@ static kafka_common_Error_t *assign_one(kafka_consumer_Consumer_t *c, const char
     kafka_List_t *list = kafka_List_new();
     kafka_List_add(list, tp);
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_assign(c, list, &err);
+    kafka_consumer_Consumer_assign(c, list, NULL, &err);
     kafka_List_destroy(list);
     kafka_common_TopicPartition_destroy(tp);
     return err;
@@ -133,7 +133,7 @@ static void make_consumed_mock(fixture_t *f, const char *topic) {
     kafka_consumer_MockConsumer_add_record(f->mock, record, &err);
     assert_ok(err, "MockConsumer_add_record");
     kafka_consumer_ConsumerRecord_destroy(record);
-    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(f->consumer, 10, &err);
+    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(f->consumer, 10, NULL, &err);
     assert_ok(err, "Consumer_poll");
     TEST_ASSERT_EQUAL_INT32(1, kafka_consumer_ConsumerRecords_count(records));
     kafka_consumer_ConsumerRecords_destroy(records);
@@ -232,14 +232,16 @@ static void probe_record(listener_probe_t *p, const kafka_List_t *partitions, in
     }
 }
 
-static void probe_on_revoked(void *self_, const kafka_List_t *partitions, int64_t callback_id) {
+static void probe_on_revoked(void *self_, const kafka_List_t *partitions, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_probe_t *p = (listener_probe_t *)self_;
     atomic_fetch_add(&p->revoked, 1);
     snapshot_partitions(partitions, p->last_revoked_partitions, sizeof(p->last_revoked_partitions));
     probe_record(p, partitions, callback_id, NULL);
 }
 
-static void probe_on_assigned(void *self_, const kafka_List_t *partitions, int64_t callback_id) {
+static void probe_on_assigned(void *self_, const kafka_List_t *partitions, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_probe_t *p = (listener_probe_t *)self_;
     atomic_fetch_add(&p->assigned, 1);
     if (p->handle != NULL) {
@@ -250,12 +252,12 @@ static void probe_on_assigned(void *self_, const kafka_List_t *partitions, int64
         p->handle_assignment_size = asg == NULL ? -1 : kafka_List_size(asg);
         kafka_List_destroy(asg);
         kafka_common_Error_t *err = NULL;
-        kafka_consumer_ConsumerHandle_commit_sync(p->handle, &err);
+        kafka_consumer_ConsumerHandle_commit_sync(p->handle, NULL, &err);
         p->handle_commit_succeeded = err == NULL;
         kafka_common_Error_destroy(err);
         /* The consumer itself is busy with the operation that invoked us. */
         err = NULL;
-        kafka_consumer_Consumer_commit_sync(p->consumer, &err);
+        kafka_consumer_Consumer_commit_sync(p->consumer, NULL, &err);
         p->consumer_call_concurrent_modification =
             err != NULL && kafka_common_Error_is_local_concurrent_modification_error(err);
         kafka_common_Error_destroy(err);
@@ -265,7 +267,8 @@ static void probe_on_assigned(void *self_, const kafka_List_t *partitions, int64
     probe_record(p, partitions, callback_id, result);
 }
 
-static void probe_on_lost(void *self_, const kafka_List_t *partitions, int64_t callback_id) {
+static void probe_on_lost(void *self_, const kafka_List_t *partitions, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_probe_t *p = (listener_probe_t *)self_;
     atomic_fetch_add(&p->lost, 1);
     probe_record(p, partitions, callback_id, NULL);
@@ -292,7 +295,7 @@ static void subscribe_probe_listener(fixture_t *f, const char *topic, listener_p
     kafka_consumer_ConsumerRebalanceListener_t *listener = probe_listener(p, with_lost);
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)topic);
-    kafka_consumer_Consumer_subscribe_with_topics_listener(f->consumer, topics, listener, &err);
+    kafka_consumer_Consumer_subscribe_with_topics_listener(f->consumer, topics, listener, NULL, &err);
     assert_ok(err, "Consumer_subscribe_with_topics_listener");
     kafka_List_destroy(topics);
     kafka_consumer_ConsumerRebalanceListener_destroy(listener);
@@ -306,7 +309,7 @@ static void subscribe_probe(fixture_t *f, const char *topic, listener_probe_t *p
 static kafka_common_Error_t *rebalance_to(fixture_t *f, const char *topic, int32_t count) {
     kafka_List_t *list = tp_list(topic, count);
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_MockConsumer_rebalance(f->mock, list, &err);
+    kafka_consumer_MockConsumer_rebalance(f->mock, list, NULL, &err);
     tp_list_destroy(list);
     return err;
 }
@@ -341,7 +344,8 @@ static void commit_probe_init(commit_probe_t *p, kafka_consumer_Consumer_t *cons
 /* `kafka_consumer_OffsetCommitCallback_on_complete_fn_t`: `offsets` and
  * `error` are borrowed for the call. */
 static void commit_probe_on_complete(void *self_, const kafka_Map_t *offsets, const kafka_common_Error_t *error,
-                                     int64_t callback_id) {
+                                     const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     commit_probe_t *p = (commit_probe_t *)self_;
     p->thread = pthread_self();
     p->error_was_null = error == NULL;
@@ -390,7 +394,7 @@ static void test_commit_async_with_callback_fires_with_offsets_null_error(void) 
     commit_probe_t probe;
     commit_probe_init(&probe, f.consumer, 1);
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(&probe);
-    kafka_consumer_Consumer_commit_async_with_callback(f.consumer, cb, &err);
+    kafka_consumer_Consumer_commit_async_with_callback(f.consumer, cb, NULL, &err);
     assert_ok(err, "Consumer_commit_async_with_callback");
     kafka_consumer_OffsetCommitCallback_destroy(cb);
 
@@ -403,7 +407,7 @@ static void test_commit_async_with_callback_fires_with_offsets_null_error(void) 
     /* The commit happened before the callback. */
     kafka_List_t *list = tp_list("test", 1);
     kafka_Map_t *committed = NULL;
-    committed = kafka_consumer_Consumer_committed(f.consumer, list, &err);
+    committed = kafka_consumer_Consumer_committed(f.consumer, list, NULL, &err);
     assert_ok(err, "Consumer_committed");
     TEST_ASSERT_EQUAL_INT32(1, kafka_Map_size(committed));
     TEST_ASSERT_EQUAL_INT64(1, kafka_consumer_OffsetAndMetadata_offset(
@@ -429,7 +433,7 @@ static void test_commit_async_with_offsets_callback_echoes_offsets(void) {
     commit_probe_t probe;
     commit_probe_init(&probe, f.consumer, 1);
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(&probe);
-    kafka_consumer_Consumer_commit_async_with_offsets_callback(f.consumer, offsets, cb, &err);
+    kafka_consumer_Consumer_commit_async_with_offsets_callback(f.consumer, offsets, cb, NULL, &err);
     assert_ok(err, "Consumer_commit_async_with_offsets_callback");
     kafka_consumer_OffsetCommitCallback_destroy(cb);
     kafka_Map_destroy(offsets);
@@ -444,7 +448,7 @@ static void test_commit_async_with_offsets_callback_echoes_offsets(void) {
     kafka_List_t *list = kafka_List_new();
     kafka_List_add(list, tp);
     kafka_Map_t *committed = NULL;
-    committed = kafka_consumer_Consumer_committed(f.consumer, list, &err);
+    committed = kafka_consumer_Consumer_committed(f.consumer, list, NULL, &err);
     assert_ok(err, "Consumer_committed");
     const kafka_consumer_OffsetAndMetadata_t *got =
         (const kafka_consumer_OffsetAndMetadata_t *)kafka_Map_get(committed, tp);
@@ -469,7 +473,7 @@ static void test_commit_async_with_callback_cb_queues_the_callback(void) {
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(&probe);
     completion_t completion;
     completion_init(&completion);
-    kafka_consumer_Consumer_commit_async_with_callback_cb(f.consumer, cb, on_void_op, &completion);
+    kafka_consumer_Consumer_commit_async_with_callback_cb(f.consumer, cb, NULL, on_void_op, &completion);
 
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&probe.calls)); /* queued, not run */
@@ -501,7 +505,7 @@ static void test_commit_callback_error_propagates_from_commit(void) {
     probe.raise = "callback failed";
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(&probe);
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_commit_async_with_callback(f.consumer, cb, &err);
+    kafka_consumer_Consumer_commit_async_with_callback(f.consumer, cb, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_TRUE(kafka_common_Error_is_kafka_error(err));
     TEST_ASSERT_EQUAL_STRING("callback failed", kafka_common_Error_message(err));
@@ -511,7 +515,7 @@ static void test_commit_callback_error_propagates_from_commit(void) {
 
     kafka_List_t *list = tp_list("test", 1);
     kafka_Map_t *committed = NULL;
-    committed = kafka_consumer_Consumer_committed(f.consumer, list, &err);
+    committed = kafka_consumer_Consumer_committed(f.consumer, list, NULL, &err);
     assert_ok(err, "Consumer_committed");
     TEST_ASSERT_EQUAL_INT32(1, kafka_Map_size(committed));
     kafka_Map_destroy(committed);
@@ -519,7 +523,7 @@ static void test_commit_callback_error_propagates_from_commit(void) {
 
     /* The consumer is usable again. */
     probe.raise = NULL;
-    kafka_consumer_Consumer_commit_async_with_callback(f.consumer, cb, &err);
+    kafka_consumer_Consumer_commit_async_with_callback(f.consumer, cb, NULL, &err);
     assert_ok(err, "Consumer_commit_async_with_callback");
     TEST_ASSERT_EQUAL_INT(2, atomic_load(&probe.calls));
     kafka_consumer_OffsetCommitCallback_destroy(cb);
@@ -537,7 +541,7 @@ static void test_commit_callback_error_propagates_from_commit_cb(void) {
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(&probe);
     completion_t completion;
     completion_init(&completion);
-    kafka_consumer_Consumer_commit_async_with_callback_cb(f.consumer, cb, on_void_op, &completion);
+    kafka_consumer_Consumer_commit_async_with_callback_cb(f.consumer, cb, NULL, on_void_op, &completion);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &completion.fired, 1));
     kafka_consumer_OffsetCommitCallback_destroy(cb);
 
@@ -557,7 +561,7 @@ typedef struct {
 
 static void *blocking_commit_thread(void *arg) {
     blocking_commit_t *b = (blocking_commit_t *)arg;
-    kafka_consumer_Consumer_commit_async_with_callback(b->f->consumer, b->cb, &b->error);
+    kafka_consumer_Consumer_commit_async_with_callback(b->f->consumer, b->cb, NULL, &b->error);
     atomic_store(&b->returned, 1);
     return NULL;
 }
@@ -672,7 +676,7 @@ static void test_consumer_handle_sync_getters_read_the_mock(void) {
     kafka_List_destroy(l);
 
     kafka_List_t *list = tp_list("test", 1);
-    kafka_consumer_Consumer_pause(f.consumer, list, &err);
+    kafka_consumer_Consumer_pause(f.consumer, list, NULL, &err);
     assert_ok(err, "Consumer_pause");
     l = kafka_consumer_ConsumerHandle_paused(h);
     TEST_ASSERT_EQUAL_INT32(1, kafka_List_size(l));
@@ -694,7 +698,7 @@ static void test_consumer_handle_sync_getters_read_the_mock(void) {
     const kafka_common_TopicPartition_t *assigned = (const kafka_common_TopicPartition_t *)kafka_List_get(list, 0);
     update_beginning_offset(f.mock, "test", 0);
     int64_t handle_lag = -1;
-    TEST_ASSERT_EQUAL_INT8(1, kafka_consumer_ConsumerHandle_current_lag(h, assigned, &handle_lag, &err));
+    TEST_ASSERT_EQUAL_INT8(1, kafka_consumer_ConsumerHandle_current_lag(h, assigned, &handle_lag, NULL, &err));
     assert_ok(err, "ConsumerHandle_current_lag");
     TEST_ASSERT_EQUAL_INT64(0, handle_lag);
     int64_t ten = 10;
@@ -702,29 +706,29 @@ static void test_consumer_handle_sync_getters_read_the_mock(void) {
     kafka_Map_put(ends, (void *)assigned, &ten);
     kafka_consumer_MockConsumer_update_end_offsets(f.mock, ends);
     kafka_Map_destroy(ends);
-    kafka_consumer_Consumer_seek_with_offset(f.consumer, assigned, 4, &err);
+    kafka_consumer_Consumer_seek_with_offset(f.consumer, assigned, 4, NULL, &err);
     assert_ok(err, "Consumer_seek_with_offset");
-    TEST_ASSERT_EQUAL_INT8(1, kafka_consumer_ConsumerHandle_current_lag(h, assigned, &handle_lag, &err));
+    TEST_ASSERT_EQUAL_INT8(1, kafka_consumer_ConsumerHandle_current_lag(h, assigned, &handle_lag, NULL, &err));
     assert_ok(err, "ConsumerHandle_current_lag");
     TEST_ASSERT_EQUAL_INT64(6, handle_lag);
 
     /* The `_cb` twin delivers the same lag through the consumer's queue. */
     lag_completion_t lag_done;
     lag_completion_init(&lag_done);
-    kafka_consumer_ConsumerHandle_current_lag_cb(h, assigned, on_lag, &lag_done);
+    kafka_consumer_ConsumerHandle_current_lag_cb(h, assigned, NULL, on_lag, &lag_done);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &lag_done.fired, 1));
     TEST_ASSERT_NULL(lag_done.error);
     TEST_ASSERT_EQUAL_INT8(1, lag_done.present);
     TEST_ASSERT_EQUAL_INT64(6, lag_done.value);
 
     /* Past the log end the lag is negative and still present. */
-    kafka_consumer_Consumer_seek_with_offset(f.consumer, assigned, 13, &err);
+    kafka_consumer_Consumer_seek_with_offset(f.consumer, assigned, 13, NULL, &err);
     assert_ok(err, "Consumer_seek_with_offset");
-    TEST_ASSERT_EQUAL_INT8(1, kafka_consumer_ConsumerHandle_current_lag(h, assigned, &handle_lag, &err));
+    TEST_ASSERT_EQUAL_INT8(1, kafka_consumer_ConsumerHandle_current_lag(h, assigned, &handle_lag, NULL, &err));
     assert_ok(err, "ConsumerHandle_current_lag");
     TEST_ASSERT_EQUAL_INT64(-3, handle_lag);
     lag_completion_init(&lag_done);
-    kafka_consumer_ConsumerHandle_current_lag_cb(h, assigned, on_lag, &lag_done);
+    kafka_consumer_ConsumerHandle_current_lag_cb(h, assigned, NULL, on_lag, &lag_done);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &lag_done.fired, 1));
     TEST_ASSERT_NULL(lag_done.error);
     TEST_ASSERT_EQUAL_INT8(1, lag_done.present);
@@ -739,7 +743,7 @@ static void test_consumer_handle_sync_getters_read_the_mock(void) {
     kafka_consumer_MockConsumer_update_end_offsets(f.mock, ends);
     kafka_Map_destroy(ends);
     handle_lag = 7;
-    TEST_ASSERT_EQUAL_INT8(0, kafka_consumer_ConsumerHandle_current_lag(h, other, &handle_lag, &err));
+    TEST_ASSERT_EQUAL_INT8(0, kafka_consumer_ConsumerHandle_current_lag(h, other, &handle_lag, NULL, &err));
     TEST_ASSERT_EQUAL_INT64(7, handle_lag);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_argument_error(err));
@@ -773,46 +777,46 @@ static void test_consumer_handle_async_ops_unsupported_on_mock(void) {
     kafka_List_t *list = tp_list("test", 1);
     const kafka_common_TopicPartition_t *tp = (const kafka_common_TopicPartition_t *)kafka_List_get(list, 0);
 
-    kafka_consumer_ConsumerHandle_seek_with_offset(h, tp, 5, &err);
+    kafka_consumer_ConsumerHandle_seek_with_offset(h, tp, 5, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
-    kafka_consumer_ConsumerHandle_seek_to_beginning(h, list, &err);
+    kafka_consumer_ConsumerHandle_seek_to_beginning(h, list, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
 
-    int64_t position = kafka_consumer_ConsumerHandle_position(h, tp, &err);
+    int64_t position = kafka_consumer_ConsumerHandle_position(h, tp, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_EQUAL_INT64(-1, position); /* the failure value */
-    kafka_Map_t *committed = kafka_consumer_ConsumerHandle_committed(h, list, &err);
+    kafka_Map_t *committed = kafka_consumer_ConsumerHandle_committed(h, list, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(committed);
-    kafka_Map_t *begin = kafka_consumer_ConsumerHandle_beginning_offsets(h, list, &err);
+    kafka_Map_t *begin = kafka_consumer_ConsumerHandle_beginning_offsets(h, list, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(begin);
-    kafka_Map_t *committed_timed = kafka_consumer_ConsumerHandle_committed_with_timeout(h, list, 1000, &err);
+    kafka_Map_t *committed_timed = kafka_consumer_ConsumerHandle_committed_with_timeout(h, list, 1000, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(committed_timed);
-    kafka_Map_t *ends_timed = kafka_consumer_ConsumerHandle_end_offsets_with_timeout(h, list, 1000, &err);
+    kafka_Map_t *ends_timed = kafka_consumer_ConsumerHandle_end_offsets_with_timeout(h, list, 1000, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(ends_timed);
-    kafka_List_t *infos = kafka_consumer_ConsumerHandle_partitions_for(h, "test", &err);
+    kafka_List_t *infos = kafka_consumer_ConsumerHandle_partitions_for(h, "test", NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(infos);
-    infos = kafka_consumer_ConsumerHandle_partitions_for_with_timeout(h, "test", 1000, &err);
+    infos = kafka_consumer_ConsumerHandle_partitions_for_with_timeout(h, "test", 1000, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(infos);
-    kafka_Map_t *topics = kafka_consumer_ConsumerHandle_list_topics(h, &err);
+    kafka_Map_t *topics = kafka_consumer_ConsumerHandle_list_topics(h, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(topics);
-    topics = kafka_consumer_ConsumerHandle_list_topics_with_timeout(h, 1000, &err);
+    topics = kafka_consumer_ConsumerHandle_list_topics_with_timeout(h, 1000, NULL, &err);
     assert_mock_handle_unsupported(err);
     err = NULL;
     TEST_ASSERT_NULL(topics);
@@ -824,11 +828,11 @@ static void test_consumer_handle_async_ops_unsupported_on_mock(void) {
     /* The commits work on a mock handle, as Java's MockConsumer commits
      * inside a callback (see test_mock_handle_commits_commit_into_the_mock);
      * the timed forms ignore the timeout, as Java's mock does. */
-    kafka_consumer_ConsumerHandle_commit_sync_with_offsets(h, offsets, &err);
+    kafka_consumer_ConsumerHandle_commit_sync_with_offsets(h, offsets, NULL, &err);
     assert_ok(err, "ConsumerHandle_commit_sync_with_offsets");
-    kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout(h, offsets, 1000, &err);
+    kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout(h, offsets, 1000, NULL, &err);
     assert_ok(err, "ConsumerHandle_commit_sync_with_offsets_timeout");
-    kafka_consumer_ConsumerHandle_commit_sync_with_timeout(h, 1000, &err);
+    kafka_consumer_ConsumerHandle_commit_sync_with_timeout(h, 1000, NULL, &err);
     assert_ok(err, "ConsumerHandle_commit_sync_with_timeout");
     kafka_Map_destroy(offsets);
     kafka_consumer_OffsetAndMetadata_destroy(oam);
@@ -837,7 +841,7 @@ static void test_consumer_handle_async_ops_unsupported_on_mock(void) {
      * queued on the owning consumer's callbacks vector. */
     completion_t completion;
     completion_init(&completion);
-    kafka_consumer_ConsumerHandle_seek_to_beginning_cb(h, list, on_void_op, &completion);
+    kafka_consumer_ConsumerHandle_seek_to_beginning_cb(h, list, NULL, on_void_op, &completion);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &completion.fired, 1));
     TEST_ASSERT_TRUE(pthread_equal(pthread_self(), completion.thread));
     assert_mock_handle_unsupported(completion.error);
@@ -852,7 +856,7 @@ static int64_t mock_committed_offset(fixture_t *f, const char *topic) {
     kafka_common_Error_t *err = NULL;
     kafka_List_t *list = tp_list(topic, 1);
     kafka_Map_t *committed = NULL;
-    committed = kafka_consumer_Consumer_committed(f->consumer, list, &err);
+    committed = kafka_consumer_Consumer_committed(f->consumer, list, NULL, &err);
     assert_ok(err, "Consumer_committed");
     int64_t offset = kafka_Map_size(committed) == 0
                          ? -1
@@ -874,23 +878,23 @@ static void test_mock_handle_commits_commit_into_the_mock(void) {
     kafka_consumer_ConsumerHandle_t *h = kafka_consumer_Consumer_handle(f.consumer);
 
     TEST_ASSERT_EQUAL_INT64(-1, mock_committed_offset(&f, "test"));
-    kafka_consumer_ConsumerHandle_commit_sync(h, &err);
+    kafka_consumer_ConsumerHandle_commit_sync(h, NULL, &err);
     assert_ok(err, "ConsumerHandle_commit_sync");
     TEST_ASSERT_EQUAL_INT64(1, mock_committed_offset(&f, "test"));
 
     kafka_common_TopicPartition_t *tp = kafka_common_TopicPartition_new("test", 0);
-    kafka_consumer_Consumer_seek_with_offset(f.consumer, tp, 7, &err);
+    kafka_consumer_Consumer_seek_with_offset(f.consumer, tp, 7, NULL, &err);
     assert_ok(err, "Consumer_seek_with_offset");
-    kafka_consumer_ConsumerHandle_commit_async(h, &err);
+    kafka_consumer_ConsumerHandle_commit_async(h, NULL, &err);
     assert_ok(err, "ConsumerHandle_commit_async");
     TEST_ASSERT_EQUAL_INT64(7, mock_committed_offset(&f, "test"));
 
-    kafka_consumer_Consumer_seek_with_offset(f.consumer, tp, 8, &err);
+    kafka_consumer_Consumer_seek_with_offset(f.consumer, tp, 8, NULL, &err);
     assert_ok(err, "Consumer_seek_with_offset");
     commit_probe_t probe;
     commit_probe_init(&probe, f.consumer, 1);
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(&probe);
-    kafka_consumer_ConsumerHandle_commit_async_with_callback(h, cb, &err);
+    kafka_consumer_ConsumerHandle_commit_async_with_callback(h, cb, NULL, &err);
     assert_ok(err, "ConsumerHandle_commit_async_with_callback");
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&probe.calls));
     TEST_ASSERT_TRUE(probe.error_was_null);
@@ -899,7 +903,7 @@ static void test_mock_handle_commits_commit_into_the_mock(void) {
     TEST_ASSERT_EQUAL_INT64(8, mock_committed_offset(&f, "test"));
 
     probe.raise = "handle callback failed";
-    kafka_consumer_ConsumerHandle_commit_async_with_callback(h, cb, &err);
+    kafka_consumer_ConsumerHandle_commit_async_with_callback(h, cb, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_EQUAL_STRING("handle callback failed", kafka_common_Error_message(err));
     kafka_common_Error_destroy(err);
@@ -922,14 +926,14 @@ static void test_consumer_handle_wakeup(void) {
     kafka_consumer_ConsumerHandle_destroy(h);
 
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(f.consumer, 10, &err);
+    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(f.consumer, 10, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(records);
     TEST_ASSERT_TRUE(kafka_common_Error_is_wakeup_error(err));
     kafka_common_Error_destroy(err);
     err = NULL;
 
-    records = kafka_consumer_Consumer_poll(f.consumer, 10, &err);
+    records = kafka_consumer_Consumer_poll(f.consumer, 10, NULL, &err);
     assert_ok(err, "Consumer_poll");
     kafka_consumer_ConsumerRecords_destroy(records);
     fixture_destroy(&f);
@@ -947,10 +951,10 @@ static void test_consumer_handle_usable_while_op_in_flight(void) {
     completion_t completion;
     completion_init(&completion);
     kafka_List_t *list = tp_list("test", 1);
-    kafka_consumer_MockConsumer_rebalance_cb(f.mock, list, on_void_op, &completion);
+    kafka_consumer_MockConsumer_rebalance_cb(f.mock, list, NULL, on_void_op, &completion);
 
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_commit_sync(f.consumer, &err);
+    kafka_consumer_Consumer_commit_sync(f.consumer, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_concurrent_modification_error(err));
     kafka_common_Error_destroy(err);
@@ -963,7 +967,7 @@ static void test_consumer_handle_usable_while_op_in_flight(void) {
     TEST_ASSERT_NOT_NULL(asg);
     kafka_List_destroy(asg);
     /* Not a CM rejection: the handle commits into the mock. */
-    kafka_consumer_ConsumerHandle_commit_sync(h, &err);
+    kafka_consumer_ConsumerHandle_commit_sync(h, NULL, &err);
     assert_ok(err, "ConsumerHandle_commit_sync");
     kafka_consumer_ConsumerHandle_destroy(h);
 
@@ -1019,7 +1023,7 @@ static void test_consumer_handle_shares_state_with_real_consumer(void) {
     kafka_consumer_KafkaConsumer_destroy(kc);
 
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_ConsumerHandle_commit_sync(h, &err);
+    kafka_consumer_ConsumerHandle_commit_sync(h, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(err));
     TEST_ASSERT_EQUAL_STRING("consumer destroyed", kafka_common_Error_message(err));
@@ -1057,30 +1061,30 @@ static void test_consumer_handle_outside_a_callback_is_concurrent_modification(v
     kafka_List_t *list = tp_list("handle-topic", 1);
     const kafka_common_TopicPartition_t *tp = (const kafka_common_TopicPartition_t *)kafka_List_get(list, 0);
 
-    kafka_consumer_ConsumerHandle_commit_sync(h, &err);
+    kafka_consumer_ConsumerHandle_commit_sync(h, NULL, &err);
     assert_handle_outside_callback(err);
     err = NULL;
-    kafka_consumer_ConsumerHandle_commit_async(h, &err);
+    kafka_consumer_ConsumerHandle_commit_async(h, NULL, &err);
     assert_handle_outside_callback(err);
     err = NULL;
-    kafka_consumer_ConsumerHandle_pause(h, list, &err);
+    kafka_consumer_ConsumerHandle_pause(h, list, NULL, &err);
     assert_handle_outside_callback(err);
     err = NULL;
-    kafka_consumer_ConsumerHandle_seek_with_offset(h, tp, 5, &err);
+    kafka_consumer_ConsumerHandle_seek_with_offset(h, tp, 5, NULL, &err);
     assert_handle_outside_callback(err);
     err = NULL;
-    int64_t position = kafka_consumer_ConsumerHandle_position(h, tp, &err);
+    int64_t position = kafka_consumer_ConsumerHandle_position(h, tp, NULL, &err);
     assert_handle_outside_callback(err);
     err = NULL;
     TEST_ASSERT_EQUAL_INT64(-1, position); /* the failure value */
-    kafka_Map_t *committed = kafka_consumer_ConsumerHandle_committed(h, list, &err);
+    kafka_Map_t *committed = kafka_consumer_ConsumerHandle_committed(h, list, NULL, &err);
     assert_handle_outside_callback(err);
     err = NULL;
     TEST_ASSERT_NULL(committed);
     /* current_lag waits for the background task (Java's CurrentLagEvent), so
      * it is gated like the other async operations. */
     int64_t lag = 7;
-    int8_t lag_present = kafka_consumer_ConsumerHandle_current_lag(h, tp, &lag, &err);
+    int8_t lag_present = kafka_consumer_ConsumerHandle_current_lag(h, tp, &lag, NULL, &err);
     assert_handle_outside_callback(err);
     err = NULL;
     TEST_ASSERT_EQUAL_INT8(0, lag_present); /* the failure value */
@@ -1098,13 +1102,13 @@ static void test_consumer_handle_outside_a_callback_is_concurrent_modification(v
     /* The `_cb` twin queues the rejection on the consumer's callbacks vector. */
     completion_t completion;
     completion_init(&completion);
-    kafka_consumer_ConsumerHandle_pause_cb(h, list, on_void_op, &completion);
+    kafka_consumer_ConsumerHandle_pause_cb(h, list, NULL, on_void_op, &completion);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &completion.fired, 1));
     TEST_ASSERT_TRUE(pthread_equal(pthread_self(), completion.thread));
     assert_handle_outside_callback(completion.error);
     lag_completion_t lag_done;
     lag_completion_init(&lag_done);
-    kafka_consumer_ConsumerHandle_current_lag_cb(h, tp, on_lag, &lag_done);
+    kafka_consumer_ConsumerHandle_current_lag_cb(h, tp, NULL, on_lag, &lag_done);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &lag_done.fired, 1));
     TEST_ASSERT_EQUAL_INT8(0, lag_done.present);
     TEST_ASSERT_EQUAL_INT64(0, lag_done.value);
@@ -1148,7 +1152,7 @@ static void test_rebalance_listener_assigned_then_revoked(void) {
 
     /* Everything away: revoked(t-0). */
     kafka_List_t *empty = kafka_List_new();
-    kafka_consumer_MockConsumer_rebalance(f.mock, empty, &err);
+    kafka_consumer_MockConsumer_rebalance(f.mock, empty, NULL, &err);
     assert_ok(err, "MockConsumer_rebalance");
     kafka_List_destroy(empty);
     TEST_ASSERT_EQUAL_INT(2, atomic_load(&probe.revoked));
@@ -1179,7 +1183,7 @@ static void test_rebalance_listener_runs_on_calling_thread(void) {
     /* Rebalancing the partition away: revoked (then assigned([])), same
      * thread. */
     kafka_List_t *empty = kafka_List_new();
-    kafka_consumer_MockConsumer_rebalance(f.mock, empty, &err);
+    kafka_consumer_MockConsumer_rebalance(f.mock, empty, NULL, &err);
     assert_ok(err, "MockConsumer_rebalance");
     kafka_List_destroy(empty);
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&probe.revoked));
@@ -1247,7 +1251,7 @@ static void test_rebalance_cb_queues_the_listener_for_the_pump(void) {
     completion_t completion;
     completion_init(&completion);
     kafka_List_t *list = tp_list("t", 1);
-    kafka_consumer_MockConsumer_rebalance_cb(f.mock, list, on_void_op, &completion);
+    kafka_consumer_MockConsumer_rebalance_cb(f.mock, list, NULL, on_void_op, &completion);
 
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&f.pump.notified));
@@ -1351,7 +1355,7 @@ static void test_rebalance_requires_a_subscription(void) {
 static kafka_common_Error_t *lose_one(fixture_t *f, const char *topic, int32_t partition) {
     kafka_List_t *list = tp_list_one(topic, partition);
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_MockConsumer_lose_partitions(f->mock, list, &err);
+    kafka_consumer_MockConsumer_lose_partitions(f->mock, list, NULL, &err);
     tp_list_destroy(list);
     return err;
 }
@@ -1441,7 +1445,7 @@ static void test_lose_partitions_cb_queues_the_listener_for_the_pump(void) {
     completion_init(&completion);
     kafka_List_t *list = tp_list_one("test", 0);
     kafka_List_add(list, kafka_common_TopicPartition_new("test", 0));
-    kafka_consumer_MockConsumer_lose_partitions_cb(f.mock, list, on_void_op, &completion);
+    kafka_consumer_MockConsumer_lose_partitions_cb(f.mock, list, NULL, on_void_op, &completion);
     tp_list_destroy(list);
 
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
@@ -1470,7 +1474,7 @@ static void test_lose_partitions_cb_queues_the_listener_for_the_pump(void) {
     completion_t again;
     completion_init(&again);
     list = tp_list_one("test", 0);
-    kafka_consumer_MockConsumer_lose_partitions_cb(f.mock, list, on_void_op, &again);
+    kafka_consumer_MockConsumer_lose_partitions_cb(f.mock, list, NULL, on_void_op, &again);
     tp_list_destroy(list);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &again.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&again.fired));
@@ -1495,7 +1499,7 @@ static void test_subscribe_with_listener_on_manually_assigned_consumer_fails(voi
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)"t");
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_subscribe_with_topics_listener(f.consumer, topics, listener, &err);
+    kafka_consumer_Consumer_subscribe_with_topics_listener(f.consumer, topics, listener, NULL, &err);
     kafka_List_destroy(topics);
     kafka_consumer_ConsumerRebalanceListener_destroy(listener);
     TEST_ASSERT_NOT_NULL(err);
@@ -1529,7 +1533,7 @@ static void test_listener_calls_consumer_handle_no_deadlock(void) {
     /* The in-callback `ConsumerHandle_wakeup` armed the next poll. */
     update_beginning_offset(f.mock, "t", 0);
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(f.consumer, 10, &err);
+    kafka_consumer_ConsumerRecords_t *records = kafka_consumer_Consumer_poll(f.consumer, 10, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(records); /* the failure value */
     TEST_ASSERT_TRUE(kafka_common_Error_is_wakeup_error(err));
@@ -1662,7 +1666,7 @@ static void test_subscribe_with_topics_listener_cb(void) {
 
     completion_t completion;
     completion_init(&completion);
-    kafka_consumer_Consumer_subscribe_with_topics_listener_cb(f.consumer, topics, listener, on_void_op, &completion);
+    kafka_consumer_Consumer_subscribe_with_topics_listener_cb(f.consumer, topics, listener, NULL, on_void_op, &completion);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &completion.fired, 1));
     TEST_ASSERT_NULL(completion.error);
     TEST_ASSERT_TRUE(pthread_equal(pthread_self(), completion.thread));
@@ -1712,7 +1716,7 @@ static void test_empty_subscribe_keeps_the_listener_until_destroy(void) {
     kafka_consumer_ConsumerRebalanceListener_t *listener = probe_listener(kept, 1);
     kafka_List_t *topics = kafka_List_new();
     kafka_List_add(topics, (void *)"t");
-    kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, &err);
+    kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, NULL, &err);
     assert_ok(err, "Consumer_subscribe_with_topics_listener");
     kafka_List_destroy(topics);
     kafka_consumer_ConsumerRebalanceListener_destroy(listener);
@@ -1720,14 +1724,14 @@ static void test_empty_subscribe_keeps_the_listener_until_destroy(void) {
     // `subscribe([], ignored)`: replaces nothing, so `ignored` may go now.
     listener = probe_listener(ignored, 1);
     kafka_List_t *empty = kafka_List_new();
-    kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, empty, listener, &err);
+    kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, empty, listener, NULL, &err);
     assert_ok(err, "Consumer_subscribe_with_topics_listener([])");
     kafka_consumer_ConsumerRebalanceListener_destroy(listener);
     memset(ignored, 0xAB, sizeof(*ignored));
     free(ignored);
 
     // A listenerless `subscribe([])` keeps it too.
-    kafka_consumer_Consumer_subscribe_with_topics(consumer, empty, &err);
+    kafka_consumer_Consumer_subscribe_with_topics(consumer, empty, NULL, &err);
     assert_ok(err, "Consumer_subscribe_with_topics([])");
     kafka_List_destroy(empty);
     kafka_List_t *subs = consumer_subscription(consumer);
@@ -1735,7 +1739,7 @@ static void test_empty_subscribe_keeps_the_listener_until_destroy(void) {
     kafka_List_destroy(subs);
 
     kafka_consumer_CloseOptions_t *options = kafka_consumer_CloseOptions_new_with_timeout(0);
-    kafka_consumer_Consumer_close_with_options(consumer, options, &err);
+    kafka_consumer_Consumer_close_with_options(consumer, options, NULL, &err);
     assert_ok(err, "Consumer_close_with_options");
     kafka_consumer_CloseOptions_destroy(options);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&kept->revoked) + atomic_load(&kept->assigned));
@@ -1759,7 +1763,7 @@ static void test_destroy_runs_pending_rebalance_cb_listener_and_completion_once(
     completion_t completion;
     completion_init(&completion);
     kafka_List_t *list = tp_list("t", 1);
-    kafka_consumer_MockConsumer_rebalance_cb(f.mock, list, on_void_op, &completion);
+    kafka_consumer_MockConsumer_rebalance_cb(f.mock, list, NULL, on_void_op, &completion);
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&probe.assigned));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&completion.fired));
@@ -1808,7 +1812,8 @@ static kafka_Map_t *one_offset(kafka_common_TopicPartition_t *tp, kafka_consumer
 }
 
 static void nesting_on_complete(void *self_, const kafka_Map_t *offsets, const kafka_common_Error_t *error,
-                                int64_t callback_id) {
+                                const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     (void)offsets;
     (void)error;
     nesting_probe_t *p = (nesting_probe_t *)self_;
@@ -1819,16 +1824,16 @@ static void nesting_on_complete(void *self_, const kafka_Map_t *offsets, const k
     kafka_Map_t *nested = one_offset(tp, &oam, 9);
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(p->inner);
     if (p->cb_form) {
-        kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(p->handle, nested, cb, on_void_op,
+        kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(p->handle, nested, cb, NULL, on_void_op,
                                                                            p->inner_completion);
     } else {
-        kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback(p->handle, nested, cb, &p->nested_error);
+        kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback(p->handle, nested, cb, NULL, &p->nested_error);
     }
     kafka_Map_destroy(nested);
     kafka_consumer_OffsetAndMetadata_destroy(oam);
     /* The consumer itself is busy with the commit that invoked us. */
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_Consumer_commit_async_with_callback(p->consumer, cb, &err);
+    kafka_consumer_Consumer_commit_async_with_callback(p->consumer, cb, NULL, &err);
     p->consumer_call_concurrent_modification =
         err != NULL && kafka_common_Error_is_local_concurrent_modification_error(err);
     kafka_common_Error_destroy(err);
@@ -1843,7 +1848,7 @@ static int64_t committed_offset(kafka_consumer_Consumer_t *consumer, kafka_commo
     kafka_List_t *list = kafka_List_new();
     kafka_List_add(list, tp);
     kafka_Map_t *committed = NULL;
-    committed = kafka_consumer_Consumer_committed(consumer, list, &err);
+    committed = kafka_consumer_Consumer_committed(consumer, list, NULL, &err);
     assert_ok(err, "Consumer_committed");
     const kafka_consumer_OffsetAndMetadata_t *got =
         (const kafka_consumer_OffsetAndMetadata_t *)kafka_Map_get(committed, tp);
@@ -1875,7 +1880,7 @@ static void test_handle_commit_with_callback_inside_callback_nests(void) {
     kafka_common_TopicPartition_t *tp = kafka_common_TopicPartition_new("test", 0);
     kafka_consumer_OffsetAndMetadata_t *oam = NULL;
     kafka_Map_t *offsets = one_offset(tp, &oam, 3);
-    kafka_consumer_Consumer_commit_async_with_offsets_callback(f.consumer, offsets, cb, &err);
+    kafka_consumer_Consumer_commit_async_with_offsets_callback(f.consumer, offsets, cb, NULL, &err);
     assert_ok(err, "Consumer_commit_async_with_offsets_callback");
     kafka_Map_destroy(offsets);
     kafka_consumer_OffsetAndMetadata_destroy(oam);
@@ -1923,7 +1928,7 @@ static void test_handle_commit_with_callback_cb_inside_callback_queues(void) {
     kafka_Map_t *offsets = one_offset(tp, &oam, 3);
     completion_t completion;
     completion_init(&completion);
-    kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(f.consumer, offsets, cb, on_void_op, &completion);
+    kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(f.consumer, offsets, cb, NULL, on_void_op, &completion);
     kafka_Map_destroy(offsets);
     kafka_consumer_OffsetAndMetadata_destroy(oam);
 
@@ -1958,7 +1963,7 @@ static void test_handle_commit_with_callback_after_destroy(void) {
     commit_probe_init(&probe, NULL, 1);
     kafka_consumer_OffsetCommitCallback_t *cb = commit_probe_callback(&probe);
     kafka_common_Error_t *err = NULL;
-    kafka_consumer_ConsumerHandle_commit_async_with_callback(h, cb, &err);
+    kafka_consumer_ConsumerHandle_commit_async_with_callback(h, cb, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(err));
     TEST_ASSERT_EQUAL_STRING("consumer destroyed", kafka_common_Error_message(err));
@@ -1968,19 +1973,19 @@ static void test_handle_commit_with_callback_after_destroy(void) {
     kafka_consumer_OffsetAndMetadata_t *oam = NULL;
     kafka_Map_t *offsets = one_offset(tp, &oam, 1);
     err = NULL;
-    kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback(h, offsets, cb, &err);
+    kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback(h, offsets, cb, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(err));
     kafka_common_Error_destroy(err);
 
     completion_t completion;
     completion_init(&completion);
-    kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(h, offsets, cb, on_void_op, &completion);
+    kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(h, offsets, cb, NULL, on_void_op, &completion);
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&completion.fired));
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(completion.error));
     kafka_common_Error_destroy(completion.error);
     completion_init(&completion);
-    kafka_consumer_ConsumerHandle_commit_async_with_callback_cb(h, cb, on_void_op, &completion);
+    kafka_consumer_ConsumerHandle_commit_async_with_callback_cb(h, cb, NULL, on_void_op, &completion);
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&completion.fired));
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(completion.error));
     kafka_common_Error_destroy(completion.error);

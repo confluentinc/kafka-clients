@@ -161,7 +161,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     for (int32_t i = 0; i < kafka_List_size(resources); i++) {
         const kafka_common_config_ConfigResource_t *resource = kafka_List_get(resources, i);
         kafka_common_Error_t *error = NULL;
-        const kafka_admin_Config_t *config = kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)resource), &error);
+        const kafka_admin_Config_t *config = kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)resource), NULL, &error);
         if (error != NULL) {
             admin_fail(error, "Failed to describe configs of %s", label(resource));
             kafka_common_Error_destroy(error);

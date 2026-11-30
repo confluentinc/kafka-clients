@@ -205,10 +205,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         handle.ReleaseAfterDestroy(AfterDestroy);
     }
 
-    private delegate void NativePartitionsCall(SafeConsumerHandle consumer, IntPtr partitions, ref IntPtr outErr);
+    private delegate void NativePartitionsCall(
+        SafeConsumerHandle consumer, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     private delegate void NativeSubscribeWithListener(
-        SafeConsumerHandle consumer, IntPtr subscription, IntPtr listener, ref IntPtr outErr);
+        SafeConsumerHandle consumer, IntPtr subscription, IntPtr listener, IntPtr cancellationToken, ref IntPtr outErr);
 
     internal SafeConsumerHandle Handle
     {
@@ -480,7 +481,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerSeekWithOffset(_handle, arguments.TopicPartition(topic, number), offset, ref outErr);
+            NativeMethods.ConsumerSeekWithOffset(_handle, arguments.TopicPartition(topic, number), offset, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -513,6 +514,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                 arguments.TopicPartition(topic, number),
                 arguments.OffsetAndMetadata(
                     offsetAndMetadata.Offset(), offsetAndMetadata.LeaderEpoch() ?? -1, offsetAndMetadata.Metadata()),
+                IntPtr.Zero,
                 ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
@@ -536,7 +538,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         {
             IntPtr outErr = IntPtr.Zero;
             sbyte present = NativeMethods.ConsumerCurrentLag(
-                _handle, arguments.TopicPartition(topic, number), out long lag, ref outErr);
+                _handle, arguments.TopicPartition(topic, number), out long lag, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return present != 0 ? lag : null;
         },
@@ -554,7 +556,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerCommitAsync(_handle, ref outErr);
+            NativeMethods.ConsumerCommitAsync(_handle, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -571,7 +573,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(_ => CommitWithRegistration(callback, emptyOffsets: false, callbackHandle =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerCommitAsyncWithCallback(_handle, callbackHandle, ref outErr);
+            NativeMethods.ConsumerCommitAsyncWithCallback(_handle, callbackHandle, IntPtr.Zero, ref outErr);
             return outErr;
         }));
     }
@@ -593,7 +595,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             CommitWithRegistration(callback, snapshot.Count == 0, callbackHandle =>
             {
                 IntPtr outErr = IntPtr.Zero;
-                NativeMethods.ConsumerCommitAsyncWithOffsetsCallback(_handle, map, callbackHandle, ref outErr);
+                NativeMethods.ConsumerCommitAsyncWithOffsetsCallback(_handle, map, callbackHandle, IntPtr.Zero, ref outErr);
                 return outErr;
             });
         });
@@ -690,7 +692,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         IntPtr records = QuerySync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            IntPtr polled = NativeMethods.ConsumerPoll(_handle, timeoutMs, ref outErr);
+            IntPtr polled = NativeMethods.ConsumerPoll(_handle, timeoutMs, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             HoldRecords();
             return polled;
@@ -744,7 +746,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return QuerySync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            IntPtr records = NativeMethods.ConsumerPoll(_handle, timeoutMs, ref outErr);
+            IntPtr records = NativeMethods.ConsumerPoll(_handle, timeoutMs, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             HoldRecords();
             try
@@ -788,6 +790,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                         _handle,
                         arguments.TopicPartition(position.Key.Topic(), position.Key.Partition()),
                         position.Value,
+                        IntPtr.Zero,
                         ref outErr);
                     ThrowIfWaitingCallFailed(ref outErr);
                 }
@@ -823,7 +826,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerSubscribeWithTopics(_handle, arguments.StringList(topicArray), ref outErr);
+            NativeMethods.ConsumerSubscribeWithTopics(_handle, arguments.StringList(topicArray), IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             SettleListener(null, subscribed: true, Unsubscribes(topicArray));
         });
@@ -847,7 +850,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerSubscribeWithPattern(_handle, arguments.SubscriptionPattern(patternText), ref outErr);
+            NativeMethods.ConsumerSubscribeWithPattern(_handle, arguments.SubscriptionPattern(patternText), IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             SettleListener(null, subscribed: true, notRegistered: false);
         });
@@ -884,7 +887,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                 try
                 {
                     IntPtr outErr = IntPtr.Zero;
-                    subscribe(_handle, nativeSubscription, listenerHandle, ref outErr);
+                    subscribe(_handle, nativeSubscription, listenerHandle, IntPtr.Zero, ref outErr);
                     called = true;
                     subscribed = outErr == IntPtr.Zero;
                     notRegistered |= KafkaException.RefusedBeforeRegistering(outErr);
@@ -919,7 +922,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr list = arguments.TopicPartitionList(snapshot);
             MockRecordSlots<TKey, TValue>.InCore[] inCore = slots.SnapshotInCore();
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerRebalance(mock, list, ref outErr);
+            NativeMethods.MockConsumerRebalance(mock, list, IntPtr.Zero, ref outErr);
             DiscardIfTheCoreDid(outErr, slots, inCore, partitions: null);
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
@@ -936,7 +939,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr list = arguments.TopicPartitionList(snapshot);
             MockRecordSlots<TKey, TValue>.InCore[] inCore = slots.SnapshotInCore();
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerLosePartitions(mock, list, ref outErr);
+            NativeMethods.MockConsumerLosePartitions(mock, list, IntPtr.Zero, ref outErr);
             DiscardIfTheCoreDid(outErr, slots, inCore, new HashSet<(string Topic, int Partition)>(snapshot));
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
@@ -1186,7 +1189,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerUnsubscribe(_handle, ref outErr);
+            NativeMethods.ConsumerUnsubscribe(_handle, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -1658,8 +1661,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr topicPartition = arguments.TopicPartition(partition.Topic(), partition.Partition());
             long position = timeoutMs is long ms
-                ? NativeMethods.ConsumerPositionWithTimeout(_handle, topicPartition, ms, ref outErr)
-                : NativeMethods.ConsumerPosition(_handle, topicPartition, ref outErr);
+                ? NativeMethods.ConsumerPositionWithTimeout(_handle, topicPartition, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerPosition(_handle, topicPartition, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return position;
         });
@@ -1670,11 +1673,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             if (timeoutMs is long ms)
             {
-                NativeMethods.ConsumerCommitSyncWithTimeout(_handle, ms, ref outErr);
+                NativeMethods.ConsumerCommitSyncWithTimeout(_handle, ms, IntPtr.Zero, ref outErr);
             }
             else
             {
-                NativeMethods.ConsumerCommitSync(_handle, ref outErr);
+                NativeMethods.ConsumerCommitSync(_handle, IntPtr.Zero, ref outErr);
             }
 
             ThrowIfWaitingCallFailed(ref outErr);
@@ -1687,11 +1690,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr offsets = arguments.OffsetMap(snapshot);
             if (timeoutMs is long ms)
             {
-                NativeMethods.ConsumerCommitSyncWithOffsetsTimeout(_handle, offsets, ms, ref outErr);
+                NativeMethods.ConsumerCommitSyncWithOffsetsTimeout(_handle, offsets, ms, IntPtr.Zero, ref outErr);
             }
             else
             {
-                NativeMethods.ConsumerCommitSyncWithOffsets(_handle, offsets, ref outErr);
+                NativeMethods.ConsumerCommitSyncWithOffsets(_handle, offsets, IntPtr.Zero, ref outErr);
             }
 
             ThrowIfWaitingCallFailed(ref outErr);
@@ -1704,8 +1707,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr partitions = arguments.TopicPartitionList(snapshot);
             IntPtr map = timeoutMs is long ms
-                ? NativeMethods.ConsumerCommittedWithTimeout(_handle, partitions, ms, ref outErr)
-                : NativeMethods.ConsumerCommitted(_handle, partitions, ref outErr);
+                ? NativeMethods.ConsumerCommittedWithTimeout(_handle, partitions, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerCommitted(_handle, partitions, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return CopyCommitted(map, snapshot);
         });
@@ -1726,14 +1729,14 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             if (timeoutMs is long ms)
             {
                 map = beginning
-                    ? NativeMethods.ConsumerBeginningOffsetsWithTimeout(_handle, partitions, ms, ref outErr)
-                    : NativeMethods.ConsumerEndOffsetsWithTimeout(_handle, partitions, ms, ref outErr);
+                    ? NativeMethods.ConsumerBeginningOffsetsWithTimeout(_handle, partitions, ms, IntPtr.Zero, ref outErr)
+                    : NativeMethods.ConsumerEndOffsetsWithTimeout(_handle, partitions, ms, IntPtr.Zero, ref outErr);
             }
             else
             {
                 map = beginning
-                    ? NativeMethods.ConsumerBeginningOffsets(_handle, partitions, ref outErr)
-                    : NativeMethods.ConsumerEndOffsets(_handle, partitions, ref outErr);
+                    ? NativeMethods.ConsumerBeginningOffsets(_handle, partitions, IntPtr.Zero, ref outErr)
+                    : NativeMethods.ConsumerEndOffsets(_handle, partitions, IntPtr.Zero, ref outErr);
             }
 
             ThrowIfWaitingCallFailed(ref outErr);
@@ -1747,8 +1750,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr timestamps = arguments.LongMap(snapshot.Topics, snapshot.Partitions, snapshot.Timestamps, snapshot.Count);
             IntPtr map = timeoutMs is long ms
-                ? NativeMethods.ConsumerOffsetsForTimesWithTimeout(_handle, timestamps, ms, ref outErr)
-                : NativeMethods.ConsumerOffsetsForTimes(_handle, timestamps, ref outErr);
+                ? NativeMethods.ConsumerOffsetsForTimesWithTimeout(_handle, timestamps, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerOffsetsForTimes(_handle, timestamps, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return CopyOffsetsForTimes(map, snapshot);
         });
@@ -1763,8 +1766,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr topicPointer = arguments.Utf8(topic);
             IntPtr list = timeoutMs is long ms
-                ? NativeMethods.ConsumerPartitionsForWithTimeout(_handle, topicPointer, ms, ref outErr)
-                : NativeMethods.ConsumerPartitionsFor(_handle, topicPointer, ref outErr);
+                ? NativeMethods.ConsumerPartitionsForWithTimeout(_handle, topicPointer, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerPartitionsFor(_handle, topicPointer, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return PartitionInfoListMarshal.CopyOutAndDestroy(list);
         });
@@ -1774,8 +1777,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         {
             IntPtr outErr = IntPtr.Zero;
             IntPtr map = timeoutMs is long ms
-                ? NativeMethods.ConsumerListTopicsWithTimeout(_handle, ms, ref outErr)
-                : NativeMethods.ConsumerListTopics(_handle, ref outErr);
+                ? NativeMethods.ConsumerListTopicsWithTimeout(_handle, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerListTopics(_handle, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return TopicPartitionInfoMapMarshal.CopyOutAndDestroy(map);
         });
@@ -1801,7 +1804,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            call(_handle, arguments.TopicPartitionList(snapshot), ref outErr);
+            call(_handle, arguments.TopicPartitionList(snapshot), IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -2095,11 +2098,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                 IntPtr outErr = IntPtr.Zero;
                 if (options == IntPtr.Zero)
                 {
-                    NativeMethods.ConsumerClose(_handle, ref outErr);
+                    NativeMethods.ConsumerClose(_handle, IntPtr.Zero, ref outErr);
                 }
                 else
                 {
-                    NativeMethods.ConsumerCloseWithOptions(_handle, options, ref outErr);
+                    NativeMethods.ConsumerCloseWithOptions(_handle, options, IntPtr.Zero, ref outErr);
                 }
 
                 ReopenIfRefused(ref outErr);
@@ -2971,12 +2974,12 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             if (reason is null)
             {
-                NativeMethods.ConsumerEnforceRebalance(_handle, ref outErr);
+                NativeMethods.ConsumerEnforceRebalance(_handle, IntPtr.Zero, ref outErr);
             }
             else
             {
                 // Java's KIP-848 consumer only logs the reason, so a NUL in it is not refused.
-                NativeMethods.ConsumerEnforceRebalanceWithReason(_handle, arguments.Utf8(reason), ref outErr);
+                NativeMethods.ConsumerEnforceRebalanceWithReason(_handle, arguments.Utf8(reason), IntPtr.Zero, ref outErr);
             }
 
             KafkaException.ThrowIfFfiFailed(ref outErr);
@@ -3071,7 +3074,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         IntPtr outErr = IntPtr.Zero;
         if (_pump is null)
         {
-            NativeMethods.ConsumerClose(_handle, ref outErr);
+            NativeMethods.ConsumerClose(_handle, IntPtr.Zero, ref outErr);
         }
         else
         {

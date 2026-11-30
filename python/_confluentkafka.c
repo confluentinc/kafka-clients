@@ -1582,7 +1582,8 @@ static kafka_common_Error_t* callback_error_from_py_exception(void);
 static void producer_on_completion(void* self_,
                                    const kafka_producer_RecordMetadata_t* metadata,
                                    const kafka_common_Error_t* error,
-                                   int64_t callback_id) {
+                                   const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     kafka_common_Error_t *ffi_err = NULL;
     DeliveryCtx* ctx = (DeliveryCtx*)self_;
     PyGILState_STATE g;
@@ -1803,7 +1804,7 @@ static PyObject* py_Producer_close(PyObject* self, PyObject* args) {
     Producer* p = producer_from_handle(ptr);
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = (kafka_producer_Producer_close(p->producer, &ffi_err), ffi_take(&ffi_err));
+    err = (kafka_producer_Producer_close(p->producer, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     return error_handle_to_py(err);
 }
@@ -2059,7 +2060,7 @@ static PyObject* KafkaFuture_is_done(KafkaFutureObject* self, PyObject* Py_UNUSE
 // Precondition of this object: it wraps only futures whose C `get` does not
 // drain a client's callback queue (every admin future), so this neither waits
 // nor runs the client's callbacks, on any thread. A producer record future
-// (`box_report_future`) would run them on the calling thread; the producer's
+// (`box_send_future`) would run them on the calling thread; the producer's
 // `send()` future is a Python `_KafkaFutureImpl` instead.
 static PyObject* KafkaFuture_get_if_done(KafkaFutureObject* self, PyObject* Py_UNUSED(ignored)) {
     kafka_common_Error_t *ffi_err = NULL;
@@ -2069,7 +2070,7 @@ static PyObject* KafkaFuture_get_if_done(KafkaFutureObject* self, PyObject* Py_U
     void* out = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = (out = kafka_common_KafkaFuture_get(self->handle, &ffi_err), ffi_take(&ffi_err));
+    err = (out = kafka_common_KafkaFuture_get(self->handle, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     return kafka_future_outcome(self, out, err);
 }
@@ -2115,7 +2116,7 @@ static PyObject* KafkaFuture_get_cb(KafkaFutureObject* self, PyObject* args) {
     ctx->cb = cb;
     ctx->fut = self;
     Py_BEGIN_ALLOW_THREADS
-    kafka_common_KafkaFuture_get_cb(self->handle, kafka_future_get_cb, ctx);
+    kafka_common_KafkaFuture_get_cb(self->handle, NULL, kafka_future_get_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -2362,7 +2363,7 @@ static PyObject* py_Producer_send(PyObject* self, PyObject* args) {
         // LocalNullPointerError, which send() raises.
         kafka_common_KafkaFuture_t* none_fut = NULL;
         Py_BEGIN_ALLOW_THREADS
-        err = (none_fut = kafka_producer_Producer_send_with_callback(p->producer, NULL, NULL, &ffi_err),
+        err = (none_fut = kafka_producer_Producer_send_with_callback(p->producer, NULL, NULL, NULL, &ffi_err),
                ffi_take(&ffi_err));
         Py_END_ALLOW_THREADS
         if (none_fut != NULL) ffi_unraisable((kafka_common_KafkaFuture_destroy_err(none_fut, &ffi_err), ffi_take(&ffi_err)));
@@ -2385,7 +2386,7 @@ static PyObject* py_Producer_send(PyObject* self, PyObject* args) {
 
     kafka_common_KafkaFuture_t* fut = NULL;
     Py_BEGIN_ALLOW_THREADS
-    err = (fut = kafka_producer_Producer_send_with_callback(p->producer, rec, cb, &ffi_err), ffi_take(&ffi_err));
+    err = (fut = kafka_producer_Producer_send_with_callback(p->producer, rec, cb, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     // The send consumed the callback handle. The record is read during the call
     // only (it was cloned -- its key and value bytes were read during the call).
@@ -2485,7 +2486,7 @@ static PyObject* py_Producer_send_cb(PyObject* self, PyObject* args) {
         none_ctx->record = rec_obj;
         none_ctx->delivery = NULL;
         none_ctx->producer = p;
-        kafka_producer_Producer_send_with_callback_cb(p->producer, NULL, NULL, producer_send_cb, none_ctx);
+        kafka_producer_Producer_send_with_callback_cb(p->producer, NULL, NULL, NULL, producer_send_cb, none_ctx);
         return PyLong_FromLong(0);
     }
     kafka_producer_ProducerRecord_t* rec =
@@ -2535,7 +2536,7 @@ static PyObject* py_Producer_send_cb(PyObject* self, PyObject* args) {
     // producer_send_cb itself, here, before returning: it re-enters the GIL
     // this thread holds, and the handover completion runs on this thread
     // exactly as the pump runs a queued record's.
-    kafka_producer_Producer_send_with_callback_cb(p->producer, rec, cb, producer_send_cb, ctx);
+    kafka_producer_Producer_send_with_callback_cb(p->producer, rec, cb, NULL, producer_send_cb, ctx);
     // The call consumed the callback handle and copied the record; the record's
     // key/value bytes stay borrowed until producer_send_cb (ctx->record holds
     // them).
@@ -2545,7 +2546,8 @@ static PyObject* py_Producer_send_cb(PyObject* self, PyObject* args) {
 
 // ---- void ops: blocking + _cb ----------------------------------------------
 
-typedef void (*producer_void_op_fn)(const kafka_producer_Producer_t*, kafka_common_Error_t**);
+typedef void (*producer_void_op_fn)(const kafka_producer_Producer_t*, const kafka_CancellationToken_t*,
+                                    kafka_common_Error_t**);
 
 // Shared body of the blocking void ops: GIL released around the call, the
 // OWNED error returned as an int (0 = success).
@@ -2555,7 +2557,7 @@ static PyObject* producer_void_op(PyObject* args, producer_void_op_fn op) {
     Producer* p = producer_from_handle(ptr);
     kafka_common_Error_t* err = NULL;
     Py_BEGIN_ALLOW_THREADS
-    op(p->producer, &err);
+    op(p->producer, NULL, &err);
     Py_END_ALLOW_THREADS
     return error_handle_to_py(err);
 }
@@ -2609,6 +2611,7 @@ static VoidCbCtx* void_cb_ctx_new(PyObject* cb) {
 }
 
 typedef void (*producer_void_cb_op_fn)(const kafka_producer_Producer_t*,
+                                       const kafka_CancellationToken_t*,
                                        void (*)(kafka_common_Error_t*, void*),
                                        void*);
 
@@ -2620,7 +2623,7 @@ static PyObject* producer_void_cb_op(PyObject* args, producer_void_cb_op_fn op) 
     VoidCbCtx* ctx = void_cb_ctx_new(cb);
     if (ctx == NULL) return NULL;
     Py_BEGIN_ALLOW_THREADS
-    op(p->producer, producer_void_cb, ctx);
+    op(p->producer, NULL, producer_void_cb, ctx);
     Py_END_ALLOW_THREADS
     // The completion reports every outcome, a panic included.
     Py_RETURN_NONE;
@@ -2657,6 +2660,7 @@ static PyObject* py_Producer_close_with_timeout_cb(PyObject* self, PyObject* arg
     if (ctx == NULL) return NULL;
     Py_BEGIN_ALLOW_THREADS
     kafka_producer_Producer_close_with_timeout_cb(p->producer, (int64_t)timeout_ms,
+                                                     NULL,
                                                      producer_void_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
@@ -2825,7 +2829,7 @@ static PyObject* py_Producer_send_offsets_to_transaction(PyObject* self, PyObjec
     if (offsets_map_build(spec, &m) < 0) return NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = (kafka_producer_Producer_send_offsets_to_transaction(p->producer, m.map, gm, &ffi_err), ffi_take(&ffi_err));
+    err = (kafka_producer_Producer_send_offsets_to_transaction(p->producer, m.map, gm, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     offsets_map_free(&m);
     return error_handle_to_py(err);
@@ -2850,7 +2854,7 @@ static PyObject* py_Producer_send_offsets_to_transaction_cb(PyObject* self, PyOb
     VoidCbCtx* ctx = void_cb_ctx_new(cb);
     if (ctx == NULL) { offsets_map_free(&m); return NULL; }
     Py_BEGIN_ALLOW_THREADS
-    kafka_producer_Producer_send_offsets_to_transaction_cb(p->producer, m.map, gm, producer_void_cb, ctx);
+    kafka_producer_Producer_send_offsets_to_transaction_cb(p->producer, m.map, gm, NULL, producer_void_cb, ctx);
     Py_END_ALLOW_THREADS
     offsets_map_free(&m);
     Py_RETURN_NONE;
@@ -2890,7 +2894,7 @@ static PyObject* py_Producer_partitions_for(PyObject* self, PyObject* args) {
     kafka_List_t* infos = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = (infos = kafka_producer_Producer_partitions_for(p->producer, topic, &ffi_err), ffi_take(&ffi_err));
+    err = (infos = kafka_producer_Producer_partitions_for(p->producer, topic, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (err != NULL) {
         if (infos != NULL) ffi_unraisable((kafka_List_destroy_err(infos, &ffi_err), ffi_take(&ffi_err)));
@@ -2938,7 +2942,7 @@ static PyObject* py_Producer_partitions_for_cb(PyObject* self, PyObject* args) {
     VoidCbCtx* ctx = void_cb_ctx_new(cb);
     if (ctx == NULL) return NULL;
     Py_BEGIN_ALLOW_THREADS
-    kafka_producer_Producer_partitions_for_cb(p->producer, topic, producer_partitions_for_cb, ctx);
+    kafka_producer_Producer_partitions_for_cb(p->producer, topic, NULL, producer_partitions_for_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -4997,15 +5001,18 @@ static void listener_fire(const char* method, void* self_, const kafka_List_t* p
     PyGILState_Release(g);
 }
 
-static void listener_on_revoked(void* self_, const kafka_List_t* partitions, int64_t callback_id) {
+static void listener_on_revoked(void* self_, const kafka_List_t* partitions, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_fire("_on_revoked", self_, partitions, callback_id);
 }
 
-static void listener_on_assigned(void* self_, const kafka_List_t* partitions, int64_t callback_id) {
+static void listener_on_assigned(void* self_, const kafka_List_t* partitions, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_fire("_on_assigned", self_, partitions, callback_id);
 }
 
-static void listener_on_lost(void* self_, const kafka_List_t* partitions, int64_t callback_id) {
+static void listener_on_lost(void* self_, const kafka_List_t* partitions, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_fire("_on_lost", self_, partitions, callback_id);
 }
 
@@ -5047,7 +5054,8 @@ static int listener_build(Consumer* c, PyObject* adapter, ListenerCtx** out_ctx,
 // The context is released after the call -- unless orphaned, see above; a
 // deferred report goes through the consumer's handle, not the context.
 static void commit_on_complete(void* self_, const kafka_Map_t* offsets,
-                               const kafka_common_Error_t* error, int64_t callback_id) {
+                               const kafka_common_Error_t* error, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     kafka_common_Error_t *ffi_err = NULL;
     CommitCbCtx* ctx = (CommitCbCtx*)self_;
     PyGILState_STATE g;
@@ -5571,7 +5579,7 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     SELF_T s = SELF_FN(h);                                                              \
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP(s, &err);                                                                        \
+    OP(s, NULL, &err);                                                                  \
     Py_END_ALLOW_THREADS                                                                \
     return err_result(err);                                                             \
 }                                                                                       \
@@ -5582,7 +5590,7 @@ static PyObject* py_##pyname##_cb(PyObject* self, PyObject* args) {             
     if (ctx == NULL) return NULL;                                                       \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP_CB(s, producer_void_cb, ctx);                                                    \
+    OP_CB(s, NULL, producer_void_cb, ctx);                                              \
     Py_END_ALLOW_THREADS                                                                \
     Py_RETURN_NONE;                                                                     \
 }
@@ -5597,7 +5605,7 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     SELF_T s = SELF_FN(h);                                                              \
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP(s, l.list, &err);                                                                \
+    OP(s, l.list, NULL, &err);                                                          \
     Py_END_ALLOW_THREADS                                                                \
     tp_list_free(&l);                                                                   \
     return err_result(err);                                                             \
@@ -5611,7 +5619,7 @@ static PyObject* py_##pyname##_cb(PyObject* self, PyObject* args) {             
     if (ctx == NULL) { tp_list_free(&l); return NULL; }                                 \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP_CB(s, l.list, producer_void_cb, ctx);                                            \
+    OP_CB(s, l.list, NULL, producer_void_cb, ctx);                                      \
     Py_END_ALLOW_THREADS                                                                \
     tp_list_free(&l);                                                                   \
     Py_RETURN_NONE;                                                                     \
@@ -5632,8 +5640,8 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     kafka_Map_t* out = NULL;                                                            \
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    if (ms >= 0) out = OP_T(s, l.list, (int64_t)ms, &err);                              \
-    else out = OP(s, l.list, &err);                                                     \
+    if (ms >= 0) out = OP_T(s, l.list, (int64_t)ms, NULL, &err);                        \
+    else out = OP(s, l.list, NULL, &err);                                               \
     Py_END_ALLOW_THREADS                                                                \
     tp_list_free(&l);                                                                   \
     if (err != NULL) { if (out) ffi_unraisable((kafka_Map_destroy_err(out, &ffi_err), ffi_take(&ffi_err))); return cvalue_error(Py_None, err); } \
@@ -5652,8 +5660,8 @@ static PyObject* py_##pyname##_cb(PyObject* self, PyObject* args) {             
     if (ctx == NULL) { tp_list_free(&l); return NULL; }                                 \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    if (ms >= 0) OP_T_CB(s, l.list, (int64_t)ms, consumer_map_cb, ctx);                 \
-    else OP_CB(s, l.list, consumer_map_cb, ctx);                                        \
+    if (ms >= 0) OP_T_CB(s, l.list, (int64_t)ms, NULL, consumer_map_cb, ctx);           \
+    else OP_CB(s, l.list, NULL, consumer_map_cb, ctx);                                  \
     Py_END_ALLOW_THREADS                                                                \
     tp_list_free(&l);                                                                   \
     Py_RETURN_NONE;                                                                     \
@@ -5672,8 +5680,8 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     kafka_Map_t* out = NULL;                                                            \
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    if (ms >= 0) out = OP_T(s, m.map, (int64_t)ms, &err);                               \
-    else out = OP(s, m.map, &err);                                                      \
+    if (ms >= 0) out = OP_T(s, m.map, (int64_t)ms, NULL, &err);                         \
+    else out = OP(s, m.map, NULL, &err);                                                \
     Py_END_ALLOW_THREADS                                                                \
     tp_i64_map_free(&m);                                                                \
     if (err != NULL) { if (out) ffi_unraisable((kafka_Map_destroy_err(out, &ffi_err), ffi_take(&ffi_err))); return cvalue_error(Py_None, err); } \
@@ -5692,8 +5700,8 @@ static PyObject* py_##pyname##_cb(PyObject* self, PyObject* args) {             
     if (ctx == NULL) { tp_i64_map_free(&m); return NULL; }                              \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    if (ms >= 0) OP_T_CB(s, m.map, (int64_t)ms, consumer_map_cb, ctx);                  \
-    else OP_CB(s, m.map, consumer_map_cb, ctx);                                         \
+    if (ms >= 0) OP_T_CB(s, m.map, (int64_t)ms, NULL, consumer_map_cb, ctx);            \
+    else OP_CB(s, m.map, NULL, consumer_map_cb, ctx);                                   \
     Py_END_ALLOW_THREADS                                                                \
     tp_i64_map_free(&m);                                                                \
     Py_RETURN_NONE;                                                                     \
@@ -5713,7 +5721,7 @@ static PyObject* py_##prefix##_seek(PyObject* self, PyObject* args) {           
     SELF_T s = SELF_FN(h);                                                              \
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP(s, tp, (int64_t)offset, &err);                                                   \
+    OP(s, tp, (int64_t)offset, NULL, &err);                                             \
     Py_END_ALLOW_THREADS                                                                \
     ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     return err_result(err);                                                             \
@@ -5728,7 +5736,7 @@ static PyObject* py_##prefix##_seek_cb(PyObject* self, PyObject* args) {        
     if (ctx == NULL) { ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); return NULL; } \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP_CB(s, tp, (int64_t)offset, producer_void_cb, ctx);                               \
+    OP_CB(s, tp, (int64_t)offset, NULL, producer_void_cb, ctx);                         \
     Py_END_ALLOW_THREADS                                                                \
     ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     Py_RETURN_NONE;                                                                     \
@@ -5748,7 +5756,7 @@ static PyObject* py_##prefix##_seek_with_metadata(PyObject* self, PyObject* args
     }                                                                                   \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP_M(s, tp, oam, &err);                                                             \
+    OP_M(s, tp, oam, NULL, &err);                                                       \
     Py_END_ALLOW_THREADS                                                                \
     ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     ffi_unraisable((kafka_consumer_OffsetAndMetadata_destroy_err(oam, &ffi_err), ffi_take(&ffi_err))); \
@@ -5784,7 +5792,7 @@ static PyObject* py_##prefix##_seek_with_metadata_cb(PyObject* self, PyObject* a
     }                                                                                   \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP_M_CB(s, tp, oam, producer_void_cb, ctx);                                         \
+    OP_M_CB(s, tp, oam, NULL, producer_void_cb, ctx);                                   \
     Py_END_ALLOW_THREADS                                                                \
     ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     ffi_unraisable((kafka_consumer_OffsetAndMetadata_destroy_err(oam, &ffi_err), ffi_take(&ffi_err))); \
@@ -5804,8 +5812,8 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     int64_t pos = -1;                                                                   \
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    if (ms >= 0) pos = OP_T(s, tp, (int64_t)ms, &err);                                  \
-    else pos = OP(s, tp, &err);                                                         \
+    if (ms >= 0) pos = OP_T(s, tp, (int64_t)ms, NULL, &err);                            \
+    else pos = OP(s, tp, NULL, &err);                                                   \
     Py_END_ALLOW_THREADS                                                                \
     ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     PyObject* value = PyLong_FromLongLong((long long)(err ? -1 : pos));                 \
@@ -5824,8 +5832,8 @@ static PyObject* py_##pyname##_cb(PyObject* self, PyObject* args) {             
     if (ctx == NULL) { ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); return NULL; } \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    if (ms >= 0) OP_T_CB(s, tp, (int64_t)ms, consumer_i64_cb, ctx);                     \
-    else OP_CB(s, tp, consumer_i64_cb, ctx);                                            \
+    if (ms >= 0) OP_T_CB(s, tp, (int64_t)ms, NULL, consumer_i64_cb, ctx);               \
+    else OP_CB(s, tp, NULL, consumer_i64_cb, ctx);                                      \
     Py_END_ALLOW_THREADS                                                                \
     ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     Py_RETURN_NONE;                                                                     \
@@ -5845,11 +5853,11 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
     if (with_offsets) {                                                                 \
-        if (ms >= 0) OP_OT(s, m.map, (int64_t)ms, &err);                                \
-        else OP_O(s, m.map, &err);                                                      \
+        if (ms >= 0) OP_OT(s, m.map, (int64_t)ms, NULL, &err);                          \
+        else OP_O(s, m.map, NULL, &err);                                                \
     } else {                                                                            \
-        if (ms >= 0) OP_T(s, (int64_t)ms, &err);                                        \
-        else OP(s, &err);                                                               \
+        if (ms >= 0) OP_T(s, (int64_t)ms, NULL, &err);                                  \
+        else OP(s, NULL, &err);                                                         \
     }                                                                                   \
     Py_END_ALLOW_THREADS                                                                \
     if (with_offsets) offsets_map_free(&m);                                             \
@@ -5866,11 +5874,11 @@ static PyObject* py_##pyname##_cb(PyObject* self, PyObject* args) {             
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
     if (with_offsets) {                                                                 \
-        if (ms >= 0) OP_OT_CB(s, m.map, (int64_t)ms, producer_void_cb, ctx);            \
-        else OP_O_CB(s, m.map, producer_void_cb, ctx);                                  \
+        if (ms >= 0) OP_OT_CB(s, m.map, (int64_t)ms, NULL, producer_void_cb, ctx);      \
+        else OP_O_CB(s, m.map, NULL, producer_void_cb, ctx);                            \
     } else {                                                                            \
-        if (ms >= 0) OP_T_CB(s, (int64_t)ms, producer_void_cb, ctx);                    \
-        else OP_CB(s, producer_void_cb, ctx);                                           \
+        if (ms >= 0) OP_T_CB(s, (int64_t)ms, NULL, producer_void_cb, ctx);              \
+        else OP_CB(s, NULL, producer_void_cb, ctx);                                     \
     }                                                                                   \
     Py_END_ALLOW_THREADS                                                                \
     if (with_offsets) offsets_map_free(&m);                                             \
@@ -5938,7 +5946,7 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     int8_t present = 0;                                                                 \
     kafka_common_Error_t* err = NULL;                                                   \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    present = OP(s, tp, &lag, &err);                                                    \
+    present = OP(s, tp, &lag, NULL, &err);                                              \
     Py_END_ALLOW_THREADS                                                                \
     if (tp) ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     if (err || !present) { present = 0; lag = 0; }                                      \
@@ -5960,7 +5968,7 @@ static PyObject* py_##pyname(PyObject* self, PyObject* args) {                  
     if (ctx == NULL) { if (tp) ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); return NULL; } \
     SELF_T s = SELF_FN(h);                                                              \
     Py_BEGIN_ALLOW_THREADS                                                              \
-    OP_CB(s, tp, consumer_optional_i64_cb, ctx);                                        \
+    OP_CB(s, tp, NULL, consumer_optional_i64_cb, ctx);                                  \
     Py_END_ALLOW_THREADS                                                                \
     if (tp) ffi_unraisable((kafka_common_TopicPartition_destroy_err(tp, &ffi_err), ffi_take(&ffi_err))); \
     Py_RETURN_NONE;                                                                     \
@@ -5983,7 +5991,7 @@ static PyObject* py_Consumer_enforce_rebalance_with_reason(PyObject* self, PyObj
     kafka_consumer_Consumer_t* s = consumer_self(h);
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = (kafka_consumer_Consumer_enforce_rebalance_with_reason(s, reason, &ffi_err), ffi_take(&ffi_err));
+    err = (kafka_consumer_Consumer_enforce_rebalance_with_reason(s, reason, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     return err_result(err);
 }
@@ -5995,7 +6003,7 @@ static PyObject* py_Consumer_enforce_rebalance_with_reason_cb(PyObject* self, Py
     if (ctx == NULL) return NULL;
     kafka_consumer_Consumer_t* s = consumer_self(h);
     Py_BEGIN_ALLOW_THREADS
-    kafka_consumer_Consumer_enforce_rebalance_with_reason_cb(s, reason, producer_void_cb, ctx);
+    kafka_consumer_Consumer_enforce_rebalance_with_reason_cb(s, reason, NULL, producer_void_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -6009,7 +6017,7 @@ static PyObject* py_Consumer_poll(PyObject* self, PyObject* args) {
     kafka_consumer_ConsumerRecords_t* records = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = (records = kafka_consumer_Consumer_poll(s, (int64_t)ms, &ffi_err), ffi_take(&ffi_err));
+    err = (records = kafka_consumer_Consumer_poll(s, (int64_t)ms, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (err != NULL) {
         if (records) ffi_unraisable((kafka_consumer_ConsumerRecords_destroy_err(records, &ffi_err), ffi_take(&ffi_err)));
@@ -6032,7 +6040,7 @@ static PyObject* py_Consumer_poll_cb(PyObject* self, PyObject* args) {
     ctx->copy_bytes = consumer_from_handle(h)->is_mock;
     kafka_consumer_Consumer_t* s = consumer_self(h);
     Py_BEGIN_ALLOW_THREADS
-    kafka_consumer_Consumer_poll_cb(s, (int64_t)ms, consumer_poll_cb, ctx);
+    kafka_consumer_Consumer_poll_cb(s, (int64_t)ms, NULL, consumer_poll_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -6082,7 +6090,7 @@ static PyObject* py_Consumer_close(PyObject* self, PyObject* args) {
     kafka_consumer_Consumer_t* s = consumer_self(h);
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = opts ? (kafka_consumer_Consumer_close_with_options(s, opts, &ffi_err), ffi_take(&ffi_err)) : (kafka_consumer_Consumer_close(s, &ffi_err), ffi_take(&ffi_err));
+    err = opts ? (kafka_consumer_Consumer_close_with_options(s, opts, NULL, &ffi_err), ffi_take(&ffi_err)) : (kafka_consumer_Consumer_close(s, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (opts) ffi_unraisable((kafka_consumer_CloseOptions_destroy_err(opts, &ffi_err), ffi_take(&ffi_err)));
     return err_result(err);
@@ -6098,8 +6106,8 @@ static PyObject* py_Consumer_close_cb(PyObject* self, PyObject* args) {
     if (ctx == NULL) { if (opts) ffi_unraisable((kafka_consumer_CloseOptions_destroy_err(opts, &ffi_err), ffi_take(&ffi_err))); return NULL; }
     kafka_consumer_Consumer_t* s = consumer_self(h);
     Py_BEGIN_ALLOW_THREADS
-    if (opts) kafka_consumer_Consumer_close_with_options_cb(s, opts, producer_void_cb, ctx);
-    else kafka_consumer_Consumer_close_cb(s, producer_void_cb, ctx);
+    if (opts) kafka_consumer_Consumer_close_with_options_cb(s, opts, NULL, producer_void_cb, ctx);
+    else kafka_consumer_Consumer_close_cb(s, NULL, producer_void_cb, ctx);
     Py_END_ALLOW_THREADS
     if (opts) ffi_unraisable((kafka_consumer_CloseOptions_destroy_err(opts, &ffi_err), ffi_take(&ffi_err)));  // copied during the call
     Py_RETURN_NONE;
@@ -6164,8 +6172,8 @@ static PyObject* py_Consumer_subscribe(PyObject* self, PyObject* args) {
     kafka_consumer_Consumer_t* s = c->consumer;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = has_listener ? (kafka_consumer_Consumer_subscribe_with_topics_listener(s, tl.list, listener, &ffi_err), ffi_take(&ffi_err))
-                   : (kafka_consumer_Consumer_subscribe_with_topics(s, tl.list, &ffi_err), ffi_take(&ffi_err));
+    err = has_listener ? (kafka_consumer_Consumer_subscribe_with_topics_listener(s, tl.list, listener, NULL, &ffi_err), ffi_take(&ffi_err))
+                   : (kafka_consumer_Consumer_subscribe_with_topics(s, tl.list, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (listener) ffi_unraisable((kafka_consumer_ConsumerRebalanceListener_destroy_err(listener, &ffi_err), ffi_take(&ffi_err)));  // registration copied
     int replaces = subscribe_replaces_listener(c, &tl);
@@ -6191,8 +6199,8 @@ static PyObject* py_Consumer_subscribe_cb(PyObject* self, PyObject* args) {
     }
     kafka_consumer_Consumer_t* s = c->consumer;
     Py_BEGIN_ALLOW_THREADS
-    if (has_listener) kafka_consumer_Consumer_subscribe_with_topics_listener_cb(s, tl.list, listener, consumer_subscribe_cb, ctx);
-    else kafka_consumer_Consumer_subscribe_with_topics_cb(s, tl.list, consumer_subscribe_cb, ctx);
+    if (has_listener) kafka_consumer_Consumer_subscribe_with_topics_listener_cb(s, tl.list, listener, NULL, consumer_subscribe_cb, ctx);
+    else kafka_consumer_Consumer_subscribe_with_topics_cb(s, tl.list, NULL, consumer_subscribe_cb, ctx);
     Py_END_ALLOW_THREADS
     if (listener) ffi_unraisable((kafka_consumer_ConsumerRebalanceListener_destroy_err(listener, &ffi_err), ffi_take(&ffi_err)));  // registration copied
     str_list_free(&tl);
@@ -6218,8 +6226,8 @@ static PyObject* py_Consumer_subscribe_pattern(PyObject* self, PyObject* args) {
     kafka_consumer_Consumer_t* s = c->consumer;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = has_listener ? (kafka_consumer_Consumer_subscribe_with_pattern_listener(s, sp, listener, &ffi_err), ffi_take(&ffi_err))
-                   : (kafka_consumer_Consumer_subscribe_with_pattern(s, sp, &ffi_err), ffi_take(&ffi_err));
+    err = has_listener ? (kafka_consumer_Consumer_subscribe_with_pattern_listener(s, sp, listener, NULL, &ffi_err), ffi_take(&ffi_err))
+                   : (kafka_consumer_Consumer_subscribe_with_pattern(s, sp, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (sp) ffi_unraisable((kafka_consumer_SubscriptionPattern_destroy_err(sp, &ffi_err), ffi_take(&ffi_err)));
     if (listener) ffi_unraisable((kafka_consumer_ConsumerRebalanceListener_destroy_err(listener, &ffi_err), ffi_take(&ffi_err)));
@@ -6246,8 +6254,8 @@ static PyObject* py_Consumer_subscribe_pattern_cb(PyObject* self, PyObject* args
     }
     kafka_consumer_Consumer_t* s = c->consumer;
     Py_BEGIN_ALLOW_THREADS
-    if (has_listener) kafka_consumer_Consumer_subscribe_with_pattern_listener_cb(s, sp, listener, consumer_subscribe_cb, ctx);
-    else kafka_consumer_Consumer_subscribe_with_pattern_cb(s, sp, consumer_subscribe_cb, ctx);
+    if (has_listener) kafka_consumer_Consumer_subscribe_with_pattern_listener_cb(s, sp, listener, NULL, consumer_subscribe_cb, ctx);
+    else kafka_consumer_Consumer_subscribe_with_pattern_cb(s, sp, NULL, consumer_subscribe_cb, ctx);
     Py_END_ALLOW_THREADS
     if (sp) ffi_unraisable((kafka_consumer_SubscriptionPattern_destroy_err(sp, &ffi_err), ffi_take(&ffi_err)));
     if (listener) ffi_unraisable((kafka_consumer_ConsumerRebalanceListener_destroy_err(listener, &ffi_err), ffi_take(&ffi_err)));
@@ -6270,7 +6278,7 @@ static PyObject* py_Consumer_commit_async(PyObject* self, PyObject* args) {
     kafka_common_Error_t* err;
     if (spec == Py_None && adapter == Py_None) {
         Py_BEGIN_ALLOW_THREADS
-        err = (kafka_consumer_Consumer_commit_async(s, &ffi_err), ffi_take(&ffi_err));
+        err = (kafka_consumer_Consumer_commit_async(s, NULL, &ffi_err), ffi_take(&ffi_err));
         Py_END_ALLOW_THREADS
         return err_result(err);
     }
@@ -6287,8 +6295,8 @@ static PyObject* py_Consumer_commit_async(PyObject* self, PyObject* args) {
         return NULL;
     }
     Py_BEGIN_ALLOW_THREADS
-    err = with_offsets ? (kafka_consumer_Consumer_commit_async_with_offsets_callback(s, m.map, cbh, &ffi_err), ffi_take(&ffi_err))
-                       : (kafka_consumer_Consumer_commit_async_with_callback(s, cbh, &ffi_err), ffi_take(&ffi_err));
+    err = with_offsets ? (kafka_consumer_Consumer_commit_async_with_offsets_callback(s, m.map, cbh, NULL, &ffi_err), ffi_take(&ffi_err))
+                       : (kafka_consumer_Consumer_commit_async_with_callback(s, cbh, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     ffi_unraisable((kafka_consumer_OffsetCommitCallback_destroy_err(cbh, &ffi_err), ffi_take(&ffi_err)));  // registration copied
     if (with_offsets) offsets_map_free(&m);
@@ -6334,7 +6342,7 @@ static PyObject* py_Consumer_commit_async_cb(PyObject* self, PyObject* args) {
         VoidCbCtx* vctx = void_cb_ctx_new(cb);
         if (vctx == NULL) return NULL;
         Py_BEGIN_ALLOW_THREADS
-        kafka_consumer_Consumer_commit_async_cb(s, producer_void_cb, vctx);
+        kafka_consumer_Consumer_commit_async_cb(s, NULL, producer_void_cb, vctx);
         Py_END_ALLOW_THREADS
         Py_RETURN_NONE;
     }
@@ -6359,8 +6367,8 @@ static PyObject* py_Consumer_commit_async_cb(PyObject* self, PyObject* args) {
         return NULL;
     }
     Py_BEGIN_ALLOW_THREADS
-    if (with_offsets) kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(s, m.map, cbh, consumer_commit_async_cb, ctx);
-    else kafka_consumer_Consumer_commit_async_with_callback_cb(s, cbh, consumer_commit_async_cb, ctx);
+    if (with_offsets) kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(s, m.map, cbh, NULL, consumer_commit_async_cb, ctx);
+    else kafka_consumer_Consumer_commit_async_with_callback_cb(s, cbh, NULL, consumer_commit_async_cb, ctx);
     Py_END_ALLOW_THREADS
     ffi_unraisable((kafka_consumer_OffsetCommitCallback_destroy_err(cbh, &ffi_err), ffi_take(&ffi_err)));  // registration copied
     if (with_offsets) offsets_map_free(&m);
@@ -6376,8 +6384,8 @@ static PyObject* py_Consumer_partitions_for(PyObject* self, PyObject* args) {
     kafka_List_t* infos = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) err = (infos = kafka_consumer_Consumer_partitions_for_with_timeout(s, topic, (int64_t)ms, &ffi_err), ffi_take(&ffi_err));
-    else err = (infos = kafka_consumer_Consumer_partitions_for(s, topic, &ffi_err), ffi_take(&ffi_err));
+    if (ms >= 0) err = (infos = kafka_consumer_Consumer_partitions_for_with_timeout(s, topic, (int64_t)ms, NULL, &ffi_err), ffi_take(&ffi_err));
+    else err = (infos = kafka_consumer_Consumer_partitions_for(s, topic, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (err != NULL) {
         if (infos) ffi_unraisable((kafka_List_destroy_err(infos, &ffi_err), ffi_take(&ffi_err)));
@@ -6397,8 +6405,8 @@ static PyObject* py_Consumer_partitions_for_cb(PyObject* self, PyObject* args) {
     if (ctx == NULL) return NULL;
     kafka_consumer_Consumer_t* s = consumer_self(h);
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) kafka_consumer_Consumer_partitions_for_with_timeout_cb(s, topic, (int64_t)ms, consumer_list_cb, ctx);
-    else kafka_consumer_Consumer_partitions_for_cb(s, topic, consumer_list_cb, ctx);
+    if (ms >= 0) kafka_consumer_Consumer_partitions_for_with_timeout_cb(s, topic, (int64_t)ms, NULL, consumer_list_cb, ctx);
+    else kafka_consumer_Consumer_partitions_for_cb(s, topic, NULL, consumer_list_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -6412,8 +6420,8 @@ static PyObject* py_Consumer_list_topics(PyObject* self, PyObject* args) {
     kafka_Map_t* out = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) err = (out = kafka_consumer_Consumer_list_topics_with_timeout(s, (int64_t)ms, &ffi_err), ffi_take(&ffi_err));
-    else err = (out = kafka_consumer_Consumer_list_topics(s, &ffi_err), ffi_take(&ffi_err));
+    if (ms >= 0) err = (out = kafka_consumer_Consumer_list_topics_with_timeout(s, (int64_t)ms, NULL, &ffi_err), ffi_take(&ffi_err));
+    else err = (out = kafka_consumer_Consumer_list_topics(s, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (err != NULL) {
         if (out) ffi_unraisable((kafka_Map_destroy_err(out, &ffi_err), ffi_take(&ffi_err)));
@@ -6433,8 +6441,8 @@ static PyObject* py_Consumer_list_topics_cb(PyObject* self, PyObject* args) {
     if (ctx == NULL) return NULL;
     kafka_consumer_Consumer_t* s = consumer_self(h);
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) kafka_consumer_Consumer_list_topics_with_timeout_cb(s, (int64_t)ms, consumer_map_cb, ctx);
-    else kafka_consumer_Consumer_list_topics_cb(s, consumer_map_cb, ctx);
+    if (ms >= 0) kafka_consumer_Consumer_list_topics_with_timeout_cb(s, (int64_t)ms, NULL, consumer_map_cb, ctx);
+    else kafka_consumer_Consumer_list_topics_cb(s, NULL, consumer_map_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -6550,8 +6558,8 @@ static PyObject* py_ConsumerHandle_partitions_for(PyObject* self, PyObject* args
     kafka_List_t* infos = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) err = (infos = kafka_consumer_ConsumerHandle_partitions_for_with_timeout(s, topic, (int64_t)ms, &ffi_err), ffi_take(&ffi_err));
-    else err = (infos = kafka_consumer_ConsumerHandle_partitions_for(s, topic, &ffi_err), ffi_take(&ffi_err));
+    if (ms >= 0) err = (infos = kafka_consumer_ConsumerHandle_partitions_for_with_timeout(s, topic, (int64_t)ms, NULL, &ffi_err), ffi_take(&ffi_err));
+    else err = (infos = kafka_consumer_ConsumerHandle_partitions_for(s, topic, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (err != NULL) {
         if (infos) ffi_unraisable((kafka_List_destroy_err(infos, &ffi_err), ffi_take(&ffi_err)));
@@ -6571,8 +6579,8 @@ static PyObject* py_ConsumerHandle_partitions_for_cb(PyObject* self, PyObject* a
     if (ctx == NULL) return NULL;
     const kafka_consumer_ConsumerHandle_t* s = handle_self(h);
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) kafka_consumer_ConsumerHandle_partitions_for_with_timeout_cb(s, topic, (int64_t)ms, consumer_list_cb, ctx);
-    else kafka_consumer_ConsumerHandle_partitions_for_cb(s, topic, consumer_list_cb, ctx);
+    if (ms >= 0) kafka_consumer_ConsumerHandle_partitions_for_with_timeout_cb(s, topic, (int64_t)ms, NULL, consumer_list_cb, ctx);
+    else kafka_consumer_ConsumerHandle_partitions_for_cb(s, topic, NULL, consumer_list_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -6586,8 +6594,8 @@ static PyObject* py_ConsumerHandle_list_topics(PyObject* self, PyObject* args) {
     kafka_Map_t* out = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) err = (out = kafka_consumer_ConsumerHandle_list_topics_with_timeout(s, (int64_t)ms, &ffi_err), ffi_take(&ffi_err));
-    else err = (out = kafka_consumer_ConsumerHandle_list_topics(s, &ffi_err), ffi_take(&ffi_err));
+    if (ms >= 0) err = (out = kafka_consumer_ConsumerHandle_list_topics_with_timeout(s, (int64_t)ms, NULL, &ffi_err), ffi_take(&ffi_err));
+    else err = (out = kafka_consumer_ConsumerHandle_list_topics(s, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (err != NULL) {
         if (out) ffi_unraisable((kafka_Map_destroy_err(out, &ffi_err), ffi_take(&ffi_err)));
@@ -6607,8 +6615,8 @@ static PyObject* py_ConsumerHandle_list_topics_cb(PyObject* self, PyObject* args
     if (ctx == NULL) return NULL;
     const kafka_consumer_ConsumerHandle_t* s = handle_self(h);
     Py_BEGIN_ALLOW_THREADS
-    if (ms >= 0) kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb(s, (int64_t)ms, consumer_map_cb, ctx);
-    else kafka_consumer_ConsumerHandle_list_topics_cb(s, consumer_map_cb, ctx);
+    if (ms >= 0) kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb(s, (int64_t)ms, NULL, consumer_map_cb, ctx);
+    else kafka_consumer_ConsumerHandle_list_topics_cb(s, NULL, consumer_map_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -6624,7 +6632,7 @@ static PyObject* py_ConsumerHandle_commit_async(PyObject* self, PyObject* args) 
     const kafka_consumer_ConsumerHandle_t* s = handle_self(h);
     kafka_common_Error_t* err = NULL;
     Py_BEGIN_ALLOW_THREADS
-    kafka_consumer_ConsumerHandle_commit_async(s, &err);
+    kafka_consumer_ConsumerHandle_commit_async(s, NULL, &err);
     Py_END_ALLOW_THREADS
     return err_result(err);
 }
@@ -6636,7 +6644,7 @@ static PyObject* py_ConsumerHandle_commit_async_cb(PyObject* self, PyObject* arg
     if (ctx == NULL) return NULL;
     const kafka_consumer_ConsumerHandle_t* s = handle_self(h);
     Py_BEGIN_ALLOW_THREADS
-    kafka_consumer_ConsumerHandle_commit_async_cb(s, producer_void_cb, ctx);
+    kafka_consumer_ConsumerHandle_commit_async_cb(s, NULL, producer_void_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -6669,8 +6677,8 @@ static PyObject* py_ConsumerHandle_commit_async_callback(PyObject* self, PyObjec
     }
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = with_offsets ? (kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback(s, m.map, cbh, &ffi_err), ffi_take(&ffi_err))
-                       : (kafka_consumer_ConsumerHandle_commit_async_with_callback(s, cbh, &ffi_err), ffi_take(&ffi_err));
+    err = with_offsets ? (kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback(s, m.map, cbh, NULL, &ffi_err), ffi_take(&ffi_err))
+                       : (kafka_consumer_ConsumerHandle_commit_async_with_callback(s, cbh, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     ffi_unraisable((kafka_consumer_OffsetCommitCallback_destroy_err(cbh, &ffi_err), ffi_take(&ffi_err)));  // registration copied
     if (with_offsets) offsets_map_free(&m);
@@ -6697,7 +6705,7 @@ static PyObject* py_MockConsumer_rebalance(PyObject* self, PyObject* args) {
     kafka_consumer_MockConsumer_t* mc = mock_self(h);
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
-    err = (kafka_consumer_MockConsumer_rebalance(mc, l.list, &ffi_err), ffi_take(&ffi_err));
+    err = (kafka_consumer_MockConsumer_rebalance(mc, l.list, NULL, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     tp_list_free(&l);
     return err_result(err);
@@ -6712,7 +6720,7 @@ static PyObject* py_MockConsumer_rebalance_cb(PyObject* self, PyObject* args) {
     if (ctx == NULL) { tp_list_free(&l); return NULL; }
     kafka_consumer_MockConsumer_t* mc = mock_self(h);
     Py_BEGIN_ALLOW_THREADS
-    kafka_consumer_MockConsumer_rebalance_cb(mc, l.list, producer_void_cb, ctx);
+    kafka_consumer_MockConsumer_rebalance_cb(mc, l.list, NULL, producer_void_cb, ctx);
     Py_END_ALLOW_THREADS
     tp_list_free(&l);
     Py_RETURN_NONE;
@@ -7055,8 +7063,8 @@ static PyObject* py_Admin_close_cb(PyObject* self, PyObject* args) {
     if (ctx == NULL) return NULL;
     AdminHandle* a = admin_from_handle(h);
     Py_BEGIN_ALLOW_THREADS
-    if (timeout_ms < 0) kafka_admin_Admin_close_cb(a->admin, admin_close_cb, ctx);
-    else kafka_admin_Admin_close_with_timeout_cb(a->admin, (int64_t)timeout_ms, admin_close_cb, ctx);
+    if (timeout_ms < 0) kafka_admin_Admin_close_cb(a->admin, NULL, admin_close_cb, ctx);
+    else kafka_admin_Admin_close_with_timeout_cb(a->admin, (int64_t)timeout_ms, NULL, admin_close_cb, ctx);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }

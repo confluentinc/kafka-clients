@@ -60,6 +60,7 @@ use std::sync::{Arc, Weak};
 use crate::common::Error;
 use crate::consumer::ConsumerHandle;
 use crate::ffi::callback_queue::{CallbackJob, SendPtr};
+use crate::ffi::cancellation_token::{Cancellation, kafka_CancellationToken_t, register};
 use crate::ffi::common::partition_info::partition_info_list;
 use crate::ffi::common::topic_partition::{
     kafka_common_TopicPartition_t, list_topic_partitions, map_topic_partition_i64, sorted_topic_partition_list,
@@ -133,7 +134,7 @@ impl HandleInner {
     /// [`panic_error`](crate::ffi::common::panic_error) of `fn_name`, the
     /// entry point; the consumer being destroyed before the task finishes
     /// is reported as `LocalIllegalState`.
-    fn run_blocking<T, F>(&self, fn_name: &'static str, future: F) -> Result<T, Error>
+    fn run_blocking<T, F>(&self, fn_name: &'static str, cancellation: Cancellation, future: F) -> Result<T, Error>
     where
         T: Send + 'static,
         F: Future<Output = Result<T, Error>> + Send + 'static,
@@ -166,7 +167,11 @@ impl HandleInner {
             }))
         };
         client.spawn(async move {
-            let result = INVOKE_ROUTE.scope(route, catch_task_panic(fn_name, future)).await;
+            // A cancellation stops the operation at its interrupt points, as for the consumer's
+            // own blocking functions (`ffi::consumer::run`), and this wait ends with its error.
+            let result = INVOKE_ROUTE
+                .scope(route, catch_task_panic(fn_name, cancellation.run(future)))
+                .await;
             let _ = tx.send(Wait::Done(result));
         });
         // Not kept alive while waiting: the handle holds the consumer weakly.
@@ -186,7 +191,7 @@ impl HandleInner {
     /// `future` is delivered as the
     /// [`panic_error`](crate::ffi::common::panic_error) of `fn_name`, the
     /// entry point.
-    fn run_cb<T, F, D, B>(&self, fn_name: &'static str, future: F, deliver: D, fallback: B)
+    fn run_cb<T, F, D, B>(&self, fn_name: &'static str, cancellation: Cancellation, future: F, deliver: D, fallback: B)
     where
         T: Send + 'static,
         F: Future<Output = Result<T, Error>> + Send + 'static,
@@ -201,7 +206,9 @@ impl HandleInner {
                 client.spawn(async move {
                     // The interface methods the operation triggers are queued
                     // with its completion (see `InvokeRoute`).
-                    let result = INVOKE_ROUTE.scope(InvokeRoute::Queue, catch_task_panic(fn_name, future)).await;
+                    let result = INVOKE_ROUTE
+                        .scope(InvokeRoute::Queue, catch_task_panic(fn_name, cancellation.run(future)))
+                        .await;
                     deliver(&client2, result);
                 });
             },
@@ -268,8 +275,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
     offset: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -280,7 +291,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_seek_with_offset", async move {
+            inner.run_blocking("kafka_consumer_ConsumerHandle_seek_with_offset", cancellation, async move {
                 h.seek_with_offset(partition, offset).await
             }),
             out_err,
@@ -328,9 +339,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
     offset: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_seek_with_offset_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -342,6 +357,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_seek_with_offset_cb",
+        cancellation,
         async move { h.seek_with_offset(partition, offset).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -379,8 +395,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset_and_meta
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
     offset_and_metadata: *const kafka_consumer_OffsetAndMetadata_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -395,9 +415,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset_and_meta
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata", async move {
-                h.seek_with_offset_and_metadata(partition, offset_and_metadata).await
-            }),
+            inner.run_blocking(
+                "kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata",
+                cancellation,
+                async move { h.seek_with_offset_and_metadata(partition, offset_and_metadata).await },
+            ),
             out_err,
         )
     }
@@ -443,9 +465,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset_and_meta
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
     offset_and_metadata: *const kafka_consumer_OffsetAndMetadata_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -461,6 +487,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset_and_meta
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata_cb",
+        cancellation,
         async move { h.seek_with_offset_and_metadata(partition, offset_and_metadata).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -500,8 +527,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_with_offset_and_meta
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_beginning(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_illegal_argument("Partitions collection cannot be null"));
     }
@@ -516,7 +547,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_beginning(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_seek_to_beginning", async move {
+            inner.run_blocking("kafka_consumer_ConsumerHandle_seek_to_beginning", cancellation, async move {
                 h.seek_to_beginning(&partitions).await
             }),
             out_err,
@@ -562,9 +593,13 @@ pub type kafka_consumer_ConsumerHandle_seek_to_beginning_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_beginning_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_seek_to_beginning_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_illegal_argument("Partitions collection cannot be null"));
     }
@@ -580,6 +615,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_beginning_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_seek_to_beginning_cb",
+        cancellation,
         async move { h.seek_to_beginning(&partitions).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -619,8 +655,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_beginning_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_end(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_illegal_argument("Partitions collection cannot be null"));
     }
@@ -635,7 +675,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_end(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_seek_to_end", async move {
+            inner.run_blocking("kafka_consumer_ConsumerHandle_seek_to_end", cancellation, async move {
                 h.seek_to_end(&partitions).await
             }),
             out_err,
@@ -681,9 +721,13 @@ pub type kafka_consumer_ConsumerHandle_seek_to_end_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_end_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_seek_to_end_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_illegal_argument("Partitions collection cannot be null"));
     }
@@ -699,6 +743,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_end_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_seek_to_end_cb",
+        cancellation,
         async move { h.seek_to_end(&partitions).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -738,8 +783,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_seek_to_end_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_pause(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("The partitions to pause must be nonnull"));
     }
@@ -754,7 +803,9 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_pause(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_pause", async move { h.pause(&partitions).await }),
+            inner.run_blocking("kafka_consumer_ConsumerHandle_pause", cancellation, async move {
+                h.pause(&partitions).await
+            }),
             out_err,
         )
     }
@@ -798,9 +849,13 @@ pub type kafka_consumer_ConsumerHandle_pause_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_pause_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_pause_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("The partitions to pause must be nonnull"));
     }
@@ -816,6 +871,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_pause_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_pause_cb",
+        cancellation,
         async move { h.pause(&partitions).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -855,8 +911,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_pause_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_resume(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("The partitions to resume must be nonnull"));
     }
@@ -871,10 +931,9 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_resume(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking(
-                "kafka_consumer_ConsumerHandle_resume",
-                async move { h.resume(&partitions).await },
-            ),
+            inner.run_blocking("kafka_consumer_ConsumerHandle_resume", cancellation, async move {
+                h.resume(&partitions).await
+            }),
             out_err,
         )
     }
@@ -918,9 +977,13 @@ pub type kafka_consumer_ConsumerHandle_resume_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_resume_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_resume_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("The partitions to resume must be nonnull"));
     }
@@ -936,6 +999,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_resume_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_resume_cb",
+        cancellation,
         async move { h.resume(&partitions).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -976,8 +1040,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_resume_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> i64 {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -985,10 +1053,9 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position(
     // for this expression, as `topic_partition_ref` requires; the value is cloned.
     let partition = unsafe { topic_partition_ref(partition, "partition") }.clone();
     let h = inner.handle.clone();
-    let result = inner.run_blocking(
-        "kafka_consumer_ConsumerHandle_position",
-        async move { h.position(&partition).await },
-    );
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_position", cancellation, async move {
+        h.position(&partition).await
+    });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the result
     // to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |v| v) }
@@ -1032,9 +1099,13 @@ pub type kafka_consumer_ConsumerHandle_position_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_position_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1046,6 +1117,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_position_cb",
+        cancellation,
         async move { h.position(&partition).await },
         move |client, result| deliver_i64(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -1089,8 +1161,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position_with_timeout(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> i64 {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -1098,9 +1174,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position_with_timeout(
     // for this expression, as `topic_partition_ref` requires; the value is cloned.
     let partition = unsafe { topic_partition_ref(partition, "partition") }.clone();
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_position_with_timeout", async move {
-        h.position_with_timeout(&partition, ms(timeout)?).await
-    });
+    let result = inner.run_blocking(
+        "kafka_consumer_ConsumerHandle_position_with_timeout",
+        cancellation,
+        async move { h.position_with_timeout(&partition, ms(timeout)?).await },
+    );
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to
     // write the result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |v| v) }
@@ -1146,9 +1224,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position_with_timeout_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partition: *const kafka_common_TopicPartition_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_position_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1160,6 +1242,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position_with_timeout_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_position_with_timeout_cb",
+        cancellation,
         async move { h.position_with_timeout(&partition, ms(timeout)?).await },
         move |client, result| deliver_i64(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -1204,8 +1287,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_position_with_timeout_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -1214,7 +1301,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed(
     // cloned, so the borrow lasts for this call only.
     let partitions = unsafe { list_topic_partitions(partitions, "partitions") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_committed", async move {
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_committed", cancellation, async move {
         h.committed(&partitions).await
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the
@@ -1263,9 +1350,13 @@ pub type kafka_consumer_ConsumerHandle_committed_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_committed_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1278,6 +1369,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_committed_cb",
+        cancellation,
         async move { h.committed(&partitions).await },
         move |client, result| {
             deliver_ptr(client, cb, opaque, result, move |offsets| {
@@ -1329,8 +1421,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed_with_timeout(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -1339,9 +1435,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed_with_timeout(
     // cloned, so the borrow lasts for this call only.
     let partitions = unsafe { list_topic_partitions(partitions, "partitions") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_committed_with_timeout", async move {
-        h.committed_with_timeout(&partitions, ms(timeout)?).await
-    });
+    let result = inner.run_blocking(
+        "kafka_consumer_ConsumerHandle_committed_with_timeout",
+        cancellation,
+        async move { h.committed_with_timeout(&partitions, ms(timeout)?).await },
+    );
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the
     // result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |offsets| nullable_offset_and_metadata_map(&offsets)) }
@@ -1390,9 +1488,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed_with_timeout_cb
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_committed_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1405,6 +1507,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed_with_timeout_cb
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_committed_with_timeout_cb",
+        cancellation,
         async move { h.committed_with_timeout(&partitions, ms(timeout)?).await },
         move |client, result| {
             deliver_ptr(client, cb, opaque, result, move |offsets| {
@@ -1453,8 +1556,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_committed_with_timeout_cb
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for(
     self_: *const kafka_consumer_ConsumerHandle_t,
     topic: *const c_char,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_List_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -1462,7 +1569,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for(
     // `require_str` requires; it is copied.
     let topic = unsafe { require_str(topic, "topic") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_partitions_for", async move {
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_partitions_for", cancellation, async move {
         h.partitions_for(&topic).await
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the
@@ -1511,9 +1618,13 @@ pub type kafka_consumer_ConsumerHandle_partitions_for_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     topic: *const c_char,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_partitions_for_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1525,6 +1636,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_partitions_for_cb",
+        cancellation,
         async move { h.partitions_for(&topic).await },
         move |client, result| deliver_ptr(client, cb, opaque, result, move |infos| partition_info_list(&infos)),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -1572,8 +1684,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for_with_timeo
     self_: *const kafka_consumer_ConsumerHandle_t,
     topic: *const c_char,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_List_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -1581,9 +1697,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for_with_timeo
     // `require_str` requires; it is copied.
     let topic = unsafe { require_str(topic, "topic") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_partitions_for_with_timeout", async move {
-        h.partitions_for_with_timeout(&topic, ms(timeout)?).await
-    });
+    let result = inner.run_blocking(
+        "kafka_consumer_ConsumerHandle_partitions_for_with_timeout",
+        cancellation,
+        async move { h.partitions_for_with_timeout(&topic, ms(timeout)?).await },
+    );
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the
     // result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |infos| partition_info_list(&infos)) }
@@ -1632,9 +1750,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for_with_timeo
     self_: *const kafka_consumer_ConsumerHandle_t,
     topic: *const c_char,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_partitions_for_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1646,6 +1768,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for_with_timeo
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_partitions_for_with_timeout_cb",
+        cancellation,
         async move { h.partitions_for_with_timeout(&topic, ms(timeout)?).await },
         move |client, result| deliver_ptr(client, cb, opaque, result, move |infos| partition_info_list(&infos)),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -1685,16 +1808,19 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_partitions_for_with_timeo
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics(
     self_: *const kafka_consumer_ConsumerHandle_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking(
-        "kafka_consumer_ConsumerHandle_list_topics",
-        async move { h.list_topics().await },
-    );
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_list_topics", cancellation, async move {
+        h.list_topics().await
+    });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the
     // result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, topic_partition_info_map) }
@@ -1739,9 +1865,13 @@ pub type kafka_consumer_ConsumerHandle_list_topics_cb_t =
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_list_topics_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1750,6 +1880,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_list_topics_cb",
+        cancellation,
         async move { h.list_topics().await },
         move |client, result| deliver_ptr(client, cb, opaque, result, topic_partition_info_map),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -1795,15 +1926,21 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics_with_timeout(
     self_: *const kafka_consumer_ConsumerHandle_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_list_topics_with_timeout", async move {
-        h.list_topics_with_timeout(ms(timeout)?).await
-    });
+    let result = inner.run_blocking(
+        "kafka_consumer_ConsumerHandle_list_topics_with_timeout",
+        cancellation,
+        async move { h.list_topics_with_timeout(ms(timeout)?).await },
+    );
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the
     // result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, topic_partition_info_map) }
@@ -1850,9 +1987,13 @@ pub type kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -1861,6 +2002,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics_with_timeout_
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb",
+        cancellation,
         async move { h.list_topics_with_timeout(ms(timeout)?).await },
         move |client, result| deliver_ptr(client, cb, opaque, result, topic_partition_info_map),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -1909,8 +2051,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_list_topics_with_timeout_
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -1922,7 +2068,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets(
     // cloned, so the borrow lasts for this call only.
     let partitions = unsafe { list_topic_partitions(partitions, "partitions") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_beginning_offsets", async move {
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_beginning_offsets", cancellation, async move {
         h.beginning_offsets(&partitions).await
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write
@@ -1971,9 +2117,13 @@ pub type kafka_consumer_ConsumerHandle_beginning_offsets_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_beginning_offsets_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -1989,6 +2139,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_beginning_offsets_cb",
+        cancellation,
         async move { h.beginning_offsets(&partitions).await },
         move |client, result| deliver_ptr(client, cb, opaque, result, move |offsets| topic_partition_i64_map(&offsets)),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -2040,8 +2191,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets_with_ti
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -2053,9 +2208,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets_with_ti
     // cloned, so the borrow lasts for this call only.
     let partitions = unsafe { list_topic_partitions(partitions, "partitions") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout", async move {
-        h.beginning_offsets_with_timeout(&partitions, ms(timeout)?).await
-    });
+    let result = inner.run_blocking(
+        "kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout",
+        cancellation,
+        async move { h.beginning_offsets_with_timeout(&partitions, ms(timeout)?).await },
+    );
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write
     // the result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |offsets| topic_partition_i64_map(&offsets)) }
@@ -2104,9 +2261,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets_with_ti
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -2122,6 +2283,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets_with_ti
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout_cb",
+        cancellation,
         async move { h.beginning_offsets_with_timeout(&partitions, ms(timeout)?).await },
         move |client, result| deliver_ptr(client, cb, opaque, result, move |offsets| topic_partition_i64_map(&offsets)),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -2170,8 +2332,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_beginning_offsets_with_ti
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -2183,7 +2349,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets(
     // cloned, so the borrow lasts for this call only.
     let partitions = unsafe { list_topic_partitions(partitions, "partitions") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_end_offsets", async move {
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_end_offsets", cancellation, async move {
         h.end_offsets(&partitions).await
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the
@@ -2232,9 +2398,13 @@ pub type kafka_consumer_ConsumerHandle_end_offsets_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_end_offsets_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -2250,6 +2420,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_end_offsets_cb",
+        cancellation,
         async move { h.end_offsets(&partitions).await },
         move |client, result| deliver_ptr(client, cb, opaque, result, move |offsets| topic_partition_i64_map(&offsets)),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -2301,8 +2472,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets_with_timeout(
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -2314,9 +2489,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets_with_timeout(
     // cloned, so the borrow lasts for this call only.
     let partitions = unsafe { list_topic_partitions(partitions, "partitions") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_end_offsets_with_timeout", async move {
-        h.end_offsets_with_timeout(&partitions, ms(timeout)?).await
-    });
+    let result = inner.run_blocking(
+        "kafka_consumer_ConsumerHandle_end_offsets_with_timeout",
+        cancellation,
+        async move { h.end_offsets_with_timeout(&partitions, ms(timeout)?).await },
+    );
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write
     // the result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |offsets| topic_partition_i64_map(&offsets)) }
@@ -2365,9 +2542,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets_with_timeout_
     self_: *const kafka_consumer_ConsumerHandle_t,
     partitions: *const kafka_List_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_end_offsets_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if partitions.is_null() {
         fail(Error::local_null_pointer("Partitions cannot be null"));
     }
@@ -2383,6 +2564,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets_with_timeout_
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_end_offsets_with_timeout_cb",
+        cancellation,
         async move { h.end_offsets_with_timeout(&partitions, ms(timeout)?).await },
         move |client, result| deliver_ptr(client, cb, opaque, result, move |offsets| topic_partition_i64_map(&offsets)),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -2434,8 +2616,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_end_offsets_with_timeout_
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times(
     self_: *const kafka_consumer_ConsumerHandle_t,
     timestamps_to_search: *const kafka_Map_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if timestamps_to_search.is_null() {
         fail(Error::local_null_pointer("Timestamps to search cannot be null"));
     }
@@ -2447,7 +2633,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times(
     // entries are copied, so the borrow lasts for this call only.
     let timestamps_to_search = unsafe { map_topic_partition_i64(timestamps_to_search, "timestamps_to_search") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_offsets_for_times", async move {
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_offsets_for_times", cancellation, async move {
         h.offsets_for_times(timestamps_to_search).await
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write
@@ -2497,9 +2683,13 @@ pub type kafka_consumer_ConsumerHandle_offsets_for_times_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     timestamps_to_search: *const kafka_Map_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_offsets_for_times_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if timestamps_to_search.is_null() {
         fail(Error::local_null_pointer("Timestamps to search cannot be null"));
     }
@@ -2515,6 +2705,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_offsets_for_times_cb",
+        cancellation,
         async move { h.offsets_for_times(timestamps_to_search).await },
         move |client, result| {
             deliver_ptr(client, cb, opaque, result, move |offsets| offset_and_timestamp_map(&offsets))
@@ -2568,8 +2759,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times_with_ti
     self_: *const kafka_consumer_ConsumerHandle_t,
     timestamps_to_search: *const kafka_Map_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_Map_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if timestamps_to_search.is_null() {
         fail(Error::local_null_pointer("Timestamps to search cannot be null"));
     }
@@ -2581,9 +2776,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times_with_ti
     // entries are copied, so the borrow lasts for this call only.
     let timestamps_to_search = unsafe { map_topic_partition_i64(timestamps_to_search, "timestamps_to_search") };
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout", async move {
-        h.offsets_for_times_with_timeout(timestamps_to_search, ms(timeout)?).await
-    });
+    let result = inner.run_blocking(
+        "kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout",
+        cancellation,
+        async move { h.offsets_for_times_with_timeout(timestamps_to_search, ms(timeout)?).await },
+    );
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write
     // the result to, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |offsets| offset_and_timestamp_map(&offsets)) }
@@ -2633,9 +2830,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times_with_ti
     self_: *const kafka_consumer_ConsumerHandle_t,
     timestamps_to_search: *const kafka_Map_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     if timestamps_to_search.is_null() {
         fail(Error::local_null_pointer("Timestamps to search cannot be null"));
     }
@@ -2651,6 +2852,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times_with_ti
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout_cb",
+        cancellation,
         async move { h.offsets_for_times_with_timeout(timestamps_to_search, ms(timeout)?).await },
         move |client, result| {
             deliver_ptr(client, cb, opaque, result, move |offsets| offset_and_timestamp_map(&offsets))
@@ -2683,8 +2885,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_offsets_for_times_with_ti
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync(
     self_: *const kafka_consumer_ConsumerHandle_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -2692,10 +2898,9 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking(
-                "kafka_consumer_ConsumerHandle_commit_sync",
-                async move { h.commit_sync().await },
-            ),
+            inner.run_blocking("kafka_consumer_ConsumerHandle_commit_sync", cancellation, async move {
+                h.commit_sync().await
+            }),
             out_err,
         )
     }
@@ -2736,9 +2941,13 @@ pub type kafka_consumer_ConsumerHandle_commit_sync_cb_t =
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_commit_sync_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -2747,6 +2956,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_commit_sync_cb",
+        cancellation,
         async move { h.commit_sync().await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -2782,8 +2992,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_timeout(
     self_: *const kafka_consumer_ConsumerHandle_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -2791,9 +3005,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_timeout(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_commit_sync_with_timeout", async move {
-                h.commit_sync_with_timeout(ms(timeout)?).await
-            }),
+            inner.run_blocking(
+                "kafka_consumer_ConsumerHandle_commit_sync_with_timeout",
+                cancellation,
+                async move { h.commit_sync_with_timeout(ms(timeout)?).await },
+            ),
             out_err,
         )
     }
@@ -2836,9 +3052,13 @@ pub type kafka_consumer_ConsumerHandle_commit_sync_with_timeout_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_timeout_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_commit_sync_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -2847,6 +3067,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_timeout_
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_commit_sync_with_timeout_cb",
+        cancellation,
         async move { h.commit_sync_with_timeout(ms(timeout)?).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -2885,8 +3106,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_timeout_
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets(
     self_: *const kafka_consumer_ConsumerHandle_t,
     offsets: *const kafka_Map_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -2898,9 +3123,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_commit_sync_with_offsets", async move {
-                h.commit_sync_with_offsets(offsets).await
-            }),
+            inner.run_blocking(
+                "kafka_consumer_ConsumerHandle_commit_sync_with_offsets",
+                cancellation,
+                async move { h.commit_sync_with_offsets(offsets).await },
+            ),
             out_err,
         )
     }
@@ -2943,9 +3170,13 @@ pub type kafka_consumer_ConsumerHandle_commit_sync_with_offsets_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     offsets: *const kafka_Map_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_commit_sync_with_offsets_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -2958,6 +3189,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets_
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_commit_sync_with_offsets_cb",
+        cancellation,
         async move { h.commit_sync_with_offsets(offsets).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -2998,8 +3230,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets_
     self_: *const kafka_consumer_ConsumerHandle_t,
     offsets: *const kafka_Map_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -3011,9 +3247,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets_
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout", async move {
-                h.commit_sync_with_offsets_timeout(offsets, ms(timeout)?).await
-            }),
+            inner.run_blocking(
+                "kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout",
+                cancellation,
+                async move { h.commit_sync_with_offsets_timeout(offsets, ms(timeout)?).await },
+            ),
             out_err,
         )
     }
@@ -3058,9 +3296,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets_
     self_: *const kafka_consumer_ConsumerHandle_t,
     offsets: *const kafka_Map_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -3073,6 +3315,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets_
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout_cb",
+        cancellation,
         async move { h.commit_sync_with_offsets_timeout(offsets, ms(timeout)?).await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -3102,8 +3345,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_sync_with_offsets_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async(
     self_: *const kafka_consumer_ConsumerHandle_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -3111,10 +3358,9 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async(
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking(
-                "kafka_consumer_ConsumerHandle_commit_async",
-                async move { h.commit_async().await },
-            ),
+            inner.run_blocking("kafka_consumer_ConsumerHandle_commit_async", cancellation, async move {
+                h.commit_async().await
+            }),
             out_err,
         )
     }
@@ -3155,9 +3401,13 @@ pub type kafka_consumer_ConsumerHandle_commit_async_cb_t =
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_commit_async_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -3166,6 +3416,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_commit_async_cb",
+        cancellation,
         async move { h.commit_async().await },
         move |client, result| deliver_void(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -3211,8 +3462,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_cb(
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_callback(
     self_: *const kafka_consumer_ConsumerHandle_t,
     callback: *mut kafka_consumer_OffsetCommitCallback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -3231,9 +3486,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_callbac
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_commit_async_with_callback", async move {
-                h.commit_async_with_callback(callback).await
-            }),
+            inner.run_blocking(
+                "kafka_consumer_ConsumerHandle_commit_async_with_callback",
+                cancellation,
+                async move { h.commit_async_with_callback(callback).await },
+            ),
             out_err,
         )
     }
@@ -3276,9 +3533,13 @@ pub type kafka_consumer_ConsumerHandle_commit_async_with_callback_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_callback_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     callback: *mut kafka_consumer_OffsetCommitCallback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_commit_async_with_callback_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -3295,6 +3556,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_callbac
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_commit_async_with_callback_cb",
+        cancellation,
         async move {
             match callback {
                 Some(callback) => h.commit_async_with_callback(callback).await,
@@ -3346,8 +3608,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_offsets
     self_: *const kafka_consumer_ConsumerHandle_t,
     offsets: *const kafka_Map_t,
     callback: *mut kafka_consumer_OffsetCommitCallback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -3370,9 +3636,11 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_offsets
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe {
         deliver_unit(
-            inner.run_blocking("kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback", async move {
-                h.commit_async_with_offsets_callback(offsets, callback).await
-            }),
+            inner.run_blocking(
+                "kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback",
+                cancellation,
+                async move { h.commit_async_with_offsets_callback(offsets, callback).await },
+            ),
             out_err,
         )
     }
@@ -3418,9 +3686,13 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_offsets
     self_: *const kafka_consumer_ConsumerHandle_t,
     offsets: *const kafka_Map_t,
     callback: *mut kafka_consumer_OffsetCommitCallback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -3441,6 +3713,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_offsets
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb",
+        cancellation,
         async move {
             match callback {
                 Some(callback) => h.commit_async_with_offsets_callback(offsets, callback).await,
@@ -3581,8 +3854,12 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_current_lag(
     self_: *const kafka_consumer_ConsumerHandle_t,
     topic_partition: *const kafka_common_TopicPartition_t,
     out_lag: *mut i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> i8 {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
@@ -3590,7 +3867,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_current_lag(
     // alive for this expression, as `topic_partition_ref` requires; the value is cloned.
     let partition = unsafe { topic_partition_ref(topic_partition, "topic_partition") }.clone();
     let h = inner.handle.clone();
-    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_current_lag", async move {
+    let result = inner.run_blocking("kafka_consumer_ConsumerHandle_current_lag", cancellation, async move {
         h.current_lag(&partition).await
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the result
@@ -3637,9 +3914,13 @@ pub type kafka_consumer_ConsumerHandle_current_lag_cb_t =
 pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_current_lag_cb(
     self_: *const kafka_consumer_ConsumerHandle_t,
     topic_partition: *const kafka_common_TopicPartition_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_ConsumerHandle_current_lag_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
@@ -3651,6 +3932,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_current_lag_cb(
     let opaque = SendPtr(opaque);
     inner.run_cb(
         "kafka_consumer_ConsumerHandle_current_lag_cb",
+        cancellation,
         async move { h.current_lag(&partition).await },
         move |client, result| deliver_optional_i64(client, cb, opaque, result),
         // SAFETY: `cb` and `opaque` are this call's own arguments, and `cb` is valid per this
@@ -3705,6 +3987,7 @@ mod tests {
         // SAFETY: Test code: a NULL handle, the recorder and a live `Delivered`.
         unsafe {
             kafka_consumer_ConsumerHandle_commit_sync_cb(
+                std::ptr::null(),
                 std::ptr::null(),
                 Some(record_delivery),
                 &delivered as *const Delivered as *mut c_void,

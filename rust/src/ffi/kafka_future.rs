@@ -69,6 +69,7 @@
 
 use crate::ffi::precondition::{Required, require_element, require_fn, require_list, require_ref};
 use std::ffi::c_void;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::ThreadId;
@@ -79,6 +80,7 @@ use futures_util::FutureExt;
 use crate::common::internals::KafkaFutureImpl;
 use crate::common::{Error, KafkaFuture};
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr};
+use crate::ffi::cancellation_token::{Cancellation, interrupted, kafka_CancellationToken_t, register};
 use crate::ffi::common::fail_with;
 use crate::ffi::common::{
     box_error, catch_task_panic, caught_panic_error, deliver_panic_value, kafka_common_Error_t, spawn_callback_task,
@@ -232,8 +234,14 @@ pub(crate) struct FutureInner {
     queue: Option<Arc<CallbackQueue>>,
     /// Whether the future waits for a callback in `queue` to report, so a
     /// blocking `get` runs the queued callbacks on the calling thread while
-    /// it waits (see [`box_report_future`]).
+    /// it waits (see [`box_send_future`]).
     drains_queue: bool,
+    /// Whether a blocking `get` checks the cancel before a ready result, as
+    /// the Java wait it translates checks the interrupt first: the future of
+    /// a `send` (`FutureRecordMetadata#get`, a `CountDownLatch#await`).
+    /// Otherwise a ready result wins (`KafkaFuture#get`, a
+    /// `CompletableFuture#get`).
+    interrupt_first: bool,
     /// The handles this future was built from (`then_apply`'s source,
     /// `all_of`'s futures), kept as long as it is: a future `then_apply`
     /// returned cancels its function once nothing can observe it
@@ -324,13 +332,14 @@ impl FutureInner {
             runtime,
             queue,
             drains_queue,
+            interrupt_first: false,
             sources: Vec::new(),
             apply_gate: None,
         }
     }
 
     /// Resolves the future, blocking the calling thread.
-    fn resolve(&self, timeout: Option<Duration>) -> Result<Arc<FfiValue>, Error> {
+    fn resolve(&self, timeout: Option<Duration>, cancellation: &Cancellation) -> Result<Arc<FfiValue>, Error> {
         if let Some(cached) = self.result.get() {
             return Ok(cached.clone());
         }
@@ -341,9 +350,16 @@ impl FutureInner {
                     // still complete a future of it, and a wait here may be one of
                     // them, so it answers what the future holds now.
                     Some(queue) if queue.is_client_stopped() => return self.resolve_now(),
-                    Some(queue) if self.drains_queue => self.resolve_draining(runtime, queue, timeout)?,
-                    Some(queue) => block_on(runtime, self.resolve_until_stopped(queue, timeout))?,
-                    None => block_on(runtime, self.resolve_future(timeout))?,
+                    Some(queue) if self.drains_queue => self.resolve_draining(runtime, queue, timeout, cancellation)?,
+                    // A cancellation only ends this wait: the future is shared and stays as it is.
+                    Some(queue) => block_on(
+                        runtime,
+                        cancellation.interruptible(self.interrupt_first, self.resolve_until_stopped(queue, timeout)),
+                    )?,
+                    None => block_on(
+                        runtime,
+                        cancellation.interruptible(self.interrupt_first, self.resolve_future(timeout)),
+                    )?,
                 };
                 Ok(self.result.get_or_init(|| value).clone())
             },
@@ -361,15 +377,31 @@ impl FutureInner {
     /// drain runs nothing, so a `get` there waits for whatever reports from
     /// elsewhere, and on its own record forever, as a Java `get` inside a
     /// producer callback does.
+    ///
+    /// A cancel stops the wait at once: no queued callback starts after it
+    /// (they stay queued, each still firing once), a callback running on this
+    /// thread finishes first, and a wait for another thread's pump stops at
+    /// once. A cancel that came while this thread ran callbacks wins over the
+    /// result they completed, as Java's wait was interrupted while its I/O
+    /// thread still ran them; otherwise `interrupt_first` decides when both
+    /// are in.
     fn resolve_draining(
         &self,
         runtime: &tokio::runtime::Handle,
         queue: &CallbackQueue,
         timeout: Option<Duration>,
+        cancellation: &Cancellation,
     ) -> Result<Arc<FfiValue>, Error> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let stop = || cancellation.is_cancelled();
         loop {
-            queue.execute();
+            let mut idle = pin!(queue.idle());
+            idle.as_mut().enable();
+            let busy = match queue.execute_unless(&stop) {
+                Some(ran) if ran > 0 && cancellation.is_cancelled() => return Err(interrupted()),
+                Some(_) => false,
+                None => true,
+            };
             let stopping = queue.is_client_stopping();
             let step = block_on(runtime, async {
                 let remaining = match stopping {
@@ -377,16 +409,20 @@ impl FutureInner {
                     false => deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
                 };
                 // Every branch is cancellation-safe: the stop signals are latches, `get` only waits
-                // for the shared completion, and a push that races `pushed` leaves its permit
-                // behind. Once the client is stopping its runtime's timers stop too, so the wait
-                // drops its timeout: the stopping branch comes before the timed wait, so a wait the
-                // shutdown wakes goes round untimed instead of polling its stopped timer.
+                // for the shared completion, `cancelled` and `idle` only observe, and a push that
+                // races `pushed` leaves its permit behind. Once the client is stopping its
+                // runtime's timers stop too, so the wait drops its timeout: the stopping branch
+                // comes before the timed wait, so a wait the shutdown wakes goes round untimed
+                // instead of polling its stopped timer.
                 tokio::select! {
                     biased;
                     () = queue.client_stopped() => Some(self.resolve_now()),
                     () = queue.client_stopping(), if !stopping => None,
+                    () = cancellation.cancelled(), if self.interrupt_first => Some(Err(interrupted())),
                     result = self.resolve_future(remaining) => Some(result),
+                    () = cancellation.cancelled() => Some(Err(interrupted())),
                     () = queue.pushed() => None,
+                    () = &mut idle, if busy => None,
                 }
             });
             if let Some(result) = step {
@@ -504,18 +540,25 @@ pub(crate) fn box_future(
     box_future_inner(future, runtime, queue, false)
 }
 
-/// [`box_future`] for a future of a client that completes only once a
-/// callback queued on `queue` reported (a producer record sent with a
-/// delivery callback): a blocking `get` on it runs the queued callbacks on
-/// the calling thread while it waits, so a caller that pumps the queue
-/// itself, on one thread, does not wait for its own pump. The futures
-/// derived from it (`then_apply`, `all_of`) do the same.
-pub(crate) fn box_report_future(
+/// The future of a producer `send`: its blocking `get` checks a cancel
+/// before a ready result, as `FutureRecordMetadata#get` waits on a
+/// `CountDownLatch`, which checks the interrupt first.
+///
+/// With `drains_queue`, a future that completes only once a callback queued
+/// on `queue` reported (a record sent with a delivery callback): a blocking
+/// `get` on it runs the queued callbacks on the calling thread while it
+/// waits, so a caller that pumps the queue itself, on one thread, does not
+/// wait for its own pump. The futures derived from it (`then_apply`,
+/// `all_of`) do the same.
+pub(crate) fn box_send_future(
     future: FfiFuture,
     runtime: tokio::runtime::Handle,
     queue: Arc<CallbackQueue>,
+    drains_queue: bool,
 ) -> *mut kafka_common_KafkaFuture_t {
-    box_future_inner(future, Some(runtime), Some(queue), true)
+    let mut inner = FutureInner::new(future, Some(runtime), Some(queue), drains_queue);
+    inner.interrupt_first = true;
+    box_inner(inner)
 }
 
 fn box_future_inner(
@@ -667,6 +710,7 @@ unsafe fn get_cb(
     fn_name: &'static str,
     future: *const kafka_common_KafkaFuture_t,
     timeout: Option<Duration>,
+    cancellation: Cancellation,
     cb: Required<kafka_common_KafkaFuture_get_cb_t>,
     opaque: *mut c_void,
 ) {
@@ -683,13 +727,17 @@ unsafe fn get_cb(
         (Some(runtime), Some(queue)) => {
             let pending = PendingGet { fn_name, cb, opaque, inner, queue, delivered: false };
             spawn_callback_task(&runtime, async move {
-                let result = catch_task_panic(fn_name, pending.inner.resolve_async(timeout)).await;
+                let result = catch_task_panic(
+                    fn_name,
+                    cancellation.interruptible(pending.inner.interrupt_first, pending.inner.resolve_async(timeout)),
+                )
+                .await;
                 pending.complete(result);
             });
         },
         // No client: the future is already complete (module docs), so it is
         // answered on this thread.
-        _ => deliver(cb, inner.resolve(timeout), opaque),
+        _ => deliver(cb, inner.resolve(timeout, &cancellation), opaque),
     }
 }
 
@@ -769,11 +817,15 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_completed_future(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_common_KafkaFuture_get(
     self_: *const kafka_common_KafkaFuture_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut c_void {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: per this function's `# Safety`, `self_` is a valid future handle; the
     // borrow lasts for this call only, while the caller keeps the handle alive.
-    match unsafe { future_ref(self_, "self_") }.resolve(None) {
+    match unsafe { future_ref(self_, "self_") }.resolve(None, &cancellation) {
         Ok(value) => value.ptr(),
         // SAFETY: Per this function's `# Safety`, `out_err` is as `fail_with` requires.
         Err(e) => unsafe { fail_with(out_err, e) },
@@ -811,13 +863,17 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_common_KafkaFuture_get_cb(
     self_: *const kafka_common_KafkaFuture_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_common_KafkaFuture_get_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: per this function's `# Safety`, `self_` is a valid future handle, and
     // `cb` and `opaque` are the pair the C caller passed.
-    unsafe { get_cb("kafka_common_KafkaFuture_get_cb", self_, None, cb, opaque) };
+    unsafe { get_cb("kafka_common_KafkaFuture_get_cb", self_, None, cancellation, cb, opaque) };
 }
 
 /// Waits if necessary for at most the given time for this future to complete,
@@ -848,11 +904,15 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get_cb(
 pub unsafe extern "C" fn kafka_common_KafkaFuture_get_with_timeout(
     self_: *const kafka_common_KafkaFuture_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut c_void {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: per this function's `# Safety`, `self_` is a valid future handle; the
     // borrow lasts for this call only, while the caller keeps the handle alive.
-    match unsafe { future_ref(self_, "self_") }.resolve(Some(timeout_ms(timeout))) {
+    match unsafe { future_ref(self_, "self_") }.resolve(Some(timeout_ms(timeout)), &cancellation) {
         Ok(value) => value.ptr(),
         // SAFETY: Per this function's `# Safety`, `out_err` is as `fail_with` requires.
         Err(e) => unsafe { fail_with(out_err, e) },
@@ -892,9 +952,13 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get_with_timeout(
 pub unsafe extern "C" fn kafka_common_KafkaFuture_get_with_timeout_cb(
     self_: *const kafka_common_KafkaFuture_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_common_KafkaFuture_get_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: per this function's `# Safety`, `self_` is a valid future handle, and
     // `cb` and `opaque` are the pair the C caller passed.
@@ -903,6 +967,7 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get_with_timeout_cb(
             "kafka_common_KafkaFuture_get_with_timeout_cb",
             self_,
             Some(timeout_ms(timeout)),
+            cancellation,
             cb,
             opaque,
         )
@@ -1247,6 +1312,7 @@ mod tests {
         unsafe {
             kafka_common_KafkaFuture_get_cb(
                 std::ptr::null(),
+                std::ptr::null(),
                 Some(record_value_delivery),
                 &delivered as *const Delivered as *mut c_void,
             )
@@ -1282,7 +1348,7 @@ mod tests {
         let mut err = std::ptr::null_mut();
         // SAFETY: Test helper: per this function's `# Safety`, `f` is a live future handle,
         // and `err` is a valid slot pointing at null.
-        let out = unsafe { kafka_common_KafkaFuture_get(f, &mut err) };
+        let out = unsafe { kafka_common_KafkaFuture_get(f, std::ptr::null(), &mut err) };
         if err.is_null() {
             Ok(out)
         } else {
@@ -1413,14 +1479,14 @@ mod tests {
         unsafe {
             assert_eq!(kafka_common_KafkaFuture_is_done(f), 0);
             let mut err = std::ptr::null_mut();
-            let out = kafka_common_KafkaFuture_get_with_timeout(f, 10, &mut err);
+            let out = kafka_common_KafkaFuture_get_with_timeout(f, 10, std::ptr::null(), &mut err);
             assert!(!err.is_null());
             assert!(out.is_null());
             assert_eq!(kafka_common_Error_is_local_timeout_error(err), 1);
             kafka_common_Error_destroy(err);
             // Negative timeouts are zero, not a panic.
             let mut err = std::ptr::null_mut();
-            let out = kafka_common_KafkaFuture_get_with_timeout(f, -5, &mut err);
+            let out = kafka_common_KafkaFuture_get_with_timeout(f, -5, std::ptr::null(), &mut err);
             assert!(!err.is_null());
             assert!(out.is_null());
             kafka_common_Error_destroy(err);
@@ -1459,7 +1525,12 @@ mod tests {
         let runtime = client_runtime();
         let queue = Arc::new(CallbackQueue::new());
         let pending = KafkaFutureImpl::<i64>::new();
-        let f = box_report_future(map_future(&pending.future()), runtime.handle().clone(), Arc::clone(&queue));
+        let f = box_send_future(
+            map_future(&pending.future()),
+            runtime.handle().clone(),
+            Arc::clone(&queue),
+            true,
+        );
         let plain = box_future(
             map_future(&pending.future()),
             Some(runtime.handle().clone()),
@@ -1473,7 +1544,7 @@ mod tests {
         // timed-out get stores there is destroyed once.
         let derived = unsafe {
             let mut err = std::ptr::null_mut();
-            kafka_common_KafkaFuture_get_with_timeout(f, 20, &mut err);
+            kafka_common_KafkaFuture_get_with_timeout(f, 20, std::ptr::null(), &mut err);
             assert_eq!(kafka_common_Error_is_local_timeout_error(err), 1, "nothing queued completes it");
             kafka_common_Error_destroy(err);
             kafka_common_KafkaFuture_then_apply(f, function)
@@ -1543,16 +1614,16 @@ mod tests {
                 for (f, expected) in [(completed, 5), (derived, 10)] {
                     let mut err = std::ptr::null_mut();
                     let out = match timeout {
-                        None => kafka_common_KafkaFuture_get(f, &mut err),
-                        Some(ms) => kafka_common_KafkaFuture_get_with_timeout(f, ms, &mut err),
+                        None => kafka_common_KafkaFuture_get(f, std::ptr::null(), &mut err),
+                        Some(ms) => kafka_common_KafkaFuture_get_with_timeout(f, ms, std::ptr::null(), &mut err),
                     };
                     assert!(err.is_null(), "{timeout:?}");
                     assert_eq!(*(out as *const i64), expected, "{timeout:?}");
                 }
                 let mut err = std::ptr::null_mut();
                 let out = match timeout {
-                    None => kafka_common_KafkaFuture_get(all, &mut err),
-                    Some(ms) => kafka_common_KafkaFuture_get_with_timeout(all, ms, &mut err),
+                    None => kafka_common_KafkaFuture_get(all, std::ptr::null(), &mut err),
+                    Some(ms) => kafka_common_KafkaFuture_get_with_timeout(all, ms, std::ptr::null(), &mut err),
                 };
                 assert!(err.is_null() && out.is_null(), "{timeout:?}: a Void future delivers NULL");
                 assert!(started.elapsed() < Duration::from_millis(500), "{timeout:?}: nothing waits");
@@ -1561,7 +1632,7 @@ mod tests {
 
             let failed = kafka_common_KafkaFuture_completed_future(std::ptr::null(), box_error(Error::timeout("late")));
             let mut err = std::ptr::null_mut();
-            let out = kafka_common_KafkaFuture_get_with_timeout(failed, 1000, &mut err);
+            let out = kafka_common_KafkaFuture_get_with_timeout(failed, 1000, std::ptr::null(), &mut err);
             assert!(out.is_null());
             assert_eq!(CStr::from_ptr(kafka_common_Error_message(err)).to_str().unwrap(), "late");
             kafka_common_Error_destroy(err);
@@ -1604,7 +1675,7 @@ mod tests {
         // expects, which outlives the inline delivery.
         unsafe {
             let mut err = std::ptr::null_mut();
-            let out = kafka_common_KafkaFuture_get_with_timeout(f, 1000, &mut err);
+            let out = kafka_common_KafkaFuture_get_with_timeout(f, 1000, std::ptr::null(), &mut err);
             assert!(!err.is_null());
             assert!(out.is_null());
             assert_eq!(
@@ -1614,7 +1685,7 @@ mod tests {
             );
             kafka_common_Error_destroy(err);
             assert_eq!(get(f), Err(NOT_COMPLETE_WITHOUT_CLIENT.to_string()));
-            kafka_common_KafkaFuture_get_cb(f, Some(record_error), &seen as *const _ as *mut c_void);
+            kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(record_error), &seen as *const _ as *mut c_void);
             assert_eq!(*seen.lock().unwrap(), [NOT_COMPLETE_WITHOUT_CLIENT], "delivered inline");
             kafka_common_KafkaFuture_destroy(f);
         }
@@ -1689,10 +1760,10 @@ mod tests {
                 &mut value as *mut i32 as *const c_void,
                 std::ptr::null_mut(),
             );
-            kafka_common_KafkaFuture_get_cb(f, Some(record), opaque);
-            kafka_common_KafkaFuture_get_with_timeout_cb(f, 100, Some(record), opaque);
+            kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(record), opaque);
+            kafka_common_KafkaFuture_get_with_timeout_cb(f, 100, std::ptr::null(), Some(record), opaque);
             let failed = kafka_common_KafkaFuture_completed_future(std::ptr::null(), box_error(Error::wakeup("w")));
-            kafka_common_KafkaFuture_get_cb(failed, Some(record), opaque);
+            kafka_common_KafkaFuture_get_cb(failed, std::ptr::null(), Some(record), opaque);
             let seen = seen.into_inner().unwrap();
             assert_eq!(seen.len(), 3, "delivered before the calls returned");
             assert_eq!(seen[0].value, &mut value as *mut i32 as *mut c_void);
@@ -1722,7 +1793,7 @@ mod tests {
         // the call and destroyed once just after; `opaque` is `seen`, the `Mutex<Vec<i64>>`
         // `record_i64` expects, alive until the queue below runs the delivery.
         unsafe {
-            kafka_common_KafkaFuture_get_cb(f, Some(record_i64), opaque);
+            kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(record_i64), opaque);
             // Destroying the handle before the callback runs keeps the value alive
             // for the delivery — and only for the delivery, which is why
             // `record_i64` reads it inside the callback.
@@ -1759,8 +1830,14 @@ mod tests {
                 let probe = Probe::default();
                 fail_point::arm();
                 match timeout {
-                    None => kafka_common_KafkaFuture_get_cb(f, Some(on_value), probe.as_opaque()),
-                    Some(ms) => kafka_common_KafkaFuture_get_with_timeout_cb(f, ms, Some(on_value), probe.as_opaque()),
+                    None => kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(on_value), probe.as_opaque()),
+                    Some(ms) => kafka_common_KafkaFuture_get_with_timeout_cb(
+                        f,
+                        ms,
+                        std::ptr::null(),
+                        Some(on_value),
+                        probe.as_opaque(),
+                    ),
                 }
                 probe.assert_one_panic(export, fail_point::MESSAGE);
             }
@@ -1780,7 +1857,7 @@ mod tests {
         // SAFETY: Test code: `f` is the fresh `box_future` handle, live until it is destroyed
         // once below; `probe` is the live `Probe` `on_value` expects, alive until the queued
         // delivery has run.
-        unsafe { kafka_common_KafkaFuture_get_cb(f, Some(on_value), probe.as_opaque()) };
+        unsafe { kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(on_value), probe.as_opaque()) };
         assert!(probe.fired().is_empty(), "queued, not fired");
         assert_eq!(queue.execute(), 1);
         probe.assert_one_panic("kafka_common_KafkaFuture_get_cb", fail_point::MESSAGE);
@@ -1816,7 +1893,7 @@ mod tests {
         // `Mutex<Vec<Seen>>` `record` expects, alive until every delivery has run. The value
         // read through `seen[2]` is the `i64` `f` caches, read before `f` is destroyed.
         unsafe {
-            kafka_common_KafkaFuture_get_cb(f, Some(record), opaque);
+            kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(record), opaque);
             std::thread::sleep(Duration::from_millis(20));
             assert_eq!(queue.execute(), 0, "still waiting");
 
@@ -1832,10 +1909,10 @@ mod tests {
             }
 
             // After the close: inline, with the value once the future resolved.
-            kafka_common_KafkaFuture_get_cb(f, Some(record), opaque);
+            kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(record), opaque);
             assert_eq!(seen.lock().unwrap()[1].error.as_deref(), Some(CLIENT_DESTROYED));
             assert!(pending.complete(5));
-            kafka_common_KafkaFuture_get_with_timeout_cb(f, 100, Some(record), opaque);
+            kafka_common_KafkaFuture_get_with_timeout_cb(f, 100, std::ptr::null(), Some(record), opaque);
             {
                 let seen = seen.lock().unwrap();
                 assert_eq!(seen.len(), 3, "each call fired once, inline");
@@ -2052,7 +2129,7 @@ mod tests {
         // SAFETY: Test code: `derived` is the live handle above, delivering the `i64` that
         // `double` writes into `doubler`; `opaque` is `seen`, the `Mutex<Vec<i64>>`
         // `record_i64` expects, alive until the queue below runs the delivery.
-        unsafe { kafka_common_KafkaFuture_get_cb(derived, Some(record_i64), opaque) };
+        unsafe { kafka_common_KafkaFuture_get_cb(derived, std::ptr::null(), Some(record_i64), opaque) };
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while queue.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
@@ -2236,6 +2313,42 @@ mod tests {
             );
             assert_eq!(runner.join().unwrap(), 1);
             kafka_common_KafkaFuture_destroy(source);
+        }
+    }
+
+    /// A blocking `get` on a pending future returns the interrupt error once
+    /// its token is cancelled; the future stays as it is, and a later `get`
+    /// answers its value.
+    #[test]
+    fn a_cancelled_get_reports_the_interrupt_and_leaves_the_future() {
+        use crate::ffi::cancellation_token::{
+            INTERRUPTED, kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        use crate::ffi::error_predicates::kafka_common_Error_is_interrupt_error;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let pending: KafkaFutureImpl<i64> = KafkaFutureImpl::new();
+        let f = box_future(map_future(&pending.future()), Some(runtime.handle().clone()), None);
+        let token = kafka_CancellationToken_new();
+        let token_ptr = crate::ffi::callback_queue::SendPtr(token as *mut c_void);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let token_ptr = token_ptr;
+            // SAFETY: Test code: the token outlives this thread, joined before it is destroyed.
+            unsafe { kafka_CancellationToken_cancel(token_ptr.get() as *const _) };
+        });
+        // SAFETY: Test code: `f` and the token are live until destroyed below; `err` a valid slot.
+        unsafe {
+            let mut err = std::ptr::null_mut();
+            let value = kafka_common_KafkaFuture_get(f, token, &mut err);
+            canceller.join().unwrap();
+            assert!(value.is_null());
+            assert_eq!(kafka_common_Error_is_interrupt_error(err), 1);
+            assert_eq!(CStr::from_ptr(kafka_common_Error_message(err)).to_str().unwrap(), INTERRUPTED);
+            kafka_common_Error_destroy(err);
+            pending.complete(7);
+            assert_eq!(*(get(f).expect("the value") as *const i64), 7);
+            kafka_CancellationToken_destroy(token);
+            kafka_common_KafkaFuture_destroy(f);
         }
     }
 }

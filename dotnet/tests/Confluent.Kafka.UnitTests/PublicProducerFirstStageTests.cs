@@ -317,7 +317,7 @@ public sealed class PublicProducerFirstStageTests
             .GetValue(producer)!;
         ManualResetEventSlim closed = new ManualResetEventSlim();
         GCHandle opaque = GCHandle.Alloc(closed);
-        NativeMethods.ProducerCloseCb(native.Handle, s_coreClosed, GCHandle.ToIntPtr(opaque));
+        NativeMethods.ProducerCloseCb(native.Handle, IntPtr.Zero, s_coreClosed, GCHandle.ToIntPtr(opaque));
         Assert.True(closed.Wait(s_deadline), "the core's close never completed");
     }
 

@@ -17,6 +17,7 @@
 mod cluster_resource_listeners;
 mod kafka_future_impl;
 mod partition_states;
+pub(crate) mod thread_interrupt;
 mod topic;
 mod unsupported_protocol_field_error;
 

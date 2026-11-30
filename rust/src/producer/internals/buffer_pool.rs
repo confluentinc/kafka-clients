@@ -46,6 +46,7 @@
 //! frozen buffer comes back here as a writable `BytesMut` of its original capacity once the
 //! request holding it has been dropped (`MemoryRecordsBuilder::take_buffer`).
 
+use crate::common::internals::thread_interrupt;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -607,13 +608,26 @@ impl BufferPool {
         // GIL in a delivery callback: the timer never fired and both sides waited
         // forever. Answering without a timer is what `try_send` promises, and what Java
         // does.
-        let waiting_time_elapsed = if remaining.is_zero() {
-            true
+        //
+        // Java's `moreMemory.await` throws `InterruptedException`, which `KafkaProducer#doSend`
+        // turns into `new InterruptException(e)`: an interrupt point, the `finally` still
+        // recording the wait time. `Condition#await` checks the interrupt before it waits, and
+        // before it looks at the timeout, so a zero budget is an interrupt point too (no timer).
+        let waited = if remaining.is_zero() {
+            match thread_interrupt::check_interrupt(thread_interrupt::cause_message) {
+                Some(interrupt) => Err(interrupt),
+                None => Ok(true),
+            }
         } else {
-            tokio::time::timeout(remaining, more_memory.notified()).await.is_err()
+            thread_interrupt::interruptible_checked_first(
+                async { tokio::time::timeout(remaining, more_memory.notified()).await.is_err() },
+                thread_interrupt::cause_message,
+            )
+            .await
         };
         let end_wait_ns = self.time.nanoseconds();
         self.record_wait_time((end_wait_ns - start_wait_ns).max(0))?;
+        let waiting_time_elapsed = waited?;
 
         if self.closed.load(Ordering::Acquire) {
             // Java: `throw new KafkaException("Producer closed while allocating memory")` — a
@@ -1272,6 +1286,65 @@ mod tests {
             );
             assert_eq!(0, pool.queued(), "the waiter must leave the queue on the way out");
         });
+    }
+
+    /// Java's `moreMemory.await` throws `InterruptedException` (`BufferPool#allocate`):
+    /// an interrupt of the call stops the wait with an `InterruptError`, the waiter leaves the
+    /// queue and no memory is lost.
+    #[tokio::test]
+    async fn an_interrupt_stops_the_wait_for_memory() {
+        let pool = BufferPool::new_for_test(2, 1);
+        let _buffer = pool.allocate(1, 10).await.unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        let begin = std::time::Instant::now();
+        let error = thread_interrupt::scope(token, "interrupted", pool.allocate(2, 60_000))
+            .await
+            .expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "interrupted");
+        assert!(begin.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(0, pool.queued(), "the waiter must leave the queue on the way out");
+        assert_eq!(1, pool.available_memory(), "nothing was reserved");
+    }
+
+    /// `Condition#await` checks the interrupt before anything else: with no
+    /// budget left the wait for memory still fails with the interrupt, not
+    /// with `BufferExhausted`, and the waiter leaves the queue.
+    #[tokio::test]
+    async fn an_interrupt_wins_over_a_zero_budget() {
+        let pool = BufferPool::new_for_test(2, 1);
+        let _buffer = pool.allocate(1, 10).await.unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let error = thread_interrupt::scope(token, "interrupted", pool.allocate(2, 0))
+            .await
+            .expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "interrupted");
+        assert_eq!(0, pool.queued(), "the waiter must leave the queue on the way out");
+        assert_eq!(1, pool.available_memory(), "nothing was reserved");
+    }
+
+    /// `Condition#await` checks the interrupt before the signal: a wait whose
+    /// signal is already there still fails with the interrupt.
+    #[tokio::test]
+    async fn an_interrupt_wins_over_a_signal_already_there() {
+        let pool = BufferPool::new_for_test(2, 1);
+        let more_memory = tokio::sync::Notify::new();
+        more_memory.notify_one();
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let wait = pool.await_memory(&more_memory, std::time::Duration::from_secs(60), true, String::new);
+        let error = thread_interrupt::scope(token, "interrupted", wait)
+            .await
+            .expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "interrupted");
     }
 
     /// Translated from `BufferPoolTest.testBlockTimeout`.

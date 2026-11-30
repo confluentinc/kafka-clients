@@ -195,7 +195,7 @@ static void test_null_list_reports_java_s_error(void) {
     kafka_consumer_Consumer_t *consumer = kafka_consumer_MockConsumer__as_Consumer_err(mock, &err);
     assert_ok(err);
 
-    kafka_consumer_Consumer_assign(consumer, NULL, &err);
+    kafka_consumer_Consumer_assign(consumer, NULL, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     kafka_common_Error_t *read_err = NULL;
     int32_t kind = kafka_common_Error__enum_err(err, &read_err);
@@ -210,7 +210,7 @@ static void test_null_list_reports_java_s_error(void) {
     free(blocking_message);
 
     kafka_common_Error_t *delivered = NULL;
-    kafka_consumer_Consumer_assign_cb(consumer, NULL, on_assigned, &delivered);
+    kafka_consumer_Consumer_assign_cb(consumer, NULL, NULL, on_assigned, &delivered);
     for (int i = 0; i < 1000 && delivered == NULL; i++) {
         int32_t ran = kafka_consumer_Consumer__execute_callbacks_err(consumer, &err);
         assert_ok(err);
@@ -243,7 +243,7 @@ static void test_null_handle_in_a_cb_twin_completes_inline(void) {
     kafka_List_t *partitions = kafka_List_new_err(&err);
     assert_ok(err);
     kafka_common_Error_t *delivered = NULL;
-    kafka_consumer_Consumer_assign_cb(NULL, partitions, on_assigned, &delivered);
+    kafka_consumer_Consumer_assign_cb(NULL, partitions, NULL, on_assigned, &delivered);
     assert_null_pointer(delivered, "self_ must not be null");
     kafka_List_destroy_err(partitions, &err);
     assert_ok(err);
@@ -258,10 +258,10 @@ static void on_sent(kafka_common_KafkaFuture_t *value, kafka_common_Error_t *err
  * `send_cb`, which also reports a value. */
 static void test_null_producer_handle_in_a_cb_export_completes_inline(void) {
     kafka_common_Error_t *delivered = NULL;
-    kafka_producer_KafkaProducer_init_transactions_cb(NULL, on_assigned, &delivered);
+    kafka_producer_KafkaProducer_init_transactions_cb(NULL, NULL, on_assigned, &delivered);
     assert_null_pointer(delivered, "self_ must not be null");
     delivered = NULL;
-    kafka_producer_KafkaProducer_send_cb(NULL, NULL, NULL, on_sent, &delivered);
+    kafka_producer_KafkaProducer_send_cb(NULL, NULL, NULL, NULL, on_sent, &delivered);
     assert_null_pointer(delivered, "self_ must not be null");
 }
 
@@ -309,7 +309,7 @@ static void test_cb_function_completes_through_the_callback_queue(void) {
     TEST_ASSERT_NOT_NULL(admin);
 
     atomic_int fired = 0;
-    kafka_admin_Admin_close_cb(admin, on_closed, &fired);
+    kafka_admin_Admin_close_cb(admin, NULL, on_closed, &fired);
     int32_t executed = 0;
     /* The completion is queued from a Rust task: poll for up to 10 s. */
     for (int i = 0; i < 1000 && atomic_load(&fired) == 0; i++) {

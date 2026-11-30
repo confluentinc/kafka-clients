@@ -1796,6 +1796,33 @@ pub unsafe extern "C" fn kafka_common_Error_wakeup(message: *const c_char) -> *m
     box_error(Error::wakeup(unsafe { c_str_to_string(message) }))
 }
 
+/// `new InterruptException(String message)`: what a C interface method
+/// that sees its call's cancellation token cancelled reports to stop itself,
+/// as a Java listener throws `InterruptException` (see
+/// `kafka_CancellationToken_t`).
+///
+/// # Parameters
+///
+/// - `message` - The detail message, or `NULL`.
+///
+/// # Returns
+///
+/// The new error.
+///
+/// # Safety
+///
+/// `message` must be null or a valid NUL-terminated C string.
+///
+/// The returned error is owned by the caller, freed with `kafka_common_Error_destroy`.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_common_Error_interrupt(message: *const c_char) -> *mut kafka_common_Error_t {
+    // SAFETY: Per this function's `# Safety`, `message` is null or a valid NUL-terminated C
+    // string, as `c_str_to_string` requires. `message` is only read here, into owned values, so
+    // nothing borrows it after this call.
+    box_error(Error::interrupt(unsafe { c_str_to_string(message) }))
+}
+
 /// `new ConcurrentModificationException(String message)`.
 ///
 /// # Parameters

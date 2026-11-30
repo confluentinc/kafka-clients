@@ -174,7 +174,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         char *text = filter_text(filter);
         kafka_common_Error_t *error = NULL;
         const kafka_admin_DeleteAclsResult_FilterResults_t *results =
-            kafka_common_KafkaFuture_get(kafka_Map_get(values, filter), &error);
+            kafka_common_KafkaFuture_get(kafka_Map_get(values, filter), NULL, &error);
         if (error != NULL) {
             admin_fail(error, "Failed to delete ACLs matching %s", text);
             kafka_common_Error_destroy(error);

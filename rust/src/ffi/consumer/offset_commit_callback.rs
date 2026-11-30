@@ -40,6 +40,7 @@ use crate::common::{Error, TopicPartition};
 use crate::consumer::{OffsetAndMetadata, OffsetCommitCallback};
 use crate::ffi::callback_queue::SendPtr;
 use crate::ffi::callback_result::{CallbackResults, INVOKER_RESULTS, void_sink};
+use crate::ffi::cancellation_token::{current_token, kafka_CancellationToken_t};
 use crate::ffi::common::deliver_unit;
 use crate::ffi::common::{
     box_error, deliver_panic, error_ref, kafka_common_Error_destroy, kafka_common_Error_t, run_inline,
@@ -67,11 +68,14 @@ pub struct kafka_consumer_OffsetCommitCallback_t {
 /// Java's exception thrown from `onComplete`, which propagates out of the
 /// consumer call that ran the callback (`poll`, `commit_*`, `close`); the
 /// callbacks queued behind it run at the next such call.
+/// `cancellation_token` is the token of that consumer call, `NULL` when it
+/// has none, valid until the method reports.
 pub type kafka_consumer_OffsetCommitCallback_on_complete_fn_t = Option<
     unsafe extern "C" fn(
         self_: *mut c_void,
         offsets: *const kafka_Map_t,
         error: *const kafka_common_Error_t,
+        cancellation_token: *const kafka_CancellationToken_t,
         callback_id: i64,
     ),
 >;
@@ -85,12 +89,14 @@ pub(crate) struct CommitCallbackRegistration {
 
 impl CommitCallbackRegistration {
     /// Invokes the C implementation on the calling thread with owned copies
-    /// of `offsets` and `error`, freed after it returned, and a fresh
+    /// of `offsets` and `error`, freed after it returned, the token of the
+    /// operation that runs it (`cancellation_token`, `NULL` for none), and a fresh
     /// callback id of `results` whose report reaches `sink`.
     fn fire(
         self,
         offsets: &HashMap<TopicPartition, OffsetAndMetadata>,
         error: Option<&Error>,
+        cancellation_token: *const kafka_CancellationToken_t,
         results: &CallbackResults,
         sink: Box<dyn FnOnce(Result<(), Error>) + Send>,
     ) {
@@ -111,7 +117,7 @@ impl CommitCallbackRegistration {
         // call, as the `_fn_t` rustdoc states, then freed here exactly once;
         // `kafka_common_Error_destroy` accepts null.
         unsafe {
-            (self.on_complete)(self.self_.get(), offsets, error, callback_id);
+            (self.on_complete)(self.self_.get(), offsets, error, cancellation_token, callback_id);
             kafka_Map_destroy(offsets);
             kafka_common_Error_destroy(error);
         }
@@ -136,10 +142,15 @@ impl OffsetCommitCallback for CCommitCallback {
         let offsets = offsets.clone();
         let error = error.cloned();
         let results = Arc::clone(self.delivery.results());
+        // The running operation's token, read on its task; alive until the report, since the
+        // operation waits for it.
+        let token = SendPtr(current_token().cast_mut().cast());
         self.delivery.invoke(Box::new(move || {
+            let token = token;
             registration.fire(
                 &offsets,
                 error.as_ref(),
+                token.get().cast_const().cast(),
                 &results,
                 Box::new(move |result| {
                     let _ = tx.send(result);
@@ -277,6 +288,7 @@ pub unsafe extern "C" fn kafka_consumer_OffsetCommitCallback_on_complete(
     registration.fire(
         &offsets,
         error.as_ref(),
+        std::ptr::null(),
         &INVOKER_RESULTS,
         Box::new(move |result| {
             let _ = tx.send(result);
@@ -377,6 +389,7 @@ pub unsafe extern "C" fn kafka_consumer_OffsetCommitCallback_on_complete_cb(
     registration.fire(
         &offsets,
         error.as_ref(),
+        std::ptr::null(),
         &INVOKER_RESULTS,
         Box::new(move |result| unsafe { cb(error_slot(result), opaque.get()) }),
     );
@@ -420,6 +433,7 @@ mod tests {
         self_: *mut c_void,
         offsets: *const kafka_Map_t,
         error: *const kafka_common_Error_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         callback_id: i64,
     ) {
         // SAFETY: Test code: `self_` is the `&log` the test registered, alive for the whole test.

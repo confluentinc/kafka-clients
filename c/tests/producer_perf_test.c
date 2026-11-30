@@ -425,7 +425,8 @@ static void v3_pump_stop_and_join(void) {
 // only after this report, so done_ns is set by the time `KafkaFuture_get`
 // returns.
 static void test_v3_dr(void *self_, const kafka_producer_RecordMetadata_t *metadata,
-                       const kafka_common_Error_t *error, int64_t callback_id) {
+                       const kafka_common_Error_t *error, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     (void)metadata;
     (void)error;
     V3Future *f = (V3Future *)self_;
@@ -446,7 +447,7 @@ static test_Future_t test_v3_send(test_Producer_t producer, Message *message) {
     atomic_init(&f->done_ns, 0);
     kafka_producer_Callback_t *callback = kafka_producer_Callback_new(f, test_v3_dr);
     // The send consumes the callback handle, whatever the outcome.
-    f->future = kafka_producer_Producer_send_with_callback(v3_producer_view, record, callback, &error);
+    f->future = kafka_producer_Producer_send_with_callback(v3_producer_view, record, callback, NULL, &error);
     kafka_producer_ProducerRecord_destroy(record);
     // A synchronous failure (validation error or closed producer) is not
     // transient: report it as a rejection and let the send loop apply its
@@ -466,7 +467,7 @@ static bool test_v3_verify_future(test_Future_t future, long *done_ns_out) {
     V3Future *v3 = (V3Future *)future;
     kafka_common_KafkaFuture_t *f = v3->future;
     kafka_common_Error_t* error = NULL;
-    void *value = kafka_common_KafkaFuture_get(f, &error);
+    void *value = kafka_common_KafkaFuture_get(f, NULL, &error);
     // The future completes only after the callback reported, and the callback
     // stores done_ns before reporting, so it is set here.
     long done_ns = atomic_load_explicit(&v3->done_ns, memory_order_acquire);
@@ -1779,7 +1780,7 @@ end:
         if (producer != NULL) {
             // close() through the interface view, then the class destroy.
             kafka_common_Error_t *error = NULL;
-            kafka_producer_Producer_close(v3_producer_view, &error);
+            kafka_producer_Producer_close(v3_producer_view, NULL, &error);
             if (error) {
                 kafka_common_Error_destroy(error);
             }

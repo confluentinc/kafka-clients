@@ -455,8 +455,9 @@ pub(super) fn c_items(krate: &Crate, origins: &BTreeMap<String, COrigin>) -> Vec
 // ---------------------------------------------------------------------------
 
 /// The parameter names `sig` must document: every plain-name parameter but
-/// `self`, and for a C export (`c_export`) also `self_` and a trailing
-/// `out_err` (documentation.md §1). A C export's names are the header's, which
+/// `self`, and for a C export (`c_export`) also `self_`, a trailing
+/// `out_err` and the `cancellation_token` of a blocking function or `_cb`
+/// twin (documentation.md §1), whose meaning the header states once. A C export's names are the header's, which
 /// cbindgen writes without Rust's raw-identifier prefix (`r#type` -> `type`).
 pub(super) fn documented_params(sig: &syn::Signature, c_export: bool) -> Vec<String> {
     use syn::ext::IdentExt;
@@ -471,7 +472,7 @@ pub(super) fn documented_params(sig: &syn::Signature, c_export: bool) -> Vec<Str
         });
     }
     if c_export {
-        names.retain(|n| n != "self_");
+        names.retain(|n| n != "self_" && n != "cancellation_token");
         if names.last().is_some_and(|n| n == "out_err") {
             names.pop();
         }
@@ -2141,12 +2142,12 @@ mod tests {
         let c =
             "/// Plain.\n///\n/// # Parameters\n///\n/// - `count` - how many\n///\n/// # Errors\n///\n/// - fails\n\
                  #[unsafe(no_mangle)]\n\
-                 pub unsafe extern \"C\" fn kafka_x(self_: *mut i32, count: i32, out_err: *mut *mut i32) {}\n\
+                 pub unsafe extern \"C\" fn kafka_x(self_: *mut i32, count: i32, cancellation_token: *const i32, out_err: *mut *mut i32) {}\n\
                  /// Plain.\n#[unsafe(no_mangle)]\n\
                  pub unsafe extern \"C\" fn kafka_y(self_: *mut i32, out_err: *mut *mut i32, n: i32) {}\n";
         let findings = run("c-export", &format!("{}{c}", faithful()), "", None);
-        // `self_` and a trailing `out_err` are exempt; an `out_err` that is
-        // not last is not.
+        // `self_`, `cancellation_token` and a trailing `out_err` are exempt; an
+        // `out_err` that is not last is not.
         assert_eq!(keys(&findings), ["param kafka_y"]);
         assert_eq!(findings[0].detail, "not listed under `# Parameters`: `out_err`, `n`");
     }

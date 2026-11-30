@@ -69,14 +69,42 @@
 //! it was invoked with; the producer keeps one registry of those ids
 //! (`ffi::callback_result::CallbackResults`). With a callback, the future a
 //! `send_with_callback(_cb)` hands out completes only on that report, with
-//! the record's own outcome; `flush` and the commit and abort wait, once the
-//! Rust operation succeeded, for the reports of every callback queued before
-//! it ended, and `close` waits for them without a bound once the producer
-//! is closed, as Java's `close` joins its I/O thread after `forceClose()`.
+//! the record's own outcome; `flush` waits, once the Rust operation
+//! succeeded, for the reports of every callback queued before it ended, the
+//! commit and abort wait for them before they acknowledge their EndTxn result
+//! (Java's EndTxn waits for the batches, which complete after their
+//! callbacks ran), and `close` waits for them without a bound once the
+//! producer is closed, as Java's `close` joins its I/O thread after
+//! `forceClose()`.
 //! While a blocking form waits it runs the queued callbacks on the calling
 //! thread, as does `kafka_common_KafkaFuture_get` on a future a callback
 //! backs, so a caller pumping the queue on that one thread does not wait for
 //! itself; the `_cb` forms only wait.
+//!
+//! For a `KafkaProducer`, those report waits stand inside the Java interrupt
+//! point of the operation (a batch's callbacks run on Java's I/O thread
+//! before its wait ends), and a cancel stops them at once, as Java's interrupt
+//! does: no queued callback starts after the cancel, a callback running on
+//! the calling thread finishes first (the blocking form returns when it
+//! returns), and a wait for another thread's pump stops at once. A `flush`
+//! cancelled while its batches' callbacks have not reported throws "Flush
+//! interrupted."; a `commit_transaction` or `abort_transaction` cancelled
+//! while its transaction's batches' callbacks have not reported throws "Received
+//! interrupt while awaiting EndTxn(true)" (or `false`) with its result
+//! unacknowledged, so a retry of the same operation picks it up and another
+//! operation is refused, as after Java's interrupt (that wait is bounded by
+//! `max.block.ms`, as Java's); a cancelled `close` does not wait for the
+//! force-closed I/O task, nor for the pending reports, and reports the
+//! interrupt once the rest of the close is done. A `KafkaFuture_get` on a
+//! send's future stops the same way. The callbacks that have not
+//! reported still fire exactly once, later: the application keeps pumping
+//! `kafka_producer_Producer__execute_callbacks` to receive them (a second,
+//! ordinary close joins the I/O task), keeps each callback's `self_` alive until it fired, and
+//! reports each through `__set_callback_result` as usual. The reports of
+//! records that failed inside `send`, whose callbacks Java runs in `send`, are
+//! no interrupt point of a `flush`, nor of a commit or an abort. A
+//! `MockProducer`'s `flush`, `close`, commit and abort have no interrupt
+//! point.
 //!
 //! From inside a delivery callback, as from Java's I/O thread: a
 //! `KafkaProducer`'s `flush` fails (Java's "KafkaProducer.flush() invocation
@@ -192,7 +220,11 @@
 //! unreported as if each had reported success, so no future and no
 //! `flush_cb` or `commit_transaction_cb` waits forever, and
 //! `kafka_producer_Producer__set_callback_result` must not be called for it
-//! from elsewhere once `_destroy` began.
+//! from elsewhere once `_destroy` began. A `KafkaProducer` closed from inside
+//! one of its delivery callbacks, or by a cancelled close, did not wait for
+//! its I/O task, as Java's does not; `_destroy` waits for that task to abort
+//! its records and fire their callbacks, up to `request.timeout.ms` while it
+//! waits for a broker. A later ordinary close joins it too.
 //!
 //! A `KafkaProducer` the caller did not close is closed as
 //! `kafka_producer_Producer_close` closes it: the records it holds are sent,
@@ -222,6 +254,7 @@ use crate::ffi::precondition::{Required, fail, require_fn, require_map, require_
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -229,11 +262,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
+use crate::common::errors::InterruptError;
 use crate::common::internals::KafkaFutureImpl;
 use crate::common::{Error, TopicPartition};
 use crate::consumer::OffsetAndMetadata;
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr};
-use crate::ffi::callback_result::{CallbackResults, INVOKER_RESULTS, Mark};
+use crate::ffi::callback_result::{CallbackResults, INVOKER_RESULTS, Mark, Scope};
+use crate::ffi::cancellation_token::{Cancellation, interrupted, kafka_CancellationToken_t, register};
 use crate::ffi::common::deliver_unit;
 use crate::ffi::common::fail_with;
 use crate::ffi::common::metrics::metrics_view::{box_metrics_view, kafka_common_metrics_MetricsView_t};
@@ -249,14 +284,15 @@ use crate::ffi::consumer::{
     offset_and_metadata_ref,
 };
 use crate::ffi::ffi_guard;
-use crate::ffi::kafka_future::{
-    block_on, box_future, box_report_future, kafka_common_KafkaFuture_t, map_future_handle,
-};
-use crate::ffi::producer::callback::{kafka_producer_Callback_t, take_callback};
+use crate::ffi::kafka_future::{block_on, box_send_future, kafka_common_KafkaFuture_t, map_future_handle};
+use crate::ffi::producer::callback::{in_send, kafka_producer_Callback_t, take_callback};
 use crate::ffi::producer::producer_record::{GenericRecord, kafka_producer_ProducerRecord_t, producer_record_ref};
 use crate::ffi::producer::record_metadata::{box_record_metadata, kafka_producer_RecordMetadata_destroy};
 use crate::ffi::util::{GenericValue, box_list, kafka_List_t, kafka_Map_t};
-use crate::producer::{Callback, DynTrySend, RecordMetadata, TrySendOutcome};
+use crate::producer::{
+    Callback, DynTrySend, EndTransaction, EndTransactionWait, RecordMetadata, TrySendOutcome,
+    with_invoked_from_callback,
+};
 
 /// The `Producer` every C handle drives: `void *` key and value, with the
 /// non-blocking send of [`DynTrySend`] beside the
@@ -284,6 +320,8 @@ enum SubmitRequest {
         callback: Option<Box<dyn Callback>>,
         /// The future `callback`'s report completes (see [`delivery_callback`]).
         completion: Option<KafkaFutureImpl<RecordMetadata>>,
+        /// The wait of the `send_cb` that queued it.
+        cancellation: Cancellation,
         cb: Required<kafka_producer_Producer_send_cb_t>,
         opaque: SendPtr,
     },
@@ -334,7 +372,10 @@ pub(crate) struct Client {
     /// from a delivery callback, overrides a positive one to zero
     /// (`KafkaProducer#close`). Java's `MockProducer.close(Duration)`
     /// never reads the timeout (`MockProducer#close(Duration)`), so the mock's
-    /// view passes a negative one on as zero and never overrides it.
+    /// view passes a negative one on as zero and never overrides it. Also
+    /// whether a cancel during the wait for the delivery reports is an
+    /// interrupt ([`OnCancel`]): `MockProducer#flush` and `#close` run their
+    /// callbacks inline and have no interrupt point.
     follows_kafka_producer_close: bool,
     /// Whether `send_cb` tries the producer on the calling thread before
     /// queueing the record: true when both serializers are built-in (a
@@ -398,11 +439,11 @@ impl Client {
         Ok(())
     }
 
-    /// Waits, on the calling thread, until every delivery callback queued
-    /// before `mark` has reported, running the queued callbacks on this
-    /// thread meanwhile, outside the runtime, so a caller that pumps the
+    /// Waits, on the calling thread, until every delivery callback of `scope`
+    /// queued before `mark` has reported, running the queued callbacks on
+    /// this thread meanwhile, outside the runtime, so a caller that pumps the
     /// queue itself on one thread does not wait for its own pump.
-    fn wait_reported_blocking(&self, mark: Mark) {
+    fn wait_reported_blocking(&self, mark: Mark, scope: Scope) {
         loop {
             self.queue.execute();
             let reported = block_on(&self.runtime, async {
@@ -410,7 +451,7 @@ impl Client {
                 // push that races `pushed` leaves its permit for the next round.
                 tokio::select! {
                     biased;
-                    () = self.results.wait_reported(mark) => true,
+                    () = self.results.wait_reported_in(mark, scope) => true,
                     () = self.queue.pushed() => false,
                 }
             });
@@ -420,9 +461,181 @@ impl Client {
         }
     }
 
+    /// [`Self::wait_reported_blocking`] for the reports of `scope`, unless
+    /// `cancellation` is cancelled or `deadline` passes first.
+    ///
+    /// A cancel stops the wait at once: no queued callback starts after it
+    /// (those left stay queued for a later `__execute_callbacks`, each still
+    /// firing once), a callback running on this thread finishes first (a
+    /// running C method is never cut off), and a wait for another thread's
+    /// pump stops at once. A cancel that came while this thread ran
+    /// callbacks wins over the reports they made, as Java's wait was
+    /// interrupted while its I/O thread still ran them; otherwise, when both
+    /// are in, `first` decides, as Java's wait does (see
+    /// `ffi::cancellation_token`).
+    fn wait_reported_unless_cancelled_blocking(
+        &self,
+        mark: Mark,
+        scope: Scope,
+        cancellation: &Cancellation,
+        first: First,
+        deadline: Option<Instant>,
+    ) -> Waited {
+        let stop = || cancellation.is_cancelled();
+        loop {
+            let mut idle = pin!(self.queue.idle());
+            idle.as_mut().enable();
+            let busy = match self.queue.execute_unless(&stop) {
+                Some(ran) if ran > 0 && cancellation.is_cancelled() => return Waited::Cancelled,
+                Some(_) => false,
+                None => true,
+            };
+            let outcome = block_on(&self.runtime, async {
+                let timeout = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                // Every branch is cancellation-safe: `wait_reported_in` leaves nothing behind,
+                // `cancelled` and `idle` only observe, the timer is a latch, and a push that races
+                // `pushed` leaves its permit for the next round.
+                match first {
+                    First::Interrupt => tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => Some(Waited::Cancelled),
+                        () = self.results.wait_reported_in(mark, scope) => Some(Waited::Reported),
+                        () = timeout => Some(Waited::TimedOut),
+                        () = self.queue.pushed() => None,
+                        () = &mut idle, if busy => None,
+                    },
+                    First::Result => tokio::select! {
+                        biased;
+                        () = self.results.wait_reported_in(mark, scope) => Some(Waited::Reported),
+                        () = cancellation.cancelled() => Some(Waited::Cancelled),
+                        () = timeout => Some(Waited::TimedOut),
+                        () = self.queue.pushed() => None,
+                        () = &mut idle, if busy => None,
+                    },
+                }
+            });
+            if let Some(waited) = outcome {
+                return waited;
+            }
+        }
+    }
+
+    /// The `_cb` form of [`Self::wait_reported_unless_cancelled_blocking`]:
+    /// waits on the task, without running the queued callbacks, which the
+    /// caller pumps.
+    async fn wait_reported_unless_cancelled(
+        &self,
+        mark: Mark,
+        scope: Scope,
+        cancellation: &Cancellation,
+        first: First,
+        deadline: Option<Instant>,
+    ) -> Waited {
+        let timeout = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        // Every branch is cancellation-safe (see `wait_reported_unless_cancelled_blocking`).
+        match first {
+            First::Interrupt => tokio::select! {
+                biased;
+                () = cancellation.cancelled() => Waited::Cancelled,
+                () = self.results.wait_reported_in(mark, scope) => Waited::Reported,
+                () = timeout => Waited::TimedOut,
+            },
+            First::Result => tokio::select! {
+                biased;
+                () = self.results.wait_reported_in(mark, scope) => Waited::Reported,
+                () = cancellation.cancelled() => Waited::Cancelled,
+                () = timeout => Waited::TimedOut,
+            },
+        }
+    }
+
+    /// The end of a `KafkaProducer`'s commit or abort whose EndTxn result
+    /// `completed`, on the calling thread: waits for the reports of the
+    /// transaction's batches, then acknowledges the result. Java's
+    /// `TransactionalRequestResult#await` spans those callbacks (the EndTxn
+    /// waits for the batches, which complete after their callbacks ran), so a
+    /// cancel before they reported throws Java's `InterruptException` with the
+    /// result unacknowledged, and a retry of the operation picks it up; the
+    /// wait is bounded by the operation's `max.block.ms`. The reports of
+    /// records that failed inside `send`, whose callbacks Java ran in `send`,
+    /// are waited for after it, as by a `flush`. From inside a delivery
+    /// callback it does not wait, since that callback cannot report before it
+    /// returns.
+    fn acknowledge_end_transaction_blocking(
+        &self,
+        producer: &DynProducerGv,
+        completed: &EndTransactionWait,
+        in_callback: bool,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        if !completed.is_successful() || in_callback {
+            return producer.acknowledge_end_transaction(completed);
+        }
+        let mark = self.results.mark();
+        match self.wait_reported_unless_cancelled_blocking(
+            mark,
+            Scope::Deferred,
+            cancellation,
+            First::Interrupt,
+            Some(completed.deadline()),
+        ) {
+            Waited::Reported => {},
+            Waited::Cancelled => return Err(completed.interrupt_error()),
+            Waited::TimedOut => return Err(completed.timeout_error()),
+        }
+        let result = producer.acknowledge_end_transaction(completed);
+        self.wait_reported_blocking(mark, Scope::All);
+        result
+    }
+
+    /// The `_cb` form of [`Self::acknowledge_end_transaction_blocking`]: waits
+    /// on the task, without running the queued callbacks.
+    async fn acknowledge_end_transaction(
+        &self,
+        producer: &DynProducerGv,
+        completed: &EndTransactionWait,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        if !completed.is_successful() {
+            return producer.acknowledge_end_transaction(completed);
+        }
+        let mark = self.results.mark();
+        match self
+            .wait_reported_unless_cancelled(
+                mark,
+                Scope::Deferred,
+                cancellation,
+                First::Interrupt,
+                Some(completed.deadline()),
+            )
+            .await
+        {
+            Waited::Reported => {},
+            Waited::Cancelled => return Err(completed.interrupt_error()),
+            Waited::TimedOut => return Err(completed.timeout_error()),
+        }
+        let result = producer.acknowledge_end_transaction(completed);
+        self.results.wait_reported(mark).await;
+        result
+    }
+
     /// Completes, after `result`, the wait `wait` asks for on the calling
     /// thread (see [`ReportWait`]); from inside a delivery callback it does
     /// not wait, since that callback cannot report before it returns.
+    ///
+    /// A cancellation does not end this wait, which is no interrupt point: it
+    /// serves a `MockProducer`'s commit and abort, which Java's mock ends
+    /// without a wait, so the operation is over and its outcome is reported.
     fn wait_for_reports_blocking(
         &self,
         result: Result<(), Error>,
@@ -430,7 +643,7 @@ impl Client {
         in_callback: bool,
     ) -> Result<(), Error> {
         if wait.applies(&result) && !in_callback {
-            self.wait_reported_blocking(self.results.mark());
+            self.wait_reported_blocking(self.results.mark(), Scope::All);
         }
         result
     }
@@ -446,6 +659,32 @@ impl Client {
         if wait.applies(&result) && !in_callback {
             self.results.wait_reported(self.results.mark()).await;
         }
+        result
+    }
+
+    /// The `_cb` form of [`with_drain`]'s wait for the delivery reports after
+    /// `result`, on the task, without running the queued callbacks.
+    async fn wait_after(
+        &self,
+        result: Result<(), Error>,
+        on_cancel: OnCancel,
+        cancellation: &Cancellation,
+    ) -> Result<(), Error> {
+        let mark = self.results.mark();
+        match on_cancel.plan(self.follows_kafka_producer_close, &result, &self.results, mark, cancellation) {
+            ReportPlan::Done => return result,
+            ReportPlan::Interrupted => return on_cancel.interrupted(result),
+            ReportPlan::Wait => {},
+            ReportPlan::WaitUnlessCancelled(scope) => {
+                let waited = self
+                    .wait_reported_unless_cancelled(mark, scope, cancellation, on_cancel.first(), None)
+                    .await;
+                if !matches!(waited, Waited::Reported) {
+                    return on_cancel.interrupted(result);
+                }
+            },
+        }
+        self.results.wait_reported(mark).await;
         result
     }
 
@@ -562,9 +801,9 @@ impl Drop for TxnControlGuard {
 /// destroyed and drops the sender.
 async fn submission_loop(client: Arc<Client>, mut rx: UnboundedReceiver<SubmitRequest>) {
     while let Some(request) = rx.recv().await {
-        let (record, callback, completion, cb, opaque) = match request {
-            SubmitRequest::Send { record, callback, completion, cb, opaque } => {
-                (record, callback, completion, cb, opaque)
+        let (record, callback, completion, cancellation, cb, opaque) = match request {
+            SubmitRequest::Send { record, callback, completion, cancellation, cb, opaque } => {
+                (record, callback, completion, cancellation, cb, opaque)
             },
             SubmitRequest::Barrier { ack } => {
                 let _ = ack.send(());
@@ -579,15 +818,25 @@ async fn submission_loop(client: Arc<Client>, mut rx: UnboundedReceiver<SubmitRe
         // copies the topic and the headers, on a path that already pays a
         // thread hop per record.
         let waiting = record.clone();
-        let outcome = catch_task_panic("kafka_producer_Producer_send_with_callback_cb", async {
-            client.producer()?.try_send(record, callback).await
-        })
+        // A cancel acts only at the interrupt points of the send (its wait for metadata or buffer
+        // memory, which `try_send` never takes and `send_waiter` does), as on a Java thread that
+        // was interrupted before `send` (see `ffi::cancellation_token`).
+        let outcome = catch_task_panic(
+            "kafka_producer_Producer_send_with_callback_cb",
+            cancellation.run(async { in_send(client.producer()?.try_send(record, callback)).await }),
+        )
         .await;
         match outcome {
             Ok(TrySendOutcome::Accepted(future)) => deliver_send(&client, cb, opaque, Ok((future, completion))),
-            Ok(TrySendOutcome::WouldBlock(callback)) => {
-                client.spawn(send_waiter(Arc::clone(&client), waiting, callback, completion, cb, opaque))
-            },
+            Ok(TrySendOutcome::WouldBlock(callback)) => client.spawn(send_waiter(
+                Arc::clone(&client),
+                waiting,
+                callback,
+                completion,
+                cancellation,
+                cb,
+                opaque,
+            )),
             Err(error) => deliver_send(&client, cb, opaque, Err(error)),
         }
     }
@@ -609,12 +858,14 @@ async fn send_waiter(
     record: GenericRecord,
     callback: Option<Box<dyn Callback>>,
     completion: Option<KafkaFutureImpl<RecordMetadata>>,
+    cancellation: Cancellation,
     cb: Required<kafka_producer_Producer_send_cb_t>,
     opaque: SendPtr,
 ) {
-    let result = catch_task_panic("kafka_producer_Producer_send_with_callback_cb", async {
-        client.producer()?.send_with_callback(record, callback).await
-    })
+    let result = catch_task_panic(
+        "kafka_producer_Producer_send_with_callback_cb",
+        cancellation.run(async { in_send(client.producer()?.send_with_callback(record, callback)).await }),
+    )
     .await;
     deliver_send(&client, cb, opaque, result.map(|future| (future, completion)));
 }
@@ -661,22 +912,20 @@ impl Client {
     /// The C future a `send` hands out: the producer's own future for a
     /// record sent without a delivery callback, or, with one, the future its
     /// report completes (`completion`, see [`delivery_callback`]), whose
-    /// blocking `get` runs the queued callbacks while it waits.
+    /// blocking `get` runs the queued callbacks while it waits; either
+    /// checks a cancel first, as `FutureRecordMetadata#get` does.
     fn box_send_future(
         &self,
         future: &RecordFuture,
         completion: Option<KafkaFutureImpl<RecordMetadata>>,
     ) -> *mut kafka_common_KafkaFuture_t {
         match completion {
-            None => box_future(
-                metadata_future(future),
-                Some(self.runtime.clone()),
-                Some(Arc::clone(&self.queue)),
-            ),
-            Some(completion) => box_report_future(
+            None => box_send_future(metadata_future(future), self.runtime.clone(), Arc::clone(&self.queue), false),
+            Some(completion) => box_send_future(
                 metadata_future(&completion.future()),
                 self.runtime.clone(),
                 Arc::clone(&self.queue),
+                true,
             ),
         }
     }
@@ -873,6 +1122,14 @@ where
                 log::warn!("Closing the producer on destroy failed: {error}");
             }
         }
+        // A close invoked from a delivery callback left its force-closed sender
+        // unjoined, as Java's does (`KafkaProducer#close`): Java's I/O thread
+        // then aborts the batches it holds on its own. The shutdown below would
+        // cancel the task before it does, so it is joined here, running the
+        // delivery callbacks it fires meanwhile.
+        if let Some(sender) = producer.take_unjoined_sender() {
+            await_task(client, &runtime, sender);
+        }
         // Dropping the producer then has no sender left to stop (a
         // `KafkaProducer` needs the runtime context to drop). The queue runs
         // once more for the delivery callbacks the close fired.
@@ -913,23 +1170,29 @@ fn await_tasks(client: &Client, runtime: &tokio::runtime::Runtime) {
         if tasks.is_empty() {
             return;
         }
-        for mut task in tasks {
-            loop {
-                client.queue.execute();
-                complete_unreported(&client.results);
-                let finished = runtime.block_on(async {
-                    // Both branches are cancellation-safe: a `JoinHandle` is polled by `&mut`,
-                    // and a push that races `pushed` leaves its permit for the next round.
-                    tokio::select! {
-                        biased;
-                        _ = &mut task => true,
-                        () = client.queue.pushed() => false,
-                    }
-                });
-                if finished {
-                    break;
-                }
+        for task in tasks {
+            await_task(client, runtime, task);
+        }
+    }
+}
+
+/// Awaits `task`, running the queued callbacks and completing the unreported
+/// ones while it waits (see [`ProducerHandle::teardown`]).
+fn await_task(client: &Client, runtime: &tokio::runtime::Runtime, mut task: JoinHandle<()>) {
+    loop {
+        client.queue.execute();
+        complete_unreported(&client.results);
+        let finished = runtime.block_on(async {
+            // Both branches are cancellation-safe: a `JoinHandle` is polled by `&mut`,
+            // and a push that races `pushed` leaves its permit for the next round.
+            tokio::select! {
+                biased;
+                _ = &mut task => true,
+                () = client.queue.pushed() => false,
             }
+        });
+        if finished {
+            return;
         }
     }
 }
@@ -989,6 +1252,7 @@ pub(crate) unsafe fn completion_sink(producer: *const kafka_producer_Producer_t)
 unsafe fn with_txn_control<F, Fut>(
     client: &Arc<Client>,
     wait: ReportWait,
+    cancellation: Cancellation,
     out_err: *mut *mut kafka_common_Error_t,
     op: F,
 ) where
@@ -1002,15 +1266,23 @@ unsafe fn with_txn_control<F, Fut>(
     let in_callback = client.in_callback();
     let result = {
         let _guard = TxnControlGuard(Arc::clone(client));
+        // A cancellation stops the operation at its `TransactionalRequestResult` wait, before
+        // its result was acknowledged, so the request goes on in the producer as after Java's
+        // `InterruptException` and a retried call picks up its cached result; the drain, which
+        // hands over what Java's sends did before the call, is no interrupt point.
         client.producer().and_then(|producer| {
-            block_on(&client.runtime, async {
-                client.drain_submitted_sends().await?;
-                op(producer).await
-            })
+            block_on(
+                &client.runtime,
+                cancellation.run(async {
+                    client.drain_submitted_sends().await?;
+                    op(producer).await
+                }),
+            )
         })
     };
+    let result = client.wait_for_reports_blocking(result, wait, in_callback);
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
-    unsafe { deliver_unit(client.wait_for_reports_blocking(result, wait, in_callback), out_err) }
+    unsafe { deliver_unit(result, out_err) }
 }
 
 /// The `_cb` form of [`with_txn_control`]: the drain, `op` and the wait run
@@ -1022,6 +1294,7 @@ fn with_txn_control_cb<F, Fut>(
     fn_name: &'static str,
     client: &Arc<Client>,
     wait: ReportWait,
+    cancellation: Cancellation,
     cb: Required<kafka_producer_Producer_init_transactions_cb_t>,
     opaque: *mut c_void,
     op: F,
@@ -1039,13 +1312,111 @@ fn with_txn_control_cb<F, Fut>(
     let guard = TxnControlGuard(Arc::clone(client));
     let task_client = Arc::clone(client);
     client.spawn(async move {
-        let result = catch_task_panic(fn_name, async {
-            let _guard = guard;
-            task_client.drain_submitted_sends().await?;
-            op(task_client.producer()?).await
-        })
+        let result = catch_task_panic(
+            fn_name,
+            cancellation.run(async {
+                let _guard = guard;
+                task_client.drain_submitted_sends().await?;
+                op(task_client.producer()?).await
+            }),
+        )
         .await;
         let result = task_client.wait_for_reports(result, wait, false).await;
+        task_client.deliver(cb, opaque, result);
+    });
+}
+
+/// `commitTransaction` (`committed`) or `abortTransaction`, blocking: takes
+/// the flag, drains the submission queue and runs the operation up to the
+/// completion of its EndTxn result, releases the flag, then waits for the
+/// transaction's delivery reports and acknowledges the result
+/// ([`Client::acknowledge_end_transaction_blocking`]). A `MockProducer`'s
+/// operation ends at once and waits for the reports as
+/// [`with_txn_control`] does. An error is stored in `*out_err`.
+///
+/// # Safety
+///
+/// `out_err` must be as `store_error` requires.
+unsafe fn with_end_transaction(
+    client: &Arc<Client>,
+    committed: bool,
+    cancellation: Cancellation,
+    out_err: *mut *mut kafka_common_Error_t,
+) {
+    if let Err(error) = client.acquire_txn_control() {
+        // SAFETY: Per this function's `# Safety`, `out_err` is as `store_error` requires.
+        return unsafe { store_error(out_err, error) };
+    }
+    let in_callback = client.in_callback();
+    let ended = {
+        let _guard = TxnControlGuard(Arc::clone(client));
+        // As in `with_txn_control`: a cancellation stops the operation at its
+        // `TransactionalRequestResult` wait, before its result was acknowledged.
+        client.producer().and_then(|producer| {
+            let ended = block_on(
+                &client.runtime,
+                cancellation.run(async {
+                    client.drain_submitted_sends().await?;
+                    producer.end_transaction(committed).await
+                }),
+            )?;
+            Ok((producer, ended))
+        })
+    };
+    let result = match ended {
+        Ok((producer, EndTransaction::Completed(completed))) => {
+            client.acknowledge_end_transaction_blocking(&*producer, &completed, in_callback, &cancellation)
+        },
+        Ok((_, EndTransaction::Ended)) => client.wait_for_reports_blocking(Ok(()), ReportWait::OnSuccess, in_callback),
+        Err(error) => Err(error),
+    };
+    // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
+    unsafe { deliver_unit(result, out_err) }
+}
+
+/// The `_cb` form of [`with_end_transaction`]: everything runs on a spawned
+/// task and the result is queued; a panic on the task is queued as the
+/// [`panic_error`](crate::ffi::common::panic_error) of `fn_name`, the entry
+/// point. The wait does not run the queued callbacks (the caller pumps them)
+/// and so happens from a delivery callback too: it cannot block it.
+fn with_end_transaction_cb(
+    fn_name: &'static str,
+    client: &Arc<Client>,
+    committed: bool,
+    cancellation: Cancellation,
+    cb: Required<kafka_producer_Producer_init_transactions_cb_t>,
+    opaque: *mut c_void,
+) {
+    #[cfg(test)]
+    crate::ffi::common::fail_point::hit();
+    let opaque = SendPtr(opaque);
+    if let Err(error) = client.acquire_txn_control() {
+        client.deliver(cb, opaque, Err(error));
+        return;
+    }
+    let guard = TxnControlGuard(Arc::clone(client));
+    let task_client = Arc::clone(client);
+    client.spawn(async move {
+        let result = catch_task_panic(fn_name, async {
+            let (producer, ended) = cancellation
+                .run(async {
+                    let _guard = guard;
+                    task_client.drain_submitted_sends().await?;
+                    let producer = task_client.producer()?;
+                    let ended = producer.end_transaction(committed).await?;
+                    Ok::<_, Error>((producer, ended))
+                })
+                .await?;
+            match ended {
+                EndTransaction::Completed(completed) => {
+                    task_client
+                        .acknowledge_end_transaction(&*producer, &completed, &cancellation)
+                        .await
+                },
+                EndTransaction::Ended => task_client.wait_for_reports(Ok(()), ReportWait::OnSuccess, false).await,
+            }
+        })
+        .await;
         task_client.deliver(cb, opaque, result);
     });
 }
@@ -1085,24 +1456,173 @@ impl Client {
 /// queue within `bound`, on the calling thread, then waits as `wait` asks
 /// (see [`Client::wait_for_reports_blocking`]); `op` gets the time left of
 /// `bound`. `in_callback` is [`Client::in_callback`], read by the caller.
+///
+/// A cancellation interrupts the operation at its interrupt points (see
+/// `ffi::cancellation_token`); a close goes on after one, as Java's does. The
+/// wait for the delivery reports is part of the operation's last interrupt
+/// point ([`OnCancel`]).
 fn with_drain<F, Fut>(
     client: &Arc<Client>,
     bound: DrainBound,
     wait: ReportWait,
     in_callback: bool,
+    cancellation: Cancellation,
+    on_cancel: OnCancel,
     op: F,
 ) -> Result<(), Error>
 where
-    F: FnOnce(Arc<DynProducerGv>, Duration) -> Fut,
-    Fut: Future<Output = Result<(), Error>>,
+    F: FnOnce(Arc<DynProducerGv>, Duration) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), Error>> + Send + 'static,
 {
     let result = client.producer().and_then(|producer| {
-        block_on(&client.runtime, async {
-            let left = client.drain_within(bound).await?;
-            op(producer, left).await
-        })
+        let task_client = Arc::clone(client);
+        // The drain hands over the `send_cb` records, which Java's sends did before the call:
+        // no interrupt point.
+        let drained = async move {
+            let left = task_client.drain_within(bound).await?;
+            // From a delivery callback a `KafkaProducer`'s close does not join its I/O task, as
+            // Java's does not from the I/O thread.
+            with_invoked_from_callback(in_callback, op(producer, left)).await
+        };
+        block_on(&client.runtime, cancellation.run(drained))
     });
-    client.wait_for_reports_blocking(result, wait, in_callback)
+    if !(wait.applies(&result) && !in_callback) {
+        return result;
+    }
+    let mark = client.results.mark();
+    match on_cancel.plan(
+        client.follows_kafka_producer_close,
+        &result,
+        &client.results,
+        mark,
+        &cancellation,
+    ) {
+        ReportPlan::Done => return result,
+        ReportPlan::Interrupted => return on_cancel.interrupted(result),
+        ReportPlan::Wait => {},
+        ReportPlan::WaitUnlessCancelled(scope) => {
+            let waited =
+                client.wait_reported_unless_cancelled_blocking(mark, scope, &cancellation, on_cancel.first(), None);
+            if !matches!(waited, Waited::Reported) {
+                return on_cancel.interrupted(result);
+            }
+        },
+    }
+    client.wait_reported_blocking(mark, Scope::All);
+    result
+}
+
+/// Where a waiting producer operation's wait for the C delivery reports
+/// stands in its Java interrupt points: those callbacks run on Java's I/O
+/// thread inside the operation's last wait, so a cancel while they report is a
+/// cancel at that wait, which stops at once, as Java's does, leaving the
+/// callbacks to fire later through `__execute_callbacks`. Only a
+/// `KafkaProducer`'s: `MockProducer#flush` and `#close` run the callbacks
+/// inline, with no interrupt point.
+#[derive(Clone, Copy)]
+enum OnCancel {
+    /// `flush`: inside `KafkaProducer#flush`'s `awaitFlushCompletion`, as a
+    /// batch's callbacks run before its `ProduceRequestResult` completes; a
+    /// cancel before or during the wait for the batches' pending reports
+    /// throws "Flush interrupted." at once, as `CountDownLatch#await` checks the
+    /// interrupt first. The reports of records that failed inside `send`
+    /// ([`Scope::Deferred`] leaves them out), whose callbacks Java ran in
+    /// `send`, are waited for after that, outside the interrupt point.
+    Flush,
+    /// `close`: inside the `KafkaProducer#close` join of the I/O thread. An
+    /// interrupted join already ended the close without waiting. While a
+    /// report is pending, Java's close is still in that join (the I/O thread
+    /// runs a batch's callbacks before it ends), so a cancel before or during
+    /// the wait for the pending reports gives the join's interrupt at once,
+    /// in place of an error the rest of the close recorded (the serializers'
+    /// close, which Rust runs before this wait and Java after its joins); with
+    /// no report pending the close keeps its outcome, as `Thread#join`
+    /// returns for a thread that ended. The wait covers the reports of
+    /// records that failed inside `send` too ([`Scope::All`]): Java ran those
+    /// callbacks in `send`, on the thread the interrupt targets, so an
+    /// interrupt that came while they ran is still set at the close's first
+    /// join, which throws; the binding cannot tell a cancel that came while
+    /// such a callback ran from one that came after, and keeps the first.
+    Close,
+}
+
+/// Which of the reports and a cancel a report wait answers when both are in:
+/// Java's `CountDownLatch#await` checks the interrupt first, `Thread#join` its
+/// thread first (see `ffi::cancellation_token`).
+#[derive(Clone, Copy)]
+enum First {
+    Result,
+    Interrupt,
+}
+
+/// How a cancellable report wait ended.
+enum Waited {
+    Reported,
+    Cancelled,
+    TimedOut,
+}
+
+/// How a waiting producer operation waits for the C delivery reports once its
+/// Rust operation ended ([`OnCancel::plan`]).
+enum ReportPlan {
+    /// It does not wait: the operation was interrupted.
+    Done,
+    /// It reports [`OnCancel::interrupted`] at once.
+    Interrupted,
+    /// It waits for every report, uninterruptibly.
+    Wait,
+    /// It waits for the reports of the scope unless the token is cancelled
+    /// first, then for every report.
+    WaitUnlessCancelled(Scope),
+}
+
+impl OnCancel {
+    /// How the operation, which ended with `result`, waits for the reports
+    /// `results` registered before `mark`; only a `KafkaProducer`
+    /// (`kafka_producer`) has the interrupt point.
+    fn plan(
+        self,
+        kafka_producer: bool,
+        result: &Result<(), Error>,
+        results: &CallbackResults,
+        mark: Mark,
+        cancellation: &Cancellation,
+    ) -> ReportPlan {
+        if !kafka_producer {
+            return ReportPlan::Wait;
+        }
+        match self {
+            Self::Flush if results.reported_before_in(mark, Scope::Deferred) => ReportPlan::Wait,
+            Self::Flush if cancellation.is_cancelled() => ReportPlan::Interrupted,
+            Self::Flush => ReportPlan::WaitUnlessCancelled(Scope::Deferred),
+            Self::Close if result.as_ref().is_err_and(Error::is_interrupt_error) => ReportPlan::Done,
+            Self::Close if results.reported_before_in(mark, Scope::All) => ReportPlan::Wait,
+            Self::Close if cancellation.is_cancelled() => ReportPlan::Interrupted,
+            Self::Close => ReportPlan::WaitUnlessCancelled(Scope::All),
+        }
+    }
+
+    /// The outcome of an operation that ended with `result` and was then
+    /// interrupted at its wait for the reports: a flush keeps an earlier
+    /// error, a close reports the interrupt of its join.
+    fn interrupted(self, result: Result<(), Error>) -> Result<(), Error> {
+        match (result, self) {
+            (Ok(()), Self::Flush) => Err(Error::Interrupt(InterruptError::new("Flush interrupted."))),
+            (result, Self::Flush) => result,
+            // Java records the join's interrupt first, before every error of the rest of its close.
+            (_, Self::Close) => Err(interrupted()),
+        }
+    }
+
+    /// Which of the reports and a cancel the operation's wait answers first:
+    /// `ProduceRequestResult#await` checks the interrupt first,
+    /// `Thread#join` the thread.
+    fn first(self) -> First {
+        match self {
+            Self::Flush => First::Interrupt,
+            Self::Close => First::Result,
+        }
+    }
 }
 
 /// The `_cb` form of [`with_drain`], whose wait runs on the task without
@@ -1116,6 +1636,8 @@ fn with_drain_cb<F, Fut>(
     bound: DrainBound,
     wait: ReportWait,
     in_callback: bool,
+    cancellation: Cancellation,
+    on_cancel: OnCancel,
     cb: Required<kafka_producer_Producer_init_transactions_cb_t>,
     opaque: *mut c_void,
     op: F,
@@ -1128,12 +1650,17 @@ fn with_drain_cb<F, Fut>(
     let opaque = SendPtr(opaque);
     let task_client = Arc::clone(client);
     client.spawn(async move {
-        let result = catch_task_panic(fn_name, async {
+        let op = catch_task_panic(fn_name, async {
             let left = task_client.drain_within(bound).await?;
-            op(task_client.producer()?, left).await
-        })
-        .await;
-        let result = task_client.wait_for_reports(result, wait, in_callback).await;
+            // As in `with_drain`.
+            with_invoked_from_callback(in_callback, op(task_client.producer()?, left)).await
+        });
+        let result = cancellation.run(op).await;
+        let result = if wait.applies(&result) && !in_callback {
+            task_client.wait_after(result, on_cancel, &cancellation).await
+        } else {
+            result
+        };
         task_client.deliver(cb, opaque, result);
     });
 }
@@ -1254,14 +1781,22 @@ pub type kafka_producer_Producer_callbacks_notify_fn_t = Option<unsafe extern "C
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_init_transactions(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires; the
     // reference does not outlive the call, and `out_err` is as `with_txn_control` requires.
     unsafe {
-        with_txn_control(client_ref(self_, "self_"), ReportWait::No, out_err, |p| async move {
-            p.init_transactions().await
-        })
+        with_txn_control(
+            client_ref(self_, "self_"),
+            ReportWait::No,
+            cancellation,
+            out_err,
+            |p| async move { p.init_transactions().await },
+        )
     }
 }
 
@@ -1300,9 +1835,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_init_transactions(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_init_transactions_cb(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_init_transactions_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     with_txn_control_cb(
         "kafka_producer_Producer_init_transactions_cb",
@@ -1311,6 +1850,7 @@ pub unsafe extern "C" fn kafka_producer_Producer_init_transactions_cb(
         // the task it spawns.
         unsafe { client_ref(self_, "self_") },
         ReportWait::No,
+        cancellation,
         cb,
         opaque,
         |p| async move { p.init_transactions().await },
@@ -1343,14 +1883,22 @@ pub unsafe extern "C" fn kafka_producer_Producer_init_transactions_cb(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_begin_transaction(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires; the
     // reference does not outlive the call, and `out_err` is as `with_txn_control` requires.
     unsafe {
-        with_txn_control(client_ref(self_, "self_"), ReportWait::No, out_err, |p| async move {
-            p.begin_transaction()
-        })
+        with_txn_control(
+            client_ref(self_, "self_"),
+            ReportWait::No,
+            cancellation,
+            out_err,
+            |p| async move { p.begin_transaction() },
+        )
     }
 }
 
@@ -1391,9 +1939,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_begin_transaction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_begin_transaction_cb(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_begin_transaction_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     with_txn_control_cb(
         "kafka_producer_Producer_begin_transaction_cb",
@@ -1402,6 +1954,7 @@ pub unsafe extern "C" fn kafka_producer_Producer_begin_transaction_cb(
         // the task it spawns.
         unsafe { client_ref(self_, "self_") },
         ReportWait::No,
+        cancellation,
         cb,
         opaque,
         |p| async move { p.begin_transaction() },
@@ -1465,8 +2018,12 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_offsets_to_transaction(
     self_: *const kafka_producer_Producer_t,
     offsets: *const kafka_Map_t,
     group_metadata: *const kafka_consumer_ConsumerGroupMetadata_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // Java's `KafkaProducer.throwIfInvalidGroupMetadata` runs before `offsets` is read.
     if group_metadata.is_null() {
         fail(Error::local_illegal_argument("Consumer group metadata could not be null"));
@@ -1481,9 +2038,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_offsets_to_transaction(
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires; the
     // reference does not outlive the call, and `out_err` is as `with_txn_control` requires.
     unsafe {
-        with_txn_control(client_ref(self_, "self_"), ReportWait::No, out_err, |p| async move {
-            p.send_offsets_to_transaction(offsets, &*metadata).await
-        })
+        with_txn_control(
+            client_ref(self_, "self_"),
+            ReportWait::No,
+            cancellation,
+            out_err,
+            |p| async move { p.send_offsets_to_transaction(offsets, &*metadata).await },
+        )
     }
 }
 
@@ -1547,9 +2108,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_offsets_to_transaction_cb(
     self_: *const kafka_producer_Producer_t,
     offsets: *const kafka_Map_t,
     group_metadata: *const kafka_consumer_ConsumerGroupMetadata_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_send_offsets_to_transaction_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // Java's `KafkaProducer.throwIfInvalidGroupMetadata` runs before `offsets` is read.
     if group_metadata.is_null() {
@@ -1569,6 +2134,7 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_offsets_to_transaction_cb(
         // the task it spawns.
         unsafe { client_ref(self_, "self_") },
         ReportWait::No,
+        cancellation,
         cb,
         opaque,
         |p| async move { p.send_offsets_to_transaction(offsets, &*metadata).await },
@@ -1577,13 +2143,14 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_offsets_to_transaction_cb(
 
 /// `Producer.commitTransaction()`, blocking.
 ///
-/// Once the commit succeeded it waits for the delivery callbacks queued
-/// before it ended to report through
+/// Before it acknowledges its result it waits for the delivery callbacks of
+/// the transaction's records to report through
 /// [`kafka_producer_Producer__set_callback_result`], running the queued
 /// callbacks on the calling thread meanwhile, as Java's `commitTransaction` returns
 /// after the callbacks of the records it flushes; called from inside a
 /// delivery callback it does not wait for them, since that callback cannot
-/// report before it returns.
+/// report before it returns. A cancel there returns the interrupt and a
+/// retry picks the result up.
 ///
 /// # Errors
 ///
@@ -1611,22 +2178,23 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_offsets_to_transaction_cb(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_commit_transaction(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires; the
     // reference does not outlive the call, and `out_err` is as `with_txn_control` requires.
-    unsafe {
-        with_txn_control(client_ref(self_, "self_"), ReportWait::OnSuccess, out_err, |p| async move {
-            p.commit_transaction().await
-        })
-    }
+    unsafe { with_end_transaction(client_ref(self_, "self_"), true, cancellation, out_err) }
 }
 
 /// `Producer.commitTransaction()`, completion queued.
 ///
-/// Once the commit succeeded the completion waits for the reports of the
-/// delivery callbacks queued before it ended, made through
-/// [`kafka_producer_Producer__set_callback_result`]; it does not run them.
+/// Before it acknowledges its result the completion waits for the reports
+/// of the delivery callbacks of the transaction's records, made through
+/// [`kafka_producer_Producer__set_callback_result`]; it does not run them. A
+/// cancel there delivers the interrupt and a retry picks the result up.
 ///
 /// # Parameters
 ///
@@ -1665,32 +2233,37 @@ pub unsafe extern "C" fn kafka_producer_Producer_commit_transaction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_commit_transaction_cb(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_commit_transaction_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
-    with_txn_control_cb(
+    with_end_transaction_cb(
         "kafka_producer_Producer_commit_transaction_cb",
         // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
-        // `with_txn_control_cb` uses the reference only before it returns, cloning the `Arc` for
-        // the task it spawns.
+        // `with_end_transaction_cb` uses the reference only before it returns, cloning the `Arc`
+        // for the task it spawns.
         unsafe { client_ref(self_, "self_") },
-        ReportWait::OnSuccess,
+        true,
+        cancellation,
         cb,
         opaque,
-        |p| async move { p.commit_transaction().await },
     );
 }
 
 /// `Producer.abortTransaction()`, blocking.
 ///
-/// Once the abort succeeded it waits for the delivery callbacks queued
-/// before it ended to report through
+/// Before it acknowledges its result it waits for the delivery callbacks of
+/// the transaction's records to report through
 /// [`kafka_producer_Producer__set_callback_result`], running the queued
 /// callbacks on the calling thread meanwhile, as Java's `abortTransaction` returns
 /// after the callbacks of the records it aborts; called from inside a
 /// delivery callback it does not wait for them, since that callback cannot
-/// report before it returns.
+/// report before it returns. A cancel there returns the interrupt and a
+/// retry picks the result up.
 ///
 /// # Errors
 ///
@@ -1718,22 +2291,23 @@ pub unsafe extern "C" fn kafka_producer_Producer_commit_transaction_cb(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_abort_transaction(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires; the
     // reference does not outlive the call, and `out_err` is as `with_txn_control` requires.
-    unsafe {
-        with_txn_control(client_ref(self_, "self_"), ReportWait::OnSuccess, out_err, |p| async move {
-            p.abort_transaction().await
-        })
-    }
+    unsafe { with_end_transaction(client_ref(self_, "self_"), false, cancellation, out_err) }
 }
 
 /// `Producer.abortTransaction()`, completion queued.
 ///
-/// Once the abort succeeded the completion waits for the reports of the
-/// delivery callbacks queued before it ended, made through
-/// [`kafka_producer_Producer__set_callback_result`]; it does not run them.
+/// Before it acknowledges its result the completion waits for the reports
+/// of the delivery callbacks of the transaction's records, made through
+/// [`kafka_producer_Producer__set_callback_result`]; it does not run them. A
+/// cancel there delivers the interrupt and a retry picks the result up.
 ///
 /// # Parameters
 ///
@@ -1772,20 +2346,24 @@ pub unsafe extern "C" fn kafka_producer_Producer_abort_transaction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_abort_transaction_cb(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_abort_transaction_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
-    with_txn_control_cb(
+    with_end_transaction_cb(
         "kafka_producer_Producer_abort_transaction_cb",
         // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
-        // `with_txn_control_cb` uses the reference only before it returns, cloning the `Arc` for
-        // the task it spawns.
+        // `with_end_transaction_cb` uses the reference only before it returns, cloning the `Arc`
+        // for the task it spawns.
         unsafe { client_ref(self_, "self_") },
-        ReportWait::OnSuccess,
+        false,
+        cancellation,
         cb,
         opaque,
-        |p| async move { p.abort_transaction().await },
     );
 }
 
@@ -1833,12 +2411,15 @@ pub unsafe extern "C" fn kafka_producer_Producer_abort_transaction_cb(
 pub unsafe extern "C" fn kafka_producer_Producer_send(
     self_: *const kafka_producer_Producer_t,
     record: *const kafka_producer_ProducerRecord_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_common_KafkaFuture_t {
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, `record` a live handle and
     // `out_err` a valid slot, and a null `callback` is allowed, which is what
     // `kafka_producer_Producer_send_with_callback`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_send_with_callback(self_, record, std::ptr::null_mut(), out_err) }
+    unsafe {
+        kafka_producer_Producer_send_with_callback(self_, record, std::ptr::null_mut(), cancellation_token, out_err)
+    }
 }
 
 /// `Producer.send(ProducerRecord)`, completed through `cb` with the owned
@@ -1888,13 +2469,23 @@ pub unsafe extern "C" fn kafka_producer_Producer_send(
 pub unsafe extern "C" fn kafka_producer_Producer_send_cb(
     self_: *const kafka_producer_Producer_t,
     record: *const kafka_producer_ProducerRecord_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_send_cb_t,
     opaque: *mut c_void,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live view and `record` a live handle,
     // and a null `callback` is allowed, which is what
     // `kafka_producer_Producer_send_with_callback_cb`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_send_with_callback_cb(self_, record, std::ptr::null_mut(), cb, opaque) }
+    unsafe {
+        kafka_producer_Producer_send_with_callback_cb(
+            self_,
+            record,
+            std::ptr::null_mut(),
+            cancellation_token,
+            cb,
+            opaque,
+        )
+    }
 }
 
 /// `Producer.send(ProducerRecord, Callback)`, blocking as
@@ -1961,8 +2552,12 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback(
     self_: *const kafka_producer_Producer_t,
     record: *const kafka_producer_ProducerRecord_t,
     callback: *mut kafka_producer_Callback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_common_KafkaFuture_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call.
     let client = unsafe { client_ref(self_, "self_") };
@@ -1975,7 +2570,10 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback(
     let sent = client.producer().and_then(|producer| {
         block_on(
             &client.runtime,
-            async move { producer.send_with_callback(record, callback).await },
+            // A cancellation stops the send at its interrupt points, its wait for metadata or
+            // buffer memory, with an `InterruptError` returned as itself: the record is not sent,
+            // as after Java's `InterruptException`.
+            cancellation.run(async move { in_send(producer.send_with_callback(record, callback)).await }),
         )
     });
     match sent {
@@ -2049,9 +2647,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback_cb(
     self_: *const kafka_producer_Producer_t,
     record: *const kafka_producer_ProducerRecord_t,
     callback: *mut kafka_producer_Callback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_send_with_callback_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call.
@@ -2074,12 +2676,15 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback_cb(
         // A C serializer is waited for on the runtime, by the submission task,
         // never on this thread (see the module docs, "`send_cb` tries the
         // producer first").
-        return queue_send(client, record.clone(), callback, completion, cb, opaque);
+        return queue_send(client, record.clone(), callback, completion, cancellation, cb, opaque);
     }
     // Tried first whatever the queue holds: a queued record does not hold this
     // one back (see the module docs, "`send_cb` tries the producer first").
     let taken = record.clone();
-    let outcome = block_on(&client.runtime, async move { producer.try_send(taken, callback).await });
+    let outcome = block_on(
+        &client.runtime,
+        cancellation.run(async move { in_send(producer.try_send(taken, callback)).await }),
+    );
     let callback = match outcome {
         Ok(TrySendOutcome::Accepted(future)) => {
             let future = client.box_send_future(&future, completion);
@@ -2094,7 +2699,7 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback_cb(
     // The producer would have waited: the record goes to the submission task,
     // which tries it again and otherwise waits for it on a task of its own,
     // and `cb` fires once the record was handed over or refused.
-    queue_send(client, record.clone(), callback, completion, cb, opaque);
+    queue_send(client, record.clone(), callback, completion, cancellation, cb, opaque);
 }
 
 /// Queues a record the producer would have had to wait for, for the
@@ -2106,6 +2711,7 @@ fn queue_send(
     record: GenericRecord,
     callback: Option<Box<dyn Callback>>,
     completion: Option<KafkaFutureImpl<RecordMetadata>>,
+    cancellation: Cancellation,
     cb: Required<kafka_producer_Producer_send_cb_t>,
     opaque: *mut c_void,
 ) {
@@ -2113,7 +2719,7 @@ fn queue_send(
     // A poisoned lock still holds a valid sender (see `drain_submitted_sends`).
     let sent = match &*client.submit_tx.lock().unwrap_or_else(PoisonError::into_inner) {
         Some(tx) => tx
-            .send(SubmitRequest::Send { record, callback, completion, cb, opaque })
+            .send(SubmitRequest::Send { record, callback, completion, cancellation, cb, opaque })
             .is_ok(),
         None => false,
     };
@@ -2200,6 +2806,14 @@ unsafe fn delivery_callback(
 /// Java; a `MockProducer`, whose Java `flush()` makes no such check,
 /// completes its records and returns without waiting for the reports.
 ///
+/// A cancelled `cancellation_token` fails it at once with "Flush
+/// interrupted." while a record is in flight or its delivery callback has not
+/// reported (once the callback running on the calling thread returned); that
+/// callback still fires later, through
+/// [`kafka_producer_Producer__execute_callbacks`]. The reports
+/// of records that failed inside `send` are no interrupt point. A
+/// `MockProducer`'s flush has none.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_interrupt_error` If the thread is interrupted while blocked
@@ -2213,8 +2827,12 @@ unsafe fn delivery_callback(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_flush(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires; the
     // reference does not outlive the call.
     let client = unsafe { client_ref(self_, "self_") };
@@ -2228,6 +2846,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_flush(
         DrainBound::Unbounded,
         ReportWait::OnSuccess,
         in_callback,
+        cancellation.clone(),
+        OnCancel::Flush,
         |p, _| async move { p.flush().await },
     );
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
@@ -2239,7 +2859,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_flush(
 /// reported, as for [`kafka_producer_Producer_flush`]. The wait does not run
 /// the queued callbacks: the caller pumps them. Called from inside a
 /// delivery callback of a `KafkaProducer`, `cb` receives the error the
-/// blocking form returns there.
+/// blocking form returns there. A cancelled `cancellation_token` is handled as
+/// by [`kafka_producer_Producer_flush`].
 ///
 /// # Parameters
 ///
@@ -2265,9 +2886,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_flush(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_flush_cb(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_flush_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `with_drain_cb` uses the reference only before it returns, cloning the `Arc` for the task it
@@ -2283,6 +2908,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_flush_cb(
         DrainBound::Unbounded,
         ReportWait::OnSuccess,
         false,
+        cancellation.clone(),
+        OnCancel::Flush,
         cb,
         opaque,
         |p, _| async move { p.flush().await },
@@ -2330,17 +2957,24 @@ pub unsafe extern "C" fn kafka_producer_Producer_flush_cb(
 pub unsafe extern "C" fn kafka_producer_Producer_partitions_for(
     self_: *const kafka_producer_Producer_t,
     topic: *const c_char,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_List_t {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call.
     let client = unsafe { client_ref(self_, "self_") };
     // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
     // `require_str` requires.
     let topic = unsafe { require_str_or(topic, "topic", || Error::local_null_pointer("topic cannot be null")) };
-    let infos = client
-        .producer()
-        .and_then(|producer| block_on(&client.runtime, async move { producer.partitions_for(&topic).await }));
+    let infos = client.producer().and_then(|producer| {
+        block_on(
+            &client.runtime,
+            cancellation.run(async move { producer.partitions_for(&topic).await }),
+        )
+    });
     match infos {
         Ok(infos) => partition_info_list(infos),
         // SAFETY: Per this function's `# Safety`, `out_err` is as `fail_with` requires.
@@ -2389,9 +3023,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_partitions_for(
 pub unsafe extern "C" fn kafka_producer_Producer_partitions_for_cb(
     self_: *const kafka_producer_Producer_t,
     topic: *const c_char,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_partitions_for_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call, the task getting its own `Arc`.
@@ -2404,9 +3042,10 @@ pub unsafe extern "C" fn kafka_producer_Producer_partitions_for_cb(
     #[cfg(test)]
     crate::ffi::common::fail_point::hit();
     client.spawn(async move {
-        let result = catch_task_panic("kafka_producer_Producer_partitions_for_cb", async {
-            task_client.producer()?.partitions_for(&topic).await
-        })
+        let result = catch_task_panic(
+            "kafka_producer_Producer_partitions_for_cb",
+            cancellation.run(async { task_client.producer()?.partitions_for(&topic).await }),
+        )
         .await;
         let (value, error) = match result {
             Ok(infos) => (partition_info_list(infos), std::ptr::null_mut()),
@@ -2487,6 +3126,15 @@ pub unsafe extern "C" fn kafka_producer_Producer_metrics(
 /// `KafkaProducer` closes as for a zero timeout, as Java does there (see
 /// [`kafka_producer_Producer_close_with_timeout`]).
 ///
+/// A cancelled `cancellation_token` stops the close's join of the I/O task or
+/// its wait for the delivery reports at once (once the callback running on
+/// the calling thread returned), also when it came before that wait while a
+/// report was pending; the close goes on and reports a
+/// `kafka_common_Error_is_interrupt_error` error, which Java records before
+/// its close's other errors. The callbacks not reported yet fire later, through
+/// `kafka_producer_Producer__execute_callbacks`; a second, ordinary close
+/// joins the I/O task. A `MockProducer`'s close has no interrupt point.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_interrupt_error` If the thread is interrupted while blocked.
@@ -2501,8 +3149,12 @@ pub unsafe extern "C" fn kafka_producer_Producer_metrics(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_close(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call.
     let client = unsafe { client_ref(self_, "self_") };
@@ -2513,6 +3165,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_close(
             DrainBound::Unbounded,
             ReportWait::Always,
             in_callback,
+            cancellation.clone(),
+            OnCancel::Close,
             |p, _| async move { p.close().await },
         ),
         Some(timeout) => with_drain(
@@ -2520,6 +3174,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_close(
             DrainBound::Within(timeout),
             ReportWait::Always,
             in_callback,
+            cancellation.clone(),
+            OnCancel::Close,
             |p, left| async move { p.close_with_timeout(left).await },
         ),
     };
@@ -2533,6 +3189,14 @@ pub unsafe extern "C" fn kafka_producer_Producer_close(
 /// callbacks, which the caller pumps. Called from inside a delivery
 /// callback, `cb` does not wait for the reports, and a `KafkaProducer`
 /// closes as for a zero timeout.
+///
+/// A cancelled `cancellation_token` stops the close's join of the I/O task or
+/// its wait for the delivery reports at once, also when it came before that
+/// wait while a report was pending; the close goes on and reports a
+/// `kafka_common_Error_is_interrupt_error` error, which Java records before
+/// its close's other errors. The callbacks not reported yet fire later, through
+/// `kafka_producer_Producer__execute_callbacks`; a second, ordinary close
+/// joins the I/O task. A `MockProducer`'s close has no interrupt point.
 ///
 /// # Parameters
 ///
@@ -2558,9 +3222,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_close(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_Producer_close_cb(
     self_: *const kafka_producer_Producer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_close_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `with_drain_cb` uses the reference only before it returns, cloning the `Arc` for the task it
@@ -2574,6 +3242,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_cb(
             DrainBound::Unbounded,
             ReportWait::Always,
             in_callback,
+            cancellation.clone(),
+            OnCancel::Close,
             cb,
             opaque,
             |p, _| async move { p.close().await },
@@ -2584,6 +3254,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_cb(
             DrainBound::Within(timeout),
             ReportWait::Always,
             in_callback,
+            cancellation.clone(),
+            OnCancel::Close,
             cb,
             opaque,
             |p, left| async move { p.close_with_timeout(left).await },
@@ -2619,10 +3291,11 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_cb(
 ///
 /// # Translation notes
 ///
-/// The queued `send_cb`s are drained within `timeout`, then the producer is closed with the time
-/// left. It then waits without a bound for the delivery callbacks queued by then to report through
-/// [`kafka_producer_Producer__set_callback_result`], running them on the calling thread meanwhile,
-/// except from inside one. A `MockProducer` reads a negative `timeout` as zero.
+/// The queued `send_cb`s drain within `timeout`, the close takes the time left, then the queued
+/// delivery callbacks report, run here outside one. A `MockProducer` reads a negative `timeout` as
+/// zero, with no interrupt point. A cancel stops the join and the wait for the reports at once;
+/// the close goes on, and the pending callbacks fire later, through `__execute_callbacks`; a
+/// second, ordinary close joins the I/O task.
 ///
 /// # Safety
 ///
@@ -2633,8 +3306,12 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_cb(
 pub unsafe extern "C" fn kafka_producer_Producer_close_with_timeout(
     self_: *const kafka_producer_Producer_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call.
     let client = unsafe { client_ref(self_, "self_") };
@@ -2649,6 +3326,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_with_timeout(
         DrainBound::Within(timeout),
         ReportWait::Always,
         in_callback,
+        cancellation.clone(),
+        OnCancel::Close,
         |p, left| async move { p.close_with_timeout(left).await },
     );
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
@@ -2660,6 +3339,14 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_with_timeout(
 /// handled as by [`kafka_producer_Producer_close_with_timeout`], a rejected
 /// timeout delivered through `cb`. The wait for the reports does not run the
 /// queued callbacks: the caller pumps them.
+///
+/// A cancelled `cancellation_token` stops the close's join of the I/O task or
+/// its wait for the delivery reports at once, also when it came before that
+/// wait while a report was pending; the close goes on and reports a
+/// `kafka_common_Error_is_interrupt_error` error, which Java records before
+/// its close's other errors. The callbacks not reported yet fire later, through
+/// `kafka_producer_Producer__execute_callbacks`; a second, ordinary close
+/// joins the I/O task. A `MockProducer`'s close has no interrupt point.
 ///
 /// # Parameters
 ///
@@ -2692,9 +3379,13 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_with_timeout(
 pub unsafe extern "C" fn kafka_producer_Producer_close_with_timeout_cb(
     self_: *const kafka_producer_Producer_t,
     timeout: i64,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_Producer_close_with_timeout_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call.
@@ -2708,6 +3399,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_with_timeout_cb(
                 DrainBound::Within(timeout),
                 ReportWait::Always,
                 in_callback,
+                cancellation.clone(),
+                OnCancel::Close,
                 cb,
                 opaque,
                 |p, left| async move { p.close_with_timeout(left).await },
@@ -2873,6 +3566,9 @@ pub unsafe extern "C" fn kafka_producer_Producer__set_callback_result(
 }
 
 #[cfg(test)]
+mod cancellation_tests;
+
+#[cfg(test)]
 mod tests {
     use std::ffi::CString;
     use std::sync::atomic::AtomicI32;
@@ -2925,6 +3621,7 @@ mod tests {
         unsafe {
             kafka_producer_Producer_flush_cb(
                 std::ptr::null(),
+                std::ptr::null(),
                 Some(record_delivery),
                 &delivered as *const Delivered as *mut c_void,
             )
@@ -2943,7 +3640,7 @@ mod tests {
             let mock = kafka_producer_MockProducer_with_auto_complete(1);
             let view = kafka_producer_MockProducer__as_Producer(mock);
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_close_with_timeout(view, -1, &raw mut err);
+            kafka_producer_Producer_close_with_timeout(view, -1, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             assert_eq!(kafka_producer_MockProducer_closed(mock), 1);
             kafka_producer_MockProducer_destroy(mock);
@@ -2954,6 +3651,7 @@ mod tests {
             kafka_producer_Producer_close_with_timeout_cb(
                 view,
                 -1,
+                std::ptr::null(),
                 Some(record_outcome),
                 &outcome as *const Mutex<Vec<Option<String>>> as *mut c_void,
             );
@@ -3013,6 +3711,7 @@ mod tests {
                 producer_record_ref(record, "record").clone(),
                 None,
                 None,
+                Cancellation::none(),
                 count_send,
                 &sends as *const AtomicI32 as *mut c_void,
             );
@@ -3049,16 +3748,22 @@ mod tests {
 
             let flush = Probe::default();
             fail_point::arm();
-            kafka_producer_Producer_flush_cb(view, Some(on_error), flush.as_opaque());
+            kafka_producer_Producer_flush_cb(view, std::ptr::null(), Some(on_error), flush.as_opaque());
             let commit = Probe::default();
             fail_point::arm();
-            kafka_producer_Producer_commit_transaction_cb(view, Some(on_error), commit.as_opaque());
+            kafka_producer_Producer_commit_transaction_cb(view, std::ptr::null(), Some(on_error), commit.as_opaque());
             let partitions = Probe::default();
             fail_point::arm();
-            kafka_producer_Producer_partitions_for_cb(view, topic.as_ptr(), Some(on_value), partitions.as_opaque());
+            kafka_producer_Producer_partitions_for_cb(
+                view,
+                topic.as_ptr(),
+                std::ptr::null(),
+                Some(on_value),
+                partitions.as_opaque(),
+            );
             let send = Probe::default();
             fail_point::arm();
-            kafka_producer_Producer_send_cb(view, record, Some(on_value), send.as_opaque());
+            kafka_producer_Producer_send_cb(view, record, std::ptr::null(), Some(on_value), send.as_opaque());
 
             for probe in [&flush, &commit, &partitions, &send] {
                 assert!(probe.fired().is_empty(), "queued, not fired");
@@ -3072,7 +3777,7 @@ mod tests {
             // The send panicked before it was counted, so a flush does not
             // wait for it, and the transaction-control flag was never taken.
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_flush(view, &raw mut err);
+            kafka_producer_Producer_flush(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             std::thread::sleep(Duration::from_millis(20));
             assert_eq!(kafka_producer_Producer__execute_callbacks(view), 0);
@@ -3111,11 +3816,12 @@ mod tests {
                 producer_record_ref(record, "record").clone(),
                 None,
                 None,
+                Cancellation::none(),
                 count_send,
                 &sends as *const AtomicI32 as *mut c_void,
             );
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_flush(view, &raw mut err);
+            kafka_producer_Producer_flush(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             while sends.load(Ordering::SeqCst) == 0 {
                 kafka_producer_Producer__execute_callbacks(view);
@@ -3141,10 +3847,10 @@ mod tests {
             let view = kafka_producer_MockProducer__as_Producer(mock);
             let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), std::ptr::null());
             let mut err = std::ptr::null_mut();
-            let future = kafka_producer_Producer_send(view, record, &mut err);
+            let future = kafka_producer_Producer_send(view, record, std::ptr::null(), &mut err);
             assert!(err.is_null());
             let opaque = &seen as *const Mutex<Vec<Option<String>>> as *mut c_void;
-            kafka_common_KafkaFuture_get_cb(future, Some(record_future), opaque);
+            kafka_common_KafkaFuture_get_cb(future, std::ptr::null(), Some(record_future), opaque);
             std::thread::sleep(Duration::from_millis(20));
             assert_eq!(kafka_producer_Producer__execute_callbacks(view), 0, "still waiting");
             assert!(seen.lock().unwrap().is_empty());
@@ -3152,7 +3858,7 @@ mod tests {
             kafka_producer_MockProducer_destroy(mock);
             let destroyed = Some("The client was destroyed before the future completed".to_string());
             assert_eq!(*seen.lock().unwrap(), std::slice::from_ref(&destroyed));
-            kafka_common_KafkaFuture_get_cb(future, Some(record_future), opaque);
+            kafka_common_KafkaFuture_get_cb(future, std::ptr::null(), Some(record_future), opaque);
             assert_eq!(*seen.lock().unwrap(), [destroyed.clone(), destroyed]);
             kafka_common_KafkaFuture_destroy(future);
             kafka_producer_ProducerRecord_destroy(record);
@@ -3178,6 +3884,7 @@ mod tests {
         _self: *mut c_void,
         _metadata: *const kafka_producer_RecordMetadata_t,
         _error: *const kafka_common_Error_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         _callback_id: i64,
     ) {
     }
@@ -3201,9 +3908,9 @@ mod tests {
             let future = Future(match with_callback {
                 true => {
                     let callback = kafka_producer_Callback_new(std::ptr::null_mut(), Some(unreported));
-                    kafka_producer_Producer_send_with_callback(view, record, callback, &mut err)
+                    kafka_producer_Producer_send_with_callback(view, record, callback, std::ptr::null(), &mut err)
                 },
-                false => kafka_producer_Producer_send(view, record, &mut err),
+                false => kafka_producer_Producer_send(view, record, std::ptr::null(), &mut err),
             });
             assert!(err.is_null());
             let outcome = |error: *mut kafka_common_Error_t| {
@@ -3218,13 +3925,13 @@ mod tests {
                 let untimed = scope.spawn(move || {
                     let mut err = std::ptr::null_mut();
                     // `future` is live until the scope ends; `err` points at null.
-                    let value = kafka_common_KafkaFuture_get(future.0, &mut err);
+                    let value = kafka_common_KafkaFuture_get(future.0, std::ptr::null(), &mut err);
                     assert!(value.is_null());
                     outcome(err)
                 });
                 let timed = scope.spawn(move || {
                     let mut err = std::ptr::null_mut();
-                    let value = kafka_common_KafkaFuture_get_with_timeout(future.0, 60_000, &mut err);
+                    let value = kafka_common_KafkaFuture_get_with_timeout(future.0, 60_000, std::ptr::null(), &mut err);
                     assert!(value.is_null());
                     outcome(err)
                 });
@@ -3265,8 +3972,10 @@ mod tests {
                 for timeout in [None, Some(1_000), Some(0)] {
                     let mut err = std::ptr::null_mut();
                     let value = match timeout {
-                        None => kafka_common_KafkaFuture_get(nested.other, &mut err),
-                        Some(ms) => kafka_common_KafkaFuture_get_with_timeout(nested.other, ms, &mut err),
+                        None => kafka_common_KafkaFuture_get(nested.other, std::ptr::null(), &mut err),
+                        Some(ms) => {
+                            kafka_common_KafkaFuture_get_with_timeout(nested.other, ms, std::ptr::null(), &mut err)
+                        },
                     };
                     assert!(value.is_null() && !err.is_null());
                     seen.push(c_str_to_string(kafka_common_Error_message(err)));
@@ -3287,11 +3996,16 @@ mod tests {
             let view = kafka_producer_MockProducer__as_Producer(mock);
             let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), std::ptr::null());
             let mut err = std::ptr::null_mut();
-            let first = kafka_producer_Producer_send(view, record, &mut err);
-            let other = kafka_producer_Producer_send(view, record, &mut err);
+            let first = kafka_producer_Producer_send(view, record, std::ptr::null(), &mut err);
+            let other = kafka_producer_Producer_send(view, record, std::ptr::null(), &mut err);
             assert!(err.is_null());
             let nested = Nested { other, seen: Mutex::new(Vec::new()) };
-            kafka_common_KafkaFuture_get_cb(first, Some(nested_get), &nested as *const Nested as *mut c_void);
+            kafka_common_KafkaFuture_get_cb(
+                first,
+                std::ptr::null(),
+                Some(nested_get),
+                &nested as *const Nested as *mut c_void,
+            );
             std::thread::sleep(Duration::from_millis(20));
             assert_eq!(kafka_producer_Producer__execute_callbacks(view), 0, "still waiting");
 
@@ -3350,6 +4064,7 @@ mod tests {
             kafka_producer_Producer_send_cb(
                 view,
                 record,
+                std::ptr::null(),
                 Some(record_send_offset),
                 &seen as *const Mutex<Vec<i64>> as *mut c_void,
             );
@@ -3383,12 +4098,13 @@ mod tests {
             let mock = kafka_producer_MockProducer_with_auto_complete(1);
             let view = kafka_producer_MockProducer__as_Producer(mock);
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_close(view, &raw mut err);
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), std::ptr::null());
             kafka_producer_Producer_send_cb(
                 view,
                 record,
+                std::ptr::null(),
                 Some(record_refused_send),
                 &fired as *const Mutex<Vec<(String, std::thread::ThreadId)>> as *mut c_void,
             );
@@ -3416,7 +4132,8 @@ mod tests {
         // SAFETY: `value` is the done future this completion owns; the metadata is borrowed from
         // it until it is destroyed, once, here.
         let offset = unsafe {
-            let metadata = kafka_common_KafkaFuture_get(value, &raw mut err) as *const kafka_producer_RecordMetadata_t;
+            let metadata = kafka_common_KafkaFuture_get(value, std::ptr::null(), &raw mut err)
+                as *const kafka_producer_RecordMetadata_t;
             assert!(err.is_null());
             let offset = kafka_producer_RecordMetadata_offset(metadata);
             kafka_common_KafkaFuture_destroy(value);
@@ -3461,12 +4178,13 @@ mod tests {
                 producer_record_ref(records[0], "value").clone(),
                 None,
                 None,
+                Cancellation::none(),
                 record_send_offset,
                 seen_ptr,
             );
 
             // The mock takes the second record at once, although one is queued before it.
-            kafka_producer_Producer_send_cb(view, records[1], Some(record_send_offset), seen_ptr);
+            kafka_producer_Producer_send_cb(view, records[1], std::ptr::null(), Some(record_send_offset), seen_ptr);
             assert_eq!(
                 *seen.lock().unwrap(),
                 [0],

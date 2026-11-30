@@ -139,7 +139,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_admin_CreateDelegationTokenOptions_destroy(options);
     kafka_common_Error_t *error = NULL;
     const kafka_common_security_token_delegation_DelegationToken_t *token =
-        kafka_common_KafkaFuture_get(kafka_admin_CreateDelegationTokenResult_delegation_token(result), &error);
+        kafka_common_KafkaFuture_get(kafka_admin_CreateDelegationTokenResult_delegation_token(result), NULL, &error);
     if (error != NULL) {
         kafka_admin_CreateDelegationTokenResult_destroy(result);
         return admin_error(error);

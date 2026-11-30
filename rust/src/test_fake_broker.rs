@@ -77,13 +77,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::AddPartitionsToTxnRequestData;
+use crate::AddPartitionsToTxnResponseData;
 use crate::ApiVersionsRequestData;
 use crate::ConsumerGroupHeartbeatRequestData;
 use crate::ConsumerGroupHeartbeatResponseData;
+use crate::EndTxnResponseData;
 use crate::FetchRequestData;
 use crate::FetchResponseData;
 use crate::FindCoordinatorRequestData;
 use crate::FindCoordinatorResponseData;
+use crate::InitProducerIdResponseData;
 use crate::ListOffsetsRequestData;
 use crate::ListOffsetsResponseData;
 use crate::MetadataResponseData;
@@ -93,6 +97,7 @@ use crate::ProduceRequestData;
 use crate::ProduceResponseData;
 use crate::SaslAuthenticateResponseData;
 use crate::SaslHandshakeResponseData;
+use crate::add_partitions_to_txn_response_data::{AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult};
 use crate::api_message_type::ListenerType;
 use crate::common::Uuid;
 use crate::common::compress::Compression;
@@ -165,6 +170,9 @@ struct Shared {
     /// Whether `Produce` requests are acknowledged
     /// ([`FakeBroker::start_acknowledging_produce`]).
     acknowledge_produce: bool,
+    /// Whether the fake acts as the transaction coordinator
+    /// ([`FakeBroker::start_transactional`]).
+    transactions: bool,
     /// The member epoch of every `ConsumerGroupHeartbeat` received, in arrival
     /// order (only recorded when acting as the group coordinator).
     heartbeat_epochs: Mutex<Vec<i32>>,
@@ -218,22 +226,37 @@ impl FakeBroker {
     /// Binds `127.0.0.1:0` and serves every accepted connection. Metadata
     /// responses carry `cluster_id` and a single-partition `topic`.
     pub(crate) async fn start(cluster_id: &str, topic: &str) -> Self {
-        Self::start_inner(cluster_id, topic, false, false).await
+        Self::start_inner(cluster_id, topic, false, false, false).await
     }
 
     /// As [`Self::start`], and also acknowledges every `Produce` request that
     /// expects a response: each partition it carries succeeds, at base offset 0.
     pub(crate) async fn start_acknowledging_produce(cluster_id: &str, topic: &str) -> Self {
-        Self::start_inner(cluster_id, topic, false, true).await
+        Self::start_inner(cluster_id, topic, false, true, false).await
+    }
+
+    /// As [`Self::start_acknowledging_produce`], and also acts as the
+    /// transaction coordinator: `InitProducerId` hands out producer id 1 at
+    /// epoch 0, and every `AddPartitionsToTxn` (up to v3) and `EndTxn`
+    /// succeeds. Only the C FFI's tests use it.
+    #[cfg(feature = "ffi")]
+    pub(crate) async fn start_transactional(cluster_id: &str, topic: &str) -> Self {
+        Self::start_inner(cluster_id, topic, false, true, true).await
     }
 
     /// Like [`Self::start`], and also acts as the group coordinator (see the
     /// module docs): joins are answered, leave heartbeats are not.
     pub(crate) async fn start_with_group_coordinator(cluster_id: &str, topic: &str) -> Self {
-        Self::start_inner(cluster_id, topic, true, false).await
+        Self::start_inner(cluster_id, topic, true, false, false).await
     }
 
-    async fn start_inner(cluster_id: &str, topic: &str, group_coordinator: bool, acknowledge_produce: bool) -> Self {
+    async fn start_inner(
+        cluster_id: &str,
+        topic: &str,
+        group_coordinator: bool,
+        acknowledge_produce: bool,
+        transactions: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake broker");
         let addr = listener.local_addr().expect("fake broker address");
         let shared = Arc::new(Shared {
@@ -244,6 +267,7 @@ impl FakeBroker {
             fetch_answer: Mutex::new(None),
             group_coordinator,
             acknowledge_produce,
+            transactions,
             heartbeat_epochs: Mutex::new(Vec::new()),
             sasl_handshakes: AtomicUsize::new(0),
             sasl_handshakes_accepted: AtomicUsize::new(usize::MAX),
@@ -568,6 +592,37 @@ async fn read_requests(
                 &mut body,
                 version,
             )))
+        } else if *header.api_key() == ApiKeys::INIT_PRODUCER_ID && seen.transactions {
+            let mut body = InitProducerIdResponseData::new();
+            body.set_error_code(Errors::None.code())
+                .set_producer_id(1)
+                .set_producer_epoch(0)
+                .set_throttle_time_ms(0);
+            Pending::Ready(serialize(RequestUtils::serialize(
+                response_header.data(),
+                response_header.header_version(),
+                &mut body,
+                version,
+            )))
+        } else if *header.api_key() == ApiKeys::ADD_PARTITIONS_TO_TXN && seen.transactions && version < 4 {
+            let request = AddPartitionsToTxnRequestData::read(&mut accessor, version)
+                .expect("fake broker: AddPartitionsToTxn body");
+            let mut body = add_partitions_to_txn_response(&request);
+            Pending::Ready(serialize(RequestUtils::serialize(
+                response_header.data(),
+                response_header.header_version(),
+                &mut body,
+                version,
+            )))
+        } else if *header.api_key() == ApiKeys::END_TXN && seen.transactions {
+            let mut body = EndTxnResponseData::new();
+            body.set_error_code(Errors::None.code()).set_throttle_time_ms(0);
+            Pending::Ready(serialize(RequestUtils::serialize(
+                response_header.data(),
+                response_header.header_version(),
+                &mut body,
+                version,
+            )))
         } else if *header.api_key() == ApiKeys::CONSUMER_GROUP_HEARTBEAT && seen.group_coordinator {
             let request = ConsumerGroupHeartbeatRequestData::read(&mut accessor, version)
                 .expect("fake broker: ConsumerGroupHeartbeat body");
@@ -664,6 +719,33 @@ fn produce_response(request: &ProduceRequestData) -> ProduceResponseData {
         .collect();
     let mut data = ProduceResponseData::new();
     data.set_responses(topics);
+    data
+}
+
+/// Every partition of a v3-and-below `AddPartitionsToTxn` added.
+fn add_partitions_to_txn_response(request: &AddPartitionsToTxnRequestData) -> AddPartitionsToTxnResponseData {
+    let topics = request
+        .v3_and_below_topics
+        .iter()
+        .map(|topic| {
+            let partitions = topic
+                .partitions
+                .iter()
+                .map(|&index| {
+                    let mut partition = AddPartitionsToTxnPartitionResult::new();
+                    partition
+                        .set_partition_index(index)
+                        .set_partition_error_code(Errors::None.code());
+                    partition
+                })
+                .collect();
+            let mut result = AddPartitionsToTxnTopicResult::new();
+            result.set_name(topic.name.clone()).set_results_by_partition(partitions);
+            result
+        })
+        .collect();
+    let mut data = AddPartitionsToTxnResponseData::new();
+    data.set_results_by_topic_v3_and_below(topics);
     data
 }
 

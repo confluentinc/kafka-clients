@@ -102,7 +102,7 @@ internal sealed class CommitCallbackRegistration
         }
     }
 
-    private static void OnComplete(IntPtr self, IntPtr offsets, IntPtr error, long callbackId)
+    private static void OnComplete(IntPtr self, IntPtr offsets, IntPtr error, IntPtr cancellationToken, long callbackId)
     {
         try
         {

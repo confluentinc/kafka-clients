@@ -65,6 +65,7 @@ mod request_state;
 pub(crate) mod subscription_state;
 mod timed_request_state;
 pub(crate) mod topic_metadata_request_manager;
+pub(crate) mod utils;
 mod wakeup_trigger;
 
 pub(crate) use abstract_fetch::AbstractFetch;

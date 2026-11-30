@@ -47,7 +47,10 @@
 //! each [`mark`](CallbackResults::mark), with a count of the sinks still
 //! pending per epoch, from the oldest epoch that has one to the current one.
 //! A registration or a report only changes a count, so the per-epoch counts
-//! grow with the marks still awaited, not with the registrations.
+//! grow with the marks still awaited, not with the registrations. A second
+//! count per epoch holds the sinks registered as inline
+//! ([`CallbackResults::register_inline`]), which a wait in
+//! [`Scope::Deferred`] leaves out.
 //!
 //! # Why this exists (DoD #7)
 //!
@@ -133,11 +136,24 @@ const TAG_BIT: i64 = 1 << 62;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mark(u64);
 
-/// A registered sink, with its registration order and epoch.
+/// A registered sink, with its registration order and epoch, and whether it
+/// was registered with [`CallbackResults::register_inline`].
 struct Pending {
     seq: u64,
     epoch: u64,
+    inline: bool,
     sink: ResultSink,
+}
+
+/// Which pending sinks a wait for the reports registered before a [`Mark`]
+/// waits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Scope {
+    /// Every sink.
+    All,
+    /// The sinks registered with [`CallbackResults::register`], not those
+    /// registered with [`CallbackResults::register_inline`].
+    Deferred,
 }
 
 /// A waiting registration: the future polling it, the outcome once
@@ -185,6 +201,9 @@ struct Slab<K> {
     /// 0 unless it is the only one. Waiting registrations are not counted:
     /// their future waits for them.
     outstanding: VecDeque<usize>,
+    /// Of each epoch's count in `outstanding`, the sinks registered with
+    /// [`CallbackResults::register_inline`]: the same epochs, never more.
+    outstanding_inline: VecDeque<usize>,
 }
 
 impl<K: KeepAlive> Slab<K> {
@@ -198,6 +217,7 @@ impl<K: KeepAlive> Slab<K> {
     fn trim(&mut self) {
         while self.outstanding.len() > 1 && self.outstanding[0] == 0 {
             self.outstanding.pop_front();
+            self.outstanding_inline.pop_front();
             self.epoch_base += 1;
         }
     }
@@ -258,7 +278,11 @@ impl<K: KeepAlive> Slab<K> {
         };
         self.release(index);
         // A pending sink's epoch is never trimmed (its count is not 0), so it is in range.
-        self.outstanding[(pending.epoch - self.epoch_base) as usize] -= 1;
+        let epoch = (pending.epoch - self.epoch_base) as usize;
+        self.outstanding[epoch] -= 1;
+        if pending.inline {
+            self.outstanding_inline[epoch] -= 1;
+        }
         self.trim();
         Some(pending.sink)
     }
@@ -330,9 +354,17 @@ impl<K: KeepAlive> CallbackResults<K> {
     fn with_tag(tag: i64) -> Self {
         let mut outstanding = VecDeque::new();
         outstanding.push_back(0);
+        let outstanding_inline = outstanding.clone();
         CallbackResults {
             tag,
-            slab: Mutex::new(Slab { slots: Vec::new(), free: Vec::new(), next_seq: 0, epoch_base: 0, outstanding }),
+            slab: Mutex::new(Slab {
+                slots: Vec::new(),
+                free: Vec::new(),
+                next_seq: 0,
+                epoch_base: 0,
+                outstanding,
+                outstanding_inline,
+            }),
             in_sink: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
             reported: Notify::new(),
@@ -360,6 +392,16 @@ impl<K: KeepAlive> CallbackResults<K> {
     /// Registers `sink` and returns the id C reports with: positive, never
     /// 0, and unique within this registry while the sink is pending.
     pub(crate) fn register(&self, sink: ResultSink) -> i64 {
+        self.register_sink(sink, false)
+    }
+
+    /// [`Self::register`] for the sink of a callback fired inside the call
+    /// that triggered it: a wait in [`Scope::Deferred`] does not wait for it.
+    pub(crate) fn register_inline(&self, sink: ResultSink) -> i64 {
+        self.register_sink(sink, true)
+    }
+
+    fn register_sink(&self, sink: ResultSink, inline: bool) -> i64 {
         let mut slab = self.lock();
         let seq = slab.next_seq;
         slab.next_seq += 1;
@@ -367,8 +409,11 @@ impl<K: KeepAlive> CallbackResults<K> {
         if let Some(count) = slab.outstanding.back_mut() {
             *count += 1;
         }
+        if inline && let Some(count) = slab.outstanding_inline.back_mut() {
+            *count += 1;
+        }
         let index = slab.allocate();
-        slab.slots[index as usize].entry = Some(Entry::Sink(Pending { seq, epoch, sink }));
+        slab.slots[index as usize].entry = Some(Entry::Sink(Pending { seq, epoch, inline, sink }));
         slab.id(index, self.tag)
     }
 
@@ -531,6 +576,7 @@ impl<K: KeepAlive> CallbackResults<K> {
     pub(crate) fn mark(&self) -> Mark {
         let mut slab = self.lock();
         slab.outstanding.push_back(0);
+        slab.outstanding_inline.push_back(0);
         slab.trim();
         Mark(slab.current_epoch())
     }
@@ -544,6 +590,12 @@ impl<K: KeepAlive> CallbackResults<K> {
     /// overlapping, from several threads, can hold it back past the last
     /// report it waits for; it returns once they stop overlapping.
     pub(crate) async fn wait_reported(&self, mark: Mark) {
+        self.wait_reported_in(mark, Scope::All).await;
+    }
+
+    /// [`Self::wait_reported`] for the sinks of `scope` (see
+    /// [`Self::reported_before_in`]).
+    pub(crate) async fn wait_reported_in(&self, mark: Mark, scope: Scope) {
         // Counted before the first check. With `SinkRunning`, which decrements `in_sink` before it
         // reads `waiters` (all `SeqCst`), either a check sees the sink finished or the sink's thread
         // sees this waiter and notifies it.
@@ -553,19 +605,24 @@ impl<K: KeepAlive> CallbackResults<K> {
             let notified = self.reported.notified();
             let mut notified = std::pin::pin!(notified);
             notified.as_mut().enable();
-            if self.reported_before(mark) {
+            if self.reported_before_in(mark, scope) {
                 return;
             }
             notified.await;
         }
     }
 
-    /// Whether no sink registered before `mark` is awaiting its report
-    /// or running.
-    fn reported_before(&self, mark: Mark) -> bool {
+    /// Whether no sink of `scope` registered before `mark` is awaiting its
+    /// report, and no sink is running, whatever its scope.
+    pub(crate) fn reported_before_in(&self, mark: Mark, scope: Scope) -> bool {
         let slab = self.lock();
         let earlier = usize::try_from(mark.0.saturating_sub(slab.epoch_base)).unwrap_or(usize::MAX);
-        slab.outstanding.iter().take(earlier).all(|&count| count == 0) && self.in_sink.load(Ordering::SeqCst) == 0
+        let counts = slab.outstanding.iter().zip(&slab.outstanding_inline).take(earlier);
+        let done = match scope {
+            Scope::All => counts.into_iter().all(|(&count, _)| count == 0),
+            Scope::Deferred => counts.into_iter().all(|(&count, &inline)| count == inline),
+        };
+        done && self.in_sink.load(Ordering::SeqCst) == 0
     }
 
     /// Takes every sink still awaiting a report, in registration order, for
@@ -587,6 +644,8 @@ impl<K: KeepAlive> CallbackResults<K> {
             }
             slab.outstanding.clear();
             slab.outstanding.push_back(0);
+            slab.outstanding_inline.clear();
+            slab.outstanding_inline.push_back(0);
             slab.epoch_base = current;
             drained
         };
@@ -822,6 +881,24 @@ mod tests {
             }
         }
         assert_eq!(next_generation(GENERATION_MASK), 1, "the generation wraps past 0");
+    }
+
+    #[test]
+    fn a_deferred_wait_leaves_out_the_inline_sinks() {
+        let results = CallbackResults::new();
+        let inline = results.register_inline(Box::new(|_| {}));
+        let deferred = results.register(Box::new(|_| {}));
+        let mark = results.mark();
+        let later = results.register(Box::new(|_| {}));
+        assert!(!results.reported_before_in(mark, Scope::Deferred));
+        assert!(results.complete(deferred, ptr::null_mut(), None));
+        assert!(results.reported_before_in(mark, Scope::Deferred), "the inline sink is left out");
+        assert!(!results.reported_before_in(mark, Scope::All), "the inline sink is pending");
+        assert!(results.complete(inline, ptr::null_mut(), None));
+        assert!(results.reported_before_in(mark, Scope::All), "the later sink is after the mark");
+        assert!(results.complete(later, ptr::null_mut(), None));
+        let mark = results.mark();
+        assert!(results.reported_before_in(mark, Scope::All));
     }
 
     #[test]

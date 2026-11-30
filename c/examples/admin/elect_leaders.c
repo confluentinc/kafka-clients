@@ -62,7 +62,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_common_KafkaFuture_t *future = kafka_admin_ElectLeadersResult_partitions(result);
     kafka_common_Error_t *error = NULL;
     /* Ordered by topic, then partition; each value an error or NULL. */
-    const kafka_Map_t *outcomes = kafka_common_KafkaFuture_get(future, &error);
+    const kafka_Map_t *outcomes = kafka_common_KafkaFuture_get(future, NULL, &error);
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);

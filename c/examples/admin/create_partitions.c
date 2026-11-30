@@ -71,7 +71,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     for (size_t i = 0; i < groups; i++) {
         const char *topic = positional[2 * i];
         kafka_common_Error_t *error = NULL;
-        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)topic), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(values, (void *)topic), NULL, &error);
         if (error == NULL) {
             printf("Topic %s now has %d partitions\n", topic, totals[i]);
         } else {

@@ -71,7 +71,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_common_KafkaFuture_t *future =
         kafka_admin_ListConsumerGroupOffsetsResult_partitions_to_offset_and_metadata_with_group_id(result, group, &error);
     /* Ordered by topic, then partition; NULL for no committed offset. */
-    const kafka_Map_t *offsets = error == NULL ? kafka_common_KafkaFuture_get(future, &error) : NULL;
+    const kafka_Map_t *offsets = error == NULL ? kafka_common_KafkaFuture_get(future, NULL, &error) : NULL;
     int status = 0;
     if (error != NULL) {
         status = admin_error(error);

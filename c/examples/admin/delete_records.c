@@ -78,7 +78,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
             const char *name = admin_owned(kafka_common_TopicPartition_to_string(partitions[i]));
             kafka_common_Error_t *error = NULL;
             const kafka_admin_DeletedRecords_t *deleted =
-                kafka_common_KafkaFuture_get(kafka_Map_get(low_watermarks, partitions[i]), &error);
+                kafka_common_KafkaFuture_get(kafka_Map_get(low_watermarks, partitions[i]), NULL, &error);
             if (error == NULL) {
                 printf("Deleted records of partition %s: low watermark %" PRId64 "\n", name,
                        kafka_admin_DeletedRecords_low_watermark(deleted));

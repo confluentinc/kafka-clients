@@ -66,6 +66,7 @@ use crate::consumer::internals::ConsumerRebalanceListenerMethodName;
 use crate::consumer::internals::events::BackgroundEvent;
 use crate::consumer::internals::events::BackgroundEventHandler;
 use crate::consumer::internals::metrics::ConsumerRebalanceMetricsManager;
+use crate::consumer::internals::utils::TopicPartitionComparator;
 
 use super::ConsumerMembershipManager;
 use super::ConsumerMetadata;
@@ -355,6 +356,11 @@ pub(crate) struct AbstractMembershipManager {
 }
 
 impl AbstractMembershipManager {
+    /// The order of the partition sets a reconciliation computes (assigned,
+    /// added, revoked), in which the callbacks receive them.
+    #[doc(alias = "org.apache.kafka.clients.consumer.internals.AbstractMembershipManager#TOPIC_PARTITION_COMPARATOR")]
+    pub(crate) const TOPIC_PARTITION_COMPARATOR: TopicPartitionComparator = TopicPartitionComparator;
+
     /// Constructor. Java: `AbstractMembershipManager(String, SubscriptionState,
     /// Metadata, Logger, Time, RebalanceMetricsManager, boolean)`.
     ///
@@ -1086,6 +1092,12 @@ impl AbstractMembershipManager {
             return Ok(None);
         }
 
+        // Java's `enqueueConsumerRebalanceListenerCallback` hands every `PartitionsRemovedEvent` a
+        // `SortedSet` ordered by `TOPIC_PARTITION_COMPARATOR`: the listener receives the
+        // partitions in that order, whichever path removes them.
+        let mut partitions = partitions;
+        let comparator = Self::TOPIC_PARTITION_COMPARATOR;
+        partitions.sort_by(|a, b| comparator.compare(a, b));
         let (ack_tx, ack_rx) = oneshot::channel::<Result<(), Error>>();
         let event = BackgroundEvent::PartitionsRemoved {
             method_name: method,

@@ -57,13 +57,13 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         const int16_t *epoch = NULL;
         producer_id_future = kafka_admin_FenceProducersResult_producer_id(result, transactional_id, &error);
         if (error == NULL) {
-            producer_id = kafka_common_KafkaFuture_get(producer_id_future, &error);
+            producer_id = kafka_common_KafkaFuture_get(producer_id_future, NULL, &error);
         }
         if (error == NULL) {
             epoch_future = kafka_admin_FenceProducersResult_epoch_id(result, transactional_id, &error);
         }
         if (error == NULL) {
-            epoch = kafka_common_KafkaFuture_get(epoch_future, &error);
+            epoch = kafka_common_KafkaFuture_get(epoch_future, NULL, &error);
         }
         if (error == NULL) {
             printf("Fenced %s: producer id %" PRId64 ", epoch %d\n", transactional_id, *producer_id, *epoch);

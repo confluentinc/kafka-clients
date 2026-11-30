@@ -331,11 +331,11 @@ internal sealed partial class NativeAdminClient : IDisposable
         {
             if (timeoutMs is long ms)
             {
-                NativeMethods.AdminCloseWithTimeoutCb(_handle, ms, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
+                NativeMethods.AdminCloseWithTimeoutCb(_handle, ms, IntPtr.Zero, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
             }
             else
             {
-                NativeMethods.AdminCloseCb(_handle, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
+                NativeMethods.AdminCloseCb(_handle, IntPtr.Zero, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
             }
         }
         catch

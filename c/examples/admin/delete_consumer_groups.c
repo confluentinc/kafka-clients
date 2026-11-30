@@ -49,7 +49,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_Map_t *futures = kafka_admin_DeleteConsumerGroupsResult_deleted_groups(result);
     for (size_t i = 0; i < count; i++) {
         kafka_common_Error_t *error = NULL;
-        kafka_common_KafkaFuture_get(kafka_Map_get(futures, groups[i]), &error);
+        kafka_common_KafkaFuture_get(kafka_Map_get(futures, groups[i]), NULL, &error);
         if (error != NULL) {
             admin_fail(error, "Failed to delete group %s", groups[i]);
             kafka_common_Error_destroy(error);

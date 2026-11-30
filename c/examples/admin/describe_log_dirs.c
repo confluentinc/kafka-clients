@@ -105,7 +105,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
     kafka_Map_t *futures = kafka_admin_DescribeLogDirsResult_descriptions(result);
     for (size_t i = 0; i < broker_count; i++) {
         kafka_common_Error_t *error = NULL;
-        const kafka_Map_t *descriptions = kafka_common_KafkaFuture_get(kafka_Map_get(futures, &brokers[i]), &error);
+        const kafka_Map_t *descriptions = kafka_common_KafkaFuture_get(kafka_Map_get(futures, &brokers[i]), NULL, &error);
         if (error != NULL) {
             admin_fail(error, "Failed to describe log dirs of broker %d", brokers[i]);
             kafka_common_Error_destroy(error);

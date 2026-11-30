@@ -23,8 +23,9 @@ derives). An item with no marker (`rust-only`, `public-in-rust`, or not translat
 from a member) has no Javadoc: the size check (§5) does not apply to it, the others do.
 
 Exemptions:
-- `self`, in Rust, and the C `self_` and trailing `out_err` parameters: CLAUDE.md §4
-  fixes their meaning for every function, so no entry repeats it. A `_cb` twin's `cb`
+- `self`, in Rust, and the C `self_`, trailing `out_err` and `cancellation_token`
+  parameters: CLAUDE.md §4 fixes their meaning for every function (and, for
+  `cancellation_token`, for every method of an interface C implements), so no entry repeats it. A `_cb` twin's `cb`
   and `opaque` are not exempt: they differ in what `cb` receives, so each needs an entry
   (`doc-fill` writes them, §8).
 - A trait-impl method without a doc of its own: rustdoc shows the trait method's doc.
@@ -151,7 +152,7 @@ prints the Javadoc after this step.
   - each `# Errors` / `# Panics` entry naming the error of a Java `@throws`.
 
   Not counted: the entries of Rust-only parameters and of the C `self_`, `out_err`,
-  `cb` and `opaque`, a `# Returns` Java has no `@return` for, errors Java does not
+  `cancellation_token`, `cb` and `opaque`, a `# Returns` Java has no `@return` for, errors Java does not
   declare, and `# Safety`.
 - The counted words must be at most 1.5 times the Java words. When several Javadocs
   apply (overloads, several markers), the item passes when it fits one of them.
@@ -273,8 +274,8 @@ Inline, outside code spans:
 
 The build fails, naming the item, on a doc containing `*/`, a `# Parameters` entry not
 shaped `` - `name` - text `` (a colon after the name is not that shape), or an unclosed code
-fence. The `self_` handle (`X_t *`, or an interface constructor's `void *`) and the trailing
-`out_err`, which §1 exempts, get fixed `@param` entries. A parameter cbindgen renames
+fence. The `self_` handle (`X_t *`, or an interface constructor's `void *`), the
+`cancellation_token` and the trailing `out_err`, which §1 exempts, get fixed `@param` entries. A parameter cbindgen renames
 with a trailing `_` (`template` -> `template_`, a C++ keyword) has its `@param` renamed
 to match. In `confluent_kafka_bindings.h`, a `@ref f` to a function declared there only as
 its twin becomes `@ref f_err`, its label included, and each twin gets the `out_err` entry

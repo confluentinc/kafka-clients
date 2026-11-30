@@ -107,7 +107,7 @@ static int run(const kafka_admin_Admin_t *admin, admin_args_t *args) {
         for (size_t i = 0; i < count; i++) {
             kafka_common_Error_t *error = NULL;
             const kafka_admin_TopicDescription_t *description =
-                kafka_common_KafkaFuture_get(kafka_Map_get(futures, topics[i]), &error);
+                kafka_common_KafkaFuture_get(kafka_Map_get(futures, topics[i]), NULL, &error);
             if (error == NULL) {
                 describe(description);
             } else {

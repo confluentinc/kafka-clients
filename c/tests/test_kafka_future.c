@@ -68,10 +68,10 @@ static void test_completed_future_delivers_the_value_or_the_error(void) {
     TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(future));
 
     kafka_common_Error_t *error = NULL;
-    void *out = kafka_common_KafkaFuture_get(future, &error);
+    void *out = kafka_common_KafkaFuture_get(future, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_PTR(&value, out);
-    out = kafka_common_KafkaFuture_get_with_timeout(future, 100, &error);
+    out = kafka_common_KafkaFuture_get_with_timeout(future, 100, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_PTR(&value, out);
     kafka_common_KafkaFuture_destroy(future);
@@ -79,7 +79,7 @@ static void test_completed_future_delivers_the_value_or_the_error(void) {
 
     // The error is consumed by the future and comes back owned from `get`.
     future = kafka_common_KafkaFuture_completed_future(NULL, kafka_common_Error_timeout("boom"));
-    out = kafka_common_KafkaFuture_get(future, &error);
+    out = kafka_common_KafkaFuture_get(future, NULL, &error);
     TEST_ASSERT_NOT_NULL(error);
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_STRING("boom", kafka_common_Error_message(error));
@@ -99,14 +99,14 @@ static void test_all_of_resolves_to_null_and_reports_the_first_failure(void) {
     kafka_List_add(futures, ok);
     kafka_common_KafkaFuture_t *all = kafka_common_KafkaFuture_all_of(futures);
     kafka_common_Error_t *error = NULL;
-    void *out = kafka_common_KafkaFuture_get(all, &error);
+    void *out = kafka_common_KafkaFuture_get(all, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_NULL(out);
     kafka_common_KafkaFuture_destroy(all);
 
     kafka_List_add(futures, failed);
     all = kafka_common_KafkaFuture_all_of(futures);
-    out = kafka_common_KafkaFuture_get(all, &error);
+    out = kafka_common_KafkaFuture_get(all, NULL, &error);
     TEST_ASSERT_NOT_NULL(error);
     TEST_ASSERT_EQUAL_STRING("bad", kafka_common_Error_message(error));
     kafka_common_Error_destroy(error);
@@ -155,11 +155,11 @@ static void test_then_apply_runs_the_function_once_and_borrows_its_result(void) 
     TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(derived));
 
     kafka_common_Error_t *error = NULL;
-    void *out = kafka_common_KafkaFuture_get(derived, &error);
+    void *out = kafka_common_KafkaFuture_get(derived, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_PTR(&doubler.output, out);
     TEST_ASSERT_EQUAL_INT64(42, *(int64_t *)out);
-    out = kafka_common_KafkaFuture_get(derived, &error);
+    out = kafka_common_KafkaFuture_get(derived, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_PTR(&doubler.output, out);
     TEST_ASSERT_EQUAL_INT(1, doubler.calls);
@@ -167,11 +167,11 @@ static void test_then_apply_runs_the_function_once_and_borrows_its_result(void) 
     // Chained off the derived future it doubles again.
     function = kafka_common_KafkaFuture_BaseFunction_new(&doubler, double_apply);
     kafka_common_KafkaFuture_t *chained = kafka_common_KafkaFuture_then_apply(derived, function);
-    out = kafka_common_KafkaFuture_get(chained, &error);
+    out = kafka_common_KafkaFuture_get(chained, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_INT64(84, *(int64_t *)out);
     TEST_ASSERT_EQUAL_INT(2, doubler.calls);
-    out = kafka_common_KafkaFuture_get(source, &error);
+    out = kafka_common_KafkaFuture_get(source, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_PTR(&value, out);
 
@@ -187,7 +187,7 @@ static void test_then_apply_fails_with_the_functions_error_or_the_sources(void) 
     kafka_common_KafkaFuture_BaseFunction_t *failing = kafka_common_KafkaFuture_BaseFunction_new(NULL, failing_apply);
     kafka_common_KafkaFuture_t *derived = kafka_common_KafkaFuture_then_apply(source, failing);
     kafka_common_Error_t *error = NULL;
-    void *out = kafka_common_KafkaFuture_get(derived, &error);
+    void *out = kafka_common_KafkaFuture_get(derived, NULL, &error);
     TEST_ASSERT_NOT_NULL(error);
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_STRING("apply failed", kafka_common_Error_message(error));
@@ -201,7 +201,7 @@ static void test_then_apply_fails_with_the_functions_error_or_the_sources(void) 
     kafka_common_KafkaFuture_t *failed_source =
         kafka_common_KafkaFuture_completed_future(NULL, kafka_common_Error_timeout("late"));
     kafka_common_KafkaFuture_t *from_failed = kafka_common_KafkaFuture_then_apply(failed_source, function);
-    out = kafka_common_KafkaFuture_get(from_failed, &error);
+    out = kafka_common_KafkaFuture_get(from_failed, NULL, &error);
     TEST_ASSERT_NOT_NULL(error);
     TEST_ASSERT_EQUAL_STRING("late", kafka_common_Error_message(error));
     kafka_common_Error_destroy(error);
@@ -240,7 +240,7 @@ static void test_then_apply_runs_the_function_once_when_the_source_completes(voi
     kafka_producer_ProducerRecord_t *record =
         kafka_producer_ProducerRecord_with_partition_key("topic", 0, NULL, NULL, &error);
     TEST_ASSERT_NULL(error);
-    kafka_common_KafkaFuture_t *source = kafka_producer_Producer_send(producer, record, &error);
+    kafka_common_KafkaFuture_t *source = kafka_producer_Producer_send(producer, record, NULL, &error);
     TEST_ASSERT_NULL(error);
     kafka_producer_ProducerRecord_destroy(record);
     kafka_producer_Producer__execute_callbacks(producer);
@@ -259,7 +259,7 @@ static void test_then_apply_runs_the_function_once_when_the_source_completes(voi
     TEST_ASSERT_EQUAL_INT(1, reader.calls);
     TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(derived));
     for (int i = 0; i < 3; i++) {
-        void *out = kafka_common_KafkaFuture_get(derived, &error);
+        void *out = kafka_common_KafkaFuture_get(derived, NULL, &error);
         TEST_ASSERT_NULL(error);
         TEST_ASSERT_EQUAL_PTR(&reader.offset, out);
         TEST_ASSERT_EQUAL_INT64(0, *(int64_t *)out);
@@ -287,7 +287,7 @@ static void test_then_apply_does_not_run_the_function_of_a_destroyed_future(void
     kafka_producer_ProducerRecord_t *record =
         kafka_producer_ProducerRecord_with_partition_key("topic", 0, NULL, NULL, &error);
     TEST_ASSERT_NULL(error);
-    kafka_common_KafkaFuture_t *source = kafka_producer_Producer_send(producer, record, &error);
+    kafka_common_KafkaFuture_t *source = kafka_producer_Producer_send(producer, record, NULL, &error);
     TEST_ASSERT_NULL(error);
     kafka_producer_ProducerRecord_destroy(record);
     kafka_producer_Producer__execute_callbacks(producer);
@@ -376,21 +376,21 @@ static void test_a_future_without_a_client_starts_no_thread(void) {
     kafka_List_destroy(futures);
 
     kafka_common_Error_t *error = NULL;
-    void *out = kafka_common_KafkaFuture_get_with_timeout(derived, 0, &error);
+    void *out = kafka_common_KafkaFuture_get_with_timeout(derived, 0, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_INT64(8, *(int64_t *)out);
-    out = kafka_common_KafkaFuture_get_with_timeout(derived, 1000, &error);
+    out = kafka_common_KafkaFuture_get_with_timeout(derived, 1000, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_EQUAL_PTR(&doubler.output, out);
-    out = kafka_common_KafkaFuture_get_with_timeout(all, 1000, &error);
+    out = kafka_common_KafkaFuture_get_with_timeout(all, 1000, NULL, &error);
     TEST_ASSERT_NULL(error);
     TEST_ASSERT_NULL(out);
 
     seen_t seen = {NULL, 0};
-    kafka_common_KafkaFuture_get_with_timeout_cb(derived, 1000, record_value, &seen);
+    kafka_common_KafkaFuture_get_with_timeout_cb(derived, 1000, NULL, record_value, &seen);
     TEST_ASSERT_EQUAL_INT(1, seen.calls);
     TEST_ASSERT_EQUAL_PTR(&doubler.output, seen.value);
-    kafka_common_KafkaFuture_get_cb(source, record_value, &seen);
+    kafka_common_KafkaFuture_get_cb(source, NULL, record_value, &seen);
     TEST_ASSERT_EQUAL_INT(2, seen.calls);
     TEST_ASSERT_EQUAL_PTR(&value, seen.value);
     TEST_ASSERT_EQUAL_INT(1, doubler.calls);

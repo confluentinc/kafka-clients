@@ -91,7 +91,7 @@ internal sealed class NativeFutureSource<T> : IFutureValueSource<T>
         GCHandle self = GCHandle.Alloc(this);
         try
         {
-            NativeMethods.KafkaFutureGetCb(_handle, s_delivered, GCHandle.ToIntPtr(self));
+            NativeMethods.KafkaFutureGetCb(_handle, IntPtr.Zero, s_delivered, GCHandle.ToIntPtr(self));
         }
         catch
         {
@@ -114,7 +114,7 @@ internal sealed class NativeFutureSource<T> : IFutureValueSource<T>
             }
 
             IntPtr outErr = IntPtr.Zero;
-            IntPtr result = NativeMethods.KafkaFutureGet(_handle, ref outErr);
+            IntPtr result = NativeMethods.KafkaFutureGet(_handle, IntPtr.Zero, ref outErr);
             if (outErr != IntPtr.Zero)
             {
                 error = KafkaException.FromFfiError(outErr, owned: true);

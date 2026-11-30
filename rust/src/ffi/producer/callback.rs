@@ -42,9 +42,16 @@
 //! `onCompletion` throwing: logged at error level, as Java logs it, and
 //! freed; it fails nothing, and the record's future completes with the
 //! record's own outcome.
+//!
+//! A record that fails inside `send` (on metadata, its size or the buffer
+//! memory) fires its callback during the `send`, where Java runs it on the
+//! calling thread (`KafkaProducer#doSend`), not on the I/O thread. Its report
+//! is registered as inline ([`CallbackResults::register_inline`]), so a flush
+//! waits for it outside its interrupt point (see `ffi::producer`).
 
 #![expect(non_camel_case_types)]
 
+use crate::ffi::cancellation_token::kafka_CancellationToken_t;
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -61,6 +68,19 @@ use crate::ffi::producer::record_metadata::{
     box_record_metadata, kafka_producer_RecordMetadata_destroy, kafka_producer_RecordMetadata_t,
 };
 use crate::producer::{Callback, RecordMetadata};
+
+tokio::task_local! {
+    /// Set while the producer's `send` runs ([`in_send`]): a delivery
+    /// callback fired then is the callback of a record that failed inside
+    /// `send`.
+    static IN_SEND: ();
+}
+
+/// Runs `send`, a call of the producer's `send`, marking a delivery callback
+/// it fires as one Java runs inside `send` (`KafkaProducer#doSend`).
+pub(crate) async fn in_send<F: Future>(send: F) -> F::Output {
+    IN_SEND.scope((), send).await
+}
 
 /// Opaque handle to a C `Callback` registration.
 #[repr(C)]
@@ -79,12 +99,14 @@ pub struct kafka_producer_Callback_t {
 /// `kafka_common_Error_t *` standing for Java's `onCompletion` throwing,
 /// which the producer logs and frees. Until the report the record's future
 /// does not complete, and `flush`, `commit_transaction` and
-/// `abort_transaction` wait for it.
+/// `abort_transaction` wait for it. `cancellation_token` is always `NULL`: the
+/// callback runs once the `send` that triggered it returned.
 pub type kafka_producer_Callback_on_completion_fn_t = Option<
     unsafe extern "C" fn(
         self_: *mut c_void,
         metadata: *const kafka_producer_RecordMetadata_t,
         error: *const kafka_common_Error_t,
+        cancellation_token: *const kafka_CancellationToken_t,
         callback_id: i64,
     ),
 >;
@@ -115,12 +137,14 @@ impl CallbackRegistration {
         // fired, so calling `on_completion` with them meets its contract; per this function's
         // `# Safety`, `metadata` and `error` are null or live handles, borrowed for the call as
         // `kafka_producer_Callback_on_completion_fn_t` documents.
-        unsafe { (self.on_completion)(self.self_.0, metadata, error, callback_id) };
+        // The token is NULL: no call waits for a delivery callback (it is queued, and runs after the
+        // `send` that triggered it may have returned, its token with it).
+        unsafe { (self.on_completion)(self.self_.0, metadata, error, std::ptr::null(), callback_id) };
     }
 
     /// The Rust delivery callback standing for this registration. When the
     /// record completes it registers, in `results`, the sink of the C
-    /// callback's report, which completes `completion` with the record's
+    /// callback's report (inline when it fires inside [`in_send`]), which completes `completion` with the record's
     /// outcome, and then queues the C invocation on `queue` with the id it
     /// got, boxing what the producer delivers and freeing both handles after
     /// the C call returned. A closure dropped without being called (a record
@@ -138,7 +162,12 @@ impl CallbackRegistration {
         Box::new(move |metadata: Option<&RecordMetadata>, error: Option<&Error>| {
             let metadata = metadata.cloned();
             let error = error.cloned();
-            let callback_id = results.register(report_sink(metadata.clone(), error.clone(), completion));
+            let sink = report_sink(metadata.clone(), error.clone(), completion);
+            let callback_id = if IN_SEND.try_with(|_| ()).is_ok() {
+                results.register_inline(sink)
+            } else {
+                results.register(sink)
+            };
             // SAFETY: `metadata` and `error` are the `box_record_metadata` and `box_error` handles
             // built inside the job, or null, owned by the job alone: they are live for `fire`, which
             // borrows them, and the two `_destroy` calls (each a no-op on null) free each exactly
@@ -386,6 +415,7 @@ mod tests {
         self_: *mut c_void,
         metadata: *const kafka_producer_RecordMetadata_t,
         error: *const kafka_common_Error_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         callback_id: i64,
     ) {
         // SAFETY: Test code: `self_` is the test's `Log`, which outlives every invocation.
@@ -559,6 +589,7 @@ mod tests {
         self_: *mut c_void,
         _metadata: *const kafka_producer_RecordMetadata_t,
         _error: *const kafka_common_Error_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         callback_id: i64,
     ) {
         // SAFETY: Test code: `self_` is the test's `Ids`, which outlives every invocation.

@@ -235,7 +235,7 @@ pub unsafe extern "C" fn kafka_admin_DescribeClientQuotasResult_new(
         // SAFETY: Per this function's `# Safety`, `entities` is a valid future handle, and
         // `&mut error` points at a local null, so it is a valid slot, as
         // `kafka_common_KafkaFuture_get` requires.
-        let value = unsafe { kafka_common_KafkaFuture_get(entities, &mut error) };
+        let value = unsafe { kafka_common_KafkaFuture_get(entities, std::ptr::null(), &mut error) };
         // SAFETY: `error` is null or the owned error handle `kafka_common_KafkaFuture_get` just
         // returned, not yet destroyed, as `take_error` requires; nothing uses it afterwards.
         match unsafe { take_error(error) } {
