@@ -4402,6 +4402,74 @@ mod tests {
         );
     }
 
+    /// Polls `future` once, outside any runtime, with a waker that is never
+    /// woken: what `ffi::producer::kafka_producer_Producer_send_with_callback_cb`
+    /// does to `try_send` on the C caller's thread instead of `block_on`.
+    fn poll_once<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("`try_send` must resolve on its first poll: the C FFI relies on it"),
+        }
+    }
+
+    /// `try_send` never waits, so its future is `Ready` on the first poll, from a
+    /// thread that has entered no runtime: the C FFI's `send_cb` polls it once
+    /// with a no-op waker instead of `block_on`, which is sound only while every
+    /// wait point answers the zero budget at once without arming a timer. Each
+    /// outcome is reached that way: `Accepted`, the two `WouldBlock`s (buffer
+    /// memory, missing metadata) and the closed producer's error.
+    #[test]
+    fn try_send_resolves_on_its_first_poll_outside_a_runtime() {
+        // Accepted, then WouldBlock on buffer memory: the pool's only batch is taken.
+        let producer = create_producer_with_room_for_one_batch(0);
+        let outcome = poll_once(producer.try_send(string_record(Some(0), "first"), None))
+            .expect("a ready producer accepts the record");
+        assert!(matches!(outcome, TrySendOutcome::Accepted(_)), "got {outcome:?}");
+
+        let (callback, invocations) = recording_callback();
+        let outcome = poll_once(producer.try_send(string_record(Some(1), "second"), Some(callback)))
+            .expect("would-block is an outcome");
+        assert!(matches!(outcome, TrySendOutcome::WouldBlock(Some(_))), "got {outcome:?}");
+        assert!(
+            invocations.lock().unwrap().is_empty(),
+            "a would-block must not invoke the callback"
+        );
+
+        // WouldBlock on metadata: the topic is unknown, and the update is requested.
+        const UNKNOWN_TOPIC: &str = "not-in-metadata-yet";
+        let metadata = create_metadata_with_topic(TOPIC, 1);
+        let producer =
+            create_producer_with_config(ProducerConfig::defaults(), Arc::clone(&metadata), create_accumulator());
+        let record =
+            ProducerRecord::with_partition_key(UNKNOWN_TOPIC.to_string(), None, None, Some("v".to_string())).unwrap();
+        let outcome = poll_once(producer.try_send(record, None)).expect("would-block is an outcome");
+        assert!(matches!(outcome, TrySendOutcome::WouldBlock(None)), "got {outcome:?}");
+        assert!(
+            metadata.metadata_arc().update_requested(),
+            "an update was requested for the topic"
+        );
+
+        // The closed producer's error: `throwIfProducerClosed()` comes before either wait point.
+        let producer = create_producer_with_config(
+            ProducerConfig::defaults(),
+            create_metadata_with_topic(TOPIC, 1),
+            create_accumulator(),
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(producer.close())
+            .unwrap();
+        let error = poll_once(producer.try_send(string_record(Some(0), "v"), None))
+            .expect_err("a closed producer rejects the send");
+        assert_eq!(error.message(), "Cannot perform operation after producer has been closed");
+    }
+
     /// Tests that the partition() method returns the explicit partition when set.
     #[test]
     fn test_partition_returns_explicit_partition() {

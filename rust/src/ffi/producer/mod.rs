@@ -54,9 +54,12 @@
 //! itself running on a runtime worker must not call a blocking entry point
 //! of the same producer, as a nested `block_on` on a worker is a programming
 //! error (it panics in Tokio). The `_cb` forms are always safe to call from
-//! there. A delivery callback runs on the thread pumping the queue, never on
-//! a worker, so it may call either form, within what Java allows from a
-//! callback (below).
+//! there: `send_cb` and `send_with_callback_cb` resolve the producer's
+//! non-blocking `try_send` with a single poll on the calling thread, or queue
+//! the record when a serializer is a C implementation, entering no runtime
+//! (below, "`send_cb` tries the producer first"). A delivery
+//! callback runs on the thread pumping the queue, never on a worker, so it
+//! may call either form, within what Java allows from a callback (below).
 //!
 //! # Delivery callbacks report (`ffi::producer::callback`)
 //!
@@ -141,7 +144,10 @@
 //! of the producer's serializers are built-in (a `NULL` handle or a built-in
 //! class, which never wait), they run the producer's non-blocking `try_send`
 //! (crate-internal, with no Java counterpart) on the calling thread, invoking
-//! the partitioner there, and
+//! the partitioner there, with one poll of its future and no `block_on`
+//! (every wait point answers a zero budget at once, so the first poll is
+//! `Ready`; were it ever `Pending`, the same future is finished on the
+//! runtime rather than dropped), and
 //!
 //!   - fire `cb` inside the call, with the owned future, when the producer
 //!     took the record at once (`TrySendOutcome::Accepted`);
@@ -224,6 +230,7 @@ use std::ffi::{c_char, c_void};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -2079,7 +2086,20 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback_cb(
     // Tried first whatever the queue holds: a queued record does not hold this
     // one back (see the module docs, "`send_cb` tries the producer first").
     let taken = record.clone();
-    let outcome = block_on(&client.runtime, async move { producer.try_send(taken, callback).await });
+    // `try_send` never waits: with its zero budget every wait point answers at
+    // once without arming a timer (`wait_on_metadata`, the buffer pools), so a
+    // single poll on this thread resolves it, and none of `block_on`'s runtime
+    // entry (the context swap, the parker's waker, the coop budget, boxing a
+    // large future) is paid per record.
+    let mut try_send = std::pin::pin!(producer.try_send(taken, callback));
+    let outcome = match try_send.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(outcome) => outcome,
+        // Never reached while every wait point honours the zero budget. Should
+        // one stop honouring it, finish the *same* future instead of dropping
+        // it: its side effects (the metadata request issued, the record being
+        // appended) are already underway.
+        Poll::Pending => block_on(&client.runtime, try_send),
+    };
     let callback = match outcome {
         Ok(TrySendOutcome::Accepted(future)) => {
             let future = client.box_send_future(&future, completion);
