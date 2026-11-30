@@ -32,7 +32,7 @@ const ALL_FORMS = new JavaForms('all', [[]], { reader: true });
  * The result of the `Admin.alterConsumerGroupOffsets(groupId, offsets)` call.
  */
 export class AlterConsumerGroupOffsetsResult {
-  readonly #partitionResult: (partition: TopicPartition) => KafkaFuture<void>;
+  readonly #partitionResult: (partition: TopicPartition | null) => KafkaFuture<void>;
   readonly #all: () => KafkaFuture<void>;
 
   /**
@@ -41,7 +41,7 @@ export class AlterConsumerGroupOffsetsResult {
    * @param partitionResult - the core's `partitionResult(partition)`
    * @param all - the core's `all()`
    */
-  private constructor(partitionResult: (partition: TopicPartition) => KafkaFuture<void>, all: () => KafkaFuture<void>) {
+  private constructor(partitionResult: (partition: TopicPartition | null) => KafkaFuture<void>, all: () => KafkaFuture<void>) {
     this.#partitionResult = partitionResult;
     this.#all = all;
   }
@@ -56,7 +56,7 @@ export class AlterConsumerGroupOffsetsResult {
    * @internal
    */
   static internalOfClient(
-    partitionResult: (partition: TopicPartition) => KafkaFuture<void>,
+    partitionResult: (partition: TopicPartition | null) => KafkaFuture<void>,
     all: () => KafkaFuture<void>,
   ): AlterConsumerGroupOffsetsResult {
     return new AlterConsumerGroupOffsetsResult(partitionResult, all);
@@ -87,10 +87,12 @@ export class AlterConsumerGroupOffsetsResult {
   partitionResult(options: unknown): KafkaFuture<void> {
     PARTITION_RESULT_FORMS.match(options, arguments.length);
     const partition = PARTITION_RESULT_FORMS.value(options, 'partition');
-    // The C API takes the partition as a handle (see the deviation above).
-    if (partition === null) throw new TypeError('partition must not be null');
-    if (!(partition instanceof TopicPartition)) throw new TypeError(`partition must be a TopicPartition, not ${kind(partition)}`);
-    if (partition.topic === null) throw new TypeError('partition must not be a TopicPartition with a null topic');
+    if (partition !== null && !(partition instanceof TopicPartition))
+      throw new TypeError(`partition must be a TopicPartition, not ${kind(partition)}`);
+    // The C API builds the partition through kafka_common_TopicPartition_new,
+    // which refuses a null topic, which Java takes. Goes when: the FFI takes
+    // a null topic. A null partition is the FFI's to report.
+    if (partition?.topic === null) throw new TypeError('partition must not be a TopicPartition with a null topic');
     return this.#partitionResult(partition);
   }
 

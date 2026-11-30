@@ -189,12 +189,14 @@ export function configEntries(configs: unknown): Array<[Buffer, Buffer]> {
  * The `[key, value]` byte pairs of an admin client's `configs`, checked as
  * `checkConfigs` checks them, each value written as a string; `null` and
  * `undefined` values are dropped, as an absent key. The admin client has no
- * serde keys, so every other key reaches the core.
+ * serde keys, so every other key reaches the core. A null `configs` stays
+ * null, for the FFI to report.
  *
  * @param configs - the configuration given
- * @returns the keys and values to send, encoded
+ * @returns the keys and values to send, encoded, or null
  */
-export function adminConfigEntries(configs: unknown): Array<[Buffer, Buffer]> {
+export function adminConfigEntries(configs: unknown): Array<[Buffer, Buffer]> | null {
+  if (configs === null) return null;
   const checked = checkConfigs(configs);
   const out: Array<[Buffer, Buffer]> = [];
   for (const key of Object.keys(checked)) {

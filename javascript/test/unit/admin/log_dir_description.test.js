@@ -80,11 +80,17 @@ test("LogDirDescription: Java's three constructors, -1 an unknown size, frozen f
   assert.equal(JSON.stringify(sized), '{"error":null,"replicaInfos":{},"totalBytes":"1000","usableBytes":"500","isCordoned":false}');
   // @ts-expect-error a key no form has: Java has no (error, replicaInfos, totalBytes) constructor
   assert.throws(() => new LogDirDescription({ error: null, replicaInfos: new TopicPartitionMap(), totalBytes: 1 }), IllegalArgumentError);
-  // @ts-expect-error a null map, which the types forbid: the copy dereferences it
-  assert.throws(() => new LogDirDescription({ error: null, replicaInfos: null }), {
-    name: 'TypeError',
-    message: 'replicaInfos must not be null',
-  });
+  // A null map is stored, as Java's constructor stores it, and printed as
+  // Java's toString prints it.
+  // @ts-expect-error a null the types forbid: Java only stores it
+  const nullInfos = new LogDirDescription({ error: null, replicaInfos: null, totalBytes: 1, usableBytes: 2 });
+  assert.equal(nullInfos.replicaInfos, null);
+  assert.equal(
+    nullInfos.toString(),
+    'LogDirDescription(replicaInfos=null, error=null, totalBytes=OptionalLong[1], usableBytes=OptionalLong[2], isCordoned=false)',
+  );
+  assert.equal(JSON.stringify(nullInfos), '{"error":null,"replicaInfos":null,"totalBytes":"1","usableBytes":"2","isCordoned":false}');
+  assert.ok(Object.isFrozen(nullInfos));
   // @ts-expect-error a Map: a map keyed by TopicPartition is a TopicPartitionMap
   assert.throws(() => new LogDirDescription({ error: null, replicaInfos: new Map() }), {
     name: 'TypeError',

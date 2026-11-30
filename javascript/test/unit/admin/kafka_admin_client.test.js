@@ -417,9 +417,9 @@ test("the group calls' forms and null arguments: TypeError naming the RPC's own 
       message: 'groupIds must be an iterable of strings, not string',
     });
     // @ts-expect-error a null id, which the C API cannot carry
-    assert.throws(() => client.deleteConsumerGroups([null]), { name: 'TypeError', message: 'groupIds must not contain null' });
+    assert.throws(() => client.deleteConsumerGroups([null]), { name: 'TypeError', message: 'group_ids must not contain null' });
     // @ts-expect-error a null group id
-    assert.throws(() => client.listConsumerGroupOffsets(null), { name: 'TypeError', message: 'groupId must not be null' });
+    assert.throws(() => client.listConsumerGroupOffsets(null), { name: 'TypeError', message: 'group_id must not be null' });
     // @ts-expect-error the names of two forms at once
     assert.throws(() => client.listConsumerGroupOffsets({ groupId: 'g', groupSpecs: new Map() }), {
       name: 'IllegalArgumentError',
@@ -429,7 +429,7 @@ test("the group calls' forms and null arguments: TypeError naming the RPC's own 
     assert.throws(
       // @ts-expect-error a null spec
       () => client.listConsumerGroupOffsets({ groupSpecs: { g: null } }),
-      { name: 'TypeError', message: 'groupSpecs must not contain null' },
+      { name: 'TypeError', message: 'group_specs must not contain null' },
     );
     assert.throws(
       // @ts-expect-error a plain Map where Java takes a Map<TopicPartition, OffsetAndMetadata>
@@ -554,9 +554,12 @@ test("Admin.create takes the configs bare or by name, and Java's form errors", a
   });
   // @ts-expect-error two arguments
   assert.throws(() => Admin.create({ configs: {} }, {}), IllegalArgumentError);
-  // A null configuration: Java copies the map. (tsc reads the object as a
+  // A null configuration: Java copies the map; it goes to the FFI, which
+  // reports it with its own parameter's name. (tsc reads the object as a
   // configuration map holding a key `configs`, a limit of tsc.)
-  assert.throws(() => Admin.create({ configs: null }), { name: 'TypeError', message: 'configs must not be null' });
+  assert.throws(() => Admin.create({ configs: null }), { name: 'TypeError', message: 'props must not be null' });
+  // @ts-expect-error null on its own
+  assert.throws(() => Admin.create(null), { name: 'TypeError', message: 'props must not be null' });
   assert.throws(() => Admin.create({ configs: { 'bootstrap.servers': UNREACHABLE, [Symbol('k')]: 1 } }), {
     name: 'ConfigError',
     message: 'Invalid value 1 for configuration Symbol(k): Key must be a string.',
@@ -1185,12 +1188,12 @@ test('testAlterUserScramCredentialsUnknownMechanism without its scripted respons
 test("the quota, SCRAM and token calls' forms and null arguments: TypeError naming the RPC's own parameter, in Java's order", async () => {
   const client = admin();
   try {
-    // describeClientQuotas: Java reads the options first, the filter later
-    // (the deviation the admin package lists).
+    // describeClientQuotas: a null filter goes to the FFI, which reads it
+    // before the options (Java reads the options first).
     // @ts-expect-error null options
     assert.throws(() => client.describeClientQuotas({ filter: null, options: null }), {
       name: 'TypeError',
-      message: 'options must not be null',
+      message: 'filter must not be null',
     });
     // @ts-expect-error a null filter
     assert.throws(() => client.describeClientQuotas(null), { name: 'TypeError', message: 'filter must not be null' });
@@ -1198,6 +1201,12 @@ test("the quota, SCRAM and token calls' forms and null arguments: TypeError nami
     assert.throws(() => client.describeClientQuotas(ClientQuotaFilter.contains(null)), {
       name: 'TypeError',
       message: 'filter must not be a ClientQuotaFilter with null components',
+    });
+    // The kept check reports null options first, as Java reads them first.
+    // @ts-expect-error nulls the types forbid
+    assert.throws(() => client.describeClientQuotas({ filter: ClientQuotaFilter.contains(null), options: null }), {
+      name: 'TypeError',
+      message: 'options must not be null',
     });
     assert.throws(
       // @ts-expect-error a null component
@@ -1225,6 +1234,11 @@ test("the quota, SCRAM and token calls' forms and null arguments: TypeError nami
     assert.throws(() => client.alterClientQuotas([new ClientQuotaAlteration({ entity: null, ops: [] })]), {
       name: 'TypeError',
       message: 'entries must not contain a ClientQuotaAlteration with a null entity',
+    });
+    // @ts-expect-error nulls the types forbid: the kept check reports null options first
+    assert.throws(() => client.alterClientQuotas({ entries: [new ClientQuotaAlteration({ entity: null, ops: [] })], options: null }), {
+      name: 'TypeError',
+      message: 'options must not be null',
     });
     // @ts-expect-error a null the types forbid: Java stores it
     assert.throws(() => client.alterClientQuotas([new ClientQuotaAlteration({ entity: QUOTA_ENTITY, ops: null })]), {
@@ -1280,16 +1294,16 @@ test("the quota, SCRAM and token calls' forms and null arguments: TypeError nami
     });
 
     // createDelegationToken: Java's first read is the renewers, each
-    // dereferenced, at the call.
+    // dereferenced, at the call; the FFI's setter reports them.
     // @ts-expect-error a null the types forbid: Java stores it
     assert.throws(() => client.createDelegationToken(new CreateDelegationTokenOptions({ renewers: null })), {
       name: 'TypeError',
-      message: 'CreateDelegationTokenOptions.renewers must not be null',
+      message: 'renewers must not be null',
     });
     assert.throws(
       // @ts-expect-error a null renewer
       () => client.createDelegationToken(new CreateDelegationTokenOptions({ renewers: [null] })),
-      { name: 'TypeError', message: 'CreateDelegationTokenOptions.renewers must not contain null' },
+      { name: 'TypeError', message: 'renewers must not contain null' },
     );
     // @ts-expect-error null options
     assert.throws(() => client.createDelegationToken(null), { name: 'TypeError', message: 'options must not be null' });
@@ -1312,7 +1326,7 @@ test("the quota, SCRAM and token calls' forms and null arguments: TypeError nami
     assert.throws(
       // @ts-expect-error a null owner
       () => client.describeDelegationToken(new DescribeDelegationTokenOptions({ owners: [null] })),
-      { name: 'TypeError', message: 'DescribeDelegationTokenOptions.owners must not contain null' },
+      { name: 'TypeError', message: 'owners must not contain null' },
     );
   } finally {
     await client.close({ timeout: 0 });
@@ -1433,41 +1447,76 @@ test("the transaction and producer calls' forms and null arguments: TypeError na
       name: 'TypeError',
       message: 'partitions must not contain a TopicPartition with a null topic',
     });
-    // @ts-expect-error the options before a null id, which Java stores
+    // @ts-expect-error a null id goes to the FFI, which reads it before the options
     assert.throws(() => client.describeTransactions({ transactionalIds: [null], options: null }), {
       name: 'TypeError',
-      message: 'options must not be null',
+      message: 'transactional_ids must not contain null',
     });
+    // @ts-expect-error a null collection
+    assert.throws(() => client.fenceProducers(null), { name: 'TypeError', message: 'transactional_ids must not be null' });
     // @ts-expect-error a null id, which the C API cannot carry
-    assert.throws(() => client.describeTransactions([null]), { name: 'TypeError', message: 'transactionalIds must not contain null' });
+    assert.throws(() => client.describeTransactions([null]), { name: 'TypeError', message: 'transactional_ids must not contain null' });
     // @ts-expect-error a null id, which the C API cannot carry
-    assert.throws(() => client.fenceProducers([null]), { name: 'TypeError', message: 'transactionalIds must not contain null' });
+    assert.throws(() => client.fenceProducers([null]), { name: 'TypeError', message: 'transactional_ids must not contain null' });
     // @ts-expect-error a null spec
     assert.throws(() => client.abortTransaction(null), { name: 'TypeError', message: 'spec must not be null' });
+    assert.throws(
+      () =>
+        client.abortTransaction(
+          new AbortTransactionSpec({
+            topicPartition: new TopicPartition({ topic: null, partition: 0 }),
+            producerId: 1n,
+            producerEpoch: 0,
+            coordinatorEpoch: 0,
+          }),
+        ),
+      {
+        name: 'TypeError',
+        message: 'spec must not be an AbortTransactionSpec with a TopicPartition with a null topic',
+      },
+    );
     const nullPartition = new AbortTransactionSpec({ topicPartition: null, producerId: 1n, producerEpoch: 0, coordinatorEpoch: 0 });
     // @ts-expect-error a spec with a null partition, before the options
     assert.throws(() => client.abortTransaction({ spec: nullPartition, options: null }), {
       name: 'TypeError',
-      message: 'spec must not be an AbortTransactionSpec with a null topicPartition',
+      message: 'topic_partition must not be null',
     });
-    // @ts-expect-error the options before the id, which Java stores
+    // @ts-expect-error a null id goes to the FFI, which reads it before the options
     assert.throws(() => client.forceTerminateTransaction({ transactionalId: null, options: null }), {
       name: 'TypeError',
-      message: 'options must not be null',
+      message: 'transactional_id must not be null',
     });
+    // The kept check of a null topic reports null options first, as Java reads them first.
+    assert.throws(
+      () =>
+        // @ts-expect-error a null topic and null options
+        client.abortTransaction({
+          spec: new AbortTransactionSpec({
+            topicPartition: new TopicPartition({ topic: null, partition: 0 }),
+            producerId: 1n,
+            producerEpoch: 0,
+            coordinatorEpoch: 0,
+          }),
+          options: null,
+        }),
+      {
+        name: 'TypeError',
+        message: 'options must not be null',
+      },
+    );
     // @ts-expect-error a null id, which the C API cannot carry
-    assert.throws(() => client.forceTerminateTransaction(null), { name: 'TypeError', message: 'transactionalId must not be null' });
+    assert.throws(() => client.forceTerminateTransaction(null), { name: 'TypeError', message: 'transactional_id must not be null' });
     // @ts-expect-error a state Java's request builder dereferences
     const nullState = new ListTransactionsOptions({ filteredStates: [null] });
     assert.throws(() => client.listTransactions(nullState), {
       name: 'TypeError',
-      message: 'ListTransactionsOptions.filteredStates must not contain null',
+      message: 'states must not contain null',
     });
     // @ts-expect-error a producer id Java's request builder dereferences
     const nullId = new ListTransactionsOptions({ filteredProducerIds: [null] });
     assert.throws(() => client.listTransactions(nullId), {
       name: 'TypeError',
-      message: 'ListTransactionsOptions.filteredProducerIds must not contain null',
+      message: 'producer_ids must not contain null',
     });
     // @ts-expect-error Java's null options
     assert.throws(() => client.listTransactions({ options: null }), { name: 'TypeError', message: 'options must not be null' });
@@ -1643,7 +1692,10 @@ test("the feature and controller calls' forms and null arguments: TypeError nami
       { name: 'IllegalArgumentError', message: 'describeFeatures() takes one of (), (options); got (options, nodeId)' },
     );
     // @ts-expect-error Java's null map, its first dereference
-    assert.throws(() => client.updateFeatures({ featureUpdates: null }), { name: 'TypeError', message: 'featureUpdates must not be null' });
+    assert.throws(() => client.updateFeatures({ featureUpdates: null }), {
+      name: 'TypeError',
+      message: 'feature_updates must not be null',
+    });
     // A plain object given alone is the options object (javascript/CLAUDE.md,
     // JavaScript Binding Conventions, Signatures): the map goes by name.
     // @ts-expect-error a plain object of updates given alone
@@ -1654,7 +1706,7 @@ test("the feature and controller calls' forms and null arguments: TypeError nami
     // @ts-expect-error a null update, which Java's request builder reads and the C API cannot carry
     assert.throws(() => client.updateFeatures(new Map([['f', null]])), {
       name: 'TypeError',
-      message: 'featureUpdates must not contain null',
+      message: 'feature_updates must not contain null',
     });
     // @ts-expect-error a value of another class
     assert.throws(() => client.updateFeatures(new Map([['f', 2]])), {
@@ -1812,3 +1864,506 @@ for (const { client, closed, step, call } of FAULT_AFTER_CLOSE) {
     );
   }, 40000);
 }
+
+// The admin client's nulls: the binding repeats none of Java's null checks
+// (javascript/CLAUDE.md, JavaScript Binding Conventions, Errors). A null
+// collection, map, key, value or element goes to the FFI, whose
+// NullPointerException is a TypeError naming the C parameter; a null the
+// addon cannot carry keeps the binding's check, which reports null options
+// first where Java reads them first. The calls throw before any request, so
+// the client needs no broker.
+describe('null arguments', () => {
+  const assert = require('node:assert/strict');
+
+  const {
+    AbortTransactionSpec,
+    Admin,
+    AlterConfigOp,
+    ConfigEntry,
+    CreateDelegationTokenOptions,
+    CreateTopicsOptions,
+    FeatureUpdate,
+    ListConfigResourcesOptions,
+    ListConsumerGroupOffsetsSpec,
+    ListPartitionReassignmentsOptions,
+    MockAdminClient,
+    NewTopic,
+    OffsetSpec,
+    RecordsToDelete,
+    RemoveMembersFromConsumerGroupOptions,
+  } = require('@confluentinc/kafka-javascript/admin');
+  const { ConfigResource, ConfigResourceMap } = require('@confluentinc/kafka-javascript/common/config');
+  const { OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
+  const {
+    ElectionType,
+    TopicCollection,
+    TopicPartition,
+    TopicPartitionMap,
+    TopicPartitionReplicaMap,
+  } = require('@confluentinc/kafka-javascript/common');
+
+  // Java's null where the types forbid it.
+  const NULL = /** @type {never} */ (/** @type {unknown} */ (null));
+  const TP = new TopicPartition({ topic: 't', partition: 0 });
+  const TP_NULL_TOPIC = new TopicPartition({ topic: NULL, partition: 0 });
+  const RESOURCE = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 't' });
+
+  /**
+   * An admin client over an unreachable bootstrap address.
+   */
+  function admin() {
+    return Admin.create({ 'bootstrap.servers': '127.0.0.1:1' });
+  }
+
+  /**
+   * Asserts that each call throws the FFI's TypeError: built from the FFI's
+   * error (fromNative, in src/internal/errors.ts), not by a check of the
+   * binding's own, which some messages coincide with.
+   *
+   * @param {Array<[string, () => unknown, string]>} cases - each call's name, the call and the FFI's message
+   */
+  function assertFfiNulls(cases) {
+    for (const [name, call, message] of cases) {
+      assert.throws(call, (/** @type {unknown} */ error) => {
+        assert.ok(error instanceof TypeError, `${name}: ${String(error)}`);
+        assert.equal(error.message, message, name);
+        assert.match(String(error.stack), /\bfromNative\b/, `${name}: not the FFI's error`);
+        return true;
+      });
+    }
+  }
+
+  test("Admin.create(null): the FFI's TypeError, its parameter `props`", () => {
+    assertFfiNulls([['Admin.create(null)', () => Admin.create(NULL), 'props must not be null']]);
+  });
+
+  test('the topic, partition and record calls: a null goes to the FFI, whose TypeError names the C parameter', async () => {
+    const client = admin();
+    try {
+      assertFfiNulls([
+        ['createTopics(null)', () => client.createTopics(NULL), 'new_topics must not be null'],
+        ['createTopics([null])', () => client.createTopics([NULL]), 'new_topics must not contain null'],
+        ['deleteTopics(null)', () => client.deleteTopics(NULL), 'topics must not be null'],
+        ['deleteTopics(a null id)', () => client.deleteTopics(TopicCollection.ofTopicIds([NULL])), 'topics must not contain null'],
+        ['describeTopics(null names)', () => client.describeTopics(NULL), 'topic_names must not be null'],
+        ['describeTopics([null])', () => client.describeTopics([NULL]), 'topic_names must not contain null'],
+        ['describeTopics(a null TopicCollection)', () => client.describeTopics({ topics: NULL }), 'topics must not be null'],
+        ['describeTopics(a null id)', () => client.describeTopics(TopicCollection.ofTopicIds([NULL])), 'topics must not contain null'],
+        ['createPartitions(null)', () => client.createPartitions(NULL), 'new_partitions must not be null'],
+        ['createPartitions(a null value)', () => client.createPartitions(new Map([['t', NULL]])), 'new_partitions must not contain null'],
+        ['deleteRecords(null)', () => client.deleteRecords(NULL), 'records_to_delete must not be null'],
+        [
+          'deleteRecords(a null key)',
+          () => client.deleteRecords(new TopicPartitionMap([[NULL, RecordsToDelete.beforeOffset(1n)]])),
+          'records_to_delete must not contain null',
+        ],
+        [
+          'deleteRecords(a null value)',
+          () => client.deleteRecords(new TopicPartitionMap([[TP, NULL]])),
+          'records_to_delete must not contain null',
+        ],
+        [
+          "CreateTopicsResult.config(null) on the client's Result",
+          () => client.createTopics([new NewTopic({ name: 't', numPartitions: 1, replicationFactor: 1 })]).config(NULL),
+          'topic must not be null',
+        ],
+      ]);
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+
+  test("createTopics keeps its check of a NewTopic's null replica list, null options first", async () => {
+    const client = admin();
+    const nullReplicas = new NewTopic({ name: 't', replicasAssignments: new Map([[0, NULL]]) });
+    try {
+      assert.throws(() => client.createTopics([nullReplicas]), {
+        name: 'TypeError',
+        message: 'newTopics must not contain a NewTopic with a null replica list',
+      });
+      assert.throws(() => client.createTopics({ newTopics: [nullReplicas], options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+      assert.throws(() => client.createTopics({ newTopics: [nullReplicas], options: new CreateTopicsOptions() }), {
+        name: 'TypeError',
+        message: 'newTopics must not contain a NewTopic with a null replica list',
+      });
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+
+  test('the config and log-dir calls: a null goes to the FFI', async () => {
+    const client = admin();
+    const options = new ListConfigResourcesOptions();
+    try {
+      assertFfiNulls([
+        ['describeConfigs(null)', () => client.describeConfigs(NULL), 'config_resources must not be null'],
+        ['describeConfigs([null])', () => client.describeConfigs([NULL]), 'config_resources must not contain null'],
+        ['incrementalAlterConfigs(null)', () => client.incrementalAlterConfigs(NULL), 'configs must not be null'],
+        [
+          'incrementalAlterConfigs(a null key)',
+          () => client.incrementalAlterConfigs(new ConfigResourceMap([[NULL, []]])),
+          'configs must not contain null',
+        ],
+        [
+          'incrementalAlterConfigs(a null ops list)',
+          () => client.incrementalAlterConfigs(new ConfigResourceMap([[RESOURCE, NULL]])),
+          'configs must not contain null',
+        ],
+        [
+          'incrementalAlterConfigs(a null op)',
+          () => client.incrementalAlterConfigs(new ConfigResourceMap([[RESOURCE, [NULL]]])),
+          'configs must not contain null',
+        ],
+        [
+          'listConfigResources(null types)',
+          () => client.listConfigResources({ configResourceTypes: NULL, options }),
+          'config_resource_types must not be null',
+        ],
+        [
+          'listConfigResources([null])',
+          () => client.listConfigResources({ configResourceTypes: [NULL], options }),
+          'config_resource_types must not contain null',
+        ],
+        [
+          'listConfigResources(null options)',
+          () => client.listConfigResources({ configResourceTypes: [], options: NULL }),
+          'options must not be null',
+        ],
+        ['describeLogDirs(null)', () => client.describeLogDirs(NULL), 'brokers must not be null'],
+        ['describeLogDirs([null])', () => client.describeLogDirs([NULL]), 'brokers must not contain null'],
+        ['describeLogDirs(null options)', () => client.describeLogDirs({ brokers: [1], options: NULL }), 'options must not be null'],
+        ['alterReplicaLogDirs(null)', () => client.alterReplicaLogDirs(NULL), 'replica_assignment must not be null'],
+        [
+          'alterReplicaLogDirs(a null key)',
+          () => client.alterReplicaLogDirs(new TopicPartitionReplicaMap([[NULL, 'd']])),
+          'replica_assignment must not contain null',
+        ],
+        ['describeReplicaLogDirs(null)', () => client.describeReplicaLogDirs(NULL), 'replicas must not be null'],
+        ['describeReplicaLogDirs([null])', () => client.describeReplicaLogDirs([NULL]), 'replicas must not contain null'],
+      ]);
+      // An AlterConfigOp's null entry the addon cannot build: the kept check,
+      // null options first.
+      const nullEntry = new AlterConfigOp({ configEntry: NULL, operationType: AlterConfigOp.OpType.SET });
+      const nullType = new AlterConfigOp({ configEntry: new ConfigEntry({ name: 'k', value: 'v' }), operationType: NULL });
+      assert.throws(() => client.incrementalAlterConfigs(new ConfigResourceMap([[RESOURCE, [nullEntry]]])), {
+        name: 'TypeError',
+        message: 'configs must not contain an AlterConfigOp with a null configEntry',
+      });
+      assert.throws(() => client.incrementalAlterConfigs(new ConfigResourceMap([[RESOURCE, [nullType]]])), {
+        name: 'TypeError',
+        message: 'configs must not contain an AlterConfigOp with a null opType',
+      });
+      assert.throws(() => client.incrementalAlterConfigs({ configs: new ConfigResourceMap([[RESOURCE, [nullEntry]]]), options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+
+  test('the feature and controller calls: a null goes to the FFI; a null upgrade type keeps its check, null options first', async () => {
+    const client = admin();
+    try {
+      assertFfiNulls([
+        ['describeFeatures(null)', () => client.describeFeatures(NULL), 'options must not be null'],
+        ['updateFeatures(null)', () => client.updateFeatures({ featureUpdates: NULL }), 'feature_updates must not be null'],
+        ['updateFeatures(a null update)', () => client.updateFeatures(new Map([['f', NULL]])), 'feature_updates must not contain null'],
+        [
+          'unregisterController(null options)',
+          () => client.unregisterController({ controllerId: 1, options: NULL }),
+          'options must not be null',
+        ],
+      ]);
+      const nullType = new FeatureUpdate({ maxVersionLevel: 1, upgradeType: NULL });
+      assert.throws(() => client.updateFeatures(new Map([['f', nullType]])), {
+        name: 'TypeError',
+        message: 'featureUpdates must not contain a FeatureUpdate with a null upgradeType',
+      });
+      assert.throws(() => client.updateFeatures({ featureUpdates: new Map([['f', nullType]]), options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+
+  test('the group calls: a null goes to the FFI; a null spec or a null topic keeps its check', async () => {
+    const client = admin();
+    try {
+      assertFfiNulls([
+        ['describeConsumerGroups(null)', () => client.describeConsumerGroups(NULL), 'group_ids must not be null'],
+        ['describeConsumerGroups([null])', () => client.describeConsumerGroups([NULL]), 'group_ids must not contain null'],
+        ['describeClassicGroups(null)', () => client.describeClassicGroups(NULL), 'group_ids must not be null'],
+        ['describeClassicGroups([null])', () => client.describeClassicGroups([NULL]), 'group_ids must not contain null'],
+        ['deleteConsumerGroups(null)', () => client.deleteConsumerGroups(NULL), 'group_ids must not be null'],
+        ['deleteConsumerGroups([null])', () => client.deleteConsumerGroups([NULL]), 'group_ids must not contain null'],
+        [
+          'describeConsumerGroups(null options)',
+          () => client.describeConsumerGroups({ groupIds: ['g'], options: NULL }),
+          'options must not be null',
+        ],
+        ['listConsumerGroupOffsets(null id)', () => client.listConsumerGroupOffsets(NULL), 'group_id must not be null'],
+        [
+          'listConsumerGroupOffsets(null specs)',
+          () => client.listConsumerGroupOffsets({ groupSpecs: NULL }),
+          'group_specs must not be null',
+        ],
+        [
+          'listConsumerGroupOffsets(a null key)',
+          () => client.listConsumerGroupOffsets(new Map([[NULL, new ListConsumerGroupOffsetsSpec()]])),
+          'group_specs must not contain null',
+        ],
+        [
+          "listConsumerGroupOffsets(a spec's null partition)",
+          () => client.listConsumerGroupOffsets(new Map([['g', new ListConsumerGroupOffsetsSpec().topicPartitions([NULL])]])),
+          'topic_partitions must not contain null',
+        ],
+        [
+          'alterConsumerGroupOffsets(null id)',
+          () => client.alterConsumerGroupOffsets({ groupId: NULL, offsets: new TopicPartitionMap() }),
+          'group_id must not be null',
+        ],
+        [
+          'alterConsumerGroupOffsets(null offsets)',
+          () => client.alterConsumerGroupOffsets({ groupId: 'g', offsets: NULL }),
+          'offsets must not be null',
+        ],
+        [
+          'alterConsumerGroupOffsets(a null key)',
+          () => client.alterConsumerGroupOffsets({ groupId: 'g', offsets: new TopicPartitionMap([[NULL, new OffsetAndMetadata(1n)]]) }),
+          'offsets must not contain null',
+        ],
+        [
+          'alterConsumerGroupOffsets(a null value)',
+          () => client.alterConsumerGroupOffsets({ groupId: 'g', offsets: new TopicPartitionMap([[TP, NULL]]) }),
+          'offsets must not contain null',
+        ],
+        [
+          "AlterConsumerGroupOffsetsResult.partitionResult(null) on the client's Result",
+          () => client.alterConsumerGroupOffsets({ groupId: 'g', offsets: new TopicPartitionMap() }).partitionResult(NULL),
+          'partition must not be null',
+        ],
+        [
+          'deleteConsumerGroupOffsets(null id)',
+          () => client.deleteConsumerGroupOffsets({ groupId: NULL, partitions: [] }),
+          'group_id must not be null',
+        ],
+        [
+          'deleteConsumerGroupOffsets(null set)',
+          () => client.deleteConsumerGroupOffsets({ groupId: 'g', partitions: NULL }),
+          'partitions must not be null',
+        ],
+        [
+          'deleteConsumerGroupOffsets([null])',
+          () => client.deleteConsumerGroupOffsets({ groupId: 'g', partitions: [NULL] }),
+          'partitions must not contain null',
+        ],
+        [
+          'removeMembersFromConsumerGroup(null id)',
+          () => client.removeMembersFromConsumerGroup({ groupId: NULL, options: new RemoveMembersFromConsumerGroupOptions() }),
+          'group_id must not be null',
+        ],
+        [
+          'removeMembersFromConsumerGroup(a null member)',
+          () => client.removeMembersFromConsumerGroup({ groupId: 'g', options: new RemoveMembersFromConsumerGroupOptions([NULL]) }),
+          'members must not contain null',
+        ],
+      ]);
+      // A null spec goes to the FFI; a TopicPartition with a null topic the
+      // addon cannot build: the kept check, null options first.
+      assertFfiNulls([
+        [
+          'listConsumerGroupOffsets(a null spec)',
+          () => client.listConsumerGroupOffsets({ groupSpecs: { g: NULL } }),
+          'group_specs must not contain null',
+        ],
+        [
+          'listConsumerGroupOffsets(a null spec, null options)',
+          () => client.listConsumerGroupOffsets({ groupSpecs: { g: NULL }, options: NULL }),
+          'group_specs must not contain null',
+        ],
+        [
+          'electLeaders(a null type)',
+          () => client.electLeaders({ electionType: NULL, partitions: null }),
+          'election_type must not be null',
+        ],
+        [
+          'electLeaders(a null type, null options)',
+          () => client.electLeaders({ electionType: NULL, partitions: null, options: NULL }),
+          'election_type must not be null',
+        ],
+      ]);
+      const nullTopicOffsets = new TopicPartitionMap([[TP_NULL_TOPIC, new OffsetAndMetadata(1n)]]);
+      assert.throws(() => client.alterConsumerGroupOffsets({ groupId: 'g', offsets: nullTopicOffsets }), {
+        name: 'TypeError',
+        message: 'offsets must not contain a TopicPartition with a null topic',
+      });
+      assert.throws(() => client.alterConsumerGroupOffsets({ groupId: 'g', offsets: nullTopicOffsets, options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+      assert.throws(() => client.deleteConsumerGroupOffsets({ groupId: 'g', partitions: [TP_NULL_TOPIC] }), {
+        name: 'TypeError',
+        message: 'partitions must not contain a TopicPartition with a null topic',
+      });
+      const spec = new ListConsumerGroupOffsetsSpec().topicPartitions([TP_NULL_TOPIC]);
+      assert.throws(() => client.listConsumerGroupOffsets({ groupSpecs: new Map([['g', spec]]), options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+      assert.throws(
+        () => client.alterConsumerGroupOffsets({ groupId: 'g', offsets: new TopicPartitionMap() }).partitionResult(TP_NULL_TOPIC),
+        {
+          name: 'TypeError',
+          message: 'partition must not be a TopicPartition with a null topic',
+        },
+      );
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+
+  test('the leader, reassignment and offset calls: a null goes to the FFI; a null election type or topic keeps its check', async () => {
+    const client = admin();
+    try {
+      assertFfiNulls([
+        [
+          'electLeaders([null])',
+          () => client.electLeaders({ electionType: ElectionType.PREFERRED, partitions: [NULL] }),
+          'partitions must not contain null',
+        ],
+        ['alterPartitionReassignments(null)', () => client.alterPartitionReassignments(NULL), 'reassignments must not be null'],
+        [
+          'alterPartitionReassignments(a null key)',
+          () => client.alterPartitionReassignments(new TopicPartitionMap([[NULL, NULL]])),
+          'reassignments must not contain null',
+        ],
+        [
+          "listPartitionReassignments' (partitions) form given null",
+          () => client.listPartitionReassignments({ partitions: NULL }),
+          'partitions must not be null',
+        ],
+        ['listPartitionReassignments([null])', () => client.listPartitionReassignments([NULL]), 'partitions must not contain null'],
+        ['listOffsets(null)', () => client.listOffsets(NULL), 'topic_partition_offsets must not be null'],
+        [
+          'listOffsets(a null key)',
+          () => client.listOffsets(new TopicPartitionMap([[NULL, OffsetSpec.latest()]])),
+          'topic_partition_offsets must not contain null',
+        ],
+      ]);
+      // The (partitions, options) form reads null as every partition, as Java's
+      // (Optional<Set>, options) form reads an empty Optional.
+      assert.ok(client.listPartitionReassignments({ partitions: NULL, options: new ListPartitionReassignmentsOptions() }).reassignments());
+      assert.throws(() => client.listPartitionReassignments({ partitions: [TP_NULL_TOPIC], options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+      assert.throws(() => client.listPartitionReassignments([TP_NULL_TOPIC]), {
+        name: 'TypeError',
+        message: 'partitions must not contain a TopicPartition with a null topic',
+      });
+      assert.throws(() => client.alterPartitionReassignments(new TopicPartitionMap([[TP_NULL_TOPIC, NULL]])), {
+        name: 'TypeError',
+        message: 'reassignments must not contain a TopicPartition with a null topic',
+      });
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+
+  test('the ACL, quota, SCRAM and token calls: a null goes to the FFI', async () => {
+    const client = admin();
+    try {
+      assertFfiNulls([
+        ['createAcls(null)', () => client.createAcls(NULL), 'acls must not be null'],
+        ['createAcls([null])', () => client.createAcls([NULL]), 'acls must not contain null'],
+        ['deleteAcls(null)', () => client.deleteAcls(NULL), 'filters must not be null'],
+        ['deleteAcls([null])', () => client.deleteAcls([NULL]), 'filters must not contain null'],
+        ['describeAcls(null)', () => client.describeAcls(NULL), 'filter must not be null'],
+        ['describeClientQuotas(null)', () => client.describeClientQuotas(NULL), 'filter must not be null'],
+        ['alterClientQuotas(null)', () => client.alterClientQuotas(NULL), 'entries must not be null'],
+        ['alterClientQuotas([null])', () => client.alterClientQuotas([NULL]), 'entries must not contain null'],
+        ['alterUserScramCredentials(null)', () => client.alterUserScramCredentials(NULL), 'alterations must not be null'],
+        ['alterUserScramCredentials([null])', () => client.alterUserScramCredentials([NULL]), 'alterations must not contain null'],
+        [
+          'alterUserScramCredentials(null options)',
+          () => client.alterUserScramCredentials({ alterations: [], options: NULL }),
+          'options must not be null',
+        ],
+        [
+          'describeUserScramCredentials(null options)',
+          () => client.describeUserScramCredentials({ users: [], options: NULL }),
+          'options must not be null',
+        ],
+        ['createDelegationToken(null)', () => client.createDelegationToken(NULL), 'options must not be null'],
+        [
+          'createDelegationToken(null renewers)',
+          () => client.createDelegationToken(new CreateDelegationTokenOptions().renewers(NULL)),
+          'renewers must not be null',
+        ],
+        [
+          'createDelegationToken(a null renewer)',
+          () => client.createDelegationToken(new CreateDelegationTokenOptions().renewers([NULL])),
+          'renewers must not contain null',
+        ],
+        ['describeDelegationToken(null)', () => client.describeDelegationToken(NULL), 'options must not be null'],
+      ]);
+      // A null user is left out, as Java's request builder skips it.
+      assert.ok(client.describeUserScramCredentials([NULL, 'u']).users());
+      // The HMAC keeps its check, null options first.
+      assert.throws(() => client.renewDelegationToken(NULL), { name: 'TypeError', message: 'hmac must not be null' });
+      assert.throws(() => client.expireDelegationToken({ hmac: NULL, options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+
+  test('the transaction and producer calls: a null goes to the FFI; a null topic keeps its check', async () => {
+    const client = admin();
+    try {
+      assertFfiNulls([
+        ['describeTransactions(null)', () => client.describeTransactions(NULL), 'transactional_ids must not be null'],
+        ['describeTransactions([null])', () => client.describeTransactions([NULL]), 'transactional_ids must not contain null'],
+        ['fenceProducers(null)', () => client.fenceProducers(NULL), 'transactional_ids must not be null'],
+        ['fenceProducers([null])', () => client.fenceProducers([NULL]), 'transactional_ids must not contain null'],
+        [
+          'describeTransactions(null options)',
+          () => client.describeTransactions({ transactionalIds: ['a'], options: NULL }),
+          'options must not be null',
+        ],
+        ['describeProducers(null)', () => client.describeProducers(NULL), 'partitions must not be null'],
+        ['describeProducers([null])', () => client.describeProducers([NULL]), 'partitions must not contain null'],
+        ['abortTransaction(null)', () => client.abortTransaction(NULL), 'spec must not be null'],
+        [
+          "abortTransaction(a spec's null partition)",
+          () =>
+            client.abortTransaction(
+              new AbortTransactionSpec({ topicPartition: NULL, producerId: 1n, producerEpoch: 0, coordinatorEpoch: 0 }),
+            ),
+          'topic_partition must not be null',
+        ],
+        ['forceTerminateTransaction(null)', () => client.forceTerminateTransaction(NULL), 'transactional_id must not be null'],
+        [
+          'forceTerminateTransaction(null options)',
+          () => client.forceTerminateTransaction({ transactionalId: 'a', options: NULL }),
+          'options must not be null',
+        ],
+        ['listTransactions(null)', () => client.listTransactions(NULL), 'options must not be null'],
+      ]);
+      assert.throws(() => client.describeProducers({ partitions: [TP_NULL_TOPIC], options: NULL }), {
+        name: 'TypeError',
+        message: 'options must not be null',
+      });
+    } finally {
+      await client.close({ timeout: 0 });
+    }
+  });
+});

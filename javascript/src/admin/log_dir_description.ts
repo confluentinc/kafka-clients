@@ -65,6 +65,8 @@ export class LogDirDescription {
   /**
    * A map from topic partition to replica information for that partition in
    * this log directory.
+   *
+   * @remarks *(deviation)* Null reads `null`.
    */
   readonly replicaInfos: TopicPartitionMap<ReplicaInfo>;
 
@@ -92,12 +94,7 @@ export class LogDirDescription {
    *
    * @param options - the error, or null, and the replicas by partition
    * @throws `IllegalArgumentError` when the given parameters are no Java form
-   * @throws `TypeError` for a value of the wrong type, or null replicaInfos
-   *
-   * @remarks The map is copied into a read-only one, so a null map is a
-   * `TypeError` here *(deviation: Java stores it, and its getter's
-   * `unmodifiableMap(null)` throws `NullPointerException`. Why: the field is
-   * set once, frozen, in the constructor)*.
+   * @throws `TypeError` for a value of the wrong type
    */
   constructor(options: {
     /** The error if the log directory is offline or an error occurred, otherwise null. */
@@ -114,14 +111,9 @@ export class LogDirDescription {
    * @param options - the error, or null, the replicas by partition, and the
    *   volume's total and usable bytes (-1 for unknown)
    * @throws `IllegalArgumentError` when the given parameters are no Java form
-   * @throws `TypeError` for a value of the wrong type, or null replicaInfos
+   * @throws `TypeError` for a value of the wrong type
    * @throws `RangeError` for a size beyond 2^53 - 1 as a number, or beyond
    *   Java's `long`
-   *
-   * @remarks The map is copied into a read-only one, so a null map is a
-   * `TypeError` here *(deviation: Java stores it, and its getter's
-   * `unmodifiableMap(null)` throws `NullPointerException`. Why: the field is
-   * set once, frozen, in the constructor)*.
    */
   constructor(options: {
     /** The error if the log directory is offline or an error occurred, otherwise null. */
@@ -141,14 +133,9 @@ export class LogDirDescription {
    *   volume's total and usable bytes (-1 for unknown), and whether the
    *   directory is cordoned
    * @throws `IllegalArgumentError` when the given parameters are no Java form
-   * @throws `TypeError` for a value of the wrong type, or null replicaInfos
+   * @throws `TypeError` for a value of the wrong type
    * @throws `RangeError` for a size beyond 2^53 - 1 as a number, or beyond
    *   Java's `long`
-   *
-   * @remarks The map is copied into a read-only one, so a null map is a
-   * `TypeError` here *(deviation: Java stores it, and its getter's
-   * `unmodifiableMap(null)` throws `NullPointerException`. Why: the field is
-   * set once, frozen, in the constructor)*.
    */
   constructor(options: {
     /** The error if the log directory is offline or an error occurred, otherwise null. */
@@ -167,23 +154,29 @@ export class LogDirDescription {
     const error = FORMS.value(options, 'error');
     if (error !== null && !(error instanceof ApiError)) throw new TypeError(`error must be an ApiError or null, not ${kind(error)}`);
     const infos = FORMS.value(options, 'replicaInfos');
-    if (infos === null) throw new TypeError('replicaInfos must not be null');
-    if (!(infos instanceof TopicPartitionMap)) {
+    // Java's constructor stores a null map; its getter then throws
+    // NullPointerException (unmodifiableMap(null)), while this field reads
+    // null (a deviation the admin package doc records). The types forbid the
+    // null, as Java only stores it, so a TypeScript caller never builds one.
+    if (infos !== null && !(infos instanceof TopicPartitionMap)) {
       throw new TypeError(`replicaInfos must be a TopicPartitionMap, not ${kind(infos)}: build one with new TopicPartitionMap()`);
     }
-    const copy = new TopicPartitionMap<ReplicaInfo>();
-    for (const [tp, info] of infos as TopicPartitionMap<unknown>) {
-      if (tp !== null && !(tp instanceof TopicPartition)) throw new TypeError('replicaInfos must be keyed by TopicPartition');
-      if (info !== null && !(info instanceof ReplicaInfo))
-        throw new TypeError(`replicaInfos must hold only ReplicaInfo, not ${kind(info)}`);
-      copy.set(tp, info as ReplicaInfo);
+    let copy: TopicPartitionMap<ReplicaInfo> | null = null;
+    if (infos !== null) {
+      copy = new TopicPartitionMap<ReplicaInfo>();
+      for (const [tp, info] of infos as TopicPartitionMap<unknown>) {
+        if (tp !== null && !(tp instanceof TopicPartition)) throw new TypeError('replicaInfos must be keyed by TopicPartition');
+        if (info !== null && !(info instanceof ReplicaInfo))
+          throw new TypeError(`replicaInfos must hold only ReplicaInfo, not ${kind(info)}`);
+        copy.set(tp, info as ReplicaInfo);
+      }
     }
     const total = form === 0 ? UNKNOWN_VOLUME_BYTES : checkLong(FORMS.value(options, 'totalBytes'), 'totalBytes');
     const usable = form === 0 ? UNKNOWN_VOLUME_BYTES : checkLong(FORMS.value(options, 'usableBytes'), 'usableBytes');
     const cordoned = form === 2 ? FORMS.value(options, 'isCordoned') : false;
     if (typeof cordoned !== 'boolean') throw new TypeError(`isCordoned must be a boolean, not ${kind(cordoned)}`);
     this.error = error;
-    this.replicaInfos = copy;
+    this.replicaInfos = copy as TopicPartitionMap<ReplicaInfo>;
     this.totalBytes = total === UNKNOWN_VOLUME_BYTES ? null : total;
     this.usableBytes = usable === UNKNOWN_VOLUME_BYTES ? null : usable;
     this.isCordoned = cordoned;
@@ -198,7 +191,7 @@ export class LogDirDescription {
    */
   toString(): string {
     return (
-      `LogDirDescription(replicaInfos=${this.replicaInfos.toString()}, error=${javaString(this.error)}` +
+      `LogDirDescription(replicaInfos=${javaString(this.replicaInfos)}, error=${javaString(this.error)}` +
       `, totalBytes=${optionalLongString(this.totalBytes)}, usableBytes=${optionalLongString(this.usableBytes)}` +
       `, isCordoned=${String(this.isCordoned)})`
     );
@@ -207,7 +200,7 @@ export class LogDirDescription {
   /**
    * The description as JSON: its fields, the error as its `String()` text
    * (null when none), each size as a decimal string (null when unknown), the
-   * replicas by the map's string key.
+   * replicas by the map's string key (null for a null map).
    *
    * @returns the fields
    *
@@ -217,7 +210,7 @@ export class LogDirDescription {
   toJSON(): Record<string, unknown> {
     return {
       error: this.error === null ? null : String(this.error),
-      replicaInfos: this.replicaInfos.toJSON(),
+      replicaInfos: (this.replicaInfos as TopicPartitionMap<ReplicaInfo> | null) === null ? null : this.replicaInfos.toJSON(),
       totalBytes: this.totalBytes === null ? null : this.totalBytes.toString(),
       usableBytes: this.usableBytes === null ? null : this.usableBytes.toString(),
       isCordoned: this.isCordoned,

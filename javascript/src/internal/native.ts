@@ -312,7 +312,7 @@ interface Native {
   headerStats(): HeaderStats;
   // Admin.create(configs): the configuration's [key, value] pairs,
   // encodeLikeJava's bytes of each.
-  adminCreate(entries: Array<[Uint8Array, Uint8Array]>): AdminHandle;
+  adminCreate(entries: Array<[Uint8Array, Uint8Array]> | null): AdminHandle;
   // Admin.close() for a timeoutMs of null, else close(Duration), through the
   // `_cb` twins; closedNow: this close closed the client. The error is the
   // failure to build the answer (native/admin.c, close_on_complete), else null.
@@ -338,64 +338,76 @@ interface Native {
     timeoutMs: number,
     done: (error: unknown, timedOut: boolean, failed: boolean) => void,
   ): void;
-  // The RPCs: each returns its result's box at once; a null options is
-  // Java's null, which the FFI reports.
+  // The RPCs: each returns its result's box at once; a null options, and a
+  // null collection, map, key, value or element of the call's (null below),
+  // is Java's null, which the FFI reports.
   adminDescribeCluster(handle: AdminHandle, options: AdminOptionsSetters): AdminResultBox;
   adminListTopics(handle: AdminHandle, options: AdminOptionsSetters): AdminResultBox;
   // Admin.createTopics: each NewTopic as its fields (NewTopic.internalToNative).
-  adminCreateTopics(handle: AdminHandle, newTopics: unknown[], options: AdminOptionsSetters): AdminResultBox;
+  adminCreateTopics(handle: AdminHandle, newTopics: unknown[] | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.deleteTopics and describeTopics: form 0 for names (Java's
   // Collection<String> form), 1 for a TopicNameCollection, 2 for a
-  // TopicIdCollection, the ids as [mostSigBits, leastSigBits].
-  adminDeleteTopics(handle: AdminHandle, form: number, items: unknown[], options: AdminOptionsSetters): AdminResultBox;
-  adminDescribeTopics(handle: AdminHandle, form: number, items: unknown[], options: AdminOptionsSetters): AdminResultBox;
+  // TopicIdCollection, the ids as [mostSigBits, leastSigBits], 3 (describe
+  // only) for a null TopicCollection.
+  adminDeleteTopics(handle: AdminHandle, form: number, items: unknown[] | null, options: AdminOptionsSetters): AdminResultBox;
+  adminDescribeTopics(handle: AdminHandle, form: number, items: unknown[] | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.createPartitions: [topic, NewPartitions fields] pairs.
-  adminCreatePartitions(handle: AdminHandle, newPartitions: Array<[string, unknown]>, options: AdminOptionsSetters): AdminResultBox;
+  adminCreatePartitions(
+    handle: AdminHandle,
+    newPartitions: Array<[string | null, unknown]> | null,
+    options: AdminOptionsSetters,
+  ): AdminResultBox;
   // Admin.deleteRecords: [[topic, partition], beforeOffset] pairs.
   adminDeleteRecords(
     handle: AdminHandle,
-    recordsToDelete: Array<[[string | null, number], bigint]>,
+    recordsToDelete: Array<[[string | null, number] | null, bigint | null]> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.describeConfigs: each resource as [typeId, name] (Java's byte id).
-  adminDescribeConfigs(handle: AdminHandle, resources: Array<[number, string]>, options: AdminOptionsSetters): AdminResultBox;
+  adminDescribeConfigs(handle: AdminHandle, resources: Array<[number, string] | null> | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.incrementalAlterConfigs: [[typeId, name], [[opId, name, value]]] pairs.
   adminIncrementalAlterConfigs(
     handle: AdminHandle,
-    configs: Array<[[number, string], Array<[number, string, string | null]>]>,
+    configs: Array<[[number, string] | null, Array<[number, string, string | null] | null> | null]> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.listConfigResources: the types as Java's byte ids (none: every type).
-  adminListConfigResources(handle: AdminHandle, typeIds: number[], options: AdminOptionsSetters): AdminResultBox;
+  adminListConfigResources(handle: AdminHandle, typeIds: Array<number | null> | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.describeLogDirs: the broker ids.
-  adminDescribeLogDirs(handle: AdminHandle, brokers: number[], options: AdminOptionsSetters): AdminResultBox;
+  adminDescribeLogDirs(handle: AdminHandle, brokers: Array<number | null> | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.alterReplicaLogDirs: [[topic, partition, brokerId], logDir] pairs.
   adminAlterReplicaLogDirs(
     handle: AdminHandle,
-    replicaAssignment: Array<[[string, number, number], string | null]>,
+    replicaAssignment: Array<[[string, number, number] | null, string | null]> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.describeReplicaLogDirs: each replica as [topic, partition, brokerId].
-  adminDescribeReplicaLogDirs(handle: AdminHandle, replicas: Array<[string, number, number]>, options: AdminOptionsSetters): AdminResultBox;
-  // Admin.electLeaders: the election type's ordinal, the partitions as
-  // [topic, partition] pairs or null for every partition.
+  adminDescribeReplicaLogDirs(
+    handle: AdminHandle,
+    replicas: Array<[string, number, number] | null> | null,
+    options: AdminOptionsSetters,
+  ): AdminResultBox;
+  // Admin.electLeaders: the election type's ordinal (null: a null type), the
+  // partitions as [topic, partition] pairs or null for every partition.
   adminElectLeaders(
     handle: AdminHandle,
-    electionType: number,
-    partitions: Array<[string, number]> | null,
+    electionType: number | null,
+    partitions: Array<[string, number] | null> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.alterPartitionReassignments: [[topic, partition], targetReplicas or
   // null] pairs, null cancelling.
   adminAlterPartitionReassignments(
     handle: AdminHandle,
-    reassignments: Array<[[string, number], number[] | null]>,
+    reassignments: Array<[[string, number] | null, number[] | null]> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
-  // Admin.listPartitionReassignments: the partitions, or null for every one.
+  // Admin.listPartitionReassignments: the partitions, or null for every one;
+  // nullSet: Java's (Set) form given null, which the FFI reports.
   adminListPartitionReassignments(
     handle: AdminHandle,
-    partitions: Array<[string, number]> | null,
+    partitions: Array<[string, number] | null> | null,
+    nullSet: boolean,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.listOffsets: [[topic, partition], spec, timestamp] rows (the spec in
@@ -403,7 +415,7 @@ interface Native {
   // when readCommitted.
   adminListOffsets(
     handle: AdminHandle,
-    topicPartitionOffsets: Array<[[string, number], number, bigint]>,
+    topicPartitionOffsets: Array<[[string, number] | null, number, bigint]> | null,
     readCommitted: boolean,
     options: AdminOptionsSetters,
   ): AdminResultBox;
@@ -411,53 +423,54 @@ interface Native {
   adminListGroups(handle: AdminHandle, options: AdminOptionsSetters): AdminResultBox;
   // Admin.describeConsumerGroups, describeClassicGroups and deleteConsumerGroups:
   // the group ids.
-  adminDescribeConsumerGroups(handle: AdminHandle, groupIds: string[], options: AdminOptionsSetters): AdminResultBox;
-  adminDescribeClassicGroups(handle: AdminHandle, groupIds: string[], options: AdminOptionsSetters): AdminResultBox;
-  adminDeleteConsumerGroups(handle: AdminHandle, groupIds: string[], options: AdminOptionsSetters): AdminResultBox;
-  // Admin.listConsumerGroupOffsets: the group id (Java's (groupId) form) or,
-  // for a null one, the specs as [groupId, [topic, partition] pairs or null].
+  adminDescribeConsumerGroups(handle: AdminHandle, groupIds: Array<string | null> | null, options: AdminOptionsSetters): AdminResultBox;
+  adminDescribeClassicGroups(handle: AdminHandle, groupIds: Array<string | null> | null, options: AdminOptionsSetters): AdminResultBox;
+  adminDeleteConsumerGroups(handle: AdminHandle, groupIds: Array<string | null> | null, options: AdminOptionsSetters): AdminResultBox;
+  // Admin.listConsumerGroupOffsets: the group id (Java's (groupId) form, the
+  // specs undefined) or the specs as [groupId, [topic, partition] pairs or
+  // null for every partition, whether the spec itself is null].
   adminListConsumerGroupOffsets(
     handle: AdminHandle,
     groupId: string | null,
-    groupSpecs: Array<[string, Array<[string, number]> | null]> | null,
+    groupSpecs: Array<[string | null, Array<[string, number] | null> | null, boolean]> | null | undefined,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.alterConsumerGroupOffsets: [[topic, partition], offset, leaderEpoch
-  // (-1: none), metadata] rows.
+  // (-1: none), metadata] rows, or [[topic, partition], null] for a null value.
   adminAlterConsumerGroupOffsets(
     handle: AdminHandle,
-    groupId: string,
-    offsets: Array<[[string, number], bigint, number, string]>,
+    groupId: string | null,
+    offsets: Array<[[string, number] | null, bigint, number, string] | [[string, number] | null, null]> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.deleteConsumerGroupOffsets: [topic, partition] pairs.
   adminDeleteConsumerGroupOffsets(
     handle: AdminHandle,
-    groupId: string,
-    partitions: Array<[string, number]>,
+    groupId: string | null,
+    partitions: Array<[string, number] | null> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.removeMembersFromConsumerGroup: the members' group instance ids, or
   // null in removeAll mode.
   adminRemoveMembersFromConsumerGroup(
     handle: AdminHandle,
-    groupId: string,
-    members: string[] | null,
+    groupId: string | null,
+    members: Array<string | null> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.createAcls: each binding as [resourceTypeCode, name,
   // patternTypeCode, principal, host, operationCode, permissionTypeCode].
-  adminCreateAcls(handle: AdminHandle, acls: AclFields[], options: AdminOptionsSetters): AdminResultBox;
+  adminCreateAcls(handle: AdminHandle, acls: Array<AclFields | null> | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.describeAcls: the filter as its seven fields, a name, principal or
   // host null for any.
-  adminDescribeAcls(handle: AdminHandle, filter: AclFields, options: AdminOptionsSetters): AdminResultBox;
+  adminDescribeAcls(handle: AdminHandle, filter: AclFields | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.deleteAcls: each filter as its seven fields.
-  adminDeleteAcls(handle: AdminHandle, filters: AclFields[], options: AdminOptionsSetters): AdminResultBox;
+  adminDeleteAcls(handle: AdminHandle, filters: Array<AclFields | null> | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.describeClientQuotas: the filter as [strict, [[entityType,
   // matchKind (0 exact, 1 default, 2 any), name | null], ...]].
   adminDescribeClientQuotas(
     handle: AdminHandle,
-    filter: [boolean, Array<[string, number, string | null]>],
+    filter: [boolean, Array<[string, number, string | null]>] | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.alterClientQuotas: each alteration as [entityEntries, ops], an
@@ -465,7 +478,7 @@ interface Native {
   // null].
   adminAlterClientQuotas(
     handle: AdminHandle,
-    entries: Array<[Array<[string, string | null]>, Array<[string, number | null]>]>,
+    entries: Array<[Array<[string, string | null]>, Array<[string, number | null]>] | null> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.describeUserScramCredentials: the users, or null for every user.
@@ -475,7 +488,7 @@ interface Native {
   // mechanismType].
   adminAlterUserScramCredentials(
     handle: AdminHandle,
-    alterations: Array<[0, string, number, number, Uint8Array, Uint8Array] | [1, string, number]>,
+    alterations: Array<[0, string, number, number, Uint8Array, Uint8Array] | [1, string, number] | null> | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.createDelegationToken.
@@ -487,32 +500,44 @@ interface Native {
   // Admin.describeDelegationToken.
   adminDescribeDelegationToken(handle: AdminHandle, options: AdminOptionsSetters): AdminResultBox;
   // Admin.describeProducers: the partitions as [topic, partition].
-  adminDescribeProducers(handle: AdminHandle, partitions: Array<[string, number]>, options: AdminOptionsSetters): AdminResultBox;
+  adminDescribeProducers(
+    handle: AdminHandle,
+    partitions: Array<[string, number] | null> | null,
+    options: AdminOptionsSetters,
+  ): AdminResultBox;
   // Admin.describeTransactions: the transactional ids.
-  adminDescribeTransactions(handle: AdminHandle, transactionalIds: string[], options: AdminOptionsSetters): AdminResultBox;
+  adminDescribeTransactions(
+    handle: AdminHandle,
+    transactionalIds: Array<string | null> | null,
+    options: AdminOptionsSetters,
+  ): AdminResultBox;
   // Admin.abortTransaction: the spec as [[topic, partition], producerId,
   // producerEpoch, coordinatorEpoch].
   adminAbortTransaction(
     handle: AdminHandle,
-    spec: [[string, number], bigint, number, number],
+    spec: [[string, number] | null, bigint, number, number] | null,
     options: AdminOptionsSetters,
   ): AdminResultBox;
   // Admin.forceTerminateTransaction: the transactional id.
-  adminForceTerminateTransaction(handle: AdminHandle, transactionalId: string, options: AdminOptionsSetters): AdminResultBox;
+  adminForceTerminateTransaction(handle: AdminHandle, transactionalId: string | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.listTransactions.
   adminListTransactions(handle: AdminHandle, options: AdminOptionsSetters): AdminResultBox;
   // Admin.fenceProducers: the transactional ids.
-  adminFenceProducers(handle: AdminHandle, transactionalIds: string[], options: AdminOptionsSetters): AdminResultBox;
+  adminFenceProducers(handle: AdminHandle, transactionalIds: Array<string | null> | null, options: AdminOptionsSetters): AdminResultBox;
   // Admin.describeFeatures.
   adminDescribeFeatures(handle: AdminHandle, options: AdminOptionsSetters): AdminResultBox;
   // Admin.updateFeatures: [feature, [maxVersionLevel, upgradeTypeCode]]
   // pairs; an empty map or a blank feature name throws the core's error.
-  adminUpdateFeatures(handle: AdminHandle, featureUpdates: Array<[string, [number, number]]>, options: AdminOptionsSetters): AdminResultBox;
+  adminUpdateFeatures(
+    handle: AdminHandle,
+    featureUpdates: Array<[string, [number, number] | null]> | null,
+    options: AdminOptionsSetters,
+  ): AdminResultBox;
   // Admin.unregisterController: the controller id.
   adminUnregisterController(handle: AdminHandle, controllerId: number, options: AdminOptionsSetters): AdminResultBox;
   // Java's MockAdminClient() (no argument) or MockAdminClient(brokers,
   // controller).
-  mockAdminCreate(...args: [] | [brokers: NodeFields[] | null, controller: NodeFields | null]): AdminHandle;
+  mockAdminCreate(...args: [] | [brokers: Array<NodeFields | null> | null, controller: NodeFields | null]): AdminHandle;
   // Java's MockAdminClient.controller(Node) and timeoutNextRequest(int).
   mockAdminController(handle: AdminHandle, node: NodeFields | null): void;
   mockAdminTimeoutNextRequest(handle: AdminHandle, numberOfRequests: number): void;
@@ -522,16 +547,16 @@ interface Native {
     handle: AdminHandle,
     internal: boolean,
     name: string | null,
-    partitions: unknown[],
+    partitions: unknown[] | null,
     configs: Array<[string, string | null]> | null,
   ): void;
   mockAdminMarkTopicForDeletion(handle: AdminHandle, name: string | null): void;
   mockAdminSetFetchesRemainingUntilVisible(handle: AdminHandle, topicName: string | null, fetchesRemainingUntilVisible: number): void;
   // Java's MockAdminClient.updateEndOffsets (end) or updateBeginningOffsets:
   // [[topic, partition], offset] pairs.
-  mockAdminUpdateOffsets(handle: AdminHandle, end: boolean, newOffsets: Array<[[string, number], bigint]>): void;
+  mockAdminUpdateOffsets(handle: AdminHandle, end: boolean, newOffsets: Array<[[string, number] | null, bigint]> | null): void;
   // Java's MockAdminClient.updateConsumerGroupOffsets: [[topic, partition], offset] pairs.
-  mockAdminUpdateConsumerGroupOffsets(handle: AdminHandle, newOffsets: Array<[[string, number], bigint]>): void;
+  mockAdminUpdateConsumerGroupOffsets(handle: AdminHandle, newOffsets: Array<[[string, number] | null, bigint]> | null): void;
   // Java's new MockAdminClient.Builder(), its setters, run at once, and build().
   mockAdminBuilderNew(): MockAdminBuilderHandle;
   mockAdminBuilderSet(builder: MockAdminBuilderHandle, setter: string, value: unknown): void;

@@ -83,7 +83,7 @@ export class NewTopic {
   readonly #name: string | null;
   readonly #numPartitions: number | null;
   readonly #replicationFactor: number | null;
-  readonly #replicasAssignments: ReadonlyMap<number, readonly number[]> | null;
+  readonly #replicasAssignments: ReadonlyMap<number, readonly number[] | null> | null;
   #configs: Map<string, string> | null = null;
 
   /**
@@ -137,8 +137,8 @@ export class NewTopic {
   constructor(options: {
     /** The topic name. */
     name: string;
-    /** A map from partition id to replica ids (i.e. broker ids). */
-    replicasAssignments: ReadonlyMap<number, Iterable<number>>;
+    /** A map from partition id to replica ids (i.e. broker ids), or to null, which is stored. */
+    replicasAssignments: ReadonlyMap<number, Iterable<number> | null>;
     numPartitions?: never;
     replicationFactor?: never;
   });
@@ -158,14 +158,15 @@ export class NewTopic {
     // Java's Collections.unmodifiableMap dereferences the map.
     if (assignments === null) throw new TypeError('replicasAssignments must not be null');
     if (!(assignments instanceof Map)) throw new TypeError(`replicasAssignments must be a Map, not ${kind(assignments)}`);
-    const entries: Array<[number, readonly number[]]> = [];
+    const entries: Array<[number, readonly number[] | null]> = [];
     for (const [partition, brokers] of assignments as Map<unknown, unknown>) {
-      if (typeof brokers !== 'object' || brokers === null || !(Symbol.iterator in brokers)) {
+      // Java's NewTopic stores a null replica list as it is.
+      if (brokers !== null && (typeof brokers !== 'object' || !(Symbol.iterator in brokers))) {
         throw new TypeError('replicasAssignments must map a partition to an iterable of broker ids');
       }
       entries.push([
         checkInt(partition, 'a partition id'),
-        Object.freeze([...(brokers as Iterable<unknown>)].map((b) => checkInt(b, 'a broker id'))),
+        brokers === null ? null : Object.freeze([...(brokers as Iterable<unknown>)].map((b) => checkInt(b, 'a broker id'))),
       ]);
     }
     this.#numPartitions = null;
@@ -212,13 +213,16 @@ export class NewTopic {
    * A map from partition id to replica ids (i.e. broker ids) or null if the
    * number of partitions and replication factor have been specified instead.
    *
-   * @returns a new map, with new arrays, on each call, or null
+   * @returns a new map, with new arrays (a partition's null list as null), on
+   *   each call, or null
    * @throws `TypeError` when it is given an argument: it only reads
    */
-  replicasAssignments(): Map<number, number[]> | null {
+  replicasAssignments(): Map<number, number[] | null> | null {
     if (arguments.length !== 0) REPLICAS_ASSIGNMENTS_FORMS.match(undefined, arguments.length);
     const assignments = this.#replicasAssignments;
-    return assignments === null ? null : new Map([...assignments].map(([partition, brokers]) => [partition, [...brokers]]));
+    return assignments === null
+      ? null
+      : new Map([...assignments].map(([partition, brokers]) => [partition, brokers === null ? null : [...brokers]]));
   }
 
   /**
@@ -270,14 +274,15 @@ export class NewTopic {
     name: string | null;
     numPartitions: number;
     replicationFactor: number;
-    assignments: Array<[number, number[]]> | null;
+    assignments: Array<[number, number[] | null]> | null;
     configs: Array<[string, string | null]> | null;
   } {
     return {
       name: this.#name,
       numPartitions: this.#numPartitions ?? NO_NUM_PARTITIONS,
       replicationFactor: this.#replicationFactor ?? NO_REPLICATION_FACTOR,
-      assignments: this.#replicasAssignments === null ? null : [...this.#replicasAssignments].map(([p, b]) => [p, [...b]]),
+      assignments:
+        this.#replicasAssignments === null ? null : [...this.#replicasAssignments].map(([p, b]) => [p, b === null ? null : [...b]]),
       configs: this.#configs === null ? null : [...this.#configs],
     };
   }
@@ -296,7 +301,8 @@ export class NewTopic {
       name: this.#name,
       numPartitions: this.numPartitions(),
       replicationFactor: this.replicationFactor(),
-      replicasAssignments: assignments === null ? null : Object.fromEntries([...assignments].map(([p, b]) => [String(p), [...b]])),
+      replicasAssignments:
+        assignments === null ? null : Object.fromEntries([...assignments].map(([p, b]) => [String(p), b === null ? null : [...b]])),
       configs: this.#configs === null ? null : Object.fromEntries(this.#configs),
     };
   }

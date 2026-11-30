@@ -357,19 +357,20 @@ static kafka_List_t* list_new(napi_env env) {
     return list;
 }
 
-// Adds an owned `item` to `list`, destroying it through `destroy` when the
-// add fails. 0, or -1 with the core's error thrown.
+// Adds an owned `item` (or NULL, a JS null for the FFI to report) to `list`,
+// destroying it through `destroy` when the add fails. 0, or -1 with the
+// core's error thrown.
 static int list_add(napi_env env, kafka_List_t* list, void* item, void (*destroy)(void*, kafka_common_Error_t**)) {
     kafka_common_Error_t* ffi_err = NULL;
     kafka_common_Error_t* err = FFI_ERR(kafka_List_add_err(list, item, &ffi_err));
     if (err == NULL) return 0;
-    if (destroy != NULL) FFI_DISCARD(destroy(item, &ffi_err));
+    if (destroy != NULL && item != NULL) FFI_DISCARD(destroy(item, &ffi_err));
     error_throw_owned(env, err);
     return -1;
 }
 
-// An array of numbers as an owned list of malloc'ed int32_t, or NULL with a
-// JS exception pending.
+// An array of numbers as an owned list of malloc'ed int32_t (a null element
+// a NULL item, for the FFI to report), or NULL with a JS exception pending.
 static kafka_List_t* int_list(napi_env env, napi_value array) {
     int ok = 0;
     uint32_t n = length_of(env, array, &ok);
@@ -378,6 +379,13 @@ static kafka_List_t* int_list(napi_env env, napi_value array) {
     if (list == NULL) return NULL;
     for (uint32_t i = 0; i < n; i++) {
         napi_value v = element(env, array, i);
+        if (v != NULL && is_js_null(env, v)) {
+            if (list_add(env, list, NULL, NULL) < 0) {
+                admin_list_free(env, list, free_item);
+                return NULL;
+            }
+            continue;
+        }
         int32_t* box = (int32_t*)malloc(sizeof(int32_t));
         if (v == NULL || box == NULL || napi_get_value_int32(env, v, box) != napi_ok) {
             free(box);
@@ -414,8 +422,15 @@ static kafka_List_t* string_list(napi_env env, napi_value array, const char* wha
     return list;
 }
 
-// An array of [mostSigBits, leastSigBits] bigints as an owned list of owned
-// Uuids, or NULL with a JS exception pending.
+// string_list, or NULL for `null` with none pending (*is_null set), for the
+// FFI to report.
+static kafka_List_t* string_list_or_null(napi_env env, napi_value array, const char* what, int* is_null) {
+    *is_null = is_js_null(env, array);
+    return *is_null ? NULL : string_list(env, array, what);
+}
+
+// An array of [mostSigBits, leastSigBits] bigints (or nulls, NULL items) as
+// an owned list of owned Uuids, or NULL with a JS exception pending.
 static kafka_List_t* uuid_list(napi_env env, napi_value array) {
     int ok = 0;
     uint32_t n = length_of(env, array, &ok);
@@ -425,6 +440,13 @@ static kafka_List_t* uuid_list(napi_env env, napi_value array) {
     kafka_common_Error_t* ffi_err = NULL;
     for (uint32_t i = 0; i < n; i++) {
         napi_value pair = element(env, array, i);
+        if (pair != NULL && is_js_null(env, pair)) {
+            if (list_add(env, list, NULL, NULL) < 0) {
+                admin_list_free(env, list, uuid_item_destroy);
+                return NULL;
+            }
+            continue;
+        }
         napi_value m = pair == NULL ? NULL : element(env, pair, 0);
         napi_value l = pair == NULL ? NULL : element(env, pair, 1);
         int64_t most = 0, least = 0;
@@ -915,6 +937,7 @@ static kafka_admin_NewTopic_t* new_topic_from_js(napi_env env, napi_value obj) {
 // adminCreateTopics(handle, newTopics, options): each new topic as its fields
 // (new_topic_from_js); the result's futures are `values` (a map), and the
 // per-topic `config`, `topic_id`, `num_partitions` and `replication_factor`.
+// A null list, or a null topic, goes to the FFI as NULL.
 napi_value js_admin_create_topics(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -922,14 +945,16 @@ napi_value js_admin_create_topics(napi_env env, napi_callback_info info) {
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
-    kafka_List_t* topics = list_new(env);
-    if (topics == NULL) return NULL;
+    int null_list = is_js_null(env, argv[1]);
+    uint32_t n = null_list ? 0 : length_of(env, argv[1], &ok);
+    if (!null_list && !ok) return NULL;
+    kafka_List_t* topics = null_list ? NULL : list_new(env);
+    if (topics == NULL && !null_list) return NULL;
     for (uint32_t i = 0; i < n; i++) {
         napi_value t = element(env, argv[1], i);
-        kafka_admin_NewTopic_t* topic = t == NULL ? NULL : new_topic_from_js(env, t);
-        if (topic == NULL || list_add(env, topics, topic, new_topic_item_destroy) < 0) {
+        int null_item = t != NULL && is_js_null(env, t);
+        kafka_admin_NewTopic_t* topic = t == NULL || null_item ? NULL : new_topic_from_js(env, t);
+        if ((topic == NULL && !null_item) || list_add(env, topics, topic, new_topic_item_destroy) < 0) {
             admin_list_free(env, topics, new_topic_item_destroy);
             return NULL;
         }
@@ -971,7 +996,8 @@ static const AdminResultDesc ADMIN_RESULT_DESC = {
 // adminDeleteTopics(handle, form, items, options): Java's
 // deleteTopics(Collection<String>) for form 0 (`_with_string_slice`), a
 // TopicNameCollection for 1 and a TopicIdCollection for 2
-// (`_with_topic_collection`), the ids as [mostSigBits, leastSigBits].
+// (`_with_topic_collection`), the ids as [mostSigBits, leastSigBits]. Null
+// names (form 0) go to the FFI as NULL.
 napi_value js_admin_delete_topics(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -982,9 +1008,10 @@ napi_value js_admin_delete_topics(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_value_int32(env, argv[1], &form), NULL);
     kafka_List_t* names = NULL;
     kafka_common_TopicCollection_t* topics = NULL;
-    if (form == 0) names = string_list(env, argv[2], "topics must be an iterable of strings");
-    else topics = topic_collection(env, form, argv[2]);
-    if (names == NULL && topics == NULL) return NULL;
+    int null_names = form == 0 && is_js_null(env, argv[2]);
+    if (form == 0 && !null_names) names = string_list(env, argv[2], "topics must be an iterable of strings");
+    else if (form != 0) topics = topic_collection(env, form, argv[2]);
+    if (names == NULL && topics == NULL && !null_names) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[3]);
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
@@ -1025,7 +1052,9 @@ static const AdminResultDesc ADMIN_RESULT_DESC = {
 };
 
 // adminDescribeTopics(handle, form, items, options): as adminDeleteTopics's
-// forms, over `_with_topic_names` (0) and `_with_topics` (1, 2).
+// forms, over `_with_topic_names` (0) and `_with_topics` (1, 2, and 3 for a
+// null TopicCollection); null names and a null collection go to the FFI as
+// NULL.
 napi_value js_admin_describe_topics(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -1036,9 +1065,10 @@ napi_value js_admin_describe_topics(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_value_int32(env, argv[1], &form), NULL);
     kafka_List_t* names = NULL;
     kafka_common_TopicCollection_t* topics = NULL;
-    if (form == 0) names = string_list(env, argv[2], "topicNames must be an iterable of strings");
-    else topics = topic_collection(env, form, argv[2]);
-    if (names == NULL && topics == NULL) return NULL;
+    int null_given = form == 3 || (form == 0 && is_js_null(env, argv[2]));
+    if (form == 0 && !null_given) names = string_list(env, argv[2], "topicNames must be an iterable of strings");
+    else if (form == 1 || form == 2) topics = topic_collection(env, form, argv[2]);
+    if (names == NULL && topics == NULL && !null_given) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[3]);
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
@@ -1124,7 +1154,7 @@ static kafka_admin_NewPartitions_t* new_partitions_from_js(napi_env env, napi_va
 
 // adminCreatePartitions(handle, newPartitions, options): newPartitions an
 // array of [topic, { totalCount, assignments }]; the result's futures are
-// `values` (a map).
+// `values` (a map). A null map, or a null value, goes to the FFI as NULL.
 napi_value js_admin_create_partitions(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -1132,11 +1162,13 @@ napi_value js_admin_create_partitions(napi_env env, napi_callback_info info) {
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
+    int null_map = is_js_null(env, argv[1]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[1], &ok);
+    if (!null_map && !ok) return NULL;
+    ok = 1;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value pair = element(env, argv[1], i);
         napi_value k = pair == NULL ? NULL : element(env, pair, 0);
@@ -1146,8 +1178,9 @@ napi_value js_admin_create_partitions(napi_env env, napi_callback_info info) {
             ok = 0;
             break;
         }
-        kafka_admin_NewPartitions_t* p = v == NULL ? NULL : new_partitions_from_js(env, v);
-        if (p == NULL) {
+        int null_value = v != NULL && is_js_null(env, v);
+        kafka_admin_NewPartitions_t* p = v == NULL || null_value ? NULL : new_partitions_from_js(env, v);
+        if (p == NULL && !null_value) {
             free(topic);
             ok = 0;
             break;
@@ -1155,7 +1188,7 @@ napi_value js_admin_create_partitions(napi_env env, napi_callback_info info) {
         err = FFI_ERR(kafka_Map_put_err(map, topic, p, &ffi_err));
         if (err != NULL) {
             free(topic);
-            FFI_DISCARD(kafka_admin_NewPartitions_destroy_err(p, &ffi_err));
+            if (p != NULL) FFI_DISCARD(kafka_admin_NewPartitions_destroy_err(p, &ffi_err));
         }
     }
     void* o = err == NULL && ok ? admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]) : NULL;
@@ -1174,7 +1207,7 @@ napi_value js_admin_create_partitions(napi_env env, napi_callback_info info) {
             if (e2 == NULL) e2 = FFI_SET(p, kafka_Map_value_err(map, i, &ffi_err));
             if (e2 == NULL) {
                 free(key);
-                e2 = FFI_ERR(new_partitions_destroy(p, &ffi_err));
+                if (p != NULL) e2 = FFI_ERR(new_partitions_destroy(p, &ffi_err));
             }
         }
         error_warn(env, 1, e2);
@@ -1209,7 +1242,8 @@ static const AdminResultDesc ADMIN_RESULT_DESC = {
 
 // adminDeleteRecords(handle, recordsToDelete, options): an array of
 // [[topic, partition], beforeOffset]; the result's futures are
-// `low_watermarks` (a map keyed by [topic, partition]).
+// `low_watermarks` (a map keyed by [topic, partition]). A null map, key or
+// offset (a null RecordsToDelete) goes to the FFI as NULL.
 napi_value js_admin_delete_records(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -1217,23 +1251,28 @@ napi_value js_admin_delete_records(napi_env env, napi_callback_info info) {
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
+    int null_map = is_js_null(env, argv[1]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[1], &ok);
+    if (!null_map && !ok) return NULL;
+    ok = 1;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value pair = element(env, argv[1], i);
         napi_value key = pair == NULL ? NULL : element(env, pair, 0);
         napi_value offset_value = pair == NULL ? NULL : element(env, pair, 1);
-        napi_value t = key == NULL ? NULL : element(env, key, 0);
-        napi_value p = key == NULL ? NULL : element(env, key, 1);
+        int null_key = key != NULL && is_js_null(env, key);
+        int null_value = offset_value != NULL && is_js_null(env, offset_value);
+        napi_value t = key == NULL || null_key ? NULL : element(env, key, 0);
+        napi_value p = key == NULL || null_key ? NULL : element(env, key, 1);
         int32_t partition = 0;
         int64_t offset = 0;
         bool lossless = false;
         char* topic = t == NULL ? NULL : string_or_null(env, t, "a topic must be a string", &ok);
-        if (t == NULL || !ok || p == NULL || napi_get_value_int32(env, p, &partition) != napi_ok || offset_value == NULL
-            || napi_get_value_bigint_int64(env, offset_value, &offset, &lossless) != napi_ok) {
+        if (key == NULL || (!null_key && (t == NULL || !ok || p == NULL || napi_get_value_int32(env, p, &partition) != napi_ok))
+            || offset_value == NULL
+            || (!null_value && napi_get_value_bigint_int64(env, offset_value, &offset, &lossless) != napi_ok)) {
             free(topic);
             if (ok) napi_throw_type_error(env, NULL, "a record deletion's [[topic, partition], offset]");
             ok = 0;
@@ -1241,9 +1280,9 @@ napi_value js_admin_delete_records(napi_env env, napi_callback_info info) {
         }
         kafka_common_TopicPartition_t* tp = NULL;
         kafka_admin_RecordsToDelete_t* rd = NULL;
-        err = FFI_SET(tp, kafka_common_TopicPartition_new_err(topic, partition, &ffi_err));
+        if (!null_key) err = FFI_SET(tp, kafka_common_TopicPartition_new_err(topic, partition, &ffi_err));
         free(topic);
-        if (err == NULL) err = FFI_SET(rd, kafka_admin_RecordsToDelete_with_offset_err(offset, &ffi_err));
+        if (err == NULL && !null_value) err = FFI_SET(rd, kafka_admin_RecordsToDelete_with_offset_err(offset, &ffi_err));
         if (err == NULL) err = FFI_ERR(kafka_Map_put_err(map, tp, rd, &ffi_err));
         if (err != NULL) {
             if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
@@ -1263,8 +1302,8 @@ napi_value js_admin_delete_records(napi_env env, napi_callback_info info) {
             void* v = NULL;
             e2 = FFI_SET(k, kafka_Map_key_err(map, i, &ffi_err));
             if (e2 == NULL) e2 = FFI_SET(v, kafka_Map_value_err(map, i, &ffi_err));
-            if (e2 == NULL) e2 = FFI_ERR(kafka_common_TopicPartition_destroy_err((kafka_common_TopicPartition_t*)k, &ffi_err));
-            if (e2 == NULL) e2 = FFI_ERR(kafka_admin_RecordsToDelete_destroy_err((kafka_admin_RecordsToDelete_t*)v, &ffi_err));
+            if (e2 == NULL && k != NULL) e2 = FFI_ERR(kafka_common_TopicPartition_destroy_err((kafka_common_TopicPartition_t*)k, &ffi_err));
+            if (e2 == NULL && v != NULL) e2 = FFI_ERR(kafka_admin_RecordsToDelete_destroy_err((kafka_admin_RecordsToDelete_t*)v, &ffi_err));
         }
         error_warn(env, 1, e2);
         error_warn(env, 1, FFI_ERR(kafka_Map_destroy_err(map, &ffi_err)));
@@ -1299,19 +1338,23 @@ napi_value js_mock_admin_add_topic(napi_env env, napi_callback_info info) {
     }
     char* name = string_or_null(env, argv[2], "name must be a string", &ok);
     if (!ok) return NULL;
-    uint32_t n = length_of(env, argv[3], &ok);
-    kafka_List_t* partitions = ok ? list_new(env) : NULL;
+    // A null list, or a null partition, goes to the FFI as NULL.
+    int null_partitions = is_js_null(env, argv[3]);
+    uint32_t n = null_partitions ? 0 : length_of(env, argv[3], &ok);
+    kafka_List_t* partitions = ok && !null_partitions ? list_new(env) : NULL;
     for (uint32_t i = 0; partitions != NULL && i < n; i++) {
         napi_value p = element(env, argv[3], i);
-        kafka_common_TopicPartitionInfo_t* tpi = p == NULL ? NULL : topic_partition_info_from_js(env, p);
-        if (tpi == NULL || list_add(env, partitions, tpi, tpi_item_destroy) < 0) {
+        int null_item = p != NULL && is_js_null(env, p);
+        kafka_common_TopicPartitionInfo_t* tpi = p == NULL || null_item ? NULL : topic_partition_info_from_js(env, p);
+        if ((tpi == NULL && !null_item) || list_add(env, partitions, tpi, tpi_item_destroy) < 0) {
             admin_list_free(env, partitions, tpi_item_destroy);
             partitions = NULL;
+            ok = 0;
         }
     }
     int is_null = 0;
-    kafka_Map_t* configs = partitions == NULL ? NULL : string_map(env, argv[4], &is_null);
-    if (partitions == NULL || (configs == NULL && !is_null)) {
+    kafka_Map_t* configs = !ok ? NULL : string_map(env, argv[4], &is_null);
+    if (!ok || (configs == NULL && !is_null)) {
         free(name);
         admin_list_free(env, partitions, tpi_item_destroy);
         return NULL;
@@ -1476,8 +1519,9 @@ static kafka_common_TopicPartitionReplica_t* tpr_from_js(napi_env env, napi_valu
     return replica;
 }
 
-// An array of `from_js` items as an owned list of owned handles, each freed
-// through `destroy` on failure, or NULL with a JS exception pending.
+// An array of `from_js` items as an owned list of owned handles (a null
+// element a NULL item, for the FFI to report), each freed through `destroy`
+// on failure, or NULL with a JS exception pending.
 static kafka_List_t* handle_list(napi_env env, napi_value array, void* (*from_js)(napi_env, napi_value),
                                  void (*destroy)(void*, kafka_common_Error_t**)) {
     int ok = 0;
@@ -1487,13 +1531,21 @@ static kafka_List_t* handle_list(napi_env env, napi_value array, void* (*from_js
     if (list == NULL) return NULL;
     for (uint32_t i = 0; i < n; i++) {
         napi_value v = element(env, array, i);
-        void* item = v == NULL ? NULL : from_js(env, v);
-        if (item == NULL || list_add(env, list, item, destroy) < 0) {
+        int null_item = v != NULL && is_js_null(env, v);
+        void* item = v == NULL || null_item ? NULL : from_js(env, v);
+        if ((item == NULL && !null_item) || list_add(env, list, item, destroy) < 0) {
             admin_list_free(env, list, destroy);
             return NULL;
         }
     }
     return list;
+}
+
+// handle_list, or NULL for `null` with none pending (*is_null set).
+static kafka_List_t* handle_list_or_null(napi_env env, napi_value array, void* (*from_js)(napi_env, napi_value),
+                                         void (*destroy)(void*, kafka_common_Error_t**), int* is_null) {
+    *is_null = is_js_null(env, array);
+    return *is_null ? NULL : handle_list(env, array, from_js, destroy);
 }
 
 static void* config_resource_from_js_item(napi_env env, napi_value v) {
@@ -1691,8 +1743,9 @@ napi_value js_admin_describe_configs(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* resources = handle_list(env, argv[1], config_resource_from_js_item, config_resource_item_destroy);
-    if (resources == NULL) return NULL;
+    int is_null = 0;
+    kafka_List_t* resources = handle_list_or_null(env, argv[1], config_resource_from_js_item, config_resource_item_destroy, &is_null);
+    if (resources == NULL && !is_null) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, resources, config_resource_item_destroy);
@@ -1774,7 +1827,8 @@ static void* alter_config_op_from_js_item(napi_env env, napi_value v) {
 
 // adminIncrementalAlterConfigs(handle, configs, options): configs an array of
 // [[typeId, name], [[opId, name, value]]]; the result's futures are `values`
-// (a map keyed by [typeOrdinal, name]).
+// (a map keyed by [typeOrdinal, name]). A null map, key, operations list or
+// operation goes to the FFI as NULL.
 napi_value js_admin_incremental_alter_configs(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -1782,26 +1836,32 @@ napi_value js_admin_incremental_alter_configs(napi_env env, napi_callback_info i
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
+    int null_map = is_js_null(env, argv[1]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[1], &ok);
+    if (!null_map && !ok) return NULL;
+    ok = 1;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value pair = element(env, argv[1], i);
         napi_value k = pair == NULL ? NULL : element(env, pair, 0);
         napi_value v = k == NULL ? NULL : element(env, pair, 1);
-        kafka_common_config_ConfigResource_t* resource = v == NULL ? NULL : config_resource_from_js(env, k);
-        kafka_List_t* ops = resource == NULL ? NULL : handle_list(env, v, alter_config_op_from_js_item, alter_config_op_item_destroy);
-        if (ops == NULL) {
+        int null_key = k != NULL && is_js_null(env, k);
+        int null_ops = 0;
+        kafka_common_config_ConfigResource_t* resource = v == NULL || null_key ? NULL : config_resource_from_js(env, k);
+        kafka_List_t* ops = v == NULL || (resource == NULL && !null_key)
+                                ? NULL
+                                : handle_list_or_null(env, v, alter_config_op_from_js_item, alter_config_op_item_destroy, &null_ops);
+        if (v == NULL || (resource == NULL && !null_key) || (ops == NULL && !null_ops)) {
             if (resource != NULL) FFI_DISCARD(kafka_common_config_ConfigResource_destroy_err(resource, &ffi_err));
             ok = 0;
             break;
         }
         err = FFI_ERR(kafka_Map_put_err(map, resource, ops, &ffi_err));
         if (err != NULL) {
-            FFI_DISCARD(kafka_common_config_ConfigResource_destroy_err(resource, &ffi_err));
-            FFI_DISCARD(alter_config_op_list_destroy(ops, &ffi_err));
+            if (resource != NULL) FFI_DISCARD(kafka_common_config_ConfigResource_destroy_err(resource, &ffi_err));
+            if (ops != NULL) FFI_DISCARD(alter_config_op_list_destroy(ops, &ffi_err));
         }
     }
     void* o = err == NULL && ok ? admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]) : NULL;
@@ -1839,7 +1899,8 @@ static const AdminResultDesc ADMIN_RESULT_DESC = {
 
 // adminListConfigResources(handle, typeIds, options): the types as Java's
 // byte ids (an empty array lists every type); the result's one future is
-// `all`, the resources as [typeOrdinal, name].
+// `all`, the resources as [typeOrdinal, name]. A null array, or a null id,
+// goes to the FFI as NULL.
 napi_value js_admin_list_config_resources(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -1847,14 +1908,22 @@ napi_value js_admin_list_config_resources(napi_env env, napi_callback_info info)
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
-    kafka_List_t* types = list_new(env);
-    if (types == NULL) return NULL;
+    int null_types = is_js_null(env, argv[1]);
+    uint32_t n = null_types ? 0 : length_of(env, argv[1], &ok);
+    if (!null_types && !ok) return NULL;
+    kafka_List_t* types = null_types ? NULL : list_new(env);
+    if (types == NULL && !null_types) return NULL;
     kafka_common_Error_t* ffi_err = NULL;
     // The types are borrowed singletons: the list is freed without them.
     for (uint32_t i = 0; i < n; i++) {
         napi_value v = element(env, argv[1], i);
+        if (v != NULL && is_js_null(env, v)) {
+            if (list_add(env, types, NULL, NULL) < 0) {
+                admin_list_free(env, types, NULL);
+                return NULL;
+            }
+            continue;
+        }
         int32_t id = int32_of(env, v, "a resource type's id", &ok);
         const kafka_common_config_ConfigResource_Type_t* type = NULL;
         kafka_common_Error_t* err = ok ? FFI_SET(type, kafka_common_config_ConfigResource_Type_for_id_err((int8_t)id, &ffi_err)) : NULL;
@@ -1904,8 +1973,10 @@ napi_value js_admin_describe_log_dirs(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* brokers = int_list(env, argv[1]);
-    if (brokers == NULL) return NULL;
+    // A null list goes to the FFI as NULL.
+    int null_brokers = is_js_null(env, argv[1]);
+    kafka_List_t* brokers = null_brokers ? NULL : int_list(env, argv[1]);
+    if (brokers == NULL && !null_brokers) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, brokers, free_item);
@@ -1941,7 +2012,7 @@ static const AdminResultDesc ADMIN_RESULT_DESC = {
 // adminAlterReplicaLogDirs(handle, replicaAssignment, options): an array of
 // [[topic, partition, brokerId], logDir], the log dir null for Java's null;
 // the result's futures are `values` (a map keyed by [topic, partition,
-// brokerId]).
+// brokerId]). A null map, or a null replica, goes to the FFI as NULL.
 napi_value js_admin_alter_replica_log_dirs(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -1949,28 +2020,31 @@ napi_value js_admin_alter_replica_log_dirs(napi_env env, napi_callback_info info
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
+    int null_map = is_js_null(env, argv[1]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[1], &ok);
+    if (!null_map && !ok) return NULL;
+    ok = 1;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value pair = element(env, argv[1], i);
         napi_value k = pair == NULL ? NULL : element(env, pair, 0);
         napi_value v = k == NULL ? NULL : element(env, pair, 1);
-        kafka_common_TopicPartitionReplica_t* replica = v == NULL ? NULL : tpr_from_js(env, k);
-        if (replica == NULL) {
+        int null_key = k != NULL && is_js_null(env, k);
+        kafka_common_TopicPartitionReplica_t* replica = v == NULL || null_key ? NULL : tpr_from_js(env, k);
+        if (v == NULL || (replica == NULL && !null_key)) {
             ok = 0;
             break;
         }
         char* dir = string_or_null(env, v, "a log directory must be a string or null", &ok);
         if (!ok) {
-            FFI_DISCARD(kafka_common_TopicPartitionReplica_destroy_err(replica, &ffi_err));
+            if (replica != NULL) FFI_DISCARD(kafka_common_TopicPartitionReplica_destroy_err(replica, &ffi_err));
             break;
         }
         err = FFI_ERR(kafka_Map_put_err(map, replica, dir, &ffi_err));
         if (err != NULL) {
-            FFI_DISCARD(kafka_common_TopicPartitionReplica_destroy_err(replica, &ffi_err));
+            if (replica != NULL) FFI_DISCARD(kafka_common_TopicPartitionReplica_destroy_err(replica, &ffi_err));
             free(dir);
         }
     }
@@ -2016,8 +2090,9 @@ napi_value js_admin_describe_replica_log_dirs(napi_env env, napi_callback_info i
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* replicas = handle_list(env, argv[1], tpr_from_js_item, tpr_item_destroy);
-    if (replicas == NULL) return NULL;
+    int is_null = 0;
+    kafka_List_t* replicas = handle_list_or_null(env, argv[1], tpr_from_js_item, tpr_item_destroy, &is_null);
+    if (replicas == NULL && !is_null) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, replicas, tpr_item_destroy);
@@ -2178,12 +2253,16 @@ napi_value js_admin_elect_leaders(napi_env env, napi_callback_info info) {
     Admin* a = argc == 4 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 1;
-    int32_t ordinal = int32_of(env, argv[1], "an election type's ordinal", &ok);
-    if (!ok) return NULL;
     kafka_common_Error_t* ffi_err = NULL;
     const kafka_common_ElectionType_t* type = NULL;
-    kafka_common_Error_t* err = ordinal == 1 ? FFI_SET(type, kafka_common_ElectionType_unclean_err(&ffi_err))
-                                             : FFI_SET(type, kafka_common_ElectionType_preferred_err(&ffi_err));
+    kafka_common_Error_t* err = NULL;
+    // A null type is NULL, for the FFI to report.
+    if (!is_js_null(env, argv[1])) {
+        int32_t ordinal = int32_of(env, argv[1], "an election type's ordinal", &ok);
+        if (!ok) return NULL;
+        err = ordinal == 1 ? FFI_SET(type, kafka_common_ElectionType_unclean_err(&ffi_err))
+                           : FFI_SET(type, kafka_common_ElectionType_preferred_err(&ffi_err));
+    }
     if (err != NULL) {
         error_throw_owned(env, err);
         return NULL;
@@ -2229,7 +2308,7 @@ static void new_reassignment_destroy(void* item, kafka_common_Error_t** out_err)
 // adminAlterPartitionReassignments(handle, reassignments, options): an array
 // of [[topic, partition], targetReplicas or null], null cancelling (Java's
 // empty Optional); the result's futures are `values` (a map keyed by [topic,
-// partition]).
+// partition]). A null map, or a null key, goes to the FFI as NULL.
 napi_value js_admin_alter_partition_reassignments(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -2237,24 +2316,27 @@ napi_value js_admin_alter_partition_reassignments(napi_env env, napi_callback_in
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
+    int null_map = is_js_null(env, argv[1]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[1], &ok);
+    if (!null_map && !ok) return NULL;
+    ok = 1;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value pair = element(env, argv[1], i);
         napi_value k = pair == NULL ? NULL : element(env, pair, 0);
         napi_value v = k == NULL ? NULL : element(env, pair, 1);
-        kafka_common_TopicPartition_t* tp = v == NULL ? NULL : tp_from_js(env, k);
-        if (tp == NULL) {
+        int null_key = k != NULL && is_js_null(env, k);
+        kafka_common_TopicPartition_t* tp = v == NULL || null_key ? NULL : tp_from_js(env, k);
+        if (v == NULL || (tp == NULL && !null_key)) {
             ok = 0;
             break;
         }
         napi_valuetype type;
         kafka_admin_NewPartitionReassignment_t* target = NULL;
         if (napi_typeof(env, v, &type) != napi_ok) {
-            FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
+            if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
             js_throw_last_napi_error(env, "napi_typeof");
             ok = 0;
             break;
@@ -2262,20 +2344,20 @@ napi_value js_admin_alter_partition_reassignments(napi_env env, napi_callback_in
         if (type != napi_null) {
             kafka_List_t* replicas = int_list(env, v);
             if (replicas == NULL) {
-                FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
+                if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
                 ok = 0;
                 break;
             }
             err = FFI_SET(target, kafka_admin_NewPartitionReassignment_new(replicas, &ffi_err));
             admin_list_free(env, replicas, free_item);
             if (err != NULL) {
-                FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
+                if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
                 break;
             }
         }
         err = FFI_ERR(kafka_Map_put_err(map, tp, target, &ffi_err));
         if (err != NULL) {
-            FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
+            if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
             if (target != NULL) FFI_DISCARD(kafka_admin_NewPartitionReassignment_destroy_err(target, &ffi_err));
         }
     }
@@ -2312,20 +2394,26 @@ static const AdminResultDesc ADMIN_RESULT_DESC = {
     {ADMIN_ACC_ONE(reassignments, kafka_admin_ListPartitionReassignmentsResult_reassignments_err, conv_reassignments), ADMIN_ACC_END},
 };
 
-// adminListPartitionReassignments(handle, partitions, options): the
+// adminListPartitionReassignments(handle, partitions, nullSet, options): the
 // partitions as [topic, partition] pairs (`_with_partitions_options`), or
-// null for every partition (`_with_options`, Java's empty Optional); the
-// result's one future is `reassignments`.
+// null for every partition (`_with_options`, Java's empty Optional); with
+// nullSet, Java's (Set) form given null, a NULL set to `_with_partitions`,
+// which reports it. The result's one future is `reassignments`.
 napi_value js_admin_list_partition_reassignments(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3];
+    size_t argc = 4;
+    napi_value argv[4];
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
-    Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
+    Admin* a = argc == 4 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
+    bool null_set = false;
+    if (napi_get_value_bool(env, argv[2], &null_set) != napi_ok) {
+        napi_throw_type_error(env, NULL, "nullSet must be a boolean");
+        return NULL;
+    }
     int is_null = 0;
     kafka_List_t* partitions = tp_list_or_null(env, argv[1], &is_null);
     if (partitions == NULL && !is_null) return NULL;
-    void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
+    void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[3]);
     if (o == NULL) {
         admin_list_free(env, partitions, tp_item_destroy);
         return NULL;
@@ -2334,7 +2422,8 @@ napi_value js_admin_list_partition_reassignments(napi_env env, napi_callback_inf
     ADMIN_RESULT_T* r = NULL;
     ADMIN_OPTIONS_T* opts = (ADMIN_OPTIONS_T*)admin_opts(o);
     kafka_common_Error_t* err =
-        partitions == NULL
+        null_set ? FFI_SET(r, kafka_admin_Admin_list_partition_reassignments_with_partitions_err(a->view, NULL, &ffi_err))
+        : partitions == NULL
             ? FFI_SET(r, kafka_admin_Admin_list_partition_reassignments_with_options_err(a->view, opts, &ffi_err))
             : FFI_SET(r, kafka_admin_Admin_list_partition_reassignments_with_partitions_options_err(a->view, partitions, opts, &ffi_err));
     admin_list_free(env, partitions, tp_item_destroy);
@@ -2415,7 +2504,8 @@ static void offset_spec_destroy(void* item, kafka_common_Error_t** out_err) {
 // adminListOffsets(handle, topicPartitionOffsets, readCommitted, options): an
 // array of [[topic, partition], spec, timestamp] (offset_spec_of), the
 // options built from Java's READ_COMMITTED constructor when readCommitted;
-// the result's futures are each partition's `partition_result`.
+// the result's futures are each partition's `partition_result`. A null map,
+// or a null key, goes to the FFI as NULL.
 napi_value js_admin_list_offsets(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -2428,11 +2518,13 @@ napi_value js_admin_list_offsets(napi_env env, napi_callback_info info) {
         return NULL;
     }
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
+    int null_map = is_js_null(env, argv[1]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[1], &ok);
+    if (!null_map && !ok) return NULL;
+    ok = 1;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value row = element(env, argv[1], i);
         napi_value k = row == NULL ? NULL : element(env, row, 0);
@@ -2446,8 +2538,9 @@ napi_value js_admin_list_offsets(napi_env env, napi_callback_info info) {
             ok = 0;
             break;
         }
-        kafka_common_TopicPartition_t* tp = tp_from_js(env, k);
-        if (tp == NULL) {
+        int null_key = is_js_null(env, k);
+        kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, k);
+        if (tp == NULL && !null_key) {
             ok = 0;
             break;
         }
@@ -2455,7 +2548,7 @@ napi_value js_admin_list_offsets(napi_env env, napi_callback_info info) {
         err = FFI_SET(value, offset_spec_of(spec, timestamp, &ffi_err));
         if (err == NULL) err = FFI_ERR(kafka_Map_put_err(map, tp, (void*)value, &ffi_err));
         if (err != NULL) {
-            FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
+            if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
             if (value != NULL) FFI_DISCARD(kafka_admin_OffsetSpec_destroy_err((kafka_admin_OffsetSpec_t*)value, &ffi_err));
         }
     }
@@ -2479,8 +2572,12 @@ napi_value js_admin_list_offsets(napi_env env, napi_callback_info info) {
 // ---- the mock's offsets -------------------------------------------------------------------
 
 // An array of [[topic, partition], offset] as an owned map of owned
-// TopicPartitions to malloc'ed int64_t, or NULL with a JS exception pending.
-static kafka_Map_t* offsets_map_from_js(napi_env env, napi_value rows) {
+// TopicPartitions (a null key a NULL one, for the FFI to report) to
+// malloc'ed int64_t, or NULL with a JS exception pending; `null` is NULL with
+// none (*is_null set).
+static kafka_Map_t* offsets_map_from_js(napi_env env, napi_value rows, int* is_null) {
+    *is_null = is_js_null(env, rows);
+    if (*is_null) return NULL;
     int ok = 0;
     uint32_t n = length_of(env, rows, &ok);
     if (!ok) return NULL;
@@ -2499,15 +2596,16 @@ static kafka_Map_t* offsets_map_from_js(napi_env env, napi_value rows) {
             ok = 0;
             break;
         }
-        kafka_common_TopicPartition_t* tp = tp_from_js(env, k);
-        if (tp == NULL) {
+        int null_key = is_js_null(env, k);
+        kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, k);
+        if (tp == NULL && !null_key) {
             free(offset);
             ok = 0;
             break;
         }
         err = FFI_ERR(kafka_Map_put_err(map, tp, offset, &ffi_err));
         if (err != NULL) {
-            FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
+            if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
             free(offset);
         }
     }
@@ -2533,8 +2631,9 @@ napi_value js_mock_admin_update_offsets(napi_env env, napi_callback_info info) {
         napi_throw_type_error(env, NULL, "end must be a boolean");
         return NULL;
     }
-    kafka_Map_t* map = offsets_map_from_js(env, argv[2]);
-    if (map == NULL) return NULL;
+    int null_map = 0;
+    kafka_Map_t* map = offsets_map_from_js(env, argv[2], &null_map);
+    if (map == NULL && !null_map) return NULL;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_common_Error_t* err = end ? FFI_ERR(kafka_admin_MockAdminClient_update_end_offsets_err(a->mock, map, &ffi_err))
                                     : FFI_ERR(kafka_admin_MockAdminClient_update_beginning_offsets_err(a->mock, map, &ffi_err));
@@ -2583,6 +2682,14 @@ static kafka_List_t* singleton_list(napi_env env, napi_value array, const void* 
     kafka_common_Error_t* ffi_err = NULL;
     for (uint32_t i = 0; i < n; i++) {
         napi_value v = element(env, array, i);
+        // A null element is a NULL item, for the FFI to report.
+        if (v != NULL && is_js_null(env, v)) {
+            if (list_add(env, list, NULL, NULL) < 0) {
+                admin_list_free(env, list, NULL);
+                return NULL;
+            }
+            continue;
+        }
         int32_t ordinal = int32_of(env, v, "an enum's ordinal", &ok);
         const void* item = NULL;
         kafka_common_Error_t* err = ok ? FFI_SET(item, of(ordinal, &ffi_err)) : NULL;
@@ -2912,8 +3019,9 @@ napi_value js_admin_describe_consumer_groups(napi_env env, napi_callback_info in
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* ids = string_list(env, argv[1], "groupIds must be an iterable of strings");
-    if (ids == NULL) return NULL;
+    int null_ids = 0;
+    kafka_List_t* ids = string_list_or_null(env, argv[1], "groupIds must be an iterable of strings", &null_ids);
+    if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, ids, free_item);
@@ -2957,8 +3065,9 @@ napi_value js_admin_describe_classic_groups(napi_env env, napi_callback_info inf
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* ids = string_list(env, argv[1], "groupIds must be an iterable of strings");
-    if (ids == NULL) return NULL;
+    int null_ids = 0;
+    kafka_List_t* ids = string_list_or_null(env, argv[1], "groupIds must be an iterable of strings", &null_ids);
+    if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, ids, free_item);
@@ -2998,9 +3107,10 @@ static void spec_destroy(void* item, kafka_common_Error_t** out_err) {
     kafka_admin_ListConsumerGroupOffsetsSpec_destroy_err((kafka_admin_ListConsumerGroupOffsetsSpec_t*)item, out_err);
 }
 
-// An array of [groupId, [topic, partition] pairs or null] as an owned map of
+// An array of [groupId, [topic, partition] pairs or null, specNull] as an owned map of
 // malloc'ed group ids to owned specs (null partitions: every partition of the
-// group), or NULL with a JS exception pending.
+// group; a null id a NULL key, for the FFI to report), or NULL with a JS
+// exception pending.
 static kafka_Map_t* group_specs_from_js(napi_env env, napi_value rows) {
     int ok = 0;
     uint32_t n = length_of(env, rows, &ok);
@@ -3012,10 +3122,25 @@ static kafka_Map_t* group_specs_from_js(napi_env env, napi_value rows) {
         napi_value row = element(env, rows, i);
         napi_value g = row == NULL ? NULL : element(env, row, 0);
         napi_value p = g == NULL ? NULL : element(env, row, 1);
-        char* group = p == NULL ? NULL : js_string_dup(env, g, "a group id must be a string");
-        if (group == NULL) {
+        char* group = p == NULL ? NULL : string_or_null(env, g, "a group id must be a string", &ok);
+        if (p == NULL || !ok) {
             ok = 0;
             break;
+        }
+        // The row's third element: whether the spec itself is null, a NULL
+        // value for the FFI to report.
+        napi_value n = element(env, row, 2);
+        bool null_spec = false;
+        if (n == NULL || napi_get_value_bool(env, n, &null_spec) != napi_ok) {
+            free(group);
+            if (n != NULL) napi_throw_type_error(env, NULL, "a spec row's null flag must be a boolean");
+            ok = 0;
+            break;
+        }
+        if (null_spec) {
+            err = FFI_ERR(kafka_Map_put_err(map, group, NULL, &ffi_err));
+            if (err != NULL) free(group);
+            continue;
         }
         int is_null = 0;
         kafka_List_t* partitions = tp_list_or_null(env, p, &is_null);
@@ -3044,10 +3169,12 @@ static kafka_Map_t* group_specs_from_js(napi_env env, napi_value rows) {
 }
 
 // adminListConsumerGroupOffsets(handle, groupId, groupSpecs, options): Java's
-// (groupId, options) form when groupId is a string (`_with_group_id_options`),
-// else its (groupSpecs, options) form, the specs an array of [groupId,
-// partitions or null] (`_with_group_specs_options`); each requested group's
-// future is `partitions_to_offset_and_metadata_with_group_id`.
+// (groupId, options) form when groupSpecs is undefined
+// (`_with_group_id_options`), else its (groupSpecs, options) form, the specs
+// an array of [groupId, partitions or null] (`_with_group_specs_options`);
+// each requested group's future is
+// `partitions_to_offset_and_metadata_with_group_id`. A null group id or specs
+// map goes to the FFI as NULL.
 napi_value js_admin_list_consumer_group_offsets(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -3055,13 +3182,15 @@ napi_value js_admin_list_consumer_group_offsets(napi_env env, napi_callback_info
     Admin* a = argc == 4 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     napi_valuetype type;
-    NAPI_CHECK(env, napi_typeof(env, argv[1], &type), NULL);
+    NAPI_CHECK(env, napi_typeof(env, argv[2], &type), NULL);
+    int by_id = type == napi_undefined;
     char* group = NULL;
     kafka_Map_t* specs = NULL;
-    if (type == napi_string) {
-        group = js_string_dup(env, argv[1], "groupId must be a string");
-        if (group == NULL) return NULL;
-    } else if ((specs = group_specs_from_js(env, argv[2])) == NULL) {
+    int ok = 1;
+    if (by_id) {
+        group = string_or_null(env, argv[1], "groupId must be a string", &ok);
+        if (!ok) return NULL;
+    } else if (type != napi_null && (specs = group_specs_from_js(env, argv[2])) == NULL) {
         return NULL;
     }
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[3]);
@@ -3070,7 +3199,7 @@ napi_value js_admin_list_consumer_group_offsets(napi_env env, napi_callback_info
     kafka_common_Error_t* err = NULL;
     if (o != NULL) {
         ADMIN_OPTIONS_T* opts = (ADMIN_OPTIONS_T*)admin_opts(o);
-        err = group != NULL
+        err = by_id
                   ? FFI_SET(r, kafka_admin_Admin_list_consumer_group_offsets_with_group_id_options_err(a->view, group, opts, &ffi_err))
                   : FFI_SET(r, kafka_admin_Admin_list_consumer_group_offsets_with_group_specs_options_err(a->view, specs, opts, &ffi_err));
     }
@@ -3095,14 +3224,16 @@ static const AdminOptionsDesc ADMIN_OPTIONS_DESC = {
     {ADMIN_SETTER(timeoutMs), {NULL, NULL}},
 };
 
-// `partition_result(partition)`, the key a [topic, partition] pair.
+// `partition_result(partition)`, the key a [topic, partition] pair, or null,
+// a NULL partition the accessor reports.
 static kafka_common_KafkaFuture_t* alter_offsets_partition_result(napi_env env, const void* result, napi_value key,
                                                                   kafka_common_Error_t** out_err) {
-    kafka_common_TopicPartition_t* tp = tp_from_js(env, key);
-    if (tp == NULL) return NULL;
+    int null_key = is_js_null(env, key);
+    kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, key);
+    if (tp == NULL && !null_key) return NULL;
     kafka_common_KafkaFuture_t* future = kafka_admin_AlterConsumerGroupOffsetsResult_partition_result_err((const ADMIN_RESULT_T*)result, tp, out_err);
     kafka_common_Error_t* ffi_err = NULL;
-    error_warn(env, 1, FFI_ERR(kafka_common_TopicPartition_destroy_err(tp, &ffi_err)));
+    if (tp != NULL) error_warn(env, 1, FFI_ERR(kafka_common_TopicPartition_destroy_err(tp, &ffi_err)));
     return future;
 }
 
@@ -3118,7 +3249,9 @@ static void offset_and_metadata_destroy(void* item, kafka_common_Error_t** out_e
 
 // adminAlterConsumerGroupOffsets(handle, groupId, offsets, options): the
 // offsets an array of [[topic, partition], offset, leaderEpoch (-1: none),
-// metadata]; the result's futures are `partition_result(partition)` and `all`.
+// metadata], or [[topic, partition], null] for a null value; the result's
+// futures are `partition_result(partition)` and `all`. A null group id, map
+// or key, or a null value, goes to the FFI as NULL.
 napi_value js_admin_alter_consumer_group_offsets(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -3126,44 +3259,47 @@ napi_value js_admin_alter_consumer_group_offsets(napi_env env, napi_callback_inf
     Admin* a = argc == 4 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[2], &ok);
+    int null_map = is_js_null(env, argv[2]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[2], &ok);
+    if (!null_map && !ok) return NULL;
+    char* group = string_or_null(env, argv[1], "groupId must be a string", &ok);
     if (!ok) return NULL;
-    char* group = js_string_dup(env, argv[1], "groupId must be a string");
-    if (group == NULL) return NULL;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value row = element(env, argv[2], i);
         napi_value k = row == NULL ? NULL : element(env, row, 0);
         napi_value off = k == NULL ? NULL : element(env, row, 1);
-        napi_value ep = off == NULL ? NULL : element(env, row, 2);
+        int null_value = off != NULL && is_js_null(env, off);
+        napi_value ep = off == NULL || null_value ? NULL : element(env, row, 2);
         napi_value md = ep == NULL ? NULL : element(env, row, 3);
         int64_t offset = 0;
         bool lossless = false;
-        if (md == NULL || napi_get_value_bigint_int64(env, off, &offset, &lossless) != napi_ok) {
+        if (!null_value && (md == NULL || napi_get_value_bigint_int64(env, off, &offset, &lossless) != napi_ok)) {
             if (md != NULL) napi_throw_type_error(env, NULL, "an offset must be a bigint");
             ok = 0;
             break;
         }
-        int32_t epoch = int32_of(env, ep, "a leader epoch", &ok);
-        char* metadata = ok ? js_string_dup(env, md, "metadata must be a string") : NULL;
-        if (metadata == NULL) {
+        int32_t epoch = null_value ? -1 : int32_of(env, ep, "a leader epoch", &ok);
+        char* metadata = ok && !null_value ? js_string_dup(env, md, "metadata must be a string") : NULL;
+        if (!ok || (metadata == NULL && !null_value)) {
             ok = 0;
             break;
         }
-        kafka_common_TopicPartition_t* tp = tp_from_js(env, k);
-        if (tp == NULL) {
+        int null_key = is_js_null(env, k);
+        kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, k);
+        if (tp == NULL && !null_key) {
             free(metadata);
             ok = 0;
             break;
         }
         kafka_consumer_OffsetAndMetadata_t* value = NULL;
-        err = FFI_SET(value, kafka_consumer_OffsetAndMetadata_with_leader_epoch_metadata(offset, epoch, metadata, &ffi_err));
+        if (!null_value) err = FFI_SET(value, kafka_consumer_OffsetAndMetadata_with_leader_epoch_metadata(offset, epoch, metadata, &ffi_err));
         free(metadata);
         if (err == NULL) err = FFI_ERR(kafka_Map_put_err(map, tp, value, &ffi_err));
         if (err != NULL) {
-            FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
+            if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
             if (value != NULL) FFI_DISCARD(kafka_consumer_OffsetAndMetadata_destroy_err(value, &ffi_err));
         }
     }
@@ -3223,10 +3359,13 @@ napi_value js_admin_delete_consumer_group_offsets(napi_env env, napi_callback_in
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 4 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    char* group = js_string_dup(env, argv[1], "groupId must be a string");
-    if (group == NULL) return NULL;
-    kafka_List_t* partitions = handle_list(env, argv[2], tp_from_js_item, tp_item_destroy);
-    if (partitions == NULL) {
+    // A null group id, set or partition goes to the FFI as NULL.
+    int ok = 1;
+    char* group = string_or_null(env, argv[1], "groupId must be a string", &ok);
+    if (!ok) return NULL;
+    int null_partitions = 0;
+    kafka_List_t* partitions = handle_list_or_null(env, argv[2], tp_from_js_item, tp_item_destroy, &null_partitions);
+    if (partitions == NULL && !null_partitions) {
         free(group);
         return NULL;
     }
@@ -3270,8 +3409,9 @@ napi_value js_admin_delete_consumer_groups(napi_env env, napi_callback_info info
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* ids = string_list(env, argv[1], "groupIds must be an iterable of strings");
-    if (ids == NULL) return NULL;
+    int null_ids = 0;
+    kafka_List_t* ids = string_list_or_null(env, argv[1], "groupIds must be an iterable of strings", &null_ids);
+    if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, ids, free_item);
@@ -3383,8 +3523,10 @@ napi_value js_admin_remove_members_from_consumer_group(napi_env env, napi_callba
     NAPI_CHECK(env, napi_typeof(env, argv[2], &type), NULL);
     kafka_List_t* members = NULL;
     if (type != napi_null && (members = handle_list(env, argv[2], member_from_js_item, member_to_remove_destroy)) == NULL) return NULL;
-    char* group = js_string_dup(env, argv[1], "groupId must be a string");
-    if (group == NULL) {
+    // A null group id, or a null member, goes to the FFI as NULL.
+    int ok = 1;
+    char* group = string_or_null(env, argv[1], "groupId must be a string", &ok);
+    if (!ok) {
         admin_list_free(env, members, member_to_remove_destroy);
         return NULL;
     }
@@ -3420,8 +3562,9 @@ napi_value js_mock_admin_update_consumer_group_offsets(napi_env env, napi_callba
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 2 ? admin_mock_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_Map_t* map = offsets_map_from_js(env, argv[1]);
-    if (map == NULL) return NULL;
+    int null_map = 0;
+    kafka_Map_t* map = offsets_map_from_js(env, argv[1], &null_map);
+    if (map == NULL && !null_map) return NULL;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_common_Error_t* err = FFI_ERR(kafka_admin_MockAdminClient_update_consumer_group_offsets_err(a->mock, map, &ffi_err));
     // The map is copied by the call: its keys and offsets are freed here.
@@ -3701,8 +3844,10 @@ napi_value js_admin_create_acls(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* acls = handle_list(env, argv[1], acl_binding_from_js, acl_binding_destroy);
-    if (acls == NULL) return NULL;
+    // A null list, or a null element, goes to the FFI as NULL.
+    int null_list = 0;
+    kafka_List_t* acls = handle_list_or_null(env, argv[1], acl_binding_from_js, acl_binding_destroy, &null_list);
+    if (acls == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, acls, acl_binding_destroy);
@@ -3743,15 +3888,17 @@ napi_value js_admin_describe_acls(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_common_acl_AclBindingFilter_t* filter = acl_binding_filter_from_js(env, argv[1]);
-    if (filter == NULL) return NULL;
+    // A null filter goes to the FFI as NULL.
+    int null_filter = is_js_null(env, argv[1]);
+    kafka_common_acl_AclBindingFilter_t* filter = null_filter ? NULL : acl_binding_filter_from_js(env, argv[1]);
+    if (filter == NULL && !null_filter) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = NULL;
     if (o != NULL)
         err = FFI_SET(r, kafka_admin_Admin_describe_acls_with_options_err(a->view, filter, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    error_warn(env, 1, FFI_ERR(kafka_common_acl_AclBindingFilter_destroy_err(filter, &ffi_err)));
+    if (filter != NULL) error_warn(env, 1, FFI_ERR(kafka_common_acl_AclBindingFilter_destroy_err(filter, &ffi_err)));
     if (o == NULL) return NULL;
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
@@ -3784,8 +3931,10 @@ napi_value js_admin_delete_acls(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* filters = handle_list(env, argv[1], acl_binding_filter_from_js_item, acl_binding_filter_destroy);
-    if (filters == NULL) return NULL;
+    // A null list, or a null element, goes to the FFI as NULL.
+    int null_list = 0;
+    kafka_List_t* filters = handle_list_or_null(env, argv[1], acl_binding_filter_from_js_item, acl_binding_filter_destroy, &null_list);
+    if (filters == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, filters, acl_binding_filter_destroy);
@@ -4021,15 +4170,17 @@ napi_value js_admin_describe_client_quotas(napi_env env, napi_callback_info info
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_common_quota_ClientQuotaFilter_t* filter = quota_filter_from_js(env, argv[1]);
-    if (filter == NULL) return NULL;
+    // A null filter goes to the FFI as NULL.
+    int null_filter = is_js_null(env, argv[1]);
+    kafka_common_quota_ClientQuotaFilter_t* filter = null_filter ? NULL : quota_filter_from_js(env, argv[1]);
+    if (filter == NULL && !null_filter) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = NULL;
     if (o != NULL)
         err = FFI_SET(r, kafka_admin_Admin_describe_client_quotas_with_options_err(a->view, filter, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    error_warn(env, 1, FFI_ERR(kafka_common_quota_ClientQuotaFilter_destroy_err(filter, &ffi_err)));
+    if (filter != NULL) error_warn(env, 1, FFI_ERR(kafka_common_quota_ClientQuotaFilter_destroy_err(filter, &ffi_err)));
     if (o == NULL) return NULL;
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
@@ -4063,8 +4214,10 @@ napi_value js_admin_alter_client_quotas(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* entries = handle_list(env, argv[1], quota_alteration_from_js, quota_alteration_destroy);
-    if (entries == NULL) return NULL;
+    // A null list, or a null element, goes to the FFI as NULL.
+    int null_list = 0;
+    kafka_List_t* entries = handle_list_or_null(env, argv[1], quota_alteration_from_js, quota_alteration_destroy, &null_list);
+    if (entries == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, entries, quota_alteration_destroy);
@@ -4307,8 +4460,10 @@ napi_value js_admin_alter_user_scram_credentials(napi_env env, napi_callback_inf
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* alterations = handle_list(env, argv[1], scram_alteration_from_js, scram_alteration_destroy);
-    if (alterations == NULL) return NULL;
+    // A null list, or a null element, goes to the FFI as NULL.
+    int null_list = 0;
+    kafka_List_t* alterations = handle_list_or_null(env, argv[1], scram_alteration_from_js, scram_alteration_destroy, &null_list);
+    if (alterations == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, alterations, scram_alteration_destroy);
@@ -4461,11 +4616,12 @@ static int hmac_of(napi_env env, napi_value value, kafka_Bytes_t* out) {
 
 ADMIN_OPT_TIMEOUT(kafka_admin_CreateDelegationTokenOptions_set_timeout_ms_err)
 ADMIN_OPT_INT64(maxLifetimeMs, kafka_admin_CreateDelegationTokenOptions_set_max_lifetime_ms_err)
-// `renewers`: the stored list as [principalType, name] pairs (TypeScript
-// refuses a null one at the call, as Java's createDelegationToken does).
+// `renewers`: the stored list as [principalType, name] pairs.
 static int ADMIN_SETTER_FN(renewers)(napi_env env, void* o, napi_value v, kafka_common_Error_t** out_err) {
-    kafka_List_t* list = handle_list(env, v, principal_from_js_item, principal_destroy);
-    if (list == NULL) return -1;
+    // A null list, or a null renewer, goes to the FFI as NULL.
+    int null_list = 0;
+    kafka_List_t* list = handle_list_or_null(env, v, principal_from_js_item, principal_destroy, &null_list);
+    if (list == NULL && !null_list) return -1;
     kafka_admin_CreateDelegationTokenOptions_set_renewers_err((ADMIN_OPTIONS_T*)o, list, out_err);  // copies
     admin_list_free(env, list, principal_destroy);
     return 0;
@@ -4767,8 +4923,10 @@ napi_value js_admin_describe_producers(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* partitions = handle_list(env, argv[1], tp_from_js_item, tp_item_destroy);
-    if (partitions == NULL) return NULL;
+    // A null set, or a null partition, goes to the FFI as NULL.
+    int null_partitions = 0;
+    kafka_List_t* partitions = handle_list_or_null(env, argv[1], tp_from_js_item, tp_item_destroy, &null_partitions);
+    if (partitions == NULL && !null_partitions) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, partitions, tp_item_destroy);
@@ -4847,8 +5005,10 @@ napi_value js_admin_describe_transactions(napi_env env, napi_callback_info info)
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* ids = string_list(env, argv[1], "transactionalIds must be an iterable of strings");
-    if (ids == NULL) return NULL;
+    // A null list, or a null id, goes to the FFI as NULL.
+    int null_ids = 0;
+    kafka_List_t* ids = string_list_or_null(env, argv[1], "transactionalIds must be an iterable of strings", &null_ids);
+    if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, ids, free_item);
@@ -4890,39 +5050,43 @@ napi_value js_admin_abort_transaction(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    int ok = 1;
-    napi_value k = element(env, argv[1], 0);
-    napi_value p = k == NULL ? NULL : element(env, argv[1], 1);
-    napi_value e = p == NULL ? NULL : element(env, argv[1], 2);
-    napi_value c = e == NULL ? NULL : element(env, argv[1], 3);
-    if (c == NULL) return NULL;
-    int64_t producer_id = 0;
-    bool lossless = false;
-    if (napi_get_value_bigint_int64(env, p, &producer_id, &lossless) != napi_ok) {
-        napi_throw_type_error(env, NULL, "a producer id must be a bigint");
-        return NULL;
-    }
-    int32_t epoch = int32_of(env, e, "a producer epoch", &ok);
-    int32_t coordinator_epoch = ok ? int32_of(env, c, "a coordinator epoch", &ok) : 0;
-    if (!ok) return NULL;
-    kafka_common_TopicPartition_t* tp = tp_from_js(env, k);
-    if (tp == NULL) return NULL;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_admin_AbortTransactionSpec_t* spec = NULL;
-    kafka_common_Error_t* err =
-        FFI_SET(spec, kafka_admin_AbortTransactionSpec_new_err(tp, producer_id, (int16_t)epoch, coordinator_epoch, &ffi_err));
-    // The spec copies the partition.
-    error_warn(env, 1, FFI_ERR(kafka_common_TopicPartition_destroy_err(tp, &ffi_err)));
-    if (err != NULL) {
-        error_throw_owned(env, err);
-        return NULL;
+    kafka_common_Error_t* err = NULL;
+    // A null spec, or a null partition, goes to the FFI as NULL.
+    if (!is_js_null(env, argv[1])) {
+        int ok = 1;
+        napi_value k = element(env, argv[1], 0);
+        napi_value p = k == NULL ? NULL : element(env, argv[1], 1);
+        napi_value e = p == NULL ? NULL : element(env, argv[1], 2);
+        napi_value c = e == NULL ? NULL : element(env, argv[1], 3);
+        if (c == NULL) return NULL;
+        int64_t producer_id = 0;
+        bool lossless = false;
+        if (napi_get_value_bigint_int64(env, p, &producer_id, &lossless) != napi_ok) {
+            napi_throw_type_error(env, NULL, "a producer id must be a bigint");
+            return NULL;
+        }
+        int32_t epoch = int32_of(env, e, "a producer epoch", &ok);
+        int32_t coordinator_epoch = ok ? int32_of(env, c, "a coordinator epoch", &ok) : 0;
+        if (!ok) return NULL;
+        int null_tp = is_js_null(env, k);
+        kafka_common_TopicPartition_t* tp = null_tp ? NULL : tp_from_js(env, k);
+        if (tp == NULL && !null_tp) return NULL;
+        err = FFI_SET(spec, kafka_admin_AbortTransactionSpec_new_err(tp, producer_id, (int16_t)epoch, coordinator_epoch, &ffi_err));
+        // The spec copies the partition.
+        if (tp != NULL) error_warn(env, 1, FFI_ERR(kafka_common_TopicPartition_destroy_err(tp, &ffi_err)));
+        if (err != NULL) {
+            error_throw_owned(env, err);
+            return NULL;
+        }
     }
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     ADMIN_RESULT_T* r = NULL;
     if (o != NULL)
         err = FFI_SET(r, kafka_admin_Admin_abort_transaction_with_options_err(a->view, spec, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
     // The call copies the spec.
-    error_warn(env, 1, FFI_ERR(kafka_admin_AbortTransactionSpec_destroy_err(spec, &ffi_err)));
+    if (spec != NULL) error_warn(env, 1, FFI_ERR(kafka_admin_AbortTransactionSpec_destroy_err(spec, &ffi_err)));
     if (o == NULL) return NULL;
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
@@ -4954,8 +5118,10 @@ napi_value js_admin_force_terminate_transaction(napi_env env, napi_callback_info
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    char* id = js_string_dup(env, argv[1], "a transactional id must be a string");
-    if (id == NULL) return NULL;
+    // A null id goes to the FFI as NULL.
+    int ok = 1;
+    char* id = string_or_null(env, argv[1], "a transactional id must be a string", &ok);
+    if (!ok) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         free(id);
@@ -5079,6 +5245,11 @@ static int ADMIN_SETTER_FN(filterProducerIds)(napi_env env, void* o, napi_value 
     for (uint32_t i = 0; rc == 0 && i < n; i++) {
         napi_value x = element(env, v, i);
         bool lossless = false;
+        // A null id is a NULL item, for the FFI to report.
+        if (x != NULL && is_js_null(env, x)) {
+            if (list_add(env, list, NULL, NULL) < 0) rc = -1;
+            continue;
+        }
         if (x == NULL || napi_get_value_bigint_int64(env, x, &ids[i], &lossless) != napi_ok) {
             if (x != NULL) napi_throw_type_error(env, NULL, "a producer id must be a bigint");
             rc = -1;
@@ -5179,8 +5350,10 @@ napi_value js_admin_fence_producers(napi_env env, napi_callback_info info) {
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
-    kafka_List_t* ids = string_list(env, argv[1], "transactionalIds must be an iterable of strings");
-    if (ids == NULL) return NULL;
+    // A null list, or a null id, goes to the FFI as NULL.
+    int null_ids = 0;
+    kafka_List_t* ids = string_list_or_null(env, argv[1], "transactionalIds must be an iterable of strings", &null_ids);
+    if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
         admin_list_free(env, ids, free_item);
@@ -5359,7 +5532,8 @@ static kafka_admin_FeatureUpdate_t* feature_update_from_js(napi_env env, napi_va
 // adminUpdateFeatures(handle, featureUpdates, options): featureUpdates an
 // array of [feature, [maxVersionLevel, upgradeTypeCode]]; the result's
 // futures are `values` (a map). The entry point is fallible: an empty map or
-// a blank feature name is the core's IllegalArgumentError, thrown here.
+// a blank feature name is the core's IllegalArgumentError, thrown here. A null
+// map, or a null update, goes to the FFI as NULL.
 napi_value js_admin_update_features(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -5367,11 +5541,13 @@ napi_value js_admin_update_features(napi_env env, napi_callback_info info) {
     Admin* a = argc == 3 ? admin_unwrap(env, argv[0]) : NULL;
     if (a == NULL) return NULL;
     int ok = 0;
-    uint32_t n = length_of(env, argv[1], &ok);
-    if (!ok) return NULL;
+    int null_map = is_js_null(env, argv[1]);
+    uint32_t n = null_map ? 0 : length_of(env, argv[1], &ok);
+    if (!null_map && !ok) return NULL;
+    ok = 1;
     kafka_common_Error_t* ffi_err = NULL;
     kafka_Map_t* map = NULL;
-    kafka_common_Error_t* err = FFI_SET(map, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_map ? NULL : FFI_SET(map, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && ok && i < n; i++) {
         napi_value pair = element(env, argv[1], i);
         napi_value k = pair == NULL ? NULL : element(env, pair, 0);
@@ -5381,8 +5557,9 @@ napi_value js_admin_update_features(napi_env env, napi_callback_info info) {
             ok = 0;
             break;
         }
-        kafka_admin_FeatureUpdate_t* u = v == NULL ? NULL : feature_update_from_js(env, v);
-        if (u == NULL) {
+        int null_value = v != NULL && is_js_null(env, v);
+        kafka_admin_FeatureUpdate_t* u = v == NULL || null_value ? NULL : feature_update_from_js(env, v);
+        if (u == NULL && !null_value) {
             free(feature);
             ok = 0;
             break;
@@ -5390,7 +5567,7 @@ napi_value js_admin_update_features(napi_env env, napi_callback_info info) {
         err = FFI_ERR(kafka_Map_put_err(map, feature, u, &ffi_err));
         if (err != NULL) {
             free(feature);
-            FFI_DISCARD(kafka_admin_FeatureUpdate_destroy_err(u, &ffi_err));
+            if (u != NULL) FFI_DISCARD(kafka_admin_FeatureUpdate_destroy_err(u, &ffi_err));
         }
     }
     void* o = err == NULL && ok ? admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]) : NULL;
@@ -5408,7 +5585,7 @@ napi_value js_admin_update_features(napi_env env, napi_callback_info info) {
             if (e2 == NULL) e2 = FFI_SET(u, kafka_Map_value_err(map, i, &ffi_err));
             if (e2 == NULL) {
                 free(key);
-                e2 = FFI_ERR(kafka_admin_FeatureUpdate_destroy_err((kafka_admin_FeatureUpdate_t*)u, &ffi_err));
+                if (u != NULL) e2 = FFI_ERR(kafka_admin_FeatureUpdate_destroy_err((kafka_admin_FeatureUpdate_t*)u, &ffi_err));
             }
         }
         error_warn(env, 1, e2);

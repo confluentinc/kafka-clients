@@ -1115,7 +1115,7 @@ async function adminTopics(): Promise<void> {
   expectTypeOf<TopicDescriptionType['authorizedOperations']>().toEqualTypeOf<Set<AclOperationOf> | null>();
   expectTypeOf(new NewTopic({ name: 't', replicasAssignments: new Map([[0, [1]]]) }).replicasAssignments()).toEqualTypeOf<Map<
     number,
-    number[]
+    number[] | null
   > | null>();
   // @ts-expect-error the two forms' keys mixed
   void new NewTopic({ name: 't', numPartitions: 1, replicationFactor: 1, replicasAssignments: new Map() });

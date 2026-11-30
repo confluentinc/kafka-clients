@@ -16,20 +16,19 @@
 // src/internal/admin_calls.ts has the others. Each checks the call's form and
 // its arguments in Java's order, runs the RPC and builds its Result from the
 // native result's futures, as Python's confluent_kafka/admin/_conversions.py
-// composes them. A transaction state crosses the addon as its ordinal. Where
-// Java stores a null and reads it only later, on its own thread, the call
-// reports it with a `TypeError`, a deviation the admin package's
-// documentation lists.
+// composes them. A transaction state crosses the addon as its ordinal. A null
+// goes to the FFI, which reports it at the call with a `TypeError` where Java
+// may store it and read it only later, on its own thread, a deviation the
+// admin package's documentation lists.
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way
 import native = require('./native');
 import { kind } from './args';
 import { adminFuture, adminFutureOfSlot } from './admin_result';
 import type { AdminHandle } from './admin_result';
-import { instancesOf, optionSetters, optionsFirst, rpcForms, topicNames, voidOf } from './admin_calls';
+import { optionSetters, rpcForms, throwKept, topicNames, voidOf } from './admin_calls';
 import { partitionPairs, topicPartitionOf } from './admin_offset_calls';
 import { KafkaFuture } from '../common/kafka_future';
-import { TopicPartition } from '../common/topic_partition';
 import { TopicPartitionMap } from '../common/topic_partition_map';
 import { AbortTransactionOptions } from '../admin/abort_transaction_options';
 import { AbortTransactionResult } from '../admin/abort_transaction_result';
@@ -115,23 +114,18 @@ function transactionListingsOf(raw: unknown): TransactionListing[] {
 }
 
 /**
- * The distinct ids of a Java `Collection<String>` of transactional ids,
- * checked in Java's order around the options.
+ * The distinct ids of a Java `Collection<String>` of transactional ids: a
+ * null collection, and a null id, stay null, for the FFI to report.
  *
  * @param forms - the RPC's forms
  * @param args - the call's argument
- * @returns the ids, each once
- * @throws `TypeError` for null ids (Java dereferences them), null options
- *   (Java's next dereference), or a null id (the deviation the admin package
- *   lists)
+ * @returns the ids, each once, or null
+ * @throws `TypeError` for a string, or another value than an iterable of
+ *   strings
  */
-function transactionalIds(forms: ReturnType<typeof rpcForms>, args: unknown): string[] {
-  // Java's first dereference is the collection's (newFuture's stream).
+function transactionalIds(forms: ReturnType<typeof rpcForms>, args: unknown): Array<string | null> | null {
   const ids = topicNames(forms.value(args, 'transactionalIds'), 'transactionalIds');
-  optionsFirst(forms, args);
-  // CoordinatorKey stores a null id, which fails the future later.
-  if (ids.includes(null)) throw new TypeError('transactionalIds must not contain null');
-  return [...new Set(ids as string[])];
+  return ids === null ? null : [...new Set(ids)];
 }
 
 /**
@@ -146,13 +140,13 @@ export function describeProducers(handle: AdminHandle, args: unknown, count: num
   DESCRIBE_PRODUCERS_FORMS.match(args, count);
   // Java's first dereferences are the partitions' (new HashSet, then each
   // partition as a key of an unmodifiable map), then the options'
-  // (brokerId()); it reads a partition's topic when it builds the request.
-  const partitions = instancesOf(DESCRIBE_PRODUCERS_FORMS.value(args, 'partitions'), 'partitions', TopicPartition);
-  optionsFirst(DESCRIBE_PRODUCERS_FORMS, args);
-  const pairs = partitionPairs(partitions, 'partitions');
+  // (brokerId()); it reads a partition's topic when it builds the request. A
+  // null set, or a null partition, goes to the FFI, which reports it.
+  const pairs = partitionPairs(DESCRIBE_PRODUCERS_FORMS.value(args, 'partitions'), 'partitions', DESCRIBE_PRODUCERS_FORMS, args);
   const box = native.adminDescribeProducers(handle, pairs, optionSetters(DESCRIBE_PRODUCERS_FORMS, args, DescribeProducersOptions));
   const futures = new TopicPartitionMap<KafkaFuture<DescribeProducersResult.PartitionProducerState>>();
-  for (const pair of pairs)
+  // The FFI refused null partitions and a null partition above.
+  for (const pair of pairs as Array<[string, number]>)
     futures.set(topicPartitionOf(pair), adminFuture(handle, box, 'partition_result', pair, partitionProducerStateOf));
   return DescribeProducersResult.internalCreate(futures);
 }
@@ -171,7 +165,8 @@ export function describeTransactions(handle: AdminHandle, args: unknown, count: 
   const ids = transactionalIds(DESCRIBE_TRANSACTIONS_FORMS, args);
   const box = native.adminDescribeTransactions(handle, ids, optionSetters(DESCRIBE_TRANSACTIONS_FORMS, args, DescribeTransactionsOptions));
   const futures = new Map<string, KafkaFuture<TransactionDescription>>();
-  for (const id of ids) futures.set(id, adminFuture(handle, box, 'description', id, transactionDescriptionOf));
+  // The FFI refused null ids and a null id above.
+  for (const id of ids as string[]) futures.set(id, adminFuture(handle, box, 'description', id, transactionDescriptionOf));
   return DescribeTransactionsResult.internalCreate(futures);
 }
 
@@ -187,18 +182,22 @@ export function abortTransaction(handle: AdminHandle, args: unknown, count: numb
   ABORT_TRANSACTION_FORMS.match(args, count);
   // Java's first dereferences are the spec's (topicPartition()), its
   // partition's (a key of an unmodifiable map), then the options'; it reads
-  // the partition's topic when it builds the request.
+  // the partition's topic when it builds the request. A null spec, or a null
+  // partition, goes to the FFI, which reports it.
   const spec = ABORT_TRANSACTION_FORMS.value(args, 'spec');
-  if (spec === null) throw new TypeError('spec must not be null');
-  if (!(spec instanceof AbortTransactionSpec)) throw new TypeError(`spec must be an AbortTransactionSpec, not ${kind(spec)}`);
-  const tp = spec.topicPartition();
-  if (tp === null) throw new TypeError('spec must not be an AbortTransactionSpec with a null topicPartition');
-  optionsFirst(ABORT_TRANSACTION_FORMS, args);
-  if (tp.topic === null) throw new TypeError('spec must not be an AbortTransactionSpec with a TopicPartition with a null topic');
-  const pair: [string, number] = [tp.topic, tp.partition];
+  if (spec !== null && !(spec instanceof AbortTransactionSpec))
+    throw new TypeError(`spec must be an AbortTransactionSpec, not ${kind(spec)}`);
+  const tp = spec === null ? null : spec.topicPartition();
+  // The addon builds the partition through kafka_common_TopicPartition_new,
+  // which refuses a null topic, which Java takes. Goes when: the FFI takes a
+  // null topic.
+  if (tp?.topic === null)
+    throwKept(ABORT_TRANSACTION_FORMS, args, 'spec must not be an AbortTransactionSpec with a TopicPartition with a null topic');
   const box = native.adminAbortTransaction(
     handle,
-    [pair, spec.producerId(), spec.producerEpoch(), spec.coordinatorEpoch()],
+    spec === null
+      ? null
+      : [tp === null ? null : [tp.topic, tp.partition], spec.producerId(), spec.producerEpoch(), spec.coordinatorEpoch()],
     optionSetters(ABORT_TRANSACTION_FORMS, args, AbortTransactionOptions),
   );
   // Java's one entry, for the spec's partition, whose future is the C
@@ -220,12 +219,9 @@ export function abortTransaction(handle: AdminHandle, args: unknown, count: numb
  */
 export function forceTerminateTransaction(handle: AdminHandle, args: unknown, count: number): TerminateTransactionResult {
   FORCE_TERMINATE_TRANSACTION_FORMS.match(args, count);
-  // Java's first dereference is the options' (timeoutMs()); it stores a null
-  // id, which fails the future later.
-  optionsFirst(FORCE_TERMINATE_TRANSACTION_FORMS, args);
+  // A null id goes to the FFI, which reports it.
   const id = FORCE_TERMINATE_TRANSACTION_FORMS.value(args, 'transactionalId');
-  if (id === null) throw new TypeError('transactionalId must not be null');
-  if (typeof id !== 'string') throw new TypeError(`transactionalId must be a string, not ${kind(id)}`);
+  if (id !== null && typeof id !== 'string') throw new TypeError(`transactionalId must be a string, not ${kind(id)}`);
   const box = native.adminForceTerminateTransaction(
     handle,
     id,
@@ -244,17 +240,9 @@ export function forceTerminateTransaction(handle: AdminHandle, args: unknown, co
  */
 export function listTransactions(handle: AdminHandle, options: unknown, count: number): ListTransactionsResult {
   LIST_TRANSACTIONS_FORMS.match(options, count);
-  optionsFirst(LIST_TRANSACTIONS_FORMS, options);
-  const given = LIST_TRANSACTIONS_FORMS.value(options, 'options');
-  // Java's request builder reads the filters' members.
-  if (given instanceof ListTransactionsOptions) {
-    if ([...given.filteredStates()].includes(null as unknown as TransactionState)) {
-      throw new TypeError('ListTransactionsOptions.filteredStates must not contain null');
-    }
-    if ([...given.filteredProducerIds()].includes(null as unknown as bigint)) {
-      throw new TypeError('ListTransactionsOptions.filteredProducerIds must not contain null');
-    }
-  }
+  // A null filter member goes to the FFI's
+  // kafka_admin_ListTransactionsOptions_filter_states and
+  // _filter_producer_ids, which report it.
   const box = native.adminListTransactions(handle, optionSetters(LIST_TRANSACTIONS_FORMS, options, ListTransactionsOptions));
   return ListTransactionsResult.internalCreate(
     adminFuture(
@@ -286,7 +274,8 @@ export function fenceProducers(handle: AdminHandle, args: unknown, count: number
   const ids = transactionalIds(FENCE_PRODUCERS_FORMS, args);
   const box = native.adminFenceProducers(handle, ids, optionSetters(FENCE_PRODUCERS_FORMS, args, FenceProducersOptions));
   const futures = new Map<string, KafkaFuture<{ readonly producerId: bigint; readonly epoch: number }>>();
-  for (const id of ids) {
+  // The FFI refused null ids and a null id above.
+  for (const id of ids as string[]) {
     // The C result hands out the pair only as its two refinements, which
     // complete together with that id's fencing; the pair fails with the first
     // one's error, as Python's composition does.

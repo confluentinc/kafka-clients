@@ -183,22 +183,22 @@ const TIMEOUT_NEXT_REQUEST_FORMS = new JavaForms('timeoutNextRequest', [['number
 
 /**
  * The nodes of `value` (Java's `List<Node>`, any iterable), as their fields
- * for the addon, or null for `null`.
+ * for the addon, or null for `null`: a null node stays null, for the FFI to
+ * report.
  *
  * @param value - the nodes given
  * @param name - the parameter's name
  * @returns the nodes' fields, or null
  */
-function nodesFields(value: unknown, name: string): ReturnType<typeof calls.nodeFields>[] | null {
+function nodesFields(value: unknown, name: string): Array<ReturnType<typeof calls.nodeFields> | null> | null {
   if (value === null) return null;
   if (typeof value === 'string' || typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
     throw new TypeError(`${name} must be an iterable of Node, not ${kind(value)}`);
   }
   const out = [];
   for (const node of value as Iterable<unknown>) {
-    if (node === null) throw new TypeError(`${name} must not contain null`);
-    if (!(node instanceof Node)) throw new TypeError(`${name} must contain only Node, not ${kind(node)}`);
-    out.push(calls.nodeFields(node));
+    if (node !== null && !(node instanceof Node)) throw new TypeError(`${name} must contain only Node, not ${kind(node)}`);
+    out.push(node === null ? null : calls.nodeFields(node));
   }
   return out;
 }
@@ -386,17 +386,11 @@ export class MockAdminClient implements Admin {
     if (typeof internal !== 'boolean') throw new TypeError(`internal must be a boolean, not ${kind(internal)}`);
     const name = ADD_TOPIC_FORMS.value(options, 'name');
     if (name !== null && typeof name !== 'string') throw new TypeError(`name must be a string, not ${kind(name)}`);
-    const partitions = ADD_TOPIC_FORMS.value(options, 'partitions');
-    if (partitions === null) throw new TypeError('partitions must not be null');
-    if (typeof partitions !== 'object' || typeof (partitions as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
-      throw new TypeError(`partitions must be an iterable of TopicPartitionInfo, not ${kind(partitions)}`);
-    }
-    const infos = [];
-    for (const p of partitions as Iterable<unknown>) {
-      if (p === null) throw new TypeError('partitions must not contain null');
-      if (!(p instanceof TopicPartitionInfo)) throw new TypeError(`partitions must contain only TopicPartitionInfo, not ${kind(p)}`);
-      infos.push(calls.topicPartitionInfoFields(p));
-    }
+    // A null list, or a null partition, goes to the FFI, which reports it.
+    const infos =
+      calls
+        .instancesOf(ADD_TOPIC_FORMS.value(options, 'partitions'), 'partitions', TopicPartitionInfo)
+        ?.map((p) => (p === null ? null : calls.topicPartitionInfoFields(p))) ?? null;
     const configs = ADD_TOPIC_FORMS.value(options, 'configs');
     native.mockAdminAddTopic(this.#handle, internal, name, infos, configs === null ? null : calls.stringMapPairs(configs, 'configs'));
   }
@@ -1326,19 +1320,23 @@ export class MockAdminClient implements Admin {
 
 /**
  * A `Map<TopicPartition, Long>` given to the mock (a `TopicPartitionMap`), as
- * `[[topic, partition], offset]` rows for the addon.
+ * `[[topic, partition], offset]` rows for the addon: a null map, and a null
+ * key, stay null, for the FFI to report.
  *
  * @param value - the map given
- * @returns the rows
- * @throws `TypeError` for null, another value, a null key, topic or offset
+ * @returns the rows, or null
+ * @throws `TypeError` for another value, a key's null topic or a null offset
  */
-function offsetRows(value: unknown): Array<[[string, number], bigint]> {
-  return offsetCalls.topicPartitionMapEntries(value, 'newOffsets').map(([tp, offset]) => {
-    if (tp === null) throw new TypeError('newOffsets must not contain a null key');
-    if (tp.topic === null) throw new TypeError('newOffsets must not contain a TopicPartition with a null topic');
-    if (offset === null) throw new TypeError('newOffsets must not contain null');
-    return [[tp.topic, tp.partition], checkLong(offset, 'an offset')];
-  });
+function offsetRows(value: unknown): Array<[[string, number] | null, bigint]> | null {
+  return (
+    offsetCalls.topicPartitionMapEntries(value, 'newOffsets')?.map(([tp, offset]) => {
+      const key = offsetCalls.partitionKey(tp, 'newOffsets', null, undefined);
+      // The FFI reads a NULL offset as 0, where Java's mock stores the null.
+      // Goes when: the FFI's update offsets take a null offset.
+      if (offset === null) throw new TypeError('newOffsets must not contain null');
+      return [key, checkLong(offset, 'an offset')];
+    }) ?? null
+  );
 }
 
 const isInt = (value: unknown): boolean => typeof value === 'number';
@@ -1366,25 +1364,26 @@ const BUILD_FORMS = new JavaForms('build', [[]]);
  * @param check - the value's check
  * @returns the pairs, or null
  */
-function stringMapPairs<V>(value: unknown, name: string, check: (v: unknown) => V): Array<[string, V]> | null {
+function stringMapPairs<V>(value: unknown, name: string, check: (v: unknown) => V): Array<[string | null, V]> | null {
   if (value === null) return null;
   let entries: Array<[unknown, unknown]>;
   if (value instanceof Map) entries = [...(value as Map<unknown, unknown>)];
   else if (isPlainObject(value)) entries = Object.entries(value);
   else throw new TypeError(`${name} must be a Map or a plain object, not ${kind(value)}`);
+  // A null key goes to the FFI, which reports it.
   return entries.map(([k, v]) => {
-    if (typeof k !== 'string') throw new TypeError(`${name} must be keyed by strings`);
+    if (k !== null && typeof k !== 'string') throw new TypeError(`${name} must be keyed by strings`);
     return [k, check(v)];
   });
 }
 
 /**
- * A feature level, a Java `short`.
+ * A feature level, a Java `short`, or null, for the FFI to report.
  *
  * @param value - the value given
- * @returns the level
+ * @returns the level, or null
  */
-const featureLevel = (value: unknown): number => checkShort(value, 'a feature level');
+const featureLevel = (value: unknown): number | null => (value === null ? null : checkShort(value, 'a feature level'));
 
 /**
  * A config value of `defaultGroupConfigs`.
@@ -1393,6 +1392,10 @@ const featureLevel = (value: unknown): number => checkShort(value, 'a feature le
  * @returns the value
  */
 function checkString(value: unknown): string {
+  // The FFI reads a NULL value as "", where Java's builder stores the null.
+  // Goes when: the FFI's kafka_admin_MockAdminClient_Builder_set_default_group_configs
+  // takes a null value.
+  if (value === null) throw new TypeError('defaultGroupConfigs must not contain a null value');
   if (typeof value !== 'string') throw new TypeError(`a group config value must be a string, not ${kind(value)}`);
   return value;
 }
@@ -1403,17 +1406,19 @@ function checkString(value: unknown): string {
  * @param value - the value given
  * @returns the arrays
  */
-function logDirs(value: unknown): string[][] | null {
+function logDirs(value: unknown): Array<Array<string | null> | null> | null {
   if (value === null) return null;
   // Java's List<List<String>>: any iterable of iterables of strings, never a
-  // string (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family).
+  // string (javascript/CLAUDE.md, JavaScript Binding Conventions, Class
+  // family). A null list or string goes to the FFI, which reports it.
   const what = 'brokerLogDirs must be an iterable of iterables of strings';
   if (!isIterable(value)) throw new TypeError(`${what}, not ${kind(value)}`);
   return [...(value as Iterable<unknown>)].map((dirs) => {
+    if (dirs === null) return null;
     if (!isIterable(dirs)) throw new TypeError(`${what}, not one holding ${kind(dirs)}`);
     const list = [...(dirs as Iterable<unknown>)];
-    for (const d of list) if (typeof d !== 'string') throw new TypeError(`${what}, not one holding ${kind(d)}`);
-    return list as string[];
+    for (const d of list) if (d !== null && typeof d !== 'string') throw new TypeError(`${what}, not one holding ${kind(d)}`);
+    return list as Array<string | null>;
   });
 }
 

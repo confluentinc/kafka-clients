@@ -3121,7 +3121,7 @@ export class NewTopic {
     });
     constructor(options: {
         name: string;
-        replicasAssignments: ReadonlyMap<number, Iterable<number>>;
+        replicasAssignments: ReadonlyMap<number, Iterable<number> | null>;
         numPartitions?: never;
         replicationFactor?: never;
     });
@@ -3134,7 +3134,7 @@ export class NewTopic {
     hashCode(): number;
     name(): string;
     numPartitions(): number;
-    replicasAssignments(): Map<number, number[]> | null;
+    replicasAssignments(): Map<number, number[] | null> | null;
     replicationFactor(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;

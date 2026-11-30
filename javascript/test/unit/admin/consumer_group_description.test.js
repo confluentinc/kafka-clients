@@ -251,3 +251,33 @@ test('toJSON() hands out new member arrays, not the fields', () => {
     assert.equal(d.members.length, 1);
   }
 });
+
+test("the descriptions store a null operation, as Java's constructors do", () => {
+  const NULL = /** @type {never} */ (/** @type {unknown} */ (null));
+  const { ClassicGroupDescription } = require('@confluentinc/kafka-javascript/admin');
+  const { ClassicGroupState } = require('@confluentinc/kafka-javascript/common');
+  const consumer = new ConsumerGroupDescription({
+    groupId: 'g',
+    isSimpleConsumerGroup: false,
+    members: [member],
+    partitionAssignor: 'uniform',
+    type: GroupType.CONSUMER,
+    groupState: GroupState.STABLE,
+    coordinator: null,
+    authorizedOperations: [NULL],
+    groupEpoch: null,
+    targetAssignmentEpoch: null,
+  });
+  const classic = new ClassicGroupDescription({
+    groupId: 'g',
+    protocol: 'consumer',
+    protocolData: 'range',
+    members: [member],
+    state: ClassicGroupState.STABLE,
+    coordinator: null,
+    authorizedOperations: [NULL],
+  });
+  for (const d of [consumer, classic]) {
+    assert.ok(d.authorizedOperations?.has(NULL));
+  }
+});

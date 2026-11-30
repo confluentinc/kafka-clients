@@ -90,6 +90,15 @@ test("Java's protected constructor: the refinements read each topic's TopicMetad
   assert.ok(result.all().isDone());
   // Java's futures.get(topic) is null for a topic not in the map, which its thenApply dereferences.
   assert.throws(() => result.config('other'), { name: 'TypeError', message: 'futures has no future for topic other' });
+  // A null topic on a Result built here: Java's map has no future for it.
+  for (const refine of [
+    () => result.config(/** @type {string} */ (/** @type {unknown} */ (null))),
+    () => result.topicId(/** @type {string} */ (/** @type {unknown} */ (null))),
+    () => result.numPartitions(/** @type {string} */ (/** @type {unknown} */ (null))),
+    () => result.replicationFactor(/** @type {string} */ (/** @type {unknown} */ (null))),
+  ]) {
+    assert.throws(refine, { name: 'TypeError', message: 'topic must not be null' });
+  }
   // A failed topic: each refinement fails with its error.
   const error = new TopicExistsError('Topic t already exists.');
   const failed = new Subclass(

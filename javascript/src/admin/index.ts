@@ -50,80 +50,53 @@
  * `MockAdminClient` wraps the C FFI's mock, as the .NET client's does; Java
  * ships it in its test fixtures, and it is public here, as in the Rust core.
  *
- * @remarks *(deviation)* A null Java only stores, and reads later or never,
- * is a `TypeError` naming the parameter at the call, where Java's caller sees
- * the failure at `get()`, or none:
+ * @remarks *(deviation)* The binding repeats none of Java's null checks: a
+ * null goes to the FFI, which refuses it at the call with a `TypeError` naming
+ * the C parameter ("new_topics must not be null", "group_ids must not contain
+ * null"). Where Java throws `NullPointerException` at the call too, only the
+ * message differs. Where Java takes the null, the call fails at once where
+ * Java fails the future later, or works: a null topic name in `deleteTopics`,
+ * a null topic name or id in `describeTopics`, a null group id beside others
+ * in `describeConsumerGroups`, `describeClassicGroups` and
+ * `deleteConsumerGroups`, a null transactional id beside others in
+ * `describeTransactions` and `fenceProducers`, a null `groupId` in
+ * `removeMembersFromConsumerGroup` (Java's future never completes), a null
+ * `deleteRecords` value, null `incrementalAlterConfigs` ops or op, null
+ * `listConfigResources` types, a null `FeatureUpdate`, null
+ * `alterConsumerGroupOffsets` offsets, null `deleteConsumerGroupOffsets`
+ * partitions, a null spec or spec partition in `listConsumerGroupOffsets`, a
+ * null `describeClientQuotas` filter, a null owner in
+ * `DescribeDelegationTokenOptions`,
+ * `AlterConsumerGroupOffsetsResult.partitionResult(null)` (Java's future fails
+ * with "Alter offset for partition "null" was not attempted"), and options given
+ * as null to `MockAdminClient`, which Java's mock does not read. A null
+ * `TopicCollection`, and a null group or transactional id where Java throws
+ * `IllegalArgumentException` (a lone one in a list, "Unexpected size of key
+ * set: expected >= 1, but got 0", or the `groupId` of the offset calls), give
+ * the FFI's `TypeError` too. Some nulls Java takes and then cannot serialize:
+ * its admin thread throws `NullPointerException` and exits, the call's futures
+ * never complete, and every later call fails with `TimeoutError` "The
+ * AdminClient thread has exited.". Here the FFI refuses them at the call: an
+ * `electLeaders` null election type or null partition, and a null state or
+ * producer id in `ListTransactionsOptions`. When several arguments are null,
+ * the FFI's order decides which is reported.
  *
- * - options given as `null` (the FFI's "options must not be null"), also where
- *   Java reads them only once there is something to send, or never (an empty
- *   collection), and on `MockAdminClient` where Java's mock answers without
- *   reading them. Java's mock does read them in the four delegation-token
- *   calls, where a null throws there too, and in `updateFeatures` when there
- *   are updates and every one passes; the calls it does not implement throw
- *   before reading them
- *   (below);
- * - `listConfigResources`: a null set of types, or a null type in it, which
- *   Java reads when it builds the request;
- * - `incrementalAlterConfigs`: a null list of operations, a null operation, or
- *   an `AlterConfigOp` with a null `configEntry` or `opType`, which Java's
- *   request builder reads;
- * - a `TopicPartition` with a null topic: in `alterPartitionReassignments`
- *   (a key) and `listPartitionReassignments`, where Java fails the future with
- *   `InvalidTopicException` "The given topic name 'null' cannot be represented
- *   in a request."; in `electLeaders`, `listOffsets` (a key),
- *   `alterConsumerGroupOffsets` (a key), `deleteConsumerGroupOffsets`, a
- *   `ListConsumerGroupOffsetsSpec`'s partitions, `describeProducers` and an
- *   `AbortTransactionSpec`'s partition, which Java reads when it builds the
- *   request;
- * - a null element of a partition set, in `electLeaders`,
- *   `deleteConsumerGroupOffsets` and a `ListConsumerGroupOffsetsSpec`'s
- *   partitions, and a null key of `alterConsumerGroupOffsets`' offsets, which
- *   Java reads when it builds the request;
- * - `electLeaders`: a null election type, which Java reads when it builds the
- *   request;
- * - `listOffsets`: options whose isolation level is null
- *   (`new ListOffsetsOptions(null)`), which Java reads when it builds a request
- *   (so an empty map completes there), and Java's `MockAdminClient` never;
- * - `MockAdminClient.updateBeginningOffsets`, `updateEndOffsets` and
- *   `updateConsumerGroupOffsets`: a null key, a key with a null topic, or a
- *   null offset, which Java's mock stores with `putAll`;
- * - the seven group calls that take group ids: a null group id, or a null id
- *   in `groupIds`, which Java's `CoordinatorKey.byGroupId` stores, the future
- *   failing later;
- * - `listConsumerGroupOffsets`: a null `ListConsumerGroupOffsetsSpec`;
- *   `alterConsumerGroupOffsets`: a null `offsets` map, or a null
- *   `OffsetAndMetadata` in it;
- *   `deleteConsumerGroupOffsets`: null partitions. Java's handlers store them
- *   and read them when they build the request;
- * - `removeMembersFromConsumerGroup`: a `MemberToRemove` whose group instance
- *   id is null, which Java sends as a null member identity;
- * - `AlterConsumerGroupOffsetsResult.partitionResult`: a null partition, or
- *   one with a null topic, where Java's future fails with the request's error
- *   or with "Alter offset for partition "null" was not attempted".
- * - `describeClientQuotas`: a null filter, a filter with null components, or
- *   a null component, which Java's request builder reads;
- * - `alterClientQuotas`: a `ClientQuotaAlteration` with a null entity, null
- *   ops or a null op, an entity with null entries, or an op with a null key,
- *   which Java's request builder reads;
- * - `renewDelegationToken` and `expireDelegationToken`: a null HMAC, which
- *   Java writes when it sends the request, and which Java's `MockAdminClient`
- *   matches to no token, failing the future with
- *   `DelegationTokenNotFoundException("")`;
- * - `describeDelegationToken`: a `DescribeDelegationTokenOptions` whose
- *   owners hold null, which Java's request builder reads, and which Java's
- *   `MockAdminClient` matches to no token;
- * - `describeTransactions` and `fenceProducers`: a null id in
- *   `transactionalIds`, and `forceTerminateTransaction`: a null
- *   `transactionalId`, which Java's `CoordinatorKey.byTransactionalId`
- *   stores, the future failing later;
- * - `listTransactions`: a `ListTransactionsOptions` whose filtered states or
- *   producer ids hold null, which Java's request builder reads;
- * - `updateFeatures`: a null `FeatureUpdate`, or one whose upgrade type is
- *   null, which Java's request builder reads.
- *
- * Why: the C API cannot carry these nulls (a list, a handle, a C string or a
- * singleton cannot be `NULL` there). Goes when: the FFI takes them and the
- * core fails the future as Java does.
+ * Where the C API cannot carry the null, the binding refuses it at the call
+ * with a `TypeError`, reporting null options first where Java reads them
+ * first: an `AlterConfigOp` with a null `configEntry` or `opType`, a
+ * `FeatureUpdate` with a null upgrade type, a `TopicPartition` with a null
+ * topic, a `MemberToRemove` with a null group instance id, `listOffsets` with
+ * `new ListOffsetsOptions(null)`, the client-quota values' nulls (a filter's
+ * components, an alteration's entity, ops or op, an entity's entries), and, on
+ * `MockAdminClient`, a null offset in `update*Offsets` and a null value in
+ * `Builder.defaultGroupConfigs`; Java fails the future later. Some of them
+ * Java cannot serialize, its admin thread exiting as above: a `NewTopic` whose
+ * replica list is null, a client-quota op with a null key, the
+ * delegation-token calls' null HMAC, and an `electLeaders` partition with a
+ * null topic. Why: the binding repeats no precondition
+ * of Java's, and the C API has no form for these nulls. Goes when: the FFI
+ * takes them, and the core fails the future as Java does, or, where Java's
+ * thread exits, reports the null as it does today.
  *
  * *(deviation)* `alterUserScramCredentials` takes only the two
  * `UserScramCredentialAlteration` subclasses Java has, and refuses another
@@ -141,17 +114,6 @@
  * string, where Java's request carries a null path, which fails it. Why: the
  * FFI reads a `NULL` log directory as `""`. Goes when: the FFI carries the
  * null.
- *
- * *(deviation)* `updateFeatures` with `options` given as `null` refuses the
- * options first ("options must not be null"), a null `FeatureUpdate` first
- * ("featureUpdates must not contain null"), and a `FeatureUpdate` whose
- * upgrade type is null first ("featureUpdates must not contain a
- * FeatureUpdate with a null upgradeType"), where Java's
- * `KafkaAdminClient` first refuses an empty map ("Feature updates can not be
- * null or empty.") and a blank or null feature name ("Provided feature can
- * not be empty."). Why: the FFI reads the options and each update before the
- * core's checks, and the binding repeats none of them. Goes when: the FFI
- * leaves the options and the updates to the core, after its checks.
  *
  * *(deviation)* `MockAdminClient.updateFeatures` with a null feature name
  * keys its Result, and words its error, by `""` ("Invalid update version 2
@@ -181,8 +143,7 @@
  * `deleteConsumerGroups`, `createPartitions`, `createAcls`, `deleteAcls`,
  * `alterClientQuotas`, `alterUserScramCredentials`, `describeProducers`,
  * `describeTransactions`, `fenceProducers` and `listConsumerGroupOffsets`
- * (an empty `groupSpecs`) answer. A null argument is the
- * binding's `TypeError`, whatever Java's mock would throw. Why: the FFI's mock answers through the
+ * (an empty `groupSpecs`) answer. Why: the FFI's mock answers through the
  * Result, and an RPC's entry point reports no error at the call but a caught
  * panic. Goes when: the FFI's mock throws from the call as Java's does.
  *
@@ -232,15 +193,6 @@
  * Why: the FFI's mock answers so, and its argument checks are the FFI's.
  * Goes when: the core's mock throws and answers as Java's does.
  *
- * *(deviation)* `deleteTopics` and `describeTopics` with a null topic name, and
- * `createTopics` with a `NewTopic` whose name is null, throw `TypeError` at the
- * call ("topics must not contain null", "topic_names must not contain null",
- * "name must not be null", the FFI's words), where Java fails that topic's
- * future with `InvalidTopicError` ("The given topic name 'null' cannot be
- * represented in a request." for a `NewTopic`). Why: the C API cannot carry a
- * null name. Goes when: the FFI takes the null and the core fails the future
- * as Java's does.
- *
  * *(deviation)* `describeConfigs` and `incrementalAlterConfigs` with a
  * `ConfigResource.Type.BROKER` or `BROKER_LOGGER` resource whose name is not
  * a number return their Result: the core sends the resource to any broker,
@@ -249,6 +201,10 @@
  * "Node id must be an integer …"), where Java's `KafkaAdminClient` throws
  * `NumberFormatException` from the call. Why: the core reads such a name as
  * any broker. Goes when: the core refuses it as Java's does.
+ *
+ * *(deviation)* `LogDirDescription.replicaInfos` reads `null` when the
+ * description was built with a null map, where Java's `replicaInfos()` throws
+ * `NullPointerException`. Why: it is a field, set at construction. Permanent.
  *
  * *(deviation)* `RemoveMembersFromConsumerGroupResult.memberResult` for a
  * member not in a client's request fails with the core's message, "Member

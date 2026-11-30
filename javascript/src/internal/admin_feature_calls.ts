@@ -16,16 +16,16 @@
 // src/internal/admin_calls.ts has the others. Each checks the call's form and
 // its arguments in Java's order, runs the RPC and builds its Result from the
 // native result's futures, as Python's confluent_kafka/admin/_conversions.py
-// composes them. Where Java stores a null and reads it only later, on its own
-// thread, the call reports it with a `TypeError`, a deviation the admin
-// package's documentation lists.
+// composes them. A null goes to the FFI, which reports it at the call with a
+// `TypeError` where Java may store it and read it only later, on its own
+// thread, a deviation the admin package's documentation lists.
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way
 import native = require('./native');
 import { isPlainObject, kind } from './args';
 import { adminFuture, adminFutures } from './admin_result';
 import type { AdminHandle } from './admin_result';
-import { optionSetters, optionsFirst, rpcForms, voidOf } from './admin_calls';
+import { optionSetters, rpcForms, throwKept, voidOf } from './admin_calls';
 import { checkInt } from './java_number';
 import { DescribeFeaturesOptions } from '../admin/describe_features_options';
 import { DescribeFeaturesResult } from '../admin/describe_features_result';
@@ -75,8 +75,6 @@ function featureMetadataOf(raw: unknown): FeatureMetadata {
  */
 export function describeFeatures(handle: AdminHandle, options: unknown, count: number): DescribeFeaturesResult {
   DESCRIBE_FEATURES_FORMS.match(options, count);
-  // Java's first dereference is the options' (nodeId()).
-  optionsFirst(DESCRIBE_FEATURES_FORMS, options);
   const box = native.adminDescribeFeatures(handle, optionSetters(DESCRIBE_FEATURES_FORMS, options, DescribeFeaturesOptions));
   return DescribeFeaturesResult.internalCreate(adminFuture(handle, box, 'feature_metadata', null, featureMetadataOf));
 }
@@ -92,30 +90,32 @@ export function describeFeatures(handle: AdminHandle, options: unknown, count: n
  */
 export function updateFeatures(handle: AdminHandle, args: unknown, count: number): UpdateFeaturesResult {
   UPDATE_FEATURES_FORMS.match(args, count);
-  // Java's first dereference is the map's (isEmpty()); the core then refuses
-  // an empty map and a blank or null feature name, and reads each update when
-  // it builds the request.
+  // The core refuses an empty map and a blank or null feature name, and the
+  // FFI a null map or update.
   const updates = UPDATE_FEATURES_FORMS.value(args, 'featureUpdates');
-  if (updates === null) throw new TypeError('featureUpdates must not be null');
-  let entries: Array<[unknown, unknown]>;
+  let entries: Array<[unknown, unknown]> | null = null;
   if (updates instanceof Map) entries = [...(updates as Map<unknown, unknown>)];
   else if (isPlainObject(updates)) entries = Object.entries(updates);
-  else throw new TypeError(`featureUpdates must be a Map or a plain object, not ${kind(updates)}`);
-  const pairs = entries.map(([feature, update]): [string, [number, number]] => {
-    if (feature !== null && typeof feature !== 'string')
-      throw new TypeError(`featureUpdates must be keyed by strings, not ${kind(feature)}`);
-    if (update === null) throw new TypeError('featureUpdates must not contain null');
-    if (!(update instanceof FeatureUpdate)) throw new TypeError(`featureUpdates must hold only FeatureUpdates, not ${kind(update)}`);
-    // Plain JavaScript can store a null upgrade type, as Java's constructor
-    // does; Java reads it when it builds the request.
-    const type = update.upgradeType() as FeatureUpdate.UpgradeType | null;
-    if (type === null) throw new TypeError('featureUpdates must not contain a FeatureUpdate with a null upgradeType');
-    // On KafkaAdminClient a null name is Java's blank one (Utils.isBlank(null)),
-    // which the core refuses with Java's message. The C map takes no NULL key,
-    // so MockAdminClient keys it by "" where Java's mock uses null (a listed
-    // deviation).
-    return [feature ?? '', [update.maxVersionLevel(), type.code()]];
-  });
+  else if (updates !== null) throw new TypeError(`featureUpdates must be a Map or a plain object, not ${kind(updates)}`);
+  const pairs =
+    entries?.map(([feature, update]): [string, [number, number] | null] => {
+      if (feature !== null && typeof feature !== 'string')
+        throw new TypeError(`featureUpdates must be keyed by strings, not ${kind(feature)}`);
+      if (update !== null && !(update instanceof FeatureUpdate))
+        throw new TypeError(`featureUpdates must hold only FeatureUpdates, not ${kind(update)}`);
+      // On KafkaAdminClient a null name is Java's blank one (Utils.isBlank(null)),
+      // which the core refuses with Java's message. The C map takes no NULL key,
+      // so MockAdminClient keys it by "" where Java's mock uses null (a listed
+      // deviation).
+      if (update === null) return [feature ?? '', null];
+      // Plain JavaScript can store a null upgrade type, as Java's constructor
+      // does, and Java reads it when it builds the request; the addon builds
+      // the FeatureUpdate, whose FFI constructor refuses it. Goes when: the
+      // FFI's kafka_admin_FeatureUpdate_new takes a null upgrade type.
+      const type = update.upgradeType() as FeatureUpdate.UpgradeType | null;
+      if (type === null) throwKept(UPDATE_FEATURES_FORMS, args, 'featureUpdates must not contain a FeatureUpdate with a null upgradeType');
+      return [feature ?? '', [update.maxVersionLevel(), type.code()]];
+    }) ?? null;
   const box = native.adminUpdateFeatures(handle, pairs, optionSetters(UPDATE_FEATURES_FORMS, args, UpdateFeaturesOptions));
   return UpdateFeaturesResult.internalCreate(new Map(adminFutures(handle, box, 'values', (raw) => raw as string, voidOf) ?? []));
 }
@@ -131,10 +131,8 @@ export function updateFeatures(handle: AdminHandle, args: unknown, count: number
  */
 export function unregisterController(handle: AdminHandle, args: unknown, count: number): UnregisterControllerResult {
   UNREGISTER_CONTROLLER_FORMS.match(args, count);
-  // Java's `int` cannot be null; its first dereference is the options'
-  // (timeoutMs()).
+  // Java's `int` cannot be null.
   const controllerId = checkInt(UNREGISTER_CONTROLLER_FORMS.value(args, 'controllerId'), 'controllerId');
-  optionsFirst(UNREGISTER_CONTROLLER_FORMS, args);
   const box = native.adminUnregisterController(
     handle,
     controllerId,

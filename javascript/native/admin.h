@@ -216,6 +216,13 @@ void admin_options_free(napi_env env, const AdminOptionsDesc* desc, void* option
 napi_value admin_rpc_return(napi_env env, const AdminOptionsDesc* odesc, void* options, kafka_common_Error_t* err,
                             void* result, const AdminResultDesc* rdesc);
 
+// Whether `value` is JS null: the addon hands the FFI a NULL for it, which
+// the FFI reports as Java's NullPointerException.
+static inline int is_js_null(napi_env env, napi_value value) {
+    napi_valuetype type;
+    return napi_typeof(env, value, &type) == napi_ok && type == napi_null;
+}
+
 // The handle behind a JS admin handle, or NULL with a TypeError pending; the
 // same for a MockAdminClient's handle only.
 Admin* admin_unwrap(napi_env env, napi_value handle);

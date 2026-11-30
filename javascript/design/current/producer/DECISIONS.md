@@ -631,3 +631,117 @@ rules and readings. Newest entries are at the end; dates are in IST.
     and a `PartitionInfo` its topic, partition, leader and replica lists, each node in its own JSON form. Both
     classes are #312's code, so the owner put the change on #312's branch, as its own commit, on 2026-11-21, rather
     than in the admin PR's diff; the admin branch takes it when it is rebased onto #312.
+
+## The admin client's null checks (2026-11-30)
+
+54. **The binding repeats none of Java's null checks** (the JS conventions, Errors, Q35, Q36; a review comment on the
+    admin PR asked for it). Every null check of the admin client was listed and sorted into three cases:
+    1. a **plain TypeScript class** (value class, options, spec, a Result built in TypeScript) follows Java's own
+       body: the check stays where Java throws, and goes where Java takes the null;
+    2. an **FFI call whose entry point refuses the NULL**: the binding's check goes, the addon passes the NULL on, and
+       the FFI's `LocalNullPointerError` reaches the caller as a `TypeError` with the FFI's message (`fromNative`),
+       whose parameter names are the C ones (`new_topics must not be null`);
+    3. an **FFI call that cannot carry the null** (the addon builds a value whose C constructor refuses it, a
+       `TopicPartition`'s topic, an HMAC passed as bytes): the check stays, as a temporary deviation whose Goes when is
+       the FFI change that would carry the null. A constructor's refusal is not case 2: the caller never called that constructor, and Java's
+       constructor takes the null; the check goes when the constructor takes it and the core then answers as Java
+       does.
+
+    Where the FFI refuses a null that Java takes, the call fails at once where Java fails the future later. Changing
+    the FFI so that it takes such a null, or reports it as Java does, is a separate item, to be evaluated for every
+    binding before any FFI change is made; this round changes no FFI. Where a kept check is one Java makes after
+    reading the options, null options are reported first, as Java does; elsewhere the FFI's order decides when
+    several arguments are null. Java was read in `kafka/` 4.4.0 and run (`kafka-clients-4.4.0.jar` with
+    `bootstrap.servers=localhost:1`, its `MockAdminClient` from the test fixtures); "later" means the future fails
+    once the request is built. The checks, by call:
+
+    | Call or class | Null | FFI or TS | Java 4.4.0 | FFI today | Decision |
+    |---|---|---|---|---|---|
+    | `Admin.create` | `configs` | FFI | NPE at the call | `AdminClientConfig_new`: "props must not be null" | drop (2) |
+    | every RPC with options | `options` (`optionsFirst`) | FFI | NPE at the call | "options must not be null", after the other arguments | drop (2); kept only before a kept check Java makes after the options |
+    | `createTopics` | `newTopics`, an element | FFI | NPE at the call | "new_topics must not be null" / "... contain null" | drop (2) |
+    | `createTopics` | a `NewTopic`'s replica list | FFI | taken, AT | "replicas_assignments must not be null", in the `NewTopic` constructor the addon calls | keep, temporary |
+    | `deleteTopics`, `describeTopics` | the names, a `TopicCollection` | FFI | NPE / IAE at the call | "topics must not be null", "topic_names must not be null" | drop (2) |
+    | `deleteTopics` | a topic id | FFI | NPE at the call | "topics must not contain null" | drop (2) |
+    | `describeTopics` | a topic id | FFI | that id's future fails `InvalidTopicException` | "topics must not contain null" | drop (2) |
+    | `createPartitions` | the map, a value | FFI | NPE at the call | "new_partitions must not be null" / "... contain null" | drop (2) |
+    | `deleteRecords` | the map, a key | FFI | NPE at the call | "records_to_delete must not be null" / "... contain null" | drop (2) |
+    | `deleteRecords` | a value | FFI | taken, fails later | "records_to_delete must not contain null" | drop (2) |
+    | `describeConfigs` | the resources, an element | FFI | NPE at the call | "config_resources must not be null" / "... contain null" | drop (2) |
+    | `incrementalAlterConfigs` | the map, a key | FFI | NPE at the call | "configs must not be null" / "... contain null" | drop (2) |
+    | `incrementalAlterConfigs` | an ops list, an op | FFI | taken, IE | "configs must not contain null" | drop (2) |
+    | `incrementalAlterConfigs` | an op's `configEntry`, `opType` | FFI | taken, IE | `AlterConfigOp_new`: "config_entry must not be null", "operation_type must not be null" | keep, temporary |
+    | `listConfigResources` | the types, a type | FFI | taken, IE | "config_resource_types must not be null" / "... contain null" | drop (2) |
+    | `describeLogDirs` | the brokers, a broker | FFI | NPE at the call | "brokers must not be null" / "... contain null" | drop (2) |
+    | `alterReplicaLogDirs` | the map, a key | FFI | NPE at the call | "replica_assignment must not be null" / "... contain null" | drop (2) |
+    | `describeReplicaLogDirs` | the replicas, an element | FFI | NPE at the call | "replicas must not be null" / "... contain null" | drop (2) |
+    | `updateFeatures` | the map | FFI | NPE at the call | "feature_updates must not be null" | drop (2) |
+    | `updateFeatures` | a `FeatureUpdate` | FFI | taken, IE | "feature_updates must not contain null" | drop (2) |
+    | `updateFeatures` | an upgrade type | FFI | taken, IE | `FeatureUpdate_new`: "upgrade_type must not be null" | keep, temporary |
+    | `describeConsumerGroups`, `describeClassicGroups`, `deleteConsumerGroups` | the ids | FFI | NPE at the call | "group_ids must not be null" | drop (2) |
+    | the same three | an id | FFI | a lone null: IAE at the call ("Unexpected size of key set: expected >= 1, but got 0"); beside others: taken, its future fails later | "group_ids must not contain null" | drop (2) |
+    | `listConsumerGroupOffsets` | `groupId`, the specs map, a key | FFI | IAE / NPE at the call | "group_id must not be null", "group_specs must not be null" / "... contain null" | drop (2) |
+    | `listConsumerGroupOffsets` | a spec | FFI | taken, fails later | "group_specs must not contain null" | drop (2) |
+    | `listConsumerGroupOffsets` | a spec's partition | FFI | taken, fails later | "topic_partitions must not contain null" | drop (2) |
+    | `alterConsumerGroupOffsets` | `groupId` | FFI | IAE at the call | "group_id must not be null" | drop (2) |
+    | `alterConsumerGroupOffsets` | the map, a key, a value | FFI | taken, fails later | "offsets must not be null" / "... contain null" | drop (2) |
+    | `deleteConsumerGroupOffsets` | `groupId` | FFI | IAE at the call | "group_id must not be null" | drop (2) |
+    | `deleteConsumerGroupOffsets` | the partitions, an element | FFI | taken, fails later | "partitions must not be null" / "... contain null" | drop (2) |
+    | `removeMembersFromConsumerGroup` | `groupId` | FFI | the future never completes | "group_id must not be null" | drop (2) |
+    | `removeMembersFromConsumerGroup` | a member | FFI | NPE at the call | "members must not contain null" | drop (2) |
+    | `removeMembersFromConsumerGroup` | a member's group instance id | FFI | taken, fails later | `MemberToRemove_new`: "group_instance_id must not be null" | keep, temporary |
+    | `electLeaders` | the election type | FFI | taken, AT | "election_type must not be null" | drop (2) |
+    | `electLeaders` | a partition | FFI | taken, AT | "partitions must not contain null" | drop (2) |
+    | `alterPartitionReassignments` | the map, a key | FFI | NPE at the call | "reassignments must not be null" / "... contain null" | drop (2) |
+    | `listPartitionReassignments` | the set, an element | FFI | NPE at the call | "partitions must not be null" / "... contain null" | drop (2) |
+    | `listOffsets` | the map, a key | FFI | NPE at the call | "topic_partition_offsets must not be null" / "... contain null" | drop (2) |
+    | `listOffsets` | the options' isolation level | FFI | taken, fails later | `ListOffsetsOptions_with_isolation_level`: "isolation_level must not be null" | keep, temporary |
+    | every call taking partitions | a `TopicPartition` with a null topic | FFI | taken, fails per partition (`electLeaders`: AT) | `TopicPartition_new`: "topic must not be null" | keep, temporary |
+    | `AlterConsumerGroupOffsetsResult.partitionResult` | `partition` | FFI | a future failing IAE "Alter offset for partition "null" was not attempted" | "partition must not be null" at the call | drop (2) |
+    | `CreateTopicsResult.config` and its three siblings | `topic` | FFI (client), TS (constructor) | NPE at the call | `CreateTopicsResult_*`: "topic must not be null" | drop on the client's Result (2); keep on a Result built in TypeScript (1) |
+    | `createAcls`, `deleteAcls` | the collection, an element | FFI | NPE at the call | "acls" / "filters must not be null" / "... contain null" | drop (2) |
+    | `describeAcls` | `filter` | FFI | NPE at the call | "filter must not be null" | drop (2) |
+    | `describeClientQuotas` | `filter` | FFI | taken, IE | "filter must not be null" | drop (2) |
+    | `describeClientQuotas` | the components, a component | FFI | taken, IE | `ClientQuotaFilter_contains`: "components must not be null" / "... contain null" | keep, temporary |
+    | `alterClientQuotas` | the entries, an entry | FFI | NPE at the call | "entries must not be null" / "... contain null" | drop (2) |
+    | `alterClientQuotas` | an entity, its entries, the ops, an op, an op's key | FFI | taken, IE (a null key: AT) | the quota constructors refuse each | keep, temporary |
+    | `describeUserScramCredentials` | a user | FFI | skipped by the request builder | "users must not contain null" | the binding leaves null users out, as Java's builder does |
+    | `alterUserScramCredentials` | the list, an element | FFI | NPE at the call | "alterations must not be null" / "... contain null" | drop (2) |
+    | `createDelegationToken` | the options' renewers, a renewer | FFI | NPE at the call | `CreateDelegationTokenOptions_set_renewers`: "renewers must not be null" / "... contain null" | drop (2) |
+    | `renewDelegationToken`, `expireDelegationToken` | `hmac` | FFI | taken, AT | read as an empty HMAC | keep, temporary |
+    | `describeDelegationToken` | an owner | FFI | taken, IE | "owners must not contain null" | drop (2) |
+    | `describeTransactions`, `fenceProducers` | the ids | FFI | NPE at the call | "transactional_ids must not be null" | drop (2) |
+    | `describeTransactions`, `fenceProducers` | an id | FFI | IAE at the call, or its future fails | "transactional_ids must not contain null" | drop (2) |
+    | `forceTerminateTransaction` | the id | FFI | IAE at the call | "transactional_id must not be null" | drop (2) |
+    | `describeProducers` | the partitions, an element | FFI | NPE at the call | "partitions must not be null" / "... contain null" | drop (2) |
+    | `abortTransaction` | the spec, its partition | FFI | NPE at the call | "spec must not be null", "topic_partition must not be null" | drop (2) |
+    | `listTransactions` | a filtered state, a producer id | FFI | taken, AT | "states" / "producer_ids must not contain null" | drop (2) |
+    | `MockAdminClient` constructor, `Builder.brokers` | a broker | FFI | stored | "brokers must not contain null" | drop (2) |
+    | `MockAdminClient.addTopic` | the partitions, an element | FFI | NPE at the call | "partitions must not be null" / "... contain null" | drop (2) |
+    | `MockAdminClient.update*Offsets` | the map | FFI | NPE at the call | "new_offsets must not be null" | drop (2) |
+    | `MockAdminClient.update*Offsets` | a key | FFI | stored | "new_offsets must not contain null" | drop (2) |
+    | `MockAdminClient.update*Offsets` | a value | FFI | stored, NPE when read | read as 0 | keep, temporary |
+    | `MockAdminClient.Builder` feature levels, group configs | a key; a level | FFI | stored (a level NPEs at `build()`) | refused at the setter | drop (2) |
+    | `MockAdminClient.Builder.defaultGroupConfigs` | a value | FFI | stored | read as `""` | keep, temporary |
+    | `MockAdminClient.Builder.brokerLogDirs` | an inner list, a string | FFI | stored | "broker_log_dirs must not contain null" | drop (2) |
+    | `Config`, `ClassicGroupDescription`'s and `ConsumerGroupDescription`'s members, `MemberAssignment`, `NewPartitionReassignment`, `PartitionReassignment`, `ScramCredentialInfo`, `UserScramCredentialAlteration` and its subclasses, `UserScramCredentialsDescription`, `AccessControlEntry(Filter)`, `AclBinding(Filter)`, `ResourcePattern(Filter)`, `ClientQuotaFilterComponent`, `KafkaPrincipal`, `TopicPartitionReplica`, `TopicPartitionInfo`, `TopicCollection`, `RemoveMembersFromConsumerGroupOptions`, `ListGroupsOptions`, `ListTransactionsOptions` | their constructor's or setter's arguments | TS | NPE (or `requireNonNull`) | n/a | keep (1) |
+    | `FeatureUpdate`, `GroupListing`, `MemberToRemove`, `DelegationToken`, `TokenInformation`, `AclBindingFilter`, `AccessControlEntryFilter`, `ResourcePatternFilter`, the enums' `valueOf` / `fromString` / `parse`, `Uuid.fromString` and `compareTo` | the method's argument or field | TS | NPE where Java dereferences it | n/a | keep (1) |
+    | `ListOffsetsResult`, `DescribeConsumerGroupsResult`, `DescribeClassicGroupsResult`, `DeleteRecordsResult`, `AlterClientQuotasResult`, `AlterUserScramCredentialsResult` | null futures | TS | NPE where Java reads them | n/a | keep (1) |
+    | `DescribeConsumerGroupsResult`, `DescribeClassicGroupsResult` constructors | a null key or a null future | TS | taken (`all()` NPEs on a null future) | n/a | drop (1): taken, as Java does |
+    | `LogDirDescription` | `replicaInfos` | TS | the constructor takes it; `replicaInfos()` then throws NPE (`unmodifiableMap(null)`) | n/a | drop (1): taken; the field reads null, a deviation in the package doc (it is a field, set at construction) |
+    | `NewTopic` | a null replica list | TS | taken | n/a | drop (1): taken; `createTopics` keeps its check |
+    | `TopicDescription` | the partitions, a partition, an operation | TS | taken (stored as given; only `toString` dereferences the partitions, NPE) | n/a | drop (1): taken; `toString` throws `TypeError` where Java's throws NPE |
+    | `ConsumerGroupDescription`, `ClassicGroupDescription` | an operation | TS | taken (the set is stored as given) | n/a | drop (1): taken |
+
+    "AT" marks a null Java takes and then cannot serialize: its admin thread throws `NullPointerException` outside a
+    `try` and exits, the call's futures never complete, and every later call fails with `TimeoutException` "The
+    AdminClient thread has exited." (run against a fake broker; `MockClient` never serializes, so it hides this). "IE"
+    is Java's "Internal error sending <call> to <node>." future. Corrected on 2026-11-30 after a review: the
+    `createTopics` replica list and both `electLeaders` rows are AT, not "fails later"; four checks the C API can carry
+    (the election type, a spec, an owner, a filter member) are dropped, the addon now passing their NULL; and the
+    description classes store the nulls Java's constructors store.
+
+    The admin module doc's null deviation is now short: it names the nulls the FFI refuses where Java takes them, and
+    the checks the binding keeps.
+    Run-time type checks (an element of another type, a string where an iterable belongs) are not null checks and
+    stay, as the JS conventions list them (Implementation over the FFI).

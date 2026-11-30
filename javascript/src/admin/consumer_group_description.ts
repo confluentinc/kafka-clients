@@ -94,7 +94,10 @@ function operationsOf(value: unknown): Set<AclOperation> | null {
   }
   const members = [...(value as Iterable<unknown>)];
   for (const op of members) {
-    if (!(op instanceof AclOperation)) throw new TypeError(`authorizedOperations must contain only AclOperation, not ${kind(op)}`);
+    // Java's constructor stores the set as given, null included.
+    if (op !== null && !(op instanceof AclOperation)) {
+      throw new TypeError(`authorizedOperations must contain only AclOperation, not ${kind(op)}`);
+    }
   }
   return new Set(members as AclOperation[]);
 }

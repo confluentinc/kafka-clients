@@ -19,16 +19,17 @@
 // native result's futures, as Python's confluent_kafka/admin/_conversions.py
 // composes them. An ACL binding or filter crosses the addon as Python's
 // seven-tuple, each enum as Java's byte code; a quota entity as its entries,
-// a principal as [principalType, name]. Where Java stores a null and reads it
-// only later, on its own thread, the call reports it with a `TypeError`, a
-// deviation the admin package's documentation lists.
+// a principal as [principalType, name]. A null goes to the FFI, which reports
+// it at the call with a `TypeError` where Java may store it and read it only
+// later, on its own thread, a deviation the admin package's documentation
+// lists.
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way
 import native = require('./native');
 import { kind } from './args';
 import { adminFuture, adminFutures } from './admin_result';
 import type { AdminHandle } from './admin_result';
-import { instancesOf, optionSetters, optionsFirst, rpcForms, topicNames, voidOf } from './admin_calls';
+import { instancesOf, optionSetters, rpcForms, throwKept, topicNames, voidOf } from './admin_calls';
 import { JavaForms } from './args';
 import { AccessControlEntry } from '../common/acl/access_control_entry';
 import { AccessControlEntryFilter } from '../common/acl/access_control_entry_filter';
@@ -198,8 +199,9 @@ function filterResultsOf(raw: unknown): DeleteAclsResult.FilterResults {
  */
 export function createAcls(handle: AdminHandle, args: unknown, count: number): CreateAclsResult {
   CREATE_ACLS_FORMS.match(args, count);
-  // Java dereferences each binding (toFilter) before it reads the options.
-  const acls = instancesOf(CREATE_ACLS_FORMS.value(args, 'acls'), 'acls', AclBinding).map(aclBindingFields);
+  // A null collection, or a null binding, goes to the FFI, which reports it.
+  const acls =
+    instancesOf(CREATE_ACLS_FORMS.value(args, 'acls'), 'acls', AclBinding)?.map((b) => (b === null ? null : aclBindingFields(b))) ?? null;
   const box = native.adminCreateAcls(handle, acls, optionSetters(CREATE_ACLS_FORMS, args, CreateAclsOptions));
   const futures = adminFutures(handle, box, 'values', aclBindingOf, voidOf) ?? [];
   return CreateAclsResult.internalCreate(new AclBindingMap<KafkaFuture<void>>(futures));
@@ -215,13 +217,13 @@ export function createAcls(handle: AdminHandle, args: unknown, count: number): C
  */
 export function describeAcls(handle: AdminHandle, args: unknown, count: number): DescribeAclsResult {
   DESCRIBE_ACLS_FORMS.match(args, count);
-  // Java's first dereference is the filter's (isUnknown).
+  // A null filter goes to the FFI, which reports it.
   const filter = DESCRIBE_ACLS_FORMS.value(args, 'filter');
-  if (filter === null) throw new TypeError('filter must not be null');
-  if (!(filter instanceof AclBindingFilter)) throw new TypeError(`filter must be an AclBindingFilter, not ${kind(filter)}`);
+  if (filter !== null && !(filter instanceof AclBindingFilter))
+    throw new TypeError(`filter must be an AclBindingFilter, not ${kind(filter)}`);
   const box = native.adminDescribeAcls(
     handle,
-    aclBindingFilterFields(filter),
+    filter === null ? null : aclBindingFilterFields(filter),
     optionSetters(DESCRIBE_ACLS_FORMS, args, DescribeAclsOptions),
   );
   return DescribeAclsResult.internalCreate(adminFuture(handle, box, 'values', null, (raw) => (raw as unknown[]).map(aclBindingOf)));
@@ -237,9 +239,11 @@ export function describeAcls(handle: AdminHandle, args: unknown, count: number):
  */
 export function deleteAcls(handle: AdminHandle, args: unknown, count: number): DeleteAclsResult {
   DELETE_ACLS_FORMS.match(args, count);
-  // Java dereferences each filter (DeleteAclsRequest.deleteAclsFilter) before
-  // it reads the options.
-  const filters = instancesOf(DELETE_ACLS_FORMS.value(args, 'filters'), 'filters', AclBindingFilter).map(aclBindingFilterFields);
+  // A null collection, or a null filter, goes to the FFI, which reports it.
+  const filters =
+    instancesOf(DELETE_ACLS_FORMS.value(args, 'filters'), 'filters', AclBindingFilter)?.map((f) =>
+      f === null ? null : aclBindingFilterFields(f),
+    ) ?? null;
   const box = native.adminDeleteAcls(handle, filters, optionSetters(DELETE_ACLS_FORMS, args, DeleteAclsOptions));
   const futures = adminFutures(handle, box, 'values', aclBindingFilterOf, filterResultsOf) ?? [];
   return DeleteAclsResult.internalCreate(new AclBindingFilterMap<KafkaFuture<DeleteAclsResult.FilterResults>>(futures));
@@ -255,13 +259,15 @@ type EntityFields = Array<[string, string | null]>;
  *
  * @param entity - the entity
  * @param what - what the entity is, for the error
+ * @param forms - the RPC's forms, for the check's order (throwKept)
+ * @param args - the call's argument
  * @returns its entries
  * @throws `TypeError` when its entries are null (the deviation the admin
  *   package lists)
  */
-function entityFields(entity: ClientQuotaEntity, what: string): EntityFields {
+function entityFields(entity: ClientQuotaEntity, what: string, forms: JavaForms, args: unknown): EntityFields {
   const entries = entity.entries() as Map<string, string | null> | null;
-  if (entries === null) throw new TypeError(`${what} must not be a ClientQuotaEntity with null entries`);
+  if (entries === null) throwKept(forms, args, `${what} must not be a ClientQuotaEntity with null entries`);
   return [...entries];
 }
 
@@ -286,21 +292,28 @@ function entityOf(raw: unknown): ClientQuotaEntity {
 export function describeClientQuotas(handle: AdminHandle, args: unknown, count: number): DescribeClientQuotasResult {
   DESCRIBE_CLIENT_QUOTAS_FORMS.match(args, count);
   // Java reads the options first (their timeout); it reads the filter when
-  // it builds the request.
-  optionsFirst(DESCRIBE_CLIENT_QUOTAS_FORMS, args);
+  // it builds the request. A null filter goes to the FFI, which reports it.
   const filter = DESCRIBE_CLIENT_QUOTAS_FORMS.value(args, 'filter');
-  if (filter === null) throw new TypeError('filter must not be null');
-  if (!(filter instanceof ClientQuotaFilter)) throw new TypeError(`filter must be a ClientQuotaFilter, not ${kind(filter)}`);
-  const components = filter.components() as unknown as Array<unknown> | null;
-  if (components === null) throw new TypeError('filter must not be a ClientQuotaFilter with null components');
-  const rows = components.map((c): [string, number, string | null] => {
-    if (c === null) throw new TypeError('filter must not contain a null ClientQuotaFilterComponent');
-    const [matchKind, name] = (c as { internalMatch(): [number, string | null] }).internalMatch();
-    return [(c as { entityType(): string }).entityType(), matchKind, name];
-  });
+  if (filter !== null && !(filter instanceof ClientQuotaFilter))
+    throw new TypeError(`filter must be a ClientQuotaFilter, not ${kind(filter)}`);
+  let spec: [boolean, Array<[string, number, string | null]>] | null = null;
+  if (filter !== null) {
+    // The addon builds the filter through the FFI's
+    // kafka_common_quota_ClientQuotaFilter_contains, which refuses null
+    // components and a null component, which Java takes. Goes when: the FFI
+    // takes them.
+    const components = filter.components() as unknown as Array<unknown> | null;
+    if (components === null) throwKept(DESCRIBE_CLIENT_QUOTAS_FORMS, args, 'filter must not be a ClientQuotaFilter with null components');
+    const rows = components.map((c): [string, number, string | null] => {
+      if (c === null) throwKept(DESCRIBE_CLIENT_QUOTAS_FORMS, args, 'filter must not contain a null ClientQuotaFilterComponent');
+      const [matchKind, name] = (c as { internalMatch(): [number, string | null] }).internalMatch();
+      return [(c as { entityType(): string }).entityType(), matchKind, name];
+    });
+    spec = [filter.strict(), rows];
+  }
   const box = native.adminDescribeClientQuotas(
     handle,
-    [filter.strict(), rows],
+    spec,
     optionSetters(DESCRIBE_CLIENT_QUOTAS_FORMS, args, DescribeClientQuotasOptions),
   );
   return new DescribeClientQuotasResult(
@@ -324,24 +337,32 @@ export function alterClientQuotas(handle: AdminHandle, args: unknown, count: num
   ALTER_CLIENT_QUOTAS_FORMS.match(args, count);
   // Java dereferences the entries and each entry (entries.size(),
   // entry.entity()) before it reads the options; it reads each entity's
-  // entries and ops when it builds the request.
+  // entries and ops when it builds the request. A null collection, or a null
+  // entry, goes to the FFI, which reports it; the addon builds each entry
+  // through the FFI's quota constructors, which refuse the nulls of an entry
+  // that Java takes (an op's null key Java then fails to serialize, its
+  // admin thread exiting). Goes when: those constructors take them, and the
+  // core reports them as these checks do.
   const entries = instancesOf(ALTER_CLIENT_QUOTAS_FORMS.value(args, 'entries'), 'entries', ClientQuotaAlteration);
-  optionsFirst(ALTER_CLIENT_QUOTAS_FORMS, args);
-  const rows = entries.map((entry): [EntityFields, Array<[string, number | null]>] => {
-    const entity = entry.entity() as ClientQuotaEntity | null;
-    if (entity === null) throw new TypeError('entries must not contain a ClientQuotaAlteration with a null entity');
-    const ops = entry.ops() as Array<ClientQuotaAlteration.Op | null> | null;
-    if (ops === null) throw new TypeError('entries must not contain a ClientQuotaAlteration with null ops');
-    return [
-      entityFields(entity, 'entries'),
-      ops.map((op): [string, number | null] => {
-        if (op === null) throw new TypeError('entries must not contain a ClientQuotaAlteration with a null op');
-        const key = op.key() as string | null;
-        if (key === null) throw new TypeError('entries must not contain a ClientQuotaAlteration.Op with a null key');
-        return [key, op.value()];
-      }),
-    ];
-  });
+  const rows =
+    entries?.map((entry): [EntityFields, Array<[string, number | null]>] | null => {
+      if (entry === null) return null;
+      const entity = entry.entity() as ClientQuotaEntity | null;
+      if (entity === null)
+        throwKept(ALTER_CLIENT_QUOTAS_FORMS, args, 'entries must not contain a ClientQuotaAlteration with a null entity');
+      const ops = entry.ops() as Array<ClientQuotaAlteration.Op | null> | null;
+      if (ops === null) throwKept(ALTER_CLIENT_QUOTAS_FORMS, args, 'entries must not contain a ClientQuotaAlteration with null ops');
+      return [
+        entityFields(entity, 'entries', ALTER_CLIENT_QUOTAS_FORMS, args),
+        ops.map((op): [string, number | null] => {
+          if (op === null) throwKept(ALTER_CLIENT_QUOTAS_FORMS, args, 'entries must not contain a ClientQuotaAlteration with a null op');
+          const key = op.key() as string | null;
+          if (key === null)
+            throwKept(ALTER_CLIENT_QUOTAS_FORMS, args, 'entries must not contain a ClientQuotaAlteration.Op with a null key');
+          return [key, op.value()];
+        }),
+      ];
+    }) ?? null;
   const box = native.adminAlterClientQuotas(handle, rows, optionSetters(ALTER_CLIENT_QUOTAS_FORMS, args, AlterClientQuotasOptions));
   const futures = adminFutures(handle, box, 'values', entityOf, voidOf) ?? [];
   return new AlterClientQuotasResult(new ClientQuotaEntityMap<KafkaFuture<void>>(futures));
@@ -376,11 +397,11 @@ function scramDescriptionOf(raw: unknown): UserScramCredentialsDescription {
  */
 export function describeUserScramCredentials(handle: AdminHandle, args: unknown, count: number): DescribeUserScramCredentialsResult {
   const form = DESCRIBE_USER_SCRAM_CREDENTIALS_FORMS.match(args, count);
-  // Java reads the options first (their timeout); null users are every
-  // user, and a null user is skipped, as Java's request builder skips it.
-  optionsFirst(DESCRIBE_USER_SCRAM_CREDENTIALS_FORMS, args);
+  // Null users are every user, and a null user is left out, as Java's
+  // request builder skips it, which the FFI does not (it refuses one). Goes
+  // when: the FFI skips a null user.
   const given = form === 0 ? null : DESCRIBE_USER_SCRAM_CREDENTIALS_FORMS.value(args, 'users');
-  const users = given === null ? null : topicNames(given, 'users').filter((u): u is string => u !== null);
+  const users = topicNames(given, 'users')?.filter((u): u is string => u !== null) ?? null;
   const box = native.adminDescribeUserScramCredentials(
     handle,
     users,
@@ -411,23 +432,24 @@ export function describeUserScramCredentials(handle: AdminHandle, args: unknown,
  */
 export function alterUserScramCredentials(handle: AdminHandle, args: unknown, count: number): AlterUserScramCredentialsResult {
   ALTER_USER_SCRAM_CREDENTIALS_FORMS.match(args, count);
-  // Java dereferences each alteration (alteration.user()) before it reads
-  // the options.
+  // A null collection, or a null alteration, goes to the FFI, which reports
+  // it.
   const alterations = instancesOf(
     ALTER_USER_SCRAM_CREDENTIALS_FORMS.value(args, 'alterations'),
     'alterations',
     // Its constructor is protected, as Java's is; instanceof needs no access.
     UserScramCredentialAlteration as unknown as abstract new () => UserScramCredentialAlteration,
   );
-  optionsFirst(ALTER_USER_SCRAM_CREDENTIALS_FORMS, args);
-  const rows = alterations.map((a): [0, string, number, number, Uint8Array, Uint8Array] | [1, string, number] => {
-    if (a instanceof UserScramCredentialUpsertion) {
-      const info = a.credentialInfo();
-      return [0, a.user(), info.mechanism().type(), info.iterations(), a.password(), a.salt()];
-    }
-    if (a instanceof UserScramCredentialDeletion) return [1, a.user(), a.mechanism().type()];
-    throw new TypeError(`alterations must contain only UserScramCredentialUpsertion or UserScramCredentialDeletion, not ${kind(a)}`);
-  });
+  const rows =
+    alterations?.map((a): [0, string, number, number, Uint8Array, Uint8Array] | [1, string, number] | null => {
+      if (a === null) return null;
+      if (a instanceof UserScramCredentialUpsertion) {
+        const info = a.credentialInfo();
+        return [0, a.user(), info.mechanism().type(), info.iterations(), a.password(), a.salt()];
+      }
+      if (a instanceof UserScramCredentialDeletion) return [1, a.user(), a.mechanism().type()];
+      throw new TypeError(`alterations must contain only UserScramCredentialUpsertion or UserScramCredentialDeletion, not ${kind(a)}`);
+    }) ?? null;
   const box = native.adminAlterUserScramCredentials(
     handle,
     rows,
@@ -485,12 +507,17 @@ function delegationTokenOf(raw: unknown): DelegationToken {
  * The HMAC an RPC takes.
  *
  * @param value - the value given
+ * @param forms - the RPC's forms, for the check's order (throwKept)
+ * @param args - the call's argument
  * @returns the HMAC
  * @throws `TypeError` when it is null (the deviation the admin package
  *   lists) or not a Uint8Array
  */
-function hmacOf(value: unknown): Uint8Array {
-  if (value === null) throw new TypeError('hmac must not be null');
+function hmacOf(value: unknown, forms: JavaForms, args: unknown): Uint8Array {
+  // The FFI takes the HMAC as bytes, which carry no null: it would read one
+  // as empty. Java takes it and fails to serialize the request, its admin
+  // thread exiting. Goes when: the FFI reports a null HMAC.
+  if (value === null) throwKept(forms, args, 'hmac must not be null');
   if (!(value instanceof Uint8Array)) throw new TypeError(`hmac must be a Uint8Array, not ${kind(value)}`);
   return value;
 }
@@ -505,14 +532,8 @@ function hmacOf(value: unknown): Uint8Array {
  */
 export function createDelegationToken(handle: AdminHandle, options: unknown, count: number): CreateDelegationTokenResult {
   CREATE_DELEGATION_TOKEN_FORMS.match(options, count);
-  // Java's first read is the options' renewers, each dereferenced.
-  optionsFirst(CREATE_DELEGATION_TOKEN_FORMS, options);
-  const given = CREATE_DELEGATION_TOKEN_FORMS.value(options, 'options');
-  if (given instanceof CreateDelegationTokenOptions) {
-    const renewers = given.renewers() as Array<KafkaPrincipal | null> | null;
-    if (renewers === null) throw new TypeError('CreateDelegationTokenOptions.renewers must not be null');
-    if (renewers.includes(null)) throw new TypeError('CreateDelegationTokenOptions.renewers must not contain null');
-  }
+  // Null options, null renewers and a null renewer go to the FFI, which
+  // reports them.
   const box = native.adminCreateDelegationToken(
     handle,
     optionSetters(CREATE_DELEGATION_TOKEN_FORMS, options, CreateDelegationTokenOptions),
@@ -532,8 +553,7 @@ export function renewDelegationToken(handle: AdminHandle, args: unknown, count: 
   RENEW_DELEGATION_TOKEN_FORMS.match(args, count);
   // Java reads the options first (their timeout); it reads the HMAC when it
   // builds the request.
-  optionsFirst(RENEW_DELEGATION_TOKEN_FORMS, args);
-  const hmac = hmacOf(RENEW_DELEGATION_TOKEN_FORMS.value(args, 'hmac'));
+  const hmac = hmacOf(RENEW_DELEGATION_TOKEN_FORMS.value(args, 'hmac'), RENEW_DELEGATION_TOKEN_FORMS, args);
   const box = native.adminRenewDelegationToken(
     handle,
     hmac,
@@ -553,8 +573,7 @@ export function renewDelegationToken(handle: AdminHandle, args: unknown, count: 
 export function expireDelegationToken(handle: AdminHandle, args: unknown, count: number): ExpireDelegationTokenResult {
   EXPIRE_DELEGATION_TOKEN_FORMS.match(args, count);
   // As renewDelegationToken.
-  optionsFirst(EXPIRE_DELEGATION_TOKEN_FORMS, args);
-  const hmac = hmacOf(EXPIRE_DELEGATION_TOKEN_FORMS.value(args, 'hmac'));
+  const hmac = hmacOf(EXPIRE_DELEGATION_TOKEN_FORMS.value(args, 'hmac'), EXPIRE_DELEGATION_TOKEN_FORMS, args);
   const box = native.adminExpireDelegationToken(
     handle,
     hmac,
@@ -573,13 +592,8 @@ export function expireDelegationToken(handle: AdminHandle, args: unknown, count:
  */
 export function describeDelegationToken(handle: AdminHandle, options: unknown, count: number): DescribeDelegationTokenResult {
   DESCRIBE_DELEGATION_TOKEN_FORMS.match(options, count);
-  // Java reads the options first (their timeout); it reads the owners when
-  // it builds the request.
-  optionsFirst(DESCRIBE_DELEGATION_TOKEN_FORMS, options);
-  const given = DESCRIBE_DELEGATION_TOKEN_FORMS.value(options, 'options');
-  if (given instanceof DescribeDelegationTokenOptions && (given.owners() ?? []).includes(null as unknown as KafkaPrincipal)) {
-    throw new TypeError('DescribeDelegationTokenOptions.owners must not contain null');
-  }
+  // Null options, and a null owner, go to the FFI, which reports them
+  // (kafka_admin_DescribeDelegationTokenOptions_set_owners for the owner).
   const box = native.adminDescribeDelegationToken(
     handle,
     optionSetters(DESCRIBE_DELEGATION_TOKEN_FORMS, options, DescribeDelegationTokenOptions),

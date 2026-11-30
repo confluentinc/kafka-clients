@@ -36,16 +36,16 @@ export class DescribeConsumerGroupsResult {
    * The result over the futures of each group.
    *
    * @param futures - the futures, by group id, on its own
-   * @throws `TypeError` when they are not a map of futures (null is stored,
-   *   as Java's constructor stores it)
+   * @throws `TypeError` when they are not a map of futures (null, a null key
+   *   and a null future are stored, as Java's constructor stores them)
    */
   constructor(futures: ReadonlyMap<string, KafkaFuture<ConsumerGroupDescription>>);
   /**
    * The same as `new DescribeConsumerGroupsResult(futures)`.
    *
    * @param options - the futures, by group id, as a `Map` or a plain object
-   * @throws `TypeError` when they are not a map of futures (null is stored,
-   *   as Java's constructor stores it)
+   * @throws `TypeError` when they are not a map of futures (null, a null key
+   *   and a null future are stored, as Java's constructor stores them)
    */
   constructor(options: {
     /** The futures, by group id. */
@@ -64,11 +64,13 @@ export class DescribeConsumerGroupsResult {
     if (futures instanceof Map) entries = [...(futures as Map<unknown, unknown>)];
     else if (isPlainObject(futures)) entries = Object.entries(futures);
     else throw new TypeError(`futures must be a Map or a plain object, not ${kind(futures)}`);
+    // Java's constructor stores a null key and a null future too; all()
+    // refuses a null future through KafkaFuture.allOf, as Java's allOf does.
     const out = new Map<string, KafkaFuture<ConsumerGroupDescription>>();
     for (const [k, v] of entries) {
-      if (typeof k !== 'string') throw new TypeError(`futures must be keyed by strings, not ${kind(k)}`);
-      if (!(v instanceof KafkaFuture)) throw new TypeError(`futures must map to KafkaFuture, not ${kind(v)}`);
-      out.set(k, v as KafkaFuture<ConsumerGroupDescription>);
+      if (k !== null && typeof k !== 'string') throw new TypeError(`futures must be keyed by strings, not ${kind(k)}`);
+      if (v !== null && !(v instanceof KafkaFuture)) throw new TypeError(`futures must map to KafkaFuture, not ${kind(v)}`);
+      out.set(k as string, v as KafkaFuture<ConsumerGroupDescription>);
     }
     this.#futures = out;
   }
@@ -91,7 +93,7 @@ export class DescribeConsumerGroupsResult {
    *
    * @returns the future of the descriptions, by group id
    * @throws `TypeError` when it is given an argument: it only reads, or when
-   *   the futures are null (Java dereferences them)
+   *   the futures are null or hold a null future (Java dereferences them)
    */
   all(): KafkaFuture<Map<string, ConsumerGroupDescription>> {
     if (arguments.length !== 0) ALL_FORMS.match(undefined, arguments.length);

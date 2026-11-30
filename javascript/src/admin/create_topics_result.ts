@@ -38,32 +38,34 @@ const REPLICATION_FACTOR_FORMS = TOPIC_FORMS('replicationFactor');
 const VALUES_FORMS = new JavaForms('values', [[]], { reader: true });
 const ALL_FORMS = new JavaForms('all', [[]], { reader: true });
 
-/** The C result's per-topic futures (private). */
+/** The C result's per-topic futures (private), a null topic the C accessor's to report. */
 interface Refinements {
-  config(topic: string): KafkaFuture<Config | null>;
-  topicId(topic: string): KafkaFuture<Uuid>;
-  numPartitions(topic: string): KafkaFuture<number>;
-  replicationFactor(topic: string): KafkaFuture<number>;
+  config(topic: string | null): KafkaFuture<Config | null>;
+  topicId(topic: string | null): KafkaFuture<Uuid>;
+  numPartitions(topic: string | null): KafkaFuture<number>;
+  replicationFactor(topic: string | null): KafkaFuture<number>;
 }
 
 /** Java's `CreateTopicsResult.UNKNOWN`: an unknown partition count or replication factor. */
 const UNKNOWN = -1;
 
 /**
- * The topic of a refinement call.
+ * The topic of a refinement call: a null one goes to the C result's accessor,
+ * which reports it, when there is one.
  *
  * @param forms - the method's forms
  * @param args - the call's argument
  * @param count - how many arguments the call passed
- * @returns the topic
- * @throws `TypeError` for a null topic: Java's map has no future for it,
- *   which Java's refinement dereferences
+ * @param client - whether the result is the client's, over the C result
+ * @returns the topic, or null on the client's result
+ * @throws `TypeError` for a null topic on a result built in TypeScript:
+ *   Java's map has no future for it, which Java's refinement dereferences
  */
-function topicOf(forms: JavaForms, args: unknown, count: number): string {
+function topicOf(forms: JavaForms, args: unknown, count: number, client: boolean): string | null {
   forms.match(args, count);
   const topic = forms.value(args, 'topic');
-  if (topic === null) throw new TypeError('topic must not be null');
-  if (typeof topic !== 'string') throw new TypeError(`topic must be a string, not ${kind(topic)}`);
+  if (topic === null && !client) throw new TypeError('topic must not be null');
+  if (topic !== null && typeof topic !== 'string') throw new TypeError(`topic must be a string, not ${kind(topic)}`);
   return topic;
 }
 
@@ -103,10 +105,10 @@ export class CreateTopicsResult {
   static internalCreate(
     futures: Map<string, KafkaFuture<void>>,
     refinements: {
-      config(topic: string): KafkaFuture<Config | null>;
-      topicId(topic: string): KafkaFuture<Uuid>;
-      numPartitions(topic: string): KafkaFuture<number>;
-      replicationFactor(topic: string): KafkaFuture<number>;
+      config(topic: string | null): KafkaFuture<Config | null>;
+      topicId(topic: string | null): KafkaFuture<Uuid>;
+      numPartitions(topic: string | null): KafkaFuture<number>;
+      replicationFactor(topic: string | null): KafkaFuture<number>;
     },
   ): CreateTopicsResult {
     // The constructor stores the sources only; their type is the C result's.
@@ -199,8 +201,8 @@ export class CreateTopicsResult {
     topic: string;
   }): KafkaFuture<Config | null>;
   config(topic: unknown): KafkaFuture<Config | null> {
-    const t = topicOf(CONFIG_FORMS, topic, arguments.length);
-    return this.#refinements !== null ? this.#refinements.config(t) : this.#refine(t, (m) => m.config());
+    const t = topicOf(CONFIG_FORMS, topic, arguments.length, this.#refinements !== null);
+    return this.#refinements !== null ? this.#refinements.config(t) : this.#refine(t as string, (m) => m.config());
   }
 
   /**
@@ -233,8 +235,8 @@ export class CreateTopicsResult {
     topic: string;
   }): KafkaFuture<Uuid>;
   topicId(topic: unknown): KafkaFuture<Uuid> {
-    const t = topicOf(TOPIC_ID_FORMS, topic, arguments.length);
-    return this.#refinements !== null ? this.#refinements.topicId(t) : this.#refine(t, (m) => m.topicId() as Uuid);
+    const t = topicOf(TOPIC_ID_FORMS, topic, arguments.length, this.#refinements !== null);
+    return this.#refinements !== null ? this.#refinements.topicId(t) : this.#refine(t as string, (m) => m.topicId() as Uuid);
   }
 
   /**
@@ -267,8 +269,8 @@ export class CreateTopicsResult {
     topic: string;
   }): KafkaFuture<number>;
   numPartitions(topic: unknown): KafkaFuture<number> {
-    const t = topicOf(NUM_PARTITIONS_FORMS, topic, arguments.length);
-    return this.#refinements !== null ? this.#refinements.numPartitions(t) : this.#refine(t, (m) => m.numPartitions());
+    const t = topicOf(NUM_PARTITIONS_FORMS, topic, arguments.length, this.#refinements !== null);
+    return this.#refinements !== null ? this.#refinements.numPartitions(t) : this.#refine(t as string, (m) => m.numPartitions());
   }
 
   /**
@@ -301,8 +303,8 @@ export class CreateTopicsResult {
     topic: string;
   }): KafkaFuture<number>;
   replicationFactor(topic: unknown): KafkaFuture<number> {
-    const t = topicOf(REPLICATION_FACTOR_FORMS, topic, arguments.length);
-    return this.#refinements !== null ? this.#refinements.replicationFactor(t) : this.#refine(t, (m) => m.replicationFactor());
+    const t = topicOf(REPLICATION_FACTOR_FORMS, topic, arguments.length, this.#refinements !== null);
+    return this.#refinements !== null ? this.#refinements.replicationFactor(t) : this.#refine(t as string, (m) => m.replicationFactor());
   }
 }
 

@@ -659,24 +659,24 @@ test("createTopics' refinements: the config, the id, and a topic not in the requ
 test("a null argument or element: Java's NullPointerException as a TypeError naming the RPC's parameter", () => {
   const client = admin();
   // @ts-expect-error null: Java's describeTopics dereferences it
-  assert.throws(() => client.describeTopics({ topicNames: null }), { name: 'TypeError', message: 'topicNames must not be null' });
+  assert.throws(() => client.describeTopics({ topicNames: null }), { name: 'TypeError', message: 'topic_names must not be null' });
   assert.throws(() => client.describeTopics({ topicNames: 'abc' }), {
     name: 'TypeError',
     message: 'topicNames must be an iterable of strings, not string',
   });
   // @ts-expect-error a null element
-  assert.throws(() => client.createTopics([null]), { name: 'TypeError', message: 'newTopics must not contain null' });
+  assert.throws(() => client.createTopics([null]), { name: 'TypeError', message: 'new_topics must not contain null' });
   // @ts-expect-error a null value
   assert.throws(() => client.createPartitions({ newPartitions: { t: null } }), {
     name: 'TypeError',
-    message: 'newPartitions must not contain null',
+    message: 'new_partitions must not contain null',
   });
   const nullValue = /** @type {TopicPartitionMap<RecordsToDelete>} */ (
     /** @type {unknown} */ (new TopicPartitionMap([[new TopicPartition({ topic: 't', partition: 0 }), null]]))
   );
-  assert.throws(() => client.deleteRecords(nullValue), { name: 'TypeError', message: 'recordsToDelete must not contain null' });
+  assert.throws(() => client.deleteRecords(nullValue), { name: 'TypeError', message: 'records_to_delete must not contain null' });
   const nullKey = new TopicPartitionMap([[null, RecordsToDelete.beforeOffset(1n)]]);
-  assert.throws(() => client.deleteRecords(nullKey), { name: 'TypeError', message: 'recordsToDelete must not contain a null key' });
+  assert.throws(() => client.deleteRecords(nullKey), { name: 'TypeError', message: 'records_to_delete must not contain null' });
   const nullId = TopicCollection.ofTopicIds(/** @type {Uuid[]} */ (/** @type {unknown} */ ([null])));
   assert.throws(() => client.deleteTopics(nullId), { name: 'TypeError', message: 'topics must not contain null' });
   assert.throws(
@@ -968,9 +968,9 @@ test("the config calls' forms and null arguments: Java's NullPointerException as
   const client = admin();
   const res = resource(Type.TOPIC, 't');
   // @ts-expect-error a null collection, which the types forbid: Java dereferences it
-  assert.throws(() => client.describeConfigs(null), { name: 'TypeError', message: 'resources must not be null' });
+  assert.throws(() => client.describeConfigs(null), { name: 'TypeError', message: 'config_resources must not be null' });
   // @ts-expect-error a null element, which the types forbid: Java dereferences it
-  assert.throws(() => client.describeConfigs([null]), { name: 'TypeError', message: 'resources must not contain null' });
+  assert.throws(() => client.describeConfigs([null]), { name: 'TypeError', message: 'config_resources must not contain null' });
   // @ts-expect-error a bare string where Java takes a collection
   assert.throws(() => client.describeConfigs('t'), {
     name: 'TypeError',
@@ -983,7 +983,7 @@ test("the config calls' forms and null arguments: Java's NullPointerException as
   });
   assert.throws(() => client.incrementalAlterConfigs(new ConfigResourceMap([[null, []]])), {
     name: 'TypeError',
-    message: 'configs must not contain a null key',
+    message: 'configs must not contain null',
   });
   // @ts-expect-error a null element, which the types forbid: Java dereferences each operation
   assert.throws(() => client.incrementalAlterConfigs(new ConfigResourceMap([[res, [null]]])), {
@@ -1008,7 +1008,7 @@ test("the config calls' forms and null arguments: Java's NullPointerException as
   assert.throws(() => client.describeLogDirs('0'), { name: 'TypeError', message: 'brokers must be an iterable of numbers, not a string' });
   assert.throws(() => client.alterReplicaLogDirs(new TopicPartitionReplicaMap([[null, '/a']])), {
     name: 'TypeError',
-    message: 'replicaAssignment must not contain a null key',
+    message: 'replica_assignment must not contain null',
   });
   // @ts-expect-error a null element, which the types forbid: Java dereferences it
   assert.throws(() => client.describeReplicaLogDirs([null]), { name: 'TypeError', message: 'replicas must not contain null' });
@@ -1388,7 +1388,7 @@ test("the leader, reassignment and offset calls' arguments: Java's nulls as Type
   assert.throws(
     // @ts-expect-error a null the types forbid: Java's request builder dereferences it
     () => client.electLeaders({ electionType: null, partitions: null }),
-    { name: 'TypeError', message: 'electionType must not be null' },
+    { name: 'TypeError', message: 'election_type must not be null' },
   );
   assert.throws(
     // @ts-expect-error a wrong argument: a string is no iterable of TopicPartition
@@ -1412,7 +1412,7 @@ test("the leader, reassignment and offset calls' arguments: Java's nulls as Type
   );
   assert.throws(() => client.alterPartitionReassignments(new TopicPartitionMap([[null, null]])), {
     name: 'TypeError',
-    message: 'reassignments must not contain a null key',
+    message: 'reassignments must not contain null',
   });
   assert.throws(
     // @ts-expect-error a null the types forbid: Java's (Set) form calls Optional.of(partitions)
@@ -1426,7 +1426,7 @@ test("the leader, reassignment and offset calls' arguments: Java's nulls as Type
   assert.throws(
     // @ts-expect-error a null the types forbid: Java's putAll dereferences it
     () => client.updateEndOffsets(null),
-    { name: 'TypeError', message: 'newOffsets must not be null' },
+    { name: 'TypeError', message: 'new_offsets must not be null' },
   );
   for (const update of [
     // @ts-expect-error a wrong argument: Java's Map<TopicPartition, Long> is a TopicPartitionMap
@@ -1726,69 +1726,128 @@ test('removeMembersFromConsumerGroup in several worker threads: each call carrie
   assert.equal(r.stdout, '[0,0,0,0,0,0,0,0]\n');
 }, 150000);
 
-test("the checks run in Java's order: options first, where Java's body reads them before the arguments it only stores", async () => {
+test('a check kept for a null the FFI cannot carry reports null options first, as Java reads the options before it fails on that null', async () => {
   const mock = new MockAdminClient();
-  for (const call of [
-    // @ts-expect-error nulls the types forbid: Java's first statement is options.reason()
-    () => mock.removeMembersFromConsumerGroup({ groupId: null, options: null }),
-    // @ts-expect-error nulls the types forbid: Java's handler stores the partitions, then reads options.timeoutMs()
-    () => mock.deleteConsumerGroupOffsets({ groupId: 'g', partitions: null, options: null }),
-    // @ts-expect-error nulls the types forbid: Java's handler stores the offsets, then reads options.timeoutMs()
-    () => mock.alterConsumerGroupOffsets({ groupId: null, offsets: null, options: null }),
-    // @ts-expect-error nulls the types forbid: Java reads options.requireStable() first
-    () => mock.listConsumerGroupOffsets({ groupId: null, options: null }),
-    // @ts-expect-error nulls the types forbid: Java reads options.timeoutMs() before the election type
-    () => mock.electLeaders({ electionType: null, partitions: null, options: null }),
-    // @ts-expect-error nulls the types forbid: Java reads options.timeoutMs() before the types
-    () => mock.listConfigResources({ configResourceTypes: null, options: null }),
-  ]) {
-    assert.throws(call, { name: 'TypeError', message: 'options must not be null' });
-  }
   const tpNullTopic = new TopicPartition({ topic: null, partition: 0 });
+  const nullEntry = new AlterConfigOp({ configEntry: null, operationType: AlterConfigOp.OpType.SET });
   for (const call of [
-    // @ts-expect-error nulls the types forbid: Java iterates the ids, storing a null one, before options.includeAuthorizedOperations()
-    () => mock.describeConsumerGroups({ groupIds: [null], options: null }),
-    // @ts-expect-error nulls the types forbid: likewise for the classic groups
-    () => mock.describeClassicGroups({ groupIds: [null], options: null }),
-    // @ts-expect-error nulls the types forbid: Java reads options.timeoutMs() before it uses the ids
-    () => mock.deleteConsumerGroups({ groupIds: [null], options: null }),
-    // @ts-expect-error nulls the types forbid: Java reads options.timeoutMs() for each broker's call before it unboxes the id
-    () => mock.describeLogDirs({ brokers: [null], options: null }),
-    // @ts-expect-error nulls the types forbid: Java reads the operations only when it builds the request
-    () => mock.incrementalAlterConfigs({ configs: new ConfigResourceMap([[resource(Type.TOPIC, 't'), null]]), options: null }),
     // @ts-expect-error nulls the types forbid: Java reads a key's topic only when it builds the request
     () => mock.listOffsets({ topicPartitionOffsets: new TopicPartitionMap([[tpNullTopic, OffsetSpec.latest()]]), options: null }),
+    // @ts-expect-error nulls the types forbid: Java reads the operations only when it builds the request
+    () => mock.incrementalAlterConfigs({ configs: new ConfigResourceMap([[resource(Type.TOPIC, 't'), [nullEntry]]]), options: null }),
+    // @ts-expect-error nulls the types forbid: Java reads the partitions' topics when it builds the request
+    () => mock.deleteConsumerGroupOffsets({ groupId: 'g', partitions: [tpNullTopic], options: null }),
+    // @ts-expect-error nulls the types forbid: likewise for the reassignments' keys
+    () => mock.alterPartitionReassignments({ reassignments: new TopicPartitionMap([[tpNullTopic, null]]), options: null }),
   ]) {
     assert.throws(call, { name: 'TypeError', message: 'options must not be null' });
   }
-  // A null collection or key Java dereferences first.
-  assert.throws(
-    // @ts-expect-error nulls the types forbid: Java iterates the ids first
-    () => mock.describeConsumerGroups({ groupIds: null, options: null }),
-    { name: 'TypeError', message: 'groupIds must not be null' },
-  );
-  assert.throws(
-    // @ts-expect-error nulls the types forbid: Java's unmodifiable map refuses a null key first
-    () => mock.listOffsets({ topicPartitionOffsets: new TopicPartitionMap([[null, OffsetSpec.latest()]]), options: null }),
-    { name: 'TypeError', message: 'topicPartitionOffsets must not contain a null key' },
-  );
-  assert.throws(
-    // @ts-expect-error nulls the types forbid: Java's nodeFor dereferences each resource first
-    () => mock.incrementalAlterConfigs({ configs: new ConfigResourceMap([[null, []]]), options: null }),
-    { name: 'TypeError', message: 'configs must not contain a null key' },
-  );
-  // The (Map, options) form reads groupSpecs.keySet() before the options.
-  // @ts-expect-error nulls the types forbid: Java's first dereference is groupSpecs
-  assert.throws(() => mock.listConsumerGroupOffsets({ groupSpecs: null, options: null }), {
+  // The kept check itself, when the options are given.
+  assert.throws(() => mock.listOffsets(new TopicPartitionMap([[tpNullTopic, OffsetSpec.latest()]])), {
     name: 'TypeError',
-    message: 'groupSpecs must not be null',
+    message: 'topicPartitionOffsets must not contain a TopicPartition with a null topic',
   });
-  // A null spec is read only when the request is built: the options first.
-  // @ts-expect-error nulls the types forbid: Java reads options.requireStable() before the specs
-  assert.throws(() => mock.listConsumerGroupOffsets({ groupSpecs: { g: null }, options: null }), {
-    name: 'TypeError',
-    message: 'options must not be null',
-  });
+  await mock.close();
+});
+
+// A Result's accessor that returns a collection builds a new one on each call
+// (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family): a
+// change the caller makes to it reaches neither the Result nor a later call.
+test("the Results' map accessors build a new map on each call, which the caller may change", async () => {
+  const { AlterClientQuotasOptions, FeatureUpdate } = require('@confluentinc/kafka-javascript/admin');
+  const { ClientQuotaAlteration, ClientQuotaEntity } = require('@confluentinc/kafka-javascript/common/quota');
+  const mock = new MockAdminClient();
+  const t = new TopicPartition({ topic: 't', partition: 0 });
+  const r = new TopicPartitionReplica({ topic: 't', partition: 0, brokerId: 0 });
+  const res = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 't' });
+  const entity = new ClientQuotaEntity(new Map([['user', 'a']]));
+  const ids = TopicCollection.ofTopicIds([Uuid.randomUuid()]);
+  const update = new FeatureUpdate({ maxVersionLevel: 1, upgradeType: FeatureUpdate.UpgradeType.UPGRADE });
+  /** @typedef {{ size: number | (() => number), clear(): void }} AnyMap */
+  /** @type {Array<[string, () => AnyMap | null]>} */
+  const accessors = [];
+  /**
+   * @template R
+   * @param {string} name
+   * @param {R} result
+   * @param {(result: R) => unknown} read
+   */
+  const add = (name, result, read) => accessors.push([name, () => /** @type {AnyMap | null} */ (read(result))]);
+  add('AlterConfigsResult.values', mock.incrementalAlterConfigs(new ConfigResourceMap([[res, []]])), (x) => x.values());
+  add(
+    'AlterClientQuotasResult.values',
+    mock.alterClientQuotas({ entries: [new ClientQuotaAlteration({ entity, ops: [] })], options: new AlterClientQuotasOptions() }),
+    (x) => x.values(),
+  );
+  add('AlterPartitionReassignmentsResult.values', mock.alterPartitionReassignments(new TopicPartitionMap([[t, null]])), (x) => x.values());
+  add('AlterReplicaLogDirsResult.values', mock.alterReplicaLogDirs(new TopicPartitionReplicaMap([[r, '/d']])), (x) => x.values());
+  add('CreatePartitionsResult.values', mock.createPartitions({ newPartitions: { t: NewPartitions.increaseTo(2) } }), (x) => x.values());
+  add('DeleteTopicsResult.topicNameValues', mock.deleteTopics(['t']), (x) => x.topicNameValues());
+  add('DeleteTopicsResult.topicIdValues', mock.deleteTopics(ids), (x) => x.topicIdValues());
+  add('DeleteRecordsResult.lowWatermarks', mock.deleteRecords(new TopicPartitionMap()), (x) => x.lowWatermarks());
+  add('DescribeConfigsResult.values', mock.describeConfigs([res]), (x) => x.values());
+  add('DescribeLogDirsResult.descriptions', mock.describeLogDirs([0]), (x) => x.descriptions());
+  add('DescribeReplicaLogDirsResult.values', mock.describeReplicaLogDirs([r]), (x) => x.values());
+  add('DescribeTopicsResult.topicNameValues', mock.describeTopics(['t']), (x) => x.topicNameValues());
+  add('DescribeTopicsResult.topicIdValues', mock.describeTopics(ids), (x) => x.topicIdValues());
+  add('UpdateFeaturesResult.values', mock.updateFeatures({ featureUpdates: { f: update } }), (x) => x.values());
+  const sizeOf = (/** @type {AnyMap} */ m) => (typeof m.size === 'function' ? m.size() : m.size);
+  for (const [name, read] of accessors) {
+    const first = read();
+    const second = read();
+    assert.ok(first !== null && second !== null, name);
+    assert.notEqual(first, second, `${name}: the same map twice`);
+    const before = sizeOf(second);
+    first.clear();
+    assert.equal(sizeOf(/** @type {AnyMap} */ (read())), before, `${name}: a change reached the Result`);
+  }
+  await mock.close();
+});
+
+test("a null the FFI takes goes to it, whose checks then run in the FFI's order", async () => {
+  const mock = new MockAdminClient();
+  for (const [call, message] of /** @type {Array<[() => unknown, string]>} */ ([
+    // @ts-expect-error nulls the types forbid
+    [() => mock.removeMembersFromConsumerGroup({ groupId: null, options: null }), 'group_id must not be null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.electLeaders({ electionType: null, partitions: null, options: null }), 'election_type must not be null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.listConsumerGroupOffsets({ groupSpecs: { g: null }, options: null }), 'group_specs must not contain null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.deleteConsumerGroupOffsets({ groupId: 'g', partitions: null, options: null }), 'partitions must not be null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.alterConsumerGroupOffsets({ groupId: null, offsets: null, options: null }), 'group_id must not be null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.listConsumerGroupOffsets({ groupId: null, options: null }), 'group_id must not be null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.listConfigResources({ configResourceTypes: null, options: null }), 'config_resource_types must not be null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.describeConsumerGroups({ groupIds: [null], options: null }), 'group_ids must not contain null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.describeClassicGroups({ groupIds: [null], options: null }), 'group_ids must not contain null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.deleteConsumerGroups({ groupIds: [null], options: null }), 'group_ids must not contain null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.describeLogDirs({ brokers: [null], options: null }), 'brokers must not contain null'],
+    [
+      // @ts-expect-error nulls the types forbid
+      () => mock.incrementalAlterConfigs({ configs: new ConfigResourceMap([[resource(Type.TOPIC, 't'), null]]), options: null }),
+      'configs must not contain null',
+    ],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.describeConsumerGroups({ groupIds: null, options: null }), 'group_ids must not be null'],
+    [
+      // @ts-expect-error nulls the types forbid
+      () => mock.listOffsets({ topicPartitionOffsets: new TopicPartitionMap([[null, OffsetSpec.latest()]]), options: null }),
+      'topic_partition_offsets must not contain null',
+    ],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.incrementalAlterConfigs({ configs: new ConfigResourceMap([[null, []]]), options: null }), 'configs must not contain null'],
+    // @ts-expect-error nulls the types forbid
+    [() => mock.listConsumerGroupOffsets({ groupSpecs: null, options: null }), 'group_specs must not be null'],
+  ])) {
+    assert.throws(call, { name: 'TypeError', message });
+  }
   await mock.close();
 });
 
@@ -2421,4 +2480,164 @@ describe("an admin call whose answer the addon can't build", () => {
     await mock.close();
     assert.equal(await mock.describeCluster().clusterId().get(), MockAdminClient.DEFAULT_CLUSTER_ID);
   }, 10000);
+});
+
+// The admin client's nulls: the binding repeats none of Java's null checks
+// (javascript/CLAUDE.md, JavaScript Binding Conventions, Errors). A null
+// collection, map, key, value or element goes to the FFI, whose
+// NullPointerException is a TypeError naming the C parameter; a null the
+// addon cannot carry keeps the binding's check, which reports null options
+// first where Java reads them first. The calls throw before any request, so
+// the client needs no broker.
+describe('null arguments', () => {
+  const assert = require('node:assert/strict');
+
+  const {
+    AbortTransactionSpec,
+    Admin,
+    AlterConfigOp,
+    ConfigEntry,
+    CreateDelegationTokenOptions,
+    CreateTopicsOptions,
+    FeatureUpdate,
+    ListConfigResourcesOptions,
+    ListConsumerGroupOffsetsSpec,
+    ListPartitionReassignmentsOptions,
+    MockAdminClient,
+    NewTopic,
+    OffsetSpec,
+    RecordsToDelete,
+    RemoveMembersFromConsumerGroupOptions,
+  } = require('@confluentinc/kafka-javascript/admin');
+  const { ConfigResource, ConfigResourceMap } = require('@confluentinc/kafka-javascript/common/config');
+  const { OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
+  const {
+    ElectionType,
+    TopicCollection,
+    TopicPartition,
+    TopicPartitionMap,
+    TopicPartitionReplicaMap,
+  } = require('@confluentinc/kafka-javascript/common');
+
+  // Java's null where the types forbid it.
+  const NULL = /** @type {never} */ (/** @type {unknown} */ (null));
+  const TP = new TopicPartition({ topic: 't', partition: 0 });
+  const TP_NULL_TOPIC = new TopicPartition({ topic: NULL, partition: 0 });
+  const RESOURCE = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 't' });
+
+  /**
+   * An admin client over an unreachable bootstrap address.
+   */
+  function admin() {
+    return Admin.create({ 'bootstrap.servers': '127.0.0.1:1' });
+  }
+
+  /**
+   * Asserts that each call throws the FFI's TypeError: built from the FFI's
+   * error (fromNative, in src/internal/errors.ts), not by a check of the
+   * binding's own, which some messages coincide with.
+   *
+   * @param {Array<[string, () => unknown, string]>} cases - each call's name, the call and the FFI's message
+   */
+  function assertFfiNulls(cases) {
+    for (const [name, call, message] of cases) {
+      assert.throws(call, (/** @type {unknown} */ error) => {
+        assert.ok(error instanceof TypeError, `${name}: ${String(error)}`);
+        assert.equal(error.message, message, name);
+        assert.match(String(error.stack), /\bfromNative\b/, `${name}: not the FFI's error`);
+        return true;
+      });
+    }
+  }
+
+  test("MockAdminClient's own calls and Builder: a null goes to the FFI; a null offset or group config value keeps its check", async () => {
+    const mock = new MockAdminClient();
+    try {
+      assertFfiNulls([
+        [
+          'MockAdminClient(a null broker)',
+          () => new MockAdminClient({ brokers: [NULL], controller: NULL }),
+          'brokers must not contain null',
+        ],
+        ['Builder.brokers(a null broker)', () => new MockAdminClient.Builder().brokers([NULL]), 'brokers must not contain null'],
+        [
+          'addTopic(null partitions)',
+          () => mock.addTopic({ internal: false, name: 'x', partitions: NULL, configs: null }),
+          'partitions must not be null',
+        ],
+        [
+          'addTopic([null])',
+          () => mock.addTopic({ internal: false, name: 'x', partitions: [NULL], configs: null }),
+          'partitions must not contain null',
+        ],
+        ['updateBeginningOffsets(null)', () => mock.updateBeginningOffsets(NULL), 'new_offsets must not be null'],
+        [
+          'updateEndOffsets(a null key)',
+          () => mock.updateEndOffsets(new TopicPartitionMap([[NULL, 1n]])),
+          'new_offsets must not contain null',
+        ],
+        [
+          'updateBeginningOffsets(a null key)',
+          () => mock.updateBeginningOffsets(new TopicPartitionMap([[NULL, 1n]])),
+          'new_offsets must not contain null',
+        ],
+        [
+          'updateConsumerGroupOffsets(a null key)',
+          () => mock.updateConsumerGroupOffsets(new TopicPartitionMap([[NULL, 1n]])),
+          'new_offsets must not contain null',
+        ],
+        [
+          'Builder.featureLevels(a null key)',
+          () => new MockAdminClient.Builder().featureLevels(new Map([[NULL, 1]])),
+          'feature_levels must not contain null',
+        ],
+        [
+          'Builder.featureLevels(a null level)',
+          () => new MockAdminClient.Builder().featureLevels(new Map([['f', NULL]])),
+          'feature_levels must not contain null',
+        ],
+        [
+          'Builder.minSupportedFeatureLevels(a null level)',
+          () => new MockAdminClient.Builder().minSupportedFeatureLevels(new Map([['f', NULL]])),
+          'min_supported_feature_levels must not contain null',
+        ],
+        [
+          'Builder.maxSupportedFeatureLevels(a null key)',
+          () => new MockAdminClient.Builder().maxSupportedFeatureLevels(new Map([[NULL, 1]])),
+          'max_supported_feature_levels must not contain null',
+        ],
+        [
+          'Builder.defaultGroupConfigs(a null key)',
+          () => new MockAdminClient.Builder().defaultGroupConfigs(new Map([[NULL, 'v']])),
+          'default_group_configs must not contain null',
+        ],
+        [
+          'Builder.brokerLogDirs(a null list)',
+          () => new MockAdminClient.Builder().brokerLogDirs([NULL]),
+          'broker_log_dirs must not contain null',
+        ],
+        [
+          'Builder.brokerLogDirs(a null string)',
+          () => new MockAdminClient.Builder().brokerLogDirs([[NULL]]),
+          'broker_log_dirs must not contain null',
+        ],
+      ]);
+      // The FFI reads a null offset as 0 and a null group config value as "":
+      // the kept checks.
+      assert.throws(() => mock.updateEndOffsets(new TopicPartitionMap([[TP, NULL]])), {
+        name: 'TypeError',
+        message: 'newOffsets must not contain null',
+      });
+      assert.throws(() => mock.updateEndOffsets(new TopicPartitionMap([[TP_NULL_TOPIC, 1n]])), {
+        name: 'TypeError',
+        message: 'newOffsets must not contain a TopicPartition with a null topic',
+      });
+      assert.throws(() => new MockAdminClient.Builder().defaultGroupConfigs(new Map([['k', NULL]])), {
+        name: 'TypeError',
+        message: 'defaultGroupConfigs must not contain a null value',
+      });
+    } finally {
+      await mock.close();
+    }
+  });
 });

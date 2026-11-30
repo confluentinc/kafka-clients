@@ -465,8 +465,8 @@ static const AdminAccessor* accessor_named(napi_env env, const AdminResultDesc* 
 
 // adminResultFuture(handle, box, name, key): the future accessor `name` of the
 // result hands out, its key `null` (an accessor of no key, `all()`) or a
-// string (`config(topic)`), as a slot number. Throws the core's error when the
-// accessor fails.
+// string (`config(topic)`, a null one a NULL key, which the accessor
+// reports), as a slot number. Throws the core's error when the accessor fails.
 napi_value js_admin_result_future(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -487,8 +487,8 @@ napi_value js_admin_result_future(napi_env env, napi_callback_info info) {
     if (acc->one != NULL) {
         err = FFI_SET(future, acc->one(r->result, &ffi_err));
     } else if (acc->by_str != NULL) {
-        char* key = js_string_dup(env, argv[3], "the accessor's key must be a string");
-        if (key == NULL) return NULL;
+        char* key = is_js_null(env, argv[3]) ? NULL : js_string_dup(env, argv[3], "the accessor's key must be a string");
+        if (key == NULL && !is_js_null(env, argv[3])) return NULL;
         err = FFI_SET(future, acc->by_str(r->result, key, &ffi_err));
         free(key);
     } else if (acc->by_js != NULL) {
@@ -938,19 +938,21 @@ static napi_value admin_handle_new(napi_env env, kafka_admin_Admin_t* owned, kaf
 }
 
 // adminCreate(entries): a native handle over Admin.create(configs), `entries`
-// an array of [key, value] byte pairs (encodeLikeJava's). Throws a KafkaError
-// when the configuration is rejected or the client cannot be built.
+// an array of [key, value] byte pairs (encodeLikeJava's), or null, a NULL map
+// the FFI reports. Throws a KafkaError when the configuration is rejected or
+// the client cannot be built.
 napi_value js_admin_create(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
     NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
     bool is_array = false;
-    if (argc != 1 || napi_is_array(env, argv[0], &is_array) != napi_ok || !is_array) {
+    int null_configs = argc == 1 && is_js_null(env, argv[0]);
+    if (argc != 1 || (!null_configs && (napi_is_array(env, argv[0], &is_array) != napi_ok || !is_array))) {
         napi_throw_type_error(env, NULL, "adminCreate(entries)");
         return NULL;
     }
     uint32_t count = 0;
-    NAPI_CHECK(env, napi_get_array_length(env, argv[0], &count), NULL);
+    if (!null_configs) NAPI_CHECK(env, napi_get_array_length(env, argv[0], &count), NULL);
     char** strings = (char**)calloc((size_t)count * 2 + 1, sizeof(char*));
     if (strings == NULL) {
         napi_throw_error(env, NULL, "out of memory");
@@ -962,7 +964,7 @@ napi_value js_admin_create(napi_env env, napi_callback_info info) {
     kafka_admin_Admin_t* owned = NULL;
     int thrown = 0;
     // A C-built kafka_Map_t borrows its char * keys and values: freed after it.
-    kafka_common_Error_t* err = FFI_SET(props, kafka_Map_new_err(&ffi_err));
+    kafka_common_Error_t* err = null_configs ? NULL : FFI_SET(props, kafka_Map_new_err(&ffi_err));
     for (uint32_t i = 0; err == NULL && !thrown && i < count; i++) {
         napi_value entry, k, v;
         if (napi_get_element(env, argv[0], i, &entry) != napi_ok || napi_get_element(env, entry, 0, &k) != napi_ok
@@ -1077,8 +1079,9 @@ static void string_list_destroy(void* item, kafka_common_Error_t** out_err) {
     kafka_List_destroy_err(list, out_err);
 }
 
-// An array of JS node fields as an owned kafka_List_t of owned nodes, or NULL
-// with an exception pending; `null` is NULL with none (*is_null set).
+// An array of JS node fields as an owned kafka_List_t of owned nodes (a null
+// node a NULL item, for the FFI to report), or NULL with an exception
+// pending; `null` is NULL with none (*is_null set).
 kafka_List_t* admin_nodes_from_js(napi_env env, napi_value array, int* is_null) {
     napi_valuetype type;
     *is_null = 0;
@@ -1102,13 +1105,14 @@ kafka_List_t* admin_nodes_from_js(napi_env env, napi_value array, int* is_null) 
     for (uint32_t i = 0; i < count; i++) {
         napi_value item;
         kafka_common_Node_t* n = NULL;
-        if (napi_get_element(env, array, i, &item) != napi_ok || (n = admin_node_from_js(env, item)) == NULL) {
+        if (napi_get_element(env, array, i, &item) != napi_ok
+            || (!is_js_null(env, item) && (n = admin_node_from_js(env, item)) == NULL)) {
             admin_list_free(env, list, node_destroy);
             return NULL;
         }
         err = FFI_ERR(kafka_List_add_err(list, n, &ffi_err));
         if (err != NULL) {
-            FFI_DISCARD(kafka_common_Node_destroy_err(n, &ffi_err));
+            if (n != NULL) FFI_DISCARD(kafka_common_Node_destroy_err(n, &ffi_err));
             admin_list_free(env, list, node_destroy);
             error_throw_owned(env, err);
             return NULL;
@@ -1225,7 +1229,8 @@ napi_value js_mock_admin_builder_new(napi_env env, napi_callback_info info) {
 
 // An array of [string, number] pairs as an owned kafka_Map_t of malloc'ed
 // keys to boxed int16 values (`shorts`) or of malloc'ed strings, or NULL with
-// an exception pending; `null` is NULL with none (*is_null set).
+// an exception pending; `null` is NULL with none (*is_null set). A null key,
+// or a null level, is a NULL one, for the FFI to report.
 static kafka_Map_t* pairs_map(napi_env env, napi_value pairs, int shorts, int* is_null) {
     napi_valuetype type;
     *is_null = 0;
@@ -1248,11 +1253,14 @@ static kafka_Map_t* pairs_map(napi_env env, napi_value pairs, int shorts, int* i
         char* key = NULL;
         void* value = NULL;
         if (napi_get_element(env, pairs, i, &pair) != napi_ok || napi_get_element(env, pair, 0, &k) != napi_ok
-            || napi_get_element(env, pair, 1, &v) != napi_ok || (key = js_string_dup(env, k, "a map key must be a string")) == NULL) {
+            || napi_get_element(env, pair, 1, &v) != napi_ok
+            || (!is_js_null(env, k) && (key = js_string_dup(env, k, "a map key must be a string")) == NULL)) {
             admin_map_free(env, map);
             return NULL;
         }
-        if (shorts) {
+        if (shorts && is_js_null(env, v)) {
+            value = NULL;
+        } else if (shorts) {
             int32_t n = 0;
             int16_t* box = (int16_t*)malloc(sizeof(int16_t));
             if (box == NULL || napi_get_value_int32(env, v, &n) != napi_ok) {
@@ -1303,8 +1311,9 @@ void admin_map_free(napi_env env, kafka_Map_t* map) {
 }
 
 // An array of arrays of strings as an owned kafka_List_t of owned lists of
-// malloc'ed strings, or NULL with an exception pending; `null` is NULL with
-// none (*is_null set).
+// malloc'ed strings (a null list or string a NULL item, for the FFI to
+// report), or NULL with an exception pending; `null` is NULL with none
+// (*is_null set).
 static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null) {
     napi_valuetype type;
     *is_null = 0;
@@ -1326,7 +1335,16 @@ static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null)
         napi_value inner_value;
         uint32_t n = 0;
         kafka_List_t* inner = NULL;
-        if (napi_get_element(env, arrays, i, &inner_value) != napi_ok || napi_get_array_length(env, inner_value, &n) != napi_ok) {
+        if (napi_get_element(env, arrays, i, &inner_value) != napi_ok) {
+            admin_list_free(env, outer, string_list_destroy);
+            js_throw_last_napi_error(env, "napi_get_element");
+            return NULL;
+        }
+        if (is_js_null(env, inner_value)) {
+            err = FFI_ERR(kafka_List_add_err(outer, NULL, &ffi_err));
+            continue;
+        }
+        if (napi_get_array_length(env, inner_value, &n) != napi_ok) {
             admin_list_free(env, outer, string_list_destroy);
             napi_throw_type_error(env, NULL, "brokerLogDirs must be an array of arrays of strings");
             return NULL;
@@ -1341,7 +1359,7 @@ static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null)
             napi_value s_value;
             char* s = NULL;
             if (napi_get_element(env, inner_value, j, &s_value) != napi_ok
-                || (s = js_string_dup(env, s_value, "a log dir must be a string")) == NULL) {
+                || (!is_js_null(env, s_value) && (s = js_string_dup(env, s_value, "a log dir must be a string")) == NULL)) {
                 admin_list_free(env, outer, string_list_destroy);
                 return NULL;
             }

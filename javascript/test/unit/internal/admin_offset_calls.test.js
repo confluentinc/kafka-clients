@@ -73,8 +73,8 @@ test("each OffsetSpec's number is offset_spec_of's case building the spec of its
 });
 
 test('an empty set of partitions crosses as an empty list, not as every partition', () => {
-  assert.deepEqual(calls.partitionPairs([], 'partitions'), []);
+  assert.deepEqual(calls.partitionPairs([], 'partitions', null, undefined), []);
   const tp = new TopicPartition({ topic: 't', partition: 1 });
   // A Set<TopicPartition>: equal partitions once.
-  assert.deepEqual(calls.partitionPairs([tp, new TopicPartition({ topic: 't', partition: 1 })], 'partitions'), [['t', 1]]);
+  assert.deepEqual(calls.partitionPairs([tp, new TopicPartition({ topic: 't', partition: 1 })], 'partitions', null, undefined), [['t', 1]]);
 });

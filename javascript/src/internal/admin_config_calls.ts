@@ -24,7 +24,7 @@ import native = require('./native');
 import { JavaForms, kind } from './args';
 import { adminFuture, adminFutures } from './admin_result';
 import type { AdminHandle } from './admin_result';
-import { configOf, instancesOf, optionSetters, rpcForms, voidOf, optionsFirst } from './admin_calls';
+import { configOf, instancesOf, optionSetters, rpcForms, voidOf, throwKept } from './admin_calls';
 import { checkInt } from './java_number';
 import { ConfigResource } from '../common/config/config_resource';
 import { ConfigResourceMap } from '../common/config/config_resource_map';
@@ -182,7 +182,10 @@ function isIterable(value: unknown): value is Iterable<unknown> {
  */
 export function describeConfigs(handle: AdminHandle, args: unknown, count: number): DescribeConfigsResult {
   DESCRIBE_CONFIGS_FORMS.match(args, count);
-  const resources = instancesOf(DESCRIBE_CONFIGS_FORMS.value(args, 'resources'), 'resources', ConfigResource).map(configResourceFields);
+  const resources =
+    instancesOf(DESCRIBE_CONFIGS_FORMS.value(args, 'resources'), 'resources', ConfigResource)?.map((r) =>
+      r === null ? null : configResourceFields(r),
+    ) ?? null;
   const box = native.adminDescribeConfigs(handle, resources, optionSetters(DESCRIBE_CONFIGS_FORMS, args, DescribeConfigsOptions));
   const futures = adminFutures(handle, box, 'values', configResourceOf, (raw) => configOf(raw) as Config) ?? [];
   return DescribeConfigsResult.internalCreate(new ConfigResourceMap<KafkaFuture<Config>>(futures));
@@ -200,33 +203,41 @@ export function describeConfigs(handle: AdminHandle, args: unknown, count: numbe
 export function incrementalAlterConfigs(handle: AdminHandle, args: unknown, count: number): AlterConfigsResult {
   INCREMENTAL_ALTER_CONFIGS_FORMS.match(args, count);
   const configs = INCREMENTAL_ALTER_CONFIGS_FORMS.value(args, 'configs');
-  if (configs === null) throw new TypeError('configs must not be null');
-  if (!(configs instanceof ConfigResourceMap)) {
+  if (configs !== null && !(configs instanceof ConfigResourceMap)) {
     throw new TypeError(`configs must be a ConfigResourceMap, not ${kind(configs)}: build one with new ConfigResourceMap()`);
   }
-  const entries: Array<[[number, string], Array<[number, string, string | null]>]> = [];
-  // Java's KafkaAdminClient dereferences each resource first (nodeFor), then
-  // reads options.timeoutMs() for its calls, and the operations only when it
-  // builds the request.
-  const given = [...(configs as ConfigResourceMap<unknown>)];
-  for (const [resource] of given) if (resource === null) throw new TypeError('configs must not contain a null key');
-  if (given.length > 0) optionsFirst(INCREMENTAL_ALTER_CONFIGS_FORMS, args);
-  for (const [resource, ops] of given) {
-    if (resource === null) throw new TypeError('configs must not contain a null key');
-    if (ops === null) throw new TypeError('configs must not contain null');
-    if (typeof ops === 'string' || !isIterable(ops))
-      throw new TypeError(`configs must map to iterables of AlterConfigOp, not ${kind(ops)}`);
-    const rows: Array<[number, string, string | null]> = [];
-    for (const op of ops) {
-      if (op === null) throw new TypeError('configs must not contain null');
-      if (!(op instanceof AlterConfigOp)) throw new TypeError(`configs must contain only AlterConfigOp, not ${kind(op)}`);
-      const entry = op.configEntry();
-      const opType = op.opType();
-      if (entry === null) throw new TypeError('configs must not contain an AlterConfigOp with a null configEntry');
-      if (opType === null) throw new TypeError('configs must not contain an AlterConfigOp with a null opType');
-      rows.push([opType.id(), entry.name(), entry.value()]);
+  // A null map, key, operations list or operation goes to the FFI, which
+  // reports it.
+  let entries: Array<[[number, string] | null, Array<[number, string, string | null] | null> | null]> | null = null;
+  if (configs !== null) {
+    entries = [];
+    for (const [resource, ops] of configs as ConfigResourceMap<unknown>) {
+      if (ops !== null && (typeof ops === 'string' || !isIterable(ops)))
+        throw new TypeError(`configs must map to iterables of AlterConfigOp, not ${kind(ops)}`);
+      let rows: Array<[number, string, string | null] | null> | null = null;
+      if (ops !== null) {
+        rows = [];
+        for (const op of ops) {
+          if (op !== null && !(op instanceof AlterConfigOp))
+            throw new TypeError(`configs must contain only AlterConfigOp, not ${kind(op)}`);
+          if (op === null) {
+            rows.push(null);
+            continue;
+          }
+          const entry = op.configEntry();
+          const opType = op.opType();
+          // The addon builds the AlterConfigOp, whose FFI constructor refuses
+          // a null entry or type, which Java takes. Goes when: the FFI's
+          // kafka_admin_AlterConfigOp_new takes them.
+          if (entry === null)
+            throwKept(INCREMENTAL_ALTER_CONFIGS_FORMS, args, 'configs must not contain an AlterConfigOp with a null configEntry');
+          if (opType === null)
+            throwKept(INCREMENTAL_ALTER_CONFIGS_FORMS, args, 'configs must not contain an AlterConfigOp with a null opType');
+          rows.push([opType.id(), entry.name(), entry.value()]);
+        }
+      }
+      entries.push([resource === null ? null : configResourceFields(resource), rows]);
     }
-    entries.push([configResourceFields(resource), rows]);
   }
   const box = native.adminIncrementalAlterConfigs(
     handle,
@@ -248,24 +259,24 @@ export function incrementalAlterConfigs(handle: AdminHandle, args: unknown, coun
  */
 export function listConfigResources(handle: AdminHandle, args: unknown, count: number): ListConfigResourcesResult {
   const form = LIST_CONFIG_RESOURCES_FORMS.match(args, count);
-  // Java's body reads the options before the arguments it only stores.
-  optionsFirst(LIST_CONFIG_RESOURCES_FORMS, args);
-  let typeIds: number[] = [];
+  // A null set, or a null type, goes to the FFI, which reports it.
+  let typeIds: Array<number | null> | null = [];
   if (form === 1) {
     const types = LIST_CONFIG_RESOURCES_FORMS.value(args, 'configResourceTypes');
-    if (types === null) throw new TypeError('configResourceTypes must not be null');
-    if (typeof types === 'string' || !isIterable(types)) {
+    if (types !== null && (typeof types === 'string' || !isIterable(types))) {
       throw new TypeError(`configResourceTypes must be an iterable of ConfigResource.Type, not ${kind(types)}`);
     }
-    const ids = new Set<number>();
-    for (const t of types) {
-      if (t === null) throw new TypeError('configResourceTypes must not contain null');
-      if (!(t instanceof ConfigResource.Type)) {
-        throw new TypeError(`configResourceTypes must contain only ConfigResource.Type, not ${kind(t)}`);
+    if (types === null) typeIds = null;
+    else {
+      const ids = new Set<number | null>();
+      for (const t of types) {
+        if (t !== null && !(t instanceof ConfigResource.Type)) {
+          throw new TypeError(`configResourceTypes must contain only ConfigResource.Type, not ${kind(t)}`);
+        }
+        ids.add(t === null ? null : t.id());
       }
-      ids.add(t.id());
+      typeIds = [...ids];
     }
-    typeIds = [...ids];
   }
   const box = native.adminListConfigResources(
     handle,
@@ -286,17 +297,11 @@ export function listConfigResources(handle: AdminHandle, args: unknown, count: n
 export function describeLogDirs(handle: AdminHandle, args: unknown, count: number): DescribeLogDirsResult {
   DESCRIBE_LOG_DIRS_FORMS.match(args, count);
   const given = DESCRIBE_LOG_DIRS_FORMS.value(args, 'brokers');
-  if (given === null) throw new TypeError('brokers must not be null');
-  if (typeof given === 'string' || !isIterable(given)) throw new TypeError(`brokers must be an iterable of numbers, not ${kind(given)}`);
-  const brokers: number[] = [];
-  for (const b of given) {
-    // Java's loop reads options.timeoutMs() for each broker's call before it
-    // unboxes the broker id.
-    if (brokers.length === 0) optionsFirst(DESCRIBE_LOG_DIRS_FORMS, args);
-    // Java unboxes each broker id.
-    if (b === null) throw new TypeError('brokers must not contain null');
-    brokers.push(checkInt(b, 'a broker id'));
-  }
+  if (given !== null && (typeof given === 'string' || !isIterable(given)))
+    throw new TypeError(`brokers must be an iterable of numbers, not ${kind(given)}`);
+  // A null list, or a null broker id, goes to the FFI, which reports it.
+  const brokers: Array<number | null> | null =
+    given === null ? null : [...given].map((b) => (b === null ? null : checkInt(b, 'a broker id')));
   const box = native.adminDescribeLogDirs(handle, brokers, optionSetters(DESCRIBE_LOG_DIRS_FORMS, args, DescribeLogDirsOptions));
   const futures = adminFutures(handle, box, 'descriptions', (raw) => raw as number, logDirDescriptionsOf) ?? [];
   return DescribeLogDirsResult.internalCreate(new Map(futures));
@@ -315,18 +320,19 @@ export function describeLogDirs(handle: AdminHandle, args: unknown, count: numbe
 export function alterReplicaLogDirs(handle: AdminHandle, args: unknown, count: number): AlterReplicaLogDirsResult {
   ALTER_REPLICA_LOG_DIRS_FORMS.match(args, count);
   const assignment = ALTER_REPLICA_LOG_DIRS_FORMS.value(args, 'replicaAssignment');
-  if (assignment === null) throw new TypeError('replicaAssignment must not be null');
-  if (!(assignment instanceof TopicPartitionReplicaMap)) {
+  if (assignment !== null && !(assignment instanceof TopicPartitionReplicaMap)) {
     throw new TypeError(
       `replicaAssignment must be a TopicPartitionReplicaMap, not ${kind(assignment)}: build one with new TopicPartitionReplicaMap()`,
     );
   }
-  const entries: Array<[[string, number, number], string | null]> = [];
-  for (const [replica, dir] of assignment as TopicPartitionReplicaMap<unknown>) {
-    // Java's KafkaAdminClient dereferences each replica.
-    if (replica === null) throw new TypeError('replicaAssignment must not contain a null key');
-    if (dir !== null && typeof dir !== 'string') throw new TypeError(`replicaAssignment must map to strings, not ${kind(dir)}`);
-    entries.push([topicPartitionReplicaFields(replica), dir]);
+  // A null map, or a null replica, goes to the FFI, which reports it.
+  let entries: Array<[[string, number, number] | null, string | null]> | null = null;
+  if (assignment !== null) {
+    entries = [];
+    for (const [replica, dir] of assignment as TopicPartitionReplicaMap<unknown>) {
+      if (dir !== null && typeof dir !== 'string') throw new TypeError(`replicaAssignment must map to strings, not ${kind(dir)}`);
+      entries.push([replica === null ? null : topicPartitionReplicaFields(replica), dir]);
+    }
   }
   const box = native.adminAlterReplicaLogDirs(
     handle,
@@ -348,9 +354,10 @@ export function alterReplicaLogDirs(handle: AdminHandle, args: unknown, count: n
  */
 export function describeReplicaLogDirs(handle: AdminHandle, args: unknown, count: number): DescribeReplicaLogDirsResult {
   DESCRIBE_REPLICA_LOG_DIRS_FORMS.match(args, count);
-  const replicas = instancesOf(DESCRIBE_REPLICA_LOG_DIRS_FORMS.value(args, 'replicas'), 'replicas', TopicPartitionReplica).map(
-    topicPartitionReplicaFields,
-  );
+  const replicas =
+    instancesOf(DESCRIBE_REPLICA_LOG_DIRS_FORMS.value(args, 'replicas'), 'replicas', TopicPartitionReplica)?.map((r) =>
+      r === null ? null : topicPartitionReplicaFields(r),
+    ) ?? null;
   const box = native.adminDescribeReplicaLogDirs(
     handle,
     replicas,

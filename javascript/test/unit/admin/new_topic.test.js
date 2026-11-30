@@ -161,6 +161,48 @@ test("the JSON form: the fields, Java's sentinels for a default", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(assigned)).replicasAssignments, { 0: [1, 2] });
 });
 
+test("a partition mapped to a null replica list is stored, as Java's NewTopic stores {0=null}", () => {
+  const topic = new NewTopic({
+    name: 't',
+    replicasAssignments: new Map([
+      [0, null],
+      [1, [2]],
+    ]),
+  });
+  assert.deepEqual(
+    [...(topic.replicasAssignments() ?? [])],
+    [
+      [0, null],
+      [1, [2]],
+    ],
+  );
+  assert.equal(
+    topic.toString(),
+    '(name=t, numPartitions=default, replicationFactor=default, replicasAssignments={0=null, 1=[2]}, configs=null)',
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(topic)).replicasAssignments, { 0: null, 1: [2] });
+  const same = new NewTopic({
+    name: 't',
+    replicasAssignments: new Map([
+      [0, null],
+      [1, [2]],
+    ]),
+  });
+  assert.ok(topic.equals(same));
+  assert.equal(topic.hashCode(), same.hashCode());
+  assert.ok(
+    !topic.equals(
+      new NewTopic({
+        name: 't',
+        replicasAssignments: new Map([
+          [0, []],
+          [1, [2]],
+        ]),
+      }),
+    ),
+  );
+});
+
 // The collections a data object holds (javascript/CLAUDE.md, JavaScript
 // Binding Conventions, Class family): a plain collection built with the
 // object, which a caller may change, while the object stays frozen; a change
@@ -179,4 +221,13 @@ describe('collections a caller may change', () => {
     /** @type {number[]} */ (first.get(0)).push(9);
     assert.deepEqual(topic.replicasAssignments(), new Map([[0, [1, 2]]]));
   });
+});
+
+test('configs() builds a new map on each call: a change to it does not reach the topic', () => {
+  const topic = new NewTopic({ name: 't', numPartitions: 1, replicationFactor: 1 }).configs({ 'cleanup.policy': 'compact' });
+  const first = /** @type {Map<string, string>} */ (topic.configs());
+  assert.notEqual(first, topic.configs());
+  first.set('retention.ms', '1');
+  assert.deepEqual(topic.configs(), new Map([['cleanup.policy', 'compact']]));
+  assert.ok(!String(topic).includes('retention.ms'));
 });

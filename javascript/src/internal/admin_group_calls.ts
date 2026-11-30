@@ -17,17 +17,17 @@
 // removeMembersFromConsumerGroup, as src/internal/admin_calls.ts has the
 // others. Each checks the call's form and its arguments, runs the RPC and
 // builds its Result from the native result's futures, as Python's
-// confluent_kafka/admin/_conversions.py composes them. A group id crosses as
-// a C string, so a null one, which Java reads only later, is reported by the
-// call, a deviation the admin package's documentation marks.
+// confluent_kafka/admin/_conversions.py composes them. A null argument goes to
+// the FFI, which reports it at the call where Java may read it only later, a
+// deviation the admin package's documentation marks.
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way
 import native = require('./native');
 import { JavaForms, kind } from './args';
 import { adminFuture, adminFutures } from './admin_result';
 import type { AdminHandle } from './admin_result';
-import { aclOperationsOf, nodeOf, optionSetters, rpcForms, stringKeyedEntries, voidOf, optionsFirst } from './admin_calls';
-import { partitionPairs, topicPartitionMapEntries, topicPartitionOf } from './admin_offset_calls';
+import { aclOperationsOf, nodeOf, optionSetters, rpcForms, stringKeyedEntries, throwKept, topicNames, voidOf } from './admin_calls';
+import { partitionKey, partitionPairs, topicPartitionMapEntries, topicPartitionOf } from './admin_offset_calls';
 import { ClassicGroupState } from '../common/classic_group_state';
 import { GroupState } from '../common/group_state';
 import { GroupType } from '../common/group_type';
@@ -235,40 +235,16 @@ function groupOffsetsOf(raw: unknown): TopicPartitionMap<OffsetAndMetadata | nul
 }
 
 /**
- * The group ids of an RPC's `Collection<String>` parameter, copied.
- *
- * @param value - the collection given
- * @param name - the RPC's parameter
- * @returns the ids
- * @throws `TypeError` for null, a string, a null id, or another value than
- *   an iterable of strings
- */
-function groupIdsOf(value: unknown, name: string): string[] {
-  if (value === null) throw new TypeError(`${name} must not be null`);
-  if (typeof value === 'string') throw new TypeError(`${name} must be an iterable of strings, not string`);
-  if (typeof value !== 'object' || typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
-    throw new TypeError(`${name} must be an iterable of strings, not ${kind(value)}`);
-  }
-  const out: string[] = [];
-  for (const v of value as Iterable<unknown>) {
-    if (v === null) throw new TypeError(`${name} must not contain null`);
-    if (typeof v !== 'string') throw new TypeError(`${name} must be an iterable of strings, not one holding ${kind(v)}`);
-    out.push(v);
-  }
-  return out;
-}
-
-/**
- * A group id the C API takes as a string.
+ * A group id the C API takes as a string: null stays null, for the FFI to
+ * report.
  *
  * @param value - the id given
  * @param name - the RPC's parameter
- * @returns the id
- * @throws `TypeError` for null or another value than a string
+ * @returns the id, or null
+ * @throws `TypeError` for another value than a string
  */
-function groupIdOf(value: unknown, name: string): string {
-  if (value === null) throw new TypeError(`${name} must not be null`);
-  if (typeof value !== 'string') throw new TypeError(`${name} must be a string, not ${kind(value)}`);
+function groupIdOf(value: unknown, name: string): string | null {
+  if (value !== null && typeof value !== 'string') throw new TypeError(`${name} must be a string, not ${kind(value)}`);
   return value;
 }
 
@@ -329,12 +305,8 @@ export function listGroups(handle: AdminHandle, args: unknown, count: number): L
  */
 export function describeConsumerGroups(handle: AdminHandle, args: unknown, count: number): DescribeConsumerGroupsResult {
   DESCRIBE_CONSUMER_GROUPS_FORMS.match(args, count);
-  const givenIds = DESCRIBE_CONSUMER_GROUPS_FORMS.value(args, 'groupIds');
-  // Java's newFuture iterates the ids, storing a null one, then reads the
-  // options: a null collection first, then the options, then the ids.
-  if (givenIds === null) throw new TypeError('groupIds must not be null');
-  optionsFirst(DESCRIBE_CONSUMER_GROUPS_FORMS, args);
-  const groupIds = groupIdsOf(givenIds, 'groupIds');
+  // A null collection, or a null id, goes to the FFI, which reports it.
+  const groupIds = topicNames(DESCRIBE_CONSUMER_GROUPS_FORMS.value(args, 'groupIds'), 'groupIds');
   const box = native.adminDescribeConsumerGroups(
     handle,
     groupIds,
@@ -354,12 +326,8 @@ export function describeConsumerGroups(handle: AdminHandle, args: unknown, count
  */
 export function describeClassicGroups(handle: AdminHandle, args: unknown, count: number): DescribeClassicGroupsResult {
   DESCRIBE_CLASSIC_GROUPS_FORMS.match(args, count);
-  const givenIds = DESCRIBE_CLASSIC_GROUPS_FORMS.value(args, 'groupIds');
-  // Java's newFuture iterates the ids, storing a null one, then reads the
-  // options: a null collection first, then the options, then the ids.
-  if (givenIds === null) throw new TypeError('groupIds must not be null');
-  optionsFirst(DESCRIBE_CLASSIC_GROUPS_FORMS, args);
-  const groupIds = groupIdsOf(givenIds, 'groupIds');
+  // A null collection, or a null id, goes to the FFI, which reports it.
+  const groupIds = topicNames(DESCRIBE_CLASSIC_GROUPS_FORMS.value(args, 'groupIds'), 'groupIds');
   const box = native.adminDescribeClassicGroups(
     handle,
     groupIds,
@@ -381,29 +349,27 @@ export function describeClassicGroups(handle: AdminHandle, args: unknown, count:
  */
 export function listConsumerGroupOffsets(handle: AdminHandle, args: unknown, count: number): ListConsumerGroupOffsetsResult {
   const form = LIST_CONSUMER_GROUP_OFFSETS_FORMS.match(args, count);
-  // Java's (Map, options) body reads groupSpecs.keySet() first, then
-  // options.requireStable(), and the specs only when it builds the request;
-  // the groupId forms wrap the id in a map, so the options come first there.
-  if (form >= 2 && LIST_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'groupSpecs') === null) {
-    throw new TypeError('groupSpecs must not be null');
-  }
-  optionsFirst(LIST_CONSUMER_GROUP_OFFSETS_FORMS, args);
-  let groupIds: string[];
+  // A null group id, specs map, key or partition goes to the FFI, which
+  // reports it.
+  let groupIds: Array<string | null>;
   let groupId: string | null = null;
-  let specs: Array<[string, Array<[string, number]> | null]> | null = null;
+  // undefined: the groupId forms.
+  let specs: Array<[string | null, Array<[string, number] | null> | null, boolean]> | null | undefined;
   if (form < 2) {
     groupId = groupIdOf(LIST_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'groupId'), 'groupId');
     groupIds = [groupId];
   } else {
-    specs = stringKeyedEntries(LIST_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'groupSpecs'), 'groupSpecs').map(([id, spec]) => {
-      if (spec === null) throw new TypeError('groupSpecs must not contain null');
-      if (!(spec instanceof ListConsumerGroupOffsetsSpec)) {
-        throw new TypeError(`groupSpecs must map to ListConsumerGroupOffsetsSpec, not ${kind(spec)}`);
-      }
-      const partitions = spec.topicPartitions();
-      return [id, partitions === null ? null : partitionPairs(partitions, 'groupSpecs')];
-    });
-    groupIds = specs.map(([id]) => id);
+    specs =
+      stringKeyedEntries(LIST_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'groupSpecs'), 'groupSpecs', true)?.map(([id, spec]) => {
+        // A null spec goes to the FFI, which reports it.
+        if (spec === null) return [id, null, true];
+        if (!(spec instanceof ListConsumerGroupOffsetsSpec)) {
+          throw new TypeError(`groupSpecs must map to ListConsumerGroupOffsetsSpec, not ${kind(spec)}`);
+        }
+        const partitions = spec.topicPartitions();
+        return [id, partitions === null ? null : partitionPairs(partitions, 'groupSpecs', LIST_CONSUMER_GROUP_OFFSETS_FORMS, args), false];
+      }) ?? null;
+    groupIds = specs?.map(([id]) => id) ?? [];
   }
   const box = native.adminListConsumerGroupOffsets(
     handle,
@@ -412,7 +378,7 @@ export function listConsumerGroupOffsets(handle: AdminHandle, args: unknown, cou
     optionSetters(LIST_CONSUMER_GROUP_OFFSETS_FORMS, args, ListConsumerGroupOffsetsOptions),
   );
   const futures = new Map<string, KafkaFuture<TopicPartitionMap<OffsetAndMetadata | null>>>();
-  for (const id of groupIds) {
+  for (const id of groupIds as string[]) {
     futures.set(id, adminFuture(handle, box, 'partitions_to_offset_and_metadata_with_group_id', id, groupOffsetsOf));
   }
   return ListConsumerGroupOffsetsResult.internalCreate(futures);
@@ -429,16 +395,18 @@ export function listConsumerGroupOffsets(handle: AdminHandle, args: unknown, cou
  */
 export function alterConsumerGroupOffsets(handle: AdminHandle, args: unknown, count: number): AlterConsumerGroupOffsetsResult {
   ALTER_CONSUMER_GROUP_OFFSETS_FORMS.match(args, count);
-  // Java's body reads the options before the arguments it only stores.
-  optionsFirst(ALTER_CONSUMER_GROUP_OFFSETS_FORMS, args);
+  // A null group id, map, key or value goes to the FFI, which reports it.
   const groupId = groupIdOf(ALTER_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'groupId'), 'groupId');
-  const rows: Array<[[string, number], bigint, number, string]> = [];
-  for (const [tp, value] of topicPartitionMapEntries(ALTER_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'offsets'), 'offsets')) {
-    if (tp === null) throw new TypeError('offsets must not contain a null key');
-    if (tp.topic === null) throw new TypeError('offsets must not contain a TopicPartition with a null topic');
-    if (value === null) throw new TypeError('offsets must not contain null');
-    if (!(value instanceof OffsetAndMetadata)) throw new TypeError(`offsets must map to OffsetAndMetadata, not ${kind(value)}`);
-    rows.push([[tp.topic, tp.partition], value.offset, value.leaderEpoch ?? -1, value.metadata]);
+  const given = topicPartitionMapEntries(ALTER_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'offsets'), 'offsets');
+  let rows: Array<[[string, number] | null, bigint, number, string] | [[string, number] | null, null]> | null = null;
+  if (given !== null) {
+    rows = [];
+    for (const [tp, value] of given) {
+      if (value !== null && !(value instanceof OffsetAndMetadata))
+        throw new TypeError(`offsets must map to OffsetAndMetadata, not ${kind(value)}`);
+      const key = partitionKey(tp, 'offsets', ALTER_CONSUMER_GROUP_OFFSETS_FORMS, args);
+      rows.push(value === null ? [key, null] : [key, value.offset, value.leaderEpoch ?? -1, value.metadata]);
+    }
   }
   const box = native.adminAlterConsumerGroupOffsets(
     handle,
@@ -447,7 +415,8 @@ export function alterConsumerGroupOffsets(handle: AdminHandle, args: unknown, co
     optionSetters(ALTER_CONSUMER_GROUP_OFFSETS_FORMS, args, AlterConsumerGroupOffsetsOptions),
   );
   return AlterConsumerGroupOffsetsResult.internalOfClient(
-    (partition: TopicPartition) => adminFuture(handle, box, 'partition_result', [partition.topic, partition.partition], voidOf),
+    (partition: TopicPartition | null) =>
+      adminFuture(handle, box, 'partition_result', partition === null ? null : [partition.topic, partition.partition], voidOf),
     () => adminFuture(handle, box, 'all', null, voidOf),
   );
 }
@@ -463,25 +432,31 @@ export function alterConsumerGroupOffsets(handle: AdminHandle, args: unknown, co
  */
 export function deleteConsumerGroupOffsets(handle: AdminHandle, args: unknown, count: number): DeleteConsumerGroupOffsetsResult {
   DELETE_CONSUMER_GROUP_OFFSETS_FORMS.match(args, count);
-  // Java's body reads the options before the arguments it only stores.
-  optionsFirst(DELETE_CONSUMER_GROUP_OFFSETS_FORMS, args);
+  // A null group id, set or partition goes to the FFI, which reports it.
   const groupId = groupIdOf(DELETE_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'groupId'), 'groupId');
-  const partitions = partitionPairs(DELETE_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'partitions'), 'partitions');
+  const partitions = partitionPairs(
+    DELETE_CONSUMER_GROUP_OFFSETS_FORMS.value(args, 'partitions'),
+    'partitions',
+    DELETE_CONSUMER_GROUP_OFFSETS_FORMS,
+    args,
+  );
   const box = native.adminDeleteConsumerGroupOffsets(
     handle,
     groupId,
     partitions,
     optionSetters(DELETE_CONSUMER_GROUP_OFFSETS_FORMS, args, DeleteConsumerGroupOffsetsOptions),
   );
-  const requested = new TopicPartitionSet(partitions.map(topicPartitionOf));
+  // The FFI refused null partitions and a null partition above.
+  const pairs = partitions as Array<[string, number]>;
+  const requested = new TopicPartitionSet(pairs.map(topicPartitionOf));
   let future: KafkaFuture<TopicPartitionMap<Error | null>>;
-  if (partitions.length === 0) {
+  if (pairs.length === 0) {
     // No partition, no per-partition future: Java's future then fails as the
     // call fails, which is the core's all(), and is otherwise empty.
     future = adminFuture(handle, box, 'all', null, voidOf).thenApply(() => new TopicPartitionMap<Error | null>());
   } else {
     const futures = new TopicPartitionMap<KafkaFuture<void>>();
-    for (const pair of partitions) futures.set(topicPartitionOf(pair), adminFuture(handle, box, 'partition_result', pair, voidOf));
+    for (const pair of pairs) futures.set(topicPartitionOf(pair), adminFuture(handle, box, 'partition_result', pair, voidOf));
     future = outcomes(futures);
   }
   return DeleteConsumerGroupOffsetsResult.internalCreate(future, requested);
@@ -497,12 +472,8 @@ export function deleteConsumerGroupOffsets(handle: AdminHandle, args: unknown, c
  */
 export function deleteConsumerGroups(handle: AdminHandle, args: unknown, count: number): DeleteConsumerGroupsResult {
   DELETE_CONSUMER_GROUPS_FORMS.match(args, count);
-  const givenIds = DELETE_CONSUMER_GROUPS_FORMS.value(args, 'groupIds');
-  // Java's newFuture iterates the ids, storing a null one, then reads the
-  // options: a null collection first, then the options, then the ids.
-  if (givenIds === null) throw new TypeError('groupIds must not be null');
-  optionsFirst(DELETE_CONSUMER_GROUPS_FORMS, args);
-  const groupIds = groupIdsOf(givenIds, 'groupIds');
+  // A null collection, or a null id, goes to the FFI, which reports it.
+  const groupIds = topicNames(DELETE_CONSUMER_GROUPS_FORMS.value(args, 'groupIds'), 'groupIds');
   const box = native.adminDeleteConsumerGroups(
     handle,
     groupIds,
@@ -523,21 +494,24 @@ export function deleteConsumerGroups(handle: AdminHandle, args: unknown, count: 
  */
 export function removeMembersFromConsumerGroup(handle: AdminHandle, args: unknown, count: number): RemoveMembersFromConsumerGroupResult {
   REMOVE_MEMBERS_FROM_CONSUMER_GROUP_FORMS.match(args, count);
-  // Java's body reads the options before the arguments it only stores.
-  optionsFirst(REMOVE_MEMBERS_FROM_CONSUMER_GROUP_FORMS, args);
+  // A null group id, or a null member, goes to the FFI, which reports it.
   const groupId = groupIdOf(REMOVE_MEMBERS_FROM_CONSUMER_GROUP_FORMS.value(args, 'groupId'), 'groupId');
   const options = REMOVE_MEMBERS_FROM_CONSUMER_GROUP_FORMS.value(args, 'options');
-  let ids: string[] | null = null;
+  let ids: Array<string | null> | null = null;
   let memberInfos = new MemberToRemoveSet();
   if (options instanceof RemoveMembersFromConsumerGroupOptions) {
     const members = options.internalMembers();
     if (members !== null) {
       ids = members.map((m) => {
-        // Java's request builder reads each member's identity.
-        if (m === null) throw new TypeError('RemoveMembersFromConsumerGroupOptions.members must not contain null');
+        if (m === null) return null;
         const id = m.groupInstanceId();
+        // The addon builds each member through the FFI's
+        // kafka_admin_MemberToRemove_new, which refuses a null group instance
+        // id, which Java takes. Goes when: the FFI takes it.
         if (id === null) {
-          throw new TypeError(
+          throwKept(
+            REMOVE_MEMBERS_FROM_CONSUMER_GROUP_FORMS,
+            args,
             'RemoveMembersFromConsumerGroupOptions.members must not contain a MemberToRemove with a null groupInstanceId',
           );
         }

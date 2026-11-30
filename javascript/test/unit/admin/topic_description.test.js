@@ -66,3 +66,19 @@ test('toJSON() hands out new collections, not the fields', () => {
   /** @type {unknown[]} */ (json.partitions).push(info);
   assert.equal(d.partitions.length, 1);
 });
+
+test("TopicDescription stores null partitions, a null partition and a null operation, as Java's constructor does; toString throws on them", () => {
+  const NULL = /** @type {never} */ (/** @type {unknown} */ (null));
+  const nullList = new TopicDescription({ name: 't', internal: false, partitions: NULL });
+  assert.equal(nullList.partitions, null);
+  assert.ok(nullList.equals(new TopicDescription({ name: 't', internal: false, partitions: NULL })));
+  assert.equal(typeof nullList.hashCode(), 'number');
+  // Java's toString streams the partitions: NullPointerException.
+  assert.throws(() => String(nullList), { name: 'TypeError', message: 'partitions must not be null' });
+  const nullPartition = new TopicDescription({ name: 't', internal: false, partitions: [NULL] });
+  assert.deepEqual(nullPartition.partitions, [null]);
+  assert.throws(() => String(nullPartition), { name: 'TypeError', message: 'partitions must not contain null' });
+  const nullOperation = new TopicDescription({ name: 't', internal: false, partitions: [], authorizedOperations: [NULL] });
+  assert.ok(nullOperation.authorizedOperations?.has(NULL));
+  assert.equal(JSON.stringify(nullList.toJSON().partitions), 'null');
+});

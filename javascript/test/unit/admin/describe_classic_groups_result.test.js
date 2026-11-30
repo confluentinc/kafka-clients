@@ -55,3 +55,24 @@ test('DescribeClassicGroupsResult: futures is a Map or a plain object, never ano
   }
   assert.deepEqual([...new DescribeClassicGroupsResult({ futures: Object.create(null) }).describedGroups().keys()], []);
 });
+
+test("DescribeClassicGroupsResult: Java's constructor stores a null key and a null future; all() refuses the null future, as Java's allOf does", () => {
+  const future = KafkaFuture.completedFuture({ value: /** @type {ClassicGroupDescription} */ (/** @type {unknown} */ (null)) });
+  const futures = /** @type {Map<string, KafkaFuture<ClassicGroupDescription>>} */ (
+    /** @type {unknown} */ (
+      new Map([
+        [null, future],
+        ['g', null],
+      ])
+    )
+  );
+  const result = new DescribeClassicGroupsResult(futures);
+  assert.deepEqual(
+    [...result.describedGroups()],
+    [
+      [null, future],
+      ['g', null],
+    ],
+  );
+  assert.throws(() => result.all(), { name: 'TypeError', message: 'futures must not contain null' });
+});

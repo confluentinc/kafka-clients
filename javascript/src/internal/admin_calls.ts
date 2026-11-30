@@ -123,6 +123,21 @@ export function optionsFirst(forms: JavaForms, args: unknown): void {
 }
 
 /**
+ * Throws a kept check's `TypeError`, for a null the addon cannot carry to
+ * the FFI, after null options, which Java reads before it fails on that
+ * null.
+ *
+ * @param forms - the RPC's forms
+ * @param args - the call's argument
+ * @param message - the kept check's message
+ * @throws `TypeError` "options must not be null", or else `message`
+ */
+export function throwKept(forms: JavaForms, args: unknown, message: string): never {
+  optionsFirst(forms, args);
+  throw new TypeError(message);
+}
+
+/**
  * A node the addon read, as Java's `new Node(id, host, port, rack, isFenced)`.
  *
  * @param fields - the node's fields, or null
@@ -283,42 +298,45 @@ export function configOf(raw: unknown): Config | null {
 }
 
 /**
- * The elements of an iterable Java takes as a `Collection` of `cls`.
+ * The elements of an iterable Java takes as a `Collection` of `cls`: a null
+ * collection, and a null element, stay null, for the FFI to report.
  *
  * @param value - the collection given
  * @param name - the parameter's name
  * @param cls - the elements' class
- * @returns the elements
- * @throws `TypeError` when it is null, not an iterable, or holds another value
+ * @returns the elements, or null
+ * @throws `TypeError` when it is not an iterable, or holds another value
  */
-export function instancesOf<T>(value: unknown, name: string, cls: abstract new (...args: never[]) => T): T[] {
-  if (value === null) throw new TypeError(`${name} must not be null`);
+export function instancesOf<T>(value: unknown, name: string, cls: abstract new (...args: never[]) => T): Array<T | null> | null {
+  if (value === null) return null;
   if (typeof value !== 'object' || typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
     throw new TypeError(`${name} must be an iterable of ${cls.name}, not ${kind(value)}`);
   }
-  const out: T[] = [];
+  const out: Array<T | null> = [];
   for (const v of value as Iterable<unknown>) {
-    if (v === null) throw new TypeError(`${name} must not contain null`);
-    if (!(v instanceof cls)) throw new TypeError(`${name} must contain only ${cls.name}, not ${kind(v)}`);
+    if (v !== null && !(v instanceof cls)) throw new TypeError(`${name} must contain only ${cls.name}, not ${kind(v)}`);
     out.push(v);
   }
   return out;
 }
 
 /**
- * The entries of a map keyed by strings: a `Map`, or a plain object.
+ * The entries of a map keyed by strings: a `Map`, or a plain object. A null
+ * map stays null, for the FFI to report, and so does a `Map`'s null key when
+ * `nullKeys` is set.
  *
  * @param value - the map given
  * @param name - the parameter's name
- * @returns its entries
- * @throws `TypeError` when it is null or neither a `Map` nor a plain object
+ * @param nullKeys - whether a null key is kept
+ * @returns its entries, or null
+ * @throws `TypeError` when it is neither a `Map` nor a plain object
  */
-export function stringKeyedEntries(value: unknown, name: string): Array<[string, unknown]> {
-  if (value === null) throw new TypeError(`${name} must not be null`);
+export function stringKeyedEntries(value: unknown, name: string, nullKeys = false): Array<[string | null, unknown]> | null {
+  if (value === null) return null;
   if (value instanceof Map) {
-    const out: Array<[string, unknown]> = [];
+    const out: Array<[string | null, unknown]> = [];
     for (const [k, v] of value as Map<unknown, unknown>) {
-      if (typeof k !== 'string') throw new TypeError(`${name} must be keyed by strings, not ${kind(k)}`);
+      if (typeof k !== 'string' && !(nullKeys && k === null)) throw new TypeError(`${name} must be keyed by strings, not ${kind(k)}`);
       out.push([k, v]);
     }
     return out;
@@ -331,13 +349,13 @@ export function stringKeyedEntries(value: unknown, name: string): Array<[string,
  * A map of strings keyed by strings (a `Map` or a plain object) as its
  * pairs, for the addon.
  *
- * @param value - the map given
+ * @param value - the map given, not null
  * @param name - the parameter's name
  * @returns its pairs
- * @throws `TypeError` when it is null, not such a map, or holds another value
+ * @throws `TypeError` when it is not such a map, or holds another value
  */
 export function stringMapPairs(value: unknown, name: string): Array<[string, string | null]> {
-  return stringKeyedEntries(value, name).map(([k, v]) => {
+  return (stringKeyedEntries(value, name) as Array<[string, unknown]>).map(([k, v]) => {
     if (v !== null && typeof v !== 'string') throw new TypeError(`${name} must map to strings, not ${kind(v)}`);
     return [k, v];
   });
@@ -345,23 +363,20 @@ export function stringMapPairs(value: unknown, name: string): Array<[string, str
 
 /**
  * The form a topic collection takes for the addon: 0 for names given as an
- * iterable of strings, 1 for a TopicNameCollection, 2 for a
- * TopicIdCollection, with its items.
+ * iterable of strings (or null), 1 for a TopicNameCollection, 2 for a
+ * TopicIdCollection, with its items (a null id as null); 3 for a null
+ * TopicCollection, with no items.
  *
  * @param topics - the collection given
- * @returns the form and its items
- * @throws `TypeError` for null, a string, or another value
+ * @param collection - whether `topics` is the TopicCollection parameter, so
+ *   that null is form 3
+ * @returns the form and its items, or null
+ * @throws `TypeError` for a string, or another value
  */
-function topicCollectionForm(topics: unknown): [number, unknown[]] {
+function topicCollectionForm(topics: unknown, collection = false): [number, unknown[] | null] {
+  if (topics === null && collection) return [3, null];
   if (topics instanceof TopicCollection.TopicIdCollection) {
-    return [
-      2,
-      topics.topicIds().map((id) => {
-        // Java's KafkaAdminClient dereferences each id.
-        if (id === null) throw new TypeError('topics must not contain null');
-        return uuidFields(id);
-      }),
-    ];
+    return [2, topics.topicIds().map((id) => (id === null ? null : uuidFields(id)))];
   }
   if (topics instanceof TopicCollection.TopicNameCollection) return [1, topics.topicNames()];
   if (topics instanceof TopicCollection) throw new TypeError('topics must be a TopicIdCollection or a TopicNameCollection');
@@ -370,16 +385,16 @@ function topicCollectionForm(topics: unknown): [number, unknown[]] {
 
 /**
  * The topic names of an RPC's `Collection<String>` parameter, copied: a null
- * name goes to the core, which reports it.
+ * collection, and a null name, stay null, for the FFI to report.
  *
  * @param value - the collection given
  * @param name - the RPC's parameter
- * @returns the names
- * @throws `TypeError` for null, a string, or another value than an iterable
- *   of strings
+ * @returns the names, or null
+ * @throws `TypeError` for a string, or another value than an iterable of
+ *   strings
  */
-export function topicNames(value: unknown, name: string): Array<string | null> {
-  if (value === null) throw new TypeError(`${name} must not be null`);
+export function topicNames(value: unknown, name: string): Array<string | null> | null {
+  if (value === null) return null;
   if (typeof value === 'string') throw new TypeError(`${name} must be an iterable of strings, not string`);
   if (typeof value !== 'object' || typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
     throw new TypeError(`${name} must be an iterable of strings, not ${kind(value)}`);
@@ -458,7 +473,18 @@ export function listTopics(handle: AdminHandle, args: unknown, count: number): L
  */
 export function createTopics(handle: AdminHandle, args: unknown, count: number): CreateTopicsResult {
   CREATE_TOPICS_FORMS.match(args, count);
-  const newTopics = instancesOf(CREATE_TOPICS_FORMS.value(args, 'newTopics'), 'newTopics', NewTopic).map((t) => t.internalToNative());
+  const newTopics =
+    instancesOf(CREATE_TOPICS_FORMS.value(args, 'newTopics'), 'newTopics', NewTopic)?.map((t) =>
+      t === null ? null : t.internalToNative(),
+    ) ?? null;
+  // The addon builds the NewTopic, whose FFI constructor refuses a null
+  // replica list. Java's NewTopic takes it, and serializing the request then
+  // throws on Java's admin thread, which exits. Goes when: the FFI's
+  // kafka_admin_NewTopic_with_replicas_assignments takes the null, and the
+  // core reports it as this check does.
+  if (newTopics?.some((t) => t?.assignments?.some(([, brokers]) => brokers === null)) === true) {
+    throwKept(CREATE_TOPICS_FORMS, args, 'newTopics must not contain a NewTopic with a null replica list');
+  }
   const box = native.adminCreateTopics(handle, newTopics, optionSetters(CREATE_TOPICS_FORMS, args, CreateTopicsOptions));
   const futures = new Map(adminFutures(handle, box, 'values', (raw) => raw as string, voidOf) ?? []);
   return CreateTopicsResult.internalCreate(futures, {
@@ -504,13 +530,12 @@ export function describeTopics(handle: AdminHandle, args: unknown, count: number
   const index = DESCRIBE_TOPICS_FORMS.match(args, count);
   const given = DESCRIBE_TOPICS_FORMS.value(args, index < 2 ? 'topicNames' : 'topics');
   let form: number;
-  let items: unknown[];
+  let items: unknown[] | null;
   if (index < 2) {
     form = 0;
     items = topicNames(given, 'topicNames');
   } else {
-    if (given === null) throw new TypeError('topics must not be null');
-    [form, items] = topicCollectionForm(given);
+    [form, items] = topicCollectionForm(given, true);
   }
   const box = native.adminDescribeTopics(handle, form, items, optionSetters(DESCRIBE_TOPICS_FORMS, args, DescribeTopicsOptions));
   if (form === 2) {
@@ -532,11 +557,12 @@ export function describeTopics(handle: AdminHandle, args: unknown, count: number
  */
 export function createPartitions(handle: AdminHandle, args: unknown, count: number): CreatePartitionsResult {
   CREATE_PARTITIONS_FORMS.match(args, count);
-  const entries = stringKeyedEntries(CREATE_PARTITIONS_FORMS.value(args, 'newPartitions'), 'newPartitions').map(([topic, value]) => {
-    if (value === null) throw new TypeError('newPartitions must not contain null');
-    if (!(value instanceof NewPartitions)) throw new TypeError(`newPartitions must hold only NewPartitions, not ${kind(value)}`);
-    return [topic, value.internalToNative()] as [string, unknown];
-  });
+  const entries =
+    stringKeyedEntries(CREATE_PARTITIONS_FORMS.value(args, 'newPartitions'), 'newPartitions')?.map(([topic, value]) => {
+      if (value !== null && !(value instanceof NewPartitions))
+        throw new TypeError(`newPartitions must hold only NewPartitions, not ${kind(value)}`);
+      return [topic, value === null ? null : value.internalToNative()] as [string, unknown];
+    }) ?? null;
   const box = native.adminCreatePartitions(handle, entries, optionSetters(CREATE_PARTITIONS_FORMS, args, CreatePartitionsOptions));
   return CreatePartitionsResult.internalCreate(new Map(adminFutures(handle, box, 'values', (raw) => raw as string, voidOf) ?? []));
 }
@@ -553,16 +579,17 @@ export function createPartitions(handle: AdminHandle, args: unknown, count: numb
 export function deleteRecords(handle: AdminHandle, args: unknown, count: number): DeleteRecordsResult {
   DELETE_RECORDS_FORMS.match(args, count);
   const records = DELETE_RECORDS_FORMS.value(args, 'recordsToDelete');
-  if (records === null) throw new TypeError('recordsToDelete must not be null');
-  if (!(records instanceof TopicPartitionMap)) {
+  if (records !== null && !(records instanceof TopicPartitionMap)) {
     throw new TypeError(`recordsToDelete must be a TopicPartitionMap, not ${kind(records)}: build one with new TopicPartitionMap()`);
   }
-  const entries: Array<[[string | null, number], bigint]> = [];
-  for (const [tp, value] of records as TopicPartitionMap<unknown>) {
-    if (tp === null) throw new TypeError('recordsToDelete must not contain a null key');
-    if (value === null) throw new TypeError('recordsToDelete must not contain null');
-    if (!(value instanceof RecordsToDelete)) throw new TypeError(`recordsToDelete must hold only RecordsToDelete, not ${kind(value)}`);
-    entries.push([[tp.topic, tp.partition], value.beforeOffset()]);
+  let entries: Array<[[string | null, number] | null, bigint | null]> | null = null;
+  if (records !== null) {
+    entries = [];
+    for (const [tp, value] of records as TopicPartitionMap<unknown>) {
+      if (value !== null && !(value instanceof RecordsToDelete))
+        throw new TypeError(`recordsToDelete must hold only RecordsToDelete, not ${kind(value)}`);
+      entries.push([tp === null ? null : [tp.topic, tp.partition], value === null ? null : value.beforeOffset()]);
+    }
   }
   const box = native.adminDeleteRecords(handle, entries, optionSetters(DELETE_RECORDS_FORMS, args, DeleteRecordsOptions));
   const futures = adminFutures(

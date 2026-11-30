@@ -129,14 +129,17 @@ export class TopicDescription {
     const internal = FORMS.value(options, 'internal');
     if (typeof internal !== 'boolean') throw new TypeError(`internal must be a boolean, not ${kind(internal)}`);
     const partitions = FORMS.value(options, 'partitions');
-    // Java's toString and equals read the list.
-    if (partitions === null || typeof partitions !== 'object' || !(Symbol.iterator in partitions)) {
+    // Java's constructor stores a null list, or one holding null, as given;
+    // only its toString dereferences them. The types forbid both, so a
+    // TypeScript caller never builds one.
+    if (partitions !== null && (typeof partitions !== 'object' || !(Symbol.iterator in partitions))) {
       throw new TypeError(`partitions must be an iterable of TopicPartitionInfo, not ${kind(partitions)}`);
     }
-    const list = [...(partitions as Iterable<unknown>)];
-    for (const p of list) {
-      if (p === null) throw new TypeError('partitions must not contain null');
-      if (!(p instanceof TopicPartitionInfo)) throw new TypeError(`partitions must contain only TopicPartitionInfo, not ${kind(p)}`);
+    const list = partitions === null ? null : [...(partitions as Iterable<unknown>)];
+    for (const p of list ?? []) {
+      if (p !== null && !(p instanceof TopicPartitionInfo)) {
+        throw new TypeError(`partitions must contain only TopicPartitionInfo, not ${kind(p)}`);
+      }
     }
     const operations = form === 0 ? [] : FORMS.value(options, 'authorizedOperations');
     let operationSet: Set<AclOperation> | null = null;
@@ -146,7 +149,10 @@ export class TopicDescription {
       }
       const members = [...(operations as Iterable<unknown>)];
       for (const op of members) {
-        if (!(op instanceof AclOperation)) throw new TypeError(`authorizedOperations must contain only AclOperation, not ${kind(op)}`);
+        // Java's set holds what it is given, null included.
+        if (op !== null && !(op instanceof AclOperation)) {
+          throw new TypeError(`authorizedOperations must contain only AclOperation, not ${kind(op)}`);
+        }
       }
       operationSet = new Set(members as AclOperation[]);
     }
@@ -215,7 +221,7 @@ export class TopicDescription {
       name: this.name,
       isInternal: this.isInternal,
       topicId: this.topicId,
-      partitions: [...this.partitions],
+      partitions: (this.partitions as TopicPartitionInfo[] | null) === null ? null : [...this.partitions],
       authorizedOperations: this.authorizedOperations === null ? null : [...this.authorizedOperations],
     };
   }
@@ -225,10 +231,15 @@ export class TopicDescription {
    * authorizedOperations=<set>)`.
    *
    * @returns the text
+   * @throws `TypeError` when the partitions, or one of them, are null, as
+   *   Java's stream over them throws `NullPointerException`
    */
   toString(): string {
+    const partitions = this.partitions as Array<TopicPartitionInfo | null> | null;
+    if (partitions === null) throw new TypeError('partitions must not be null');
+    if (partitions.includes(null)) throw new TypeError('partitions must not contain null');
     return (
-      `(name=${String(this.name)}, internal=${String(this.isInternal)}, partitions=${this.partitions.map(String).join(',')}` +
+      `(name=${String(this.name)}, internal=${String(this.isInternal)}, partitions=${partitions.map(String).join(',')}` +
       `, authorizedOperations=${javaString(this.authorizedOperations)})`
     );
   }
