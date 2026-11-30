@@ -4,7 +4,7 @@ All notable changes to the `Confluent.Kafka` .NET package are documented in this
 
 Before GA the public API is not stable, and an interface may change even in a minor release.
 
-## [4.4.0-beta.0.dev.2] - 2026-11-30
+## [4.4.0-beta.1] - 2026-11-30
 
 First preview release of the 4.4.0 .NET client, built on the Confluent Kafka
 Rust client, which the package ships as a native library. Its API is the Apache
