@@ -17,9 +17,9 @@
 // Map<String, String>, are taken as a Map or a plain object, as a map keyed
 // by strings is (javascript/CLAUDE.md, JavaScript Binding Conventions, Types),
 // and a tag value may be null, as Java's map holds one.
-// A Map is kept as given and tags() returns it, as Java's constructor stores
-// the map and tags() returns that field; a plain object is read into a new
-// Map. `equals` and
+// A Map is kept as given, as Java's constructor stores the map, and a plain
+// object is read into a new Map; tags() returns a new Map of them on each
+// call, a returned collection the caller may change. `equals` and
 // `hashCode` are Java's bodies, the description left out as Java's.
 
 import { JavaForms } from '../internal/args';
@@ -145,13 +145,12 @@ export class MetricName {
   /**
    * The additional key/value attributes of the metric.
    *
-   * @returns the tags: the `Map` the constructor was given, or the one it
-   *   read a plain object into
+   * @returns the tags, a new `Map` on each call
    * @throws `TypeError` when it is given an argument
    */
   tags(): Map<string, string | null> {
     TAGS_FORMS.match(undefined, arguments.length);
-    return this.#tags;
+    return new Map(this.#tags);
   }
 
   /**

@@ -32,7 +32,7 @@ const tagged = (description = 'd') =>
     ]),
   });
 
-test("Java's getters are methods; tags() is the Map the constructor was given", () => {
+test("Java's getters are methods; tags() is a new Map on each call", () => {
   const name = tagged();
   assert.equal(name.name(), 'request-latency-avg');
   assert.equal(name.group(), 'consumer-fetch-manager-metrics');
@@ -45,7 +45,20 @@ test("Java's getters are methods; tags() is the Map the constructor was given", 
       ['a', 'b'],
     ],
   );
-  assert.equal(name.tags(), name.tags());
+  // Two calls, two maps, and a change to one doesn't reach the name.
+  const tags = name.tags();
+  assert.notEqual(name.tags(), tags);
+  tags.set('added', 'x');
+  tags.delete('a');
+  assert.deepEqual(
+    [...name.tags()],
+    [
+      ['client-id', 'consumer-1'],
+      ['a', 'b'],
+    ],
+  );
+  assert.equal(name.hashCode(), tagged().hashCode());
+  assert.equal(name.equals(tagged()), true);
   assert.equal(
     name.toString(),
     'MetricName [name=request-latency-avg, group=consumer-fetch-manager-metrics, description=d, tags={client-id=consumer-1, a=b}]',
@@ -73,11 +86,12 @@ test("equals and hashCode are Java's: group, name and tags, not the description"
   assert.equal(tagged().equals(null), false);
 });
 
-test('a Map of tags is kept as given, as Java keeps it; a plain object becomes a Map', () => {
+test('a Map of tags is kept as given, as Java keeps it; a plain object becomes a Map; tags() copies either', () => {
   const given = new Map([['client-id', 'c']]);
   const fromMap = new MetricName({ name: 'n', group: 'g', description: '', tags: given });
   const fromObject = new MetricName({ name: 'n', group: 'g', description: '', tags: { 'client-id': 'c' } });
-  assert.equal(fromMap.tags(), given);
+  assert.notEqual(fromMap.tags(), given);
+  assert.deepEqual([...fromMap.tags()], [...given]);
   assert.ok(fromObject.tags() instanceof Map);
   assert.deepEqual([...fromObject.tags()], [['client-id', 'c']]);
   assert.equal(fromMap.equals(fromObject), true);
