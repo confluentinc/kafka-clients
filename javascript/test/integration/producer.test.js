@@ -3384,7 +3384,10 @@ async function withBrokerPaused(body) {
       const record = () => new ProducerRecord({ topic: process.env.TOPIC, partition: 0, key: null, value: Buffer.from('v') });
       const outcome = (p) => p.then(() => 'resolved', (e) => e.name + ': ' + e.message);
       (async () => {
-        await (await producer.send(record())).get();
+        // The warm-up record, flushed so it doesn't linger.
+        const warm = await producer.send(record());
+        await producer.flush();
+        await warm.get();
         const errors = [];
         const futures = [];
         let reported;
