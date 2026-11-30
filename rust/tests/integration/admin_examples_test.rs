@@ -473,7 +473,11 @@ async fn cluster_config_and_feature_examples() {
         "Controller ID 987654 is not currently registered.".to_string()
     };
     let stderr = run("unregister_controller", &config, &["987654"]).await.failed(1).to_string();
-    assert!(stderr.starts_with("Error: ") && stderr.contains(&expected), "{stderr}");
+    // The .NET examples print the client's preview warning before the error.
+    assert!(
+        stderr.lines().any(|line| line.starts_with("Error: ")) && stderr.contains(&expected),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
