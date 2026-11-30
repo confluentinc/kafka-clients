@@ -1506,12 +1506,27 @@ static PyObject* metadata_to_py(const kafka_producer_RecordMetadata_t* m) {
         || ffi_raise((partition = kafka_producer_RecordMetadata_partition_err(m, &ffi_err), ffi_take(&ffi_err)))
         || ffi_raise((key_size = kafka_producer_RecordMetadata_serialized_key_size_err(m, &ffi_err), ffi_take(&ffi_err)))
         || ffi_raise((value_size = kafka_producer_RecordMetadata_serialized_value_size_err(m, &ffi_err), ffi_take(&ffi_err)))) return NULL;
-    return Py_BuildValue("(siLLii)",
-                         topic ? topic : "",
-                         (int)partition,
-                         (long long)offset, (long long)timestamp,
-                         (int)key_size,
-                         (int)value_size);
+    // Built directly, once per delivered record: Py_BuildValue would parse its
+    // format string on every call for the same six items.
+    PyObject* items[6];
+    items[0] = PyUnicode_FromString(topic ? topic : "");
+    items[1] = PyLong_FromLong((long)partition);
+    items[2] = PyLong_FromLongLong((long long)offset);
+    items[3] = PyLong_FromLongLong((long long)timestamp);
+    items[4] = PyLong_FromLong((long)key_size);
+    items[5] = PyLong_FromLong((long)value_size);
+    PyObject* tuple = NULL;
+    if (items[0] && items[1] && items[2] && items[3] && items[4] && items[5]) {
+        tuple = PyTuple_New(6);
+    }
+    for (int i = 0; i < 6; i++) {
+        if (tuple != NULL) {
+            PyTuple_SET_ITEM(tuple, i, items[i]);
+        } else {
+            Py_XDECREF(items[i]);
+        }
+    }
+    return tuple;
 }
 
 // ---- delivery callback (kafka_producer_Callback_t) -------------------------
@@ -2271,7 +2286,24 @@ static kafka_producer_ProducerRecord_t* producer_record_to_c(ProducerRecordObjec
     *out_err = NULL;
     kafka_common_header_internals_RecordHeaders_t* headers = NULL;
     kafka_common_Error_t* err = NULL;
-    if (rec->header_entries != NULL && rec->header_count > 0) {
+    if (rec->header_entries == NULL || rec->header_count == 0) {
+        // No headers: Java's (topic, partition, timestamp, key, value)
+        // constructor, one call and one allocation, where the options builder
+        // below costs ten calls, three allocations and a copy of the topic
+        // per record; the checks and the null conventions are the same (a
+        // negative partition or timestamp is Java's null).
+        kafka_producer_ProducerRecord_t* out = NULL;
+        err = (out = kafka_producer_ProducerRecord_with_partition_timestamp_key(
+            rec->topic, rec->partition, rec->timestamp,
+            rec->key_b.data != NULL ? (const void*)&rec->key_b : NULL,
+            rec->value_b.data != NULL ? (const void*)&rec->value_b : NULL, &ffi_err), ffi_take(&ffi_err));
+        if (err != NULL) {
+            *out_err = err;
+            return NULL;
+        }
+        return out;
+    }
+    {
         kafka_common_header_Headers_t* view = NULL;
         err = (headers = kafka_common_header_internals_RecordHeaders_new_err(&ffi_err), ffi_take(&ffi_err));
         if (err == NULL) err = (view = kafka_common_header_internals_RecordHeaders__as_Headers_err(headers, &ffi_err), ffi_take(&ffi_err));
@@ -2287,6 +2319,26 @@ static kafka_producer_ProducerRecord_t* producer_record_to_c(ProducerRecordObjec
             *out_err = err;
             return NULL;
         }
+    }
+    if (rec->timestamp < 0) {
+        // Headers and no timestamp: Java's (topic, partition, key, value,
+        // headers) constructor, one call over the built headers instead of
+        // the options builder's ten; the core clones the headers once on
+        // either path, so only the builder, its options and the extra calls
+        // are saved. Only a record with headers and a timestamp still goes
+        // through the builder, since Java's six-parameter constructor is the
+        // builder's form.
+        kafka_producer_ProducerRecord_t* out = NULL;
+        err = (out = kafka_producer_ProducerRecord_with_partition_key_headers(
+            rec->topic, rec->partition,
+            rec->key_b.data != NULL ? (const void*)&rec->key_b : NULL,
+            rec->value_b.data != NULL ? (const void*)&rec->value_b : NULL, headers, &ffi_err), ffi_take(&ffi_err));
+        ffi_unraisable((kafka_common_header_internals_RecordHeaders_destroy_err(headers, &ffi_err), ffi_take(&ffi_err)));
+        if (err != NULL) {
+            *out_err = err;
+            return NULL;
+        }
+        return out;
     }
     kafka_producer_ProducerRecordOptionsBuilder_t* builder = NULL;
     err = (builder = kafka_producer_ProducerRecordOptionsBuilder_new_err(&ffi_err), ffi_take(&ffi_err));
@@ -2462,14 +2514,27 @@ static void producer_send_cb(kafka_common_KafkaFuture_t* value, kafka_common_Err
 // before the error (Java's maybeAddPartition throws after the append), and
 // never if it had not. A record the C API rejects before either returns its
 // OWNED error and calls neither.
-static PyObject* py_Producer_send_cb(PyObject* self, PyObject* args) {
+static PyObject* py_Producer_send_cb(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
     kafka_common_Error_t *ffi_err = NULL;
-    unsigned long long ptr;
-    PyObject* rec_obj;
-    PyObject* callable;
-    PyObject* resolve;
-    if (!PyArg_ParseTuple(args, "KOOO", &ptr, &rec_obj, &callable, &resolve)) return NULL;
-    if (!producer_record_arg(rec_obj)) return NULL;
+    // METH_FASTCALL, once per send: the checks PyArg_ParseTuple("KOOO") and
+    // producer_record_arg make, without building the argument tuple or parsing
+    // the format per call.
+    if (nargs != 4) {
+        PyErr_Format(PyExc_TypeError, "Producer_send_cb() takes exactly 4 arguments (%zd given)", nargs);
+        return NULL;
+    }
+    if (!PyLong_Check(args[0])) {
+        PyErr_Format(PyExc_TypeError, "Producer_send_cb() argument 1 must be int, not %.50s",
+                     Py_TYPE(args[0])->tp_name);
+        return NULL;
+    }
+    // A ProducerRecord, or None for Java's send(null).
+    if (!producer_record_arg(args[1])) return NULL;
+    // "K": the handle's bits, without an overflow check.
+    unsigned long long ptr = PyLong_AsUnsignedLongLongMask(args[0]);
+    PyObject* rec_obj = args[1];
+    PyObject* callable = args[2];
+    PyObject* resolve = args[3];
     Producer* p = producer_from_handle(ptr);
 
     kafka_common_Error_t* err = NULL;
@@ -11913,7 +11978,7 @@ static PyMethodDef ProducerNativeMethods[] = {
      "KafkaProducer_new(config_dict, notify_cb) -> (handle, 0) or (0, owned_error_int)"},
     {"Producer_send", py_Producer_send, METH_VARARGS,
      "Blocking send(handle, record, on_completion) -> owned_error_int; on_completion(meta | None, borrowed_error_int, callback_id) -> None | True"},
-    {"Producer_send_cb", py_Producer_send_cb, METH_VARARGS,
+    {"Producer_send_cb", (PyCFunction)(void (*)(void))py_Producer_send_cb, METH_FASTCALL,
      "send(handle, record, on_completion, resolve) -> owned_error_int; resolve(owned_error_int) runs here, before the call returns, when the producer takes or refuses the record at once, else from the callback pump once the queued record is handed to it"},
     {"Producer_poll", py_Producer_poll, METH_VARARGS,
      "poll(timeout_ms): run queued callbacks on this thread, waiting up to timeout_ms; returns count"},
