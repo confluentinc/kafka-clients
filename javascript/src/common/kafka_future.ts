@@ -396,6 +396,9 @@ export abstract class KafkaFuture<T> {
    *   `null` function fails the returned future with `TypeError` when this
    *   future completes normally, as Java's fails with
    *   `NullPointerException`
+   *
+   * @remarks Run later by the code that completes the future, the function
+   * has that code's async context (bind with `AsyncResource.bind`).
    */
   abstract thenApply<R>(options: {
     /** The function, called as `function(value)`. */
@@ -438,6 +441,10 @@ export abstract class KafkaFuture<T> {
    * @throws `TypeError` when `action` is `undefined` or not a function. A
    *   `null` action throws `TypeError` when this future completes, as Java's
    *   throws `NullPointerException`, and the rules above apply
+   *
+   * @remarks When it runs later, from the code that completes the future,
+   * it has that code's async context, not the caller's: bind with
+   * `AsyncResource.bind` the work that needs the caller's.
    */
   abstract whenComplete(options: {
     /** The action to perform, called as `action(value, error)`. */

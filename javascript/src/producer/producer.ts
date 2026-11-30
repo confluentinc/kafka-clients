@@ -173,7 +173,9 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    * completes only once its callback ran. A callback Promise that never
    * settles has no time limit: it holds its record's future, the callbacks of
    * the records after it, `flush()` and `close()`, `close({ timeout })`
-   * included.
+   * included. A callback that runs later has the async context of the code
+   * that runs it: bind with `AsyncResource.bind`, at `send()`, the work it
+   * calls that needs the caller's.
    */
   send(options: {
     /** The record to send. */

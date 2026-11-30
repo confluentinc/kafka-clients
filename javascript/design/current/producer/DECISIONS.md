@@ -90,6 +90,12 @@ rules and readings. Newest entries are at the end; dates are in IST.
     but Java only marks read keys as used. Marked (conventions conflict).
     - Deviations: the function gets no computed `client.id`, and configured serializers run before the core checks
       the config.
+    - **Superseded on 2026-11-25** by the rules' owner's rule (JS conventions, Serialization, Q53): every setting
+      reaches the producer, the keys a serde config function reads included, and the core lists the ones it doesn't
+      use, such as `schema.registry.url`, a deviation from Java's `originals()`. The generated producer key list goes.
+      The (conventions conflict) mark stays, for another conflict: the Configuration rule still says the keys a serde
+      config function reads don't reach the core. The code follows Serialization, the later rule written for this
+      case, and `javascript/CLAUDE.md` proposes the Configuration wording.
 17. **Serializer factories:**
     - `stringSerializer()` is built: the Types rule names it. The rest of the factory list stays parked.
     - It matches Java byte for byte for Java's six standard charsets.
@@ -266,6 +272,10 @@ rules and readings. Newest entries are at the end; dates are in IST.
     for text that, read literally, misdescribes what the client does). The second no longer holds since entry 34:
     callbacks run one at a time, so a later record's future completes only after its own callback, which waits for
     this one, as Q46 says; the docs name both futures, and only the first conflict stays marked.
+    **Superseded on 2026-11-30** by the rules' owner's rule (JS conventions, Threads and callbacks, Q46): each send
+    callback the core delivers runs under an `AsyncLocalStorage` mark naming its producer until it has reported, so
+    `flush()` is refused and `close()` resolves at once and closes with a zero timeout after the callback's first
+    `await` too. The (conventions conflict) mark goes.
 
 ## Java's configuration tests through the constructor (2026-11-18)
 
@@ -311,7 +321,9 @@ rules and readings. Newest entries are at the end; dates are in IST.
     rejects `send()` with its rejection, as Java's `onCompletion` throwing out of `send()`. Python passes the error
     through. A throw or rejection from that callback rejecting `send()` departs from the JS conventions' "the producer logs a
     send callback's error", which describes the paths the core runs; it is a **(conventions conflict)** marked in
-    `javascript/CLAUDE.md` (entry 4).
+    `javascript/CLAUDE.md` (entry 4). **Superseded on 2026-11-25** by the rules' owner's rule (JS conventions,
+    Threads and callbacks, Q47): `send()` rejects with that callback's error instead of the producer logging it, so
+    the mark goes.
 
 ## MockProducer callback rejections (decided by the owner, 2026-11-18)
 
@@ -389,7 +401,9 @@ rules and readings. Newest entries are at the end; dates are in IST.
     No answer changes. It is marked **(conventions conflict)** in `javascript/CLAUDE.md` ("Threads and liveness"), with the
     wording proposed to the rules' owner: "…calls `napi_unref_threadsafe_function` once `close()` has closed the
     client and every call made on it has had its answer." The fix and its plan came with PR #312
-    (`PLAN-close-liveness.md`); a closed client kept reachable while a call is pending stays the JS conventions' Future
+    (`PLAN-close-liveness.md`). **Superseded on 2026-11-25** by the rules' owner's rule (JS conventions, Lifetime):
+    the binding calls `napi_unref_threadsafe_function` only once every call has had its answer and counts the calls
+    itself, so the mark goes. A closed client kept reachable while a call is pending stays the JS conventions' Future
     improvement (Q49).
 
 ## Callbacks one at a time (decided by the owner, 2026-11-18 and 2026-11-19)
@@ -411,6 +425,10 @@ rules and readings. Newest entries are at the end; dates are in IST.
     callback task's error; the addon holds its function strongly from the moment it waits, so `clear()` leaves it to
     run, as Java's mock ran the callback of every record it completed; and with `autoComplete` a callback that awaits
     a `send()` it made never settles, the nested record's callback waiting for its turn behind it.
+    **Superseded on 2026-11-30** by the rules' owner's rule (JS conventions, Threads and callbacks, Q46): there is now
+    a binding-side mark, so a callback that waited for its turn has its `flush()` refused and its `close()` made
+    `close(0)`, as a callback the core runs in its drain does; the measured cost is in `javascript/CLAUDE.md`
+    ("Boundary rules", rule 5).
 
 ## No warning for a client never closed (decided by the owner, 2026-11-20)
 
@@ -423,3 +441,5 @@ rules and readings. Newest entries are at the end; dates are in IST.
     tests; the preview notice stays. The JS conventions' Lifetime sentence ("…runs until the process exits, with
     a warning") and their "Not decided yet" row on when and how that warning is logged describe a case that can't
     happen: marked **(conventions conflict)** in `javascript/CLAUDE.md` ("Threads and liveness") for the rules' owner.
+    **Superseded on 2026-11-25** by the rules' owner's rule (JS conventions, Lifetime): nothing warns about a client
+    that's never closed, and the "Not decided yet" row is gone, so the mark goes.

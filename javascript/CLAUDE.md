@@ -309,6 +309,20 @@ These decide every question, in this order:
      bytes". Why: every C reader stops at the first NUL, so the value would be
      truncated silently at the ABI. Goes when: these values cross the ABI with
      a length, as `kafka_Bytes_t` does.
+   - **The send callback's mark**, for `flush()` and `close()` of a
+     `KafkaProducer` (JS conventions, Threads and callbacks, Q46): each send
+     callback the core delivers runs under an `AsyncLocalStorage` mark naming
+     its producer until it has reported (`IN_SEND_CALLBACK` in
+     `src/producer/kafka_producer.ts`), and under it `flush()` rejects with
+     Java's `KafkaError` "KafkaProducer.flush() invocation inside a callback
+     is not permitted because it may lead to deadlock." while `close()`, or
+     `close({ timeout })` with a timeout that isn't negative, starts a close
+     with a zero timeout and resolves at once, after Java's warning for any
+     timeout but zero, through `process.emitWarning`; an error in the core's
+     later answer goes there too. Why: the core sees a callback only during
+     its synchronous part in its drain, and its close waits for every
+     callback's report unless it sees the callback. Goes when: never, as
+     only JavaScript sees a callback's `await`s.
 
    No precondition of Java's is repeated (JS conventions, Q35): a negative
    timeout goes to the FFI as it is, and the form called, not the value,
@@ -393,7 +407,7 @@ These decide every question, in this order:
    never names freed memory. A callback Promise still pending when the
    finalizer destroys a closed producer is not such a case, although a
    completed close does not rule it out (a `close()` made from the callback
-   before its first `await` closes at once, the Promise still pending): the
+   closes at once, the Promise still pending): the
    destroy reports it as returned (rule 6), and JS holds its future no more,
    since a `KafkaFuture` holding a slot holds the handle object being
    finalized, so its future, slot and context are freed as a recorded
@@ -409,6 +423,12 @@ These decide every question, in this order:
    by median), GC time 79 ms against 81 ms. A first form, one wrapped handle
    object with a finalizer per record, cost 7-10% and 2.7 times the GC time;
    a `napi_external` without one, 2.3% and 2.5 times.
+
+   The send callback's mark (rule 1's list of checks), an
+   `AsyncLocalStorage.run` and one small object per record with a callback,
+   was measured the same way on 2026-11-30 (Node 22.22): 361.3k records/s
+   median (354.5k mean) before, 344.0k median (322.2k mean, one outlier run
+   at 151k) after, -4.8% by median, on a machine other sessions shared.
 6. **One `Callback_t` per record.** In `on_completion` the order is: run the
    user callback; record the delivery on the record's `KafkaFuture`
    (`internalSetDelivery`, which completes it); call
@@ -457,18 +477,13 @@ These decide every question, in this order:
 
    A waiting callback runs after the drain, from `js_send_on_settled` (a
    Promise reaction), and the core counts as inside a callback only its own
-   `__execute_callbacks` (`Client::in_callback`). So, as after a callback's
-   first `await`, its `flush()` is not refused and its `close()` is not
-   Java's `close(0)`: an awaited one waits for that same callback, one of the
-   anti-patterns inside a send callback (JS conventions, Threads and
-   callbacks). Only a callback the drain runs keeps, until its first
-   `await`, the refusal of `flush()` and the `close(0)`. Refusing them in a
-   waiting callback too is the JS conventions' Future improvement
-   (refusing a call made inside a callback after its first `await`), which
-   the owner kept as one: no core change and no binding-side mark. Any
-   result but `undefined` takes the Promise path (`send_defer`), an
-   expression-bodied arrow such as `() => seen.push(x)` included, so the
-   callbacks the same drain delivers after such a callback are waiting ones.
+   `__execute_callbacks` (`Client::in_callback`). The binding's mark (rule
+   1's list of checks) covers it all the same, as it covers a callback after
+   its first `await`: its `flush()` is refused and its `close()` closes as
+   Java's `close(0)`, without waiting for that same callback. Any result but
+   `undefined` takes the Promise path (`send_defer`), an expression-bodied
+   arrow such as `() => seen.push(x)` included, so the callbacks the same
+   drain delivers after such a callback are waiting ones.
 7. **No binding-side send queue, buffer, cap or lock** (PLAN D8; JS
    conventions, Threads and callbacks: no tracking and no async locks of the
    binding's own). The core does NOT serialise a caller that does not wait: a
@@ -614,26 +629,14 @@ binding:
   threadsafe function is not released then: the completions of calls made
   after the close still run, and each such call holds Node until it has. A
   script that never calls `close()` never exits on its own.
-- **(conventions conflict)** The JS conventions' Lifetime rule says the binding
-  "calls `napi_unref_threadsafe_function` once `close()` has closed the
-  client, so nothing is counted". Read literally, that lets Node go at the
-  first close completion, so a completion the core queues after it is lost
-  when nothing else holds Node: an awaited `close()`, `close(timeout)`,
-  `[Symbol.asyncDispose]()`, `flush()` or `partitionsFor()` on a closed
-  `KafkaProducer` or `MockProducer` never settles, the code after its
-  `await` never runs, Node exits with code 0, and of two `close()` calls at
-  once one is lost. That reading breaks the client, and with it the rule's
-  own reason ("this way no pending send or poll is cut off"), the JS
-  conventions' "an async one rejects with it" (Implementation over the FFI:
-  an async call after `close()` settles with the core's answer), and Java
-  parity, where each of those calls returns. So the code follows the rule's
-  intent, the hold lasting while a call waits: a closed client holds Node
-  only while a call made on it is still waiting for its answer
-  (`DECISIONS.md`, entries 4 and 33;
-  `javascript/design/current/producer/PLAN-close-liveness.md`). The JS conventions'
-  wording needs its owner; the wording proposed: "…calls
-  `napi_unref_threadsafe_function` once `close()` has closed the client and
-  every call made on it has had its answer."
+- A closed client holds Node only while a call made on it is still waiting
+  for its answer, as the JS conventions' Lifetime rule says: the binding
+  calls `napi_unref_threadsafe_function` only then, and counts the calls
+  still waiting itself, since Node-API counts no references. So an awaited
+  `close()`, `close(timeout)`, `[Symbol.asyncDispose]()`, `flush()` or
+  `partitionsFor()` on a closed `KafkaProducer` or `MockProducer` settles,
+  as each of Java's returns (`DECISIONS.md`, entry 33;
+  `javascript/design/current/producer/PLAN-close-liveness.md`).
 - The handle object is held by a strong reference from its creation until
   the close (`cbq_attach` / `cbq_closed`), so garbage collection never
   finalizes an open producer, even once the `KafkaProducer` object is
@@ -646,12 +649,9 @@ binding:
   keeps the event loop from emptying, so `'beforeExit'` never comes while
   one is open and the warning could never print. A review comment on Q21 says the case "should not happen, because
   producer is alive", so the dead code was removed (`DECISIONS.md`, entry
-  35), and the admin client gets none either. **(conventions conflict)** The JS
-  conventions' Lifetime rule says "A client that's never closed runs until
-  the process exits, with a warning", and their "Not decided yet" table has
-  a row on when and how that warning is logged; both describe a case the
-  comment says can't happen, so the binding logs nothing. The wording
-  proposed to the rules' owner drops "with a warning" and the row.
+  35), and the admin client gets none either, as the JS conventions'
+  Lifetime rule says: a client that's never closed runs until the process
+  exits, and nothing warns about it.
 - Clients in worker threads are not supported in the preview (JS
   conventions, Threads and callbacks); the binding keeps no check for one. A
   worker ended with its producer open (`worker.terminate()`,
@@ -857,8 +857,9 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   `partitionsFor()`'s `List`). A map keyed by strings taken is a `Map` or a
   plain object (the JS conventions' Types row "Other collections taken", Q25):
   `MetricName`'s constructor takes its `tags` so: a `Map` is kept as given
-  and `tags()` returns it, as Java stores the map; a plain object is read
-  into a new `Map`. A tag value may be `null`, as Java's map holds one:
+  and a plain object is read into a new `Map`, and `tags()` returns a new
+  `Map` of them on each call, a returned collection the caller may change,
+  so a change to it doesn't reach the name. A tag value may be `null`, as Java's map holds one:
   `hashCode()` counts it 0, `equals()` matches it only with a present null,
   `toString()` prints `tags={a=null}`, and a `MetricNameMap` key, JSON, tells
   it from the string `"null"`; no metric of the core has one (its tags are
@@ -879,8 +880,10 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   refuses an `undefined` value (`set(tp)` included) with a `TypeError`
   (Signatures, Q18), keeps the original `TopicPartition`s,
   which `keys()`, `entries()` and iteration return, and does not extend `Map`
-  or `Set`. Both are mutable (`set` / `add`, `delete`, `clear`), `size()` is a
-  method, as `MetricNameMap`'s, `get()` returns `null` for a missing key,
+  or `Set`. Both are mutable (`set` / `add`, `delete`, `clear`), `size` is a
+  read-only property, as on `Map` and `MetricNameMap`, so `map.size > 0`
+  reads the count and `map.size()` throws `TypeError` "map.size is not a
+  function", `get()` returns `null` for a missing key,
   `toString()` is Java's `AbstractMap` / `AbstractCollection` text
   (`{orders-0=5}`, `[orders-0]`), and `toJSON()` writes a map's entries by
   the string key, a `bigint` value as a decimal string, and a set as the
@@ -889,8 +892,8 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   `check-type-mapping` holds the rows.
 - `metrics()` (plan §5 item 3) returns Java's unmodifiable live view: a
   `MetricNameMap` over the native `MetricsView` the producer's `metrics()`
-  returns (`native/metrics.c`, `src/internal/live_metrics.ts`). `size()`,
-  `has()` and `get()` read the view at each call, and each iteration takes the
+  returns (`native/metrics.c`, `src/internal/live_metrics.ts`). `size`,
+  `has()` and `get()` read the view at each read, and each iteration takes the
   view's entries as they are then, so a metric registered later shows up and a
   removed one is gone. Each value is a `KafkaMetric`, plain TypeScript (Java's
   public constructor, its untranslated `MetricValueProvider`, `MetricConfig`
@@ -901,10 +904,9 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   cache. The view and each metric handle are freed by their objects'
   finalizers, and the map answers after `close()`, as Java's does, the view
   outliving the producer. A long value is a `bigint`. The map and its metrics
-  call into the addon outside the clients, which the JS conventions'
-  Implementation over the FFI does not list yet: decided with the rules'
-  owner on 2026-11-25, as the .NET binding does, and the rule's exception
-  comes from its owner.
+  are the second caller of the addon outside the clients that the JS
+  conventions' Implementation over the FFI lists, beside a consumed record's
+  `Headers`.
 - Serializers (JS conventions, Serialization): `Serializer` is an object
   type in `common/serialization`, run in JavaScript inside `send()`
   (`src/internal/serde.ts`), key then value, after the form and argument
@@ -1099,32 +1101,23 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   and never propagated, except the callback a serializer's `ApiError` runs
   inside `send()`, whose throw or rejection rejects `send()`, as Java's
   `onCompletion` throws out of `KafkaProducer#doSend`'s `ApiException` catch,
-  which has no `try` around it. **(conventions conflict)** The JS conventions,
-  Threads and callbacks, say the producer logs a send callback's error; that
-  holds where the core runs the callback (the delivery path, and a hand-over
-  the core refuses, where the core logs the throw and `send()` resolves), but
-  not for the serializer's catch, which runs in JavaScript. The code follows
-  Java there (`DECISIONS.md`, entries 4 and 29): the JS conventions' wording needs its
-  owner. Such a Promise must not wait for `flush()` or
-  `close()` of its own producer, which wait for it (JS conventions, Threads
-  and callbacks: anti-patterns inside a send callback). In a callback the
-  core runs in its drain, before its first `await`, `flush()` is refused, as
-  Java's throws, and `close()` closes at once as `close({ timeout: 0 })`, with
-  Java's warning, failing the records still pending with "Producer is closed
-  forcefully.", as Java's `KafkaProducer.close` documents. A callback that
-  waited for its turn behind an earlier callback's Promise (rule 6) runs from
-  the settled Promise's continuation, outside the drain, so the core sees no
-  callback running: it is as after its first `await`, its `flush()` is not
-  refused and its `close()` waits for it; refusing them there stays the JS
-  conventions' Future improvement (owner's decision 2026-11-19,
-  `DECISIONS.md` entry 34). **(conventions conflict)** The JS conventions' Q46
-  says the core refuses these calls before the callback's first `await`;
-  Java and the core refuse only `flush()` and close as `close(0)`. The code
-  and docs follow Java and the core (`DECISIONS.md`, entries 4 and 27): the
-  JS conventions' wording needs its owner. Q46's other statement, that awaiting a later
-  record's future waits for that same callback, holds: a later record's
-  future completes only after its own callback ran, which waits for this one
-  (rule 6).
+  which has no `try` around it, as the JS conventions, Threads and callbacks,
+  say: the producer logs a send callback's error where the core runs the
+  callback, and there `send()` rejects with it instead (`DECISIONS.md`,
+  entry 29). In a `KafkaProducer`'s send callback, until it
+  has reported, after its `await`s too and in a callback that waited for its
+  turn behind an earlier callback's Promise (rule 6), the binding's mark
+  answers `flush()` and `close()` of its own producer (rule 1's list of
+  checks): `flush()` is refused, as Java's throws, and `close()` resolves at
+  once and closes as `close({ timeout: 0 })` a moment later, with Java's
+  warning, failing the records still pending with "Producer is closed
+  forcefully.", as Java's `KafkaProducer.close` documents. Another
+  producer's calls and a `MockProducer`'s are not refused, and a timer the
+  callback starts runs unmarked, after the callback reported. The
+  transaction calls and awaiting the future of the callback's own record or
+  of a later one stay anti-patterns (JS conventions, Threads and callbacks):
+  a later record's future completes only after its own callback ran, which
+  waits for this one (rule 6).
 - Java's `Producer` interface is a TypeScript `interface` (JS conventions,
   Class family, Q10) with the members `KafkaProducer` translates (`send`,
   `flush`, `close`, and `[Symbol.asyncDispose]` for Java's `Closeable`), in
@@ -1224,7 +1217,7 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   report (the FFI's `in_callback` is the drain's thread only), and a `flush()` from a callback waits for that
   callback's report too, unless a flush error is set, which it rejects with at once, as Java's (the core's `flush_cb`
   waits for the reports only on success), so a callback that awaits either never settles, the anti-pattern the producer documents
-  (`KafkaProducer` refuses a `flush()` made before the callback's first `await`; Java's mock makes no such check); Python's mock, not over the core, skips the wait after an `await` too. The record's future completes
+  (`KafkaProducer`'s mark refuses a `flush()` made in its callback, after an `await` too; Java's mock makes no such check); Python's mock, not over the core, skips the wait after an `await` too. The record's future completes
   once the Promise settled, the deviation above for a throw covering this case too.
   `partitionsFor(null)` rejects with the FFI's `TypeError` "topic cannot be
   null" *(deviation: Java's mock answers `[]`, as its empty cluster has no
@@ -1401,26 +1394,24 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   the key. `key.serializer` and `value.serializer` take a synchronous
   function `({ configs, isKey }) => serializer`, which the producer calls
   once, key then value, with a frozen copy of the whole configuration, each
-  value as given, through a `Proxy` that records each of its keys the
-  function reads. The two serde keys are left out of the configuration the
-  core gets, and so is each read key that is not a producer key, of Java's
-  or of the core's own (`partitioner.type`):
-  `src/internal/producer_config_keys.ts`, generated with the
-  `ProducerConfigs` type, from Java's `ProducerConfig` and the core's
-  `rust/src/producer/producer_config.rs`. A key such as
-  `schema.registry.url` is left out, so that the core
-  doesn't list it as unused; the consumer's serde keys reach the core, which
-  lists them as unused (JS conventions, Serialization, Q53). **(conventions
-  conflict)** The JS conventions' text says "the binding leaves those keys out of the
-  config it sends to the core, as Java's `originals()` marks them as used",
-  which read literally drops every key the function reads, `bootstrap.servers`
-  included, so a function that spreads the configuration would leave the
-  core with none. The code follows the rule's purpose and Java: Java only
-  marks the keys it reads and never removes them, so a producer key the
-  function reads still reaches the core, and only a read key the core doesn't
-  know is left out, which is what keeps `schema.registry.url` from being
-  listed as unused. Two deviations follow from the function running before
-  the core exists, to know which keys it reads *(deviation. Why: the binding
+  value as given. The two serde keys are left out of the configuration the
+  core gets; every other key reaches it, the keys the function reads
+  included, and the core lists the ones it doesn't use, such as
+  `schema.registry.url`, in its one log note, as do the consumer's serde
+  keys (JS conventions, Serialization, Q53) *(deviation: Java's
+  `originals()` marks the keys a serde reads as used, so Java doesn't list
+  them. Why: the FFI has no way to mark a key as used. Goes when: it has
+  one)*. **(conventions conflict)** The JS conventions' Configuration rule
+  still says the binding "passes every key to the core except the client's
+  own two serde keys and the keys that a serde config function reads", while
+  their Serialization rule, rewritten later for this very case (Q53), says
+  every other setting reaches the producer, the keys the function reads
+  included. The code follows Serialization. The wording proposed for
+  Configuration's sentence: "It passes every key to the core except the
+  client's own two serde keys, so the other role's serde keys and the keys
+  that a serde config function reads reach the core, which lists the unused
+  ones, as Serialization says (Q53)." Two deviations follow from the function running before
+  the core exists *(deviation. Why: the binding
   calls the function before the core is built. Goes when: the FFI exposes the
   computed client id and the configuration check before construction)*: the
   function gets the configuration as the user gave it, without the computed
@@ -1691,8 +1682,7 @@ constants (`ProducerConfig`, the client config class, its constants only;
 translated in full, Java's public default constructor included, but the
 `addClient...Support(ConfigDef)` methods: JS conventions, Scope, Q55)
 and the producer's configuration keys (the `ProducerConfigs` type,
-`src/producer/producer_configs.ts`, and the key list
-`src/internal/producer_config_keys.ts`), all TypeScript but
+`src/producer/producer_configs.ts`), all TypeScript but
 `native/error_payload.c` (typed: a config constant's type is written out, `static
 readonly X: string = '...'`, a `long` one a `bigint`), which
 `make build` compiles with the rest. *(deviation: the JS conventions
@@ -1894,9 +1884,10 @@ The rules, each named in its finding:
 - `check-native-wrappers`: only the classes the JS conventions name call the
   addon (Implementation over the FFI, Q31, Q57, Q62): each exported class of
   that set (`KafkaProducer`, `KafkaConsumer`, the admin client, every
-  `Mock...`; `Headers` and `RecordHeader` are plain TypeScript, and a
-  consumed record's `Headers`, the one call outside the clients, comes with
-  the consumer) holds a native handle, its construction (its constructor, its field
+  `Mock...`; `Headers` and `RecordHeader` are plain TypeScript, and of the
+  two calls outside the clients, a consumed record's `Headers` comes with the
+  consumer, and the live `MetricNameMap` of `metrics()` reads its native view
+  from `src/internal/live_metrics.ts`) holds a native handle, its construction (its constructor, its field
   initializers and, through `extends`, a base class's) or a static method
   that constructs it (`internalCreate`, for a private constructor) reaching
   a use of the addon, as the mocks wrap the FFI's mocks: `MockProducer`

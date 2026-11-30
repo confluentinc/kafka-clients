@@ -294,18 +294,41 @@ number, is awaited too, so the callback that runs next may have waited for
 its turn behind it. A callback that need not be awaited returns nothing:
 `({ exception }) => { ... }`.
 
-Inside a callback the core runs in its drain, before its first `await`,
+Inside a `KafkaProducer`'s send callback, until the callback has reported,
+after its `await`s too and in a callback that waited for its turn,
 `flush()` of the same producer is refused, as Java's throws, and `close()`
-does not wait: as Java's, it logs a warning and closes as
-`close({ timeout: 0 })`, failing the records still pending with "Producer is
-closed forcefully.". A callback that waited for its turn behind an earlier
-callback's Promise runs once that settled, outside the drain, and is as
-after its first `await`. After the first `await`, `flush()` and `close()`
-wait for the callback itself and can hang, and so does awaiting the future of
-the callback's own record or of a record sent later, each of which completes
-only once its callback ran. A callback Promise that never settles has no time
+does not wait: as Java's, it warns (through `process.emitWarning`), resolves
+at once and closes as `close({ timeout: 0 })`, failing the records still
+pending with "Producer is closed forcefully.". Awaiting the future of the
+callback's own record or of a record sent later can hang there, as each
+completes only once its callback ran. A callback Promise that never settles has no time
 limit, as in Java: it holds its record's future, the callbacks of the records
 after it, `flush()` and `close()`, `close({ timeout })` included.
+
+A send callback, and a `whenComplete` action or `thenApply` function on a
+future, mostly runs later, from the code that completes the record or the
+future: from the event loop or inside a later `send()`. It then has that
+code's async context, not the caller's, so an `AsyncLocalStorage` store, such
+as the request id a logger reads, is not that of the `send()` that made the
+record. Code the call itself runs keeps the caller's store, such as a function
+registered on a future that is already done, or a `MockProducer` callback
+that `send()` with `autoComplete` or `completeNext()` runs. Code after
+`await future.get()` keeps its store, as `await` does. Bind with `AsyncResource.bind` the work that needs
+the caller's context, at `send()`, and call it from the callback:
+
+<!-- snippet: fragment -->
+```js
+const { AsyncResource } = require('node:async_hooks');
+// Bound here, in the request's context; called from the callback.
+const logDelivery = AsyncResource.bind((exception) => console.log(exception ?? 'delivered'));
+await producer.send({ record, callback: ({ exception }) => logDelivery(exception) });
+```
+
+Don't bind the callback as a whole: it would then run outside the producer's
+own context, so only a callback the core runs in its drain has, before its
+first `await`, its `flush()` refused and its `close()` made
+`close({ timeout: 0 })`; after that `await`, `flush()` and `close()` there
+wait for the callback itself.
 
 ### Parameters by name
 
@@ -364,10 +387,10 @@ is an object `{ serialize({ topic, headers, data }), close?() }` (Java's two
 `serialize` methods as one), given as a constructor argument, or made by a
 synchronous function `({ configs, isKey }) => serializer` in
 `key.serializer` / `value.serializer`, which the producer calls once with the
-whole configuration, in place of Java's class and its `configure()`. A key the
-function reads that the client's core doesn't know, such as
-`schema.registry.url`, doesn't reach the core, as Java marks it used; the
-producer's own keys always do. The function gets the configuration as given,
+whole configuration, in place of Java's class and its `configure()`. Every
+other setting reaches the producer, the keys the function reads included, so
+the producer lists one it doesn't use, such as `schema.registry.url`, in its
+one log note of unused settings, where Java marks it used. The function gets the configuration as given,
 without Java's computed `client.id`, and runs before the core checks it. A
 constructor argument wins, and its config key is then ignored.
 `stringSerializer()` writes a string as Java's `StringSerializer` does, and
@@ -528,8 +551,8 @@ as after that `await`. After that `await`,
 `close()` waits for that callback, and a `flush()` from a callback does
 too, unless a flush error is set, which it rejects with at once, as Java's;
 so a callback that awaits either otherwise never settles (`KafkaProducer`
-refuses a `flush()` made before the first `await`, from a callback the core
-runs in its drain).
+refuses a `flush()` made in its own callback, after an `await` too, as
+Java's mock makes no such check).
 Java's public error fields are
 setters, and each call throws the very error it was given:
 
@@ -583,7 +606,8 @@ the client returns a `TopicPartitionSet` (both *js-only*): JavaScript's `Map`
 and `Set` compare object keys by identity, so these key each entry by
 `'<topic>:<partition>'` and keep the original `TopicPartition`s, which
 `keys()`, `entries()` and iteration return. `get()` returns `null` for a
-missing key, `size()` is a method, `toString()` is Java's text
+missing key, `size` is a property, as on `Map` (`map.size > 0`; `map.size()`
+throws `TypeError: map.size is not a function`), `toString()` is Java's text
 (`{orders-0=5}`), and `JSON.stringify` writes a map's entries by the string
 key (`{"orders:0":"5"}`, a bigint as a decimal string) and a set as its array.
 Where Java takes a `Map<TopicPartition, V>`, pass a `TopicPartitionMap`:
