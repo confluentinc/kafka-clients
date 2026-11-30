@@ -510,11 +510,10 @@ def configuration_from_env(common_default_configuration, v2=False):
             conf['compression.type'] = 'none'
 
         if not v2:
-            # BUFFER_MEMORY_ALLOCATION_STRATEGY when set, else `incremental` where the core runs it
-            # (no compression, a batch of at least 16 KiB) and `full` elsewhere.
-            buffer_memory_allocation_strategy = os.getenv('BUFFER_MEMORY_ALLOCATION_STRATEGY') or (
-                'incremental' if conf['compression.type'].lower() == 'none' and batch_size >= 16 * 1024
-                else 'full')
+            # BUFFER_MEMORY_ALLOCATION_STRATEGY when set, else `full`, the core's default: the core's
+            # non-blocking send fails a record whose incremental append has to start over
+            # (KAFKA-21470), so incremental is a test of its own.
+            buffer_memory_allocation_strategy = os.getenv('BUFFER_MEMORY_ALLOCATION_STRATEGY') or 'full'
             conf['buffer.memory.allocation.strategy'] = buffer_memory_allocation_strategy
 
         if 'ENABLE_IDEMPOTENCE' in os.environ:
@@ -1200,9 +1199,6 @@ def signal_handler(sig, frame):
     terminating = True
 
 
-@pytest.mark.skip(reason="With buffer.memory.allocation.strategy=incremental, the core's non-blocking send "
-                         "fails a record that has to wait for buffer memory instead of waiting for it. "
-                         "Re-enable when the core waits there.")
 def test_producer_e2e_latency(kafka_broker):
     """Short producer-latency smoke run against a testcontainers Kafka broker.
 
