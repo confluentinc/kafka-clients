@@ -23,7 +23,7 @@ import { JavaForms } from '../internal/args';
 import { construct, prepare, type Prepared } from '../internal/client_construction';
 import { checkConfigs } from '../internal/config';
 import { finalStatics } from '../internal/static_finals';
-import { endMark, inCallbackOf, newMark, runMarked, type CallbackMark } from '../internal/callback_mark';
+import { endMark, inCallbackOf, newMark, outsideMarks, runMarked, type CallbackMark } from '../internal/callback_mark';
 import { debug } from '../internal/debug';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
 import { liveMetrics } from '../internal/live_metrics';
@@ -418,7 +418,10 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       const keyArgument = form === 0 ? null : checkSerde(SERIALIZER, CONSTRUCTOR_FORMS.value(options, 'keySerializer'), 'keySerializer');
       const valueArgument =
         form === 0 ? null : checkSerde(SERIALIZER, CONSTRUCTOR_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
-      built = construct(SERIALIZER, configs, [keyArgument, valueArgument], prepared, (config) => native.producerCreate(config));
+      built = construct(SERIALIZER, configs, [keyArgument, valueArgument], prepared, (config) =>
+        // Outside every mark: its drains run in the context it is built in.
+        outsideMarks(() => native.producerCreate(config)),
+      );
     } catch (error) {
       // A check that failed before construct() took the parsed configuration.
       if (prepared !== null) native.configFree(prepared.config);

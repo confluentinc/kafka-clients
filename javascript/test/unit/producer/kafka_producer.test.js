@@ -838,6 +838,83 @@ test("marks stack: in B's callback, run from B's send() pump inside A's callback
   }
 });
 
+// A client built inside producer A's pending callback runs its callbacks
+// outside A's mark: on Node 22 the threadsafe function a client's construction
+// makes takes the async context of the code that builds it, and the client's
+// drain runs in it. So A's flush() from such a client's callback, made from
+// code outside A's callback, waits for A's callback, as it does for a client
+// built at the top level. A MockConsumer's commit callback runs from its
+// drain, as a KafkaProducer's delivery callback does, so both cases fail
+// without outsideMarks; a MockProducer runs its callbacks inside
+// completeNext() and send(), in the caller's context, so its case shows the
+// outcome, not the wrap. KafkaConsumer, built the same way through
+// outsideMarks, runs its callbacks only with a broker.
+test("a client built inside A's pending callback runs its callbacks outside A's mark", async () => {
+  const { TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
+  const { MockConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
+  const { MockProducer } = require('@confluentinc/kafka-javascript/producer');
+  const tp = new TopicPartition({ topic: 'unit-built-inside', partition: 0 });
+  /** @type {Record<string, { make: () => { close(): Promise<void> }, deliver: (client: any, callback: () => void) => Promise<unknown> }>} */
+  const clients = {
+    KafkaProducer: {
+      make: () => new KafkaProducer({ configs: UNREACHABLE }),
+      deliver: (b, callback) => b.send({ record: new ProducerRecord({ topic: 'unit-built-inside', value: Buffer.from('v') }), callback }),
+    },
+    MockProducer: {
+      make: () => new MockProducer({ autoComplete: false, partitioner: null, keySerializer: null, valueSerializer: null }),
+      deliver: async (b, callback) => {
+        await b.send({ record: new ProducerRecord({ topic: 'unit-built-inside', value: Buffer.from('v') }), callback });
+        b.completeNext();
+      },
+    },
+    MockConsumer: {
+      make: () => new MockConsumer('earliest'),
+      deliver: async (c, callback) => {
+        await c.assign([tp]);
+        await c.commitAsync({ offsets: new TopicPartitionMap([[tp, new OffsetAndMetadata(1)]]), callback });
+      },
+    },
+  };
+  for (const [name, { make, deliver }] of Object.entries(clients)) {
+    const a = new KafkaProducer({ configs: UNREACHABLE });
+    /** @type {{ close(): Promise<void> } | undefined} */
+    let built;
+    /** @type {(value?: unknown) => void} */
+    let madeIt = () => {};
+    const made = new Promise((resolve) => (madeIt = resolve));
+    /** @type {(value?: unknown) => void} */
+    let endA = () => {};
+    const aHeld = new Promise((resolve) => (endA = resolve));
+    let aEnded = false;
+    try {
+      const aCallback = inCallback(a, async () => {
+        await null;
+        built = make();
+        madeIt();
+        await aHeld;
+        aEnded = true;
+      });
+      await within(made, `${name} built`);
+      /** @type {Promise<string> | undefined} */
+      let flushed;
+      // Made from code outside A's callback, while A's callback is pending.
+      await within(
+        deliver(built, () => {
+          flushed = outcome(a.flush(), "A's flush()").then((r) => `${r}, A's callback ended: ${aEnded}`);
+        }),
+        `${name}'s call`,
+      );
+      assert.ok(flushed, `${name} ran its callback`);
+      setTimeout(endA, 100);
+      assert.equal(await flushed, "resolved, A's callback ended: true", name);
+      await aCallback;
+    } finally {
+      endA();
+      await Promise.all([a.close(), built?.close()]);
+    }
+  }
+});
+
 test("the callback a serializer's ApiError runs inside send() isn't marked", async () => {
   const error = new errors.RecordTooLargeError('too large');
   const producer = producerFailing(failingSerializer(error, false), false);

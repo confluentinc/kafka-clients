@@ -322,7 +322,11 @@ The client sees the callback through a mark, kept with Node's
 ends once the callback has returned, thrown or settled. A timer or Promise
 the callback starts carries it too, until then: its `flush()` is refused
 while the callback is pending, and not after. Another producer's `flush()` and
-`close()`, and a `MockProducer`'s, are not refused. The mark costs
+`close()`, and a `MockProducer`'s, are not refused, a client built inside the
+callback included, except in another producer's own callback that runs
+inside this one, from that producer's `send()` running its queued callbacks:
+that callback carries both producers' marks, so both producers' `flush()`
+are refused there. The mark costs
 throughput only with a callback, which measured on every record at 2.6% on
 Node 22, 6.5% with Node 24's way of carrying `AsyncLocalStorage`, and 8.3%
 for an `async` callback. On Node 22, once a process has run a marked

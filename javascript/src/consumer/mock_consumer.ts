@@ -35,6 +35,7 @@
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way (the addon is loaded there alone, javascript/CLAUDE.md "Files and layout")
 import native = require('../internal/native');
 import { JavaForms } from '../internal/args';
+import { outsideMarks } from '../internal/callback_mark';
 import { isErrorOrNull } from '../internal/throwable';
 import * as calls from '../internal/consumer_calls';
 import { UNBOUNDED_MILLIS } from '../internal/duration';
@@ -162,7 +163,9 @@ export class MockConsumer<K, V> implements Consumer<K, V> {
     CONSTRUCTOR_FORMS.match(options, arguments.length);
     const strategy = CONSTRUCTOR_FORMS.value(options, 'offsetResetStrategy');
     if (strategy !== null && typeof strategy !== 'string') throw new TypeError('offsetResetStrategy must be a string');
-    this.#handle = native.mockConsumerCreate(strategy);
+    // Outside every send callback's mark: its drains run in the context it is
+    // built in (src/internal/callback_mark.ts).
+    this.#handle = outsideMarks(() => native.mockConsumerCreate(strategy));
   }
 
   assignment(): TopicPartitionSet {

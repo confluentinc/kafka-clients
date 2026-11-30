@@ -66,6 +66,20 @@ export function endMark(mark: CallbackMark): void {
 }
 
 /**
+ * Runs `fn` outside every mark. A client is built through it: on Node 22 the
+ * threadsafe function its construction makes takes the async context of the
+ * code that builds it, and the client's drain runs its callbacks in that
+ * context, so a client built inside another producer's pending callback
+ * would run all its callbacks under that callback's mark.
+ *
+ * @param fn - what to run
+ * @returns what `fn` returned
+ */
+export function outsideMarks<R>(fn: () => R): R {
+  return marks.exit(fn);
+}
+
+/**
  * Whether the calling code runs inside a send callback, yet to report, of the
  * producer of `token`.
  *

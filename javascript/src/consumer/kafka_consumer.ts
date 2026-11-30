@@ -28,6 +28,7 @@ import * as calls from '../internal/consumer_calls';
 import { debug } from '../internal/debug';
 import { warnPreview } from '../internal/lifecycle';
 import { checkSerde, closeSerde, DESERIALIZER } from '../internal/serde';
+import { outsideMarks } from '../internal/callback_mark';
 import type { Metric } from '../common/metric';
 import type { MetricNameMap } from '../common/metric_name_map';
 import type { PartitionInfo } from '../common/partition_info';
@@ -202,7 +203,11 @@ export class KafkaConsumer<K = Buffer, V = Buffer> implements Consumer<K, V> {
         form === 0 ? null : checkSerde(DESERIALIZER, CONSTRUCTOR_FORMS.value(options, 'keyDeserializer'), 'keyDeserializer');
       const valueArgument =
         form === 0 ? null : checkSerde(DESERIALIZER, CONSTRUCTOR_FORMS.value(options, 'valueDeserializer'), 'valueDeserializer');
-      built = construct(DESERIALIZER, configs, [keyArgument, valueArgument], prepared, (config) => native.consumerCreate(config));
+      built = construct(DESERIALIZER, configs, [keyArgument, valueArgument], prepared, (config) =>
+        // Outside every send callback's mark: its drains run in the context it
+        // is built in (src/internal/callback_mark.ts).
+        outsideMarks(() => native.consumerCreate(config)),
+      );
     } catch (error) {
       // A check that failed before construct() took the parsed configuration.
       if (prepared !== null) native.configFree(prepared.config);

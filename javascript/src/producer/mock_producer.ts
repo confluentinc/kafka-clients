@@ -37,6 +37,7 @@
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way (the addon is loaded there alone, javascript/CLAUDE.md "Files and layout")
 import native = require('../internal/native');
 import { JavaForms } from '../internal/args';
+import { outsideMarks } from '../internal/callback_mark';
 import { isErrorOrNull } from '../internal/throwable';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
 import { partitionInfoOf } from '../internal/metadata';
@@ -283,7 +284,9 @@ export class MockProducer<K, V> implements Producer<K, V> {
     this.#keySerializer = keySerializer;
     this.#valueSerializer = valueSerializer;
     this.#autoComplete = autoComplete;
-    this.#handle = native.mockProducerCreate(autoComplete);
+    // Outside every mark: its drains run in the context it is built in
+    // (src/internal/callback_mark.ts).
+    this.#handle = outsideMarks(() => native.mockProducerCreate(autoComplete));
   }
 
   /**
