@@ -33,7 +33,6 @@ const isKey = (value: unknown): boolean => value === null || value instanceof Cl
 const GET_FORMS = new JavaForms('get', [['key']], { bareTypes: { key: isKey } });
 const HAS_FORMS = new JavaForms('has', [['key']], { bareTypes: { key: isKey } });
 const DELETE_FORMS = new JavaForms('delete', [['key']], { bareTypes: { key: isKey } });
-const SIZE_FORMS = new JavaForms('size', [[]], { reader: true });
 
 /**
  * `value`, which is never `undefined`: null is Java's null.
@@ -121,13 +120,12 @@ export class ClientQuotaEntityMap<V> implements Iterable<[ClientQuotaEntity, V]>
   }
 
   /**
-   * The number of entries, Java's `Map.size()`.
+   * The number of entries, Java's `Map.size()`: a property, as on JavaScript's
+   * `Map`.
    *
    * @returns the number of entries
-   * @throws `TypeError` when it is given an argument
    */
-  size(): number {
-    SIZE_FORMS.match(undefined, arguments.length);
+  get size(): number {
     return this.#entries.size;
   }
 

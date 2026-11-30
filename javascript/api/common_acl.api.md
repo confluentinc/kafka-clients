@@ -138,7 +138,7 @@ export class AclBindingFilterMap<V> implements Iterable<[AclBindingFilter, V]> {
     has(key: AclBindingFilter | null): boolean;
     keys(): IterableIterator<AclBindingFilter>;
     set(key: AclBindingFilter | null, value: V): this;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
     values(): IterableIterator<V>;
@@ -169,7 +169,7 @@ export class AclBindingMap<V> implements Iterable<[AclBinding, V]> {
     has(key: AclBinding | null): boolean;
     keys(): IterableIterator<AclBinding>;
     set(key: AclBinding | null, value: V): this;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
     values(): IterableIterator<V>;

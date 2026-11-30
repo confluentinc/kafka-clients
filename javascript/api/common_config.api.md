@@ -94,7 +94,7 @@ export class ConfigResourceMap<V> implements Iterable<[ConfigResource, V]> {
     has(key: ConfigResource | null): boolean;
     keys(): IterableIterator<ConfigResource>;
     set(key: ConfigResource | null, value: V): this;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
     values(): IterableIterator<V>;

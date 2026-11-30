@@ -268,11 +268,11 @@ test('the maps keyed by AclBinding and AclBindingFilter compare their keys as eq
     [ACL1, 1],
     [ACL2, 2],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(copy), 1);
   assert.equal(map.get(ACL3), null);
   map.set(copy, 3);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal([...map.keys()][0], ACL1);
   assert.equal(map.get({ key: ACL1 }), 3);
   assert.equal(map instanceof Map, false);
@@ -287,4 +287,37 @@ test('the maps keyed by AclBinding and AclBindingFilter compare their keys as eq
     name: 'IllegalArgumentError',
     message: 'get() takes one of (key); got an AclBindingFilter',
   });
+});
+
+/**
+ * Checks that a map's `size` is a read-only property as on `Map`: empty, after
+ * `set` (an equal key replacing its entry), `delete` and `clear`.
+ *
+ * @param {any} map an empty map
+ * @param {unknown} a a key
+ * @param {unknown} sameAsA a key equal to `a`
+ * @param {unknown} b another key
+ */
+function checkMapSize(map, a, sameAsA, b) {
+  assert.equal(map.size, 0);
+  assert.equal(map.size > 0, false);
+  map.set(a, 1).set(b, 2).set(sameAsA, 3);
+  assert.equal(map.size, 2);
+  assert.equal(map.size > 0, true);
+  assert.equal(typeof map.size, 'number');
+  assert.equal(map.delete(sameAsA), true);
+  assert.equal(map.size, 1);
+  map.clear();
+  assert.equal(map.size, 0);
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => {
+    map.size = 5;
+  }, TypeError);
+  assert.equal(map.size, 0);
+}
+
+// size is a property, as on JavaScript's Map, so `size > 0` reads the count.
+test("AclBindingMap and AclBindingFilterMap's size is a read-only property that follows set, delete and clear", () => {
+  checkMapSize(new AclBindingMap(), ACL1, new AclBinding({ pattern: ACL1.pattern(), entry: ACL1.entry() }), ACL2);
+  checkMapSize(new AclBindingFilterMap(), ACL1.toFilter(), ACL1.toFilter(), ACL2.toFilter());
 });

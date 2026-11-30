@@ -128,7 +128,7 @@ test('test_values_and_all', async () => {
     [filter('x'), fx],
   ]);
   const values = r.values();
-  assert.equal(values.size(), 2);
+  assert.equal(values.size, 2);
   assert.equal(values.get(filter('a')), fa);
   assert.equal(values.get(filter('x')), fx);
   const all = await r.all().get();

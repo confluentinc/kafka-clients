@@ -414,7 +414,7 @@ test("an ACL filter's null name matches every name and '' only the empty one; de
   const client = admin();
   try {
     const deleted = client.deleteAcls([filter(null), filter('')]);
-    assert.equal(deleted.values().size(), 2);
+    assert.equal(deleted.values().size, 2);
     assert.ok(deleted.values().get(filter(null)));
     assert.ok(deleted.values().get(filter('')));
   } finally {
@@ -431,7 +431,7 @@ test("quota entities { user: null }, { user: '' } and { user: 'alice' } are thre
     const result = client.alterClientQuotas(
       [null, '', 'alice'].map((user) => new quota.ClientQuotaAlteration({ entity: entity(user), ops: [op] })),
     );
-    assert.equal(result.values().size(), 3);
+    assert.equal(result.values().size, 3);
     for (const user of [null, '', 'alice']) {
       assert.ok(result.values().get(entity(user)), String(user));
       assert.equal(present(result.values().get(entity(user))).isDone(), false);
@@ -512,14 +512,14 @@ test('every value-keyed Result is found with an equal key built separately, and 
     const deleted = present(
       client.deleteTopics(TopicCollection.ofTopicIds([Uuid.fromString(text), Uuid.fromString(text)])).topicIdValues(),
     );
-    assert.equal(deleted.size(), 1);
+    assert.equal(deleted.size, 1);
     assert.ok(deleted.get(Uuid.fromString(text)));
     assert.equal(Uuid.fromString(text).getMostSignificantBits(), -5n);
     assert.equal(Uuid.fromString(text).getLeastSignificantBits(), -(2n ** 63n));
 
     const resource = () => new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 't' });
     const described = client.describeConfigs([resource(), resource()]);
-    assert.equal(described.values().size(), 1);
+    assert.equal(described.values().size, 1);
     assert.ok(described.values().get(resource()));
     const altered = client.incrementalAlterConfigs(
       new ConfigResourceMap([
@@ -547,10 +547,10 @@ test('every value-keyed Result is found with an equal key built separately, and 
         }),
       });
     const created = client.createAcls([binding(), binding()]);
-    assert.equal(created.values().size(), 1);
+    assert.equal(created.values().size, 1);
     assert.ok(created.values().get(binding()));
     const deletedAcls = client.deleteAcls([binding().toFilter(), binding().toFilter()]);
-    assert.equal(deletedAcls.values().size(), 1);
+    assert.equal(deletedAcls.values().size, 1);
     assert.ok(deletedAcls.values().get(binding().toFilter()));
 
     const quotas = client.alterClientQuotas([
@@ -577,7 +577,7 @@ test('every value-keyed Result is found with an equal key built separately, and 
 
     const replica = () => new TopicPartitionReplica({ topic: 't', partition: 0, brokerId: 1 });
     const replicaDirs = client.describeReplicaLogDirs([replica(), replica()]);
-    assert.equal(replicaDirs.values().size(), 1);
+    assert.equal(replicaDirs.values().size, 1);
     assert.ok(replicaDirs.values().get(replica()));
     const moved = client.alterReplicaLogDirs(new TopicPartitionReplicaMap([[replica(), '/d']]));
     assert.ok(moved.values().get(replica()));

@@ -1075,7 +1075,7 @@ test("alterReplicaLogDirs: a known directory moves the replica, the others fail 
       [replica('u', 0, 0), '/a'],
     ]),
   );
-  assert.equal(result.values().size(), 3);
+  assert.equal(result.values().size, 3);
   await result.values().get(moved)?.get();
   const offline = client
     .alterReplicaLogDirs(new TopicPartitionReplicaMap([[moved, '/c']]))
@@ -1100,7 +1100,7 @@ test("alterReplicaLogDirs: a known directory moves the replica, the others fail 
     .all()
     .get();
   // An unknown topic's replica is left out, as Java's mock leaves it.
-  assert.equal(described.size(), 2);
+  assert.equal(described.size, 2);
   const info = described.get(moved);
   assert.ok(info);
   assert.equal(info.getCurrentReplicaLogDir(), '/a');
@@ -1763,7 +1763,7 @@ test("the Results' map accessors build a new map on each call, which the caller 
   const entity = new ClientQuotaEntity(new Map([['user', 'a']]));
   const ids = TopicCollection.ofTopicIds([Uuid.randomUuid()]);
   const update = new FeatureUpdate({ maxVersionLevel: 1, upgradeType: FeatureUpdate.UpgradeType.UPGRADE });
-  /** @typedef {{ size: number | (() => number), clear(): void }} AnyMap */
+  /** @typedef {{ size: number, clear(): void }} AnyMap */
   /** @type {Array<[string, () => AnyMap | null]>} */
   const accessors = [];
   /**
@@ -1791,7 +1791,7 @@ test("the Results' map accessors build a new map on each call, which the caller 
   add('DescribeTopicsResult.topicNameValues', mock.describeTopics(['t']), (x) => x.topicNameValues());
   add('DescribeTopicsResult.topicIdValues', mock.describeTopics(ids), (x) => x.topicIdValues());
   add('UpdateFeaturesResult.values', mock.updateFeatures({ featureUpdates: { f: update } }), (x) => x.values());
-  const sizeOf = (/** @type {AnyMap} */ m) => (typeof m.size === 'function' ? m.size() : m.size);
+  const sizeOf = (/** @type {AnyMap} */ m) => m.size;
   for (const [name, read] of accessors) {
     const first = read();
     const second = read();
@@ -1926,9 +1926,9 @@ test("the ACL calls Java's mock does not implement fail their futures with Unsup
     }),
   });
   const created = mock.createAcls([binding, binding]);
-  assert.equal(created.values().size(), 1);
+  assert.equal(created.values().size, 1);
   const deleted = mock.deleteAcls([acl.AclBindingFilter.ANY, binding.toFilter()]);
-  assert.equal(deleted.values().size(), 2);
+  assert.equal(deleted.values().size, 2);
   const futures = [
     created.values().get(binding),
     created.all(),
@@ -1968,7 +1968,7 @@ test("the quota and SCRAM calls Java's mock does not implement fail their future
   ]);
   const quotaFutures = quotas.values();
   assert.ok(quotaFutures);
-  assert.equal(quotaFutures.size(), 1);
+  assert.equal(quotaFutures.size, 1);
   const scram = mock.describeUserScramCredentials(['u']);
   const altered = mock.alterUserScramCredentials([
     new A.UserScramCredentialDeletion({ user: 'u', mechanism: A.ScramMechanism.SCRAM_SHA_256 }),

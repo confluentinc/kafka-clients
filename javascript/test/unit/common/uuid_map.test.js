@@ -38,7 +38,7 @@ test('a UuidMap is keyed by Uuid.equals, keeping the original keys, negative hal
     [first, 1n],
     [uuid(1n, 2n), 2n],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(uuid(-5n, -(2n ** 63n))), 1n);
   assert.equal(map.get(Uuid.fromString(first.toString())), 1n);
   assert.equal(map.has({ key: uuid(1n, 2n) }), true);
@@ -61,14 +61,14 @@ test('set keeps the original key and its place; a repeated key is one entry; del
   assert.equal(map.set(first, 'a'), map);
   map.set(Uuid.ZERO_UUID, 'b');
   map.set(Uuid.fromString(Uuid.ONE_UUID.toString()), 'c');
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal([...map.keys()][0], first);
   assert.deepEqual([...map.values()], ['c', 'b']);
   assert.equal(map.delete(Uuid.fromString(Uuid.ONE_UUID.toString())), true);
   assert.equal(map.delete({ key: Uuid.ONE_UUID }), false);
-  assert.equal(map.size(), 1);
+  assert.equal(map.size, 1);
   map.clear();
-  assert.equal(map.size(), 0);
+  assert.equal(map.size, 0);
 });
 
 test("a null key is Java's null, apart from every Uuid; toString is Java's AbstractMap.toString and toJSON keys by the Uuid's text", () => {
@@ -95,8 +95,40 @@ test("a UuidMap's arguments are checked", () => {
   assert.throws(() => map.get('x'), { constructor: IllegalArgumentError, message: 'get() takes one of (key); got a string' });
   // @ts-expect-error an entry keyed by a number: the entry check throws TypeError
   assert.throws(() => new UuidMap([[1, 2]]), { constructor: TypeError, message: 'an entry must be a [Uuid, value] pair' });
-  // @ts-expect-error an argument to a reader: the read-only check throws TypeError
-  assert.throws(() => map.size(1), { constructor: TypeError, message: 'size() only reads: it takes no argument' });
+  // @ts-expect-error size is a property, not a method
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
   // Another map's entries, a UuidMap's included.
   assert.equal(new UuidMap(new UuidMap([[Uuid.ONE_UUID, 1]])).get(Uuid.ONE_UUID), 1);
+});
+
+/**
+ * Checks that a map's `size` is a read-only property as on `Map`: empty, after
+ * `set` (an equal key replacing its entry), `delete` and `clear`.
+ *
+ * @param {any} map an empty map
+ * @param {unknown} a a key
+ * @param {unknown} sameAsA a key equal to `a`
+ * @param {unknown} b another key
+ */
+function checkMapSize(map, a, sameAsA, b) {
+  assert.equal(map.size, 0);
+  assert.equal(map.size > 0, false);
+  map.set(a, 1).set(b, 2).set(sameAsA, 3);
+  assert.equal(map.size, 2);
+  assert.equal(map.size > 0, true);
+  assert.equal(typeof map.size, 'number');
+  assert.equal(map.delete(sameAsA), true);
+  assert.equal(map.size, 1);
+  map.clear();
+  assert.equal(map.size, 0);
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => {
+    map.size = 5;
+  }, TypeError);
+  assert.equal(map.size, 0);
+}
+
+// size is a property, as on JavaScript's Map, so `size > 0` reads the count.
+test("UuidMap's size is a read-only property that follows set, delete and clear", () => {
+  checkMapSize(new UuidMap(), uuid(1n, 2n), uuid(1n, 2n), uuid(3n, 4n));
 });

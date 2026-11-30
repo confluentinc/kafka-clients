@@ -25,7 +25,7 @@ test('testConstructor', () => {
   const options = new RemoveMembersFromConsumerGroupOptions([new MemberToRemove('instance-1')]);
   const members = options.members();
   assert.ok(members instanceof MemberToRemoveSet);
-  assert.equal(members.size(), 1);
+  assert.equal(members.size, 1);
   assert.ok(members.has(new MemberToRemove('instance-1')));
   assert.throws(() => new RemoveMembersFromConsumerGroupOptions([]), {
     name: 'IllegalArgumentError',
@@ -36,7 +36,7 @@ test('testConstructor', () => {
 test("removeAll mode, the reason, Java's null members dereference and the forms", () => {
   const all = new RemoveMembersFromConsumerGroupOptions();
   assert.ok(all.removeAll());
-  assert.equal(all.members().size(), 0);
+  assert.equal(all.members().size, 0);
   assert.equal(all.reason(), null);
   assert.equal(all.reason('because'), undefined);
   assert.equal(all.reason(), 'because');
@@ -44,7 +44,7 @@ test("removeAll mode, the reason, Java's null members dereference and the forms"
   assert.equal(all.reason(), null);
   const some = new RemoveMembersFromConsumerGroupOptions({ members: new Set([new MemberToRemove('a'), new MemberToRemove('a')]) });
   assert.ok(!some.removeAll());
-  assert.equal(some.members().size(), 1);
+  assert.equal(some.members().size, 1);
   // @ts-expect-error null members, which Java dereferences
   assert.throws(() => new RemoveMembersFromConsumerGroupOptions(null), { name: 'TypeError', message: 'members must not be null' });
   // @ts-expect-error a bare string where Java takes Collection<MemberToRemove>

@@ -92,7 +92,7 @@ export class ClientQuotaEntityMap<V> implements Iterable<[ClientQuotaEntity, V]>
     has(key: ClientQuotaEntity | null): boolean;
     keys(): IterableIterator<ClientQuotaEntity>;
     set(key: ClientQuotaEntity | null, value: V): this;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
     values(): IterableIterator<V>;

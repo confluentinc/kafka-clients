@@ -2405,7 +2405,7 @@ export class MemberToRemoveSet implements Iterable<MemberToRemove> {
         value: MemberToRemove | null;
     }): boolean;
     has(value: MemberToRemove | null): boolean;
-    size(): number;
+    get size(): number;
     toJSON(): Array<MemberToRemove | null>;
     toString(): string;
     values(): IterableIterator<MemberToRemove>;

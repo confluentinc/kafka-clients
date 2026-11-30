@@ -195,7 +195,7 @@ const sameBindings = (bindings, expected) =>
     try {
       // A binding given twice is one key.
       const created = admin.createAcls({ acls: [...ours, topicPrefixed], options: new CreateAclsOptions() });
-      assert.equal(created.values().size(), 5);
+      assert.equal(created.values().size, 5);
       assert.equal(await created.all().get(), null);
       for (const b of ours) assert.equal(await present(created.values().get(b)).get(), null);
 
@@ -270,7 +270,7 @@ const sameBindings = (bindings, expected) =>
       const nothing = filter(T.TOPIC, `${prefix}-none`, P.LITERAL);
       const groupFilter = filter(T.GROUP, prefix, P.PREFIXED);
       const deleted = admin.deleteAcls([topicLiteral.toFilter(), groupFilter, nothing]);
-      assert.equal(deleted.values().size(), 3);
+      assert.equal(deleted.values().size, 3);
       const literalResults = await present(deleted.values().get(topicLiteral.toFilter())).get();
       assert.ok(sameBindings(mine(literalResults.values().map((r) => present(r.binding()))), [topicLiteral]));
       for (const r of literalResults.values()) assert.equal(r.exception(), null);
@@ -302,7 +302,7 @@ const sameBindings = (bindings, expected) =>
     const emptyName = binding(res.ResourceType.TOPIC, '', res.PatternType.LITERAL, acl.AclOperation.READ, 'User:ANONYMOUS');
     try {
       const result = admin.createAcls({ acls: [clusterAcl, emptyName], options: new CreateAclsOptions() });
-      assert.equal(result.values().size(), 2);
+      assert.equal(result.values().size, 2);
       const clusterError = await failureOf(result.values().get(clusterAcl));
       assert.equal(clusterError.constructor, InvalidRequestError);
       assert.equal(clusterError.message, 'The only valid name for the CLUSTER resource is kafka-cluster');

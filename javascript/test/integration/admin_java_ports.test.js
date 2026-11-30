@@ -681,7 +681,7 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
       // A TOPIC and a BROKER both named 1 are two keys.
       const topicOne = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: '1' });
       const both = admin.describeConfigs([topicOne, broker]);
-      assert.equal(both.values().size(), 2);
+      assert.equal(both.values().size, 2);
       assert.ok(present(await present(both.values().get(broker)).get()).get('log.dirs'));
       assert.equal((await failureOf(both.values().get(topicOne))).constructor, UnknownTopicOrPartitionError);
 
@@ -762,7 +762,7 @@ async function produce(topic, count) {
         .describeReplicaLogDirs([new TopicPartitionReplica({ topic: filled, partition: 0, brokerId: 1 })])
         .all()
         .get();
-      assert.equal(replicaDirs.size(), 1);
+      assert.equal(replicaDirs.size, 1);
       const info = present(replicaDirs.get(new TopicPartitionReplica({ topic: filled, partition: 0, brokerId: 1 })));
       assert.equal(info.getCurrentReplicaLogDir(), dir);
       assert.equal(info.getFutureReplicaLogDir(), null);
@@ -968,15 +968,15 @@ const quotaOp = (key, value) => new quota.ClientQuotaAlteration.Op({ key, value 
         }),
         new quota.ClientQuotaAlteration({ entity: namedDefault, ops: [quotaOp('producer_byte_rate', 1e15)] }),
       ]);
-      assert.equal(altered.values().size(), 2);
+      assert.equal(altered.values().size, 2);
       assert.equal(await altered.all().get(), null);
 
       const defaults = await quotasOf(
         admin,
         quota.ClientQuotaFilter.containsOnly([quota.ClientQuotaFilterComponent.ofDefaultEntity('user')]),
-        (entities) => entities.size() === 1,
+        (entities) => entities.size === 1,
       );
-      assert.equal(defaults.size(), 1);
+      assert.equal(defaults.size, 1);
       assert.deepEqual([...present(defaults.get(defaultUser))].sort(), [
         ['producer_byte_rate', 100],
         ['request_percentage', 12.5],
@@ -1006,7 +1006,7 @@ const quotaOp = (key, value) => new quota.ClientQuotaAlteration.Op({ key, value 
         new quota.ClientQuotaAlteration({ entity: first, ops: [quotaOp('producer_byte_rate', 1)] }),
         new quota.ClientQuotaAlteration({ entity: second, ops: [quotaOp('consumer_byte_rate', 2)] }),
       ]);
-      assert.equal(twice.values().size(), 1);
+      assert.equal(twice.values().size, 1);
       const duplicate = await failureOf(twice.values().get(second));
       assert.equal(duplicate.constructor, InvalidRequestError);
       // The broker writes the entity's entries in its own map's order.
@@ -1017,7 +1017,7 @@ const quotaOp = (key, value) => new quota.ClientQuotaAlteration.Op({ key, value 
       const applied = await quotasOf(
         admin,
         quota.ClientQuotaFilter.contains([quota.ClientQuotaFilterComponent.ofEntity({ entityType: 'user', entityName: user })]),
-        (entities) => entities.size() === 1,
+        (entities) => entities.size === 1,
       );
       assert.deepEqual([...present(applied.get(second))], [['producer_byte_rate', 1]]);
     } finally {
@@ -1350,7 +1350,7 @@ const sha512 = new ScramCredentialInfo({ mechanism: ScramMechanism.SCRAM_SHA_512
       const quotas = await quotasOf(
         admin,
         quota.ClientQuotaFilter.contains([quota.ClientQuotaFilterComponent.ofEntity({ entityType: 'user', entityName: name })]),
-        (entities) => entities.size() === 1,
+        (entities) => entities.size === 1,
       );
       const [found] = [...quotas.keys()];
       assert.deepEqual([...found.entries()].sort(), [

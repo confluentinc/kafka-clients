@@ -34,7 +34,6 @@ const isMember = (value: unknown): boolean => value === null || value instanceof
 const HAS_FORMS = new JavaForms('has', [['value']], { bareTypes: { value: isMember } });
 const ADD_FORMS = new JavaForms('add', [['value']], { bareTypes: { value: isMember } });
 const DELETE_FORMS = new JavaForms('delete', [['value']], { bareTypes: { value: isMember } });
-const SIZE_FORMS = new JavaForms('size', [[]], { reader: true });
 
 /** The string key of a null member: no Uuid's key (Uuid.internalKey). */
 const NULL_KEY = 'null';
@@ -108,13 +107,12 @@ export class UuidSet implements Iterable<Uuid> {
   }
 
   /**
-   * The number of members, Java's `Set.size()`.
+   * The number of members, Java's `Set.size()`: a property, as on JavaScript's
+   * `Set`.
    *
    * @returns the number of members
-   * @throws `TypeError` when it is given an argument
    */
-  size(): number {
-    SIZE_FORMS.match(undefined, arguments.length);
+  get size(): number {
     return this.#members.size;
   }
 

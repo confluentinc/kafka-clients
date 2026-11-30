@@ -493,7 +493,7 @@ export class TopicPartitionReplicaMap<V> implements Iterable<[TopicPartitionRepl
     has(key: TopicPartitionReplica | null): boolean;
     keys(): IterableIterator<TopicPartitionReplica>;
     set(key: TopicPartitionReplica | null, value: V): this;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
     values(): IterableIterator<V>;
@@ -587,7 +587,7 @@ export class UuidMap<V> implements Iterable<[Uuid, V]> {
     has(key: Uuid | null): boolean;
     keys(): IterableIterator<Uuid>;
     set(key: Uuid | null, value: V): this;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
     values(): IterableIterator<V>;
@@ -615,7 +615,7 @@ export class UuidSet implements Iterable<Uuid> {
         value: Uuid | null;
     }): boolean;
     has(value: Uuid | null): boolean;
-    size(): number;
+    get size(): number;
     toJSON(): Array<Uuid | null>;
     toString(): string;
     values(): IterableIterator<Uuid>;

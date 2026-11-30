@@ -1170,6 +1170,10 @@ async function adminConfigsOffsetsGroups(): Promise<void> {
   // Configs and log dirs.
   const configs = mock.describeConfigs({ resources: [resource] });
   expectTypeOf(configs.values()).toEqualTypeOf<ConfigResourceMapOf<KafkaFutureOf<ConfigType>>>();
+  // size is a read-only property, as on Map.
+  expectTypeOf(configs.values().size).toEqualTypeOf<number>();
+  // @ts-expect-error size is a property, not a method
+  configs.values().size();
   expectTypeOf(configs.all()).toEqualTypeOf<KafkaFutureOf<ConfigResourceMapOf<ConfigType>>>();
   const ops = new ConfigResourceMap([
     [
@@ -1191,6 +1195,7 @@ async function adminConfigsOffsetsGroups(): Promise<void> {
   expectTypeOf(logDirs.allDescriptions()).toEqualTypeOf<KafkaFutureOf<Map<number, Map<string, LogDirDescriptionType>>>>();
   const moved = mock.alterReplicaLogDirs({ replicaAssignment: new common.TopicPartitionReplicaMap([[replica, '/tmp']]) });
   expectTypeOf(moved.values()).toEqualTypeOf<TopicPartitionReplicaMapOf<KafkaFutureOf<void>>>();
+  expectTypeOf(moved.values().size).toEqualTypeOf<number>();
   const replicaDirs = mock.describeReplicaLogDirs({ replicas: [replica] });
   expectTypeOf(replicaDirs.values()).toEqualTypeOf<TopicPartitionReplicaMapOf<KafkaFutureOf<ReplicaLogDirInfoType>>>();
   expectTypeOf(replicaDirs.all()).toEqualTypeOf<KafkaFutureOf<TopicPartitionReplicaMapOf<ReplicaLogDirInfoType>>>();
@@ -1279,6 +1284,7 @@ async function adminSecurity(): Promise<void> {
 
   const created = mock.createAcls([binding]);
   expectTypeOf(created.values()).toEqualTypeOf<AclBindingMapOf<KafkaFutureOf<void>>>();
+  expectTypeOf(created.values().size).toEqualTypeOf<number>();
   expectTypeOf(created.all()).toEqualTypeOf<KafkaFutureOf<void>>();
   void mock.createAcls({ acls: new Set([binding]), options: new admin.CreateAclsOptions({ timeoutMs: 1 }) });
   void mock.createAcls({ acls: [binding] });
@@ -1325,6 +1331,7 @@ async function adminSecurity(): Promise<void> {
     new quota.ClientQuotaAlteration({ entity, ops: [new quota.ClientQuotaAlteration.Op({ key: 'k', value: null })] }),
   ]);
   expectTypeOf(altered.values()).toEqualTypeOf<ClientQuotaEntityMapOf<KafkaFutureOf<void>>>();
+  expectTypeOf(altered.values().size).toEqualTypeOf<number>();
   expectTypeOf(altered.all()).toEqualTypeOf<KafkaFutureOf<void>>();
   void mock.alterClientQuotas({ entries: [], options: new admin.AlterClientQuotasOptions({ validateOnly: true }) });
   void mock.alterClientQuotas({ entries: [] });

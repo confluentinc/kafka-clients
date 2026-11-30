@@ -50,14 +50,51 @@ test('an equal entity finds the entry, whatever the order of its entries; keys()
     ),
     2,
   );
-  assert.equal(map.size(), 1);
+  assert.equal(map.size, 1);
   assert.equal([...map.keys()][0], key);
   assert.equal(map.toString(), '{ClientQuotaEntity(entries={user=a, client-id=c})=2}');
   assert.deepEqual(map.toJSON(), { '[["client-id","c"],["user","a"]]': 2 });
   assert.ok(map.delete(key));
-  assert.equal(map.size(), 0);
+  assert.equal(map.size, 0);
   assert.throws(
     () => map.get(/** @type {ClientQuotaEntity} */ (/** @type {unknown} */ ('a'))),
     (e) => e instanceof Error,
+  );
+});
+
+/**
+ * Checks that a map's `size` is a read-only property as on `Map`: empty, after
+ * `set` (an equal key replacing its entry), `delete` and `clear`.
+ *
+ * @param {any} map an empty map
+ * @param {unknown} a a key
+ * @param {unknown} sameAsA a key equal to `a`
+ * @param {unknown} b another key
+ */
+function checkMapSize(map, a, sameAsA, b) {
+  assert.equal(map.size, 0);
+  assert.equal(map.size > 0, false);
+  map.set(a, 1).set(b, 2).set(sameAsA, 3);
+  assert.equal(map.size, 2);
+  assert.equal(map.size > 0, true);
+  assert.equal(typeof map.size, 'number');
+  assert.equal(map.delete(sameAsA), true);
+  assert.equal(map.size, 1);
+  map.clear();
+  assert.equal(map.size, 0);
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => {
+    map.size = 5;
+  }, TypeError);
+  assert.equal(map.size, 0);
+}
+
+// size is a property, as on JavaScript's Map, so `size > 0` reads the count.
+test("ClientQuotaEntityMap's size is a read-only property that follows set, delete and clear", () => {
+  checkMapSize(
+    new ClientQuotaEntityMap(),
+    new ClientQuotaEntity(new Map([['user', 'a']])),
+    new ClientQuotaEntity(new Map([['user', 'a']])),
+    new ClientQuotaEntity(new Map([['user', 'b']])),
   );
 });

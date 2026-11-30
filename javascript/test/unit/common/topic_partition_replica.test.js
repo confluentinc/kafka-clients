@@ -68,7 +68,7 @@ test('a TopicPartitionReplicaMap is keyed by TopicPartitionReplica.equals, keepi
     [first, '/a'],
     [replica('orders', 0, 2), '/b'],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(replica('orders', 0, 1)), '/a');
   assert.equal(map.has(replica('orders', 1, 1)), false);
   assert.equal([...map.keys()][0], first);
@@ -77,4 +77,36 @@ test('a TopicPartitionReplicaMap is keyed by TopicPartitionReplica.equals, keepi
   assert.equal(map.delete({ key: replica('orders', 0, 2) }), true);
   assert.deepEqual([...map.values()], ['/a']);
   assert.equal(map instanceof Map, false);
+});
+
+/**
+ * Checks that a map's `size` is a read-only property as on `Map`: empty, after
+ * `set` (an equal key replacing its entry), `delete` and `clear`.
+ *
+ * @param {any} map an empty map
+ * @param {unknown} a a key
+ * @param {unknown} sameAsA a key equal to `a`
+ * @param {unknown} b another key
+ */
+function checkMapSize(map, a, sameAsA, b) {
+  assert.equal(map.size, 0);
+  assert.equal(map.size > 0, false);
+  map.set(a, 1).set(b, 2).set(sameAsA, 3);
+  assert.equal(map.size, 2);
+  assert.equal(map.size > 0, true);
+  assert.equal(typeof map.size, 'number');
+  assert.equal(map.delete(sameAsA), true);
+  assert.equal(map.size, 1);
+  map.clear();
+  assert.equal(map.size, 0);
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => {
+    map.size = 5;
+  }, TypeError);
+  assert.equal(map.size, 0);
+}
+
+// size is a property, as on JavaScript's Map, so `size > 0` reads the count.
+test("TopicPartitionReplicaMap's size is a read-only property that follows set, delete and clear", () => {
+  checkMapSize(new TopicPartitionReplicaMap(), replica('t', 0, 1), replica('t', 0, 1), replica('t', 0, 2));
 });

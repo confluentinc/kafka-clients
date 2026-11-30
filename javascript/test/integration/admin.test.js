@@ -703,7 +703,7 @@ const securityAdmin = require('@confluentinc/kafka-javascript/admin');
       for (let i = 0; i < 20 && !removed; i++) {
         const entities = admin.describeClientQuotas(filter).entities();
         assert.ok(entities);
-        removed = (await entities.get()).size() === 0;
+        removed = (await entities.get()).size === 0;
         if (!removed) await new Promise((r) => setTimeout(r, 250));
       }
       assert.ok(removed, 'the quota was not removed');

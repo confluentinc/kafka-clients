@@ -888,7 +888,7 @@ test("the ACL calls return at once and time out with the core's message naming J
     });
     const byFilter = deleted.values();
     assert.ok(byFilter instanceof AclBindingFilterMap);
-    assert.equal(byFilter.size(), 2);
+    assert.equal(byFilter.size, 2);
     assert.ok(byFilter.has(binding('c').toFilter()));
     for (const future of [...byFilter.values(), deleted.all()]) {
       cause = await failure(future);
@@ -990,9 +990,9 @@ test("the ACL calls' forms and null arguments: TypeError naming the RPC's own pa
     });
     // An empty collection: Java's call still runs, its futures none.
     const none = client.deleteAcls([]);
-    assert.equal(none.values().size(), 0);
+    assert.equal(none.values().size, 0);
     assert.deepEqual(await none.all().get(), []);
-    assert.equal(client.createAcls([]).values().size(), 0);
+    assert.equal(client.createAcls([]).values().size, 0);
   } finally {
     await client.close({ timeout: 0 });
   }
@@ -1293,7 +1293,7 @@ test("the quota, SCRAM and token calls' forms and null arguments: TypeError nami
     const removal = client
       .alterClientQuotas([new ClientQuotaAlteration({ entity: QUOTA_ENTITY, ops: [quotaOp('producer_byte_rate', null)] })])
       .values();
-    assert.equal(removal?.size(), 1);
+    assert.equal(removal?.size, 1);
 
     // alterUserScramCredentials: Java dereferences each alteration first.
     // @ts-expect-error a null alteration

@@ -103,13 +103,13 @@ test('a ConfigResourceMap is keyed by ConfigResource.equals, keeping the origina
     [first, 1],
     [new ConfigResource({ type: Type.BROKER, name: 'orders' }), 2],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(new ConfigResource({ type: Type.TOPIC, name: 'orders' })), 1);
   assert.equal(map.get({ key: new ConfigResource({ type: Type.BROKER, name: 'orders' }) }), 2);
   assert.equal(map.get(new ConfigResource({ type: Type.GROUP, name: 'orders' })), null);
   assert.equal([...map.keys()][0], first);
   map.set(new ConfigResource({ type: Type.TOPIC, name: 'orders' }), 3);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal([...map.keys()][0], first);
   assert.equal(map.get(first), 3);
   assert.equal(map.toString(), "{ConfigResource(type=TOPIC, name='orders')=3, ConfigResource(type=BROKER, name='orders')=2}");
@@ -119,10 +119,47 @@ test('a ConfigResourceMap is keyed by ConfigResource.equals, keeping the origina
   map.set(null, 4);
   assert.equal(map.get(null), 4);
   map.clear();
-  assert.equal(map.size(), 0);
+  assert.equal(map.size, 0);
   assert.equal(map instanceof Map, false);
   // @ts-expect-error a key of another class: a ConfigResourceMap is keyed by ConfigResource
   assert.throws(() => map.get('orders'), { name: 'IllegalArgumentError' });
   // @ts-expect-error an undefined value: null is Java's null
   assert.throws(() => map.set(first, undefined), { name: 'TypeError', message: "value must not be undefined: pass null for Java's null" });
+});
+
+/**
+ * Checks that a map's `size` is a read-only property as on `Map`: empty, after
+ * `set` (an equal key replacing its entry), `delete` and `clear`.
+ *
+ * @param {any} map an empty map
+ * @param {unknown} a a key
+ * @param {unknown} sameAsA a key equal to `a`
+ * @param {unknown} b another key
+ */
+function checkMapSize(map, a, sameAsA, b) {
+  assert.equal(map.size, 0);
+  assert.equal(map.size > 0, false);
+  map.set(a, 1).set(b, 2).set(sameAsA, 3);
+  assert.equal(map.size, 2);
+  assert.equal(map.size > 0, true);
+  assert.equal(typeof map.size, 'number');
+  assert.equal(map.delete(sameAsA), true);
+  assert.equal(map.size, 1);
+  map.clear();
+  assert.equal(map.size, 0);
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => {
+    map.size = 5;
+  }, TypeError);
+  assert.equal(map.size, 0);
+}
+
+// size is a property, as on JavaScript's Map, so `size > 0` reads the count.
+test("ConfigResourceMap's size is a read-only property that follows set, delete and clear", () => {
+  checkMapSize(
+    new ConfigResourceMap(),
+    new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 'orders' }),
+    new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 'orders' }),
+    new ConfigResource({ type: ConfigResource.Type.BROKER, name: 'orders' }),
+  );
 });

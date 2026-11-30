@@ -37,7 +37,7 @@ test("equals and hashCode are Java's: by group instance id", () => {
 test('MemberToRemoveSet: equal members once, the original kept, a null member held', () => {
   const a = new MemberToRemove('instance-1');
   const set = new MemberToRemoveSet([a, new MemberToRemove('instance-1'), new MemberToRemove('instance-2')]);
-  assert.equal(set.size(), 2);
+  assert.equal(set.size, 2);
   assert.ok(set.has(new MemberToRemove('instance-1')));
   assert.equal([...set][0], a);
   set.add(null);
@@ -50,4 +50,41 @@ test('MemberToRemoveSet: equal members once, the original kept, a null member he
   assert.ok(set.delete(new MemberToRemove('instance-2')));
   assert.equal(JSON.stringify(set), '[{"groupInstanceId":"instance-1"},null]');
   assert.ok(!(set instanceof Set));
+});
+
+/**
+ * Checks that a set's `size` is a read-only property as on `Set`: empty, after
+ * `add` (an equal member added once), `delete` and `clear`.
+ *
+ * @param {any} set an empty set
+ * @param {unknown} a a member
+ * @param {unknown} sameAsA a member equal to `a`
+ * @param {unknown} b another member
+ */
+function checkSetSize(set, a, sameAsA, b) {
+  assert.equal(set.size, 0);
+  assert.equal(set.size > 0, false);
+  set.add(a).add(b).add(sameAsA);
+  assert.equal(set.size, 2);
+  assert.equal(set.size > 0, true);
+  assert.equal(typeof set.size, 'number');
+  assert.equal(set.delete(sameAsA), true);
+  assert.equal(set.size, 1);
+  set.clear();
+  assert.equal(set.size, 0);
+  assert.throws(() => set.size(), { constructor: TypeError, message: 'set.size is not a function' });
+  assert.throws(() => {
+    set.size = 5;
+  }, TypeError);
+  assert.equal(set.size, 0);
+}
+
+// size is a property, as on JavaScript's Set, so `size > 0` reads the count.
+test("MemberToRemoveSet's size is a read-only property that follows add, delete and clear", () => {
+  checkSetSize(
+    new MemberToRemoveSet(),
+    new MemberToRemove('instance-1'),
+    new MemberToRemove({ groupInstanceId: 'instance-1' }),
+    new MemberToRemove('instance-2'),
+  );
 });

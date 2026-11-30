@@ -46,5 +46,5 @@ test('values() builds a new map on each call', () => {
   const first = result.values();
   assert.notEqual(first, result.values());
   first.clear();
-  assert.equal(result.values().size(), 1);
+  assert.equal(result.values().size, 1);
 });

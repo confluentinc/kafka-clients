@@ -131,7 +131,7 @@ export class RemoveMembersFromConsumerGroupResult {
         return;
       }
       const errors = memberErrors as Map<string | null, Error | null>;
-      if (this.#memberInfos.size() === 0) {
+      if (this.#memberInfos.size === 0) {
         for (const [member, error] of errors) {
           if (error !== null) {
             const message = `Encounter exception when trying to remove: ${memberIdentityString(member)}`;
@@ -176,7 +176,7 @@ export class RemoveMembersFromConsumerGroupResult {
     // whose group instance id is null: the C API cannot take either, and the
     // request holds neither (the call refuses such a member).
     if (member === null || this.#client === null || member.groupInstanceId() === null) {
-      if (this.#memberInfos.size() === 0) throw illegalArgument("The method: memberResult is not applicable in 'removeAll' mode");
+      if (this.#memberInfos.size === 0) throw illegalArgument("The method: memberResult is not applicable in 'removeAll' mode");
       if (!this.#memberInfos.has(member)) {
         const text = member === null ? 'null' : member.internalObjectString();
         throw illegalArgument(`Member ${text} was not included in the original request`);

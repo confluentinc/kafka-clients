@@ -142,7 +142,7 @@ test("RESERVED holds its members by value, as Java's Set.of compares them with e
   ]) {
     assert.throws(write, { name: 'UnsupportedOperationError', message: '' });
   }
-  assert.equal(Uuid.RESERVED.size(), 2);
+  assert.equal(Uuid.RESERVED.size, 2);
   assert.equal(Uuid.RESERVED.toString(), '[AAAAAAAAAAAAAAAAAAAAAA, AAAAAAAAAAAAAAAAAAAAAQ]');
 });
 
@@ -150,7 +150,7 @@ test('the constants, the long halves and the JSON form', () => {
   assert.equal(Uuid.ONE_UUID.toString(), 'AAAAAAAAAAAAAAAAAAAAAQ');
   assert.equal(Uuid.METADATA_TOPIC_ID, Uuid.ONE_UUID);
   assert.ok(Uuid.RESERVED.has(Uuid.ZERO_UUID) && Uuid.RESERVED.has(Uuid.ONE_UUID));
-  assert.equal(Uuid.RESERVED.size(), 2);
+  assert.equal(Uuid.RESERVED.size, 2);
   const negative = new Uuid({ mostSigBits: -1n, leastSigBits: -(2n ** 63n) });
   assert.equal(negative.getMostSignificantBits(), -1n);
   assert.ok(Uuid.fromString(negative.toString()).equals(negative));
