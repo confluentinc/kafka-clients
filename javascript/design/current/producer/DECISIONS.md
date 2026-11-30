@@ -443,6 +443,10 @@ rules and readings. Newest entries are at the end; dates are in IST.
       for its turn (`send_run_queued` calls the same `onComplete`); the mark ends when the callback returns or
       throws, or when its Promise settles. The callback a serializer's `ApiError` runs inside `send()` is not the
       core's and gets no mark, and `MockProducer` neither marks nor checks, as Java's mock doesn't.
+    - Every client is built outside every mark: `KafkaProducer`, `MockProducer`, `KafkaConsumer` and `MockConsumer`
+      make their native client through `outsideMarks` (`marks.exit`), because on Node 22 the threadsafe function a
+      construction makes takes the async context it is built in, and the client's drain runs its callbacks there;
+      a client built inside a pending callback would otherwise run all its callbacks under that callback's mark.
     - Under its own mark, in the callback's synchronous part as after an `await` (the owner's choice 4(a)),
       `flush()` rejects with Java's `KafkaError`, before calling the core, and `close()`, and `close({ timeout })`
       with a timeout that isn't negative, emit Java's "Overriding close timeout" warning through
