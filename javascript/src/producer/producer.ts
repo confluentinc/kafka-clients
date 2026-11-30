@@ -349,7 +349,8 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    * `close({ timeout: 0 })`, after Java's warning through
    * `process.emitWarning` for no timeout or a positive one, and resolve at
    * once *(deviation: Java's closes the serializers before it returns. Why:
-   * the core's close waits for the callback's report)*.
+   * it resolves before the core's answer, which after an `await` waits for
+   * the callback's report)*.
    */
   close(options: CloseArgs): Promise<void>;
   /**

@@ -447,8 +447,10 @@ rules and readings. Newest entries are at the end; dates are in IST.
       `flush()` rejects with Java's `KafkaError`, before calling the core, and `close()`, and `close({ timeout })`
       with a timeout that isn't negative, emit Java's "Overriding close timeout" warning through
       `process.emitWarning` (no timeout naming `Long.MAX_VALUE`, 9223372036854775807; none for zero), start a close
-      with a zero timeout and resolve at once. The core's close waits for every callback's report, this one's
-      included, so its answer, which closes the serializers, comes once the callback has reported; an error in it
+      with a zero timeout and resolve at once, before the core's answer. After an `await`, or in a callback that
+      waited for its turn, the core's close waits for every callback's report, this one's included, so its answer,
+      which closes the serializers, comes once the callback has reported; in the drain's synchronous part the core
+      sees the callback (`Client::in_callback`) and answers as soon as the close ends. An error in the answer
       goes to `warn()`. A negative timeout still goes to the FFI, which rejects it with Java's "The timeout cannot
       be negative." first. So the core's ERROR line for a refused `flush()` in the drain is gone, and `close()` there
       no longer waits for the core's close to end.

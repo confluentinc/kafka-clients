@@ -307,9 +307,12 @@ producer itself, as Java's do on its I/O thread:
   deadlock.".
 - `close()`, and `close({ timeout })` with a timeout that isn't negative,
   close as `close({ timeout: 0 })`, failing the records still pending with
-  "Producer is closed forcefully.", and resolve at once: the producer
-  finishes closing, and closes its serializers, once the callback has
-  returned or its Promise has settled. With no timeout or a positive one,
+  "Producer is closed forcefully.", and resolve at once, before the
+  producer has finished closing. After the callback's first `await`, or in
+  a callback that waited for its turn, the producer finishes closing, and
+  closes its serializers, once the callback has returned or its Promise has
+  settled; in the callback's synchronous part it does so as soon as the
+  close ends. With no timeout or a positive one,
   Java's warning ("Overriding close timeout … ms to 0 ms …") goes first to
   `process.emitWarning`. A negative timeout still rejects with "The timeout
   cannot be negative.".
