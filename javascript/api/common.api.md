@@ -131,7 +131,7 @@ export class MetricNameMap<V> implements Iterable<[MetricName, V]> {
     }): boolean;
     has(key: MetricName): boolean;
     keys(): IterableIterator<MetricName>;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, V>;
     values(): IterableIterator<V>;
 }
@@ -264,7 +264,7 @@ export class TopicPartitionMap<V> implements Iterable<[TopicPartition, V]> {
     has(key: TopicPartition | null): boolean;
     keys(): IterableIterator<TopicPartition>;
     set(key: TopicPartition | null, value: V): this;
-    size(): number;
+    get size(): number;
     toJSON(): Record<string, unknown>;
     toString(): string;
     values(): IterableIterator<V>;
@@ -292,7 +292,7 @@ export class TopicPartitionSet implements Iterable<TopicPartition> {
         value: TopicPartition | null;
     }): boolean;
     has(value: TopicPartition | null): boolean;
-    size(): number;
+    get size(): number;
     toJSON(): Array<TopicPartition | null>;
     toString(): string;
     values(): IterableIterator<TopicPartition>;

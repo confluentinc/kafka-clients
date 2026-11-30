@@ -3023,7 +3023,7 @@ test("metrics() is a MetricNameMap of KafkaMetric, keyed by Java's MetricName", 
   try {
     const metrics = producer.metrics();
     assert.ok(metrics instanceof MetricNameMap);
-    assert.ok(metrics.size() > 0);
+    assert.ok(metrics.size > 0);
     for (const [name, metric] of metrics) {
       assert.ok(name instanceof MetricName);
       assert.ok(metric instanceof KafkaMetric);
@@ -3326,7 +3326,7 @@ test("close() removes the producer's *-time-ns-total metrics, as Java's KafkaPro
     assert.equal(before.has(producerMetric(name, 'unit-metrics-close')), true, name);
     assert.equal(before.get(producerMetric(name, 'unit-metrics-close'))?.metricValue(), 0, name);
   }
-  const sizeBefore = before.size();
+  const sizeBefore = before.size;
   await producer.close();
   const after = producer.metrics();
   for (const name of names) assert.equal(after.has(producerMetric(name, 'unit-metrics-close')), false, name);
@@ -3336,7 +3336,7 @@ test("close() removes the producer's *-time-ns-total metrics, as Java's KafkaPro
     assert.equal(before.has(producerMetric(name, 'unit-metrics-close')), false, name);
     assert.equal(before.get(producerMetric(name, 'unit-metrics-close')), null, name);
   }
-  assert.equal(before.size(), sizeBefore - names.length);
+  assert.equal(before.size, sizeBefore - names.length);
   assert.equal([...before.keys()].length, sizeBefore - names.length);
 });
 
@@ -3357,9 +3357,9 @@ test('a KafkaMetric kept from metrics() measures on every read, after close() to
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(/** @type {number} */ (age.metricValue()) > second);
   // The map still answers once the producer is closed, as Java's does.
-  assert.ok(metrics.size() > 0);
+  assert.ok(metrics.size > 0);
   assert.equal(metrics.get(producerMetric('metadata-age', 'unit-metrics-live')), age);
-  assert.ok(producer.metrics().size() > 0);
+  assert.ok(producer.metrics().size > 0);
   // Read-only, as Java's unmodifiable map: no method writes it.
   for (const write of ['set', 'delete', 'clear', 'put', 'remove']) assert.equal(/** @type {any} */ (metrics)[write], undefined, write);
 });

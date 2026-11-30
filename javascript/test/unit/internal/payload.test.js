@@ -158,7 +158,7 @@ test('RecordTooLargeError: recordTooLargePartitions is a TopicPartitionMap<bigin
   // A long taken as a number is a bigint; the map is a copy.
   assert.equal(got.get(tp('t', 0)), 5n);
   given.set(tp('t', 1), 6n);
-  assert.equal(e.recordTooLargePartitions()?.size(), 1);
+  assert.equal(e.recordTooLargePartitions()?.size, 1);
   // Only a TopicPartitionMap is taken, with a hint for a Map.
   // @ts-expect-error a Map for a TopicPartitionMap: the class check throws TypeError
   assert.throws(() => new RecordTooLargeError({ message: 'm', recordTooLargePartitions: new Map([[tp('t', 0), 1n]]) }), {
@@ -206,7 +206,7 @@ test('NoOffsetForPartitionError: one partition or a collection, kept as a TopicP
   const many = new NoOffsetForPartitionError({ partitions: [tp('t', 0), tp('t', 1), tp('t', 0)] });
   // Java prints the collection as given, duplicates included, then keeps Set.copyOf of it.
   assert.equal(many.message, 'Undefined offset with no reset policy for partitions: [t-0, t-1, t-0]');
-  assert.equal(many.partitions().size(), 2);
+  assert.equal(many.partitions().size, 2);
   // Set.copyOf dereferences the collection and refuses a null element.
   // @ts-expect-error null for the partitions: the null check throws TypeError
   assert.throws(() => new NoOffsetForPartitionError({ partitions: null }), {
@@ -227,7 +227,7 @@ test('NoOffsetForPartitionError: one partition or a collection, kept as a TopicP
   // @ts-expect-error a null partition, by the nullability rule: Java only stores it, so the types forbid null, while the run time stores it as Java does
   const none = new NoOffsetForPartitionError({ partition: null });
   assert.equal(none.message, 'Undefined offset with no reset policy for partition: null');
-  assert.equal(none.partitions().size(), 1);
+  assert.equal(none.partitions().size, 1);
   assert.equal([...none.partitions()][0], null);
 });
 

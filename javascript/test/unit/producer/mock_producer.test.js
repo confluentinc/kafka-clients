@@ -422,7 +422,7 @@ test('a callback runs inside the call that completes its record, and metrics() i
   const sending = producer.send({ record: record1, callback: () => (ran = true) });
   assert.ok(ran, 'the callback of an auto-completed send runs inside send()');
   await sending;
-  assert.equal(producer.metrics().size(), 0);
+  assert.equal(producer.metrics().size, 0);
   await producer[Symbol.asyncDispose]();
   assert.ok(producer.closed());
 });
@@ -435,7 +435,7 @@ test("setMockMetrics puts into the mock's map, which metrics() returns live", as
   const producer = new MockProducer();
   const metrics = producer.metrics();
   assert.ok(metrics instanceof MetricNameMap);
-  assert.equal(metrics.size(), 0);
+  assert.equal(metrics.size, 0);
   assert.equal(producer.metrics(), metrics);
   const name = new MetricName({ name: 'm', group: 'g', description: 'first', tags: new Map([['k', 'v']]) });
   const equal = new MetricName({ name: 'm', group: 'g', description: 'second', tags: new Map([['k', 'v']]) });
@@ -444,13 +444,13 @@ test("setMockMetrics puts into the mock's map, which metrics() returns live", as
   /** @type {import('@confluentinc/kafka-javascript/common').Metric} */
   const replacement = { metricName: () => name, metricValue: () => 2 };
   producer.setMockMetrics({ name, metric });
-  assert.equal(metrics.size(), 1);
+  assert.equal(metrics.size, 1);
   assert.equal(metrics.has(equal), true);
   assert.equal(metrics.get(equal), metric);
   assert.deepEqual([...metrics], [[name, metric]]);
   // An equal name replaces the metric and keeps the first name, as HashMap.put does.
   producer.setMockMetrics({ name: equal, metric: replacement });
-  assert.equal(metrics.size(), 1);
+  assert.equal(metrics.size, 1);
   assert.deepEqual([...metrics], [[name, replacement]]);
   await producer.close();
   assert.equal(metrics.get(name), replacement);

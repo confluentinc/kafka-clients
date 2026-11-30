@@ -28,7 +28,10 @@
 //     javascript/CLAUDE.md, JavaScript Binding Conventions, Class family, a data
 //     object is set once when it is built);
 //   - a class that is not a data class has no get accessor (a Java getter is
-//     a method there) and no public instance field, except a `readonly` one
+//     a method there), except `size` on a map or set keyed by Kafka objects,
+//     a class with `has` and `values` methods, as on JavaScript's `Map` and
+//     `Set` (javascript/CLAUDE.md, JavaScript Binding Conventions, Types), and
+//     no public instance field, except a `readonly` one
 //     translating a Java `public final` instance field of its Java class or
 //     a supertype, on a class whose constructor runs `Object.freeze(this);`
 //     as a top-level statement (`SecurityProtocol.id`), and never one named
@@ -141,6 +144,9 @@ module.exports = {
       }
       const getters = isData ? javaGetters(cls) : new Set();
       const members = publicMembers(ts, item.node);
+      // A map or set keyed by Kafka objects: its size is Map's property.
+      const methodNames = new Set(members.filter((m) => m.kind === 'method' && !m.isStatic).map((m) => m.name));
+      const keyedCollection = !isData && methodNames.has('has') && methodNames.has('values');
       for (const m of members) {
         if (m.kind === 'constructor') continue;
         const subject = `${item.name}.${m.name}`;
@@ -162,6 +168,8 @@ module.exports = {
         } else if (getter && !m.isReadonly) {
           findings.push({ kind: 'mutable-field', subject, at, message: 'is a public mutable field: make it readonly' });
         } else if (getter) {
+          continue;
+        } else if (m.kind === 'get' && keyedCollection && m.name === 'size' && !m.isStatic) {
           continue;
         } else if (m.kind === 'get') {
           const message = isData

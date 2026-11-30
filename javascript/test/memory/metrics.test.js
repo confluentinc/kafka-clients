@@ -37,7 +37,7 @@ test('every metrics view and metric handle is destroyed once collected, none twi
         for (let i = 0; i < 20; i++) {
           const map = p.metrics();
           // Each read of every kind: the size, a key, a value, the entries.
-          seen.size = map.size();
+          seen.size = map.size;
           seen.has = map.has(key);
           seen.value = map.get(key).metricValue();
           seen.measurable = map.get(key).isMeasurable();
@@ -49,7 +49,7 @@ test('every metrics view and metric handle is destroyed once collected, none twi
         }
         await p.close();
         const m = new MockProducer();
-        seen.mock = m.metrics().size();
+        seen.mock = m.metrics().size;
         await m.close();
       })();
       await settle();
@@ -90,7 +90,7 @@ test('a map kept after its producer is closed and collected still reads, and dro
       await settle();
       const s = native.producerStats();
       result.producersLeft = s.producersMade - s.producersFreed;
-      result.size = map.size();
+      result.size = map.size;
       result.entries = [...map].length;
       result.age = typeof age.metricValue();
       result.same = map.get(name('metadata-age')) === age;

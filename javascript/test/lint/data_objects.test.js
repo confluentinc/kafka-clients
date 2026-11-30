@@ -208,6 +208,31 @@ test('each other finding kind, with its exact text', () => {
   ]);
 });
 
+test("a map or set keyed by Kafka objects has Map's size property; another getter there is still a finding", () => {
+  const r = lint(
+    project({
+      ...FILES,
+      'src/a.ts': `export class KeyedMap {
+  get size(): number { return 0; }
+  get first(): number { return 0; }
+  has(): boolean { return false; }
+  values(): number[] { return []; }
+}
+export class NoMap {
+  get size(): number { return 0; }
+  has(): boolean { return false; }
+}
+`,
+    }),
+    [RULE],
+    withData(new Set()),
+  );
+  assert.deepEqual(findings(r), [
+    'KeyedMap.first: is a get accessor: on a class that is not a data class, a Java getter is a method',
+    'NoMap.size: is a get accessor: on a class that is not a data class, a Java getter is a method',
+  ]);
+});
+
 test('an error class keeps its fields, and no code or retriable flag', () => {
   const classes = [...CLASSES, javaClass('common.errors.BarException', { fields: [field('x')], overloads: [method('m')] })];
   const run = (/** @type {string} */ body) =>

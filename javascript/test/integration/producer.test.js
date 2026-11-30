@@ -1298,13 +1298,13 @@ async function warmedProducer(what) {
           ['topic', topic],
         ]),
       });
-      const before = metrics.size();
+      const before = metrics.size;
       assert.equal(metrics.has(key), false);
       assert.equal(metrics.get(key), null);
       await (await producer.send(new ProducerRecord({ topic, value: Buffer.from('v') }))).get();
       await producer.flush();
       assert.equal(metrics.has(key), true);
-      assert.ok(metrics.size() > before, `${metrics.size()} > ${before}`);
+      assert.ok(metrics.size > before, `${metrics.size} > ${before}`);
       const total = metrics.get(key);
       assert.ok(total);
       assert.equal(total.metricValue(), 1);
