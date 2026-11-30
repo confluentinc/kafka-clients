@@ -48,7 +48,7 @@ internal static class CreateDelegationToken
 
         KafkaPrincipal? owner = args.Value("owner") is { } ownerText ? ParsePrincipal(ownerText) : null;
         long? maxLifetimeMs =
-            args.Value("max-lifetime-ms") is { } lifetimeText ? Cli.Parse<long>("max lifetime", lifetimeText) : null;
+            args.Value("max-lifetime-ms") is { } lifetimeText ? Cli.ParseLong("max lifetime", lifetimeText) : null;
         if (args.Positional().Length > 0)
         {
             throw new UsageException("unexpected positional argument");
@@ -84,6 +84,6 @@ internal static class CreateDelegationToken
             throw new UsageException($"invalid principal \"{text}\", expected <type>:<name>");
         }
 
-        return new KafkaPrincipal(text[..separator], text[(separator + 1)..]);
+        return new KafkaPrincipal(text.Substring(0, separator), text.Substring(separator + 1));
     }
 }

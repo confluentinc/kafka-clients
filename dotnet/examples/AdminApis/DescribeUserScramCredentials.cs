@@ -39,7 +39,7 @@ internal static class DescribeUserScramCredentials
         {
             IReadOnlyDictionary<string, UserScramCredentialsDescription> descriptions =
                 admin.DescribeUserScramCredentials().All().Get();
-            foreach (string name in descriptions.Keys.Order(StringComparer.Ordinal))
+            foreach (string name in descriptions.Keys.OrderBy(value => value, StringComparer.Ordinal))
             {
                 PrintDescription(descriptions[name]);
             }
@@ -66,7 +66,7 @@ internal static class DescribeUserScramCredentials
     {
         IEnumerable<string> credentials = description.CredentialInfos()
             .Select(info => $"{info.Mechanism().MechanismName()} iterations={info.Iterations()}")
-            .Order(StringComparer.Ordinal);
+            .OrderBy(value => value, StringComparer.Ordinal);
         Console.WriteLine($"User {description.Name()}: {string.Join(", ", credentials)}");
     }
 }

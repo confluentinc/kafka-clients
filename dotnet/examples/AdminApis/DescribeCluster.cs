@@ -53,7 +53,7 @@ internal static class DescribeCluster
         // Absent unless the operations were asked for.
         if (result.AuthorizedOperations().Get() is { } operations)
         {
-            Console.WriteLine($"Authorized operations: {string.Join(", ", operations.Order())}");
+            Console.WriteLine($"Authorized operations: {string.Join(", ", operations.OrderBy(operation => operation))}");
         }
     }
 

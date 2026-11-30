@@ -42,7 +42,7 @@ internal static class DescribeLogDirs
         List<int> brokers = [];
         foreach (string text in positional)
         {
-            int broker = Cli.Parse<int>("broker id", text);
+            int broker = Cli.ParseInt("broker id", text);
             if (!brokers.Contains(broker))
             {
                 brokers.Add(broker);
@@ -64,9 +64,11 @@ internal static class DescribeLogDirs
             }
 
             Console.WriteLine($"Broker {broker}: {descriptions.Count} log dirs");
-            foreach ((string dir, LogDirDescription description) in
+            foreach (KeyValuePair<string, LogDirDescription> logDir in
                 descriptions.OrderBy(entry => entry.Key, StringComparer.Ordinal))
             {
+                string dir = logDir.Key;
+                LogDirDescription description = logDir.Value;
                 // An offline or unreadable directory: the broker's future succeeded, the directory has an error.
                 if (description.Error() is { } error)
                 {

@@ -35,7 +35,7 @@ internal static class DescribeReplicaLogDirs
         foreach (string[] group in Cli.Groups(args.Positional(), 3, required: true))
         {
             TopicPartitionReplica replica = new(
-                group[0], Cli.Parse<int>("partition", group[1]), Cli.Parse<int>("broker id", group[2]));
+                group[0], Cli.ParseInt("partition", group[1]), Cli.ParseInt("broker id", group[2]));
             if (!replicas.Contains(replica))
             {
                 replicas.Add(replica);

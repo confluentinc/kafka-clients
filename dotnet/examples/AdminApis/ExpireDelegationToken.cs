@@ -33,7 +33,7 @@ internal static class ExpireDelegationToken
 
     public static void Run(IAdmin admin, Args args)
     {
-        long? periodMs = args.Value("period-ms") is { } text ? Cli.Parse<long>("expiry period", text) : null;
+        long? periodMs = args.Value("period-ms") is { } text ? Cli.ParseLong("expiry period", text) : null;
         string[] positional = args.Positional();
         if (positional.Length != 1)
         {

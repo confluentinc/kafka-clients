@@ -66,7 +66,7 @@ internal static class DescribeTopics
                 // Absent unless the operations were asked for.
                 if (description.AuthorizedOperations() is { } operations)
                 {
-                    Console.WriteLine($"  authorized operations: {string.Join(", ", operations.Order())}");
+                    Console.WriteLine($"  authorized operations: {string.Join(", ", operations.OrderBy(operation => operation))}");
                 }
             }
             catch (ExecutionException e)

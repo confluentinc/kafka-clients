@@ -36,7 +36,7 @@ internal static class ListTransactions
         string? states = args.Value("states");
         string? producerIds = args.Value("producer-ids");
         string? duration = args.Value("duration-ms");
-        long? durationMs = duration is null ? null : Cli.Parse<long>("duration", duration);
+        long? durationMs = duration is null ? null : Cli.ParseLong("duration", duration);
         string? pattern = args.Value("pattern");
         if (args.Positional().Length > 0)
         {
@@ -53,7 +53,7 @@ internal static class ListTransactions
         if (producerIds is not null)
         {
             List<long> filteredProducerIds =
-                [.. Cli.CommaList(producerIds).Select(id => Cli.Parse<long>("producer id", id))];
+                [.. Cli.CommaList(producerIds).Select(id => Cli.ParseLong("producer id", id))];
             options.FilterProducerIds(filteredProducerIds);
         }
 

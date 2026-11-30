@@ -44,8 +44,8 @@ internal static class CreateTopics
         foreach (string spec in specs)
         {
             string[] parts = spec.Split(':');
-            int? numPartitions = parts.Length > 1 ? Cli.Parse<int>("partition count", parts[1]) : null;
-            short? replicationFactor = parts.Length > 2 ? Cli.Parse<short>("replication factor", parts[2]) : null;
+            int? numPartitions = parts.Length > 1 ? Cli.ParseInt("partition count", parts[1]) : null;
+            short? replicationFactor = parts.Length > 2 ? Cli.ParseShort("replication factor", parts[2]) : null;
             if (parts[0].Length == 0 || parts.Length > 3)
             {
                 throw new UsageException($"invalid topic spec \"{spec}\"");

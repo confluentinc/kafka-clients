@@ -34,7 +34,7 @@ internal static class DescribeProducers
 
     public static void Run(IAdmin admin, Args args)
     {
-        int? brokerId = args.Value("broker") is { } broker ? Cli.Parse<int>("broker id", broker) : null;
+        int? brokerId = args.Value("broker") is { } broker ? Cli.ParseInt("broker id", broker) : null;
         List<TopicPartition> partitions = Cli.ParseTopicPartitions(args.Positional(), required: true);
 
         DescribeProducersOptions options = new();

@@ -23,6 +23,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Consumer;
@@ -42,7 +43,7 @@ internal static class ListConsumerGroupOffsets
         }
 
         string group = positional[0];
-        List<TopicPartition> partitions = Cli.ParseTopicPartitions(positional[1..], required: false);
+        List<TopicPartition> partitions = Cli.ParseTopicPartitions(positional.Skip(1).ToArray(), required: false);
 
         // No partitions (a null collection) means every partition with a committed offset.
         ListConsumerGroupOffsetsSpec spec =

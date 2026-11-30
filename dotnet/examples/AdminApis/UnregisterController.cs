@@ -40,7 +40,7 @@ internal static class UnregisterController
             throw new UsageException("expected exactly one controller id");
         }
 
-        int controllerId = Cli.Parse<int>("controller id", positional[0]);
+        int controllerId = Cli.ParseInt("controller id", positional[0]);
 
         admin.UnregisterController(controllerId).All().Get();
         Console.WriteLine($"Controller {controllerId} unregistered");

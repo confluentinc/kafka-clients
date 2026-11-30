@@ -33,6 +33,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
@@ -126,7 +127,7 @@ internal static class AlterUserScramCredentials
             throw new UsageException($"{keyword} needs {count} arguments");
         }
 
-        string[] taken = args[next..(next + count)];
+        string[] taken = args.Skip(next).Take(count).ToArray();
         next += count;
         return taken;
     }

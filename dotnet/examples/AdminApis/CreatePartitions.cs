@@ -35,7 +35,7 @@ internal static class CreatePartitions
         Dictionary<string, NewPartitions> newPartitions = [];
         foreach (string[] group in Cli.Groups(args.Positional(), 2, required: true))
         {
-            int total = Cli.Parse<int>("partition count", group[1]);
+            int total = Cli.ParseInt("partition count", group[1]);
 
             // One count per topic: a later one for the same topic wins.
             if (!totals.ContainsKey(group[0]))

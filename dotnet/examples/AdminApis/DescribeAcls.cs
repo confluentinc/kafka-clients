@@ -45,7 +45,7 @@ internal static class DescribeAcls
         AclBindingFilter filter = AclArgs.ParseFilter(positional);
 
         IReadOnlyCollection<AclBinding> bindings = admin.DescribeAcls(filter).Values().Get();
-        foreach (string text in bindings.Select(AclArgs.BindingText).Order(StringComparer.Ordinal))
+        foreach (string text in bindings.Select(AclArgs.BindingText).OrderBy(value => value, StringComparer.Ordinal))
         {
             Console.WriteLine($"ACL {text}");
         }

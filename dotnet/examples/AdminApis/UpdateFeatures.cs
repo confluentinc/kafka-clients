@@ -43,7 +43,7 @@ internal static class UpdateFeatures
         foreach (string[] group in Cli.Groups(args.Positional(), 3, required: true))
         {
             string name = group[0];
-            short maxLevel = Cli.Parse<short>("max version level", group[1]);
+            short maxLevel = Cli.ParseShort("max version level", group[1]);
             UpgradeType upgradeType = Cli.Choose(
                 "upgrade type",
                 group[2],
@@ -62,10 +62,12 @@ internal static class UpdateFeatures
                 throw new UsageException(Cli.Describe(e));
             }
 
-            if (!updates.TryAdd(name, update))
+            if (updates.ContainsKey(name))
             {
                 throw new UsageException($"feature {name} given twice");
             }
+
+            updates.Add(name, update);
 
             names.Add(name);
         }

@@ -40,7 +40,7 @@ internal static class AlterReplicaLogDirs
         foreach (string[] group in Cli.Groups(args.Positional(), 4, required: true))
         {
             TopicPartitionReplica replica = new(
-                group[0], Cli.Parse<int>("partition", group[1]), Cli.Parse<int>("broker id", group[2]));
+                group[0], Cli.ParseInt("partition", group[1]), Cli.ParseInt("broker id", group[2]));
 
             // One move per replica: a later directory for the same replica wins.
             if (!assignment.ContainsKey(replica))

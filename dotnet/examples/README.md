@@ -40,9 +40,10 @@ it.
 
 The examples target `net10.0`, which runs on .NET 10 or any later runtime, and `net462`, which runs
 on .NET Framework 4.6.2 or later, on Windows. `-f` picks one: `-f net10.0` as above, or `-f net462`
-for .NET Framework. .NET Framework lacks a few types and methods the examples use, such as C#
-ranges (`args[1..]`) and `init` accessors; [`NetFramework/`](NetFramework) supplies them to the
-`net462` build only, so the examples' code is the same for both.
+for .NET Framework. Their code uses only the types and methods .NET Framework 4.6.2 has (no C#
+ranges such as `args[1..]` and no `record` types, which need types it lacks), so a file copied into a
+.NET Framework project builds as it is, given `<LangVersion>latest</LangVersion>` as
+[`Directory.Build.props`](Directory.Build.props) sets it: a .NET Framework project defaults to C# 7.3.
 
 To build an example against the `Confluent.Kafka` NuGet package instead, replace the
 `ProjectReference` in its `.csproj` with the `PackageReference` in the comment beside it.

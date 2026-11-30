@@ -41,7 +41,7 @@ internal static class DeleteConsumerGroupOffsets
         string group = positional[0];
 
         // Each partition once, in command-line order.
-        List<TopicPartition> partitions = [.. Cli.ParseTopicPartitions(positional[1..], required: true).Distinct()];
+        List<TopicPartition> partitions = [.. Cli.ParseTopicPartitions(positional.Skip(1).ToArray(), required: true).Distinct()];
 
         DeleteConsumerGroupOffsetsResult result = admin.DeleteConsumerGroupOffsets(group, partitions);
         foreach (TopicPartition partition in partitions)

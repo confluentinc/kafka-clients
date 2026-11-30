@@ -132,7 +132,7 @@ if (example is null)
 string usage = $"Usage: AdminApis <bootstrap-brokers> {example.Name} [-X key=value]... {example.Arguments}";
 try
 {
-    Args parsed = Args.Parse(args[2..]);
+    Args parsed = Args.Parse(args.Skip(2).ToArray());
     if (parsed.Help)
     {
         Console.WriteLine(usage);
@@ -144,14 +144,14 @@ try
     // argument is not used.
     // The keys are the Java client's: https://kafka.apache.org/documentation/#adminclientconfigs
     Dictionary<string, object?> conf = [];
-    foreach ((string key, string value) in parsed.Config)
+    foreach (KeyValuePair<string, string> entry in parsed.Config)
     {
-        conf[key] = value;
+        conf[entry.Key] = entry.Value;
     }
 
-    if (!conf.ContainsKey("bootstrap.controllers"))
+    if (!conf.ContainsKey("bootstrap.controllers") && !conf.ContainsKey("bootstrap.servers"))
     {
-        conf.TryAdd("bootstrap.servers", args[0]);
+        conf["bootstrap.servers"] = args[0];
     }
 
     // Leaving the using block closes the client.
@@ -174,7 +174,14 @@ catch (Exception e)
 return Cli.AnyFailed ? 1 : 0;
 
 /// <summary>One example: its name, the arguments it takes, and its body.</summary>
-internal sealed record Example(string Name, string Arguments, Action<IAdmin, Args> Run);
+internal sealed class Example(string name, string arguments, Action<IAdmin, Args> run)
+{
+    public string Name { get; } = name;
+
+    public string Arguments { get; } = arguments;
+
+    public Action<IAdmin, Args> Run { get; } = run;
+}
 
 /// <summary>A mistake on the command line: the example prints the message and its usage, and exits with code 2.</summary>
 internal sealed class UsageException(string message) : Exception(message);

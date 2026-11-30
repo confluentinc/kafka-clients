@@ -64,13 +64,13 @@ internal static class AlterClientQuotas
             }
 
             // A null name is the default entity of the type.
-            string name = entry[(separator + 1)..];
-            entries[entry[..separator]] = name == "DEFAULT" ? null : name;
+            string name = entry.Substring(separator + 1);
+            entries[entry.Substring(0, separator)] = name == "DEFAULT" ? null : name;
         }
 
         ClientQuotaEntity entity = new(entries);
         List<ClientQuotaAlteration.Op> ops = [];
-        foreach (string spec in positional[1..])
+        foreach (string spec in positional.Skip(1))
         {
             int separator = spec.IndexOf('=');
             if (separator < 0)
@@ -79,10 +79,10 @@ internal static class AlterClientQuotas
             }
 
             // A missing value removes the quota.
-            string value = spec[(separator + 1)..];
+            string value = spec.Substring(separator + 1);
             ops.Add(new ClientQuotaAlteration.Op(
-                spec[..separator],
-                value == "REMOVE" ? null : Cli.Parse<double>("quota value", value, QuotaValue)));
+                spec.Substring(0, separator),
+                value == "REMOVE" ? null : Cli.ParseDouble("quota value", value, QuotaValue)));
         }
 
         List<ClientQuotaAlteration> alterations = [new(entity, ops)];
@@ -107,6 +107,6 @@ internal static class AlterClientQuotas
     {
         return string.Join(
             ",",
-            entity.Entries().Select(entry => $"{entry.Key}={entry.Value ?? "<default>"}").Order(StringComparer.Ordinal));
+            entity.Entries().Select(entry => $"{entry.Key}={entry.Value ?? "<default>"}").OrderBy(value => value, StringComparer.Ordinal));
     }
 }

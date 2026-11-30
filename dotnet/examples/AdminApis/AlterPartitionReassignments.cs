@@ -46,7 +46,7 @@ internal static class AlterPartitionReassignments
                 List<int> replicas = [];
                 foreach (string text in Cli.CommaList(group[2]))
                 {
-                    replicas.Add(Cli.Parse<int>("broker id", text));
+                    replicas.Add(Cli.ParseInt("broker id", text));
                 }
 
                 if (replicas.Count == 0)

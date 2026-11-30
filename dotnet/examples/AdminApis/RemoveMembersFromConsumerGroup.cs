@@ -40,7 +40,7 @@ internal static class RemoveMembersFromConsumerGroup
         }
 
         string group = positional[0];
-        List<MemberToRemove> members = [.. positional[1..].Select(instanceId => new MemberToRemove(instanceId))];
+        List<MemberToRemove> members = [.. positional.Skip(1).Select(instanceId => new MemberToRemove(instanceId))];
 
         // The parameterless options remove every member of the group.
         RemoveMembersFromConsumerGroupOptions options = members.Count == 0

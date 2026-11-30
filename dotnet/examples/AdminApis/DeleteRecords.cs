@@ -36,7 +36,7 @@ internal static class DeleteRecords
         foreach (string[] group in Cli.Groups(args.Positional(), 3, required: true))
         {
             TopicPartition partition = Cli.ParseTopicPartition(group);
-            long offset = Cli.Parse<long>("offset", group[2]);
+            long offset = Cli.ParseLong("offset", group[2]);
             partitions.Add(partition);
             recordsToDelete[partition] = RecordsToDelete.BeforeOffset(offset);
         }

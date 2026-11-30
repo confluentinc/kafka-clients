@@ -21,11 +21,9 @@
     <ShouldUnsetParentConfigurationAndPlatform>false</ShouldUnsetParentConfigurationAndPlatform>
   </PropertyGroup>
 
-  <!-- .NET Framework lacks some types and methods the examples use (C# ranges, init accessors, a few LINQ and
-       collection methods); NetFramework/ supplies them to the net462 build. The reference assemblies let that
-       build compile on Linux and macOS too. -->
+  <!-- The .NET Framework reference assemblies, so that the net462 build compiles on Linux and macOS too. The
+       examples' code uses only what .NET Framework 4.6.2 has, so each one builds unchanged for both frameworks. -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
-    <Compile Include="$(MSBuildThisFileDirectory)NetFramework/*.cs" LinkBase="NetFramework" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

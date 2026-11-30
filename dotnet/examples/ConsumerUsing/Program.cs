@@ -32,7 +32,7 @@ if (args.Length < 3)
 
 string broker = args[0];
 string group = args[1];
-string[] topics = args[2..];
+string[] topics = args.Skip(2).ToArray();
 
 // Consumer configuration.
 // The keys are the Java client's: https://kafka.apache.org/documentation/#consumerconfigs

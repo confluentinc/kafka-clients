@@ -30,7 +30,7 @@ internal static class DescribeFeatures
 
     public static void Run(IAdmin admin, Args args)
     {
-        int? nodeId = args.Value("node-id") is { } text ? Cli.Parse<int>("node id", text) : null;
+        int? nodeId = args.Value("node-id") is { } text ? Cli.ParseInt("node id", text) : null;
         if (args.Positional().Length > 0)
         {
             throw new UsageException("unexpected positional argument");
@@ -50,14 +50,18 @@ internal static class DescribeFeatures
         }
 
         Console.WriteLine($"Finalized features epoch: {Cli.OrNone(metadata.FinalizedFeaturesEpoch())}");
-        foreach ((string name, FinalizedVersionRange range) in ByName(metadata.FinalizedFeatures()))
+        foreach (KeyValuePair<string, FinalizedVersionRange> feature in ByName(metadata.FinalizedFeatures()))
         {
+            string name = feature.Key;
+            FinalizedVersionRange range = feature.Value;
             Console.WriteLine(
                 $"Finalized feature {name}: min level {range.MinVersionLevel()}, max level {range.MaxVersionLevel()}");
         }
 
-        foreach ((string name, SupportedVersionRange range) in ByName(metadata.SupportedFeatures()))
+        foreach (KeyValuePair<string, SupportedVersionRange> feature in ByName(metadata.SupportedFeatures()))
         {
+            string name = feature.Key;
+            SupportedVersionRange range = feature.Value;
             Console.WriteLine(
                 $"Supported feature {name}: min version {range.MinVersion()}, max version {range.MaxVersion()}");
         }
