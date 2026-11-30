@@ -466,6 +466,27 @@ def test_send_reads_the_record_through_its_getters() -> None:
     assert _native(ProducerRecord(topic=TOPIC, value=b"v")).partition is None
 
 
+def test_send_honours_every_getter_patched_on_the_class() -> None:
+    # With the built-in serializers a plain record is read through its fields
+    # only while ProducerRecord still has its own getters: a patched one, any of
+    # the six, is what is sent.
+    from unittest import mock
+
+    from confluent_kafka.common.header import Headers
+
+    record = ProducerRecord(topic=TOPIC, value=b"v")
+    for getter, given, sent in (
+            ("topic", "patched-topic", lambda n: n.topic),
+            ("partition", 3, lambda n: n.partition),
+            ("timestamp", 1234, lambda n: n.timestamp),
+            ("key", b"patched-key", lambda n: n.key),
+            ("value", b"patched-value", lambda n: n.value),
+            ("headers", Headers(headers=[("h", b"x")]), lambda n: n.headers)):
+        with mock.patch.object(ProducerRecord, getter, lambda self, given=given: given):
+            native = _native(record)
+        assert sent(native) == ([("h", b"x")] if getter == "headers" else given), getter
+
+
 def test_send_reads_each_getter_once() -> None:
     counts: dict[str, int] = {}
 
@@ -487,6 +508,35 @@ def test_headers_reach_the_ffi_struct() -> None:
                                     headers=[("trace-id", b"abc"), ("null-header", None)]))
     assert native.headers == [("trace-id", b"abc"), ("null-header", None)]
     assert _native(ProducerRecord(topic=TOPIC, key=b"k", value=b"v")).headers == []
+
+
+def test_built_in_serializers_seal_the_headers_too() -> None:
+    # With the built-in bytes_serializer() as both serializers a plain record is
+    # read through its fields, and its headers are still sealed once the send
+    # has read them, as on the getter path (Java's doSend:
+    # setReadOnly(record.headers())).
+    from confluent_kafka.common.header import Header
+
+    record = ProducerRecord(topic=TOPIC, partition=None, key=None, value=b"v",
+                            headers=[("trace-id", b"abc")])
+    assert _native(record).headers == [("trace-id", b"abc")]
+    assert record.headers()._is_read_only()  # noqa: SLF001
+    with pytest.raises(IllegalStateError) as exc:
+        record.headers().add(header=Header(key="k", value=b"v"))
+    assert str(exc.value) == "RecordHeaders has been closed."
+
+
+def test_built_in_serializers_keep_the_result_rules_without_the_call() -> None:
+    # bytes_serializer() returns the key and value as they are, so it is not
+    # called; what it would return still goes through serialize()'s rules, on
+    # the plain record's field path and on a subclass's getter path alike: a
+    # bytearray or memoryview is sent as bytes, anything else is a TypeError.
+    native = _native(ProducerRecord(topic=TOPIC, key=bytearray(b"k"), value=memoryview(b"v")))
+    assert (native.key, native.value) == (b"k", b"v")
+    for record in (ProducerRecord(topic=TOPIC, value="text"), _OwnTopic(topic=TOPIC, value="text")):
+        with pytest.raises(TypeError) as err:
+            _native(record)
+        assert str(err.value) == "a serializer must return bytes or None, not str"
 
 
 def _utf8_address(text: str) -> int:

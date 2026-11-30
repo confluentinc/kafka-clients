@@ -176,7 +176,7 @@ def call_callback(producer: object, callback: Callable[..., object] | None,
     if callback is None:
         return
     result = run_callback(producer, callback, metadata, exception)
-    if inspect.isawaitable(result):
+    if result is not None and inspect.isawaitable(result):
         close = getattr(result, "close", None)
         if callable(close):
             close()

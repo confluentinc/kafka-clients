@@ -81,19 +81,21 @@ from confluent_kafka.common.metric_name import MetricName
 from confluent_kafka.common.node import Node
 from confluent_kafka.common.partition_info import PartitionInfo
 from confluent_kafka.common.serialization import bytes_serializer
+from confluent_kafka.common.serialization._byte_array_serializer import ByteArraySerializer
 from confluent_kafka.common.serialization._supply import close_if_defined, resolve_serde
 from confluent_kafka.illegal_state_error import IllegalStateError
 from confluent_kafka.unsupported_operation_error import UnsupportedOperationError
 
+from .producer_record import ProducerRecord
+
 if TYPE_CHECKING:
     from confluent_kafka import Duration
     from confluent_kafka.common import TopicPartition
+    from confluent_kafka.common.header.headers import Headers
     from confluent_kafka.common.kafka_future import _FutureState
     from confluent_kafka.common.metric import Metric
     from confluent_kafka.common.serialization import Serializer
     from confluent_kafka.consumer import ConsumerGroupMetadata, OffsetAndMetadata
-
-    from .producer_record import ProducerRecord
 
 _LOG = logging.getLogger("confluent_kafka.producer")
 
@@ -243,9 +245,25 @@ def serialize(serializer: Callable[..., object], topic: str, data: object,
     out = serializer(topic, data, headers)
     if out is None or type(out) is bytes:
         return out
+    return as_serialized(out)
+
+
+def as_serialized(out: object) -> bytes:
+    """A serializer's result that is neither ``None`` nor ``bytes``: a copy of
+    any other bytes-like object, else a ``TypeError``."""
     if isinstance(out, (bytes, bytearray, memoryview)):
         return bytes(out)
     raise TypeError(f"a serializer must return bytes or None, not {type(out).__name__}")
+
+
+# ProducerRecord's own getters. While the class still has them, a plain
+# record's fields are what its getters return (see _ProducerState._native_parts).
+_RECORD_TOPIC = ProducerRecord.topic
+_RECORD_HEADERS = ProducerRecord.headers
+_RECORD_KEY = ProducerRecord.key
+_RECORD_VALUE = ProducerRecord.value
+_RECORD_PARTITION = ProducerRecord.partition
+_RECORD_TIMESTAMP = ProducerRecord.timestamp
 
 
 def raise_if_error(error: int) -> None:
@@ -391,6 +409,8 @@ class _ProducerState:
         # How send() calls them, chosen once (_kwargs.serde_caller).
         self._key_serialize = serde_caller(self._key_serializer, SERIALIZER_NAMES)
         self._value_serialize = serde_caller(self._value_serializer, SERIALIZER_NAMES)
+        # Both serializers are the built-in bytes_serializer() (see _native_parts).
+        self._bytes_serdes = True
         # The use of every send(), built once: a call use holds no per-use
         # state, so one serves every send() at once.
         self._send_use = self._use(closed_while_sending)
@@ -476,6 +496,8 @@ class _ProducerState:
         self._value_serializer = value
         self._key_serialize = serde_caller(key, SERIALIZER_NAMES)
         self._value_serialize = serde_caller(value, SERIALIZER_NAMES)
+        self._bytes_serdes = (type(key) is ByteArraySerializer
+                              and type(value) is ByteArraySerializer)
         self._c_producer = handle
         max_block_ms = native.get(_MAX_BLOCK_MS)
         if max_block_ms is not None:
@@ -529,15 +551,40 @@ class _ProducerState:
         them (CLAUDE.md §12). Returns it with the record's topic and partition,
         which the completion needs, so they are read once. A ``None`` record
         (Java's ``send(null)``) is sent as ``None``, which the FFI receives as
-        a ``NULL`` record and refuses with Java's ``NullPointerException``."""
+        a ``NULL`` record and refuses with Java's ``NullPointerException``.
+
+        A plain ``ProducerRecord`` whose class still has its own getters, sent
+        with the built-in ``bytes_serializer()`` as both serializers, is read
+        through its fields: they are what the getters return, and the
+        serializers would return the key and value as they are. A subclass, a
+        getter patched on the class or another serializer reads the record
+        through its getters, as Java's ``doSend`` does."""
         if record is None:
             return None, None, None
-        topic = record.topic()
-        headers = record.headers()
-        key = serialize(self._key_serialize, topic, record.key(), headers)
-        value = serialize(self._value_serialize, topic, record.value(), headers)
-        partition = record.partition()
-        timestamp = record.timestamp()
+        if (self._bytes_serdes and type(record) is ProducerRecord
+                and ProducerRecord.topic is _RECORD_TOPIC
+                and ProducerRecord.headers is _RECORD_HEADERS
+                and ProducerRecord.key is _RECORD_KEY
+                and ProducerRecord.value is _RECORD_VALUE
+                and ProducerRecord.partition is _RECORD_PARTITION
+                and ProducerRecord.timestamp is _RECORD_TIMESTAMP):
+            topic = record._topic
+            headers: Headers = record._headers
+            key = record._key
+            if not (key is None or type(key) is bytes):
+                key = as_serialized(key)
+            value = record._value
+            if not (value is None or type(value) is bytes):
+                value = as_serialized(value)
+            partition = record._partition
+            timestamp = record._timestamp
+        else:
+            topic = record.topic()
+            headers = record.headers()
+            key = serialize(self._key_serialize, topic, record.key(), headers)
+            value = serialize(self._value_serialize, topic, record.value(), headers)
+            partition = record.partition()
+            timestamp = record.timestamp()
         # KafkaProducer.doSend: `setReadOnly(record.headers())` once the
         # serializers ran, then `record.headers().toArray()`.
         headers._read_only = True  # RecordHeaders.setReadOnly()

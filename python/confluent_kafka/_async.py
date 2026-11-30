@@ -177,6 +177,10 @@ class LoopBinding:
         when it is not the bound one. Called on the loop's thread at the start
         of every async call."""
         loop = asyncio.get_running_loop()
+        # A call on the bound loop needs no lock: only bind_for_close() rebinds,
+        # and only away from a closed loop, which runs no call.
+        if self._loop is loop:
+            return loop
         with self._lock:
             if self._loop is None:
                 self._loop = loop

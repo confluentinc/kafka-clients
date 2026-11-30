@@ -56,6 +56,41 @@ def test_a_binding_made_off_loop_takes_the_loop_of_its_first_call() -> None:
         loop.close()
 
 
+def test_a_bound_binding_reads_its_loop_without_the_lock() -> None:
+    # bind() on the bound loop returns it without taking the lock; the binding
+    # itself and the refusal of another loop take it.
+    class CountingLock:
+        def __init__(self) -> None:
+            self.entered = 0
+            self._lock = threading.Lock()
+
+        def __enter__(self) -> bool:
+            self.entered += 1
+            return self._lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            self._lock.__exit__(*exc)
+
+    binding = LoopBinding("Client")
+    lock = CountingLock()
+    binding._lock = lock  # noqa: SLF001 - count the lock's uses
+
+    async def bind() -> asyncio.AbstractEventLoop:
+        return binding.bind()
+
+    loop = asyncio.new_event_loop()
+    try:
+        assert loop.run_until_complete(bind()) is loop
+        assert loop.run_until_complete(bind()) is loop
+        assert lock.entered == 1
+        with pytest.raises(RuntimeError) as err:
+            asyncio.run(bind())
+        assert str(err.value) == "Client is bound to a different event loop"
+        assert lock.entered == 2
+    finally:
+        loop.close()
+
+
 def test_a_binding_outside_a_running_loop_raises() -> None:
     with pytest.raises(RuntimeError):
         LoopBinding("Client").bind()

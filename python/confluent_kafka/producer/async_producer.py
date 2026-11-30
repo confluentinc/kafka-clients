@@ -668,7 +668,8 @@ class AsyncProducer(Generic[K, V], _ProducerState):
             result = run_callback(self, callback, item._metadata, item._exception)
         except Exception as exc:  # noqa: BLE001 - reported to the core
             return False, exc
-        if inspect.isawaitable(result):
+        # A plain callback returns None: no awaitable check for it.
+        if result is not None and inspect.isawaitable(result):
             self._await_callback(loop, item, result)
             return True, None
         return False, None
