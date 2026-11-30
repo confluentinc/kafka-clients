@@ -51,17 +51,17 @@
 //! client's pending callbacks, not only its own `apply`, on the calling thread
 //! while it waits.
 //!
-//! A future may outlive its client. The client's `_destroy` fires the callback
-//! of every `get_cb` still waiting, exactly once, before it returns: with the
-//! value when the future has resolved, else with a
-//! `kafka_common_Error_LOCAL_ILLEGAL_STATE` error, "The client was
-//! destroyed before the future completed". A `get_cb` after that invokes the
-//! callback inline, the same way, as for a future with no client. A blocking
-//! `get` still waiting when the client is destroyed returns the same way once
-//! the destroy has stopped the client's background work, and a `get` after
-//! that returns at once. While the destroy stops the client's runtime, a
-//! `get_with_timeout` waits without its timeout, since the runtime's timers
-//! stop with it.
+//! A future may outlive its client, and keeps the client's runtime running
+//! while it is held, as a Java future outlives its collected client: after
+//! the client's `_destroy`, a blocking `get` (and `is_done`) still answers once
+//! the client's background work, which goes on by itself, completes the
+//! future; once that work has ended with the future still pending, `get`
+//! returns at once with a `kafka_common_Error_LOCAL_ILLEGAL_STATE` error, "The
+//! client was destroyed before the future completed". A `get_cb` still
+//! waiting when the client is destroyed is dropped, its callback never fired:
+//! no `__execute_callbacks` can run it any more. A `get_cb` after that invokes
+//! the callback inline, on the calling thread, with what the future holds
+//! then: its value or failure when it is done, else the error above.
 
 // FFI type names follow the kafka_<TypeName>_<method> convention with PascalCase
 // type names, which intentionally differs from Rust's snake_case convention.
@@ -81,6 +81,7 @@ use crate::common::internals::KafkaFutureImpl;
 use crate::common::{Error, KafkaFuture};
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr};
 use crate::ffi::cancellation_token::{Cancellation, interrupted, kafka_CancellationToken_t, register};
+use crate::ffi::common::ClientRuntime;
 use crate::ffi::common::fail_with;
 use crate::ffi::common::{
     box_error, catch_task_panic, caught_panic_error, deliver_panic_value, kafka_common_Error_t, spawn_callback_task,
@@ -226,10 +227,12 @@ pub(crate) struct FutureInner {
     /// The value `get` returned, cached so every `get` answers the same
     /// pointer and the value lives as long as the handle.
     result: OnceLock<Arc<FfiValue>>,
-    /// The runtime of the client that produced the future, when any. A
-    /// future without one is already complete (module docs), so nothing drives
-    /// it.
-    runtime: Option<tokio::runtime::Handle>,
+    /// The runtime of the client that produced the future, when any, kept
+    /// running for as long as the future is held, so its `get` works after
+    /// the client's `_destroy`, as a Java future's does after its client was
+    /// collected. A future without one is already complete (module docs), so
+    /// nothing drives it.
+    runtime: Option<Arc<ClientRuntime>>,
     /// The callbacks vector of that client, when any.
     queue: Option<Arc<CallbackQueue>>,
     /// Whether the future waits for a callback in `queue` to report, so a
@@ -322,7 +325,7 @@ impl ApplyGate {
 impl FutureInner {
     fn new(
         future: FfiFuture,
-        runtime: Option<tokio::runtime::Handle>,
+        runtime: Option<Arc<ClientRuntime>>,
         queue: Option<Arc<CallbackQueue>>,
         drains_queue: bool,
     ) -> Self {
@@ -387,7 +390,7 @@ impl FutureInner {
     /// are in.
     fn resolve_draining(
         &self,
-        runtime: &tokio::runtime::Handle,
+        runtime: &ClientRuntime,
         queue: &CallbackQueue,
         timeout: Option<Duration>,
         cancellation: &Cancellation,
@@ -402,22 +405,14 @@ impl FutureInner {
                 Some(_) => false,
                 None => true,
             };
-            let stopping = queue.is_client_stopping();
             let step = block_on(runtime, async {
-                let remaining = match stopping {
-                    true => None,
-                    false => deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                };
-                // Every branch is cancellation-safe: the stop signals are latches, `get` only waits
+                let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+                // Every branch is cancellation-safe: the stop signal is a latch, `get` only waits
                 // for the shared completion, `cancelled` and `idle` only observe, and a push that
-                // races `pushed` leaves its permit behind. Once the client is stopping its
-                // runtime's timers stop too, so the wait drops its timeout: the stopping branch
-                // comes before the timed wait, so a wait the shutdown wakes goes round untimed
-                // instead of polling its stopped timer.
+                // races `pushed` leaves its permit behind.
                 tokio::select! {
                     biased;
                     () = queue.client_stopped() => Some(self.resolve_now()),
-                    () = queue.client_stopping(), if !stopping => None,
                     () = cancellation.cancelled(), if self.interrupt_first => Some(Err(interrupted())),
                     result = self.resolve_future(remaining) => Some(result),
                     () = cancellation.cancelled() => Some(Err(interrupted())),
@@ -431,37 +426,20 @@ impl FutureInner {
         }
     }
 
-    /// Resolves the future, or, once the client stops
-    /// ([`CallbackQueue::mark_client_stopped`]), answers what it holds then
-    /// ([`Self::resolve_now`]): a client whose `_destroy` had to cancel its
-    /// background task where it stood (an admin client inside a TCP connect
-    /// that outlasted the destroy's join) leaves its futures pending forever.
-    /// While the client is stopping
-    /// ([`CallbackQueue::mark_client_stopping`]) its runtime's timers stop,
-    /// so the wait goes on without its timeout.
+    /// Resolves the future, or, once the released client's background work
+    /// is gone ([`CallbackQueue::mark_client_stopped`]), answers what it holds
+    /// then ([`Self::resolve_now`]): nothing is left to complete it.
     async fn resolve_until_stopped(
         &self,
         queue: &CallbackQueue,
         timeout: Option<Duration>,
     ) -> Result<Arc<FfiValue>, Error> {
-        // Every branch is cancellation-safe: the stop signals are latches, and `get` only waits
-        // for the shared completion. The stop signals come first, so a wait the runtime's
-        // shutdown wakes is not polled into its stopped timer.
-        let timed = async {
-            tokio::select! {
-                biased;
-                () = queue.client_stopped() => Some(self.resolve_now()),
-                () = queue.client_stopping() => None,
-                result = self.resolve_future(timeout) => Some(result),
-            }
-        };
-        if let Some(result) = timed.await {
-            return result;
-        }
+        // Both branches are cancellation-safe: the stop signal is a latch, and `get` only waits
+        // for the shared completion.
         tokio::select! {
             biased;
             () = queue.client_stopped() => self.resolve_now(),
-            result = self.resolve_future(None) => result,
+            result = self.resolve_future(timeout) => result,
         }
     }
 
@@ -534,7 +512,7 @@ pub struct kafka_common_KafkaFuture_t {
 /// `None` for a future that belongs to no client.
 pub(crate) fn box_future(
     future: FfiFuture,
-    runtime: Option<tokio::runtime::Handle>,
+    runtime: Option<Arc<ClientRuntime>>,
     queue: Option<Arc<CallbackQueue>>,
 ) -> *mut kafka_common_KafkaFuture_t {
     box_future_inner(future, runtime, queue, false)
@@ -552,7 +530,7 @@ pub(crate) fn box_future(
 /// `all_of`) do the same.
 pub(crate) fn box_send_future(
     future: FfiFuture,
-    runtime: tokio::runtime::Handle,
+    runtime: Arc<ClientRuntime>,
     queue: Arc<CallbackQueue>,
     drains_queue: bool,
 ) -> *mut kafka_common_KafkaFuture_t {
@@ -563,7 +541,7 @@ pub(crate) fn box_send_future(
 
 fn box_future_inner(
     future: FfiFuture,
-    runtime: Option<tokio::runtime::Handle>,
+    runtime: Option<Arc<ClientRuntime>>,
     queue: Option<Arc<CallbackQueue>>,
     drains_queue: bool,
 ) -> *mut kafka_common_KafkaFuture_t {
@@ -637,13 +615,12 @@ const CLIENT_DESTROYED: &str = "The client was destroyed before the future compl
 /// is completed by whoever holds its `KafkaFutureImpl`.
 const NOT_COMPLETE_WITHOUT_CLIENT: &str = "A KafkaFuture that belongs to no client must already be complete";
 
-/// The completion a `get_cb` task owes its caller, delivered exactly once: by
+/// The completion a `get_cb` task owes its caller, delivered at most once: by
 /// [`complete`](Self::complete) when the task resolves the future, or, when the
-/// task is dropped first, by `Drop`. A client's `_destroy` does not join these
-/// tasks (they wait on futures it cannot wait for), so shutting its runtime
-/// down drops the ones still waiting, as does spawning onto a runtime already
-/// shut down; `Drop` then queues the completion with
-/// [`FutureInner::resolve_now`]'s answer, and `_destroy`'s last drain runs it.
+/// task is dropped first (spawned onto a runtime that is stopping), by `Drop`,
+/// which queues the completion with [`FutureInner::resolve_now`]'s answer.
+/// Once the client's queue is released (its `_destroy`), a completion is
+/// dropped instead, its callback never fired.
 ///
 /// No Java counterpart (DoD #7): Java's `KafkaFuture` has no C callback whose
 /// delivery must survive its task being dropped.
@@ -721,18 +698,31 @@ unsafe fn get_cb(
     #[cfg(test)]
     crate::ffi::common::fail_point::hit();
     match (inner.runtime.clone(), inner.queue.clone()) {
-        // The client was destroyed: its runtime is gone, so the future is
-        // answered now, on this thread, as a client-less one would be.
-        (Some(_), Some(queue)) if queue.is_closed() => deliver(cb, inner.resolve_now(), opaque),
+        // The client was destroyed: no `__execute_callbacks` can run its
+        // queue, so the future is answered now, on this thread, with what it
+        // holds, as a client-less one would be.
+        (Some(_), Some(queue)) if queue.is_released() => deliver(cb, inner.resolve_now(), opaque),
         (Some(runtime), Some(queue)) => {
+            // The completion is owed from now (`__pending_callbacks`) until the task queued it.
+            let ticket = queue.ticket();
             let pending = PendingGet { fn_name, cb, opaque, inner, queue, delivered: false };
             spawn_callback_task(&runtime, async move {
-                let result = catch_task_panic(
-                    fn_name,
-                    cancellation.interruptible(pending.inner.interrupt_first, pending.inner.resolve_async(timeout)),
-                )
-                .await;
-                pending.complete(result);
+                let _ticket = ticket;
+                // Cancellation-safe: dropping the wait leaves the shared future as it is. The
+                // client's `_destroy` ends the wait, so the task never outlives a completion
+                // nobody can run; dropping `pending` then queues nothing that runs.
+                let result = tokio::select! {
+                    biased;
+                    () = pending.queue.released() => None,
+                    result = catch_task_panic(
+                        fn_name,
+                        cancellation.interruptible(pending.inner.interrupt_first, pending.inner.resolve_async(timeout)),
+                    ) => Some(result),
+                };
+                match result {
+                    Some(result) => pending.complete(result),
+                    None => drop(pending),
+                }
             });
         },
         // No client: the future is already complete (module docs), so it is
@@ -808,6 +798,9 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_completed_future(
 /// - `kafka_common_Error_is_local_illegal_state_error` for a caught Rust panic, or if the
 ///   future's client was destroyed before the future completed.
 ///
+/// A callback the call runs on the calling thread is one of the future's client: the client's
+/// `_destroy` called from inside it fails, leaving the client as it was.
+///
 /// # Safety
 ///
 /// `self_` must be a valid future handle and `out_err` a valid slot pointing at
@@ -838,8 +831,9 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get(
 ///
 /// - `cb` - the completion, receiving the value and the error, `NULL` on
 ///   success; run by the owning client's `__execute_callbacks`, or before this
-///   returns for a future with no client; one still waiting when the client is
-///   destroyed fires from its `_destroy`, one after it inline
+///   returns for a future with no client or whose client was destroyed (with
+///   what the future holds then); one still waiting when the client is
+///   destroyed never fires
 /// - `opaque` - passed to `cb`
 ///
 /// # Errors
@@ -1322,6 +1316,7 @@ mod tests {
 
     use super::*;
     use crate::common::internals::KafkaFutureImpl;
+    use crate::ffi::common::ClientRuntime;
     use crate::ffi::common::fail_point;
     use crate::ffi::common::panic_probe::{Probe, on_value};
     use crate::ffi::common::{kafka_common_Error_destroy, kafka_common_Error_message};
@@ -1457,12 +1452,8 @@ mod tests {
 
     /// The runtime a client drives its futures on: multi-threaded, so its timer
     /// runs while a C thread blocks in `Handle::block_on`.
-    fn client_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
+    fn client_runtime() -> Arc<ClientRuntime> {
+        ClientRuntime::new("kafka-test-future")
     }
 
     #[test]
@@ -1471,7 +1462,7 @@ mod tests {
         // runtime (and no callbacks vector, which `get` does not use).
         let runtime = client_runtime();
         let pending = KafkaFutureImpl::<i64>::new();
-        let f = box_future(map_future(&pending.future()), Some(runtime.handle().clone()), None);
+        let f = box_future(map_future(&pending.future()), Some(Arc::clone(&runtime)), None);
         // SAFETY: Test code: `f` is the fresh `box_future` handle, destroyed once at the end;
         // each `err` is a valid slot pointing at null, then the fresh, non-null error handle a
         // timed-out get stored, destroyed once. The value read at the end is the `i64` `f`
@@ -1502,7 +1493,7 @@ mod tests {
     fn get_blocks_until_another_thread_completes_the_future() {
         let runtime = client_runtime();
         let pending = KafkaFutureImpl::<i64>::new();
-        let f = box_future(map_future(&pending.future()), Some(runtime.handle().clone()), None);
+        let f = box_future(map_future(&pending.future()), Some(Arc::clone(&runtime)), None);
         let completer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             pending.complete(11);
@@ -1525,15 +1516,10 @@ mod tests {
         let runtime = client_runtime();
         let queue = Arc::new(CallbackQueue::new());
         let pending = KafkaFutureImpl::<i64>::new();
-        let f = box_send_future(
-            map_future(&pending.future()),
-            runtime.handle().clone(),
-            Arc::clone(&queue),
-            true,
-        );
+        let f = box_send_future(map_future(&pending.future()), Arc::clone(&runtime), Arc::clone(&queue), true);
         let plain = box_future(
             map_future(&pending.future()),
-            Some(runtime.handle().clone()),
+            Some(Arc::clone(&runtime)),
             Some(Arc::clone(&queue)),
         );
         let doubler = Doubler { calls: AtomicUsize::new(0), output: Mutex::new(0) };
@@ -1778,14 +1764,10 @@ mod tests {
 
     #[test]
     fn get_cb_with_a_client_queues_on_its_callbacks_vector() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = client_runtime();
         let queue = Arc::new(CallbackQueue::new());
         let typed = KafkaFuture::completed_future(Ok(9i64));
-        let f = box_future(map_future(&typed), Some(runtime.handle().clone()), Some(queue.clone()));
+        let f = box_future(map_future(&typed), Some(Arc::clone(&runtime)), Some(queue.clone()));
 
         let seen: Mutex<Vec<i64>> = Mutex::new(Vec::new());
         let opaque = &seen as *const _ as *mut c_void;
@@ -1844,14 +1826,10 @@ mod tests {
             kafka_common_KafkaFuture_destroy(f);
         }
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = client_runtime();
         let queue = Arc::new(CallbackQueue::new());
         let typed = KafkaFuture::completed_future(Ok(9i64));
-        let f = box_future(map_future(&typed), Some(runtime.handle().clone()), Some(queue.clone()));
+        let f = box_future(map_future(&typed), Some(Arc::clone(&runtime)), Some(queue.clone()));
         let probe = Probe::default();
         fail_point::arm();
         // SAFETY: Test code: `f` is the fresh `box_future` handle, live until it is destroyed
@@ -1868,59 +1846,54 @@ mod tests {
         unsafe { kafka_common_KafkaFuture_destroy(f) };
     }
 
-    /// A `get_cb` task the client's runtime drops while it waits (its
-    /// `_destroy` shutting the runtime down) still queues its completion,
-    /// once, with the destroyed-client error; one whose future had resolved
-    /// gets the value; after the queue is closed a `get_cb` runs inline.
+    /// A `get_cb` still waiting when the client's queue is released (its
+    /// `_destroy`) is dropped, its callback never fired, and its task ends;
+    /// after the release a `get_cb` runs inline with what the future holds,
+    /// and a blocking `get` still answers once the future completes, the
+    /// runtime kept running by the future.
     #[test]
-    fn a_dropped_get_cb_task_still_delivers_once() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
+    fn a_get_cb_waiting_at_the_release_is_dropped_and_a_later_one_runs_inline() {
+        let runtime = client_runtime();
+        let weak = Arc::downgrade(&runtime);
         let queue = Arc::new(CallbackQueue::new());
         let pending = KafkaFutureImpl::<i64>::new();
-        let f = box_future(
-            map_future(&pending.future()),
-            Some(runtime.handle().clone()),
-            Some(queue.clone()),
-        );
+        let f = box_future(map_future(&pending.future()), Some(runtime), Some(queue.clone()));
         let seen: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
         let opaque = &seen as *const _ as *mut c_void;
         // SAFETY: Test code: `f` is the fresh `box_future` handle of an `i64` future, live for
         // every call below and destroyed once at the end; `opaque` is `seen`, the
         // `Mutex<Vec<Seen>>` `record` expects, alive until every delivery has run. The value
-        // read through `seen[2]` is the `i64` `f` caches, read before `f` is destroyed.
+        // read through `seen[1]` is the `i64` `f` caches, read before `f` is destroyed.
         unsafe {
             kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(record), opaque);
             std::thread::sleep(Duration::from_millis(20));
             assert_eq!(queue.execute(), 0, "still waiting");
 
-            runtime.shutdown_timeout(Duration::from_secs(5));
-            assert!(seen.lock().unwrap().is_empty(), "queued, not fired");
-            queue.close();
-            assert_eq!(queue.execute(), 1);
-            {
-                let seen = seen.lock().unwrap();
-                assert_eq!(seen.len(), 1);
-                assert!(seen[0].value.is_null());
-                assert_eq!(seen[0].error.as_deref(), Some(CLIENT_DESTROYED));
-            }
+            queue.release();
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(seen.lock().unwrap().is_empty(), "dropped, not fired");
 
-            // After the close: inline, with the value once the future resolved.
+            // After the release: inline, with what the future holds.
             kafka_common_KafkaFuture_get_cb(f, std::ptr::null(), Some(record), opaque);
-            assert_eq!(seen.lock().unwrap()[1].error.as_deref(), Some(CLIENT_DESTROYED));
+            assert_eq!(seen.lock().unwrap()[0].error.as_deref(), Some(CLIENT_DESTROYED));
             assert!(pending.complete(5));
             kafka_common_KafkaFuture_get_with_timeout_cb(f, 100, std::ptr::null(), Some(record), opaque);
             {
                 let seen = seen.lock().unwrap();
-                assert_eq!(seen.len(), 3, "each call fired once, inline");
-                assert!(seen[2].error.is_none());
-                assert_eq!(*(seen[2].value as *const i64), 5);
+                assert_eq!(seen.len(), 2, "each call fired once, inline");
+                assert!(seen[1].error.is_none());
+                assert_eq!(*(seen[1].value as *const i64), 5);
             }
-            assert_eq!(queue.execute(), 0);
+            let mut err = std::ptr::null_mut();
+            assert_eq!(*(kafka_common_KafkaFuture_get(f, std::ptr::null(), &mut err) as *const i64), 5);
+            assert!(err.is_null());
+            assert!(weak.upgrade().is_some(), "the future keeps the runtime");
             kafka_common_KafkaFuture_destroy(f);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while weak.upgrade().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the runtime stops with its last future");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -2108,14 +2081,10 @@ mod tests {
 
     #[test]
     fn then_apply_inherits_the_source_client() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = client_runtime();
         let queue = Arc::new(CallbackQueue::new());
         let typed = KafkaFuture::completed_future(Ok(4i64));
-        let source = box_future(map_future(&typed), Some(runtime.handle().clone()), Some(queue.clone()));
+        let source = box_future(map_future(&typed), Some(Arc::clone(&runtime)), Some(queue.clone()));
         let doubler = Doubler { calls: AtomicUsize::new(0), output: Mutex::new(0) };
         let function = kafka_common_KafkaFuture_BaseFunction_new(&doubler as *const _ as *mut c_void, Some(double));
         // SAFETY: Test code: `source` is a fresh future handle and `function` a fresh function
@@ -2156,7 +2125,7 @@ mod tests {
             let pending = KafkaFutureImpl::<i64>::new();
             let source = box_future(
                 map_future(&pending.future()),
-                Some(runtime.handle().clone()),
+                Some(Arc::clone(&runtime)),
                 Some(Arc::clone(&queue)),
             );
             let doubler = Doubler { calls: AtomicUsize::new(0), output: Mutex::new(0) };
@@ -2208,7 +2177,7 @@ mod tests {
         let pending = KafkaFutureImpl::<i64>::new();
         let source = box_future(
             map_future(&pending.future()),
-            Some(runtime.handle().clone()),
+            Some(Arc::clone(&runtime)),
             Some(Arc::clone(&queue)),
         );
         let doubler = Doubler { calls: AtomicUsize::new(0), output: Mutex::new(0) };
@@ -2274,7 +2243,7 @@ mod tests {
         let pending = KafkaFutureImpl::<i64>::new();
         let source = box_future(
             map_future(&pending.future()),
-            Some(runtime.handle().clone()),
+            Some(Arc::clone(&runtime)),
             Some(Arc::clone(&queue)),
         );
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -2325,9 +2294,9 @@ mod tests {
             INTERRUPTED, kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
         };
         use crate::ffi::error_predicates::kafka_common_Error_is_interrupt_error;
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = client_runtime();
         let pending: KafkaFutureImpl<i64> = KafkaFutureImpl::new();
-        let f = box_future(map_future(&pending.future()), Some(runtime.handle().clone()), None);
+        let f = box_future(map_future(&pending.future()), Some(Arc::clone(&runtime)), None);
         let token = kafka_CancellationToken_new();
         let token_ptr = crate::ffi::callback_queue::SendPtr(token as *mut c_void);
         let canceller = std::thread::spawn(move || {

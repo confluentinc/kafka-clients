@@ -265,7 +265,7 @@ public sealed class PublicAdminElectionsReassignmentsTests
         AsyncKafkaFutureImpl<IReadOnlyDictionary<TopicPartition, Exception?>> partitions =
             new AsyncKafkaFutureImpl<IReadOnlyDictionary<TopicPartition, Exception?>>();
         partitions.Complete(outcomes);
-        return AsyncElectLeadersResult.OfClient((partitions, new SafeAdminResultHandle(IntPtr.Zero, NoDestroy)));
+        return AsyncElectLeadersResult.OfClient((partitions, new SafeAdminResultHandle(IntPtr.Zero, NoDestroy, client: null)));
     }
 
     private static void NoDestroy(IntPtr result, ref IntPtr outErr)

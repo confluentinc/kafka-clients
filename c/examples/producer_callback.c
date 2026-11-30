@@ -164,6 +164,8 @@ int main(void) {
         error = produce_records(view, callbacks);
         kafka_common_Error_t *close_error = NULL;
         kafka_producer_Producer_close(view, NULL, &close_error);
+        /* _destroy runs no callback: run those the close left queued first. */
+        kafka_producer_Producer__execute_callbacks(view);
         kafka_producer_KafkaProducer_destroy(producer);
         /* The first failure is the one reported: the send, then a delivery,
          * then the close. */

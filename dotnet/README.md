@@ -315,6 +315,20 @@ foreach (var record in consumer.Poll(TimeSpan.FromSeconds(1)))
   `partitions` take an `IReadOnlyList<T>`: pass a list or an array, as Java takes a `List`. Rebuild an application
   built against an earlier release.
 
+## Disposing a client
+
+`Dispose()` / `DisposeAsync()` (or `Close`) closes a client: it waits for the records it sends,
+runs every callback it still owes, stops its threads and disposes its serializers or deserializers.
+The native client is destroyed later, by the garbage collector, once nothing refers to the client,
+as Java leaves a closed client to its own collector. A client never disposed is collected and
+destroyed the same way, without blocking the finalizer thread. Until then, a record whose callback
+or future is still owed keeps its producer alive, and an admin future not yet done keeps its admin
+client alive, so a producer dropped without `Dispose()` still delivers what it accepted, as Java's
+does. A consumer's callbacks and records keep nothing alive. At process exit .NET runs no
+finalizer (.NET Framework may, and the destroy never blocks): a client still alive then is not
+destroyed, and the records it buffered are lost, as with Java's daemon I/O thread when the JVM
+exits without `close()`.
+
 ## Examples
 
 Runnable producer, consumer and admin examples, blocking and async, are in

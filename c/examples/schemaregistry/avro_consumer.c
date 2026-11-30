@@ -223,6 +223,9 @@ int main(void) {
                 kafka_common_Error_destroy(close_error);
             }
         }
+        /* _destroy runs no callback: run those the close left queued first. */
+        kafka_consumer_Consumer__execute_callbacks(
+            kafka_consumer_KafkaConsumer__as_Consumer(kafka_consumer));
         kafka_consumer_KafkaConsumer_destroy(kafka_consumer);
     }
     /* After the consumer, which used them. */

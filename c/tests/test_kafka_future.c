@@ -26,6 +26,7 @@
 
 #ifdef __linux__
 #include <dirent.h>
+#include <time.h>
 #include <stdio.h>
 #endif
 
@@ -397,6 +398,12 @@ static void test_a_future_without_a_client_starts_no_thread(void) {
 
 #ifdef __linux__
     TEST_ASSERT_FALSE(has_thread_named("kafka-ffi-futur"));
+    /* The runtime of a client an earlier test destroyed stops by itself, its
+     * threads ending shortly after the destroy returned: wait for them. */
+    for (int i = 0; i < 500 && thread_count() > initial_threads; i++) {
+        struct timespec tick = {0, 10000000};
+        nanosleep(&tick, NULL);
+    }
     TEST_ASSERT_EQUAL_INT(initial_threads, thread_count());
 #endif
     kafka_common_KafkaFuture_destroy(all);

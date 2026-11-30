@@ -37,6 +37,9 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_admin_Admin__execute_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int AdminExecuteCallbacks(SafeAdminClientHandle self, ref IntPtr outErr);
 
+    [DllImport(DllName, EntryPoint = "kafka_admin_Admin__pending_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int AdminPendingCallbacks(SafeAdminClientHandle self, ref IntPtr outErr);
+
     [DllImport(DllName, EntryPoint = "kafka_admin_Admin__set_callbacks_notify_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void AdminSetCallbacksNotify(
         SafeAdminClientHandle self, CompletionThread.NotifyCallback notify, IntPtr opaque, ref IntPtr outErr);

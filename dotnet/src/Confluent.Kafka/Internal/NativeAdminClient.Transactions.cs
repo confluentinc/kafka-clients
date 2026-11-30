@@ -219,7 +219,7 @@ internal sealed partial class NativeAdminClient
                 futures.Add(
                     keys[i],
                     NativeFutureSource<DescribeProducersResult.PartitionProducerState>.Start(
-                        SafeKafkaFutureHandle.Owned(future), s_copyOutPartitionProducerState, _flavour));
+                        SafeKafkaFutureHandle.Owned(future), s_copyOutPartitionProducerState, _flavour, _handle));
             }
 
             return futures;
@@ -299,7 +299,7 @@ internal sealed partial class NativeAdminClient
                 futures.Add(
                     transactionalId,
                     NativeFutureSource<TransactionDescription?>.Start(
-                        SafeKafkaFutureHandle.Owned(future), s_copyOutTransactionDescription, _flavour));
+                        SafeKafkaFutureHandle.Owned(future), s_copyOutTransactionDescription, _flavour, _handle));
             }
 
             return futures;
@@ -502,11 +502,11 @@ internal sealed partial class NativeAdminClient
                 {
                     IntPtr producerId = CallAccessor(result, s_fenceProducersProducerId, pinned.Pointer);
                     IKafkaFutureImpl<long> producerIdFuture = NativeFutureSource<long>.Start(
-                        SafeKafkaFutureHandle.Owned(producerId), s_copyOutProducerId, _flavour);
+                        SafeKafkaFutureHandle.Owned(producerId), s_copyOutProducerId, _flavour, _handle);
 
                     IntPtr epoch = CallAccessor(result, s_fenceProducersEpochId, pinned.Pointer);
                     IKafkaFutureImpl<short> epochFuture = NativeFutureSource<short>.Start(
-                        SafeKafkaFutureHandle.Owned(epoch), s_copyOutEpoch, _flavour);
+                        SafeKafkaFutureHandle.Owned(epoch), s_copyOutEpoch, _flavour, _handle);
 
                     futures.Add(transactionalId, CombineProducerIdAndEpoch(producerIdFuture, epochFuture, _flavour));
                 }
@@ -692,7 +692,7 @@ internal sealed partial class NativeAdminClient
         {
             IntPtr outer = CallAccessor(result, s_listTransactionsByBrokerId);
             NativeFutureSource<IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>>> source =
-                BrokerListings.Create(SafeKafkaFutureHandle.Owned(outer), _flavour);
+                BrokerListings.Create(SafeKafkaFutureHandle.Owned(outer), _flavour, _handle);
             source.Issue();
             return source.Future;
         }
@@ -712,21 +712,25 @@ internal sealed partial class NativeAdminClient
         private readonly object _lock = new object();
         private readonly SafeKafkaFutureHandle _outer;
         private readonly AdminFlavour _flavour;
+
+        // The admin client's handle, which each per-broker future holds until its get_cb delivered.
+        private readonly object? _client;
         private Dictionary<int, NativeFutureSource<IReadOnlyCollection<TransactionListing>>>? _sources;
         private IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>>? _futures;
 
-        private BrokerListings(SafeKafkaFutureHandle outer, AdminFlavour flavour)
+        private BrokerListings(SafeKafkaFutureHandle outer, AdminFlavour flavour, object? client)
         {
             _outer = outer;
             _flavour = flavour;
+            _client = client;
         }
 
         internal static NativeFutureSource<IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>>>
-            Create(SafeKafkaFutureHandle outer, AdminFlavour flavour)
+            Create(SafeKafkaFutureHandle outer, AdminFlavour flavour, object? client)
         {
-            BrokerListings listings = new BrokerListings(outer, flavour);
+            BrokerListings listings = new BrokerListings(outer, flavour, client);
             return NativeFutureSource<IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>>>
-                .Create(outer, listings.Build, flavour, listings.Issue);
+                .Create(outer, listings.Build, flavour, client, listings.Issue);
         }
 
         private IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>> Build(IntPtr map)
@@ -756,7 +760,7 @@ internal sealed partial class NativeAdminClient
                         handles.Add(handle);
                         sources.Add(
                             Marshal.ReadInt32(key),
-                            NativeFutureSource<IReadOnlyCollection<TransactionListing>>.Create(handle, s_copyOutTransactionListings, _flavour));
+                            NativeFutureSource<IReadOnlyCollection<TransactionListing>>.Create(handle, s_copyOutTransactionListings, _flavour, _client));
                     }
                 }
                 catch

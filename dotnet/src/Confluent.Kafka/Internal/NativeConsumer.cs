@@ -102,20 +102,17 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     private readonly SerdeDisposal? _serdes;
 
-    // Set once the destroy has returned and never cleared: from then on a Close or Dispose from any thread returns at
-    // once, as Python's closed check does.
-    private volatile bool _destroyed;
-    private readonly List<IntPtr> _recordBytes = new List<IntPtr>();
+    // Set once the teardown has closed the consumer, run every callback it owed and stopped its pump, and never
+    // cleared: from then on a Close or Dispose from any thread returns at once, as Python's closed check does. The
+    // native consumer is destroyed later, by the garbage collector.
+    private volatile bool _tornDown;
+    // The mock's record bytes, with the polls holding a records handle and the batches left to the garbage collector,
+    // under its lock.
+    private readonly RecordBytes _recordBytes = new RecordBytes();
 
-    // The polls holding a records handle, each from inside its use until it has deserialized, and whether the teardown
-    // that destroyed the consumer while some held one handed them the deserializers: both under the _recordBytes lock.
-    private int _recordsHeld;
+    // Whether the teardown that closed the consumer while some poll held a records handle handed them the
+    // deserializers: under the _recordBytes lock.
     private bool _deserializersHandedOver;
-    private bool _recordBytesReleasable;
-
-    // The mock's batches left to the garbage collector, whose keys and values are in _recordBytes: under its lock.
-    private int _recordsRetained;
-    private Action? _releaseRetainedRecords;
 
     // Closing: a teardown that will close (a Dispose, or a close the core accepted). ClosePending: an explicit Close
     // begun while a call it does not wait for is in flight (its own thread's, or one made inside a callback), which
@@ -194,12 +191,12 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         _handle = handle;
         _groupIdDefined = groupIdDefined;
         _serdes = serdes;
-#pragma warning disable CKRDA0005 // Reports use the raw view: the destroy runs pending callbacks while this SafeHandle is being released.
+#pragma warning disable CKRDA0005 // Reports use the raw view: an async callback reports from a thread that does not own the SafeHandle.
         _reporter = new ConsumerCallbackReporter(handle.DangerousGetHandle(), PulseOwnerWaiters);
 #pragma warning restore CKRDA0005
         if (withPump)
         {
-            _pump = new CompletionThread(PumpThreadName, DrainOf(handle, _uses));
+            _pump = new CompletionThread(PumpThreadName, DrainOf(handle, _uses), OwedOf(handle, _uses));
         }
 
         handle.ReleaseAfterDestroy(AfterDestroy);
@@ -219,6 +216,10 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             return _handle;
         }
     }
+
+    // Whether the teardown has run: the consumer is closed and owes no callback, its native consumer left to the
+    // collector.
+    internal bool IsTornDown => _tornDown;
 
     internal ListenerRegistration? CurrentListenerRegistration => Volatile.Read(ref _listenerRegistration);
 
@@ -1898,6 +1899,37 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
     }
 
+    private void DrainBeforeDestroy()
+    {
+        try
+        {
+            while (true)
+            {
+                IntPtr outErr = IntPtr.Zero;
+                int ran = NativeMethods.ConsumerExecuteCallbacks(_handle, ref outErr);
+                KafkaException.ThrowIfFfiFailed(ref outErr);
+                if (ran > 0)
+                {
+                    continue;
+                }
+
+                int pending = NativeMethods.ConsumerPendingCallbacks(_handle, ref outErr);
+                KafkaException.ThrowIfFfiFailed(ref outErr);
+                if (pending == 0)
+                {
+                    break;
+                }
+
+                // A callback still on its way from a task.
+                Thread.Sleep(1);
+            }
+        }
+        catch (Exception)
+        {
+            // The teardown goes on; the callback's failure was its own call's to report.
+        }
+    }
+
     private void ExecuteCallbacks()
     {
         if (_pump is not null)
@@ -2061,7 +2093,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     private void CloseSync(IntPtr options)
     {
-        if (_destroyed)
+        if (_tornDown)
         {
             return;
         }
@@ -2085,7 +2117,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
 
         _closeGate.Wait();
-        bool destroyedBefore = _destroyed;
+        bool tornDownBefore = _tornDown;
         try
         {
             if (!TryBeginExplicitClose(CurrentThreadNumber()))
@@ -2115,7 +2147,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
         finally
         {
-            ReleaseTheGateThenDisposeTheDeserializers(destroyedBefore);
+            ReleaseTheGateThenDisposeTheDeserializers(tornDownBefore);
         }
     }
 
@@ -2384,7 +2416,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         IntPtr block = Marshal.AllocHGlobal(header + Math.Max(data.Length, 1));
         lock (_recordBytes)
         {
-            _recordBytes.Add(block);
+            _recordBytes.Blocks.Add(block);
         }
 
         IntPtr bytes = block + header;
@@ -2393,10 +2425,31 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return block;
     }
 
+    // Runs on the thread that destroyed the collected consumer, the finalizer thread or the helper thread of a refused
+    // destroy: it waits for nothing. A pump still waiting, of a consumer never closed, is told to end.
     private void AfterDestroy()
     {
-        _destroyed = true;
         _reporter.MarkDestroyed();
+        ReleaseTheCallbacks();
+        _pump?.Stop();
+        _pump?.ReleaseNotifyOpaque();
+        lock (_recordBytes)
+        {
+            _recordBytes.Releasable = true;
+            if (_recordBytes.Held == 0 && _recordBytes.Retained == 0)
+            {
+                _recordBytes.Free();
+            }
+        }
+    }
+
+    // Releases what the core calls back through: the routing handle, the listener's registrations and the commit
+    // callbacks parked after a refused commit. The teardown does it once the consumer is closed and owes no callback,
+    // after which nothing reaches the native consumer any more (the calls are refused as closed, and a handle the user
+    // still holds refuses its blocking operations as after the destroy), so the core calls none of them again; the
+    // destroy does it for a consumer never closed.
+    private void ReleaseTheCallbacks()
+    {
         lock (_callbackHandleGate)
         {
             _callbackHandle?.Dispose();
@@ -2424,51 +2477,41 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             _parkedCommitCallbacks.Clear();
             _parkedCommitCallbacksReleased = true;
         }
-
-        _pump?.ReleaseNotifyOpaque();
-        lock (_recordBytes)
-        {
-            _recordBytesReleasable = true;
-            if (_recordsHeld == 0 && _recordsRetained == 0)
-            {
-                FreeRecordBytes();
-            }
-        }
     }
 
     // The deserializers are disposed after the close gate is released, as Python closes them outside its lifecycle
     // lock, so a deserializer's Dispose may wait for a thread parked on the gate, which then finds the consumer
-    // closed. Only the call whose teardown destroyed the consumer disposes them, on its own thread: that is decided
-    // before the release, after which a waiting close may destroy it. While a poll is still deserializing, that call
+    // closed. Only the call whose teardown closed the consumer disposes them, on its own thread: that is decided
+    // before the release, after which a waiting close may tear it down. While a poll is still deserializing, that call
     // hands them over instead and returns, and the last such poll disposes them once it has deserialized.
-    private void ReleaseTheGateThenDisposeTheDeserializers(bool destroyedBefore)
+    private void ReleaseTheGateThenDisposeTheDeserializers(bool tornDownBefore)
     {
-        bool destroyedByThisCall = !destroyedBefore && _destroyed;
+        bool tornDownByThisCall = !tornDownBefore && _tornDown;
         _closeGate.Release();
-        if (destroyedByThisCall && !HandTheDeserializersToThePolls())
+        if (tornDownByThisCall && !HandTheDeserializersToThePolls())
         {
             _serdes?.DisposeOnce();
         }
     }
 
     // The same for a close that runs asynchronously, which awaits an asynchronous deserializer's disposal.
-    private ValueTask ReleaseTheGateThenDisposeTheDeserializersAsync(bool destroyedBefore)
+    private ValueTask ReleaseTheGateThenDisposeTheDeserializersAsync(bool tornDownBefore)
     {
-        bool destroyedByThisCall = !destroyedBefore && _destroyed;
+        bool tornDownByThisCall = !tornDownBefore && _tornDown;
         _closeGate.Release();
-        return destroyedByThisCall && !HandTheDeserializersToThePolls() && _serdes is not null
+        return tornDownByThisCall && !HandTheDeserializersToThePolls() && _serdes is not null
             ? _serdes.DisposeOnceAsync()
             : default;
     }
 
-    // A poll takes its records inside its use, and the destroy runs only once the uses have ended while new ones are
-    // refused as closed, so after the destroy no poll takes records again and the count only falls: the teardown
+    // A poll takes its records inside its use, and the teardown runs only once the uses have ended while new ones are
+    // refused as closed, so after the teardown no poll takes records again and the count only falls: the teardown
     // and the last poll decide under one lock, and exactly one of them disposes.
     private bool HandTheDeserializersToThePolls()
     {
         lock (_recordBytes)
         {
-            _deserializersHandedOver = _recordsHeld != 0;
+            _deserializersHandedOver = _recordBytes.Held != 0;
             return _deserializersHandedOver;
         }
     }
@@ -2477,7 +2520,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     {
         lock (_recordBytes)
         {
-            _recordsHeld++;
+            _recordBytes.Held++;
         }
     }
 
@@ -2545,10 +2588,10 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         {
             lock (_recordBytes)
             {
-                _recordsRetained++;
+                _recordBytes.Retained++;
             }
 
-            released = _releaseRetainedRecords ??= ReleaseRetainedRecords;
+            released = _recordBytes.ReleaseRetained;
         }
 
         if (batch.HandedOut)
@@ -2576,12 +2619,12 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         bool disposeTheDeserializers = false;
         lock (_recordBytes)
         {
-            _recordsHeld--;
-            if (_recordsHeld == 0)
+            _recordBytes.Held--;
+            if (_recordBytes.Held == 0)
             {
-                if (_recordBytesReleasable && _recordsRetained == 0)
+                if (_recordBytes.Releasable && _recordBytes.Retained == 0)
                 {
-                    FreeRecordBytes();
+                    _recordBytes.Free();
                 }
 
                 disposeTheDeserializers = _deserializersHandedOver;
@@ -2592,27 +2635,6 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return disposeTheDeserializers;
     }
 
-    private void ReleaseRetainedRecords()
-    {
-        lock (_recordBytes)
-        {
-            _recordsRetained--;
-            if (_recordBytesReleasable && _recordsHeld == 0 && _recordsRetained == 0)
-            {
-                FreeRecordBytes();
-            }
-        }
-    }
-
-    private void FreeRecordBytes()
-    {
-        foreach (IntPtr block in _recordBytes)
-        {
-            Marshal.FreeHGlobal(block);
-        }
-
-        _recordBytes.Clear();
-    }
 
     internal void SetPollException(KafkaException? exception) =>
         CallMock((mock, _) =>
@@ -2992,7 +3014,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
-        if (_destroyed)
+        if (_tornDown)
         {
             return;
         }
@@ -3004,7 +3026,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
 
         _closeGate.Wait();
-        bool destroyedBefore = _destroyed;
+        bool tornDownBefore = _tornDown;
         try
         {
             if (!TryBeginClose())
@@ -3033,7 +3055,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
         finally
         {
-            ReleaseTheGateThenDisposeTheDeserializers(destroyedBefore);
+            ReleaseTheGateThenDisposeTheDeserializers(tornDownBefore);
         }
     }
 
@@ -3096,9 +3118,19 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             _uses.WaitForNone();
             _pump.Dispose();
         }
+        else
+        {
+            // The consumer's _destroy runs no callback: every one it still owes runs here, first, once no call is in
+            // flight.
+            _uses.WaitForNone();
+            DrainBeforeDestroy();
+        }
 
-        _uses.WaitForNoneThenMarkDestroyed();
-        _handle.CloseExplicitly();
+        _uses.WaitForNone();
+        // No report is owed any more: every callback ran.
+        _reporter.MarkDestroyed();
+        _tornDown = true;
+        ReleaseTheCallbacks();
         _onTornDown?.Invoke();
     }
 
@@ -3783,5 +3815,56 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         Beginning,
         End,
         Duration,
+    }
+
+    /// <summary>
+    /// The mock's record bytes: each key and value copied into an unmanaged block, freed once the consumer is
+    /// destroyed, no poll holds a records handle and every batch left to the garbage collector is released. A batch's
+    /// release refers to this alone, not to the consumer, so the records a user still holds keep the consumer from
+    /// nothing, the collector's destroy included.
+    /// </summary>
+    private sealed class RecordBytes
+    {
+        internal RecordBytes()
+        {
+            ReleaseRetained = OnRetainedReleased;
+        }
+
+        internal List<IntPtr> Blocks { get; } = new List<IntPtr>();
+
+        // The polls holding a records handle, each from inside its use until it has deserialized.
+        internal int Held { get; set; }
+
+        // The batches left to the garbage collector whose keys and values are in Blocks.
+        internal int Retained { get; set; }
+
+        // Set once the consumer is destroyed.
+        internal bool Releasable { get; set; }
+
+        // What a retained batch runs at its release.
+        internal Action ReleaseRetained { get; }
+
+        // Under the lock.
+        internal void Free()
+        {
+            foreach (IntPtr block in Blocks)
+            {
+                Marshal.FreeHGlobal(block);
+            }
+
+            Blocks.Clear();
+        }
+
+        private void OnRetainedReleased()
+        {
+            lock (this)
+            {
+                Retained--;
+                if (Releasable && Held == 0 && Retained == 0)
+                {
+                    Free();
+                }
+            }
+        }
     }
 }

@@ -65,15 +65,16 @@ header = """
  * leaves its result for a retry of the same call). A blocking call running
  * the queued callbacks on its thread starts none after the cancel and
  * returns once the running one returned. Those
- * callbacks still fire exactly once, later: keep calling
+ * callbacks still fire once, later, unless the client is destroyed
+ * first: keep calling
  * kafka_producer_Producer__execute_callbacks to receive them, keep each
  * callback's self_ alive until it fired, and report each through
  * kafka_producer_Producer__set_callback_result as usual. A second, ordinary
  * close joins the I/O task. A MockProducer has no interrupt point there.
  * kafka_admin_Admin_close and kafka_admin_Admin_close_with_timeout stop
  * waiting and return, as Java's admin close does, while the close finishes
- * in the background (kafka_admin_Admin_destroy waits for it); their _cb
- * twins queue cb(opaque), which carries no error, at once.
+ * in the background; their _cb twins queue cb(opaque), which carries no
+ * error, at once.
  * Passing a token that is already cancelled is a mistake, reported as a
  * kafka_common_Error_LOCAL_ILLEGAL_STATE error like a caught panic; the two
  * admin closes, which cannot report it, abort the process, and their _cb
@@ -98,9 +99,45 @@ header = """
  * not block nor call into a client. A method that received the token learns
  * of the cancel through one, and reports from where it runs.
  *
+ * A client's _destroy (a KafkaProducer's, a KafkaConsumer's, an admin
+ * client's, a mock's) never blocks and never runs a callback: it releases
+ * the handle and drops the callbacks and _cb completions still queued,
+ * which never fire. It never waits, and it is a violated precondition,
+ * which aborts the process, in two cases. One is destroying a client while
+ * one of the caller's functions runs on one of the client's threads (its
+ * notify hook, a C partitioner, serializer or deserializer). The other is
+ * destroying it on a thread that is inside the client: from inside a
+ * callback the client runs (one that a blocking call such as flush, close,
+ * a transaction call, poll, a commit or unsubscribe runs on the calling
+ * thread, one run by __execute_callbacks, one run by a blocking
+ * kafka_common_KafkaFuture_get of one of its futures, a listener run by a
+ * MockConsumer's rebalance or lose_partitions), from inside its notify hook
+ * or one of its C serializers, deserializers or partitioners, or from inside
+ * any other call on its handle. Java never collects a client while one of
+ * its calls or callbacks runs, and the call around the destroy would go on
+ * with the freed handle. Destroying another client from there is allowed,
+ * and so is destroying this one once the call or the drain returned.
+ * Once _destroy returned, none of the caller's functions runs on a client
+ * thread and none starts. A program whose client has C
+ * implementations of those interfaces or a notify hook closes it and calls
+ * its __execute_callbacks until its __pending_callbacks reads 0 before
+ * destroying it, since a hook call announcing a completion may still run
+ * after the close returned. Any use
+ * of the handle afterwards, a late __set_callback_result included, is the
+ * caller's error and cannot be detected. The client's event loop then finishes by
+ * itself, as Java's I/O thread outlives a collected client: a producer sends
+ * the records it holds and aborts an open transaction, a consumer leaves its
+ * group, an admin client's pending calls complete or time out; a serializer,
+ * deserializer or partitioner is not called after _destroy. A
+ * kafka_common_KafkaFuture_t of the client stays valid and keeps that work
+ * running, so its blocking get still answers. A caller that wants its
+ * callbacks closes the client and calls its __execute_callbacks until its
+ * __pending_callbacks reads 0, then destroys it: each callback fires at most
+ * once, and exactly once that way.
+ *
  * A `_cb` function reports a caught panic the way it reports every other
- * outcome, exactly once, whether the panic happens on the calling thread or
- * later on the task running the operation: its completion carries the error
+ * outcome, once (unless the client is destroyed first), whether the panic
+ * happens on the calling thread or later on the task running the operation: its completion carries the error
  * (and a NULL pointer, or -1 for an int64_t, as its value) and the caller's
  * opaque, queued on the client's callback queue for the client's
  * __execute_callbacks to run like any other completion. A handle with no
@@ -124,8 +161,7 @@ header = """
  * A panic that is a bug may leave the handle it happened on in an
  * inconsistent state: destroy that handle and create a new one. Later calls on
  * it can keep failing, because a poisoned lock is never cleared; its `_destroy`
- * still frees it and runs its pending callbacks, each exactly once. A NULL
- * argument is reported before anything is touched.
+ * still frees it. A NULL argument is reported before anything is touched.
  */"""
 include_guard = "CONFLUENT_KAFKA_H"
 no_includes = true

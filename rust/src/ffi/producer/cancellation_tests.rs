@@ -22,8 +22,8 @@
 //! (see `ffi::cancellation_token`).
 
 use std::ffi::{CString, c_void};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -72,7 +72,7 @@ const CANCEL_AFTER: Duration = Duration::from_millis(50);
 /// # Safety
 ///
 /// `error` must be null or an owned error handle.
-unsafe fn outcome(error: *mut kafka_common_Error_t) -> Option<(i8, i8, String)> {
+pub(super) unsafe fn outcome(error: *mut kafka_common_Error_t) -> Option<(i8, i8, String)> {
     if error.is_null() {
         return None;
     }
@@ -688,7 +688,7 @@ unsafe fn unreachable_kafka_producer() -> *mut crate::ffi::producer::kafka_produ
 
 /// Waits until a delivery callback of `view` was queued and awaits its
 /// report: its record completed.
-fn await_queued_report(view: *const kafka_producer_Producer_t) {
+pub(super) fn await_queued_report(view: *const kafka_producer_Producer_t) {
     // SAFETY: Test code: `view` is a live view for the call.
     let results = &unsafe { client_ref(view, "view") }.results;
     let started = Instant::now();
@@ -1015,16 +1015,18 @@ struct Counted {
     fired: AtomicI32,
 }
 
-/// A `KafkaProducer` closed from a delivery callback, then destroyed, invokes
-/// the delivery callback of every record its sender still held, exactly once:
-/// the close does not join the force-closed sender, as Java's `close` does not
-/// with `invokedFromCallback`, and `destroy` joins it before it stops the
-/// runtime, as Java's I/O thread, never killed, always aborts its batches. The
-/// sender is held in a wait the force close does not end (`shutdown_hold`),
-/// as when it waits in `await_ready` or a retry backoff. Both closes are
+/// A `KafkaProducer` closed from a delivery callback, then closed again and
+/// pumped before it is destroyed, invokes the delivery callback of every
+/// record its sender still held, exactly once: the close from the callback
+/// does not join the force-closed sender, as Java's `close` does not with
+/// `invokedFromCallback`, and the later ordinary close joins it, running the
+/// callbacks it fires meanwhile, as Java's I/O thread, never killed, always
+/// aborts its batches. `_destroy` then fires none again. The sender is held in
+/// a wait the force close does not end (`shutdown_hold`), as when it waits in
+/// `await_ready` or a retry backoff. Both closes from the callback are
 /// covered: the blocking one and the bindings' `close_with_timeout_cb(0)`.
 #[test]
-fn a_kafka_producer_closed_from_a_callback_then_destroyed_invokes_every_callback() {
+fn a_kafka_producer_closed_from_a_callback_then_closed_and_pumped_invokes_every_callback() {
     use crate::ffi::producer::kafka_producer::{
         kafka_producer_KafkaProducer__as_Producer, kafka_producer_KafkaProducer_destroy,
     };
@@ -1080,12 +1082,17 @@ fn a_kafka_producer_closed_from_a_callback_then_destroyed_invokes_every_callback
             assert_eq!(counted.fired.load(Ordering::SeqCst), 0, "the close did not join ({with_cb})");
             kafka_producer_ProducerRecord_destroy(too_large);
             kafka_producer_ProducerRecord_destroy(record);
-            kafka_producer_KafkaProducer_destroy(producer);
+            let mut err = std::ptr::null_mut();
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
+            assert_eq!(outcome(err), None, "the second close joins the sender ({with_cb})");
+            kafka_producer_Producer__execute_callbacks(view);
             assert_eq!(
                 counted.fired.load(Ordering::SeqCst),
                 RECORDS,
                 "every callback, once ({with_cb})"
             );
+            kafka_producer_KafkaProducer_destroy(producer);
+            assert_eq!(counted.fired.load(Ordering::SeqCst), RECORDS, "none again ({with_cb})");
         }
     }
     drop(broker);
@@ -1439,13 +1446,12 @@ fn a_cancelled_kafka_producer_close_does_not_wait_for_the_held_sender() {
     drop(broker);
 }
 
-/// `_destroy` after a cancelled `close` joins the held sender, which the
-/// close left running, and fires every delivery callback exactly once.
-///
-/// Kept apart from the `__execute_callbacks` cases above: it pins the current
-/// `_destroy`, which waits for the I/O task.
+/// `_destroy` after a cancelled `close`, whose force-closed sender is still
+/// held, returns at once and fires no delivery callback: the callbacks are
+/// dropped, and the runtime stops once the sender let go.
 #[test]
-fn destroy_after_a_cancelled_kafka_producer_close_fires_every_callback() {
+fn destroy_after_a_cancelled_kafka_producer_close_returns_at_once_and_fires_nothing() {
+    use crate::ffi::common::release_probe::wait_stopped;
     use crate::ffi::producer::kafka_producer::{
         kafka_producer_KafkaProducer__as_Producer, kafka_producer_KafkaProducer_destroy,
     };
@@ -1457,13 +1463,59 @@ fn destroy_after_a_cancelled_kafka_producer_close_fires_every_callback() {
     let counted = Counted { view: AtomicPtr::default(), fired: AtomicI32::new(0) };
     let seen = Mutex::new(Vec::new());
     // SAFETY: Test code: every handle is live until destroyed below; `value`, `counted` and `seen`
-    // outlive the producer.
+    // outlive the client's runtime.
     unsafe {
         let producer = held_sender_producer(&broker, &topic, &value, &counted);
         let view = kafka_producer_KafkaProducer__as_Producer(producer);
+        let stopped = Arc::downgrade(&client_ref(view, "view").runtime);
+        close_cancelled(view, true, &seen, &counted);
+        let start = Instant::now();
+        kafka_producer_KafkaProducer_destroy(producer);
+        assert!(start.elapsed() < Duration::from_secs(1), "destroy took {:?}", start.elapsed());
+        wait_stopped(stopped);
+        assert_eq!(counted.fired.load(Ordering::SeqCst), 0, "no callback fires after the destroy");
+    }
+    drop(broker);
+}
+
+/// After a cancelled `close`, whose force-closed sender is still held, a
+/// record's future carries the record's own outcome once the producer is
+/// destroyed: what the destroy leaves running joins the sender, which aborts
+/// the record ("Producer is closed forcefully."), before it reports the client
+/// stopped, so a blocking `get` made right after the destroy does not answer
+/// that the client was destroyed.
+#[test]
+fn a_get_after_destroying_a_producer_whose_cancelled_close_left_its_sender_answers_the_record_outcome() {
+    use crate::ffi::producer::kafka_producer::{
+        kafka_producer_KafkaProducer__as_Producer, kafka_producer_KafkaProducer_destroy,
+    };
+    use crate::test_fake_broker::FakeBroker;
+    let broker_runtime = tokio::runtime::Runtime::new().unwrap();
+    let broker = broker_runtime.block_on(FakeBroker::start("fake-cluster", "t"));
+    let topic = CString::new("t").unwrap();
+    let value = kafka_Bytes_t::from_slice(b"v");
+    let counted = Counted { view: AtomicPtr::default(), fired: AtomicI32::new(0) };
+    let seen = Mutex::new(Vec::new());
+    // SAFETY: Test code: every handle is live until destroyed below; `value`, `counted` and `seen`
+    // outlive the client's runtime, and `err` slots point at null.
+    unsafe {
+        let producer = held_sender_producer(&broker, &topic, &value, &counted);
+        let view = kafka_producer_KafkaProducer__as_Producer(producer);
+        let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), (&raw const value).cast());
+        let mut err = std::ptr::null_mut();
+        let future = kafka_producer_Producer_send(view, record, std::ptr::null(), &raw mut err);
+        assert_eq!(outcome(err), None);
         close_cancelled(view, true, &seen, &counted);
         kafka_producer_KafkaProducer_destroy(producer);
-        assert_eq!(counted.fired.load(Ordering::SeqCst), HELD_RECORDS, "every callback, once");
+        let mut err = std::ptr::null_mut();
+        let got = crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, std::ptr::null(), &raw mut err);
+        assert!(got.is_null());
+        assert_eq!(
+            outcome(err).map(|(_, _, message)| message).as_deref(),
+            Some("Producer is closed forcefully.")
+        );
+        kafka_common_KafkaFuture_destroy(future);
+        kafka_producer_ProducerRecord_destroy(record);
     }
     drop(broker);
 }
@@ -2122,7 +2174,7 @@ fn a_kafka_producer_close_cancelled_before_its_report_wait_returns_the_interrupt
 /// # Safety
 ///
 /// Test code: the caller destroys the returned handle.
-unsafe fn transactional_producer(
+pub(super) unsafe fn transactional_producer(
     broker: &crate::test_fake_broker::FakeBroker,
 ) -> *mut crate::ffi::producer::kafka_producer::kafka_producer_KafkaProducer_t {
     use crate::ffi::producer::kafka_producer::kafka_producer_KafkaProducer__as_Producer;

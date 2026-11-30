@@ -257,6 +257,8 @@ int main(void) {
             pthread_kill(watcher_thread, SIGINT);
             pthread_join(watcher_thread, NULL);
         }
+        /* _destroy runs no callback: run those the close left queued first. */
+        kafka_consumer_Consumer__execute_callbacks(consumer);
         kafka_consumer_KafkaConsumer_destroy(kafka_consumer);
         kafka_consumer_ConsumerRebalanceListener_destroy(listener);
         kafka_consumer_ConsumerHandle_destroy(handle);

@@ -781,7 +781,7 @@ internal sealed partial class NativeConsumer
 
     public ValueTask DisposeAsync()
     {
-        if (_destroyed)
+        if (_tornDown)
         {
             return default;
         }
@@ -822,18 +822,51 @@ internal sealed partial class NativeConsumer
         return consumer;
     }
 
-    // The drain holds the handle weakly so that a consumer never closed can still reach its finalizer and be leaked
-    // with a warning. It is a use of the handle that a close does not refuse, since the close's own completion needs
-    // it; only the destroy does.
+    // The drain holds the handle weakly so that a consumer nothing refers to is collected, and destroyed. It is a use
+    // of the handle that a close does not refuse, since the close's own completion needs it.
+    // What the client still owes before its teardown ends, for the completion thread's last drain: the callbacks the
+    // core counts (queued, running, or still to be queued by an operation in progress) and the calls into the client
+    // still in flight, which may queue one. Nothing once the handle is collected.
+    private static Func<int> OwedOf(SafeConsumerHandle handle, HandleUses uses)
+    {
+        WeakReference<SafeConsumerHandle> weak = new WeakReference<SafeConsumerHandle>(handle);
+        return () =>
+        {
+            if (!weak.TryGetTarget(out SafeConsumerHandle? target))
+            {
+                return 0;
+            }
+
+            uses.Enter();
+
+            try
+            {
+                IntPtr outErr = IntPtr.Zero;
+                int pending = NativeMethods.ConsumerPendingCallbacks(target, ref outErr);
+                KafkaException.ThrowIfFfiFailed(ref outErr);
+                return pending + uses.Count - 1;
+            }
+            finally
+            {
+                if (uses.Exit())
+                {
+                    uses.Wake();
+                }
+            }
+        };
+    }
+
     private static Func<int> DrainOf(SafeConsumerHandle handle, HandleUses uses)
     {
         WeakReference<SafeConsumerHandle> weak = new WeakReference<SafeConsumerHandle>(handle);
         return () =>
         {
-            if (!weak.TryGetTarget(out SafeConsumerHandle? target) || !uses.TryEnterUnlessDestroyed())
+            if (!weak.TryGetTarget(out SafeConsumerHandle? target))
             {
                 return 0;
             }
+
+            uses.Enter();
 
             try
             {
@@ -1113,7 +1146,7 @@ internal sealed partial class NativeConsumer
             return new ValueTask(Task.FromCanceled(cancellationToken));
         }
 
-        if (_destroyed)
+        if (_tornDown)
         {
             return default;
         }
@@ -1626,7 +1659,7 @@ internal sealed partial class NativeConsumer
         try
         {
             await _closeGate.WaitAsync().ConfigureAwait(false);
-            bool destroyedBefore = _destroyed;
+            bool tornDownBefore = _tornDown;
             try
             {
                 if (!TryBeginExplicitClose(thread))
@@ -1660,7 +1693,7 @@ internal sealed partial class NativeConsumer
             }
             finally
             {
-                await ReleaseTheGateThenDisposeTheDeserializersAsync(destroyedBefore).ConfigureAwait(false);
+                await ReleaseTheGateThenDisposeTheDeserializersAsync(tornDownBefore).ConfigureAwait(false);
             }
         }
         finally
@@ -1672,7 +1705,7 @@ internal sealed partial class NativeConsumer
     private async Task DisposeOnThePumpAsync()
     {
         await _closeGate.WaitAsync().ConfigureAwait(false);
-        bool destroyedBefore = _destroyed;
+        bool tornDownBefore = _tornDown;
         try
         {
             if (!TryBeginClose())
@@ -1711,7 +1744,7 @@ internal sealed partial class NativeConsumer
         }
         finally
         {
-            await ReleaseTheGateThenDisposeTheDeserializersAsync(destroyedBefore).ConfigureAwait(false);
+            await ReleaseTheGateThenDisposeTheDeserializersAsync(tornDownBefore).ConfigureAwait(false);
         }
     }
 

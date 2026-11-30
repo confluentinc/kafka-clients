@@ -443,14 +443,13 @@ pub(crate) trait DynTrySend<K, V>: DynProducer<K, V> {
         V: 'a;
 
     /// Whether this producer has a sender task that no close has stopped: a
-    /// `KafkaProducer` not closed yet. The C binding's `destroy` closes such a
-    /// producer before dropping it. The mock has no sender.
+    /// `KafkaProducer` not closed yet. What the C binding's `destroy` leaves
+    /// running closes such a producer before dropping it. The mock has no
+    /// sender.
     fn has_unclosed_sender(&self) -> bool;
 
-    /// The sender task a close left running, which nothing joined: see
-    /// [`KafkaProducer::take_unjoined_sender`]. The C binding's `destroy` joins it
-    /// before it stops the runtime. The mock has no sender.
-    fn take_unjoined_sender(&self) -> Option<tokio::task::JoinHandle<()>>;
+    /// See [`KafkaProducer::join_unjoined_sender`]; the mock has no sender.
+    fn join_unjoined_sender(&self) -> BoxFuture<'_, ()>;
 
     /// `commitTransaction` (`committed`) or `abortTransaction`, up to the
     /// completion of its EndTxn result: for a `KafkaProducer`
@@ -497,8 +496,8 @@ where
         self.is_running()
     }
 
-    fn take_unjoined_sender(&self) -> Option<tokio::task::JoinHandle<()>> {
-        KafkaProducer::take_unjoined_sender(self)
+    fn join_unjoined_sender(&self) -> BoxFuture<'_, ()> {
+        Box::pin(KafkaProducer::join_unjoined_sender(self))
     }
 
     fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {
@@ -539,8 +538,8 @@ where
         false
     }
 
-    fn take_unjoined_sender(&self) -> Option<tokio::task::JoinHandle<()>> {
-        None
+    fn join_unjoined_sender(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
     }
 
     fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {

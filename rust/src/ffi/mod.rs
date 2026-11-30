@@ -97,8 +97,8 @@
 //!   since null and -1 can be valid answers. A `NULL` `out_err` leaves nothing
 //!   to carry the error, so the process aborts when there is one.
 //! - A `_cb` function reports it the way it reports every other outcome,
-//!   exactly once, whether the panic happens on the calling thread or later on
-//!   the task running the operation: its completion carries the error (and a
+//!   once (unless the client is destroyed first), whether the panic happens on
+//!   the calling thread or later on the task running the operation: its completion carries the error (and a
 //!   NULL pointer, or -1 for an `int64_t`, as its value) and the caller's
 //!   `opaque`, queued on the client's callback queue for the client's
 //!   `__execute_callbacks` to run like any other completion. A handle with no
@@ -118,8 +118,37 @@
 //! A panic that is a bug may leave the handle it happened on in an
 //! inconsistent state: destroy that handle and create a new one. Later calls on
 //! it can keep failing, because a poisoned lock is never cleared; its
-//! `_destroy` still frees it and runs its pending callbacks, each exactly once.
+//! `_destroy` still frees it.
 //! A `NULL` argument is reported before anything is touched.
+//!
+//! # Destroy
+//!
+//! A client's `_destroy` (a producer's, a consumer's, an admin client's, a
+//! mock's) never blocks and never runs a callback (CLAUDE.md §4): it releases
+//! the handle and drops the callbacks and `_cb` completions still queued,
+//! which never fire. It never waits, and it fails as a type precondition
+//! (`precondition`), leaving the handle as it was, in two cases
+//! (`client_gate`): while one of the caller's functions runs on one of the
+//! client's threads (the notify hook, a C partitioner, serializer or
+//! deserializer), and on a thread that is inside the client. That is inside a
+//! callback the client runs (a delivery callback, a listener or a commit
+//! callback that a blocking call runs on the calling thread, one run by
+//! `__execute_callbacks` or by a blocking `kafka_common_KafkaFuture_get` of one
+//! of its futures, a listener of a `MockConsumer`'s rebalance or
+//! lose_partitions), inside its notify hook or one of its C partitioners,
+//! serializers or deserializers, or inside any other call on its handle: Java
+//! never collects a client while one of its calls or callbacks runs, and the
+//! call around the destroy would go on with the freed handle. Destroying
+//! another client from there is allowed, and so is destroying this one once the
+//! call or the drain returned.
+//! Once `_destroy` returned, none of the caller's functions runs on a client thread
+//! and none starts, so their opaques can be freed. Anything called on the
+//! handle afterwards, a late `__set_callback_result` included, is the
+//! caller's error, which cannot be detected. The client's event loop then finishes by
+//! itself on the client's runtime ([`common::ClientRuntime`]), as Java's I/O
+//! thread outlives a collected client, and the runtime stops once that work
+//! and every future of the client are gone. Each module's "Destroy" section
+//! says what that work is.
 //!
 //! The same paragraphs open the generated C header (`header` in
 //! `cbindgen.toml`). The mechanism is the [`ffi_guard`] attribute, whose runtime
@@ -161,6 +190,7 @@ pub(crate) mod admin;
 pub(crate) mod callback_queue;
 pub(crate) mod callback_result;
 pub(crate) mod cancellation_token;
+pub(crate) mod client_gate;
 pub(crate) mod common;
 pub(crate) mod consumer;
 mod error_predicates;

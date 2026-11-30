@@ -82,6 +82,7 @@ use crate::AddPartitionsToTxnResponseData;
 use crate::ApiVersionsRequestData;
 use crate::ConsumerGroupHeartbeatRequestData;
 use crate::ConsumerGroupHeartbeatResponseData;
+use crate::EndTxnRequestData;
 use crate::EndTxnResponseData;
 use crate::FetchRequestData;
 use crate::FetchResponseData;
@@ -193,8 +194,13 @@ struct Shared {
     connections: Mutex<Vec<JoinHandle<()>>>,
     /// How many `OffsetFetch` requests arrived.
     offset_fetch_requests: AtomicUsize,
+    /// How many records the acknowledged `Produce` requests carried, by their
+    /// batches' record counts.
+    produced_records: AtomicUsize,
     /// The committed offset `OffsetFetch` returns for every partition.
     committed_offset: Mutex<i64>,
+    /// The `committed` field of every `EndTxn` answered, in arrival order.
+    end_txns: Mutex<Vec<bool>>,
 }
 
 /// A request read from a connection, waiting for its turn to be answered.
@@ -276,7 +282,9 @@ impl FakeBroker {
             expired_connections_killed: AtomicUsize::new(0),
             connections: Mutex::new(Vec::new()),
             offset_fetch_requests: AtomicUsize::new(0),
+            produced_records: AtomicUsize::new(0),
             committed_offset: Mutex::new(-1),
+            end_txns: Mutex::new(Vec::new()),
         });
         let seen = Arc::clone(&shared);
         let cluster_id = cluster_id.to_string();
@@ -384,6 +392,19 @@ impl FakeBroker {
     }
 
     /// How many `OffsetFetch` requests have arrived so far.
+    /// How many records the acknowledged `Produce` requests carried.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn produced_records(&self) -> usize {
+        self.shared.produced_records.load(Ordering::SeqCst)
+    }
+
+    /// The `committed` field of every `EndTxn` answered so far: `true` for a
+    /// commit, `false` for an abort.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn end_txns(&self) -> Vec<bool> {
+        self.shared.end_txns.lock().expect("fake broker mutex poisoned").clone()
+    }
+
     pub(crate) fn offset_fetch_requests(&self) -> usize {
         self.shared.offset_fetch_requests.load(Ordering::SeqCst)
     }
@@ -585,6 +606,7 @@ async fn read_requests(
             if request.acks == 0 {
                 continue;
             }
+            seen.produced_records.fetch_add(record_count(&request), Ordering::SeqCst);
             let mut body = produce_response(&request);
             Pending::Ready(serialize(RequestUtils::serialize(
                 response_header.data(),
@@ -615,6 +637,11 @@ async fn read_requests(
                 version,
             )))
         } else if *header.api_key() == ApiKeys::END_TXN && seen.transactions {
+            let request = EndTxnRequestData::read(&mut accessor, version).expect("fake broker: EndTxn body");
+            seen.end_txns
+                .lock()
+                .expect("fake broker mutex poisoned")
+                .push(request.committed());
             let mut body = EndTxnResponseData::new();
             body.set_error_code(Errors::None.code()).set_throttle_time_ms(0);
             Pending::Ready(serialize(RequestUtils::serialize(
@@ -689,6 +716,22 @@ async fn respond(seen: &Shared, pending: Pending) -> Option<Vec<u8>> {
 /// The bytes of a serialized response.
 fn serialize<E: std::fmt::Debug>(response: Result<ByteBufferAccessor, E>) -> Vec<u8> {
     response.expect("fake broker: serialize response").into_buffer()
+}
+
+/// How many records the v2 batches of `request` hold: each batch's
+/// `recordsCount` (at byte 57 of its header), batch after batch.
+fn record_count(request: &ProduceRequestData) -> usize {
+    let mut count = 0;
+    for partition in request.topic_data.iter().flat_map(|topic| topic.partition_data.iter()) {
+        let Some(records) = &partition.records else { continue };
+        let mut at = 0;
+        while records.len() >= at + 61 {
+            let length = i32::from_be_bytes(records[at + 8..at + 12].try_into().unwrap());
+            count += i32::from_be_bytes(records[at + 57..at + 61].try_into().unwrap()) as usize;
+            at += 12 + length as usize;
+        }
+    }
+    count
 }
 
 /// A response in which every partition `request` carries succeeds, at base

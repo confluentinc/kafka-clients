@@ -170,6 +170,8 @@ int main(void) {
         } else {
             kafka_common_Error_destroy(close_error);
         }
+        /* _destroy runs no callback: run those the close left queued first. */
+        kafka_producer_Producer__execute_callbacks(view);
         kafka_producer_KafkaProducer_destroy(producer);
     }
     kafka_common_serialization_StringSerializer_destroy(key);

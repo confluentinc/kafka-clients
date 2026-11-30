@@ -86,6 +86,75 @@ static kafka_common_Error_t* ffi_take(kafka_common_Error_t** slot) {
     return e;
 }
 
+// Whether `e` is a client `_destroy_err` refused because one of this
+// extension's functions (the notify hook) runs on one of the client's threads,
+// or because the destroying thread is inside the client (a finalizer run
+// during one of its callbacks or calls): a type precondition the destroy
+// reports at once, without waiting, the handle staying valid. The hook only
+// signals and the call returns, so a retry from another thread soon succeeds.
+// Read without the GIL.
+static int destroy_refused(kafka_common_Error_t* e) {
+    kafka_common_Error_t* slot = NULL;
+    kafka_common_Error_e code = kafka_common_Error__enum_err(e, &slot);
+    if (slot != NULL) { kafka_common_Error_destroy_err(slot, &slot); return 0; }
+    if (code != kafka_common_Error_LOCAL_ILLEGAL_STATE) return 0;
+    const char* message = kafka_common_Error_message_err(e, &slot);
+    if (slot != NULL) { kafka_common_Error_destroy_err(slot, &slot); return 0; }
+    return message != NULL
+        && (strstr(message, " called while a function of the caller's runs on one of the client's threads") != NULL
+            || strstr(message, "a client may not be destroyed from inside one of its own calls") != NULL);
+}
+
+// ---- client lifetime --------------------------------------------------------
+//
+// The C struct of a client (Producer, Consumer, AdminHandle) is reference
+// counted under the GIL. Its owner -- the Python client's finalizer -- holds one
+// reference until `<Client>_destroy` succeeds; a thread that waits on the
+// struct or pumps the client's callbacks without holding the Python client
+// (the sync producer's completion thread, the sync admin client's pump thread)
+// holds one more (`<Client>_retain` / `<Client>_release`), as does a blocking
+// wait while it has the GIL released. The struct, and every C context it
+// parks, is freed when the last reference goes, always with the GIL held.
+//
+// `<Client>_destroy` is called from the garbage collector (the client's
+// `weakref.finalize`), never by `close()`: it calls the client's `_destroy`
+// once, with the GIL held, which never blocks and runs no callback (CLAUDE.md
+// §4). Refused because one of this extension's functions (the notify hook)
+// runs on one of the client's threads, or because the finalizer runs inside a
+// call or callback of the same client, it returns False and changes nothing;
+// the Python side retries later from a helper thread rather than spinning in
+// the finalizer. Once it succeeded, `destroyed` is set: every call that can
+// still reach the struct without the Python client (`__execute_callbacks`,
+// `__pending_callbacks`, `Producer_poll`) answers at once without calling the
+// core.
+
+// The counters of `_lifetime_counters()`, for the tests: client structs
+// allocated, clients destroyed, client structs freed. GIL-guarded.
+static long long lifetime_created = 0;
+static long long lifetime_destroyed = 0;
+static long long lifetime_freed = 0;
+
+// `err = call` for a client's `_destroy_err`, called once: 1 when the client
+// is destroyed (an error other than a refusal, a caught panic, is reported as
+// unraisable: the handle is gone all the same), 0 when it was refused
+// (destroy_refused), the handle staying valid.
+#define DESTROY_CLIENT_ONCE(ok, call) do { \
+        kafka_common_Error_t* destroy_err_ = ((call), ffi_take(&ffi_err)); \
+        if (destroy_err_ != NULL && destroy_refused(destroy_err_)) { \
+            kafka_common_Error_destroy_err(destroy_err_, &ffi_err); \
+            (void)ffi_take(&ffi_err); \
+            (ok) = 0; \
+        } else { \
+            ffi_unraisable(destroy_err_); \
+            (ok) = 1; \
+        } \
+    } while (0)
+
+// _lifetime_counters() -> (created, destroyed, freed), for the tests.
+static PyObject* py_lifetime_counters(PyObject* self, PyObject* Py_UNUSED(ignored)) {
+    return Py_BuildValue("(LLL)", lifetime_created, lifetime_destroyed, lifetime_freed);
+}
+
 // An error factory's twin returns the error it built, or NULL with the caught
 // panic in `*slot`: either way one error, which the caller owns.
 static kafka_common_Error_t* ffi_built(kafka_common_Error_t* built, kafka_common_Error_t** slot) {
@@ -1366,15 +1435,16 @@ static PyTypeObject UseType = {
 // through its delivery callback.
 // Delivery callbacks and `_cb` completions are QUEUED by Rust on the
 // producer's callback vector and only run when this extension calls
-// `kafka_producer_Producer__execute_callbacks_err` (Producer_poll /
-// Producer__execute_callbacks / Producer_destroy), on the calling thread:
+// `kafka_producer_Producer__execute_callbacks_err` (Producer__execute_callbacks /
+// Producer_poll), on the calling thread; Producer_destroy runs none:
 //
 //   * `KafkaProducer` runs them on its own Python completion thread, a loop of
-//     `Producer_poll(handle, 100)` slices (drain, wait on the condvar below
-//     with the GIL released, drain again; each drain keeps the GIL). Its
-//     waiting calls (flush, the transaction-control ops, close) wait on a
-//     Python event their completion sets, in 100 ms slices, so Ctrl-C is
-//     honoured between two slices.
+//     `Producer__execute_callbacks` (the drain, which keeps the GIL) and
+//     `Producer_wait` (a wait on the condvar below with the GIL released,
+//     running nothing); a close's last drain uses `Producer_poll` slices
+//     (drain, wait, drain again). Its waiting calls (flush, the
+//     transaction-control ops, close) wait on a Python event their completion
+//     sets, in 100 ms slices, so Ctrl-C is honoured between two slices.
 //   * `AsyncKafkaProducer` registers a Python notify callable that does
 //     nothing but `loop.call_soon_threadsafe(pump)` on the one loop the
 //     producer is bound to; the pump calls `Producer__execute_callbacks` there.
@@ -1421,18 +1491,21 @@ static PyObject* error_handle_to_py(const kafka_common_Error_t* e) {
 // (`org.apache.kafka.clients.producer.KafkaProducer#doSend`), so a record that had
 // reached the accumulator completes with its batch; one rejected before the append never fires. Which
 // one it was cannot be told from here, so the context is then parked on the
-// producer's orphan list and freed at destroy, after `_destroy` ran every
-// still-pending callback: a late `on_completion` still finds it alive, and
-// releases its callable when it has run.
+// producer's orphan list and freed at destroy: the close's drains run every
+// callback the producer still owes first (`Producer__pending_callbacks` reads
+// 0), so a late `on_completion` still finds it alive, and releases its
+// callable when it has run; `_destroy` itself runs none.
+typedef struct Producer Producer;
+
 typedef struct DeliveryCtx {
     PyObject* callable;        // Python callable(meta_tuple | None, borrowed_error_int, callback_id)
-    const kafka_producer_Producer_t* producer;  // the view the callback reports through
+    Producer* owner;           // the C struct whose view the callback reports through (see producer_on_completion)
     int refs;                  // owners left: the callback and the send completion
     int orphaned;              // on the orphan list: freed at destroy, not here
     struct DeliveryCtx* next;  // orphan-list link
 } DeliveryCtx;
 
-typedef struct {
+struct Producer {
     int is_mock;
     kafka_producer_KafkaProducer_t* kp;         // owned class handle (real producer)
     kafka_producer_MockProducer_t* mp;          // owned class handle (mock)
@@ -1443,7 +1516,9 @@ typedef struct {
     PyObject* notify_cb;       // asyncio: scheduler callable; NULL for the sync producer
     int wake_fd;               // asyncio: write end of the socket pair the loop watches, -1 for none (mtx-guarded)
     DeliveryCtx* orphans;      // delivery contexts whose send failed (GIL-guarded)
-} Producer;
+    int refs;                  // see "client lifetime" (GIL-guarded)
+    int destroyed;             // the class handle is destroyed (GIL-guarded; read under `mtx` by Producer_poll's wait)
+};
 
 static inline Producer* producer_from_handle(unsigned long long ptr) {
     return (Producer*)(uintptr_t)ptr;
@@ -1516,12 +1591,12 @@ static PyObject* metadata_to_py(const kafka_producer_RecordMetadata_t* m) {
 
 // ---- delivery callback (kafka_producer_Callback_t) -------------------------
 
-static DeliveryCtx* delivery_ctx_new(PyObject* callable, const kafka_producer_Producer_t* producer) {
+static DeliveryCtx* delivery_ctx_new(PyObject* callable, Producer* owner) {
     DeliveryCtx* ctx = (DeliveryCtx*)PyMem_Malloc(sizeof(DeliveryCtx));
     if (ctx == NULL) { PyErr_NoMemory(); return NULL; }
     Py_INCREF(callable);
     ctx->callable = callable;
-    ctx->producer = producer;
+    ctx->owner = owner;
     ctx->refs = 2;
     ctx->orphaned = 0;
     ctx->next = NULL;
@@ -1560,10 +1635,11 @@ static kafka_common_Error_t* callback_error_from_py(PyObject* exc);
 static kafka_common_Error_t* callback_error_from_py_exception(void);
 
 // Runs inside kafka_producer_Producer__execute_callbacks_err, i.e. on the thread
-// that called Producer_poll / Producer__execute_callbacks (GIL held across the
-// drain) or Producer_destroy, or a blocking flush / close / commit / abort /
-// future get running the queue while it waits (GIL released by that wrapper,
-// so this re-acquires it). Both arguments are
+// that called Producer__execute_callbacks / Producer_poll, with the GIL held
+// across the drain. Nothing else runs it: Producer_destroy runs no callback,
+// and this extension calls none of the C API's blocking forms that run the
+// queue while they wait (flush, close, commit, abort, a future's get) for a
+// producer. Both arguments are
 // BORROWED; exactly one is non-NULL except for a pre-accumulator rejection,
 // which delivers the placeholder metadata (offset/partition -1) beside the
 // error, as Java's `callback.onCompletion(nullMetadata, e)`. The Python
@@ -1589,7 +1665,7 @@ static void producer_on_completion(void* self_,
     PyGILState_STATE g;
     if (!gil_ensure_unless_finalizing(&g)) {
         // `ctx` is leaked with the rest; the report still releases the waits.
-        ffi_discard_without_gil((kafka_producer_Producer__set_callback_result_err(ctx->producer, callback_id, NULL,
+        ffi_discard_without_gil((kafka_producer_Producer__set_callback_result_err(ctx->owner->producer, callback_id, NULL,
             interpreter_finalizing_error("delivery callback"), &ffi_err), ffi_take(&ffi_err)));
         return;
     }
@@ -1612,8 +1688,16 @@ static void producer_on_completion(void* self_,
     Py_XDECREF(meta);
     Py_XDECREF(err);
     Py_XDECREF(py_id);
-    if (!deferred) {
-        ffi_unraisable((kafka_producer_Producer__set_callback_result_err(ctx->producer, callback_id, NULL, report, &ffi_err), ffi_take(&ffi_err)));
+    // The callback runs inside a drain of this producer, whose caller holds a
+    // reference to the C struct (Producer_poll, Producer__execute_callbacks),
+    // so `owner` is alive here; the handle may not be: the Python code the
+    // callback ran may have destroyed it (a callback dropping the last
+    // reference to a producer that nothing else holds). Then nothing is
+    // reported, the queue being released with the handle.
+    if (!deferred && !ctx->owner->destroyed) {
+        ffi_unraisable((kafka_producer_Producer__set_callback_result_err(ctx->owner->producer, callback_id, NULL, report, &ffi_err), ffi_take(&ffi_err)));
+    } else if (!deferred && report != NULL) {
+        ffi_unraisable((kafka_common_Error_destroy_err(report, &ffi_err), ffi_take(&ffi_err)));
     }
     delivery_ctx_release(ctx);
     PyGILState_Release(g);
@@ -1691,6 +1775,8 @@ static Producer* producer_alloc(PyObject* notify_cb) {
     if (p == NULL) { PyErr_NoMemory(); return NULL; }
     memset(p, 0, sizeof(*p));
     p->wake_fd = -1;
+    p->refs = 1;
+    lifetime_created++;
     mtx_init(&p->mtx, mtx_plain);
     cnd_init(&p->cnd);
     if (notify_cb != NULL && notify_cb != Py_None) {
@@ -1712,6 +1798,12 @@ static void producer_free(Producer* p) {
     mtx_destroy(&p->mtx);
     cnd_destroy(&p->cnd);
     PyMem_Free(p);
+    lifetime_freed++;
+}
+
+// Drops one reference to `p` (GIL held); the last one frees it.
+static void producer_unref(Producer* p) {
+    if (--p->refs == 0) producer_free(p);
 }
 
 // MockProducer_new(auto_complete: bool, notify_cb: callable | None) -> handle
@@ -1809,25 +1901,56 @@ static PyObject* py_Producer_close(PyObject* self, PyObject* args) {
     return error_handle_to_py(err);
 }
 
-// Producer_destroy(handle): frees the class handle (which stops the submission
-// task, waits for the `_cb` tasks and runs every still-pending callback exactly
-// once -- on this thread) and then the C struct. A KafkaProducer not closed
-// yet is closed first, as Producer_close closes it. No other call may use the
-// handle meanwhile or afterwards.
+// Producer_destroy(handle) -> bool: destroys the class handle, once (see
+// "client lifetime"): the producer's `weakref.finalize` calls it when the
+// Python producer is collected, never `close()`. It never blocks and runs no
+// callback: the ones still queued are dropped (the keep-alive rule leaves none
+// that a Python object waits for), and a KafkaProducer not closed yet sends
+// what it buffered and closes in the background. False when the destroy was
+// refused (destroy_refused): one of the caller's C functions, the notify hook,
+// runs on one of the producer's threads, or this thread is inside a call,
+// callback or hook of the producer. The handle is unchanged and the caller
+// retries later. The C struct is freed once
+// the last reference to it goes (Producer_retain).
 static PyObject* py_Producer_destroy(PyObject* self, PyObject* args) {
     kafka_common_Error_t *ffi_err = NULL;
     unsigned long long ptr;
     if (!PyArg_ParseTuple(args, "K", &ptr)) return NULL;
     Producer* p = producer_from_handle(ptr);
-    kafka_common_Error_t* err;
-    Py_BEGIN_ALLOW_THREADS
-    if (p->is_mock) err = (kafka_producer_MockProducer_destroy_err(p->mp, &ffi_err), ffi_take(&ffi_err));
-    else err = (kafka_producer_KafkaProducer_destroy_err(p->kp, &ffi_err), ffi_take(&ffi_err));
-    Py_END_ALLOW_THREADS
-    // The handle is freed even when its destroy panicked.
-    ffi_unraisable(err);
-    // No callback can fire past this point.
-    producer_free(p);
+    if (p->destroyed) Py_RETURN_TRUE;
+    int ok;
+    // With the GIL held: the destroy never waits, and holding it keeps every
+    // call that reaches the struct without the Python producer (they all run
+    // with the GIL) from seeing a half-destroyed handle.
+    if (p->is_mock) DESTROY_CLIENT_ONCE(ok, kafka_producer_MockProducer_destroy_err(p->mp, &ffi_err));
+    else DESTROY_CLIENT_ONCE(ok, kafka_producer_KafkaProducer_destroy_err(p->kp, &ffi_err));
+    if (!ok) Py_RETURN_FALSE;
+    lifetime_destroyed++;
+    // No callback can fire past this point; a Producer_poll waiting on the
+    // condition variable wakes and returns.
+    mtx_lock(&p->mtx);
+    p->destroyed = 1;
+    p->notified = 1;
+    cnd_broadcast(&p->cnd);
+    mtx_unlock(&p->mtx);
+    producer_unref(p);
+    Py_RETURN_TRUE;
+}
+
+// Producer_retain(handle) / Producer_release(handle): one more reference to the
+// C struct, for a thread that waits on it or pumps it without holding the
+// Python producer (see "client lifetime").
+static PyObject* py_Producer_retain(PyObject* self, PyObject* args) {
+    unsigned long long ptr;
+    if (!PyArg_ParseTuple(args, "K", &ptr)) return NULL;
+    producer_from_handle(ptr)->refs++;
+    Py_RETURN_NONE;
+}
+
+static PyObject* py_Producer_release(PyObject* self, PyObject* args) {
+    unsigned long long ptr;
+    if (!PyArg_ParseTuple(args, "K", &ptr)) return NULL;
+    producer_unref(producer_from_handle(ptr));
     Py_RETURN_NONE;
 }
 
@@ -1847,7 +1970,65 @@ static PyObject* py_Producer__execute_callbacks(PyObject* self, PyObject* args) 
     unsigned long long ptr;
     if (!PyArg_ParseTuple(args, "K", &ptr)) return NULL;
     Producer* p = producer_from_handle(ptr);
+    if (p->destroyed) return PyLong_FromLong(0);
+    // Held across the drain: a callback it runs reads the struct after its
+    // Python code returned (producer_on_completion).
+    p->refs++;
     int32_t n = kafka_producer_Producer__execute_callbacks_err(p->producer, &ffi_err);
+    kafka_common_Error_t* err = ffi_take(&ffi_err);
+    producer_unref(p);
+    if (ffi_raise(err)) return NULL;
+    return PyLong_FromLong((long)n);
+}
+
+// Producer_wait(handle, timeout_ms) -> int: the sync producer's wait between
+// two drains, which runs nothing: waits on the notify condition (up to
+// timeout_ms, forever when negative, not at all when 0) unless notified
+// already, then clears it, so a notification racing the next drain is kept
+// for the wait after it. -1 once the producer is destroyed. The completion
+// thread waits here without holding the Python producer, and drains with
+// Producer__execute_callbacks while it holds it, so the collector cannot
+// destroy the producer while one of its callbacks runs.
+static PyObject* py_Producer_wait(PyObject* self, PyObject* args) {
+    unsigned long long ptr;
+    long long timeout_ms;
+    if (!PyArg_ParseTuple(args, "KL", &ptr, &timeout_ms)) return NULL;
+    Producer* p = producer_from_handle(ptr);
+    if (p->destroyed) return PyLong_FromLong(-1);
+    p->refs++;
+    Py_BEGIN_ALLOW_THREADS
+    mtx_lock(&p->mtx);
+    if (timeout_ms < 0) {
+        while (!p->notified) cnd_wait(&p->cnd, &p->mtx);
+    } else if (timeout_ms > 0) {
+        struct timespec ts;
+        timespec_get(&ts, TIME_UTC);
+        ts.tv_sec += (time_t)(timeout_ms / 1000);
+        ts.tv_nsec += (long)((timeout_ms % 1000) * 1000000LL);
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+        while (!p->notified) {
+            if (cnd_timedwait(&p->cnd, &p->mtx, &ts) == thrd_timedout) break;
+        }
+    }
+    p->notified = 0;
+    mtx_unlock(&p->mtx);
+    Py_END_ALLOW_THREADS
+    int destroyed = p->destroyed;
+    producer_unref(p);
+    return PyLong_FromLong(destroyed ? -1L : 0L);
+}
+
+// Producer__pending_callbacks(handle) -> int: the callbacks the producer still
+// owes (queued, running, or still to be queued by an operation in progress);
+// never waits. A close's last drain before Producer_destroy, which runs none,
+// runs until it reads 0.
+static PyObject* py_Producer__pending_callbacks(PyObject* self, PyObject* args) {
+    kafka_common_Error_t *ffi_err = NULL;
+    unsigned long long ptr;
+    if (!PyArg_ParseTuple(args, "K", &ptr)) return NULL;
+    Producer* p = producer_from_handle(ptr);
+    if (p->destroyed) return PyLong_FromLong(0);
+    int32_t n = kafka_producer_Producer__pending_callbacks_err(p->producer, &ffi_err);
     kafka_common_Error_t* err = ffi_take(&ffi_err);
     if (ffi_raise(err)) return NULL;
     return PyLong_FromLong((long)n);
@@ -1857,13 +2038,15 @@ static PyObject* py_Producer__execute_callbacks(PyObject* self, PyObject* args) 
 // deferred report of a delivery callback (see producer_on_completion). None =
 // the callback returned; an exception object = the exception it raised,
 // reported as a foreign callback error owning a reference to it, which the
-// core logs. Java's onCompletion is void, so the C `result` is NULL. Must not
-// be called once Producer_destroy began, except from a callback it runs.
+// core logs. Java's onCompletion is void, so the C `result` is NULL. A report
+// after Producer_destroy is dropped: the destroy runs no callback and releases
+// the queue the report would complete.
 static PyObject* py_Producer__set_callback_result(PyObject* self, PyObject* args) {
     kafka_common_Error_t *ffi_err = NULL;
     unsigned long long ptr; long long callback_id; PyObject* error;
     if (!PyArg_ParseTuple(args, "KLO", &ptr, &callback_id, &error)) return NULL;
     Producer* p = producer_from_handle(ptr);
+    if (p->destroyed) Py_RETURN_NONE;
     kafka_common_Error_t* err = NULL;
     if (PyExceptionInstance_Check(error)) {
         err = callback_error_from_py(error);
@@ -1889,6 +2072,12 @@ static PyObject* py_Producer_poll(PyObject* self, PyObject* args) {
     long long timeout_ms;
     if (!PyArg_ParseTuple(args, "KL", &ptr, &timeout_ms)) return NULL;
     Producer* p = producer_from_handle(ptr);
+    // -1 once the producer is destroyed (see "client lifetime"): a callback
+    // this drain runs may drop the last reference to the Python producer, whose
+    // finalizer then destroys it, so `destroyed` is read again after each step.
+    if (p->destroyed) return PyLong_FromLong(-1);
+    // Held across the wait, while the GIL is released.
+    p->refs++;
     // `mtx` is taken with the GIL held: the notify hook never holds `mtx`
     // while it takes the GIL, so this order cannot deadlock against it.
     mtx_lock(&p->mtx);
@@ -1898,7 +2087,7 @@ static PyObject* py_Producer_poll(PyObject* self, PyObject* args) {
     // released only around the wait for the notify hook.
     int32_t n = kafka_producer_Producer__execute_callbacks_err(p->producer, &ffi_err);
     kafka_common_Error_t* err = ffi_take(&ffi_err);
-    if (err == NULL && n == 0 && timeout_ms != 0) {
+    if (err == NULL && n == 0 && timeout_ms != 0 && !p->destroyed) {
         Py_BEGIN_ALLOW_THREADS
         mtx_lock(&p->mtx);
         if (timeout_ms < 0) {
@@ -1916,11 +2105,15 @@ static PyObject* py_Producer_poll(PyObject* self, PyObject* args) {
         p->notified = 0;
         mtx_unlock(&p->mtx);
         Py_END_ALLOW_THREADS
-        n = kafka_producer_Producer__execute_callbacks_err(p->producer, &ffi_err);
-        err = ffi_take(&ffi_err);
+        if (!p->destroyed) {
+            n = kafka_producer_Producer__execute_callbacks_err(p->producer, &ffi_err);
+            err = ffi_take(&ffi_err);
+        }
     }
+    int destroyed = p->destroyed;
+    producer_unref(p);
     if (ffi_raise(err)) return NULL;
-    return PyLong_FromLong((long)n);
+    return PyLong_FromLong(destroyed ? -1L : (long)n);
 }
 
 // ---- KafkaFuture<T> wrapper ------------------------------------------------
@@ -1970,6 +2163,8 @@ typedef struct {
     future_conv_fn cconv;  // C converter, or NULL
     PyObject* post;       // Python callable(raw) -> value, or NULL
     PyObject* owner;      // keeps a BORROWED handle alive, or NULL (owned)
+    PyObject* client;     // the Python client whose callbacks deliver it, kept
+                          // alive until the future is seen done, or NULL
 } KafkaFutureObject;
 
 static void KafkaFuture_dealloc(KafkaFutureObject* self) {
@@ -1983,10 +2178,12 @@ static void KafkaFuture_dealloc(KafkaFutureObject* self) {
     Py_CLEAR(self->keep);
     Py_CLEAR(self->post);
     Py_CLEAR(self->owner);
+    Py_CLEAR(self->client);
     Py_TYPE(self)->tp_free((PyObject*)self);
 }
 
 static PyObject* KafkaFuture_wrap(kafka_common_KafkaFuture_t* handle, int conv_id, PyObject* converter);
+static PyObject* kafka_future_keep_client(PyObject* future, PyObject* client);
 
 // The Python value of the BORROWED `value` the future delivered, by its
 // converter: a new reference, or NULL with an exception set. GIL held.
@@ -2067,6 +2264,8 @@ static PyObject* KafkaFuture_get_if_done(KafkaFutureObject* self, PyObject* Py_U
     int8_t done = 0;
     if (ffi_raise((done = kafka_common_KafkaFuture_is_done_err(self->handle, &ffi_err), ffi_take(&ffi_err)))) return NULL;
     if (!done) Py_RETURN_NONE;
+    // Done: no delivery of the client's is owed for it any more.
+    Py_CLEAR(self->client);
     void* out = NULL;
     kafka_common_Error_t* err;
     Py_BEGIN_ALLOW_THREADS
@@ -2096,6 +2295,8 @@ static void kafka_future_get_cb(void* value, kafka_common_Error_t* error, void* 
         Py_DECREF(pair);
     }
     Py_DECREF(ctx->cb);
+    // The future is done: its client need not be kept for it any more.
+    Py_CLEAR(ctx->fut->client);
     Py_DECREF((PyObject*)ctx->fut);
     PyMem_Free(ctx);
     PyGILState_Release(g);
@@ -2105,7 +2306,9 @@ static void kafka_future_get_cb(void* value, kafka_common_Error_t* error, void* 
 // by the owning client's `__execute_callbacks` once the future completed (its
 // completion thread, the admin pump thread, or the event loop of an asyncio
 // client), or inline before this returns when the future belongs to no client.
-// A client's `_destroy` fires a still-pending one with LOCAL_ILLEGAL_STATE.
+// A client's `_destroy` drops a still-pending one, which never fires (the
+// clients' close drains until `__pending_callbacks` reads 0 first); one made
+// after it runs inline with what the future holds.
 static PyObject* KafkaFuture_get_cb(KafkaFutureObject* self, PyObject* args) {
     PyObject* cb;
     if (!PyArg_ParseTuple(args, "O", &cb)) return NULL;
@@ -2153,6 +2356,12 @@ static PyObject* KafkaFuture_set_post(KafkaFutureObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// set_client(client) -> None: see kafka_future_keep_client.
+static PyObject* KafkaFuture_set_client(KafkaFutureObject* self, PyObject* client) {
+    kafka_future_keep_client((PyObject*)self, client);
+    Py_RETURN_NONE;
+}
+
 // completed_future(value, error=None) -> KafkaFuture: Java's
 // `KafkaFuture.completedFuture`, a future of no client from
 // `kafka_common_KafkaFuture_completed_future`, delivering `value` (kept alive
@@ -2187,6 +2396,8 @@ static PyMethodDef KafkaFuture_methods[] = {
      "get_cb(cb) -> None; cb(value, error) queued on the owning client's callbacks vector"},
     {"set_converter", (PyCFunction)KafkaFuture_set_converter, METH_VARARGS,
      "set_converter(conv) -> None; conv(address) converts the borrowed value"},
+    {"set_client", (PyCFunction)KafkaFuture_set_client, METH_O,
+     "set_client(client) -> None; keeps the client alive until the future is seen done"},
     {"set_post", (PyCFunction)KafkaFuture_set_post, METH_VARARGS,
      "set_post(post) -> None; post(raw) turns the converted value into the delivered one"},
     {"completed_future", (PyCFunction)KafkaFuture_completed_future, METH_VARARGS | METH_STATIC,
@@ -2219,6 +2430,7 @@ static PyObject* KafkaFuture_wrap(kafka_common_KafkaFuture_t* handle, int conv_i
     f->cconv = NULL;
     f->post = NULL;
     f->owner = NULL;
+    f->client = NULL;
     return (PyObject*)f;
 }
 
@@ -2239,7 +2451,24 @@ static PyObject* KafkaFuture_wrap_borrowed(kafka_common_KafkaFuture_t* handle, P
     f->post = post;
     Py_INCREF(owner);
     f->owner = owner;
+    // A future handed out by the value of a future of a client (byBrokerId)
+    // keeps that client alive as its source did.
+    f->client = NULL;
+    if (Py_IS_TYPE(owner, &KafkaFutureType)) {
+        f->client = ((KafkaFutureObject*)owner)->client;
+        Py_XINCREF(f->client);
+    }
     return (PyObject*)f;
+}
+
+// Makes `future` (a KafkaFutureObject, or NULL) keep `client` (or nothing,
+// for NULL) alive until it is seen done; returns `future`.
+static PyObject* kafka_future_keep_client(PyObject* future, PyObject* client) {
+    if (future != NULL && client != NULL) {
+        Py_INCREF(client);
+        Py_XSETREF(((KafkaFutureObject*)future)->client, client);
+    }
+    return future;
 }
 
 // Wraps an OWNED handle with the C converter `cconv` and the Python `post`
@@ -2328,8 +2557,8 @@ static kafka_producer_ProducerRecord_t* producer_record_to_c(ProducerRecordObjec
 // Producer_send(handle, record, on_completion) -> owned_error_int
 // Blocks (GIL released) until the record is registered, as Java's send(). The
 // on_completion callable is registered as a kafka_producer_Callback_t and is
-// run by Producer_poll / Producer__execute_callbacks / Producer_destroy, at
-// most once; it receives (meta_tuple | None, borrowed_error_int, callback_id)
+// run by Producer__execute_callbacks / Producer_poll, at most once (never by
+// Producer_destroy); it receives (meta_tuple | None, borrowed_error_int, callback_id)
 // and reports as producer_on_completion describes (returning None, raising, or
 // returning True to report later through Producer__set_callback_result). After
 // an error return it still runs if the record had reached the accumulator (see
@@ -2373,7 +2602,7 @@ static PyObject* py_Producer_send(PyObject* self, PyObject* args) {
         producer_record_to_c((ProducerRecordObject*)rec_obj, &err);
     if (rec == NULL) return error_handle_to_py(err);
 
-    DeliveryCtx* ctx = delivery_ctx_new(callable, p->producer);
+    DeliveryCtx* ctx = delivery_ctx_new(callable, p);
     if (ctx == NULL) { ffi_unraisable((kafka_producer_ProducerRecord_destroy_err(rec, &ffi_err), ffi_take(&ffi_err))); return NULL; }
     kafka_producer_Callback_t* cb = NULL;
     err = (cb = kafka_producer_Callback_new_err(ctx, producer_on_completion, &ffi_err), ffi_take(&ffi_err));
@@ -2499,7 +2728,7 @@ static PyObject* py_Producer_send_cb(PyObject* self, PyObject* args) {
         ffi_unraisable((kafka_producer_ProducerRecord_destroy_err(rec, &ffi_err), ffi_take(&ffi_err)));
         return NULL;
     }
-    ctx->delivery = delivery_ctx_new(callable, p->producer);
+    ctx->delivery = delivery_ctx_new(callable, p);
     if (ctx->delivery == NULL) {
         ffi_unraisable((kafka_producer_ProducerRecord_destroy_err(rec, &ffi_err), ffi_take(&ffi_err)));
         PyMem_Free(ctx);
@@ -4838,9 +5067,9 @@ typedef struct ListenerCtx {
 // The `void *self` registered with kafka_consumer_OffsetCommitCallback_new_err.
 // Lives until `onComplete` fired. When the commit that took it returned Err
 // the callback may never fire, so the context is parked on the consumer's
-// orphan list and reclaimed at destroy (after `_destroy` ran every pending
-// callback): a late `onComplete` finds it alive, a never-firing one is freed
-// with the consumer.
+// orphan list and reclaimed at destroy (after the close's drain ran every
+// callback the consumer still owed, `_destroy` itself running none): a late
+// `onComplete` finds it alive, a never-firing one is freed with the consumer.
 typedef struct CommitCbCtx {
     PyObject* adapter;                    // callable(offsets_dict, error), or NULL to discard
     kafka_consumer_Consumer_t* consumer;
@@ -4869,6 +5098,8 @@ typedef struct {
     CommitCbCtx* orphans;                  // see CommitCbCtx
     PinnedBytes* pinned;                   // see PinnedBytes
     PyObject* client_id;                   // KafkaConsumer: its config's client.id (str), else NULL
+    int refs;                              // see "client lifetime" (GIL-guarded)
+    int destroyed;                         // the class handle is destroyed (GIL-guarded)
 } Consumer;
 
 static Consumer* consumer_from_handle(unsigned long long h) {
@@ -4895,7 +5126,7 @@ static ListenerCtx* listener_ctx_new(PyObject* adapter, kafka_consumer_Consumer_
 
 static void listener_ctx_free(ListenerCtx* ctx) {
     if (ctx == NULL) return;
-    Py_DECREF(ctx->adapter);
+    Py_XDECREF(ctx->adapter);
     PyMem_Free(ctx);
 }
 
@@ -4987,6 +5218,10 @@ static void listener_fire(const char* method, void* self_, const kafka_List_t* p
     PyObject* py_parts = tp_list_to_py_borrowed(partitions);
     if (py_parts == NULL) {
         err = error_from_py_exception("failed to convert the rebalance partitions");
+    } else if (ctx->adapter == NULL) {
+        // Released by close() (Consumer__release_callbacks): as a listener that
+        // returned at once.
+        Py_DECREF(py_parts);
     } else {
         PyObject* r = PyObject_CallMethod(ctx->adapter, method, "OL", py_parts, (long long)callback_id);
         Py_DECREF(py_parts);
@@ -5132,8 +5367,22 @@ static PyObject* py_Consumer__execute_callbacks(PyObject* self, PyObject* args) 
     kafka_common_Error_t *ffi_err = NULL;
     unsigned long long h;
     if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
+    if (consumer_from_handle(h)->destroyed) return PyLong_FromLong(0);
     kafka_consumer_Consumer_t* s = consumer_self(h);
     int32_t n = kafka_consumer_Consumer__execute_callbacks_err(s, &ffi_err);
+    kafka_common_Error_t* err = ffi_take(&ffi_err);
+    if (ffi_raise(err)) return NULL;
+    return PyLong_FromLong((long)n);
+}
+
+// Consumer__pending_callbacks(handle) -> int: as Producer__pending_callbacks.
+static PyObject* py_Consumer__pending_callbacks(PyObject* self, PyObject* args) {
+    kafka_common_Error_t *ffi_err = NULL;
+    unsigned long long h;
+    if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
+    if (consumer_from_handle(h)->destroyed) return PyLong_FromLong(0);
+    kafka_consumer_Consumer_t* s = consumer_self(h);
+    int32_t n = kafka_consumer_Consumer__pending_callbacks_err(s, &ffi_err);
     kafka_common_Error_t* err = ffi_take(&ffi_err);
     if (ffi_raise(err)) return NULL;
     return PyLong_FromLong((long)n);
@@ -5169,7 +5418,34 @@ static Consumer* consumer_alloc(void) {
     Consumer* c = (Consumer*)PyMem_Malloc(sizeof(Consumer));
     if (c == NULL) { PyErr_NoMemory(); return NULL; }
     memset(c, 0, sizeof(*c));
+    c->refs = 1;
+    lifetime_created++;
     return c;
+}
+
+// Frees `c` and the C contexts it parks, once no callback can reference them
+// any more: its class handle destroyed, or never set. GIL held.
+static void consumer_free(Consumer* c) {
+    listener_ctx_free(c->listener);
+    while (c->listener_orphans != NULL) {
+        ListenerCtx* next = c->listener_orphans->next;
+        listener_ctx_free(c->listener_orphans);
+        c->listener_orphans = next;
+    }
+    while (c->orphans != NULL) {
+        CommitCbCtx* next = c->orphans->next;
+        commit_ctx_free(c->orphans);
+        c->orphans = next;
+    }
+    while (c->pinned != NULL) {
+        PinnedBytes* next = c->pinned->next;
+        PyMem_Free(c->pinned);
+        c->pinned = next;
+    }
+    Py_XDECREF(c->notify_cb);
+    Py_XDECREF(c->client_id);
+    PyMem_Free(c);
+    lifetime_freed++;
 }
 
 // Consumer_MockConsumer_new(offset_reset_strategy) -> handle. Raises
@@ -5187,14 +5463,14 @@ static PyObject* py_Consumer_MockConsumer_new(PyObject* self, PyObject* args) {
             PyErr_SetString(PyExc_RuntimeError, msg ? msg : "Failed to create MockConsumer");
         }
         ffi_unraisable((kafka_common_Error_destroy_err(err, &ffi_err), ffi_take(&ffi_err)));
-        PyMem_Free(c);
+        consumer_free(c);
         return NULL;
     }
     c->is_mock = 1;
     if (ffi_raise((c->consumer = kafka_consumer_MockConsumer__as_Consumer_err(c->mc, &ffi_err), ffi_take(&ffi_err)))  // borrowed view
         || ffi_raise((kafka_consumer_Consumer__set_callbacks_notify_err(c->consumer, consumer_callbacks_notify, c, &ffi_err), ffi_take(&ffi_err)))) {
         ffi_unraisable((kafka_consumer_MockConsumer_destroy_err(c->mc, &ffi_err), ffi_take(&ffi_err)));
-        PyMem_Free(c);
+        consumer_free(c);
         return NULL;
     }
     return PyLong_FromUnsignedLongLong((unsigned long long)(uintptr_t)c);
@@ -5263,8 +5539,7 @@ static PyObject* py_Consumer_KafkaConsumer_new(PyObject* self, PyObject* args) {
         c->client_id = py_client_id;  // owned
         if (ffi_raise((c->consumer = kafka_consumer_KafkaConsumer__as_Consumer_err(c->kc, &ffi_err), ffi_take(&ffi_err)))  // borrowed view
             || ffi_raise((kafka_consumer_Consumer__set_callbacks_notify_err(c->consumer, consumer_callbacks_notify, c, &ffi_err), ffi_take(&ffi_err)))) {
-            Py_XDECREF(py_client_id);
-            PyMem_Free(c);
+            consumer_free(c);  // releases py_client_id
             c = NULL;
         }
     } else {
@@ -5280,40 +5555,42 @@ static PyObject* py_Consumer_KafkaConsumer_new(PyObject* self, PyObject* args) {
     return Py_BuildValue("(Ki)", (unsigned long long)(uintptr_t)c, 0);
 }
 
-// Consumer_destroy(handle): destroys the Rust consumer (which runs every still
-// pending callback, hence the released GIL), then reclaims the C contexts no
-// callback can reference any more.
+// Consumer_destroy(handle) -> bool: destroys the Rust consumer, once, as
+// Producer_destroy does (see "client lifetime"): called by the consumer's
+// `weakref.finalize`, never by `close()`. It runs no callback (what is still
+// queued is dropped); a consumer not closed yet closes in the background. False
+// when refused (destroy_refused): the notify hook runs on one of the
+// consumer's threads, or this thread is inside a call, callback or hook of the
+// consumer.
+// The C contexts are reclaimed once the last reference to the struct goes.
 static PyObject* py_Consumer_destroy(PyObject* self, PyObject* args) {
     kafka_common_Error_t *ffi_err = NULL;
     unsigned long long h;
     if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
     Consumer* c = consumer_from_handle(h);
-    kafka_common_Error_t* err;
-    Py_BEGIN_ALLOW_THREADS
-    if (c->is_mock) err = (kafka_consumer_MockConsumer_destroy_err(c->mc, &ffi_err), ffi_take(&ffi_err));
-    else err = (kafka_consumer_KafkaConsumer_destroy_err(c->kc, &ffi_err), ffi_take(&ffi_err));
-    Py_END_ALLOW_THREADS
-    // The handle is freed even after a panic: report it, release the C side.
-    ffi_unraisable(err);
-    listener_ctx_free(c->listener);
-    while (c->listener_orphans != NULL) {
-        ListenerCtx* next = c->listener_orphans->next;
-        listener_ctx_free(c->listener_orphans);
-        c->listener_orphans = next;
-    }
-    while (c->orphans != NULL) {
-        CommitCbCtx* next = c->orphans->next;
-        commit_ctx_free(c->orphans);
-        c->orphans = next;
-    }
-    while (c->pinned != NULL) {
-        PinnedBytes* next = c->pinned->next;
-        PyMem_Free(c->pinned);
-        c->pinned = next;
-    }
-    Py_XDECREF(c->notify_cb);
-    Py_XDECREF(c->client_id);
-    PyMem_Free(c);
+    if (c->destroyed) Py_RETURN_TRUE;
+    int ok;
+    if (c->is_mock) DESTROY_CLIENT_ONCE(ok, kafka_consumer_MockConsumer_destroy_err(c->mc, &ffi_err));
+    else DESTROY_CLIENT_ONCE(ok, kafka_consumer_KafkaConsumer_destroy_err(c->kc, &ffi_err));
+    if (!ok) Py_RETURN_FALSE;
+    lifetime_destroyed++;
+    c->destroyed = 1;
+    if (--c->refs == 0) consumer_free(c);
+    Py_RETURN_TRUE;
+}
+
+// Consumer__release_callbacks(handle): close() releases every callback the
+// consumer holds (the listener, a failed subscribe's listener, the commit
+// callbacks whose commit failed). Their C contexts stay until the struct is
+// freed, the core possibly still holding them; one invoked after this runs
+// nothing, as a callback that returned at once.
+static PyObject* py_Consumer__release_callbacks(PyObject* self, PyObject* args) {
+    unsigned long long h;
+    if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
+    Consumer* c = consumer_from_handle(h);
+    if (c->listener != NULL) Py_CLEAR(c->listener->adapter);
+    for (ListenerCtx* l = c->listener_orphans; l != NULL; l = l->next) Py_CLEAR(l->adapter);
+    for (CommitCbCtx* o = c->orphans; o != NULL; o = o->next) Py_CLEAR(o->adapter);
     Py_RETURN_NONE;
 }
 
@@ -6932,7 +7209,8 @@ static PyObject* py_MockConsumer_last_poll_timeout(PyObject* self, PyObject* arg
 // the sync client's pump thread, woken by the `Admin__set_callbacks_notify`
 // hook, or the asyncio client's loop (`loop.call_soon_threadsafe` from the
 // hook). `Admin_close_cb` queues `cb()` on the same vector, so `close` waits
-// the same way; `Admin_destroy` runs whatever is still pending.
+// the same way; `Admin_destroy` runs no callback: what is still queued is
+// dropped, so the teardown drains first.
 // ===========================================================================
 
 // ---- handle ------------------------------------------------------------------
@@ -6944,6 +7222,8 @@ typedef struct {
     kafka_admin_Admin_t* owned;              // AdminClient_create result
     const kafka_admin_Admin_t* admin;        // `owned`
     PyObject* notify_cb;                     // Python notify hook, or NULL
+    int refs;                                // see "client lifetime" (GIL-guarded)
+    int destroyed;                           // the client is destroyed (GIL-guarded)
 } AdminHandle;
 
 static AdminHandle* admin_from_handle(unsigned long long h) {
@@ -6968,8 +7248,21 @@ static void admin_callbacks_notify(void* opaque) {
 
 static AdminHandle* admin_alloc(void) {
     AdminHandle* a = (AdminHandle*)PyMem_Calloc(1, sizeof(AdminHandle));
-    if (a == NULL) PyErr_NoMemory();
+    if (a == NULL) { PyErr_NoMemory(); return NULL; }
+    a->refs = 1;
+    lifetime_created++;
     return a;
+}
+
+// Frees `a` once no hook can fire any more (GIL held).
+static void admin_free(AdminHandle* a) {
+    Py_XDECREF(a->notify_cb);
+    PyMem_Free(a);
+    lifetime_freed++;
+}
+
+static void admin_unref(AdminHandle* a) {
+    if (--a->refs == 0) admin_free(a);
 }
 
 // Admin_AdminClient_new(config: dict[str, str]) -> (handle, error)
@@ -7020,7 +7313,7 @@ static PyObject* py_Admin_AdminClient_new(PyObject* self, PyObject* args) {
         a->owned = client;
         a->admin = client;
         if (ffi_raise((kafka_admin_Admin__set_callbacks_notify_err(a->admin, admin_callbacks_notify, a, &ffi_err), ffi_take(&ffi_err)))) {
-            PyMem_Free(a);
+            admin_free(a);
             a = NULL;
         }
     }
@@ -7035,7 +7328,7 @@ static PyObject* py_Admin_AdminClient_new(PyObject* self, PyObject* args) {
 }
 
 // Completion of `Admin_close_cb`: `cb()` runs from `Admin__execute_callbacks`
-// (or from `Admin_destroy`, which runs the still-pending callbacks). The C
+// (`Admin_destroy` runs no callback, so the teardown drains first). The C
 // API's close callback carries no error (`kafka_admin_Admin_close_cb_t` takes
 // only the opaque), so the Python callback takes no arguments. Reuses the
 // producer's `VoidCbCtx` for the callable reference.
@@ -7069,27 +7362,40 @@ static PyObject* py_Admin_close_cb(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-// Admin_destroy(handle): frees the client and the handle struct.
-// `_destroy` runs every still-pending callback exactly once, so it must run
-// with the GIL released (the callbacks re-acquire it).
+// Admin_destroy(handle) -> bool: destroys the client, once, as
+// Producer_destroy does (see "client lifetime"): called by the client's
+// `weakref.finalize`, never by `close()`. It runs no callback and does not
+// wait (what is still queued is dropped). False when refused (destroy_refused):
+// the notify hook runs on one of the client's threads, or this thread is inside
+// a call, callback or hook of the client. The struct, and the notify
+// callable, go with the last reference (Admin_retain).
 static PyObject* py_Admin_destroy(PyObject* self, PyObject* args) {
     kafka_common_Error_t *ffi_err = NULL;
     unsigned long long h;
     if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
     AdminHandle* a = admin_from_handle(h);
-    // Silence the notify hook first: `_destroy` runs the pending callbacks
-    // itself, and a scheduled drain racing the teardown would touch a freed
-    // client. The callable stays alive until `_destroy` has returned.
-    PyObject* notify_cb = a->notify_cb;
-    a->notify_cb = NULL;
-    kafka_common_Error_t* err = NULL;
-    Py_BEGIN_ALLOW_THREADS
-    err = (kafka_admin_Admin_destroy_err(a->owned, &ffi_err), ffi_take(&ffi_err));
-    Py_END_ALLOW_THREADS
-    // The client is freed even when its destroy panicked.
-    ffi_unraisable(err);
-    Py_XDECREF(notify_cb);
-    PyMem_Free(a);
+    if (a->destroyed) Py_RETURN_TRUE;
+    int ok;
+    DESTROY_CLIENT_ONCE(ok, kafka_admin_Admin_destroy_err(a->owned, &ffi_err));
+    if (!ok) Py_RETURN_FALSE;
+    lifetime_destroyed++;
+    a->destroyed = 1;
+    admin_unref(a);
+    Py_RETURN_TRUE;
+}
+
+// Admin_retain(handle) / Admin_release(handle): as Producer_retain.
+static PyObject* py_Admin_retain(PyObject* self, PyObject* args) {
+    unsigned long long h;
+    if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
+    admin_from_handle(h)->refs++;
+    Py_RETURN_NONE;
+}
+
+static PyObject* py_Admin_release(PyObject* self, PyObject* args) {
+    unsigned long long h;
+    if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
+    admin_unref(admin_from_handle(h));
     Py_RETURN_NONE;
 }
 
@@ -7120,7 +7426,21 @@ static PyObject* py_Admin__execute_callbacks(PyObject* self, PyObject* args) {
     unsigned long long h;
     if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
     AdminHandle* a = admin_from_handle(h);
+    if (a->destroyed) return PyLong_FromLong(0);
     int32_t n = kafka_admin_Admin__execute_callbacks_err(a->admin, &ffi_err);
+    kafka_common_Error_t* err = ffi_take(&ffi_err);
+    if (ffi_raise(err)) return NULL;
+    return PyLong_FromLong((long)n);
+}
+
+// Admin__pending_callbacks(handle) -> int: as Producer__pending_callbacks.
+static PyObject* py_Admin__pending_callbacks(PyObject* self, PyObject* args) {
+    kafka_common_Error_t *ffi_err = NULL;
+    unsigned long long h;
+    if (!PyArg_ParseTuple(args, "K", &h)) return NULL;
+    AdminHandle* a = admin_from_handle(h);
+    if (a->destroyed) return PyLong_FromLong(0);
+    int32_t n = kafka_admin_Admin__pending_callbacks_err(a->admin, &ffi_err);
     kafka_common_Error_t* err = ffi_take(&ffi_err);
     if (ffi_raise(err)) return NULL;
     return PyLong_FromLong((long)n);
@@ -8992,9 +9312,11 @@ typedef struct {
     PyObject_HEAD
     void* result;                   // OWNED `<Rpc>Result_t`
     const AdminResultDesc* desc;
+    PyObject* client;               // the Python client its futures keep alive (set_client), or NULL
 } AdminResultObject;
 
 static void AdminResult_dealloc(AdminResultObject* self) {
+    Py_CLEAR(self->client);
     if (self->result != NULL) {
         kafka_common_Error_t* err = NULL;
         self->desc->destroy(self->result, &err);
@@ -9056,8 +9378,9 @@ static PyObject* AdminResult_futures(AdminResultObject* self, PyObject* args) {
         if (ffi_raise((k = kafka_Map_key_err(map, i, &ffi_err), ffi_take(&ffi_err)))
             || (key = a->key(k)) == NULL
             || ffi_raise((f = kafka_Map_value_err(map, i, &ffi_err), ffi_take(&ffi_err)))
-            || (future = KafkaFuture_wrap_borrowed((kafka_common_KafkaFuture_t*)f, capsule, a->value,
-                                                  post == Py_None ? NULL : post)) == NULL
+            || (future = kafka_future_keep_client(
+                    KafkaFuture_wrap_borrowed((kafka_common_KafkaFuture_t*)f, capsule, a->value,
+                                              post == Py_None ? NULL : post), self->client)) == NULL
             || PyDict_SetItem(d, key, future) < 0) {
             Py_XDECREF(key);
             Py_XDECREF(future);
@@ -9116,9 +9439,22 @@ static PyObject* AdminResult_future(AdminResultObject* self, PyObject* args) {
         return NULL;
     }
     if (a->borrowed) {
-        return KafkaFuture_wrap_borrowed(f, (PyObject*)self, a->value, post == Py_None ? NULL : post);
+        return kafka_future_keep_client(
+            KafkaFuture_wrap_borrowed(f, (PyObject*)self, a->value, post == Py_None ? NULL : post),
+            self->client);
     }
-    return KafkaFuture_wrap_owned(f, a->value, post == Py_None ? NULL : post);
+    return kafka_future_keep_client(KafkaFuture_wrap_owned(f, a->value, post == Py_None ? NULL : post),
+                                    self->client);
+}
+
+// set_client(client) -> None: every future handed out from now on keeps
+// `client` alive until it is seen done (its `get_cb` delivery ran, or
+// `get_if_done` found it done), so a client the caller dropped keeps pumping
+// the deliveries its futures still owe (the keep-alive rule).
+static PyObject* AdminResult_set_client(AdminResultObject* self, PyObject* client) {
+    Py_INCREF(client);
+    Py_XSETREF(self->client, client);
+    Py_RETURN_NONE;
 }
 
 static PyMethodDef AdminResult_methods[] = {
@@ -9126,6 +9462,8 @@ static PyMethodDef AdminResult_methods[] = {
      "futures(name, post=None) -> {key: KafkaFuture} of a map accessor"},
     {"future", (PyCFunction)AdminResult_future, METH_VARARGS,
      "future(name, key=None, post=None) -> KafkaFuture of a one-future accessor"},
+    {"set_client", (PyCFunction)AdminResult_set_client, METH_O,
+     "set_client(client) -> None; the futures handed out keep the client alive until done"},
     {NULL}
 };
 
@@ -9156,6 +9494,7 @@ static PyObject* AdminResult_wrap(void* result, const AdminResultDesc* desc) {
     }
     r->result = result;
     r->desc = desc;
+    r->client = NULL;
     return (PyObject*)r;
 }
 
@@ -11923,14 +12262,18 @@ static PyMethodDef ProducerNativeMethods[] = {
      "Blocking send(handle, record, on_completion) -> owned_error_int; on_completion(meta | None, borrowed_error_int, callback_id) -> None | True"},
     {"Producer_send_cb", py_Producer_send_cb, METH_VARARGS,
      "send(handle, record, on_completion, resolve) -> owned_error_int; resolve(owned_error_int) runs here, before the call returns, when the producer takes or refuses the record at once, else from the callback pump once the queued record is handed to it"},
+    {"Producer_wait", py_Producer_wait, METH_VARARGS,
+     "Producer_wait(handle, timeout_ms) -> int: waits for the notify hook without running anything; -1 once destroyed"},
     {"Producer_poll", py_Producer_poll, METH_VARARGS,
-     "poll(timeout_ms): run queued callbacks on this thread, waiting up to timeout_ms; returns count"},
+     "poll(timeout_ms): run queued callbacks on this thread, waiting up to timeout_ms; returns count, -1 once destroyed"},
     {"Producer__set_callback_result", py_Producer__set_callback_result, METH_VARARGS,
      "Report a deferred delivery-callback result: (h, callback_id, exception | None)"},
     {"Producer__set_wake_fd", py_Producer__set_wake_fd, METH_VARARGS,
      "Set the write end of the socket pair the asyncio loop watches (-1: none)"},
     {"Producer__execute_callbacks", py_Producer__execute_callbacks, METH_VARARGS,
      "Run the queued callbacks on this thread; returns count"},
+    {"Producer__pending_callbacks", py_Producer__pending_callbacks, METH_VARARGS,
+     "The callbacks the producer still owes; never waits"},
     {"Producer_flush", py_Producer_flush, METH_VARARGS, "Blocking flush -> owned_error_int"},
     {"Producer_flush_cb", py_Producer_flush_cb, METH_VARARGS, "Queued flush; cb(owned_error_int)"},
     {"Producer_partitions_for", py_Producer_partitions_for, METH_VARARGS,
@@ -11964,7 +12307,9 @@ static PyMethodDef ProducerNativeMethods[] = {
     {"Producer_close_with_timeout_cb", py_Producer_close_with_timeout_cb, METH_VARARGS,
      "Queued close(Duration)(timeout_ms, cb); cb(owned_error_int)"},
     {"Producer_destroy", py_Producer_destroy, METH_VARARGS,
-     "Free the class handle (runs still-pending callbacks) and the C struct"},
+     "Destroy the class handle once (never blocks, runs no callback); False when refused"},
+    {"Producer_retain", py_Producer_retain, METH_VARARGS, "One more reference to the C struct"},
+    {"Producer_release", py_Producer_release, METH_VARARGS, "Drop a reference taken with Producer_retain"},
     {"MockProducer_complete_next", py_MockProducer_complete_next, METH_VARARGS,
      "Complete the next pending send successfully"},
     {"MockProducer_error_next", py_MockProducer_error_next, METH_VARARGS,
@@ -12006,9 +12351,12 @@ static PyMethodDef ProducerNativeMethods[] = {
     // receives the same payload the blocking form returns.
     {"Consumer_MockConsumer_new", py_Consumer_MockConsumer_new, METH_VARARGS, "Create a MockConsumer; returns a handle"},
     {"Consumer_KafkaConsumer_new", py_Consumer_KafkaConsumer_new, METH_VARARGS, "Create a KafkaConsumer from a config dict; returns (handle, error)"},
-    {"Consumer_destroy", py_Consumer_destroy, METH_VARARGS, "Destroy a consumer handle (runs the still pending callbacks)"},
+    {"Consumer__release_callbacks", py_Consumer__release_callbacks, METH_VARARGS,
+     "Release the listener and the parked commit callbacks (close())"},
+    {"Consumer_destroy", py_Consumer_destroy, METH_VARARGS, "Destroy the consumer once (never blocks, runs no callback); False when refused"},
     {"Consumer_wakeup", py_Consumer_wakeup, METH_VARARGS, "Wake up a blocked operation"},
     {"Consumer__execute_callbacks", py_Consumer__execute_callbacks, METH_VARARGS, "Run the queued callbacks on this thread; returns how many ran"},
+    {"Consumer__pending_callbacks", py_Consumer__pending_callbacks, METH_VARARGS, "The callbacks the consumer still owes; never waits"},
     {"Consumer__set_callbacks_notify", py_Consumer__set_callbacks_notify, METH_VARARGS, "Register the callable fired when callbacks become pending"},
     {"Consumer__set_callback_result", py_Consumer__set_callback_result, METH_VARARGS, "Report a deferred listener result: (h, callback_id, exception | message | None)"},
     {"Consumer_assignment", py_Consumer_assignment, METH_VARARGS, "(list[(topic, partition)] | None, err | None)"},
@@ -12127,11 +12475,16 @@ static PyMethodDef ProducerNativeMethods[] = {
     {"MockConsumer_last_poll_timeout", py_MockConsumer_last_poll_timeout, METH_VARARGS, "Mock: the timeout (ms) of the last poll()"},
     // ---- Admin ----
     {"Admin_AdminClient_new", py_Admin_AdminClient_new, METH_VARARGS, "Admin_AdminClient_new(config: dict[str, str]) -> (handle, error)"},
-    {"Admin_destroy", py_Admin_destroy, METH_VARARGS, "Admin_destroy(handle): destroy the client (runs the still pending callbacks)"},
+    {"Admin_destroy", py_Admin_destroy, METH_VARARGS, "Admin_destroy(handle): destroy the client once (never blocks, runs no callback); False when refused"},
+    {"Admin_retain", py_Admin_retain, METH_VARARGS, "One more reference to the handle struct"},
+    {"Admin_release", py_Admin_release, METH_VARARGS, "Drop a reference taken with Admin_retain"},
+    {"_lifetime_counters", py_lifetime_counters, METH_NOARGS,
+     "(created, destroyed, freed): client structs allocated, clients destroyed, structs freed"},
     {"Admin_close_cb", py_Admin_close_cb, METH_VARARGS, "Admin_close_cb(handle, timeout_ms, cb): close twin; cb() queued on the callbacks vector when the close completed; -1 = Java's no-timeout close()"},
     {"Admin__set_callbacks_notify", py_Admin__set_callbacks_notify, METH_VARARGS, "Admin__set_callbacks_notify(handle, cb | None): cb() fires when the callback queue goes non-empty (schedule only)"},
     {"Admin__config_future", py_Admin__config_future, METH_VARARGS, "Admin__config_future(result, accessor, [(name, value | None)], post) -> KafkaFuture: tests only, a completed Config future through the result table's converter"},
     {"Admin__execute_callbacks", py_Admin__execute_callbacks, METH_VARARGS, "Admin__execute_callbacks(handle) -> number of pending completion callbacks run on this thread"},
+    {"Admin__pending_callbacks", py_Admin__pending_callbacks, METH_VARARGS, "Admin__pending_callbacks(handle) -> the callbacks the client still owes; never waits"},
     {"Admin_create_topics", py_Admin_create_topics, METH_VARARGS, "Admin_create_topics(handle, topics, options) -> AdminResult"},
     {"Admin_delete_topics", py_Admin_delete_topics, METH_VARARGS, "Admin_delete_topics(handle, form, names_or_ids, options) -> AdminResult"},
     {"Admin_list_topics", py_Admin_list_topics, METH_VARARGS, "Admin_list_topics(handle, options) -> AdminResult"},

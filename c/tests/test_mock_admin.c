@@ -59,17 +59,6 @@ void tearDown(void) {}
 // Fixture and the admin callback pump
 // ---------------------------------------------------------------------------
 
-/* test_support.h ships the producer and consumer pump installers; the admin
- * one lives here, binding the pump to the mock's `Admin` view. */
-static int32_t callback_pump_execute_admin(const void *client) {
-    return kafka_admin_Admin__execute_callbacks((const kafka_admin_Admin_t *)client);
-}
-
-static void admin_callback_pump_install(callback_pump_t *pump, const kafka_admin_Admin_t *admin) {
-    callback_pump_init(pump, admin, callback_pump_execute_admin);
-    kafka_admin_Admin__set_callbacks_notify(admin, callback_pump_notify, pump);
-}
-
 typedef struct {
     kafka_admin_MockAdminClient_t *mock;
     const kafka_admin_Admin_t *admin; /* the `__as_Admin` view, never destroyed */
@@ -94,7 +83,11 @@ static void fixture_init(fixture_t *f, int32_t num_brokers) {
     admin_callback_pump_install(&f->pump, f->admin);
 }
 
+/* Destroys the mock once it owes nothing (`callback_pump_settle`,
+ * test_support.h): a notify hook may still run on a Rust thread after its
+ * completion ran here, and a destroy while it runs aborts. */
 static void fixture_destroy(fixture_t *f) {
+    TEST_ASSERT_TRUE(callback_pump_settle(&f->pump, 0));
     kafka_admin_MockAdminClient_destroy(f->mock);
     callback_pump_destroy(&f->pump);
 }
@@ -1010,9 +1003,9 @@ static void test_mock_admin_close_async(void) {
     fixture_destroy(&f);
 }
 
-/* `_destroy` runs the callbacks still pending, so a `close_cb` nobody pumped
- * fires exactly once, during the destroy. */
-static void test_mock_admin_destroy_runs_pending_close_callback(void) {
+/* `_destroy` runs no callback, so a `close_cb` nobody pumped is dropped,
+ * never fired. */
+static void test_mock_admin_destroy_drops_pending_close_callback(void) {
     fixture_t f;
     fixture_init(&f, 1);
     close_result_t result;
@@ -1021,8 +1014,11 @@ static void test_mock_admin_destroy_runs_pending_close_callback(void) {
     /* Wait for the completion to be queued, without running it. */
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
+    /* The queued completion; the hook that announced it has returned once
+     * this reads 1. */
+    TEST_ASSERT_TRUE(callback_pump_settle(&f.pump, 1));
     kafka_admin_MockAdminClient_destroy(f.mock);
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
     callback_pump_destroy(&f.pump);
 }
 
@@ -5352,7 +5348,7 @@ int main(void) {
     RUN_TEST(test_mock_admin_describe_consumer_groups_result_new);
     RUN_TEST(test_mock_admin_describe_classic_groups_result_new);
     RUN_TEST(test_mock_admin_close_async);
-    RUN_TEST(test_mock_admin_destroy_runs_pending_close_callback);
+    RUN_TEST(test_mock_admin_destroy_drops_pending_close_callback);
     RUN_TEST(test_admin_client_config_lifecycle);
     RUN_TEST(test_admin_client_create_rejects_empty_bootstrap);
     RUN_TEST(test_mock_admin_create_topics_sync);

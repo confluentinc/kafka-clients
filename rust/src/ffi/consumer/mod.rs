@@ -57,9 +57,37 @@
 //! [`kafka_consumer_Consumer__set_callback_result`], from inside the
 //! function or later from any thread; the operation waits for that report
 //! (a C implementation that never reports hangs it, as a Java listener that
-//! never returns would). Destroying the class handle wakes the
-//! operation still waiting (it fails with `kafka_common_Error_is_wakeup_error`)
-//! and runs the callbacks still pending so each fires exactly once.
+//! never returns would).
+//!
+//! # Destroy
+//!
+//! `_destroy` on a class handle never blocks and never runs a callback
+//! (CLAUDE.md §4): it releases the handle, drops the queued listener and
+//! commit-callback invocations and `_cb` completions without invoking them
+//! (each freeing what it owns), and returns. Each callback therefore fires at
+//! most once, and exactly once when the caller closes the consumer and pumps
+//! [`kafka_consumer_Consumer__execute_callbacks`] until its completion fired
+//! before it destroys it. `_destroy` never waits: called while one of the
+//! caller's functions runs on another thread (the notify hook, a C
+//! deserializer), or on a thread inside the consumer (inside a listener or
+//! commit callback it runs, its notify hook, a C deserializer, or any other
+//! call on its handle or on a `ConsumerHandle` of it), it fails as a type
+//! precondition and leaves the handle as it was ([`ClientGate`]). Once it
+//! returned, none of them runs on a consumer
+//! thread and none starts. Anything called on the handle after `_destroy`, a
+//! late [`kafka_consumer_Consumer__set_callback_result`] included, is the
+//! caller's error, which cannot be detected.
+//!
+//! The consumer then finishes on its own, on its runtime: an operation still
+//! running is woken, and a `KafkaConsumer` is closed as `close()` closes it,
+//! with no listener or commit callback invoked, since those run only inside
+//! the consumer's own calls (a listener or callback the close would invoke
+//! counts as returned): within the default close timeout the member leaves
+//! its group, and the offsets are committed when `enable.auto.commit` is set,
+//! as Java's `close()` does. A C deserializer is not called after `_destroy`.
+//! The runtime stops by itself once that work and the tasks of the `_cb`
+//! calls still running are gone. A `MockConsumer` is not closed: Java's
+//! `MockConsumer.close()` only marks it closed.
 //!
 //! # Generic types
 //!
@@ -91,17 +119,16 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-
-use tokio::task::JoinHandle;
 
 use crate::common::Error;
 use crate::consumer::{ConsumerHandle, KafkaConsumer, MockConsumer};
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr};
 use crate::ffi::callback_result::{CallbackResults, INVOKER_RESULTS};
 use crate::ffi::cancellation_token::{Cancellation, kafka_CancellationToken_t, register};
+use crate::ffi::client_gate::ClientGate;
 use crate::ffi::common::metrics::metrics_view::{box_metrics_view, kafka_common_metrics_MetricsView_t};
 use crate::ffi::common::partition_info::partition_info_list;
 use crate::ffi::common::topic_partition::{
@@ -109,14 +136,14 @@ use crate::ffi::common::topic_partition::{
     topic_partition_i64_map, topic_partition_ref,
 };
 use crate::ffi::common::{
-    box_error, catch_task_panic, deliver_panic, deliver_panic_i64, deliver_panic_optional_i64, deliver_panic_value,
-    in_tokio_runtime, init_default_logger, kafka_common_Error_t, spawn_callback_task, spawn_teardown, take_error,
+    ClientRuntime, box_error, catch_task_panic, deliver_panic, deliver_panic_i64, deliver_panic_optional_i64,
+    deliver_panic_value, init_default_logger, kafka_common_Error_t, spawn_callback_task, take_error,
 };
 use crate::ffi::common::{deliver_unit, deliver_value};
 use crate::ffi::consumer::close_options::{close_options_ref, kafka_consumer_CloseOptions_t};
 use crate::ffi::consumer::consumer_group_metadata::box_group_metadata;
 pub(crate) use crate::ffi::consumer::consumer_group_metadata::{
-    group_metadata_ref, kafka_consumer_ConsumerGroupMetadata_t,
+    group_metadata_for_call, kafka_consumer_ConsumerGroupMetadata_t,
 };
 use crate::ffi::consumer::consumer_handle::{box_consumer_handle, kafka_consumer_ConsumerHandle_t};
 use crate::ffi::consumer::consumer_rebalance_listener::{kafka_consumer_ConsumerRebalanceListener_t, listener_adapter};
@@ -239,6 +266,13 @@ impl Delivery {
         &self.results
     }
 
+    /// Whether the consumer's handle was destroyed: no interface method is
+    /// invoked any more, the listener and commit callback adapters return
+    /// at once as if the method had returned (see [`ConsumerClassHandle::destroy`]).
+    pub(crate) fn is_released(&self) -> bool {
+        self.queue.is_released()
+    }
+
     #[cfg(test)]
     pub(crate) fn queue(&self) -> &CallbackQueue {
         &self.queue
@@ -268,9 +302,8 @@ pub(crate) struct Client {
     /// Java's single-owner check (`KafkaConsumer.acquire`).
     busy: AtomicBool,
     delivery: Arc<Delivery>,
-    runtime: tokio::runtime::Handle,
-    /// Tasks spawned by `_cb` calls, awaited by `destroy`.
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The runtime, kept running by this state.
+    runtime: Arc<ClientRuntime>,
     /// The consumer's reentrancy handle, also what `wakeup` goes through
     /// so it never touches the consumer an operation may be borrowing.
     handle: ConsumerHandle,
@@ -345,24 +378,21 @@ impl Client {
         self.owns
     }
 
-    /// Spawns `future` on the client's runtime and remembers it for `destroy`.
-    ///
-    /// The registration has two phases, so nothing that can panic runs once the
-    /// task exists: the `tasks` lock and the room for the handle are taken first,
-    /// the spawn aborts the process if it panics ([`spawn_callback_task`]), and
-    /// the push cannot reallocate. A `_cb` entry point's guard can then queue its
-    /// completion on a panic without a task already spawned queueing a second
-    /// one, and `destroy` never misses a task (§4 item 6 of
-    /// `design/current/appsec-7665-4521-ffi-panic-guard.md`). A spawned task that
-    /// takes this lock itself waits only for the push.
+    /// Spawns `future` on the client's runtime. The task holds the runtime,
+    /// which therefore runs until it ends, also when the class handle is
+    /// destroyed first.
     pub(crate) fn spawn<F>(&self, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        tasks.retain(|task| !task.is_finished());
-        tasks.reserve(1);
-        tasks.push(spawn_callback_task(&self.runtime, future));
+        let runtime = Arc::clone(&self.runtime);
+        // The callback the task queues is owed from now (`__pending_callbacks`).
+        let ticket = self.delivery.queue.ticket();
+        drop(spawn_callback_task(&self.runtime, async move {
+            let _running = runtime;
+            future.await;
+            drop(ticket);
+        }));
     }
 
     /// Drives `future` on the calling thread with the blocking flag set, so
@@ -403,26 +433,29 @@ impl Drop for BlockingGuard<'_> {
 
 /// The class handle behind `kafka_consumer_KafkaConsumer_t`,
 /// `kafka_consumer_MockConsumer_t` and their `kafka_consumer_Consumer_t`
-/// views: the shared client and the runtime that drives it. `#[repr(C)]`
-/// with the client first, so the `Consumer_t` pointer is the handle pointer and
-/// [`client_ref`] reads the `Arc` straight from it.
+/// views: the shared client, which owns the runtime that drives it.
+/// `#[repr(C)]` with the client first, so the `Consumer_t` pointer is the
+/// handle pointer and [`client_ref`] reads the `Arc` straight from it.
 #[repr(C)]
 pub(crate) struct ConsumerClassHandle {
     client: Arc<Client>,
-    runtime: tokio::runtime::Runtime,
 }
 
 impl ConsumerClassHandle {
     /// Builds the consumer with `make`, inside the context of a fresh
     /// multi-thread runtime (an `AsyncKafkaConsumer` spawns its background
     /// task on construction).
-    pub(crate) fn new(owns: Owns, make: impl FnOnce() -> Result<ConsumerKind, Error>) -> Result<Box<Self>, Error> {
+    ///
+    /// `gate` is the consumer's gate ([`ClientGate`]), which its notify hook
+    /// and its C deserializers enter: `destroy` releases it, and they are not
+    /// called after it.
+    pub(crate) fn new(
+        owns: Owns,
+        gate: Arc<ClientGate>,
+        make: impl FnOnce() -> Result<ConsumerKind, Error>,
+    ) -> Result<Box<Self>, Error> {
         init_default_logger();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("kafka-consumer-ffi")
-            .build()
-            .expect("tokio runtime");
+        let runtime = ClientRuntime::new("kafka-consumer-ffi");
         let kind = {
             let _enter = runtime.enter();
             make()?
@@ -432,16 +465,15 @@ impl ConsumerClassHandle {
             consumer: UnsafeCell::new(kind),
             busy: AtomicBool::new(false),
             delivery: Arc::new(Delivery {
-                queue: CallbackQueue::new(),
+                queue: CallbackQueue::with_gate(gate),
                 blocking: AtomicBool::new(false),
                 results: Arc::new(CallbackResults::new()),
             }),
-            runtime: runtime.handle().clone(),
-            tasks: Mutex::new(Vec::new()),
+            runtime,
             handle,
             owns,
         });
-        Ok(Box::new(Self { client, runtime }))
+        Ok(Box::new(Self { client }))
     }
 
     /// The `Consumer` view of this handle (see the module docs).
@@ -449,110 +481,99 @@ impl ConsumerClassHandle {
         self as *const Self as *mut kafka_consumer_Consumer_t
     }
 
-    /// Tears the handle down ([`Self::teardown`]) on the calling thread, or,
-    /// called inside a tokio runtime, where `teardown`'s `block_on` would
-    /// panic, on a new thread, returning at once (see [`spawn_teardown`]);
-    /// the pending callbacks then fire on that thread.
-    ///
-    /// # Safety
-    ///
-    /// As for [`Self::teardown`].
-    pub(crate) unsafe fn destroy(handle: *mut Self) {
-        if in_tokio_runtime() {
-            /// # Safety
-            ///
-            /// As for [`ConsumerClassHandle::teardown`], on `handle as *mut
-            /// ConsumerClassHandle`.
-            unsafe fn teardown(handle: usize) {
-                // SAFETY: Per this function's `# Safety`, the address meets `teardown`'s.
-                unsafe { ConsumerClassHandle::teardown(handle as *mut ConsumerClassHandle) };
-            }
-            // SAFETY: Per this function's `# Safety`, `handle` meets `teardown`'s `# Safety`, and
-            // this is its only teardown; `teardown` waits with `block_on`, which is sound on the
-            // new thread, outside any runtime.
-            unsafe { spawn_teardown("kafka-consumer-destroy", handle as usize, teardown) };
-        } else {
-            // SAFETY: Per this function's `# Safety`, as `teardown` requires.
-            unsafe { Self::teardown(handle) };
-        }
+    /// The runtime of this handle, for a test that watches it stop once the
+    /// handle is destroyed.
+    #[cfg(test)]
+    pub(crate) fn runtime_for_test(&self) -> std::sync::Weak<ClientRuntime> {
+        Arc::downgrade(&self.client.runtime)
     }
 
-    /// Wakes and awaits every spawned task, fires the pending callbacks, drops
-    /// the consumer inside the runtime context, shuts the runtime down and frees
-    /// the handle.
-    ///
-    /// The queue is drained *while* the tasks are awaited: a `_cb` task may
-    /// be waiting for the report of a listener or commit-callback invocation
-    /// that sits queued for `__execute_callbacks`, so awaiting it first would
-    /// never return. Every pending callback thus fires exactly once, on the
-    /// destroying thread.
-    ///
-    /// The handle is reached through shared references until then and freed
-    /// only at the end, because those callbacks report through
-    /// `__set_callback_result` on this very handle, from the destroying
-    /// thread or another one. A report reads the handle only to clone the
-    /// registry's `Arc`, before it delivers, and the task waiting for that
-    /// delivery holds this call up, so no report still reads the handle once
-    /// it is freed.
-    ///
-    /// A panic caught earlier may have poisoned `tasks`; it is taken
-    /// regardless, so the handle is still freed and every pending callback
-    /// still fires exactly once.
+    /// Releases the handle without waiting and without running a callback:
+    /// the queued callbacks and `_cb` completions are dropped, as is every one
+    /// queued later, and no interface method of the consumer (a listener, a
+    /// commit callback, a C deserializer) is invoked any more; the invocations
+    /// awaiting their report count as returned. An operation still running
+    /// is woken. A task on the client's runtime then closes a `KafkaConsumer`
+    /// as `close()` closes it, without a callback (see the module docs,
+    /// "Destroy"), and drops it; the runtime stops once that task and the
+    /// tasks of the `_cb` calls still running are gone ([`ClientRuntime`]).
+    /// A mock with no operation in flight has no work left: it is dropped
+    /// before this returns.
     ///
     /// # Safety
     ///
     /// `handle` must be an owned handle, the `Box::into_raw` of a
-    /// `Box<ConsumerClassHandle>` not yet destroyed, that no other call uses
-    /// at the same time except the `__set_callback_result` reports of the
-    /// callbacks this call runs or waits for; it is freed here.
-    unsafe fn teardown(handle: *mut Self) {
-        {
-            // SAFETY: Per this function's `# Safety`, `handle` is a live `Box<ConsumerClassHandle>`
-            // not yet destroyed, and the only other users are reports, which take shared references
-            // too, so a shared reference to it is valid until the `Box::from_raw` below, which comes
-            // after this block's last use of it.
-            let Self { client, runtime } = unsafe { &*handle };
-            loop {
-                let tasks: Vec<JoinHandle<()>> =
-                    std::mem::take(&mut *client.tasks.lock().unwrap_or_else(PoisonError::into_inner));
-                if tasks.is_empty() {
-                    break;
-                }
-                runtime.block_on(async {
-                    for mut task in tasks {
-                        // Wake the operation the task awaits (`wakeup` goes
-                        // through the reentrancy handle, never the consumer the
-                        // task borrows), so a `poll_cb` with a long timeout
-                        // returns `WakeupError` instead of holding destroy up
-                        // for the whole timeout. Once per task: the one after
-                        // it may start its wait only once this one returns.
-                        client.handle.wakeup();
-                        loop {
-                            client.delivery.queue.execute();
-                            // Both branches are cancellation-safe: polling a
-                            // `JoinHandle` has no side effect, and a push that
-                            // races the `notified()` leaves its permit behind.
-                            tokio::select! {
-                                _ = &mut task => break,
-                                () = client.delivery.queue.pushed() => {},
-                            }
-                        }
-                    }
-                });
-            }
-            client.delivery.queue.execute();
+    /// `Box<ConsumerClassHandle>` not yet destroyed, that no call on another
+    /// thread uses at the same time; it is freed here, unless the calling
+    /// thread is inside a call on the consumer (a callback, a C function of
+    /// the caller's, an export on the handle) or a C function of the caller's
+    /// (the notify hook, a C deserializer) runs on another thread: that is a
+    /// type precondition of `export`, the `_destroy` calling this, which then
+    /// fails without waiting and leaves the handle as it was
+    /// ([`ClientGate::release`]).
+    pub(crate) unsafe fn destroy(handle: *mut Self, export: &str) {
+        // SAFETY: Per this function's `# Safety`, `handle` is a live handle, read here only.
+        let live = unsafe { &*handle };
+        let queue = &live.client.delivery.queue;
+        if let Err(error) = queue.gate().release(
+            export,
+            crate::ffi::client_gate::handle_range(live),
+            queue.is_executing_on_current_thread(),
+        ) {
+            fail(error);
         }
         // SAFETY: Per this function's `# Safety`, `handle` is the `Box::into_raw` of a
-        // `Box<ConsumerClassHandle>` not yet destroyed, so taking it back frees it exactly once. The
-        // shared reference above is no longer used, and no report still reads the handle: every
-        // task is finished, so the reports they waited for were delivered, and a report reads the
-        // handle only before it delivers (see the docs above).
-        let Self { client, runtime } = *unsafe { Box::from_raw(handle) };
-        {
-            let _enter = runtime.enter();
+        // `Box<ConsumerClassHandle>` not yet destroyed, so taking it back frees it exactly once; no
+        // call on the calling thread uses it (the release above refused one).
+        let Self { mut client } = *unsafe { Box::from_raw(handle) };
+        client.delivery.queue.release();
+        client.delivery.results.release();
+        // A mock has no background work to finish: with no operation of it in flight it is
+        // dropped here, what it holds (an exception set to be thrown, say) with it.
+        if Arc::get_mut(&mut client).is_some_and(|only| matches!(only.consumer.get_mut(), ConsumerKind::Mock(_))) {
+            client.delivery.queue.mark_client_stopped();
             drop(client);
+            return;
         }
-        runtime.shutdown_timeout(Duration::from_secs(5));
+        let releasing = Arc::clone(&client);
+        spawn_callback_task(&client.runtime, async move {
+            close_released(&releasing).await;
+            releasing.delivery.queue.mark_client_stopped();
+        });
+    }
+}
+
+/// What a consumer's `destroy` leaves running: wakes an operation still
+/// holding the consumer until it lets it go, then closes a `KafkaConsumer`
+/// as `close()` closes it (Java's default close: the group is left, the
+/// offsets are committed when auto-commit is enabled, within the default
+/// close timeout), with no listener or commit callback invoked, since those
+/// run only inside the consumer's own calls. The mock is not closed: Java's
+/// `MockConsumer.close()` only marks it closed.
+async fn close_released(client: &Arc<Client>) {
+    let mut guard = loop {
+        match client.acquire() {
+            Ok(guard) => break guard,
+            Err(_) => {
+                // Wakes the operation in flight (`wakeup` goes through the reentrancy handle,
+                // never the consumer the operation borrows), which then returns `WakeupError`.
+                client.handle.wakeup();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            },
+        }
+    };
+    if !matches!(guard.kind_mut(), ConsumerKind::Async(_)) {
+        return;
+    }
+    for _ in 0..2 {
+        match catch_task_panic("kafka_consumer_KafkaConsumer_destroy", guard.consumer_mut().close()).await {
+            // A wakeup the operation woken above did not take ends this close at once: the token
+            // is rotated, so the second close runs.
+            Err(error) if error.is_wakeup_error() => continue,
+            Err(error) => log::warn!("Closing the consumer after its handle was destroyed failed: {error}"),
+            Ok(()) => {},
+        }
+        return;
     }
 }
 
@@ -633,9 +654,9 @@ pub(crate) fn ms(timeout: i64) -> Result<Duration, Error> {
 /// consumer, is reported the same way; its id says so and `self_` is then
 /// not read, so it may be any consumer or `NULL`.
 ///
-/// Callable from inside the method or later, from any thread, including
-/// while `kafka_consumer_KafkaConsumer_destroy` or `kafka_consumer_MockConsumer_destroy`
-/// runs the consumer's pending callbacks, but never once it returned. A
+/// Callable from inside the method or later, from any thread, but never once
+/// `kafka_consumer_KafkaConsumer_destroy` or `kafka_consumer_MockConsumer_destroy`
+/// was called: the destroy counts the methods still unreported as returned. A
 /// second report for the same id, or one for an id the consumer did not
 /// issue, is ignored: its error is freed and its `result` is not taken.
 ///
@@ -669,12 +690,11 @@ pub unsafe extern "C" fn kafka_consumer_Consumer__set_callback_result(
         INVOKER_RESULTS.complete(callback_id, result, error);
     } else {
         // SAFETY: Per this function's `# Safety`, `self_` is the live consumer handle that issued
-        // the untagged `callback_id`, as `client_ref` requires, possibly while its destroy runs, which
-        // reaches the handle through shared references only until it frees it. The reference is used
-        // only to clone the registry's `Arc`, before the report is delivered, so the handle is not
-        // read once the sink ran, which is what lets that destroy free it afterwards.
-        let results = Arc::clone(unsafe { client_ref(self_, "self_") }.delivery.results());
-        results.complete(callback_id, result, error);
+        // the untagged `callback_id`, as `client_ref` requires, alive for this call.
+        unsafe { client_ref(self_, "self_") }
+            .delivery
+            .results()
+            .complete(callback_id, result, error);
     }
 }
 
@@ -6386,11 +6406,36 @@ pub type kafka_consumer_Consumer_callbacks_notify_fn_t = Option<unsafe extern "C
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_Consumer__execute_callbacks(self_: *const kafka_consumer_Consumer_t) -> i32 {
-    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
-    // as `client_ref` requires; a callback that runs here and calls the consumer again takes its
-    // own reference, and none takes a `&mut` to the handle (its destroy is excluded while this call
-    // uses it).
+    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `client_ref` requires,
+    // alive for this call: a callback of the drain cannot destroy it (the client gate refuses a
+    // `_destroy` inside a call on the client).
     unsafe { client_ref(self_, "self_") }.delivery.queue.execute()
+}
+
+/// How many callbacks the client still owes: queued and not yet run by
+/// `kafka_consumer_Consumer__execute_callbacks`, running in one, or still to be queued by
+/// an operation in progress (a `_cb` call, a `kafka_common_KafkaFuture_get_cb`
+/// on one of its futures, owed until that future completes), and a call of the notify hook announcing queued callbacks until it returned. It never waits.
+///
+/// A binding that runs every callback before the consumer's `_destroy`
+/// (which runs none) drains until this reads 0 once its close has completed
+/// and no call of its own into the client is in flight: nothing is queued
+/// after that, so no completion is left for the destroy to drop, and no notify hook call runs to make the destroy fail.
+///
+/// # Returns
+///
+/// The count, at most `INT32_MAX`.
+///
+/// # Safety
+///
+/// `self_` must be a live handle.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_consumer_Consumer__pending_callbacks(self_: *const kafka_consumer_Consumer_t) -> i32 {
+    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `client_ref` requires;
+    // the reference is used only within this call.
+    let outstanding = unsafe { client_ref(self_, "self_") }.delivery().queue.outstanding();
+    i32::try_from(outstanding).unwrap_or(i32::MAX)
 }
 
 /// Installs the hook fired once each time the callback vector goes from

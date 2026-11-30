@@ -40,15 +40,18 @@
 //! blocking consumer operation invoked on the calling thread, i.e. from a
 //! thread already inside the runtime's `block_on`; a nested `block_on`
 //! there is forbidden by tokio. So every blocking handle operation spawns
-//! its future as a task of the consumer, which destroying the class handle
-//! joins, and waits for the result on a channel, whichever thread it is
+//! its future as a task of the consumer and waits for the result on a
+//! channel, whichever thread it is
 //! called from; a panic on that task is returned as the operation's error,
 //! as the header's panic contract states. A `_cb` handle operation
 //! queues its completion on the consumer's callbacks vector like every
 //! other `_cb`. The handle holds the consumer weakly: once the consumer is
 //! destroyed its operations fail with `LocalIllegalState`, and a `_cb`
 //! called then fires `cb` inline with that error (there is no vector left
-//! to queue on).
+//! to queue on). A commit callback that a blocking handle operation runs on
+//! the calling thread runs inside a call on the consumer: the consumer's
+//! `_destroy` called there fails as a type precondition and leaves the
+//! consumer as it was, as from inside any other call or callback of it.
 
 #![expect(non_camel_case_types)]
 
@@ -128,6 +131,12 @@ fn destroyed() -> Error {
 }
 
 impl HandleInner {
+    /// The consumer, until its class handle is destroyed: what the destroy
+    /// leaves running still holds it, but no callback of it can run any more.
+    fn client(&self) -> Option<Arc<Client>> {
+        self.client.upgrade().filter(|client| !client.delivery().is_released())
+    }
+
     /// Drives `future` as a tracked task of the consumer and waits for it
     /// (see the module docs for why not `block_on`). A panic inside
     /// `future` is returned as the
@@ -139,9 +148,12 @@ impl HandleInner {
         T: Send + 'static,
         F: Future<Output = Result<T, Error>> + Send + 'static,
     {
-        let Some(client) = self.client.upgrade() else {
+        let Some(client) = self.client() else {
             return Err(destroyed());
         };
+        // The commit callbacks this call runs below are the consumer's: its `_destroy` fails inside
+        // them, as inside any other call on the consumer.
+        crate::ffi::client_gate::mark_call_on(client.delivery.queue.gate());
         // The fail point is taken on the calling thread and fired inside the
         // task, so a test can make the task itself panic.
         #[cfg(test)]
@@ -200,7 +212,7 @@ impl HandleInner {
     {
         #[cfg(test)]
         crate::ffi::common::fail_point::hit();
-        match self.client.upgrade() {
+        match self.client() {
             Some(client) => {
                 let client2 = Arc::clone(&client);
                 client.spawn(async move {
@@ -240,7 +252,7 @@ unsafe fn completion_sink(self_: *const kafka_consumer_ConsumerHandle_t) -> impl
         // SAFETY: Per this function's `# Safety`, a non-NULL `self_` is a live handle, alive for
         // this expression, the only use of the reference, as `inner` requires; the sink keeps the
         // upgraded `Arc`, if any, not the reference.
-        unsafe { inner(self_, "self_") }.client.upgrade()
+        unsafe { inner(self_, "self_") }.client()
     };
     move |job| match client {
         Some(client) => client.delivery.queue.push(job),
@@ -3471,7 +3483,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_callbac
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
     // as `inner` requires.
     let inner = unsafe { inner(self_, "self_") };
-    let Some(client) = inner.client.upgrade() else {
+    let Some(client) = inner.client() else {
         // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
         return unsafe { deliver_unit(Err(destroyed()), out_err) };
     };
@@ -3621,7 +3633,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_with_offsets
     // `kafka_common_TopicPartition_t *` to `kafka_consumer_OffsetAndMetadata_t *` that no other
     // call mutates during this one, as `map_offset_and_metadata` requires; the entries are copied.
     let offsets = unsafe { map_offset_and_metadata(offsets, "offsets") };
-    let Some(client) = inner.client.upgrade() else {
+    let Some(client) = inner.client() else {
         // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
         return unsafe { deliver_unit(Err(destroyed()), out_err) };
     };

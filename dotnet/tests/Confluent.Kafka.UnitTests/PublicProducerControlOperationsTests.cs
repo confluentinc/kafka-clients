@@ -152,12 +152,12 @@ public sealed class PublicProducerControlOperationsTests
         const int maxBlockMs = 60000;
         string topic = Topic("dispose-partitions-for");
         Task<IReadOnlyList<PartitionInfo>> partitions;
-        DestroyLog destroys;
+        TeardownLog teardowns;
         int closingThread;
         if (flavor == SyncFlavor)
         {
             KafkaProducer<byte[], byte[]> producer = Sync(maxBlockMs);
-            destroys = WatchDestroy(producer);
+            teardowns = WatchTeardown(producer);
             partitions = Task.Factory.StartNew(
                 () => producer.PartitionsFor(topic),
                 CancellationToken.None,
@@ -181,7 +181,7 @@ public sealed class PublicProducerControlOperationsTests
         else
         {
             AsyncKafkaProducer<byte[], byte[]> producer = await Async(maxBlockMs);
-            destroys = WatchDestroy(producer);
+            teardowns = WatchTeardown(producer);
             partitions = producer.PartitionsFor(topic);
             await Task.Delay(Settle);
             Assert.False(partitions.IsCompleted, "PartitionsFor did not wait for metadata");
@@ -193,7 +193,7 @@ public sealed class PublicProducerControlOperationsTests
         KafkaException failed = await Assert.ThrowsAsync<KafkaException>(() => TestTimeout.Run(() => partitions, Deadline));
         Assert.Equal("Requested metadata update after close", failed.Message);
 
-        (int destroyThread, string? destroyThreadName) = Assert.Single(destroys.Destroys());
+        (int destroyThread, string? destroyThreadName) = Assert.Single(teardowns.Teardowns());
         Assert.NotEqual(NativeProducer.CompletionThreadName, destroyThreadName);
         Assert.NotEqual(NativeProducer.PumpThreadName, destroyThreadName);
         if (flavor == SyncFlavor)

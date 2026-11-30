@@ -26,13 +26,19 @@ namespace Confluent.Kafka.Internal;
 /// <summary>
 /// One send's state, the <c>self</c> of its <c>kafka_producer_Callback_t</c>: the user's delivery callback, sync or
 /// async, if any, and the record's future. <c>on_completion</c> copies the outcome and hands the state to the
-/// producer's delivery chain, which runs the callback, completes the future and reports to the producer.
+/// producer's delivery chain, which runs the callback, completes the future and reports to the producer. Until then
+/// it holds the producer's handle, from the root its <see cref="GCHandle"/> is, so that a producer nothing else
+/// refers to is not destroyed, which would drop the callback, before it fired.
 /// </summary>
 internal class DeliveryState
 {
     private const string CallbackThrew =
         "Confluent.Kafka: an ICallback (OnCompletion) threw; the producer was told, and the record's " +
         "outcome is unchanged. Details: {0}";
+
+    // The messages of the errors Java's doSend throws before the append whose classes it also throws after it.
+    private const string ClosedMessage = "Cannot perform operation after producer has been closed";
+    private const string ClosedWhileSendingMessage = "Producer closed while send in progress";
 
     private const string AsyncCallbackFailed =
         "Confluent.Kafka: an IAsyncCallback (OnCompletion) threw, or its task faulted or was canceled; the " +
@@ -53,6 +59,10 @@ internal class DeliveryState
     private RecordMetadata? _delivered;
     private Exception? _failure;
     private long _callbackId;
+
+    // The producer's handle, held until the callback fired, or, for a failed send whose callback is owed, until the
+    // close completed: none for a state kept until the destroy, which must not keep the producer from it.
+    private object? _producer;
 
     internal DeliveryState(
         DeliveryReporter reporter, IKafkaFutureImpl<RecordMetadata> future, ICallback? callback, string topic, int partition)
@@ -114,17 +124,59 @@ internal class DeliveryState
         return callback;
     }
 
-    // A failed send's callback may still fire, until the producer's destroy has returned.
+    internal void HoldProducer(SafeProducerHandle producer) => _producer = producer;
+
+    // A state the core may still call until the producer's destroy has returned (a mock's send, a failed send whose
+    // callback is not owed): kept until then, without holding the producer, whose destroy would otherwise never come;
+    // the completion thread holds the producer once a callback is queued.
     internal void KeepUntilDestroy()
     {
+        _producer = null;
         _kept = true;
         _reporter.Keep(this);
+    }
+
+    // A send that failed with `failure`: while the core still owes its callback (CallbackOwed) the state keeps holding
+    // the producer, until the callback fired or the producer's close completed (DeliveryReporter.LetGoOfProducers),
+    // as Java's I/O thread holds a producer nobody closed; otherwise it lets go of it at once.
+    internal void KeepAfterFailure(Exception failure)
+    {
+        if (Volatile.Read(ref _producer) is not null && CallbackOwed(failure))
+        {
+            _kept = true;
+            _reporter.Keep(this);
+            return;
+        }
+
+        KeepUntilDestroy();
+    }
+
+    // The close completed: no callback can fire any more, so a kept state lets go of the producer.
+    internal void LetGoOfProducer() => GC.KeepAlive(Interlocked.Exchange(ref _producer, null));
+
+    // Whether the core still owes the callback of a record whose send failed with `failure`, as Java's
+    // KafkaProducer#doSend decides it: only a record that reached the accumulator before maybeAddPartition threw (an
+    // IllegalStateException for a send out of order with the transactional API, the bare KafkaException of a producer
+    // in an error state) completes with its batch, its callback firing then; one rejected before the append (a closed
+    // producer, an interrupt, a serialization, bootstrap resolution or partition error) never fires it. The C API does
+    // not say which happened (the callback registration is consumed either way), so the error decides: those two
+    // classes, other than a closed producer's.
+    internal static bool CallbackOwed(Exception failure)
+    {
+        Type type = failure.GetType();
+        if (type != typeof(IllegalStateException) && type != typeof(KafkaException))
+        {
+            return false;
+        }
+
+        return failure.Message != ClosedMessage && failure.Message != ClosedWhileSendingMessage;
     }
 
     internal void Release()
     {
         if (Interlocked.Exchange(ref _released, 1) == 0)
         {
+            GC.KeepAlive(Interlocked.Exchange(ref _producer, null));
             if (_kept)
             {
                 _reporter.Forget(this);

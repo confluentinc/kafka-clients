@@ -32,10 +32,11 @@ use crate::common::Error;
 use crate::common::header::RecordHeaders;
 use crate::common::serialization::{Deserializer, DynDeserializer};
 use crate::consumer::KafkaConsumer;
+use crate::ffi::client_gate::{CFunction, CallInside, ClientGate};
 use crate::ffi::common::deliver_value;
 use crate::ffi::common::kafka_common_Error_t;
 use crate::ffi::common::serialization::deserializer::{
-    DeserializerInner, kafka_common_serialization_Deserializer_t, take_deserializer,
+    DeserializerInner, FfiDeserializer, kafka_common_serialization_Deserializer_t, take_deserializer,
 };
 use crate::ffi::consumer::consumer_config::{consumer_config_build, kafka_consumer_ConsumerConfig_t};
 use crate::ffi::consumer::{ConsumerClassHandle, ConsumerKind, Owns, kafka_consumer_Consumer_t};
@@ -78,11 +79,44 @@ impl Deserializer<GenericValue> for BytesPassthroughDeserializer {
 /// thread. A cancel never interrupts a call (no interrupt point runs while it
 /// is outstanding, see `ffi::cancellation_token`), so the next call never
 /// overlaps it, and the value it produces goes back in a record.
-struct ArcDeserializer(Arc<DeserializerInner>);
+///
+/// The second field is the consumer's gate ([`ClientGate`]), for a C
+/// implementation only: once the handle's lock is taken, the poll that calls
+/// the C function enters the gate, so the consumer's `_destroy` fails while
+/// one runs on another thread; once the consumer's handle is destroyed, a C
+/// implementation is no longer called (its caller may free it once no call
+/// is pending), so a record still to be deserialized fails and `close` does
+/// nothing.
+struct ArcDeserializer(Arc<DeserializerInner>, Option<Arc<ClientGate>>);
+
+impl ArcDeserializer {
+    /// The adapter of a consumer whose gate is `gate`: kept for a C
+    /// implementation only.
+    fn for_consumer(deserializer: Arc<DeserializerInner>, gate: &Arc<ClientGate>) -> Self {
+        let gate = deserializer.is_c().then(|| Arc::clone(gate));
+        Self(deserializer, gate)
+    }
+}
+
+/// The error of a C deserializer that is not called because its consumer
+/// was destroyed.
+fn destroyed_error() -> Error {
+    Error::local_illegal_state("Cannot perform operation after consumer has been destroyed")
+}
 
 impl Deserializer<GenericValue> for ArcDeserializer {
     async fn deserialize(&self, topic: &str, data: &[u8]) -> Result<GenericValue, Error> {
-        Deserializer::deserialize(&*self.0.imp().lock().await, topic, data).await
+        let imp = self.0.imp().lock().await;
+        if let (Some(gate), FfiDeserializer::C(c)) = (&self.1, &*imp) {
+            return CallInside::new(
+                Some(gate),
+                CFunction::Deserializer,
+                move || Deserializer::deserialize(c, topic, data),
+                || Err(destroyed_error()),
+            )
+            .await;
+        }
+        Deserializer::deserialize(&*imp, topic, data).await
     }
 
     async fn deserialize_with_headers(
@@ -91,7 +125,16 @@ impl Deserializer<GenericValue> for ArcDeserializer {
         headers: &mut RecordHeaders,
         data: &[u8],
     ) -> Result<GenericValue, Error> {
-        Deserializer::deserialize_with_headers(&*self.0.imp().lock().await, topic, headers, data).await
+        let imp = self.0.imp().lock().await;
+        if let (Some(gate), FfiDeserializer::C(c)) = (&self.1, &*imp) {
+            let call = move || {
+                // Moved in, so the closure is `FnOnce` and the future keeps the borrow.
+                let headers = headers;
+                Deserializer::deserialize_with_headers(c, topic, headers, data)
+            };
+            return CallInside::new(Some(gate), CFunction::Deserializer, call, || Err(destroyed_error())).await;
+        }
+        Deserializer::deserialize_with_headers(&*imp, topic, headers, data).await
     }
 
     async fn deserialize_with_headers_bytes(
@@ -100,7 +143,16 @@ impl Deserializer<GenericValue> for ArcDeserializer {
         headers: &mut RecordHeaders,
         data: &Bytes,
     ) -> Result<GenericValue, Error> {
-        Deserializer::deserialize_with_headers_bytes(&*self.0.imp().lock().await, topic, headers, data).await
+        let imp = self.0.imp().lock().await;
+        if let (Some(gate), FfiDeserializer::C(c)) = (&self.1, &*imp) {
+            let call = move || {
+                // Moved in, so the closure is `FnOnce` and the future keeps the borrow.
+                let headers = headers;
+                Deserializer::deserialize_with_headers_bytes(c, topic, headers, data)
+            };
+            return CallInside::new(Some(gate), CFunction::Deserializer, call, || Err(destroyed_error())).await;
+        }
+        Deserializer::deserialize_with_headers_bytes(&*imp, topic, headers, data).await
     }
 
     async fn configure(&mut self, configs: &HashMap<String, String>, is_key: bool) -> Result<(), Error> {
@@ -108,7 +160,14 @@ impl Deserializer<GenericValue> for ArcDeserializer {
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        Deserializer::close(&mut *self.0.imp().lock().await).await
+        let mut imp = self.0.imp().lock().await;
+        CallInside::new(
+            self.1.as_deref(),
+            CFunction::Deserializer,
+            || Deserializer::close(&mut *imp),
+            || Ok(()),
+        )
+        .await
     }
 }
 
@@ -121,6 +180,7 @@ impl Deserializer<GenericValue> for ArcDeserializer {
 /// caller afterwards.
 unsafe fn deserializer_from(
     deserializer: *mut kafka_common_serialization_Deserializer_t,
+    gate: &Arc<ClientGate>,
 ) -> (Box<dyn DynDeserializer<GenericValue>>, bool) {
     if deserializer.is_null() {
         (Box::new(BytesPassthroughDeserializer), true)
@@ -129,7 +189,10 @@ unsafe fn deserializer_from(
         // live handle not used again by the caller, which is stricter than what `take_deserializer`
         // requires.
         (
-            Box::new(ArcDeserializer(unsafe { take_deserializer(deserializer, "deserializer") })),
+            Box::new(ArcDeserializer::for_consumer(
+                unsafe { take_deserializer(deserializer, "deserializer") },
+                gate,
+            )),
             false,
         )
     }
@@ -187,13 +250,16 @@ pub unsafe extern "C" fn kafka_consumer_KafkaConsumer_new(
     // SAFETY: Per this function's `# Safety`, `config` is a live handle, kept alive for this
     // statement, as `consumer_config_build` requires.
     let config = unsafe { consumer_config_build(config) };
+    // The consumer's gate: its C deserializers enter it, and are not called once the handle is
+    // destroyed.
+    let gate = Arc::new(ClientGate::new());
     // SAFETY: Per this function's `# Safety`, `key_deserializer` is null or a live handle not used
     // afterwards, as `deserializer_from` requires.
-    let (key, owns_key) = unsafe { deserializer_from(key_deserializer) };
+    let (key, owns_key) = unsafe { deserializer_from(key_deserializer, &gate) };
     // SAFETY: Per this function's `# Safety`, `value_deserializer` is null or a live handle not
     // used afterwards, as `deserializer_from` requires.
-    let (value, owns_value) = unsafe { deserializer_from(value_deserializer) };
-    let result = ConsumerClassHandle::new(Owns { key: owns_key, value: owns_value }, || {
+    let (value, owns_value) = unsafe { deserializer_from(value_deserializer, &gate) };
+    let result = ConsumerClassHandle::new(Owns { key: owns_key, value: owns_value }, gate, || {
         // The boxes go in as they are: `new` would box them again (see
         // `with_boxed_deserializers`). The copy parses properties the handle
         // already validated, so the configuration does not fail in practice; if
@@ -235,37 +301,46 @@ pub unsafe extern "C" fn kafka_consumer_KafkaConsumer__as_Consumer(
     unsafe { require_ref::<_, ConsumerClassHandle>(self_, "self_") }.as_consumer()
 }
 
-/// Frees a handle returned by [`kafka_consumer_KafkaConsumer_new`]: awaits the
-/// `_cb` operations in flight, runs every pending callback (so each fires
-/// exactly once), drops the consumer (which closes it if `close` was never
-/// called, as Java's finalizer-less contract expects the caller to do) and
-/// shuts its runtime down. Never called on the `__as_Consumer` view; a null
-/// pointer is a no-op. It first wakes the operation still waiting, which
-/// fails with `kafka_common_Error_is_wakeup_error`, so a long `poll_cb` does
-/// not hold it up. Called inside a tokio runtime (on a worker thread, or
-/// inside a `block_on`), where it cannot wait, it returns at once and all of
-/// this happens on a new thread, the pending callbacks included; if that
-/// thread cannot be started, the handle is leaked and an error logged.
+/// Frees a handle returned by [`kafka_consumer_KafkaConsumer_new`]; null is a no-op. Never called on the `__as_Consumer` view.
+///
+/// It never blocks and never runs a callback: the listener and
+/// commit-callback invocations and the `_cb` completions still queued are
+/// dropped without being invoked, so a caller that wants them closes the
+/// consumer and pumps `kafka_consumer_Consumer__execute_callbacks` first.
+/// Nothing may be called on the handle afterwards, a late
+/// `kafka_consumer_Consumer__set_callback_result` included. The consumer
+/// then finishes by itself (see the module docs, "Destroy"): an operation in
+/// flight is woken, and the consumer is closed as `close()` closes it, so it
+/// leaves its group, with no listener or commit callback invoked; its C
+/// deserializers are not called any more.
+///
+/// # Panics
+///
+/// - `LocalIllegalStateError` if the calling thread is inside a call on the same consumer: a
+///   callback that a blocking call, `__execute_callbacks` or a get of one of its futures runs, its
+///   notify hook, a C deserializer, or any other function called on its handle; or if one of the
+///   caller's functions (its notify hook, a C deserializer) runs on one of the consumer's threads.
+///   `_destroy` does not wait, and the handle stays valid, to be destroyed once that call or
+///   function returned. Once `_destroy` returned, none of the caller's functions runs on a consumer
+///   thread and none starts.
 ///
 /// # Safety
 ///
 /// `self_` must be null or an owned handle from
-/// [`kafka_consumer_KafkaConsumer_new`] not yet destroyed, that no other call
-/// uses at the same time; the callbacks this call runs may use its
-/// `__as_Consumer` view only to report through
-/// `kafka_consumer_Consumer__set_callback_result`, and neither is used once
-/// this call returned.
+/// [`kafka_consumer_KafkaConsumer_new`] not yet destroyed, that no call on
+/// another thread uses at the same time (one on the calling thread makes the
+/// destroy fail, see `# Panics`).
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_KafkaConsumer_destroy(self_: *mut kafka_consumer_KafkaConsumer_t) {
     if !self_.is_null() {
         // SAFETY: Per this function's `# Safety`, `self_` (non-null, checked above) is an owned
         // handle not yet destroyed, i.e. the `Box::into_raw` of the `Box<ConsumerClassHandle>`
-        // `kafka_consumer_KafkaConsumer_new` delivered, that no other call uses at the same time
-        // except the reports of the callbacks this call runs, as `ConsumerClassHandle::destroy`
-        // requires; it frees the handle exactly once, after awaiting the tasks still holding the
-        // client.
-        unsafe { ConsumerClassHandle::destroy(self_ as *mut ConsumerClassHandle) };
+        // `kafka_consumer_KafkaConsumer_new` delivered, that no call on another thread uses at the
+        // same time, as `ConsumerClassHandle::destroy` requires; it frees the handle exactly once.
+        unsafe {
+            ConsumerClassHandle::destroy(self_ as *mut ConsumerClassHandle, "kafka_consumer_KafkaConsumer_destroy")
+        };
     }
 }
 
@@ -275,6 +350,104 @@ mod tests {
 
     use super::*;
     use crate::ffi::util::{kafka_Bytes_destroy, kafka_Bytes_t};
+
+    /// What the C deserializer of `a_c_deserializer_runs_inside_the_consumer_gate` shares with
+    /// the test.
+    #[derive(Default)]
+    struct GatedDeserializer {
+        handle: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    /// Blocks until the test opens it, then reports a value at once.
+    unsafe extern "C" fn gated_deserialize(
+        self_: *mut std::ffi::c_void,
+        _topic: *const std::ffi::c_char,
+        _data: kafka_Bytes_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // SAFETY: Test code: `self_` is the `GatedDeserializer` the test registered, alive until
+        // every call reported; its `handle` is the deserializer handle, valid for the report.
+        unsafe {
+            let state = &*(self_ as *const GatedDeserializer);
+            state.calls.fetch_add(1, SeqCst);
+            let mut open = state.open.lock().unwrap();
+            while !*open {
+                open = state.opened.wait(open).unwrap();
+            }
+            drop(open);
+            crate::ffi::common::serialization::deserializer::kafka_common_serialization_Deserializer__set_callback_result(
+                state.handle.load(SeqCst) as *const kafka_common_serialization_Deserializer_t,
+                callback_id,
+                std::ptr::dangling_mut::<u8>().cast(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// A C deserializer is called inside the consumer's gate: releasing the
+    /// gate (the consumer's `_destroy`) while the call runs on another thread
+    /// fails at once and leaves the consumer as it was; once the call
+    /// returned the release succeeds, and the next record does not call the
+    /// C function any more: it fails with the destroyed error.
+    #[test]
+    fn a_c_deserializer_runs_inside_the_consumer_gate() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        use crate::ffi::common::serialization::deserializer::kafka_common_serialization_Deserializer_new_async;
+
+        let state = Arc::new(GatedDeserializer::default());
+        let gate = Arc::new(ClientGate::new());
+        // SAFETY: Test code: the handle is consumed once, here; `state` outlives every call.
+        let deserializer = Arc::new(unsafe {
+            let handle = kafka_common_serialization_Deserializer_new_async(
+                Arc::as_ptr(&state) as *mut std::ffi::c_void,
+                Some(gated_deserialize),
+                None,
+                None,
+                None,
+                None,
+            );
+            state.handle.store(handle as usize, SeqCst);
+            ArcDeserializer::for_consumer(take_deserializer(handle, "deserializer"), &gate)
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let worker = {
+            let deserializer = Arc::clone(&deserializer);
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                runtime
+                    .block_on(Deserializer::deserialize(&*deserializer, "t", b"v"))
+                    .map(|_| ())
+            })
+        };
+        while state.calls.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let started = std::time::Instant::now();
+        let refused = gate.release("kafka_consumer_KafkaConsumer_destroy", 0..0, false).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(refused.to_string().contains("(deserializer)"), "{refused}");
+        assert!(!gate.is_released());
+
+        *state.open.lock().unwrap() = true;
+        state.opened.notify_all();
+        assert!(worker.join().unwrap().is_ok(), "the call in flight completes");
+        gate.release("kafka_consumer_KafkaConsumer_destroy", 0..0, false).unwrap();
+        let after = runtime
+            .block_on(Deserializer::deserialize(&*deserializer, "t", b"v"))
+            .map(|_| ());
+        assert_eq!(
+            after.unwrap_err().to_string(),
+            destroyed_error().to_string(),
+            "not called after the release"
+        );
+        assert_eq!(state.calls.load(SeqCst), 1);
+    }
 
     /// A C deserializer's calls go through `ArcDeserializer`, whose futures
     /// (awaiting the Tokio mutex, then the `FfiDeserializer` variant's future)
@@ -300,23 +473,29 @@ mod tests {
         ) {
         }
 
-        let built_in = ArcDeserializer(DeserializerInner::view(Arc::new(tokio::sync::Mutex::new(
-            FfiDeserializer::String(GenericStringDeserializer::default()),
-        ))));
+        let built_in = ArcDeserializer(
+            DeserializerInner::view(Arc::new(tokio::sync::Mutex::new(FfiDeserializer::String(
+                GenericStringDeserializer::default(),
+            )))),
+            None,
+        );
         // SAFETY: Test code: each handle comes from its constructor and is consumed once, here; the
         // consumer's `Arc` frees it.
         let asynchronous = unsafe {
-            ArcDeserializer(take_deserializer(
-                kafka_common_serialization_Deserializer_new_async(
-                    std::ptr::null_mut(),
-                    Some(async_fn),
-                    None,
-                    None,
-                    None,
-                    None,
+            ArcDeserializer(
+                take_deserializer(
+                    kafka_common_serialization_Deserializer_new_async(
+                        std::ptr::null_mut(),
+                        Some(async_fn),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    "deserializer",
                 ),
-                "deserializer",
-            ))
+                Some(Arc::new(ClientGate::new())),
+            )
         };
         let mut headers = RecordHeaders::new();
         let data = Bytes::from_static(b"v");
@@ -410,7 +589,7 @@ mod tests {
         // SAFETY: Test code: `handle` comes from its constructor and is consumed once, here; the
         // `Arc` keeps it valid for the reports, and `slot` outlives the deserializer.
         let deserializer: Box<dyn DynDeserializer<GenericValue>> =
-            Box::new(ArcDeserializer(unsafe { take_deserializer(handle, "handle") }));
+            Box::new(ArcDeserializer(unsafe { take_deserializer(handle, "handle") }, None));
         let mut with_k = RecordHeaders::new();
         with_k.add_with_key_value("k", Some(b"v")).unwrap();
         for mut headers in [RecordHeaders::new(), with_k] {
@@ -485,7 +664,7 @@ mod tests {
             // Construction already rejected the properties; nothing to run.
             return;
         };
-        let result = ConsumerClassHandle::new(Owns { key: true, value: true }, || {
+        let result = ConsumerClassHandle::new(Owns { key: true, value: true }, Arc::default(), || {
             KafkaConsumer::new(config, BytesPassthroughDeserializer, BytesPassthroughDeserializer)
                 .map(|consumer| ConsumerKind::Async(Box::new(consumer)))
         });
@@ -641,14 +820,16 @@ mod tests {
     }
 
     /// Destroying a consumer while a `poll_cb` with a long timeout waits on an
-    /// unreachable broker wakes the poll up instead of waiting the timeout out:
-    /// the completion fires once, with the `WakeupError` Java's `poll` throws
-    /// after `wakeup()`.
+    /// unreachable broker returns at once and fires nothing: what it leaves
+    /// running wakes the poll up instead of waiting the timeout out, closes
+    /// the consumer, and the runtime stops; the poll's completion is dropped.
     #[test]
     fn destroy_wakes_a_waiting_poll_cb_up() {
+        use crate::ffi::common::release_probe::wait_stopped;
         use crate::ffi::common::topic_partition::{
             kafka_common_TopicPartition_destroy, kafka_common_TopicPartition_new,
         };
+        use crate::ffi::consumer::ConsumerClassHandle;
         use crate::ffi::consumer::consumer_config::{
             kafka_consumer_ConsumerConfig_destroy, kafka_consumer_ConsumerConfig_new,
         };
@@ -660,7 +841,7 @@ mod tests {
         };
         // SAFETY: Test code: every map, list, config, partition and consumer handle is live until
         // it is destroyed once below; `err` is a valid slot pointing at null before each call;
-        // `fired` outlives the destroy, which fires the completion.
+        // `fired` outlives the client's runtime.
         unsafe {
             let props = kafka_Map_new();
             for (key, value) in [
@@ -703,15 +884,88 @@ mod tests {
             kafka_consumer_Consumer__execute_callbacks(consumer);
             assert!(fired.lock().unwrap().is_empty(), "still polling");
 
+            let stopped = (*(class as *const ConsumerClassHandle)).runtime_for_test();
             let started = std::time::Instant::now();
             kafka_consumer_KafkaConsumer_destroy(class);
             let elapsed = started.elapsed();
-            assert!(elapsed < std::time::Duration::from_secs(10), "destroy took {elapsed:?}");
-            assert_eq!(
-                *fired.lock().unwrap(),
-                [Some((1, String::new()))],
-                "a wakeup, with Java's empty message"
+            assert!(elapsed < std::time::Duration::from_secs(1), "destroy took {elapsed:?}");
+            wait_stopped(stopped);
+            assert!(fired.lock().unwrap().is_empty(), "no callback fires after the destroy");
+        }
+    }
+
+    /// Destroying a consumer that joined its group returns at once, and what
+    /// it leaves running closes the consumer as Java's `close()` does: the
+    /// member leaves the group (a heartbeat with member epoch -1), with no
+    /// callback invoked.
+    #[test]
+    fn destroy_leaves_the_group_in_the_background() {
+        use crate::ffi::consumer::consumer_config::{
+            kafka_consumer_ConsumerConfig_destroy, kafka_consumer_ConsumerConfig_new,
+        };
+        use crate::ffi::consumer::consumer_records::kafka_consumer_ConsumerRecords_destroy;
+        use crate::ffi::consumer::{kafka_consumer_Consumer_poll, kafka_consumer_Consumer_subscribe_with_topics};
+        use crate::ffi::util::{
+            kafka_List_add, kafka_List_destroy, kafka_List_new, kafka_Map_destroy, kafka_Map_new, kafka_Map_put,
+        };
+        use crate::test_fake_broker::FakeBroker;
+
+        let broker_runtime = tokio::runtime::Runtime::new().unwrap();
+        let broker = broker_runtime.block_on(FakeBroker::start_with_group_coordinator("fake-cluster", "topic"));
+        let bootstrap = std::ffi::CString::new(broker.bootstrap()).unwrap();
+        // SAFETY: Test code: every map, list, config and consumer handle is live until it is
+        // destroyed once below; `err` is a valid slot pointing at null before each call.
+        unsafe {
+            let props = kafka_Map_new();
+            for (key, value) in [
+                (c"bootstrap.servers", bootstrap.as_c_str()),
+                (c"group.id", c"destroy-leaves"),
+                (c"group.protocol", c"consumer"),
+            ] {
+                kafka_Map_put(
+                    props,
+                    key.as_ptr() as *mut std::ffi::c_void,
+                    value.as_ptr() as *mut std::ffi::c_void,
+                );
+            }
+            let mut err = std::ptr::null_mut();
+            let config = kafka_consumer_ConsumerConfig_new(props, &mut err);
+            assert!(err.is_null());
+            kafka_Map_destroy(props);
+            let class = kafka_consumer_KafkaConsumer_new(config, std::ptr::null_mut(), std::ptr::null_mut(), &mut err);
+            assert!(err.is_null());
+            kafka_consumer_ConsumerConfig_destroy(config);
+            let consumer = kafka_consumer_KafkaConsumer__as_Consumer(class);
+            let topics = kafka_List_new();
+            kafka_List_add(topics, c"topic".as_ptr() as *mut std::ffi::c_void);
+            kafka_consumer_Consumer_subscribe_with_topics(consumer, topics, std::ptr::null(), &mut err);
+            assert!(err.is_null());
+            kafka_List_destroy(topics);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !broker.heartbeat_epochs().contains(&1) {
+                assert!(std::time::Instant::now() < deadline, "the member joined");
+                let records = kafka_consumer_Consumer_poll(consumer, 50, std::ptr::null(), &mut err);
+                assert!(err.is_null());
+                kafka_consumer_ConsumerRecords_destroy(records);
+            }
+            assert!(!broker.heartbeat_epochs().contains(&-1), "no leave before the destroy");
+
+            let started = std::time::Instant::now();
+            kafka_consumer_KafkaConsumer_destroy(class);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "destroy took {:?}",
+                started.elapsed()
             );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !broker.heartbeat_epochs().contains(&-1) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the member left the group: {:?}",
+                    broker.heartbeat_epochs()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 
@@ -1374,7 +1628,7 @@ mod tests {
         );
         HANDLE.store(handle, Ordering::SeqCst);
         // SAFETY: Test code: the handle just made, consumed once.
-        let deserializer = Arc::new(ArcDeserializer(unsafe { take_deserializer(handle, "deserializer") }));
+        let deserializer = Arc::new(ArcDeserializer(unsafe { take_deserializer(handle, "deserializer") }, None));
         let token = kafka_CancellationToken_new();
         // SAFETY: Test code: the live token, destroyed last.
         let cancellation = unsafe { register(token) };
@@ -1416,5 +1670,179 @@ mod tests {
         drop(deserializer);
         // SAFETY: Test code: no call uses the token any more.
         unsafe { kafka_CancellationToken_destroy(token) };
+    }
+
+    /// The consumer a listener tries to destroy from inside
+    /// `on_partitions_assigned`, and what the destroy reported.
+    struct DestroyingListener {
+        class: std::sync::atomic::AtomicPtr<kafka_consumer_KafkaConsumer_t>,
+        consumer: std::sync::atomic::AtomicPtr<crate::ffi::consumer::kafka_consumer_Consumer_t>,
+        fired: std::sync::atomic::AtomicUsize,
+        refusal: std::sync::Mutex<Option<String>>,
+    }
+
+    unsafe extern "C" fn report_revoked(
+        self_: *mut std::ffi::c_void,
+        _partitions: *const crate::ffi::util::kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        // SAFETY: Test code: `self_` is the test's `DestroyingListener`, whose consumer is live
+        // while it runs a callback (the destroy inside one is refused).
+        unsafe {
+            let state = &*(self_ as *const DestroyingListener);
+            crate::ffi::consumer::kafka_consumer_Consumer__set_callback_result(
+                state.consumer.load(std::sync::atomic::Ordering::SeqCst),
+                callback_id,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    unsafe extern "C" fn destroying_assigned(
+        self_: *mut std::ffi::c_void,
+        _partitions: *const crate::ffi::util::kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // SAFETY: Test code: `self_` is the test's `DestroyingListener`, alive until the consumer's
+        // runtime stopped; the destroy is tried once, here, its error freed once, and the listener
+        // reports to the consumer it leaves live.
+        unsafe {
+            let state = &*(self_ as *const DestroyingListener);
+            state.fired.fetch_add(1, SeqCst);
+            let class = state.class.swap(std::ptr::null_mut(), SeqCst);
+            if !class.is_null() {
+                let mut err = std::ptr::null_mut();
+                kafka_consumer_KafkaConsumer_destroy_err(class, &mut err);
+                let refusal = if err.is_null() {
+                    String::new()
+                } else {
+                    assert_eq!(
+                        crate::ffi::error_predicates::kafka_common_Error_is_local_illegal_state_error(err),
+                        1
+                    );
+                    let message = std::ffi::CStr::from_ptr(crate::ffi::common::kafka_common_Error_message(err))
+                        .to_string_lossy()
+                        .into_owned();
+                    crate::ffi::common::kafka_common_Error_destroy(err);
+                    message
+                };
+                *state.refusal.lock().unwrap() = Some(refusal);
+            }
+            crate::ffi::consumer::kafka_consumer_Consumer__set_callback_result(
+                state.consumer.load(SeqCst),
+                callback_id,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// A listener that a blocking `poll` runs on the calling thread may not
+    /// destroy the consumer: the destroy is refused, the poll returns with the
+    /// handle still valid, and the consumer destroyed once the poll returned
+    /// leaves its group in the background.
+    #[test]
+    fn a_listener_run_by_a_blocking_poll_may_not_destroy_its_consumer() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        use crate::ffi::consumer::consumer_config::{
+            kafka_consumer_ConsumerConfig_destroy, kafka_consumer_ConsumerConfig_new,
+        };
+        use crate::ffi::consumer::consumer_rebalance_listener::{
+            kafka_consumer_ConsumerRebalanceListener_destroy, kafka_consumer_ConsumerRebalanceListener_new,
+        };
+        use crate::ffi::consumer::consumer_records::kafka_consumer_ConsumerRecords_destroy;
+        use crate::ffi::consumer::{
+            kafka_consumer_Consumer_poll, kafka_consumer_Consumer_subscribe_with_topics_listener,
+        };
+        use crate::ffi::util::{
+            kafka_List_add, kafka_List_destroy, kafka_List_new, kafka_Map_destroy, kafka_Map_new, kafka_Map_put,
+        };
+        use crate::test_fake_broker::FakeBroker;
+
+        let broker_runtime = tokio::runtime::Runtime::new().unwrap();
+        let broker = broker_runtime.block_on(FakeBroker::start_with_group_coordinator("fake-cluster", "topic"));
+        let bootstrap = std::ffi::CString::new(broker.bootstrap()).unwrap();
+        let state = DestroyingListener {
+            class: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            consumer: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            fired: std::sync::atomic::AtomicUsize::new(0),
+            refusal: std::sync::Mutex::new(None),
+        };
+        // SAFETY: Test code: every map, list, config and listener handle is live until it is
+        // destroyed once below; the consumer is destroyed once, after the poll; `state` outlives
+        // the consumer's runtime; `err` is a valid slot pointing at null before each call.
+        unsafe {
+            let props = kafka_Map_new();
+            for (key, value) in [
+                (c"bootstrap.servers", bootstrap.as_c_str()),
+                (c"group.id", c"destroy-in-listener"),
+                (c"group.protocol", c"consumer"),
+            ] {
+                kafka_Map_put(
+                    props,
+                    key.as_ptr() as *mut std::ffi::c_void,
+                    value.as_ptr() as *mut std::ffi::c_void,
+                );
+            }
+            let mut err = std::ptr::null_mut();
+            let config = kafka_consumer_ConsumerConfig_new(props, &mut err);
+            assert!(err.is_null());
+            kafka_Map_destroy(props);
+            let class = kafka_consumer_KafkaConsumer_new(config, std::ptr::null_mut(), std::ptr::null_mut(), &mut err);
+            assert!(err.is_null());
+            kafka_consumer_ConsumerConfig_destroy(config);
+            let consumer = kafka_consumer_KafkaConsumer__as_Consumer(class);
+            state.class.store(class, SeqCst);
+            state.consumer.store(consumer, SeqCst);
+            let listener = kafka_consumer_ConsumerRebalanceListener_new(
+                &state as *const DestroyingListener as *mut std::ffi::c_void,
+                Some(report_revoked),
+                Some(destroying_assigned),
+                None,
+            );
+            let topics = kafka_List_new();
+            kafka_List_add(topics, c"topic".as_ptr() as *mut std::ffi::c_void);
+            kafka_consumer_Consumer_subscribe_with_topics_listener(
+                consumer,
+                topics,
+                listener,
+                std::ptr::null(),
+                &mut err,
+            );
+            assert!(err.is_null());
+            kafka_List_destroy(topics);
+            kafka_consumer_ConsumerRebalanceListener_destroy(listener);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                assert!(std::time::Instant::now() < deadline, "the listener ran");
+                let records = kafka_consumer_Consumer_poll(consumer, 50, std::ptr::null(), &mut err);
+                assert!(err.is_null(), "the poll returns its own outcome");
+                kafka_consumer_ConsumerRecords_destroy(records);
+                if state.fired.load(SeqCst) > 0 {
+                    break;
+                }
+            }
+            assert_eq!(
+                state.refusal.lock().unwrap().take().expect("the listener tried the destroy"),
+                "kafka_consumer_KafkaConsumer_destroy called from inside kafka_consumer_Consumer_poll on the same \
+                 client: a client may not be destroyed from inside one of its own calls, callbacks or functions: \
+                 destroy it once that call returned"
+            );
+            kafka_consumer_KafkaConsumer_destroy_err(class, &mut err);
+            assert!(err.is_null(), "destroyed once the poll returned");
+            // What the destroy left running leaves the group (the fake broker does not answer the
+            // leave, so the runtime outlives the test's wait).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !broker.heartbeat_epochs().contains(&-1) {
+                assert!(std::time::Instant::now() < deadline, "the member left the group");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 }

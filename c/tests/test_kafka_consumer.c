@@ -350,6 +350,8 @@ static void test_kafka_consumer_poll_cb_interrupted_by_wakeup(void) {
     kafka_List_t *subs = consumer_subscription(consumer);
     TEST_ASSERT_EQUAL_INT32(1, kafka_List_size(subs));
     kafka_List_destroy(subs);
+    /* A notify hook may still be running; a destroy while it runs aborts. */
+    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 0));
     kafka_consumer_KafkaConsumer_destroy(kc);
     callback_pump_destroy(&pump);
 }
@@ -370,10 +372,10 @@ static long now_ms(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
-// destroy() wakes a `poll_cb` with a long timeout up rather than waiting it
-// out: the poll fails with the wakeup error and its completion, still queued,
-// runs inside destroy, exactly once.
-static void test_kafka_consumer_destroy_wakes_a_waiting_poll_cb(void) {
+// destroy() returns at once with a `poll_cb` with a long timeout in flight,
+// and runs no callback: the poll's completion is dropped, never fired, while
+// what destroy leaves running wakes the poll up and closes the consumer.
+static void test_kafka_consumer_destroy_drops_a_waiting_poll_cb(void) {
     kafka_consumer_KafkaConsumer_t *kc = create_consumer();
     kafka_consumer_Consumer_t *consumer = kafka_consumer_KafkaConsumer__as_Consumer(kc);
     kafka_List_t *topics = kafka_List_new();
@@ -392,11 +394,9 @@ static void test_kafka_consumer_destroy_wakes_a_waiting_poll_cb(void) {
 
     long started = now_ms();
     kafka_consumer_KafkaConsumer_destroy(kc);
-    TEST_ASSERT_TRUE(now_ms() - started < 10000);
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&completion.fired));
-    TEST_ASSERT_NOT_NULL(completion.error);
-    TEST_ASSERT_TRUE(kafka_common_Error_is_wakeup_error(completion.error));
-    kafka_common_Error_destroy(completion.error);
+    TEST_ASSERT_TRUE(now_ms() - started < 1000);
+    sleep_ms(300);
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&completion.fired));
 }
 
 // ---------------------------------------------------------------------------
@@ -470,7 +470,7 @@ int main(void) {
     RUN_TEST(test_kafka_consumer_wakeup_from_other_thread);
     RUN_TEST(test_kafka_consumer_poll_cb_interrupted_by_wakeup);
     RUN_TEST(test_kafka_consumer_destroy_without_close);
-    RUN_TEST(test_kafka_consumer_destroy_wakes_a_waiting_poll_cb);
+    RUN_TEST(test_kafka_consumer_destroy_drops_a_waiting_poll_cb);
     RUN_TEST(test_cancellation_token_cancel_and_is_cancelled);
     RUN_TEST(test_kafka_consumer_poll_cancelled_from_other_thread);
     return UNITY_END();

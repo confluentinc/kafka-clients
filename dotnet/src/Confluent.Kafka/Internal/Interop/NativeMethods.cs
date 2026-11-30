@@ -307,6 +307,9 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer__execute_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ConsumerExecuteCallbacks(SafeConsumerHandle self, ref IntPtr outErr);
 
+    [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer__pending_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ConsumerPendingCallbacks(SafeConsumerHandle self, ref IntPtr outErr);
+
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_topics", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSubscribeWithTopics(SafeConsumerHandle self, IntPtr topics, IntPtr cancellationToken, ref IntPtr outErr);
 
@@ -968,6 +971,9 @@ internal static partial class NativeMethods
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer__execute_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ProducerExecuteCallbacks(SafeProducerHandle self, ref IntPtr outErr);
+
+    [DllImport(DllName, EntryPoint = "kafka_producer_Producer__pending_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ProducerPendingCallbacks(SafeProducerHandle self, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer__set_callbacks_notify_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerSetCallbacksNotify(

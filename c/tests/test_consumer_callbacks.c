@@ -22,8 +22,8 @@
 // a blocking entry point (`MockConsumer_rebalance`, `commit_async_with_callback`)
 // invokes the interface methods directly on the calling thread; a `_cb` entry
 // point queues them on the consumer's callbacks vector, run by whoever calls
-// `kafka_consumer_Consumer__execute_callbacks`; `_destroy` runs what is still
-// queued exactly once. An interface method reports its outcome through
+// `kafka_consumer_Consumer__execute_callbacks`; `_destroy` runs nothing: what
+// is still queued is dropped. An interface method reports its outcome through
 // `kafka_consumer_Consumer__set_callback_result`, inline or later from any
 // thread; the operation that invoked it does not complete until it does.
 //
@@ -70,9 +70,20 @@ static void fixture_init(fixture_t *f) {
     consumer_callback_pump_install(&f->pump, f->consumer);
 }
 
-static void fixture_destroy(fixture_t *f) {
+/* Destroys the mock once `__pending_callbacks` reads `owed`
+ * (`callback_pump_settle`, test_support.h): a notify hook may still run on a
+ * Rust thread after the callbacks it announced ran here, and a destroy while
+ * it runs aborts. `owed` is 0, every callback then running here first, except
+ * in a test that destroys with callbacks pending on purpose, which the
+ * destroy drops. */
+static void fixture_destroy_owing(fixture_t *f, int32_t owed) {
+    TEST_ASSERT_TRUE(callback_pump_settle(&f->pump, owed));
     kafka_consumer_MockConsumer_destroy(f->mock);
     callback_pump_destroy(&f->pump);
+}
+
+static void fixture_destroy(fixture_t *f) {
+    fixture_destroy_owing(f, 0);
 }
 
 /* A list of `count` partitions of `topic` (0..count-1); the caller frees the
@@ -1116,6 +1127,8 @@ static void test_consumer_handle_outside_a_callback_is_concurrent_modification(v
 
     tp_list_destroy(list);
     kafka_consumer_ConsumerHandle_destroy(h);
+    /* A notify hook may still be running; a destroy while it runs aborts. */
+    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 0));
     kafka_consumer_KafkaConsumer_destroy(kc);
     callback_pump_destroy(&pump);
 }
@@ -1751,9 +1764,9 @@ static void test_empty_subscribe_keeps_the_listener_until_destroy(void) {
 }
 
 // `MockConsumer_destroy` with a never-pumped `rebalance_cb` in flight runs
-// the queued listener invocation and the completion exactly once, on the
-// destroying thread.
-static void test_destroy_runs_pending_rebalance_cb_listener_and_completion_once(void) {
+// neither the queued listener invocation nor the completion: `_destroy` runs
+// no callback.
+static void test_destroy_drops_pending_rebalance_cb_listener_and_completion(void) {
     fixture_t f;
     fixture_init(&f);
     listener_probe_t probe;
@@ -1767,15 +1780,12 @@ static void test_destroy_runs_pending_rebalance_cb_listener_and_completion_once(
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&probe.assigned));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&completion.fired));
+    /* The queued listener invocation and the completion the call still owes;
+     * the hook that announced the invocation has returned once this reads 2. */
+    fixture_destroy_owing(&f, 2); /* never pumped */
 
-    fixture_destroy(&f); /* never pumped */
-
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&probe.assigned));
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&completion.fired));
-    TEST_ASSERT_NULL(completion.error);
-    TEST_ASSERT_TRUE(pthread_equal(pthread_self(), probe.last_thread));
-    TEST_ASSERT_TRUE(pthread_equal(pthread_self(), completion.thread));
-    TEST_ASSERT_TRUE(probe.sequence < completion.sequence);
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&probe.assigned));
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&completion.fired));
     tp_list_destroy(list);
 }
 
@@ -2036,6 +2046,6 @@ int main(void) {
     RUN_TEST(test_listener_local_callback_error_releases_its_opaque_once);
     RUN_TEST(test_subscribe_with_topics_listener_cb);
     RUN_TEST(test_empty_subscribe_keeps_the_listener_until_destroy);
-    RUN_TEST(test_destroy_runs_pending_rebalance_cb_listener_and_completion_once);
+    RUN_TEST(test_destroy_drops_pending_rebalance_cb_listener_and_completion);
     return UNITY_END();
 }
