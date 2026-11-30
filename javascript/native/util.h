@@ -131,6 +131,19 @@ static inline int fault_due(FaultStep step) {
 
 // ---- error.c ----------------------------------------------------------------
 
+// A borrowed TopicPartition as [topic, partition], NULL when Node-API failed.
+napi_value topic_partition_to_js(napi_env env, const kafka_common_TopicPartition_t* tp);
+
+// A borrowed map of TopicPartition to OffsetAndMetadata as an array of
+// [topic, partition, offset (a bigint), leaderEpoch (-1 for none), metadata],
+// or [topic, partition, null] for a NULL value; NULL when Node-API failed.
+napi_value offset_map_to_js(napi_env env, const kafka_Map_t* map);
+
+// A borrowed map of TopicPartition to int64_t * as an array of [topic,
+// partition, offset (a bigint, or null for a NULL value)], NULL when
+// Node-API failed.
+napi_value long_map_to_js(napi_env env, const kafka_Map_t* map);
+
 // A KafkaError for a BORROWED error (never destroyed here), or `null` for
 // NULL. Returns NULL only when Node-API itself failed.
 napi_value error_to_js(napi_env env, const kafka_common_Error_t* e);
@@ -334,6 +347,88 @@ kafka_producer_ProducerRecord_t* record_build(napi_env env, const char* topic, i
                                               int64_t timestamp, const JsBytes* key,
                                               const JsBytes* value, napi_value headers);
 
+// ---- values.c ---------------------------------------------------------------
+
+// A client's configuration as a kafka_Map_t: the map borrows the C strings,
+// which config_map_free frees after it.
+typedef struct {
+    kafka_Map_t* map;
+    char** strings;
+    uint32_t count;
+} ConfigMap;
+
+// Builds `out` from `entries`, an array of [key, value] pairs, the bytes of
+// each string (encodeLikeJava's, src/internal/config.ts). Returns 0, or -1
+// with a JS exception pending and nothing left to free.
+int config_map_build(napi_env env, napi_value entries, ConfigMap* out);
+
+// Destroys the map, then frees its strings: after the client's config is built.
+void config_map_free(napi_env env, ConfigMap* map);
+
+// A TopicPartitions list's destroy function, for list_free.
+void tp_item_destroy(void* item, kafka_common_Error_t** out_err);
+
+// A JS [topic, partition] as an owned TopicPartition (a null topic crosses as
+// NULL, which the FFI reports), or NULL with a JS exception pending.
+kafka_common_TopicPartition_t* tp_from_js(napi_env env, napi_value pair);
+
+// An array of [topic, partition] as a list from kafka_List_new, which only
+// borrows its TopicPartitions: the caller destroys them after the call
+// (list_free with tp_item_destroy). A null element crosses as NULL. NULL with
+// a JS exception pending on failure.
+kafka_List_t* tp_list_from_js(napi_env env, napi_value array);
+
+// Destroys `list`, after each element through `destroy` (NULL: the elements
+// are not the list's to free). A NULL list is a no-op.
+void list_free(napi_env env, kafka_List_t* list, void (*destroy)(void*, kafka_common_Error_t**));
+
+// A borrowed list of TopicPartitions as an array of [topic, partition] (a
+// listener's partitions). NULL with a JS exception pending on failure.
+napi_value tp_list_to_js(napi_env env, const kafka_List_t* list);
+
+// An owned list of owned TopicPartitions as an array of [topic, partition],
+// read by tp_list_to_js; the list destroyed. NULL with a JS exception pending
+// on failure.
+napi_value tp_list_take_to_js(napi_env env, kafka_List_t* list);
+
+// A number, or a bigint for a value a number does not hold exactly, as an
+// int64_t: 0, or -1 with a TypeError or RangeError naming `what` pending.
+int js_int64(napi_env env, napi_value value, const char* what, int64_t* out);
+
+// An OffsetAndMetadata from its JS fields [offset, leaderEpoch (-1 for none),
+// metadata], owned by the caller, or NULL with a JS exception pending; freed
+// with offset_and_metadata_free (NULL is a no-op).
+kafka_consumer_OffsetAndMetadata_t* offset_and_metadata_from_js(napi_env env, napi_value fields);
+void offset_and_metadata_free(napi_env env, kafka_consumer_OffsetAndMetadata_t* om);
+
+// A map of TopicPartition to OffsetAndMetadata from JS [[topic, partition],
+// fields | null] entries (a null key or value crossing as NULL, which the FFI
+// reports), as kafka_Map_new builds it, borrowing its keys and values:
+// offset_map_free destroys them, then the map, after the call (NULL is a
+// no-op). NULL with a JS exception pending on failure.
+kafka_Map_t* offset_map_from_js(napi_env env, napi_value entries);
+void offset_map_free(napi_env env, kafka_Map_t* map);
+
+// A map of TopicPartition to int64_t * from JS [[topic, partition], long]
+// entries (a null key crossing as NULL, which the FFI reports), borrowing its
+// keys and values as offset_map_from_js's: tp_long_map_free frees them, then
+// the map (NULL is a no-op). NULL with a JS exception pending on failure.
+kafka_Map_t* tp_long_map_from_js(napi_env env, napi_value entries);
+void tp_long_map_free(napi_env env, kafka_Map_t* map);
+
+// The destroy functions of node and PartitionInfo lists, for list_free.
+void node_item_destroy(void* item, kafka_common_Error_t** out_err);
+void partition_info_item_destroy(void* item, kafka_common_Error_t** out_err);
+
+// A list of PartitionInfos from an array of partition fields { topic,
+// partition, leader, replicas, inSyncReplicas, offlineReplicas }, each node
+// { id, host, port, rack, isFenced }, as partitions_to_js gives them, each
+// built through Java's six-parameter constructor; a null element, topic,
+// list or host crosses as NULL, which the FFI refuses. The list owns its
+// PartitionInfos: list_free with partition_info_item_destroy frees them.
+// NULL with a JS exception pending on failure.
+kafka_List_t* partition_info_list_from_js(napi_env env, napi_value array);
+
 // ---- headers.c -------------------------------------------------------------
 
 // A new native RecordHeaders holding a copy of a record's headers: `pairs` is
@@ -346,6 +441,16 @@ kafka_common_header_internals_RecordHeaders_t* headers_build(napi_env env, napi_
 
 // Destroys a RecordHeaders headers_build made.
 void headers_destroy(napi_env env, kafka_common_header_internals_RecordHeaders_t* headers);
+
+// The headers a RecordHeaders the core lends out holds, copied into JS: an
+// array of [key, value] pairs, each key a string (null for a NULL key) and
+// each value a Buffer of its own or null. NULL with a JS exception pending on
+// failure.
+napi_value headers_to_js(napi_env env, const kafka_common_header_internals_RecordHeaders_t* headers);
+
+// The number of headers a RecordHeaders the core lends out holds, 0 when it
+// can't be read.
+int32_t headers_count(const kafka_common_header_internals_RecordHeaders_t* headers);
 
 // ---- metrics.c --------------------------------------------------------------
 
@@ -360,11 +465,66 @@ napi_value metrics_view_take_to_js(napi_env env, kafka_common_metrics_MetricsVie
 // the caller's typed arrays `key` and `value`. A no-op otherwise.
 void record_spy_capture(napi_env env, const kafka_producer_ProducerRecord_t* record, napi_value key, napi_value value);
 
-// producer.c: the JS value an error JS gave a mock carries, for the
-// LocalCallbackError `opaque` the mock's error holds, or NULL when `opaque`
-// is not one (another callback's error) or its value is gone (the mock
-// destroyed).
+// producer.c: a borrowed node as its fields ({ id, host, port, rack,
+// isFenced }), `null` for NULL; NULL when Node-API failed.
+napi_value node_to_js(napi_env env, const kafka_common_Node_t* n);
+
+// producer.c: a list of kafka_common_PartitionInfo_t * as an array of
+// partition fields ({ topic, partition, leader, replicas, inSyncReplicas,
+// offlineReplicas }), the list borrowed (partitions_to_js) or owned and freed
+// (partitions_take_to_js); NULL when Node-API failed.
+napi_value partitions_to_js(napi_env env, const kafka_List_t* list);
+napi_value partitions_take_to_js(napi_env env, kafka_List_t* list);
+
+// ---- mock_values.c ---------------------------------------------------------
+
+// A record a mock keeps: its key and value cross as the `void *` addresses of
+// `key_tag` and `value_tag`, which the FFI's mock keeps without reading, and
+// the mock finds the record again from the key it hands back. The reference
+// holds the app's record, and so its key and value, as long as the mock
+// keeps the record.
+typedef struct MockRecord MockRecord;
+struct MockRecord {
+    napi_ref record;
+    char key_tag;
+    char value_tag;
+    MockRecord* next;
+};
+
+// A new MockRecord holding `record`; NULL with a JS exception pending.
+MockRecord* mock_record_new(napi_env env, napi_value record);
+void mock_record_free(napi_env env, MockRecord* r);
+// Frees every record of `list` and empties it.
+void mock_records_free(napi_env env, MockRecord** list);
+// The record whose key crossed as `key`, or NULL for NULL.
+MockRecord* mock_record_of(const void* key);
+
+// A JS value the core carries as a LocalCallbackError: an error JS gave a
+// mock, or what a listener method or commit callback threw or rejected with.
+typedef struct InjectedError InjectedError;
+// The core's error for JS value `value`: NULL for `null`, else a
+// LocalCallbackError carrying it (injected_error_carry). Throws and returns
+// -1 on failure.
+int injected_error_new(napi_env env, InjectedError** list, napi_value value, napi_value keeper, kafka_common_Error_t** out);
+// The core's error for JS value `value`, whatever it is (`null` and
+// `undefined` included, a callback's failure): a LocalCallbackError carrying
+// it, held on the client's `list` until the core holds no copy of it, by a
+// strong reference, or through `keeper`, an object the client's handle object
+// holds, when it is not NULL. Throws and returns -1 on failure.
+int injected_error_carry(napi_env env, InjectedError** list, napi_value value, napi_value keeper, kafka_common_Error_t** out);
+// Lets go of every error of `list`, at the client's destroy.
+void injected_errors_release(napi_env env, InjectedError** list);
+// Lets go of the errors of `list` the core holds no copy of any more: run by
+// every mock call and every callback run.
+void injected_errors_sweep(napi_env env, InjectedError** list);
+// The JS value an InjectedError carries, for the LocalCallbackError `opaque`
+// the core's error holds, or NULL when `opaque` is not one (another callback's
+// error) or its value is gone (the client destroyed).
 napi_value injected_error_value(napi_env env, void* opaque);
+// Test-only: the counts of every mock's records and injected errors, made and
+// freed, set on `obj` (producerStats(), consumerStats()). -1 when Node-API
+// failed, with no JS exception pending.
+int mock_values_stats_put(napi_env env, napi_value obj);
 
 // ---- the native functions addon.c registers -----------------------------------
 
@@ -373,6 +533,16 @@ napi_value js_set_factories(napi_env env, napi_callback_info info);
 napi_value js_error_stats(napi_env env, napi_callback_info info);
 
 // producer.c: the KafkaProducer handle.
+// config.c
+napi_value js_config_create(napi_env env, napi_callback_info info);
+napi_value js_config_get_string(napi_env env, napi_callback_info info);
+napi_value js_config_free(napi_env env, napi_callback_info info);
+napi_value js_config_stats(napi_env env, napi_callback_info info);
+// The configuration a config handle object holds (a ConsumerConfig when
+// `consumer`, else a ProducerConfig), still the handle's, or NULL with a
+// TypeError pending for another value, a freed one or the other client's.
+void* config_handle_config(napi_env env, napi_value handle, int consumer);
+
 napi_value js_producer_create(napi_env env, napi_callback_info info);
 napi_value js_mock_producer_create(napi_env env, napi_callback_info info);
 napi_value js_mock_producer_send(napi_env env, napi_callback_info info);
@@ -398,6 +568,54 @@ napi_value js_metrics_view_entries(napi_env env, napi_callback_info info);
 napi_value js_metric_value(napi_env env, napi_callback_info info);
 napi_value js_metric_is_measurable(napi_env env, napi_callback_info info);
 napi_value js_metrics_stats(napi_env env, napi_callback_info info);
+
+// consumer.c: the KafkaConsumer handle.
+napi_value js_consumer_create(napi_env env, napi_callback_info info);
+napi_value js_consumer_poll(napi_env env, napi_callback_info info);
+napi_value js_consumer_subscribe_topics(napi_env env, napi_callback_info info);
+napi_value js_consumer_subscribe_pattern(napi_env env, napi_callback_info info);
+napi_value js_consumer_assign(napi_env env, napi_callback_info info);
+napi_value js_consumer_pause(napi_env env, napi_callback_info info);
+napi_value js_consumer_resume(napi_env env, napi_callback_info info);
+napi_value js_consumer_unsubscribe(napi_env env, napi_callback_info info);
+napi_value js_consumer_assignment(napi_env env, napi_callback_info info);
+napi_value js_consumer_subscription(napi_env env, napi_callback_info info);
+napi_value js_consumer_paused(napi_env env, napi_callback_info info);
+napi_value js_consumer_wakeup(napi_env env, napi_callback_info info);
+napi_value js_consumer_metrics(napi_env env, napi_callback_info info);
+napi_value js_consumer_close(napi_env env, napi_callback_info info);
+napi_value js_consumer_record_headers(napi_env env, napi_callback_info info);
+napi_value js_consumer_stats(napi_env env, napi_callback_info info);
+napi_value js_consumer_refuse_external_buffers(napi_env env, napi_callback_info info);
+// consumer.c: the MockConsumer's own calls.
+napi_value js_mock_consumer_create(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_rebalance(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_lose_partitions(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_add_record(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_set_max_poll_records(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_set_error(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_update_offsets(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_update_partitions(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_closed(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_schedule_nop_poll_task(napi_env env, napi_callback_info info);
+napi_value js_mock_consumer_last_poll_timeout(napi_env env, napi_callback_info info);
+// consumer.c: the commits, the committed offsets, the group metadata, the
+// seeks, the positions and the lag.
+napi_value js_consumer_commit_sync(napi_env env, napi_callback_info info);
+napi_value js_consumer_commit_async(napi_env env, napi_callback_info info);
+napi_value js_consumer_seek(napi_env env, napi_callback_info info);
+napi_value js_consumer_seek_to_beginning(napi_env env, napi_callback_info info);
+napi_value js_consumer_seek_to_end(napi_env env, napi_callback_info info);
+napi_value js_consumer_position(napi_env env, napi_callback_info info);
+napi_value js_consumer_committed(napi_env env, napi_callback_info info);
+napi_value js_consumer_current_lag(napi_env env, napi_callback_info info);
+napi_value js_consumer_group_metadata(napi_env env, napi_callback_info info);
+// consumer.c: the offset and metadata queries.
+napi_value js_consumer_partitions_for(napi_env env, napi_callback_info info);
+napi_value js_consumer_list_topics(napi_env env, napi_callback_info info);
+napi_value js_consumer_offsets_for_times(napi_env env, napi_callback_info info);
+napi_value js_consumer_beginning_offsets(napi_env env, napi_callback_info info);
+napi_value js_consumer_end_offsets(napi_env env, napi_callback_info info);
 
 // headers.c: the counts of the RecordHeaders the sends made.
 napi_value js_header_stats(napi_env env, napi_callback_info info);
