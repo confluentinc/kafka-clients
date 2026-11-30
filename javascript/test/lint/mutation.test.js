@@ -1192,8 +1192,8 @@ MUTATIONS.push(
       edit(
         root,
         'src/producer/mock_producer.ts',
-        '    this.#handle = native.mockProducerCreate(autoComplete);\n',
-        '    void autoComplete;\n    this.#handle = {};\n',
+        '    this.#handle = outsideMarks(() => native.mockProducerCreate(autoComplete));\n',
+        '    void autoComplete;\n    this.#handle = outsideMarks(() => ({}));\n',
       );
       // The addon's function is still used, outside the class.
       edit(
