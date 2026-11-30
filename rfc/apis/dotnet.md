@@ -716,7 +716,7 @@ The .NET client is the next major version of `Confluent.Kafka`, and its API is t
 | every type in the `Confluent.Kafka` namespace | one namespace per Java package (`Confluent.Kafka.Producer`, `Confluent.Kafka.Common.Errors`, …) |
 | properties (`tp.Topic`, `result.Message.Value`) | Java's methods (`tp.Topic()`, `record.Value()`) |
 | `await producer.ProduceAsync(topic, new Message<TKey, TValue> { Key = …, Value = … })` returns a `DeliveryResult` | `await (await producer.Send(new ProducerRecord<TKey, TValue>(topic, key, value))).Get()` returns a `RecordMetadata` |
-| `producer.Produce(topic, message, deliveryHandler)` with an `Action<DeliveryReport<TKey, TValue>>` | `producer.Send(record, callback)` with an `ICallback`, run on the producer's completion thread; there is no producer `Poll()` |
+| `producer.Produce(topic, message, deliveryHandler)` with an `Action<DeliveryReport<TKey, TValue>>` | `producer.Send(record, callback)` with an `ICallback`, run on the producer's completion thread |
 | `consumer.Consume(…)` returns one `ConsumeResult` or `null` | `consumer.Poll(timeout)` returns a `ConsumerRecords` batch |
 | `SetPartitionsAssignedHandler(…)` and `SetPartitionsRevokedHandler(…)` on the builder | `Subscribe(topics, listener)`, with an `IConsumerRebalanceListener` |
 | `ISerializer<T>.Serialize(T data, SerializationContext context)` returns a `byte[]` | `ISerializer<T>.Serialize(string topic, T? data)` returns a `ReadOnlyMemory<byte>?`; the async clients take `IAsyncSerializer<T>` |
