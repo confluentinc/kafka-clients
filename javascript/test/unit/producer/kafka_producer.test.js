@@ -843,12 +843,12 @@ test("marks stack: in B's callback, run from B's send() pump inside A's callback
 // makes takes the async context of the code that builds it, and the client's
 // drain runs in it. So A's flush() from such a client's callback, made from
 // code outside A's callback, waits for A's callback, as it does for a client
-// built at the top level. A MockConsumer's commit callback runs from its
-// drain, as a KafkaProducer's delivery callback does, so both cases fail
-// without outsideMarks; a MockProducer runs its callbacks inside
-// completeNext() and send(), in the caller's context, so its case shows the
-// outcome, not the wrap. KafkaConsumer, built the same way through
-// outsideMarks, runs its callbacks only with a broker.
+// built at the top level. Each case runs a callback from its client's drain:
+// a KafkaProducer's delivery callback, a MockProducer's callback of a send its
+// flush() completes (on the core's task, as Java's MockProducer#flush loops on
+// completeNext()), and a MockConsumer's commit callback, so each fails without
+// outsideMarks. KafkaConsumer, built the same way through outsideMarks, runs
+// its callbacks only with a broker.
 test("a client built inside A's pending callback runs its callbacks outside A's mark", async () => {
   const { TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
   const { MockConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
@@ -864,7 +864,9 @@ test("a client built inside A's pending callback runs its callbacks outside A's 
       make: () => new MockProducer({ autoComplete: false, partitioner: null, keySerializer: null, valueSerializer: null }),
       deliver: async (b, callback) => {
         await b.send({ record: new ProducerRecord({ topic: 'unit-built-inside', value: Buffer.from('v') }), callback });
-        b.completeNext();
+        // flush() completes the waiting send on the core's task, so its
+        // callback reaches JavaScript through the mock's drain.
+        await b.flush();
       },
     },
     MockConsumer: {
