@@ -15,7 +15,7 @@
 // Lists the topics in the cluster with IAdmin.ListTopics: each topic's name and id. Internal topics such as
 // __consumer_offsets are left out unless --internal is given.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListTopics --internal
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListTopics --internal
 
 using System;
 using System.Linq;

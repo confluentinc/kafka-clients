@@ -18,11 +18,12 @@
 // record at or after that time). With read_committed the latest offset stops at the last stable offset,
 // before any open transaction.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListOffsets read_uncommitted \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListOffsets read_uncommitted \
 //         orders 0 earliest orders 1 timestamp:1700000000000
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
@@ -50,7 +51,7 @@ internal static class ListOffsets
 
         List<TopicPartition> partitions = [];
         Dictionary<TopicPartition, OffsetSpec> offsetSpecs = [];
-        foreach (string[] group in Cli.Groups(positional[1..], 3, required: true))
+        foreach (string[] group in Cli.Groups(positional.Skip(1).ToArray(), 3, required: true))
         {
             TopicPartition partition = Cli.ParseTopicPartition(group);
 
@@ -85,7 +86,7 @@ internal static class ListOffsets
         const string Timestamp = "timestamp:";
         if (text.StartsWith(Timestamp, StringComparison.Ordinal))
         {
-            return OffsetSpec.ForTimestamp(Cli.Parse<long>("timestamp", text[Timestamp.Length..]));
+            return OffsetSpec.ForTimestamp(Cli.ParseLong("timestamp", text.Substring(Timestamp.Length)));
         }
 
         return Cli.Choose(

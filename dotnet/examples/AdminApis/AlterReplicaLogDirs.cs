@@ -19,7 +19,7 @@
 //
 // Needs a broker configured with several log.dirs.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterReplicaLogDirs \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterReplicaLogDirs \
 //         orders 0 1 /var/lib/kafka/data-2
 
 using System;
@@ -40,7 +40,7 @@ internal static class AlterReplicaLogDirs
         foreach (string[] group in Cli.Groups(args.Positional(), 4, required: true))
         {
             TopicPartitionReplica replica = new(
-                group[0], Cli.Parse<int>("partition", group[1]), Cli.Parse<int>("broker id", group[2]));
+                group[0], Cli.ParseInt("partition", group[1]), Cli.ParseInt("broker id", group[2]));
 
             // One move per replica: a later directory for the same replica wins.
             if (!assignment.ContainsKey(replica))

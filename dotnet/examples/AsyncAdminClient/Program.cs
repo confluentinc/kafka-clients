@@ -44,8 +44,10 @@ await using (IAsyncAdmin admin = AsyncAdmin.Create(conf))
 
     // One AsyncKafkaFuture per topic; Get() throws ExecutionException for a failed one, the error being its
     // InnerException.
-    foreach ((string name, AsyncKafkaFuture future) in result.Values())
+    foreach (KeyValuePair<string, AsyncKafkaFuture> entry in result.Values())
     {
+        string name = entry.Key;
+        AsyncKafkaFuture future = entry.Value;
         try
         {
             await future.Get();
