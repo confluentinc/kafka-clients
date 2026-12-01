@@ -38,7 +38,7 @@ const entriesAsBytes = /** @type {typeof import('../../../src/internal/config').
  * @returns {Array<[string, string]>}
  */
 function configEntries(configs) {
-  return entriesAsBytes(configs).map(([key, value]) => {
+  return entriesAsBytes(configs, ['key.serializer', 'value.serializer']).map(([key, value]) => {
     assert.ok(Buffer.isBuffer(key) && Buffer.isBuffer(value));
     return [key.toString(), value.toString()];
   });
@@ -157,8 +157,9 @@ test('numbers are written in decimal, never in exponent form', () => {
   }
 });
 
-test("the producer's own serde keys never reach the core; every other key does, the consumer's serde keys included", () => {
+test("a client's own serde keys never reach the core; the other client's, and every other key, do", () => {
   const make = () => ({ serialize: () => null });
+  // A producer's.
   assert.deepEqual(
     configEntries({
       'key.serializer': make,
@@ -171,6 +172,18 @@ test("the producer's own serde keys never reach the core; every other key does, 
       ['key.deserializer', 'org.example.D'],
       ['schema.registry.url', 'http://sr'],
       ['a', '1'],
+    ],
+  );
+  // A consumer's. A key a serde config function reads, such as
+  // schema.registry.url, is a key like any other: the core lists it unused.
+  assert.deepEqual(
+    entriesAsBytes(
+      { 'key.deserializer': make, 'value.deserializer': make, 'key.serializer': 'org.example.S', 'schema.registry.url': 'http://sr' },
+      ['key.deserializer', 'value.deserializer'],
+    ).map(([k, v]) => [k.toString(), v.toString()]),
+    [
+      ['key.serializer', 'org.example.S'],
+      ['schema.registry.url', 'http://sr'],
     ],
   );
 });

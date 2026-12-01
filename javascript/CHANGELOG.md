@@ -140,7 +140,8 @@ newer.
   it, or from a callback that waited for its turn, `close()` waits for that
   callback, and a `flush()` from a callback does too, unless a flush error is
   set, which it rejects with at once, so a callback that awaits either
-  otherwise never settles. A serializer's error, an
+  otherwise never settles: the mock makes no check of `KafkaProducer`'s
+  callback mark, as Java's mock doesn't. A serializer's error, an
   `ApiError` or a `TypeError` included, rejects the mock's `send()` as it is,
   as Java's mock serializes with no `try`. A mock keeps Node running until
   it is closed, and a call made on a closed mock until that call settles, as
@@ -204,9 +205,9 @@ newer.
   resize them until the Promise from `send()` settles (awaiting `send()` is
   enough), and a serializer must return a new Buffer for each record. The
   client holds a reference on each until then. A string key or value needs
-  `stringSerializer()`, which encodes it to UTF-8 as Java's `StringSerializer`
-  does, a lone surrogate as `?` (Node writes U+FFFD); without a serializer it
-  throws `TypeError` pointing to `stringSerializer()`. Header keys and config
+  `new StringSerializer()`, which encodes it to UTF-8 as Java's
+  `StringSerializer` does, a lone surrogate as `?` (Node writes U+FFFD);
+  without a serializer it throws `TypeError` pointing to `StringSerializer`. Header keys and config
   keys and values are encoded the same way; topic names are not.
 - `send({ record, callback })` (or `send(record)`) resolves at hand-over with a
   `KafkaFuture` whose `get()` settles at delivery; `flush()` and `close()` /
@@ -227,6 +228,21 @@ newer.
   Callbacks run one at a time, in the order their records complete, as
   Java's do: a later record's callback starts only once an earlier callback's
   Promise has settled.
+- Inside one of a `KafkaProducer`'s own callbacks, before or after its first
+  `await`, and in a callback that waited for its turn, `flush()` rejects with
+  Java's `KafkaError` "KafkaProducer.flush() invocation inside a callback is
+  not permitted because it may lead to deadlock.", and `close()`, and
+  `close({ timeout })` with a timeout that isn't negative, close as
+  `close({ timeout: 0 })` and resolve at once, after Java's "Overriding close
+  timeout" warning through `process.emitWarning` for no timeout or a positive
+  one. The client marks each callback with `AsyncLocalStorage`: every
+  `await` in it, and every timer and Promise it starts, carry the mark until
+  the callback has returned or its Promise has settled. A `MockProducer`
+  makes no such check, as Java's mock doesn't. With a callback on every
+  record the mark costs 2.6% of send throughput on Node 22, 6.5% under
+  `--experimental-async-context-frame` (Node 24's default) and 8.3% for an
+  `async` callback, by median over 11 runs of 3 million records; without a
+  callback it costs nothing.
 - `KafkaFuture` has Java's members: `completedFuture`, `allOf`,
   `toCompletionStage()` (a `Promise`), `thenApply`, `whenComplete`, `cancel`,
   `get()` and `get(timeout)`, `getNow`, `isCancelled`,
@@ -259,21 +275,19 @@ newer.
   like the app's bytes until `send()` settles. The producer's type arguments are inferred from them,
   and a producer without them is a `KafkaProducer<Uint8Array, Uint8Array>`.
   `close()` closes both; a failure there is a process warning. A function
-  given where a serializer goes throws `IllegalArgumentError` "... did you
-  forget '()'?". `ProducerRecord<K, V>` is generic: its key and value are
+  given where a serializer goes throws `TypeError` "... did you forget
+  `new`?". `ProducerRecord<K, V>` is generic: its key and value are
   what the serializers take, checked at `send()` when there is no serializer.
   An omitted or `null` key or value binds `never`, through a signature per
   null combination, so `send()` takes the `ProducerRecord<K, V>` of the
   producer's serializers.
-- `stringSerializer()` (`common/serialization`), Java's `StringSerializer`
-  byte for byte: a lone surrogate is written as `?`. It takes an optional
-  `{ configs, isKey }`, Java's `configure`, so `'key.serializer':
-  stringSerializer` works without `()`, and reads `key.serializer.encoding` /
-  `value.serializer.encoding`, then `serializer.encoding`. It writes Java's
-  six standard charsets byte for byte (`US-ASCII`, `ISO-8859-1`, `UTF-8`,
-  `UTF-16BE`, `UTF-16LE`, `UTF-16`, under Java's names and aliases, in any
-  case); another charset throws `SerializationError` "Unsupported encoding
-  <name>".
+- Java's built-in serializer and deserializer classes (`common/serialization`),
+  built with `new`: `StringSerializer`, `ByteArraySerializer`,
+  `ShortSerializer`, `IntegerSerializer`, `LongSerializer`, `FloatSerializer`,
+  `DoubleSerializer`, `BooleanSerializer`, `UUIDSerializer` and
+  `VoidSerializer`, and their deserializers, Java's byte for byte: a lone
+  surrogate is written as `?`. The String and UUID serdes are UTF-8 only,
+  with no `configure()`.
 - `KafkaProducer.NETWORK_THREAD_PREFIX` and `PRODUCER_METRIC_GROUP_NAME`, and,
   in `common`, `TopicPartition` (a frozen data object with a `toJSON()`),
   `Node` (a frozen data object) and `PartitionInfo` (Java's methods, its
@@ -315,6 +329,96 @@ newer.
   Their constructors, `get`, `has`, `add` and `delete` take the value on its
   own or by name (`has({ key })`), as `MetricNameMap`'s do, and their types
   declare both.
+
+### Consumer
+
+- `KafkaConsumer` (`@confluentinc/kafka-javascript/consumer`), Java's consumer
+  of the KIP-848 group protocol, over the Rust client's C FFI, implementing
+  Java's `Consumer`: `subscribe` (topics, or a `SubscriptionPattern`, with or
+  without a `ConsumerRebalanceListener`), `assign`, `unsubscribe`, `poll`,
+  `commitSync`, `commitAsync`, `seek`, `seekToBeginning`, `seekToEnd`,
+  `position`, `committed`, `partitionsFor`, `listTopics`, `pause`, `resume`,
+  `paused`, `offsetsForTimes`, `beginningOffsets`, `endOffsets`,
+  `currentLag`, `groupMetadata`, `metrics`, `assignment`, `subscription`,
+  `wakeup`, `close()`, `close(CloseOptions)` and `[Symbol.asyncDispose]`.
+  The waiting calls return Promises; `assignment()`, `subscription()`,
+  `paused()`, `groupMetadata()`, `metrics()` and `wakeup()` answer at once.
+  The consumer takes one call at a time, the core's
+  `ConcurrentModificationError` passed through, `wakeup()` and `metrics()`
+  excepted. A consumer keeps Node running until `close()` closes it. Every
+  consumer sets `group.protocol: 'consumer'`: the classic protocol, Java's
+  default, is refused with the core's `UnsupportedOperationError`.
+- `ConsumerRecord` and `ConsumerRecords`, Java's, a `ConsumerRecord` a frozen
+  data object with Java's constructors; `OffsetAndTimestamp`,
+  `SubscriptionPattern`, `ConsumerGroupMetadata`, `CloseOptions` with its
+  `GroupMembershipOperation`, `GroupProtocol`, `ConsumerConfig`'s constants
+  and the `ConsumerConfigs` type, and the consumer's error classes
+  (`CommitFailedError`, `NoOffsetForPartitionError`, `OffsetOutOfRangeError`,
+  ...).
+- Zero copy on consume: a key or value is a `Buffer` over the memory the
+  client fetched, which keeps that fetch alive until it is collected; where
+  external buffers are refused, as on Electron, the client copies each key
+  and value. A record's `Headers` is its own, copied out of the fetch on its
+  first read or change.
+- The ten deserializer classes of Java (`StringDeserializer`,
+  `ByteArrayDeserializer`, `ShortDeserializer`, `IntegerDeserializer`,
+  `LongDeserializer`, `FloatDeserializer`, `DoubleDeserializer`,
+  `BooleanDeserializer`, `UUIDDeserializer`, `VoidDeserializer`, in
+  `common/serialization`), checked against Java's bytes and messages; a
+  deserializer as a constructor argument or through `key.deserializer` /
+  `value.deserializer`, run inside `poll()`, and possibly returning a
+  Promise; `KafkaConsumer.create()` *(js-only)* for config functions that
+  return a Promise.
+- `ConsumerRebalanceListener` and `OffsetCommitCallback`, each method taking
+  one object of Java's parameter names and possibly returning a Promise,
+  which the waiting call that runs it awaits; a listener without
+  `onPartitionsLost` gets Java's default. While one runs, the calls Java's
+  KIP-1306 callback view has go through the core's handle. What a callback
+  throws, or rejects with, comes back as the same value, where Java's
+  consumer has it.
+- `MockConsumer`, Java's mock, over the Rust client's own mock: its
+  constructors and its methods the FFI has (`addRecord`, `rebalance`,
+  `losePartitions`, `setMaxPollRecords`, `setPollException`,
+  `setOffsetsException`, `updateBeginningOffsets`, `updateEndOffsets`,
+  `updateDurationOffsets`, `updatePartitions`, `closed`,
+  `scheduleNopPollTask`, `lastPollTimeout`).
+- Deviations from Java's consumer, each recorded with its reason:
+  - while `poll()` awaits a deserializer's Promise, or seeks back, other
+    calls on the consumer go through, and `position()` answers past the
+    batch, where Java's `poll()` holds the consumer (accepted on
+    2026-11-27);
+  - a failing deserializer ends the batch where Java's does, and the
+    consumer seeks back, so the next poll fails on the record again, as in
+    Python;
+  - the keys a serde config function reads are listed by the core as
+    unused, where Java marks them used;
+  - inside a listener or commit callback, `poll()`, `subscribe()`,
+    `assign()`, `unsubscribe()`, `close()` and `subscription()` reject or
+    throw with `ConcurrentModificationError`, where Java's listener may call
+    them, as in Python;
+  - `commitAsync({ offsets, callback: null })` rejects with `TypeError`, where
+    Java's commits without a callback;
+  - a negative timeout rejects with "Timeout must not be negative", and a
+    negative `CloseOptions` timeout is read as zero;
+  - the closed getters' `IllegalStateError` carries the core's panic prefix;
+  - a null argument the FFI refuses, and a negative timeout, are refused
+    before the core's closed, busy and `group.id` checks, which Java runs
+    first, and `groupMetadata()` and `committed(null)` check `group.id`
+    first;
+  - a timed-out `close()`'s cause has the core's message;
+  - `enforceRebalance()` is not translated, as in Python, and Java's
+    `Pattern` subscriptions are left out for `SubscriptionPattern`;
+  - `MockConsumer` does as the core's mock does where it differs from
+    Java's (the consumer package's documentation lists each place).
+- Left out, because the FFI has no entry point for them:
+  `clientInstanceId`, `registerMetricForSubscription`,
+  `unregisterMetricFromSubscription`, and the mock's `schedulePollTask`,
+  `setClientInstanceId`, `disableTelemetry`, `injectTimeoutException` and
+  `addedMetrics`.
+- `examples/consumer.js` subscribes, polls, prints and commits. The consumer's
+  broker tests also run over SSL and SASL_SSL (`make test-integration-ssl`,
+  `make test-integration-sasl`), and `make test-stress` reads a million
+  records through `StringDeserializer`s.
 
 ### Errors and security
 
@@ -378,11 +482,11 @@ newer.
   `key.serializer` and `value.serializer` take a synchronous function
   `({ configs, isKey }) => serializer`, which the producer calls once with the
   whole configuration, in place of Java's class and its `configure()`; these
-  two keys don't reach the core, and every other one does, the keys the
-  function reads included, so the core lists one it doesn't use, such as
-  `schema.registry.url`, where Java's `originals()` marks it used. The
-  function gets the configuration without Java's computed `client.id`, and
-  runs before the core checks the configuration. A class name, a serializer object or a
+  two keys don't reach the core, while the keys the function reads do, and
+  the core lists the ones it doesn't use (a `schema.registry.url`). The
+  function gets the configuration with the `client.id` the core generated,
+  once the core has checked the configuration, as Java configures a
+  serializer. A class name, a serializer object or a
   function that returns a Promise there throws `ConfigError`, and a
   constructor argument wins. The `ProducerConfigs` type lists Java's producer
   keys for autocompletion and takes any other string.

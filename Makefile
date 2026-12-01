@@ -160,7 +160,7 @@ build-javascript:
 	$(MAKE) -C rust build-all-features
 	$(MAKE) -C javascript build
 
-# Just the JavaScript gRPC image (producer only). Like the C image it needs only
+# Just the JavaScript gRPC image (producer and consumer). Like the C image it needs only
 # the Rust release artifacts: javascript/Dockerfile.grpc builds the addon itself
 # against the copied libconfluent_kafka.so. Not part of `build-grpc-images`,
 # as the JavaScript client is not yet part of `build` either.
@@ -225,7 +225,7 @@ verify-javascript: test-javascript lint-javascript
 verify-javascript-macos-docker: test-javascript-macos-docker
 	$(MAKE) test-integration-javascript-native
 
-# The producer-only `__grpc_js` arm. Self-skips off Linux, like the Python and C
+# The `__grpc_js` arm, the producer and consumer scenarios. Self-skips off Linux, like the Python and C
 # arms (the image copies the host-built Linux libconfluent_kafka.so); use
 # `test-integration-javascript-native` there. Part of `verify-javascript`
 # (through javascript/'s `test`), not of `verify`. CI runs it in
@@ -261,7 +261,7 @@ build-grpc-native-javascript: build-javascript
 test-integration-javascript-native: build-grpc-native-javascript
 	$(MAKE) -C rust test-integration-grpc-js-native
 
-# The chaos runs of the Node.js producer (rust/Makefile `chaos-javascript`):
+# The chaos runs of the Node.js producer and consumer (rust/Makefile `chaos-javascript`):
 # the container backend, and the same runs with the server as a host process.
 # Long and destructive to their own cluster, so not part of `verify`;
 # .semaphore/chaos-javascript.yml runs the first as a scheduled task.

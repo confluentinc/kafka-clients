@@ -199,7 +199,7 @@ test-all-features-sasl-ssl:
 #
 # The `multilanguage_test!` / `multilanguage_consumer_test!` macros expand each
 # case into one test per backend, named `<case>__rust`, `<case>__grpc_python`,
-# `<case>__grpc_python_async`, `<case>__grpc_c` and (producer only)
+# `<case>__grpc_python_async`, `<case>__grpc_c` and (producer and consumer only)
 # `<case>__grpc_js`. So a backend is selectable
 # with a plain libtest name filter -- no cargo feature or env var needed.
 #
@@ -270,27 +270,34 @@ test-integration-grpc-dotnet-native-aot:
 # `build-grpc-native-javascript` builds the addon and checks the gRPC packages
 # `npm ci` installs in javascript/node_modules, where the server loads them.
 #
-# The binding is producer-only, so only `multilanguage_test!` has a `__grpc_js`
-# arm (the consumer and admin macros do not), and
-# javascript/grpc-server/grpc_server.js registers ProducerService alone.
+# The binding has a producer and a consumer but no admin client yet, so
+# `multilanguage_test!` and `multilanguage_consumer_test!` have a `__grpc_js`
+# arm (the admin macro does not), and javascript/grpc-server/grpc_server.js
+# registers ProducerService and ConsumerService (grpc_consumer.js), not
+# AdminService.
 #
-# THE TRANSACTION TESTS ARE SKIPPED FOR JAVASCRIPT ONLY, because the
-# JavaScript client has no transactions yet. They are defined once, in
+# THE SKIPS BELOW ARE FOR JAVASCRIPT ONLY. They are defined once, in
 # JS_GRPC_SKIPS, and used only by the two targets below, which only ever run
-# __grpc_js, so no other backend loses coverage.
+# __grpc_js, so no other backend loses coverage. They come in blocks, one per
+# reason, each saying why its scenarios cannot pass on this backend (a core or
+# C FFI limit, or a feature the JS binding leaves out by its rules) and the
+# condition for removing it.
 #
-# The JS producer has no transaction surface (initTransactions /
+# Block 1, the producer's transaction tests. The JS producer has no
+# transaction surface (initTransactions /
 # beginTransaction / sendOffsetsToTransaction / commitTransaction /
 # abortTransaction), so grpc-server/grpc_server.js leaves the five transaction
-# RPCs out and they answer gRPC UNIMPLEMENTED (and the bodies that read back
-# through a consumer also need a ConsumerService). Every `multilanguage_test!`
+# RPCs out and they answer gRPC UNIMPLEMENTED (the bodies that read back
+# through a consumer have the ConsumerService of grpc-server/grpc_consumer.js).
+# Every `multilanguage_test!`
 # case that calls the transaction API is listed, one per line, by its module:
 # the producer transaction suite but its idempotent-producer case
 # (test_producer_id_expiration_with_no_transactions, which runs), the bounce
 # test and the transactional producer's authentication failure.
-# REMOVE them when the JS producer implements transactions (and, for those
-# reading back through a consumer, a JS consumer with a ConsumerService in
-# grpc-server/grpc_server.js).
+# REMOVE them when the JS producer implements transactions.
+#
+# Every `multilanguage_consumer_test!` scenario passes on this backend, so none
+# has a block.
 #
 # With all of them gone, remove JS_GRPC_SKIPS (the definition below and its uses in
 # test-integration-grpc-js and test-integration-grpc-js-native).
@@ -349,12 +356,14 @@ test-integration-grpc-js-native:
 		cargo test --all-features --test integration -- __grpc_js \
 		$(JS_GRPC_SKIPS)
 
-# ── Chaos runs of the JavaScript producer ─────────────────────────────────
+# ── Chaos runs of the JavaScript producer and consumer ───────────────────
 #
-# `cargo xtask chaos` (tests/chaos/README.md) with the Node.js producer
-# (`producer:javascript`, served by javascript/grpc-server/grpc_server.js) and
-# the Rust consumer, on the harness's dedicated three-broker cluster, each run
-# ending in the conservation verdict. Two runs:
+# `cargo xtask chaos` (tests/chaos/README.md) on the harness's dedicated
+# three-broker cluster, each run ending in the conservation verdict: first
+# with the Node.js producer (`producer:javascript`, served by
+# javascript/grpc-server/grpc_server.js) and the Rust consumer, then with the
+# Rust producer and the Node.js consumer (`consumer:javascript`), each under
+# two schedules:
 #
 #   - leader movement without broker restarts: a preferred-leader change and a
 #     partition reassignment every cycle, at replication factor 2 so the
@@ -371,11 +380,15 @@ test-integration-grpc-js-native:
 # `verify` or of a pull request's CI; .semaphore/chaos-javascript.yml runs the
 # container form as a scheduled task (service.yml).
 CHAOS_JAVASCRIPT_WORKLOADS = --workload producer:javascript --workload consumer:rust --reports
+CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS = --workload producer:rust --workload consumer:javascript --reports
 
 chaos-javascript:
 	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --no-broker-roll --change-leader \
 		--reassign-partitions --replication-factor 2 --cycles 3
 	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --unclean --cycles 3
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS) --no-broker-roll --change-leader \
+		--reassign-partitions --replication-factor 2 --cycles 3
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS) --unclean --cycles 3
 
 # Performance integration tests. Separated from the functional suites because
 # they assert latency and throughput budgets: run concurrently with ~138

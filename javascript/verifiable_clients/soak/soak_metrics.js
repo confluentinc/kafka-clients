@@ -112,8 +112,12 @@ class LatencyBucket extends Bucket {
  * no window already rolled.
  */
 class SoakMetrics {
-  /** Gauges recorded through the 1 ms histogram rather than a plain bucket. */
-  static LATENCY_GAUGES = new Set(['producer.latency']);
+  /**
+   * Gauges recorded through the 1 ms histogram rather than a plain bucket,
+   * python's LATENCY_GAUGES. Its SECONDS_ON_EXPORT has no counterpart: it
+   * converts only what goes to OpenTelemetry, which this soak does not export.
+   */
+  static LATENCY_GAUGES = new Set(['producer.latency', 'consumer.e2e_latency', 'consumer.recovery_ms']);
 
   constructor({ path, baseTags, prefix }) {
     this.prefix = prefix;

@@ -28,7 +28,24 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const { KafkaError } = require('@confluentinc/kafka-javascript/common');
 const { TimeoutError } = require('@confluentinc/kafka-javascript/common/errors');
-const { stringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+
+/**
+ * The properties without their serde keys, once each is checked to build a
+ * StringSerializer, Java's for both.
+ *
+ * @param {Record<string, unknown>} props
+ * @returns {Record<string, unknown>}
+ */
+function withoutSerializers(props) {
+  const out = { ...props };
+  for (const key of ['key.serializer', 'value.serializer']) {
+    const make = /** @type {() => unknown} */ (out[key]);
+    assert.ok(make() instanceof StringSerializer, key);
+    delete out[key];
+  }
+  return out;
+}
 
 const common = require('../_common');
 const { ArgumentParserError } = common;
@@ -398,13 +415,11 @@ test('parse_args minimal', () => {
   const [res, props] = parse('--topic', 't', '--bootstrap-server', 'b:9092');
   assert.deepEqual([res.topic, res.bootstrapServer, res.maxMessages, res.throughput, res.acks], ['t', 'b:9092', -1, -1, -1]);
   assert.deepEqual([res.createTime, res.valuePrefix, res.repeatingKeys], [-1, null, null]);
-  // Java's StringSerializer for both, as its factory in the serde config keys.
-  assert.deepEqual(props, {
+  // Java's StringSerializer for both, as the functions that build it in the serde config keys.
+  assert.deepEqual(withoutSerializers(props), {
     'bootstrap.servers': 'b:9092',
     acks: '-1',
     retries: '0',
-    'key.serializer': stringSerializer,
-    'value.serializer': stringSerializer,
   });
 });
 
@@ -484,12 +499,10 @@ test('parse_args config files are mutually exclusive', () => {
 test('the command config overrides the command line', () => {
   const config = tmpFile('p.properties', '# written by the system test\nacks=1\nretries = 5\nlinger.ms: 10\nclient.id   tool\n');
   const [, props] = parse('--topic', 't', '--bootstrap-server', 'b', '--command-config', config);
-  assert.deepEqual(props, {
+  assert.deepEqual(withoutSerializers(props), {
     'bootstrap.servers': 'b',
     acks: '1',
     retries: '5',
-    'key.serializer': stringSerializer,
-    'value.serializer': stringSerializer,
     'linger.ms': '10',
     'client.id': 'tool',
   });
@@ -626,27 +639,30 @@ function startScript(args) {
 }
 
 test('the script shuts down cleanly on SIGTERM', async () => {
-  // --throughput 0 parks the loop in throttle() once time has passed since
-  // the start (each send waits max.block.ms for metadata), until the shutdown
-  // hook wakes it.
+  // --throughput 0 parks the loop in throttle() after the second send, until
+  // the shutdown hook wakes it, as in Python's test. Not after the first:
+  // with nothing counted yet, shouldThrottle(0, ...) is 0 / elapsed, never
+  // above a target of 0, so the loop starts a second send, which waits
+  // max.block.ms for metadata; then one record is counted and time has passed
+  // (shouldThrottle(1, ...)). Signalled after the second
+  // failed send, no send is in flight, so nothing prints between the hook's
+  // shutdown_complete and tool_data. The blocked-send case is the next test.
   const config = tmpFile('p.properties', 'max.block.ms=200\n');
   const script = startScript(['--topic', 't', '--bootstrap-server', 'localhost:1', '--throughput', '0', '--command-config', config]);
   try {
     assert.equal((await script.next()).name, 'startup_complete');
     assert.equal((await script.next()).name, 'producer_send_error');
+    assert.equal((await script.next()).name, 'producer_send_error');
     script.child.kill('SIGTERM');
     const { code, rest, stderr } = await script.end(60_000);
     assert.equal(code, 0, stderr);
-    const names = rest.map((line) => line.name);
-    assert.deepEqual(names.slice(-2), ['shutdown_complete', 'tool_data'], stderr);
-    // Every line before them is a send that failed, and each was counted.
-    const failed = 1 + names.filter((name) => name === 'producer_send_error').length;
-    assert.ok(
-      names.slice(0, -2).every((name) => name === 'producer_send_error'),
-      names.join(','),
+    assert.deepEqual(
+      rest.map((line) => line.name),
+      ['shutdown_complete', 'tool_data'],
+      stderr,
     );
-    const summary = rest[rest.length - 1];
-    assert.deepEqual([summary.sent, summary.acked, summary.target_throughput], [failed, 0, 0]);
+    const summary = rest[1];
+    assert.deepEqual([summary.sent, summary.acked, summary.target_throughput], [2, 0, 0]);
   } finally {
     script.child.kill('SIGKILL');
   }
