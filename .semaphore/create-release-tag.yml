@@ -1,7 +1,7 @@
 version: v1.0
 name: create-release-tag
 # Target of the manual "Create release tag" promotion in semaphore.yml. Tags
-# the commit of this master or release branch build for the release of each
+# the commit of this branch build for the release of each
 # client whose version is entered, and pushes the tags, which start those
 # releases:
 # semaphore.yml runs on each tag and, once its CI has finished, passed or
@@ -31,9 +31,8 @@ name: create-release-tag
 # A client whose version is left empty is not released; at least one version
 # must be entered. The tags are created only if all of the following hold, for
 # every client entered:
-#   - the build is of the master branch or of a release branch
-#     <major>.<minor>.x (1.0.x), where fixes are backported for patch and
-#     pre-release versions of that line;
+#   - the build is of a branch, any branch. A pull request build is refused,
+#     because its commit is a merge that is on no branch, and so is a tag build;
 #   - the version is a valid release version for the client and equals its
 #     version at this commit: [package] version in rust/Cargo.toml
 #     (<major>.<minor>.<patch>, optionally followed by -alpha.N, -beta.N, -rc.N
@@ -43,10 +42,6 @@ name: create-release-tag
 #     (<major>.<minor>.<patch>, optionally followed by -alpha.N, -beta.N,
 #     -dev.N or -rc.N, an -alpha.N, -beta.N or -rc.N then optionally by
 #     .dev.M);
-#   - on a release branch <major>.<minor>.x, only rust is entered, and its
-#     version is of that <major>.<minor>, the only one its publish block
-#     accepts from the branch; the python and dotnet release blocks accept
-#     only a commit of master;
 #   - the tag does not yet exist, and the version is new: for rust, unless it
 #     is a dev version, higher than every version on crates.io; for python, not
 #     yet on Test PyPI or PyPI; for dotnet, not yet on nuget.org;
@@ -137,17 +132,15 @@ blocks:
                 [[ "${version}" =~ ${dev_pattern} ]] && dev=yes
                 return 0
               }
-            # A pull request build reports the target branch in
-            # SEMAPHORE_GIT_BRANCH, so it is excluded by the ref type. The
-            # release branch pattern is the one the "Release (Rust): publish to
-            # crates.io" block of release.yml accepts. A build
-            # whose jobs were redirected to another branch
-            # (SEMAPHORE_GIT_BRANCH_CHECKOUT, see semaphore.yml) did not test
-            # the commit checked out here.
+            # A build of any branch can be tagged. A pull request build tests a
+            # merge of its head into the target branch, a commit on no branch,
+            # and reports the target branch in SEMAPHORE_GIT_BRANCH, so it is
+            # excluded by the ref type, as is a tag build. A build whose jobs
+            # were redirected to another branch (SEMAPHORE_GIT_BRANCH_CHECKOUT,
+            # see semaphore.yml) did not test the commit checked out here.
             - |
-              if [ "${SEMAPHORE_GIT_REF_TYPE}" != "branch" ] \
-                || ! [[ "${SEMAPHORE_GIT_BRANCH}" == master || "${SEMAPHORE_GIT_BRANCH}" =~ ^[0-9]+\.[0-9]+\.x$ ]]; then
-                refuse "only a build of master or of a release branch <major>.<minor>.x can be tagged for release (ref type '${SEMAPHORE_GIT_REF_TYPE}', branch '${SEMAPHORE_GIT_BRANCH}')"
+              if [ "${SEMAPHORE_GIT_REF_TYPE}" != "branch" ]; then
+                refuse "only a build of a branch can be tagged for release (ref type '${SEMAPHORE_GIT_REF_TYPE}')"
               fi
               if [ -n "${SEMAPHORE_GIT_BRANCH_CHECKOUT:-}" ]; then
                 refuse "this build's jobs were switched to branch '${SEMAPHORE_GIT_BRANCH_CHECKOUT}' and did not test ${SEMAPHORE_GIT_BRANCH}"
@@ -180,14 +173,6 @@ blocks:
                 fi
                 if [ "${version}" != "${manifest_version}" ]; then
                   refuse "${version_param} is '${version}', but ${manifest} at this commit has '${manifest_version}'; merge the version bump to ${SEMAPHORE_GIT_BRANCH} first, then promote its build"
-                fi
-                if [ "${client}" = rust ] && [ "${SEMAPHORE_GIT_BRANCH}" != master ] \
-                  && [ "$(printf '%s' "${version}" | cut -d. -f1-2).x" != "${SEMAPHORE_GIT_BRANCH}" ]; then
-                  refuse "${version_param} '${version}' is not of release branch ${SEMAPHORE_GIT_BRANCH}; release it from master or from its own release branch"
-                fi
-                # publish-wheels.sh and release-nupkg.sh refuse a tag that is not on master.
-                if [ "${client}" != rust ] && [ "${SEMAPHORE_GIT_BRANCH}" != master ]; then
-                  refuse "${version_param} is entered on release branch ${SEMAPHORE_GIT_BRANCH}, but ${client} is released only from master"
                 fi
               done
             # Tags are never moved or reused, because a published version

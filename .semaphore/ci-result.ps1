@@ -20,8 +20,8 @@
 # name is mapped byte by byte, as `LC_ALL=C tr -c 'A-Za-z0-9._-' '_'` maps it, so that an em dash
 # gives the same three underscores on every agent.
 #
-# `running` fails the job if it cannot be recorded on a build of master or of a release branch
-# <major>.<minor>.x, and only warns elsewhere; `passed` and `failed` only warn, and the job then
+# `running` fails the job if it cannot be recorded on a build of a branch, which
+# create-release-tag.yml can tag, and only warns elsewhere; `passed` and `failed` only warn, and the job then
 # stays recorded as running, which create-release-tag.yml refuses.
 #
 # Usage: .\.semaphore\ci-result.ps1 running|passed|failed
@@ -69,8 +69,7 @@ try {
 if (-not $recorded) {
     if ($Result -ne 'running') {
         Write-Output "Warning: could not record this job's result; the job stays recorded as running, which create-release-tag.yml refuses"
-    } elseif ($env:SEMAPHORE_GIT_REF_TYPE -ceq 'branch' `
-            -and ($env:SEMAPHORE_GIT_BRANCH -ceq 'master' -or $env:SEMAPHORE_GIT_BRANCH -cmatch '^[0-9]+\.[0-9]+\.x$')) {
+    } elseif ($env:SEMAPHORE_GIT_REF_TYPE -ceq 'branch') {
         [Console]::Error.WriteLine('Could not record that this job started, so an earlier result of this job could still be counted by create-release-tag.yml; rerun the job')
         exit 1
     } else {

@@ -52,14 +52,13 @@ fi
 
 # Replaces this job's previous result with `running` (see ci-result.sh and "CI results" in semaphore.yml),
 # so that a rerun that is still running, was stopped, or could not upload its result does not
-# leave an earlier `passed` in place. On a build of master or of a release branch
-# <major>.<minor>.x, the only kinds create-release-tag.yml tags, a job that cannot record
+# leave an earlier `passed` in place. On a build of a branch, the only kind create-release-tag.yml
+# tags, a job that cannot record
 # `running` fails before it runs anything, because an earlier `passed` of this job would
 # otherwise still count. Elsewhere it only warns, so that an artifact store outage does not fail
 # pull requests.
 release_ref=
-if [ "${SEMAPHORE_GIT_REF_TYPE}" = "branch" ] \
-  && [[ "${SEMAPHORE_GIT_BRANCH}" == master || "${SEMAPHORE_GIT_BRANCH}" =~ ^[0-9]+\.[0-9]+\.x$ ]]; then
+if [ "${SEMAPHORE_GIT_REF_TYPE}" = "branch" ]; then
   release_ref=yes
 fi
 marker=$(printf '%s' "${SEMAPHORE_JOB_NAME}" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
@@ -74,7 +73,7 @@ if ! { result_file=$(mktemp) \
 fi
 unset marker result_file
 
-# On a build of master or of a release branch, where every test runs, the debug builds the tests
+# On a build of a branch, which can be tagged and where every test runs, the debug builds the tests
 # use (Cargo's dev and test profiles) are optimized as the release build is: opt-level 3, the
 # default of rust/Cargo.toml's [profile.release]. They keep their debug assertions, overflow checks
 # and line tables, so the tests also run the code optimized as it ships, with the checks on.
