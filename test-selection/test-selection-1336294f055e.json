@@ -79,6 +79,7 @@
     "A javascript/native/error.c",
     "A javascript/native/error_payload.c",
     "A javascript/native/headers.c",
+    "A javascript/native/metrics.c",
     "A javascript/native/producer.c",
     "A javascript/native/record.c",
     "A javascript/native/record_spy.c",
@@ -385,13 +386,14 @@
     "A javascript/src/internal/java_object.ts",
     "A javascript/src/internal/java_string.ts",
     "A javascript/src/internal/lifecycle.ts",
+    "A javascript/src/internal/live_metrics.ts",
     "A javascript/src/internal/native.ts",
     "A javascript/src/internal/native_loader.ts",
     "A javascript/src/internal/payload.ts",
-    "A javascript/src/internal/producer_config_keys.ts",
     "A javascript/src/internal/read_only_set.ts",
     "A javascript/src/internal/serde.ts",
     "A javascript/src/internal/serializer_defaults.ts",
+    "A javascript/src/internal/static_finals.ts",
     "A javascript/src/internal/throwable.ts",
     "A javascript/src/internal/warn.ts",
     "A javascript/src/no_such_element_error.ts",
@@ -480,8 +482,10 @@
     "A javascript/test/memory/gc_stress.test.js",
     "A javascript/test/memory/headers_model.test.js",
     "A javascript/test/memory/lifecycle.test.js",
+    "A javascript/test/memory/metrics.test.js",
     "A javascript/test/memory/native_counts.test.js",
     "A javascript/test/memory/record_read_back.test.js",
+    "A javascript/test/memory/send_callback_mark.test.js",
     "A javascript/test/memory_mutation/probe_mutants.test.js",
     "A javascript/test/static/api_report.test.js",
     "A javascript/test/static/dist_headers.test.js",
@@ -526,6 +530,7 @@
     "A javascript/test/unit/internal/native.test.js",
     "A javascript/test/unit/internal/native_loader.test.js",
     "A javascript/test/unit/internal/payload.test.js",
+    "A javascript/test/unit/internal/static_finals.test.js",
     "A javascript/test/unit/producer/index.test.js",
     "A javascript/test/unit/producer/kafka_producer.test.js",
     "A javascript/test/unit/producer/mock_producer.test.js",
@@ -582,24 +587,26 @@
     "M rust/xtask/src/main.rs",
     "M service.yml"
   ],
-  "created": 1795600316,
+  "created": 1796132003,
   "dotnet": {
+    "examples": [],
     "grpc": []
   },
-  "head": "c2c6157c142682159a4ff26e46669bbba6e4c441",
-  "merge_base": "a9a422bc9d028b547572b45906ead96dc1d68415",
+  "head": "1336294f055e07f7760a11630be0085b7b1b465c",
+  "merge_base": "50aea351410c7a07798b648ed0cdfb8acf1a6e2d",
   "python": {
     "grpc": []
   },
   "reasons": {
-    "c.integration": "The __grpc_c arms are expanded by the changed multilanguage_test! macro, start through the changed backend_pool, and partly run the refactored producer test bodies.",
-    "dotnet.grpc": "The __grpc_dotnet arms are expanded by the changed multilanguage_test! macro, start through the changed backend_pool, and partly run the refactored producer test bodies.",
-    "python.grpc": "The __grpc_python arms are expanded by the changed multilanguage_test! macro, start through the changed backend_pool, and partly run the refactored producer test bodies.",
-    "rust.chaos": "chaos/config.rs and chaos/workload.rs add the javascript workload backend with new unit tests, and the unit compiles the changed rust/tests/common.",
-    "rust.integration": "The shared rust/tests/common support changed (multilanguage_test! now adds a __grpc_js arm, backend_pool/backend_factory gain a Js backend), and producer_test.rs refactors the send-to-partition and partition-expansion bodies every backend runs and adds JavaScript-only cases.",
-    "rust.integrity": "It compiles the changed shared rust/tests/common support (backend_pool, backend_factory, the multilanguage macro).",
-    "rust.performance": "It compiles the changed shared rust/tests/common support (backend_pool, backend_factory, the multilanguage macro).",
-    "rust.xtask": "The xtask crate changed throughout (new JS generators, java_index_json, java/javadoc parsing, bump_version, config_types, lint_custom and its tests)."
+    "c.integration": "The __grpc_c arms run through the changed backend_pool, backend_factory and the multilanguage_test! macro, and the refactored producer test bodies.",
+    "dotnet.examples": "The admin examples test is part of the integration binary, which compiles the changed rust/tests/common support.",
+    "dotnet.grpc": "The __grpc_dotnet arms run through the changed backend_pool, backend_factory and the multilanguage_test! macro, and the refactored producer test bodies.",
+    "python.grpc": "The __grpc_python arms run through the changed backend_pool, backend_factory and the multilanguage_test! macro, and the refactored producer test bodies.",
+    "rust.chaos": "tests/chaos/config.rs and workload.rs add the javascript backend and new unit tests, and the binary includes the changed rust/tests/common.",
+    "rust.integration": "The shared harness in rust/tests/common gains a JavaScript backend, the multilanguage_test! macro now adds a __grpc_js arm, and producer_test.rs refactors the send_to_partition and partition-expansion bodies.",
+    "rust.integrity": "Its binary includes the changed shared test support in rust/tests/common (backend_pool, backend_factory, the macro).",
+    "rust.performance": "Its binary includes the changed shared test support in rust/tests/common.",
+    "rust.xtask": "xtask gains the JavaScript generator, the java-index command, bump-version --javascript-version, a chaos feature change, and updated test fixtures in config_types, java, javadoc and lint_custom."
   },
   "rust": {
     "chaos": [],
@@ -608,6 +615,6 @@
     "performance": [],
     "xtask": []
   },
-  "tree": "1d4c93e70fdd47f2ced2858d15a9179e899d7756",
+  "tree": "c36c45aca42916686f68adc60b5bb702308a66ac",
   "version": 2
 }
