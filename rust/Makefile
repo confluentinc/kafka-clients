@@ -11,6 +11,7 @@ ARCH := $(shell uname -m)
 
 ifeq ($(ARCH),x86_64)
   # x86-64-v3 (Haswell+, ~2013): faster than baseline, portable across v3 hosts.
+  # Not for the library the packages ship (build-cdylib), which any x86_64 CPU runs.
   RUSTFLAGS_NATIVE = -C target-cpu=x86-64-v3
 else
   # Other arches (e.g. aarch64): default target-cpu is already the portable baseline.
@@ -29,22 +30,23 @@ CARGO_TEST = cargo xtask selected-cargo-test --section rust --
 CARGO_TEST_GRPC_PYTHON = cargo xtask selected-cargo-test --section python.grpc --
 CARGO_TEST_GRPC_C = cargo xtask selected-cargo-test --section c.integration --
 CARGO_TEST_GRPC_DOTNET = cargo xtask selected-cargo-test --section dotnet.grpc --
+CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.examples --
 
 # The tag of the gRPC images the multilanguage arms run; tests/common/backend_pool.rs
 # reads it from the environment (see the root Makefile).
 MULTILANG_IMAGE_TAG ?= dev
 export MULTILANG_IMAGE_TAG
 
-.PHONY: build build-integration-tests build-all-features \
+.PHONY: build build-integration-tests build-all-features build-cdylib \
 	devel-build devel-build-integration-tests devel-build-all-features build-tests-all-features \
 	test test-all-features test-all-features-ssl test-all-features-sasl-ssl \
 	test-integration test-integration-plaintext test-integration-ssl test-integration-sasl-ssl \
 	test-integration-grpc-python test-integration-grpc-c test-integration-grpc-dotnet \
 	test-integration-grpc-python-native test-integration-grpc-c-native test-integration-grpc-dotnet-native \
-	test-integration-grpc-dotnet-native-aot \
+	test-integration-grpc-dotnet-native-aot test-integration-admin-examples-dotnet \
 	test-integration-grpc-js test-integration-grpc-js-native chaos-javascript \
 	test-integration-perf test-integration-perf-macos producer-perf-test verify verify-macos \
-	format-check check-generated lint clippy-default-features doc-check package-check check-api-compat audit bump-version install-rust-analyzer clean
+	format-check check-generated lint clippy-default-features test-ssl-factory-default-features doc-check package-check check-api-compat audit bump-version install-rust-analyzer clean
 
 build:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --features ffi --release
@@ -52,6 +54,27 @@ build-integration-tests:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --features ffi,integration-tests --release
 build-all-features:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --all-features --release
+
+# The library the C binding, the Python wheel and the .NET package link: the C
+# API with every codec, TLS and SCRAM, the platform verifier as the default
+# trust store and no `webpki-roots`, so the Mozilla bundle is not compiled in. It has its own cargo
+# profile, `release-cdylib` (the release optimizations), so it lands in
+# target/release-cdylib/ and no release build with another feature set replaces
+# it. c/, python/ and dotnet/ build against it with RUST_PROFILE /
+# PROFILE=release-cdylib (the root's `build`, the benchmarks, dotnet's pack),
+# .semaphore/build-ffi-library.sh the wheel's library and, through
+# build-dotnet-native.sh, the Linux and macOS .NET package's,
+# .semaphore/build-dotnet-native.ps1 the Windows ones (it reads the
+# CDYLIB_FEATURES line below), and python/soak/build.sh the soak client's. Their
+# tests link the debug all-features library (`devel-build-all-features`), where
+# `platform-verifier` is on too and wins over `webpki-roots`, so they test the
+# same trust store. It is built without RUSTFLAGS_NATIVE, for the target's
+# baseline CPU, so the packages run on any x86_64 CPU, as librdkafka's do: the
+# code that gains most from AVX2 (aws-lc's assembly, memchr) chooses it at run
+# time from the CPU it finds.
+CDYLIB_FEATURES = ffi,gzip,snappy,lz4,zstd,aws-lc-rs,rustls,platform-verifier
+build-cdylib:
+	cargo build --profile release-cdylib --no-default-features --features $(CDYLIB_FEATURES)
 
 devel-build:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --features ffi
@@ -381,6 +404,14 @@ chaos-javascript:
 	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --no-broker-roll --change-leader \
 		--reassign-partitions --replication-factor 2 --cycles 3
 	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --unclean --cycles 3
+# The admin examples test (tests/integration/admin_examples_test.rs) against the
+# .NET examples instead of the Rust ones: run by dotnet/'s
+# `test-examples-integration-dotnet`, which builds them first and passes their
+# path in ADMIN_EXAMPLES_DOTNET. The Rust examples run in test-integration,
+# test-integration-{plaintext,ssl,sasl-ssl} and test-all-features.
+test-integration-admin-examples-dotnet:
+	ADMIN_EXAMPLES_LANGUAGE=dotnet \
+		$(CARGO_TEST_DOTNET_EXAMPLES) --all-features --test integration -- admin_examples_test::
 
 # Performance integration tests. Separated from the functional suites because
 # they assert latency and throughput budgets: run concurrently with ~138
@@ -440,6 +471,13 @@ lint:
 clippy-default-features:
 	cargo xtask clippy-default-features
 
+# The trust-store tests with the default features, so with Mozilla's root
+# certificates (`webpki-roots`) alone: every other Rust test job builds
+# `--all-features`, where `platform-verifier` wins. CI runs it in the doc-check
+# job, which already builds the default features for clippy.
+test-ssl-factory-default-features:
+	cargo test --lib ssl_factory
+
 # Build the rustdoc of every workspace crate with warnings denied, so a broken
 # or private intra-doc link fails CI instead of surfacing only when someone
 # runs `cargo doc`. The doctests themselves run as part of `cargo test`.
@@ -487,9 +525,27 @@ audit:
 # value into the shell. make still expands $(...) in a value given on its
 # command line, so a caller passing values it did not write (the Semaphore
 # Task) checks them and passes them in the environment instead.
+#
+# The [Unreleased] section of rust/CHANGELOG.md, python/CHANGELOG.md and,
+# with DOTNET_VERSION, dotnet/CHANGELOG.md becomes the section of the version
+# the crate, the Python package or the .NET package moves to (a dev build
+# too), dated today in PST. First an agent fills in the
+# entries the section is missing, from the commits since the package's last
+# release tag. As for the test selection (see the root Makefile), AGENT is any
+# command taking Claude Code's options, by default a local Claude Code, run
+# with AGENT_MODEL and only the read-only tools; it answers with the section,
+# which must keep every line it had, and nothing is written when it fails.
+# BUMP_VERSION_FLAGS takes `--timeout <seconds>` (1200 by default), or
+# `--no-agent` to release the sections as they are. The release of a
+# pre-release (1.1.0 after 1.1.0-rc.1) makes no new section: it renames the
+# pre-release's, with the [Unreleased] entries folded in.
+AGENT ?= claude
+AGENT_MODEL ?= opus
+BUMP_VERSION_FLAGS ?=
+
 bump-version:
-	@test -n "$$VERSION" || { echo "usage: make bump-version VERSION=X.Y.Z[-alpha.N|-beta.N|-dev.N|-rc.N] [PYTHON_VERSION=PEP440] [DOTNET_VERSION=SEMVER] [JAVASCRIPT_VERSION=SEMVER]" >&2; exit 2; }
-	cargo xtask bump-version "$$VERSION" $${PYTHON_VERSION:+--python-version "$$PYTHON_VERSION"} $${DOTNET_VERSION:+--dotnet-version "$$DOTNET_VERSION"} $${JAVASCRIPT_VERSION:+--javascript-version "$$JAVASCRIPT_VERSION"}
+	@test -n "$$VERSION" || { echo "usage: make bump-version VERSION=X.Y.Z[-alpha.N|-beta.N|-dev.N|-rc.N] [PYTHON_VERSION=PEP440] [DOTNET_VERSION=SEMVER] [JAVASCRIPT_VERSION=SEMVER] [AGENT=COMMAND] [AGENT_MODEL=MODEL] [BUMP_VERSION_FLAGS='--timeout SECONDS'|--no-agent]" >&2; exit 2; }
+	cargo xtask bump-version "$$VERSION" $${PYTHON_VERSION:+--python-version "$$PYTHON_VERSION"} $${DOTNET_VERSION:+--dotnet-version "$$DOTNET_VERSION"} $${JAVASCRIPT_VERSION:+--javascript-version "$$JAVASCRIPT_VERSION"} $(if $(filter --no-agent,$(BUMP_VERSION_FLAGS)),,--agent "$(AGENT)" --model "$(AGENT_MODEL)") $(BUMP_VERSION_FLAGS)
 
 # Opt-in editor/AI-assistant tooling setup: installs the rust-analyzer
 # component for the toolchain pinned in rust-toolchain.toml, and, if the

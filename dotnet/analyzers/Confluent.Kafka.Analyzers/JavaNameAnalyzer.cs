@@ -440,12 +440,30 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
             HashSet<string> javaFields = new HashSet<string>(
                 visible.Where(m => m.Kind == JavaMemberKind.Field || m.Kind == JavaMemberKind.Constant).Select(m => m.Name),
                 StringComparer.Ordinal);
+            Dictionary<string, JavaMember> fieldSetters = new Dictionary<string, JavaMember>(StringComparer.Ordinal);
+            foreach (JavaMember field in visible.Where(IsAssignable))
+            {
+                fieldSetters[Pascal(field.Name)] = field;
+            }
 
-            CheckNames(type, companions, java, jdk, javaMethods, javaFields, findings);
+            CheckNames(type, companions, java, jdk, javaMethods, javaFields, fieldSetters, findings);
             CheckOverloads(type, companions, replaceable, java, chain, jdk, required, javaMethods, findings);
 
             foreach (JavaMember field in required.Where(m => m.Kind == JavaMemberKind.Field || m.Kind == JavaMemberKind.Constant))
             {
+                if (IsAssignable(field))
+                {
+                    if (!netChain.Any(t => t.GetMembers(Pascal(field.Name)).OfType<IMethodSymbol>().Any(m => IsFieldSetter(m, field))))
+                    {
+                        findings.Add(new Finding(
+                            "missing " + typeId + " " + field.Marker,
+                            "has no setter " + SetterShape(field) + " for Java's public field " + field.Marker,
+                            typeLocation));
+                    }
+
+                    continue;
+                }
+
                 // A Java enum's static field is a static readonly field of its Methods class, as an extension block holds none.
                 bool onCompanion = type.TypeKind == TypeKind.Enum
                     && field.Kind == JavaMemberKind.Field
@@ -541,20 +559,32 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
             HashSet<string> jdk,
             Dictionary<string, string> javaMethods,
             HashSet<string> javaFields,
+            Dictionary<string, JavaMember> fieldSetters,
             List<Finding> findings)
         {
             // A companion class is not checked as a type of its own: every public member of it is the type's.
             IEnumerable<ISymbol> companionMembers = CompanionMembers(type, companions);
-            bool overridesEquals = type.GetMembers("Equals")
-                .OfType<IMethodSymbol>()
-                .Any(m => m.IsOverride && m.Parameters.Length == 1 && m.Parameters[0].Type.SpecialType == SpecialType.System_Object);
             foreach (ISymbol member in type.GetMembers().Concat(companionMembers))
             {
+                // == and != are CKRDA0018's, which reports them on every public type.
                 if (member.DeclaredAccessibility != Accessibility.Public
                     || member.IsImplicitlyDeclared
                     || member is INamedTypeSymbol
-                    || IsFixed(type, member, jdk)
-                    || (overridesEquals && member.Name is "op_Equality" or "op_Inequality"))
+                    || member.Name is WellKnownMemberNames.EqualityOperatorName or WellKnownMemberNames.InequalityOperatorName)
+                {
+                    continue;
+                }
+
+                if (EqualityJavaDoesNotOverride(type, member, javaMethods) is string explanation)
+                {
+                    findings.Add(new Finding(
+                        "unmatched " + DocId(member),
+                        "Java's " + java.SimpleName + " does not override " + explanation,
+                        LocationOf(member)));
+                    continue;
+                }
+
+                if (IsFixed(type, member, jdk))
                 {
                     continue;
                 }
@@ -564,14 +594,34 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
                     case IMethodSymbol method when method.MethodKind == MethodKind.Ordinary
                         || method.MethodKind == MethodKind.UserDefinedOperator
                         || method.MethodKind == MethodKind.Conversion:
-                        if (!javaMethods.ContainsKey(method.Name))
+                        if (javaMethods.ContainsKey(method.Name))
                         {
-                            findings.Add(new Finding(
-                                "unmatched " + DocId(method),
-                                "Java's " + java.SimpleName + " has no method of this name",
-                                LocationOf(method)));
+                            break;
                         }
 
+                        if (fieldSetters.TryGetValue(method.Name, out JavaMember? assigned))
+                        {
+                            if (!IsFieldSetter(method, assigned))
+                            {
+                                findings.Add(new Finding(
+                                    "unmatched " + DocId(method),
+                                    "Java's " + java.SimpleName + "." + assigned.Name + " is a field: its setter is "
+                                        + SetterShape(assigned) + ", with one parameter named after the field",
+                                    LocationOf(method)));
+                            }
+
+                            break;
+                        }
+
+                        // A field's setter has no Set prefix (IsAssignable).
+                        findings.Add(new Finding(
+                            "unmatched " + DocId(method),
+                            method.Name.StartsWith("Set", StringComparison.Ordinal)
+                                && fieldSetters.TryGetValue(method.Name.Substring(3), out JavaMember? prefixed)
+                                ? "Java's " + java.SimpleName + "." + prefixed.Name + " is a field: its setter is "
+                                    + SetterShape(prefixed) + ", without Set"
+                                : "Java's " + java.SimpleName + " has no method of this name",
+                            LocationOf(method)));
                         break;
                     case IPropertySymbol property:
                         if (javaMethods.TryGetValue(property.Name, out string? javaName))
@@ -793,13 +843,17 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
         }
 
         // What the type must be declared as to have its Java type's kind, or null when it has it. A struct, a static class
-        // or a delegate is never a Java class's kind.
+        // or a delegate is never a Java class's kind. A Java interface is a C# interface whose name is I and Java's name: an
+        // interface declared with Java's bare name (Header for IHeader) pairs with its Java type by that name, so only this
+        // check reports it.
         private static string? KindToDeclare(JavaType java, INamedTypeSymbol type)
         {
             bool isClass = type.TypeKind == TypeKind.Class && !type.IsStatic;
             if (java.IsInterface)
             {
-                return type.TypeKind == TypeKind.Interface ? null : "the interface I" + type.Name;
+                return type.TypeKind == TypeKind.Interface && JavaNameOf(type) != type.Name
+                    ? null
+                    : "the interface I" + JavaNameOf(type);
             }
 
             if (java.IsEnum)
@@ -937,6 +991,13 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
 
         // The names .NET gives Java's parameters: a long and the TimeUnit that qualifies it are one TimeSpan named after
         // the long; in an exception's constructor a Throwable is innerException and a String named s or msg is message.
+        // A Throwable is one by Java's naming: Throwable itself, or a class named ...Exception or ...Error, as
+        // InterruptException's InterruptedException cause.
+        private static bool IsThrowable(string type) =>
+            type == "Throwable"
+            || type.EndsWith("Exception", StringComparison.Ordinal)
+            || type.EndsWith("Error", StringComparison.Ordinal);
+
         private static (string[] Names, string[] Types) Parameters(JavaMember member, bool isExceptionConstructor)
         {
             List<string> names = new List<string>();
@@ -945,7 +1006,7 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
             {
                 string type = member.ParameterTypes[i];
                 string name = member.ParameterNames[i];
-                if (isExceptionConstructor && type == "Throwable")
+                if (isExceptionConstructor && IsThrowable(type))
                 {
                     name = "innerException";
                 }
@@ -1007,6 +1068,11 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
 
                         netDone[i] = javaDone[j] = true;
                         pairs.Add((n, java[j]));
+                        if (n.DeclaredHere)
+                        {
+                            CheckCollectionTypes(n, java[j], javaName, findings);
+                        }
+
                         string added = string.Join(", ", n.Names.Skip(javaNames.Length));
                         string renamed = "names its parameters (" + string.Join(", ", n.Names.Take(javaNames.Length)) + ") where Java's "
                             + javaName + " names them (" + string.Join(", ", javaNames) + ")";
@@ -1054,6 +1120,49 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
 
             return pairs;
         }
+
+        // Rule 6: a parameter of one of Java's collection interfaces takes its read-only .NET counterpart, so a caller
+        // passes what a Java caller passes: an Iterable an IEnumerable<T>, a Collection an IReadOnlyCollection<T>, a Set
+        // one too (netstandard2.0 has no IReadOnlySet<T>), a List an IReadOnlyList<T> and a Map an
+        // IReadOnlyDictionary<TKey, TValue>.
+        private static void CheckCollectionTypes(NetOverload net, JavaOverload java, string javaName, List<Finding> findings)
+        {
+            for (int i = 0; i < java.Types.Length; i++)
+            {
+                // An object or a type parameter stands for any type, as it does where the overloads are paired.
+                if (ReadOnlyCounterpartOf(java.Types[i]) is not string expected
+                    || NetKind(net.Types[i]) is null
+                    || IsSystemCollection(net.Types[i], expected))
+                {
+                    continue;
+                }
+
+                string display = expected.Substring(0, expected.IndexOf('`')) + (expected.EndsWith("2", StringComparison.Ordinal)
+                    ? "<TKey, TValue>"
+                    : "<T>");
+                findings.Add(new Finding(
+                    "collection " + DocId(net.Method) + " " + net.Names[i],
+                    "takes " + net.Names[i] + " as " + net.Types[i].ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)
+                        + ", where Java's " + javaName + " takes " + (java.Types[i][0] == 'I' ? "an " : "a ") + java.Types[i]
+                        + ": take an " + display,
+                    LocationOf(net.Method)));
+            }
+        }
+
+        // The metadata name of the System.Collections.Generic interface that stands for a Java collection interface.
+        private static string? ReadOnlyCounterpartOf(string javaType) => javaType switch
+        {
+            "Iterable" => "IEnumerable`1",
+            "Collection" or "Set" => "IReadOnlyCollection`1",
+            "List" => "IReadOnlyList`1",
+            "Map" => "IReadOnlyDictionary`2",
+            _ => null,
+        };
+
+        private static bool IsSystemCollection(ITypeSymbol type, string metadataName) =>
+            type is INamedTypeSymbol named
+            && named.OriginalDefinition.MetadataName == metadataName
+            && named.OriginalDefinition.ContainingNamespace.ToDisplayString() == "System.Collections.Generic";
 
         // Whether each Java parameter type can stand for the .NET one at its place: a renamed parameter is matched only
         // where its type fits. A type the check does not know, or a named type of another name, fits.
@@ -1208,6 +1317,20 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
         private static Finding Missing(string typeId, string javaMarker, Location location) =>
             new Finding("missing " + typeId + " " + javaMarker, "has no counterpart of Java's " + javaMarker, location);
 
+        // A Java field that is not final can be assigned from outside its class. Its .NET form is a setter named after the
+        // field, as Java names a setter after its field (timeoutMs(Integer)): one parameter, named after the field.
+        private static bool IsAssignable(JavaMember member) => member.Kind == JavaMemberKind.Field && !member.IsFinal;
+
+        private static bool IsFieldSetter(IMethodSymbol method, JavaMember field) =>
+            method.MethodKind == MethodKind.Ordinary
+            && method.DeclaredAccessibility == Accessibility.Public
+            && method.Name == Pascal(field.Name)
+            && method.IsStatic == field.IsStatic
+            && method.Parameters.Length == 1
+            && method.Parameters[0].Name == field.Name;
+
+        private static string SetterShape(JavaMember field) => Pascal(field.Name) + "(" + field.Name + ")";
+
         // The members .NET itself requires once a type takes the .NET form of a Java supertype: the overrides of
         // object and Exception, and the members of the .NET interfaces that stand for Iterable, Closeable or
         // AutoCloseable, and Comparable.
@@ -1246,6 +1369,32 @@ public sealed class JavaNameAnalyzer : DiagnosticAnalyzer
             }
 
             return false;
+        }
+
+        // Rule 7: object.Equals and IEquatable<T>.Equals stand for Java's equals(Object), object.GetHashCode for
+        // hashCode(), so a type overrides them only where its Java type, or a Java supertype, does; elsewhere both sides
+        // compare references. The rest of the finding's explanation when Java's type does not, else null.
+        private static string? EqualityJavaDoesNotOverride(
+            INamedTypeSymbol type,
+            ISymbol member,
+            Dictionary<string, string> javaMethods)
+        {
+            if (member is not IMethodSymbol method)
+            {
+                return null;
+            }
+
+            bool overridesEquals = method is { IsOverride: true, Name: "Equals", Parameters.Length: 1 }
+                && method.Parameters[0].Type.SpecialType == SpecialType.System_Object;
+            if ((overridesEquals || ImplementsEquatable(type, method)) && !javaMethods.ContainsKey("Equals"))
+            {
+                return "equals(Object); remove this, so Equals compares references, as Java's does";
+            }
+
+            return method is { IsOverride: true, Name: "GetHashCode", Parameters.Length: 0 }
+                && !javaMethods.ContainsKey("GetHashCode")
+                ? "hashCode(); remove this, so GetHashCode hashes the reference, as Java's does"
+                : null;
         }
 
         // IEquatable<T>.Equals is a member .NET adds beside object.Equals, which stands for Java's equals(Object).

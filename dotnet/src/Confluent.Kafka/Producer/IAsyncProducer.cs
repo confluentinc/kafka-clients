@@ -109,7 +109,7 @@ namespace Confluent.Kafka.Producer;
 /// <item><description>after the first stage has completed, it does nothing.</description></item>
 /// </list>
 /// To stop waiting for the delivery, pass a token to <see cref="AsyncKafkaFuture{T}.Get(CancellationToken)"/>.
-/// A send's future cannot be cancelled: <see cref="AsyncKafkaFuture{T}.Cancel(bool)"/> returns
+/// A send's future cannot be cancelled: <see cref="AsyncKafkaFuture.Cancel(bool)"/> returns
 /// <see langword="false"/>.
 /// </para>
 /// <para>
@@ -208,14 +208,16 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// a call made again after a cancel, and what a call from inside a delivery callback does.
     /// </remarks>
     /// <param name="offsets">The offsets to commit with the transaction.</param>
-    /// <param name="groupMetadata">The consumer group metadata, from the consumer's <c>GroupMetadata()</c>.</param>
+    /// <param name="groupMetadata">The consumer group metadata, from the consumer's <c>GroupMetadata()</c> or an
+    /// implementation of your own, whose values are read once, at the call.</param>
     /// <param name="cancellationToken">Ends the wait, never the operation.</param>
     /// <returns>A task that completes when the coordinator has acknowledged the offsets.</returns>
     /// <exception cref="IllegalArgumentException"><paramref name="groupMetadata"/> is null ("Consumer group metadata
     /// could not be null"), or its generation id is above 0 while its member id is unknown.</exception>
     /// <exception cref="ArgumentNullException"><paramref name="offsets"/> is null, a key of it is null or has a null
     /// topic, or a value is null. For a null key the <see cref="Task"/> faults with it, after the checks an empty
-    /// <paramref name="offsets"/> makes.</exception>
+    /// <paramref name="offsets"/> makes. A <paramref name="groupMetadata"/> of your own that returns a null group id
+    /// ("group.id can't be null") or member id ("member.id can't be null") throws at the call.</exception>
     /// <exception cref="IllegalStateException">No <c>transactional.id</c> has been configured, no transaction has
     /// been started, or the producer is closed.</exception>
     /// <exception cref="ConcurrentModificationException">Another transaction method is running on this
@@ -227,9 +229,13 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> fired.</exception>
     /// <exception cref="KafkaException">The producer has encountered a previous fatal or abortable error, or any
     /// other unexpected error.</exception>
+    /// <exception cref="ArgumentException">
+    /// A topic or a metadata string in <paramref name="offsets"/>, or a string of a <paramref name="groupMetadata"/> of
+    /// your own (thrown at the call), contains a NUL character, which the native client cannot receive unchanged.
+    /// </exception>
     Task SendOffsetsToTransaction(
         IReadOnlyDictionary<TopicPartition, Consumer.OffsetAndMetadata> offsets,
-        Consumer.ConsumerGroupMetadata groupMetadata,
+        Consumer.IConsumerGroupMetadata groupMetadata,
         CancellationToken cancellationToken = default);
 
     /// <summary>

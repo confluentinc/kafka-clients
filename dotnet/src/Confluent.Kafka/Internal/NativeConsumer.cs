@@ -42,12 +42,17 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 {
     private const string GroupIdConfig = "group.id";
 
-    private const string DefaultApiTimeoutMsConfig = "default.api.timeout.ms";
-
     internal const string ConstructionFailedMessage = "Failed to construct kafka consumer";
 
-    // The strategy the mock consumers' two-argument constructors pass.
+    // The strategy CreateMock uses when none is given: the tests' consumers over the C mock.
     internal const string DefaultOffsetResetStrategy = "latest";
+
+    private const string ByDurationStrategyPrefix = "by_duration:";
+
+    private const string UnparsableDurationMessage = "Unable to parse duration string in by_duration offset reset strategy.";
+
+    // The cause Java's fromString wraps when Duration.parse fails, as the core gives it.
+    private const string DurationParseFailureMessage = "Text cannot be parsed to a Duration";
 
     private const int LocalConcurrentModification = -2;
 
@@ -95,8 +100,6 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     private readonly SemaphoreSlim _closeGate = new SemaphoreSlim(1, 1);
     private readonly bool _groupIdDefined;
 
-    // Whether default.api.timeout.ms, the timeout Java's no-timeout BeginningOffsets and EndOffsets pass, is zero.
-    private readonly bool _defaultApiTimeoutZero;
     private readonly SerdeDisposal? _serdes;
 
     // Set once the destroy has returned and never cleared: from then on a Close or Dispose from any thread returns at
@@ -183,12 +186,13 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     private bool _closeEnded;
 
+    private Action? _onTornDown;
+
     private NativeConsumer(
-        SafeConsumerHandle handle, bool groupIdDefined, bool defaultApiTimeoutZero, bool withPump, SerdeDisposal? serdes)
+        SafeConsumerHandle handle, bool groupIdDefined, bool withPump, SerdeDisposal? serdes)
     {
         _handle = handle;
         _groupIdDefined = groupIdDefined;
-        _defaultApiTimeoutZero = defaultApiTimeoutZero;
         _serdes = serdes;
 #pragma warning disable CKRDA0005 // Reports use the raw view: the destroy runs pending callbacks while this SafeHandle is being released.
         _reporter = new ConsumerCallbackReporter(handle.DangerousGetHandle(), PulseOwnerWaiters);
@@ -229,15 +233,6 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     }
 
     internal CommitCallbackRegistration? CurrentCommitCallbackRegistration => Volatile.Read(ref _commitCallbackRegistration);
-
-    /// <summary>
-    /// A mock consumer constructor's deserializer, or, for a null one, Java's <c>ConfigException</c> "Invalid value null
-    /// for configuration <paramref name="key"/>: must be non-null.", which Java throws when the
-    /// <paramref name="key"/> config is missing too.
-    /// </summary>
-    internal static T RequireDeserializer<T>(T? deserializer, string key)
-        where T : class =>
-        deserializer ?? throw new ConfigException(key, null, "must be non-null.");
 
     /// <summary>
     /// Creates the consumer in Java's order: the binding's and the core's checks of the configuration, bare; then the
@@ -361,18 +356,98 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             KafkaException.ThrowIfFfiFailed(ref outErr);
         }
 
-        return Start(
+        NativeConsumer consumer = Start(
             new SafeKafkaConsumerHandle(view, classPointer),
             groupIdDefined: ConfigMarshal.TextOf(prepared, GroupIdConfig) is not null,
-            defaultApiTimeoutZero: IsZeroMs(ConfigMarshal.TextOf(prepared, DefaultApiTimeoutMsConfig)),
             withPump,
             disposal);
+        PreviewWarning.Log();
+        return consumer;
     }
 
     // A null strategy crosses as NULL, which the core refuses with Java's IllegalArgumentException
-    // ("Auto offset reset strategy is null"), as Java's AutoOffsetResetStrategy.fromString does.
-    internal static NativeConsumer CreateMock(string? autoOffsetReset = DefaultOffsetResetStrategy, bool withPump = true)
+    // ("Auto offset reset strategy is null"), as Java's AutoOffsetResetStrategy.fromString does. A strategy holding a
+    // NUL names no strategy, so the binding gives fromString's answer for it, which needs no native call: for a
+    // by_duration one, Duration.parse fails on the NUL, so the answer carries that failure as its cause, as the core's
+    // answer for any duration it cannot parse does.
+    internal static NativeConsumer CreateMock(string? autoOffsetReset = DefaultOffsetResetStrategy, bool withPump = true) =>
+        Start(NewMockHandle(autoOffsetReset), groupIdDefined: false, withPump, serdes: null);
+
+    /// <summary>
+    /// The C mock under a real consumer, for the binding's decode tests: <paramref name="serdes"/> builds the
+    /// deserializers that were not given and the consumer owns them all, disposing them at its close or on a failure
+    /// here, as one built by <see cref="Create"/> does.
+    /// </summary>
+    internal static NativeConsumer CreateMock(string? autoOffsetReset, bool withPump, ConfiguredSerdes serdes)
     {
+        SerdeDisposal disposal = serdes.Build();
+        SafeMockConsumerHandle handle;
+        try
+        {
+            handle = NewMockHandle(autoOffsetReset);
+        }
+        catch
+        {
+            // A refused strategy is a check of the configuration, which Java makes before its constructor's try: a
+            // given deserializer stays its owner's.
+            serdes.DisposeBuilt();
+            throw;
+        }
+
+        try
+        {
+            return Start(handle, groupIdDefined: false, withPump, disposal);
+        }
+        catch
+        {
+            disposal.DisposeOnce();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The awaited form of <see cref="CreateMock(string, bool, ConfiguredSerdes)"/>, with the pump, for a
+    /// consumer whose deserializers' <c>Configure</c> may wait.
+    /// </summary>
+    internal static async Task<NativeConsumer> CreateMockAwaited(
+        string? autoOffsetReset,
+        ConfiguredSerdes serdes,
+        CancellationToken cancellationToken)
+    {
+        SerdeDisposal disposal = await serdes.BuildAwaited(cancellationToken).ConfigureAwait(false);
+        SafeMockConsumerHandle handle;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            handle = NewMockHandle(autoOffsetReset);
+        }
+        catch
+        {
+            await serdes.DisposeBuiltAwaited().ConfigureAwait(false);
+            throw;
+        }
+
+        try
+        {
+            return Start(handle, groupIdDefined: false, withPump: true, disposal);
+        }
+        catch
+        {
+            await disposal.DisposeOnceAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static SafeMockConsumerHandle NewMockHandle(string? autoOffsetReset)
+    {
+        if (NativeStrings.ContainsNul(autoOffsetReset))
+        {
+            throw autoOffsetReset!.StartsWith(ByDurationStrategyPrefix, StringComparison.Ordinal)
+                ? new IllegalArgumentException(
+                    UnparsableDurationMessage, new IllegalArgumentException(DurationParseFailureMessage))
+                : new IllegalArgumentException("Unknown auto offset reset strategy: " + autoOffsetReset);
+        }
+
         IntPtr outErr = IntPtr.Zero;
         IntPtr classPointer;
         using (Utf8Marshal.PinnedUtf8String? strategy = autoOffsetReset is null ? null : Utf8Marshal.Pin(autoOffsetReset))
@@ -390,12 +465,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             KafkaException.ThrowIfFfiFailed(ref outErr);
         }
 
-        return Start(
-            new SafeMockConsumerHandle(view, classPointer),
-            groupIdDefined: false,
-            defaultApiTimeoutZero: false,
-            withPump,
-            serdes: null);
+        return new SafeMockConsumerHandle(view, classPointer);
     }
 
     internal void Seek(TopicPartition partition, long offset)
@@ -439,6 +509,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
+            // Neither Java's seek nor the core reads the metadata, so a NUL in it is not refused.
             NativeMethods.ConsumerSeekWithOffsetAndMetadata(
                 _handle,
                 arguments.TopicPartition(topic, number),
@@ -663,6 +734,32 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return copied;
     }
 
+    // The mock consumer's poll: the batch's key and value slots hold ids, resolved through `slots`, so nothing is
+    // deserialized and nothing is rewound. The ids are resolved while the poll still holds its use, so a close or a
+    // dispose from another thread, which waits for that use, clears `slots` only after this batch has left it.
+    internal ConsumerRecords<TKey, TValue> PollResolved<TKey, TValue>(
+        TimeSpan timeout,
+        MockRecordSlots<TKey, TValue> slots)
+    {
+        long timeoutMs = TimerTimeoutMs(timeout);
+        RefuseInsideACallback();
+        return QuerySync(_ =>
+        {
+            IntPtr outErr = IntPtr.Zero;
+            IntPtr records = NativeMethods.ConsumerPoll(_handle, timeoutMs, ref outErr);
+            ThrowIfWaitingCallFailed(ref outErr);
+            HoldRecords();
+            try
+            {
+                return ConsumerRecordsMarshal.CopyOut(records, slots);
+            }
+            finally
+            {
+                DestroyRecords(records);
+            }
+        });
+    }
+
     private void SeekBack(IReadOnlyList<KeyValuePair<TopicPartition, long>> positions)
     {
         if (positions.Count == 0)
@@ -814,27 +911,75 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         });
     }
 
-    internal void Rebalance(IReadOnlyCollection<TopicPartition> newAssignment)
+    internal void Rebalance<TKey, TValue>(
+        IReadOnlyCollection<TopicPartition> newAssignment,
+        MockRecordSlots<TKey, TValue> slots)
     {
         (string Topic, int Partition)[] snapshot = SnapshotPartitions(newAssignment, paramName: nameof(newAssignment));
         CallMock((mock, arguments) =>
         {
+            IntPtr list = arguments.TopicPartitionList(snapshot);
+            MockRecordSlots<TKey, TValue>.InCore[] inCore = slots.SnapshotInCore();
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerRebalance(mock, arguments.TopicPartitionList(snapshot), ref outErr);
+            NativeMethods.MockConsumerRebalance(mock, list, ref outErr);
+            DiscardIfTheCoreDid(outErr, slots, inCore, partitions: null);
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
     }
 
-    internal void LosePartitions(IReadOnlyCollection<TopicPartition> partitionsLost)
+    internal void LosePartitions<TKey, TValue>(
+        IReadOnlyCollection<TopicPartition> partitionsLost,
+        MockRecordSlots<TKey, TValue> slots)
     {
         (string Topic, int Partition)[] snapshot = TrySnapshotPartitions(partitionsLost, nameof(partitionsLost))
             ?? throw NotAssignedToLose(partitionsLost);
         CallMock((mock, arguments) =>
         {
+            IntPtr list = arguments.TopicPartitionList(snapshot);
+            MockRecordSlots<TKey, TValue>.InCore[] inCore = slots.SnapshotInCore();
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerLosePartitions(mock, arguments.TopicPartitionList(snapshot), ref outErr);
+            NativeMethods.MockConsumerLosePartitions(mock, list, ref outErr);
+            DiscardIfTheCoreDid(outErr, slots, inCore, new HashSet<(string Topic, int Partition)>(snapshot));
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
+    }
+
+    // Java's MockConsumer drops the record objects of the records rebalance clears and losePartitions removes; the
+    // binding drops their entries once the C mock has discarded the records, which it has when the call succeeded or
+    // failed after the discard: a listener's exception (carried by the core's error) or the IllegalArgumentException
+    // of assignFromSubscribed. Every other failure comes before it: the core's refusal of concurrent use, the
+    // not-assigned IllegalStateException of lose_partitions, or a caught panic, whose point is unknown. Those keep
+    // the entries, which the native teardown clears. Bookkeeping only: a failure to read the error keeps them too.
+    internal static void DiscardIfTheCoreDid<TKey, TValue>(
+        IntPtr error,
+        MockRecordSlots<TKey, TValue> slots,
+        MockRecordSlots<TKey, TValue>.InCore[] inCore,
+        ICollection<(string Topic, int Partition)>? partitions)
+    {
+        if (inCore.Length == 0 || !CoreDiscarded(error))
+        {
+            return;
+        }
+
+        slots.Discard(inCore, partitions);
+    }
+
+    private static bool CoreDiscarded(IntPtr error)
+    {
+        if (error == IntPtr.Zero)
+        {
+            return true;
+        }
+
+        try
+        {
+            return ManagedExceptionCarrier.Carried(error) is not null
+                || NativeMethods.Code(error) == ErrorClasses.Ids[typeof(IllegalArgumentException)];
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     // A null partition is never assigned and cannot cross the C ABI, so the binding gives Java's MockConsumer answer
@@ -949,7 +1094,10 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     // KafkaConsumer refuses a null collection or topic with Java's messages, and the core refuses a blank topic
     // with the same text. Java's KafkaConsumer checks group.id first, so without one the refusal is the core's
     // InvalidGroupIdException, which the binding throws itself where it refuses the topics. Java's MockConsumer has no
-    // check of its own (a null is its NullPointerException).
+    // check of its own (a null is its NullPointerException). A NUL in a topic, which the C string would cut, is refused
+    // after the null checks (NativeStrings), still after the group.id check. On KafkaConsumer a blank topic comes
+    // before it, with Java's message: the core checks blank topics only in the call the NUL stops, and a topic with a
+    // NUL can itself be blank (JavaText.IsBlank).
     private string[] SnapshotTopics(IReadOnlyCollection<string> topics)
     {
         if (topics is null)
@@ -973,6 +1121,18 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             topicArray[index++] = topic;
         }
 
+        foreach (string topic in topicArray)
+        {
+            if (NativeStrings.ContainsNul(topic))
+            {
+                throw GroupIdMissing
+                    ? GroupIdNotDefined()
+                    : !IsMock && HasBlankTopic(topicArray)
+                        ? new IllegalArgumentException(NullSubscribeTopicMessage)
+                        : new ArgumentException(NativeStrings.InvalidTopicMessage, nameof(topics));
+            }
+        }
+
         return topicArray;
     }
 
@@ -980,7 +1140,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     // and the core refuses an empty one with Java's text. Java's MockConsumer refuses a null or empty pattern before
     // ensureNotClosed(), with its own messages; the binding answers them before the use, because Close tears the
     // native mock down. A null pattern text is Java's NullPointerException, at the same point. A NUL in the text, which
-    // the C string would cut, is refused next (AdminStrings), still after the group.id check.
+    // the C string would cut, is refused next (NativeStrings), still after the group.id check.
     private string SnapshotPattern(SubscriptionPattern pattern)
     {
         if (!IsMock)
@@ -1002,7 +1162,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                     throw GroupIdNotDefined();
                 }
 
-                AdminStrings.Validate(text, AdminStrings.InvalidSubscriptionPatternMessage, nameof(pattern));
+                NativeStrings.Validate(text, NativeStrings.InvalidSubscriptionPatternMessage, nameof(pattern));
                 return text;
             });
         }
@@ -1013,7 +1173,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
 
         string patternText = pattern.Pattern() ?? throw new ArgumentNullException(nameof(pattern), NullPatternTextMessage);
-        AdminStrings.Validate(patternText, AdminStrings.InvalidSubscriptionPatternMessage, nameof(pattern));
+        NativeStrings.Validate(patternText, NativeStrings.InvalidSubscriptionPatternMessage, nameof(pattern));
         if (patternText.Length == 0)
         {
             throw new IllegalArgumentException(EmptyMockPatternMessage);
@@ -1204,10 +1364,10 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         IReadOnlyCollection<TopicPartition> partitions, TimeSpan? timeout, bool beginning)
     {
         ((string Topic, int Partition)[]? snapshot, long? timeoutMs) =
-            CheckInAUse(() => (SnapshotOffsetPartitions(partitions, timeout), OptionalTimeoutMs(timeout)));
+            CheckInAUse(() => (SnapshotOffsetPartitions(partitions), OptionalTimeoutMs(timeout)));
         if (snapshot is null)
         {
-            return IsMock ? throw NoOffsetOnMock(beginning) : new Dictionary<TopicPartition, long>();
+            throw NoOffsetOnMock(beginning);
         }
 
         if (RoutesToTheHandle)
@@ -1288,13 +1448,25 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         {
             ThrowIfNoGroupIdBefore(timeout);
             long ms = TimerTimeoutMs(timeout);
-            return snapshot is null ? throw NullCommitKey() : ms;
+            return CommitOffsetsError(snapshot) is { } error ? throw error : ms;
         });
         return (snapshot.GetValueOrDefault(), timeoutMs);
     }
 
-    private OffsetsSnapshot SnapshotCommitOffsetsWhenOpen(IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets) =>
-        TrySnapshotCommitOffsetsWhenOpen(offsets) ?? CheckInAUse<OffsetsSnapshot>(() => throw NullCommitKey());
+    private OffsetsSnapshot SnapshotCommitOffsetsWhenOpen(IReadOnlyDictionary<TopicPartition, OffsetAndMetadata> offsets)
+    {
+        OffsetsSnapshot? snapshot = TrySnapshotCommitOffsetsWhenOpen(offsets);
+        return CommitOffsetsError(snapshot) is { } error
+            ? CheckInAUse<OffsetsSnapshot>(() => throw error)
+            : snapshot.GetValueOrDefault();
+    }
+
+    // A NUL in a topic or a metadata string, which the C string would cut, is answered where a null key is.
+    private Exception? CommitOffsetsError(OffsetsSnapshot? snapshot) =>
+        snapshot is null ? NullCommitKey()
+        : snapshot.Value.NulMessage is { } message
+            ? GroupIdMissing ? GroupIdNotDefined() : OffsetsSnapshot.NulString(message)
+            : null;
 
     // Java's commitSync and commitAsync copy the map before acquire(), a null key included, and only the background
     // thread reads the key, after the group check: on a KafkaConsumer a null key gives no snapshot, for the caller to
@@ -1417,30 +1589,21 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             return SnapshotPartitions(partitions!, nullElement: NullElement.Skipped);
         }
 
-        return GroupIdMissing
-            ? TrySnapshotPartitions(partitions!) ?? throw GroupIdNotDefined()
-            : SnapshotPartitions(partitions!);
+        if (GroupIdMissing)
+        {
+            (string Topic, int Partition)[]? snapshot = TrySnapshotPartitions(partitions!, nulTopic: NulTopic.Kept);
+            return snapshot is null || HasNulTopic(snapshot) ? throw GroupIdNotDefined() : snapshot;
+        }
+
+        return SnapshotPartitions(partitions!);
     }
 
     // Java's MockConsumer answers a partition it has no offset for, which a null one never has, with
     // IllegalStateException. It checks the partitions in order, after the offsets exception; since the core cannot
-    // receive a null one, the mocks give no snapshot for it and the binding answers it before the call. Java's
-    // KafkaConsumer reads a null one only on its background thread, which a zero timeout does not wait for: it returns
-    // an empty map, so a zero timeout gives no snapshot either. Without a timeout Java passes default.api.timeout.ms.
-    private (string Topic, int Partition)[]? SnapshotOffsetPartitions(
-        IReadOnlyCollection<TopicPartition> partitions, TimeSpan? timeout) =>
-        IsMock || (timeout is TimeSpan given ? IsZeroTimeout(given) : _defaultApiTimeoutZero)
-            ? TrySnapshotPartitions(partitions)
-            : SnapshotPartitions(partitions);
-
-    // A timeout below a millisecond reaches the core as zero, where the other partitions take Java's zero path.
-    private static bool IsZeroTimeout(TimeSpan timeout) => timeout >= TimeSpan.Zero && TimeoutMs(timeout) == 0;
-
-    // The core accepted the text as Java's ConfigDef reads an int: trimmed, an optional sign and ASCII digits.
-    private static bool IsZeroMs(string? text) =>
-        text is not null
-        && int.TryParse(JavaText.Trim(text), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int ms)
-        && ms == 0;
+    // receive a null one, the mocks give no snapshot for it and the binding answers it before the call. A real
+    // consumer refuses a null one before the call, whatever the timeout.
+    private (string Topic, int Partition)[]? SnapshotOffsetPartitions(IReadOnlyCollection<TopicPartition> partitions) =>
+        IsMock ? TrySnapshotPartitions(partitions) : SnapshotPartitions(partitions);
 
     private static IllegalStateException NoOffsetOnMock(bool beginning) =>
         new IllegalStateException(
@@ -1462,6 +1625,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     {
         if (topic is not null)
         {
+            NativeStrings.Validate(topic, NativeStrings.InvalidTopicMessage, nameof(topic));
             return;
         }
 
@@ -1767,23 +1931,27 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return (long)timeout.TotalMilliseconds;
     }
 
-    // A null partition or a null topic is never assigned and cannot cross the C ABI, so the binding throws what Java's
+    // A null partition, a null topic or a topic holding a NUL is never assigned (Assign and Subscribe refuse a NUL, and
+    // no topic name holds one), and none crosses the C ABI unchanged, so the binding throws what Java's
     // SubscriptionState.assignedState throws for a partition that is not assigned. A negative partition goes to the
     // core, which answers as Java does.
     internal static void RequireAssignedPartition(TopicPartition? partition)
     {
-        if (partition is null || partition.Topic() is null)
+        if (IsNeverAssigned(partition))
         {
             throw new IllegalStateException(NoCurrentAssignment(partition));
         }
     }
 
-    // Java's MockConsumer answers a lag of 0 for a partition it has no end offset for, which a null partition or a null
-    // topic never has; Java's KafkaConsumer refuses the partition as not assigned. Returns whether the lag is the
-    // mock's 0.
+    private static bool IsNeverAssigned(TopicPartition? partition) =>
+        partition is null || partition.Topic() is null || NativeStrings.ContainsNul(partition.Topic());
+
+    // Java's MockConsumer answers a lag of 0 for a partition it has no end offset for, which a null partition, a null
+    // topic or a topic holding a NUL never has; Java's KafkaConsumer refuses the partition as not assigned. Returns
+    // whether the lag is the mock's 0.
     private bool LagOfAnUnknownPartition(TopicPartition? partition)
     {
-        if ((partition is null || partition.Topic() is null) && IsMock)
+        if (IsNeverAssigned(partition) && IsMock)
         {
             return true;
         }
@@ -1799,11 +1967,14 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     internal const string PositionNotAssigned =
         "You can only check the position for partitions assigned to this consumer.";
 
+    private const string AddRecordNotAssignedMessage =
+        "Cannot add records for a partition that is not assigned to the consumer";
+
     // Java's position checks isAssigned first: KafkaConsumer throws IllegalStateException, MockConsumer
-    // IllegalArgumentException.
+    // IllegalArgumentException. A partition that is never assigned (IsNeverAssigned) gets that answer here.
     private void RequirePositionPartition(TopicPartition partition)
     {
-        if (partition is null || partition.Topic() is null)
+        if (IsNeverAssigned(partition))
         {
             throw IsMock
                 ? new IllegalArgumentException(PositionNotAssigned)
@@ -1985,44 +2156,87 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         KafkaException.ThrowIfFfiFailed(ref error);
     }
 
-    internal void UpdatePartitions(
-        string topic,
-        int partitionCount,
-        int leaderId,
-        string leaderHost,
-        int leaderPort)
-    {
-        if (topic is null)
-        {
-            throw new ArgumentNullException(nameof(topic));
-        }
-
-        if (leaderHost is null)
-        {
-            throw new ArgumentNullException(nameof(leaderHost));
-        }
-
-        if (partitionCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(partitionCount), partitionCount, "Partition count must not be negative.");
-        }
-
+    internal void UpdatePartitions(string topic, IReadOnlyList<PartitionInfo> partitions) =>
         CallMock((mock, arguments) =>
         {
-            IntPtr partitions = arguments.List();
-            for (int i = 0; i < partitionCount; i++)
+            // Java's MockConsumer stores the arguments after ensureNotClosed(), so they are checked here: a null the C
+            // ABI cannot hold, and a NUL the C string would cut.
+            if (topic is null)
             {
-                IntPtr leader = arguments.Node(leaderId, leaderHost, leaderPort, rack: null);
-                IntPtr replicas = arguments.List();
-                arguments.Add(replicas, leader);
-                arguments.Add(partitions, arguments.PartitionInfo(topic, i, leader, replicas, replicas));
+                throw new ArgumentNullException(nameof(topic));
+            }
+
+            if (partitions is null)
+            {
+                throw new ArgumentNullException(nameof(partitions));
+            }
+
+            NativeStrings.Validate(topic, NativeStrings.InvalidTopicMessage, nameof(topic));
+            PartitionInfo[] snapshot = new PartitionInfo[partitions.Count];
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                snapshot[i] = ValidatedPartition(partitions[i]);
+            }
+
+            IntPtr list = arguments.List();
+            foreach (PartitionInfo info in snapshot)
+            {
+                arguments.Add(list, arguments.PartitionInfo(info));
             }
 
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerUpdatePartitions(mock, arguments.Utf8(topic), partitions, ref outErr);
+            NativeMethods.MockConsumerUpdatePartitions(mock, arguments.Utf8(topic), list, ref outErr);
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
+
+    private static PartitionInfo ValidatedPartition(PartitionInfo? info)
+    {
+        const string Partitions = "partitions";
+        if (info is null)
+        {
+            throw new ArgumentNullException(Partitions, "partitions must not contain null");
+        }
+
+        if (info.Topic() is null)
+        {
+            throw new ArgumentNullException(Partitions, "partitions must not contain a PartitionInfo with a null topic");
+        }
+
+        NativeStrings.Validate(info.Topic(), NativeStrings.InvalidTopicMessage, Partitions);
+        if (info.Leader() is { } leader)
+        {
+            ValidateNode(leader, Partitions);
+        }
+
+        ValidateNodes(info.Replicas(), "replicas");
+        ValidateNodes(info.InSyncReplicas(), "inSyncReplicas");
+        ValidateNodes(info.OfflineReplicas(), "offlineReplicas");
+        return info;
+    }
+
+    private static void ValidateNodes(Node[]? nodes, string field)
+    {
+        const string Partitions = "partitions";
+        if (nodes is null)
+        {
+            throw new ArgumentNullException(Partitions, "partitions must not contain a PartitionInfo with null " + field);
+        }
+
+        foreach (Node? node in nodes)
+        {
+            if (node is null)
+            {
+                throw new ArgumentNullException(Partitions, "partitions must not contain a PartitionInfo with a null node");
+            }
+
+            ValidateNode(node, Partitions);
+        }
+    }
+
+    private static void ValidateNode(Node node, string parameterName)
+    {
+        NativeStrings.Validate(node.Host(), NativeStrings.InvalidArgumentStringMessage, parameterName);
+        NativeStrings.Validate(node.Rack(), NativeStrings.InvalidArgumentStringMessage, parameterName);
     }
 
     internal void Assign(IReadOnlyList<(string Topic, int Partition)> topicPartitions)
@@ -2050,7 +2264,62 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             snapshot[i] = (topic, partition);
         }
 
+        if (HasNulTopic(snapshot))
+        {
+            throw new ArgumentException(NativeStrings.InvalidTopicMessage, nameof(topicPartitions));
+        }
+
         RunPartitionsSync(snapshot, NativeMethods.ConsumerAssign);
+    }
+
+    // Java's MockConsumer.addRecord for the typed mocks: every field of the record crosses into a C record, its key
+    // and value as ids into `slots` (see MockRecordSlots). The entries are added before the core takes the record,
+    // so a poll on another thread that delivers it finds them, removed when the core refuses it, and marked in the
+    // core once it has taken it, so a later Rebalance or LosePartitions can discard them.
+    internal void AddRecord<TKey, TValue>(ConsumerRecord<TKey, TValue> record, MockRecordSlots<TKey, TValue> slots)
+    {
+        if (record is null)
+        {
+            throw new ArgumentNullException(nameof(record));
+        }
+
+        CallMock((mock, _) =>
+        {
+            // Java's MockConsumer checks the partition is assigned after ensureNotClosed(); a topic holding a NUL never
+            // is, and its name would reach the native mock cut.
+            if (NativeStrings.ContainsNul(record.Topic()))
+            {
+                throw new IllegalStateException(AddRecordNotAssignedMessage);
+            }
+
+            slots.Add(record.Key(), record.Value(), out nint keySlot, out nint valueSlot);
+            bool added = false;
+            try
+            {
+                IntPtr nativeRecord = ConsumerRecordMarshal.BuildRecord(record, keySlot, valueSlot);
+                try
+                {
+                    IntPtr outErr = IntPtr.Zero;
+                    NativeMethods.MockConsumerAddRecord(mock, nativeRecord, ref outErr);
+                    KafkaException.ThrowIfFfiFailed(ref outErr);
+                    added = true;
+                    slots.MarkInCore(keySlot, valueSlot, record.Topic(), record.Partition());
+                }
+                finally
+                {
+                    IntPtr destroyError = IntPtr.Zero;
+                    NativeMethods.ConsumerRecordDestroy(nativeRecord, ref destroyError);
+                    KafkaException.ThrowIfFfiFailed(ref destroyError);
+                }
+            }
+            finally
+            {
+                if (!added)
+                {
+                    slots.Remove(keySlot, valueSlot);
+                }
+            }
+        });
     }
 
     internal void AddRecord(
@@ -2073,6 +2342,13 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
         CallMock((mock, arguments) =>
         {
+            // Java's MockConsumer checks the partition is assigned after ensureNotClosed(); a topic holding a NUL never
+            // is, and its name would reach the native mock cut.
+            if (NativeStrings.ContainsNul(topic))
+            {
+                throw new IllegalStateException(AddRecordNotAssignedMessage);
+            }
+
             IntPtr keyBytes = KeepRecordBytes(key);
             IntPtr valueBytes = KeepRecordBytes(value);
             IntPtr outErr = IntPtr.Zero;
@@ -2355,7 +2631,16 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
 
-    internal void UpdateDurationOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets)
+    internal void UpdateBeginningOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets) =>
+        UpdateOffsets(newOffsets, MockOffsets.Beginning);
+
+    internal void UpdateEndOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets) =>
+        UpdateOffsets(newOffsets, MockOffsets.End);
+
+    internal void UpdateDurationOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets) =>
+        UpdateOffsets(newOffsets, MockOffsets.Duration);
+
+    private void UpdateOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets, MockOffsets kind)
     {
         if (newOffsets is null)
         {
@@ -2381,10 +2666,28 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             index++;
         }
 
+        foreach (string topic in topics)
+        {
+            NativeStrings.Validate(topic, NativeStrings.InvalidTopicMessage, nameof(newOffsets));
+        }
+
         CallMock((mock, arguments) =>
         {
+            IntPtr map = arguments.LongMap(topics, partitions, offsets, count);
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerUpdateDurationOffsets(mock, arguments.LongMap(topics, partitions, offsets, count), ref outErr);
+            switch (kind)
+            {
+                case MockOffsets.Beginning:
+                    NativeMethods.MockConsumerUpdateBeginningOffsets(mock, map, ref outErr);
+                    break;
+                case MockOffsets.End:
+                    NativeMethods.MockConsumerUpdateEndOffsets(mock, map, ref outErr);
+                    break;
+                default:
+                    NativeMethods.MockConsumerUpdateDurationOffsets(mock, map, ref outErr);
+                    break;
+            }
+
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
     }
@@ -2552,7 +2855,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return false;
     }
 
-    internal ConsumerGroupMetadata GroupMetadata()
+    internal ConsumerGroupMetadataImpl GroupMetadata()
     {
         int owner = EnterUse(UseKind.UnownedOnMock);
         try
@@ -2674,6 +2977,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             }
             else
             {
+                // Java's KIP-848 consumer only logs the reason, so a NUL in it is not refused.
                 NativeMethods.ConsumerEnforceRebalanceWithReason(_handle, arguments.Utf8(reason), ref outErr);
             }
 
@@ -2794,40 +3098,62 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
         _uses.WaitForNoneThenMarkDestroyed();
         _handle.CloseExplicitly();
+        _onTornDown?.Invoke();
     }
+
+    // The mocks empty the table of their records' ids here: only once the consumer is closed, never on a close or a
+    // dispose that left it open (refused, canceled before it began, or an argument error), and only after every use,
+    // a poll resolving its batch's ids included, has ended. A dispose inside an async consumer's callback reaches it
+    // from the teardown it schedules.
+    internal void OnTornDown(Action action) => _onTornDown = action;
 
     // KafkaConsumer refuses a null collection, or a null partition or a partition with a null topic, with Java's
     // messages, and the core refuses a blank topic with the same text. Java's MockConsumer has no check of its own (a
-    // null is its NullPointerException).
+    // null is its NullPointerException). A NUL in a topic, which the C string would cut, is refused after the null
+    // checks (NativeStrings). On KafkaConsumer a blank topic comes before it, with Java's message: the core checks
+    // blank topics only in the call the NUL stops, and a topic with a NUL can itself be blank (JavaText.IsBlank).
     private (string Topic, int Partition)[] SnapshotAssignPartitions(IReadOnlyCollection<TopicPartition> partitions)
     {
-        if (!IsMock)
+        if (IsMock)
         {
-            if (partitions is null)
-            {
-                throw new IllegalArgumentException(NullAssignPartitionsMessage);
-            }
+            return SnapshotPartitions(partitions);
+        }
 
-            foreach (TopicPartition? tp in partitions)
+        if (partitions is null)
+        {
+            throw new IllegalArgumentException(NullAssignPartitionsMessage);
+        }
+
+        foreach (TopicPartition? tp in partitions)
+        {
+            if (tp is null || tp.Topic() is null)
             {
-                if (tp is null || tp.Topic() is null)
-                {
-                    throw new IllegalArgumentException(NullAssignTopicMessage);
-                }
+                throw new IllegalArgumentException(NullAssignTopicMessage);
             }
         }
 
-        return SnapshotPartitions(partitions!);
+        (string Topic, int Partition)[] snapshot = Snapshot(
+            partitions, nullTopicIsUnassigned: false, nameof(partitions), NullElement.Refused, NulTopic.Kept)!;
+        if (HasNulTopic(snapshot))
+        {
+            throw HasBlankTopic(snapshot)
+                ? new IllegalArgumentException(NullAssignTopicMessage)
+                : new ArgumentException(NativeStrings.InvalidTopicMessage, nameof(partitions));
+        }
+
+        return snapshot;
     }
 
     // KafkaConsumer's seekToBeginning and seekToEnd refuse a null collection with Java's message before acquire(), so
-    // before the closed and owner checks; Java's MockConsumer has no check of its own. A null partition is one that is
-    // not assigned, which Java finds after acquire(), so after the owner check too.
+    // before the closed and owner checks; Java's MockConsumer has no check of its own. A null partition, or one whose
+    // topic holds a NUL, is one that is not assigned, which Java finds after acquire(), so after the owner check too,
+    // the first in the collection's order.
     private (string Topic, int Partition)[] SnapshotSeekPartitions(IReadOnlyCollection<TopicPartition> partitions)
     {
         if (IsMock)
         {
-            return CheckInAUse(() => SnapshotPartitions(partitions, nullElement: NullElement.NotAssigned));
+            return CheckInAUse(
+                () => SnapshotPartitions(partitions, nullElement: NullElement.NotAssigned, nulTopic: NulTopic.NotAssigned));
         }
 
         if (partitions is null)
@@ -2835,9 +3161,30 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             throw new IllegalArgumentException("Partitions collection cannot be null");
         }
 
-        return CheckWhenOpen(() => TrySnapshotPartitions(partitions))
-            ?? CheckInAUse<(string Topic, int Partition)[]>(
-                () => throw new IllegalStateException(NoCurrentAssignment(null)));
+        (string Topic, int Partition)[]? snapshot =
+            CheckWhenOpen(() => TrySnapshotPartitions(partitions, nulTopic: NulTopic.GivesNone));
+        if (snapshot is null)
+        {
+            TopicPartition? unassigned = FirstNullOrNulPartition(partitions);
+            return CheckInAUse<(string Topic, int Partition)[]>(
+                () => throw new IllegalStateException(NoCurrentAssignment(unassigned)));
+        }
+
+        return snapshot;
+    }
+
+    // The first partition in the collection's order that is null or whose topic holds a NUL.
+    private static TopicPartition? FirstNullOrNulPartition(IReadOnlyCollection<TopicPartition> partitions)
+    {
+        foreach (TopicPartition? tp in partitions)
+        {
+            if (tp is null || (tp.Topic() is { } topic && NativeStrings.ContainsNul(topic)))
+            {
+                return tp;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>What a partition collection's snapshot does with a <see langword="null"/> element.</summary>
@@ -2853,31 +3200,58 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         Skipped,
     }
 
+    /// <summary>What a partition collection's snapshot does with a topic holding a NUL, which the C string would cut.</summary>
+    internal enum NulTopic
+    {
+        /// <summary>Throws <c>ArgumentException</c> once every element has passed the null checks.</summary>
+        Refused,
+
+        /// <summary>
+        /// Throws Java's answer for a partition that is not assigned, where the collection's order reaches it: no topic
+        /// holding a NUL is ever assigned.
+        /// </summary>
+        NotAssigned,
+
+        /// <summary>Gives no snapshot, as a null element does, for the caller to answer it.</summary>
+        GivesNone,
+
+        /// <summary>Keeps it in the snapshot, for the caller to answer it.</summary>
+        Kept,
+    }
+
     // A partition number goes to the core, which answers as Java does. A null partition or a null topic cannot cross the
     // C ABI: where Java looks the partition up in the assignment (pause, resume), it is refused as Java refuses a
-    // partition that is not assigned.
+    // partition that is not assigned. A topic holding a NUL is refused too, or, where Java looks it up in the assignment
+    // (NulTopic.NotAssigned), answered as one that is not assigned.
     internal static (string Topic, int Partition)[] SnapshotPartitions(
         IReadOnlyCollection<TopicPartition> partitions,
         bool nullTopicIsUnassigned = false,
         string paramName = "partitions",
-        NullElement nullElement = NullElement.Refused) =>
-        Snapshot(partitions, nullTopicIsUnassigned, paramName, nullElement)!;
+        NullElement nullElement = NullElement.Refused,
+        NulTopic nulTopic = NulTopic.Refused) =>
+        Snapshot(partitions, nullTopicIsUnassigned, paramName, nullElement, nulTopic)!;
 
-    // Java's pause and resume look every partition up in the assignment, which holds no null partition or null topic.
+    // Java's pause and resume look every partition up in the assignment, which holds no null partition, null topic or
+    // topic holding a NUL.
     private static (string Topic, int Partition)[] SnapshotPausePartitions(IReadOnlyCollection<TopicPartition> partitions) =>
-        SnapshotPartitions(partitions, nullTopicIsUnassigned: true, nullElement: NullElement.NotAssigned);
+        SnapshotPartitions(
+            partitions, nullTopicIsUnassigned: true, nullElement: NullElement.NotAssigned, nulTopic: NulTopic.NotAssigned);
 
-    // The snapshot, or null when an element is null, for the caller to answer it; the elements after it are not read.
+    // The snapshot, or null when an element is null (or, with NulTopic.GivesNone, its topic holds a NUL), for the caller
+    // to answer it; the elements after it are not read.
     private static (string Topic, int Partition)[]? TrySnapshotPartitions(
-        IReadOnlyCollection<TopicPartition> partitions, string paramName = "partitions") =>
-        Snapshot(partitions, nullTopicIsUnassigned: false, paramName, nullElement: null);
+        IReadOnlyCollection<TopicPartition> partitions, string paramName = "partitions", NulTopic nulTopic = NulTopic.Refused) =>
+        Snapshot(partitions, nullTopicIsUnassigned: false, paramName, nullElement: null, nulTopic);
 
-    // Gives no snapshot for a null element only when nullElement is null.
+    // Gives no snapshot for a null element only when nullElement is null. A topic holding a NUL, which the C string
+    // would cut, is answered as nulTopic says: refused once every element has passed the null checks, as Java reaches a
+    // later null element, or answered where the collection's order reaches it.
     private static (string Topic, int Partition)[]? Snapshot(
         IReadOnlyCollection<TopicPartition> partitions,
         bool nullTopicIsUnassigned,
         string paramName,
-        NullElement? nullElement)
+        NullElement? nullElement,
+        NulTopic nulTopic)
     {
         if (partitions is null)
         {
@@ -2910,6 +3284,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                     : new ArgumentNullException(paramName, paramName + " must not contain a TopicPartition with a null topic");
             }
 
+            if (nulTopic is NulTopic.NotAssigned or NulTopic.GivesNone && NativeStrings.ContainsNul(tp.Topic()))
+            {
+                return nulTopic == NulTopic.NotAssigned ? throw new IllegalStateException(NoCurrentAssignment(tp)) : null;
+            }
+
             snapshot[index++] = (Topic: tp.Topic(), Partition: tp.Partition());
         }
 
@@ -2918,7 +3297,51 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             Array.Resize(ref snapshot, index);
         }
 
+        if (nulTopic == NulTopic.Refused && HasNulTopic(snapshot))
+        {
+            throw new ArgumentException(NativeStrings.InvalidTopicMessage, paramName);
+        }
+
         return snapshot;
+    }
+
+    private static bool HasNulTopic((string Topic, int Partition)[] snapshot)
+    {
+        foreach ((string topic, int _) in snapshot)
+        {
+            if (NativeStrings.ContainsNul(topic))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasBlankTopic(string[] topics)
+    {
+        foreach (string topic in topics)
+        {
+            if (JavaText.IsBlank(topic))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasBlankTopic((string Topic, int Partition)[] snapshot)
+    {
+        foreach ((string topic, int _) in snapshot)
+        {
+            if (JavaText.IsBlank(topic))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>The validated timestamps to search, as the parallel arrays the timestamp map is built from.</summary>
@@ -2987,6 +3410,22 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             index++;
         }
 
+        // A topic holding a NUL, which the C string would cut, is answered where a null key is: the mocks answer
+        // every map as Java's MockConsumer does, so it gives no snapshot there.
+        foreach (string topic in topics)
+        {
+            if (NativeStrings.ContainsNul(topic))
+            {
+                if (nullKeyGivesNone)
+                {
+                    return null;
+                }
+
+                ThrowIfATargetTimeIsNegative(timestampsToSearch);
+                throw new ArgumentException(NativeStrings.InvalidTopicMessage, nameof(timestampsToSearch));
+            }
+        }
+
         return new TimestampsSnapshot(topics, partitionArray, timestamps, count);
     }
 
@@ -3003,41 +3442,6 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                     + entry.Value.ToString(CultureInfo.InvariantCulture) + ". The target time cannot be negative.");
             }
         }
-    }
-
-    internal void UpdateBeginningOffset(string topic, int partition, long offset) =>
-        UpdateOffset(topic, partition, offset, beginning: true);
-
-    internal void UpdateEndOffset(string topic, int partition, long offset) =>
-        UpdateOffset(topic, partition, offset, beginning: false);
-
-    private void UpdateOffset(string topic, int partition, long offset, bool beginning)
-    {
-        if (topic is null)
-        {
-            throw new ArgumentNullException(nameof(topic));
-        }
-
-        if (partition < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(partition), partition, "Partition must not be negative.");
-        }
-
-        CallMock((mock, arguments) =>
-        {
-            IntPtr offsets = arguments.LongMap(new[] { topic }, new[] { partition }, new[] { offset }, 1);
-            IntPtr outErr = IntPtr.Zero;
-            if (beginning)
-            {
-                NativeMethods.MockConsumerUpdateBeginningOffsets(mock, offsets, ref outErr);
-            }
-            else
-            {
-                NativeMethods.MockConsumerUpdateEndOffsets(mock, offsets, ref outErr);
-            }
-
-            KafkaException.ThrowIfFfiFailed(ref outErr);
-        });
     }
 
     private void CallMock(Action<IntPtr, NativeCallArguments> call, UseKind kind = UseKind.Owned)
@@ -3370,5 +3774,13 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         Unowned,
         UnownedOnMock,
         OwnedOnMock,
+    }
+
+    /// <summary>The offsets of a mock consumer that one of its updates sets.</summary>
+    private enum MockOffsets
+    {
+        Beginning,
+        End,
+        Duration,
     }
 }

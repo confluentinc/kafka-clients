@@ -22,7 +22,7 @@
 // The broker must have delegation tokens enabled (delegation.token.secret.key) and the connection must be
 // authenticated with SASL (not with a delegation token) or two-way TLS.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 CreateDelegationToken \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreateDelegationToken \
 //         -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=PLAIN \
 //         -X 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="secret";' \
 //         --renewer=User:bob
@@ -48,7 +48,7 @@ internal static class CreateDelegationToken
 
         KafkaPrincipal? owner = args.Value("owner") is { } ownerText ? ParsePrincipal(ownerText) : null;
         long? maxLifetimeMs =
-            args.Value("max-lifetime-ms") is { } lifetimeText ? Cli.Parse<long>("max lifetime", lifetimeText) : null;
+            args.Value("max-lifetime-ms") is { } lifetimeText ? Cli.ParseLong("max lifetime", lifetimeText) : null;
         if (args.Positional().Length > 0)
         {
             throw new UsageException("unexpected positional argument");
@@ -84,6 +84,6 @@ internal static class CreateDelegationToken
             throw new UsageException($"invalid principal \"{text}\", expected <type>:<name>");
         }
 
-        return new KafkaPrincipal(text[..separator], text[(separator + 1)..]);
+        return new KafkaPrincipal(text.Substring(0, separator), text.Substring(separator + 1));
     }
 }

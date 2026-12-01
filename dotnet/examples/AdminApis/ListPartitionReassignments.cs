@@ -16,7 +16,7 @@
 // replicas and the replicas being added and removed. Without partitions it lists every reassignment in the
 // cluster.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListPartitionReassignments orders 0 orders 1
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListPartitionReassignments orders 0 orders 1
 
 using System;
 using System.Collections.Generic;

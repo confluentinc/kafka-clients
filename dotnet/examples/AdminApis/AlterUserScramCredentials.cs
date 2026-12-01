@@ -21,18 +21,19 @@
 // duplicate-resource error. The broker needs no SCRAM listener to store credentials, only a KRaft metadata
 // version that supports them.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterUserScramCredentials \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterUserScramCredentials \
 //         UPSERT alice SCRAM-SHA-256 8192 secret DELETE bob SCRAM-SHA-512
 //
 // A password that starts with -- would be read as an option: put a bare -- before the alterations, which
 // ends the options.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterUserScramCredentials \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterUserScramCredentials \
 //         -- UPSERT alice SCRAM-SHA-256 8192 --secret
 
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
@@ -126,7 +127,7 @@ internal static class AlterUserScramCredentials
             throw new UsageException($"{keyword} needs {count} arguments");
         }
 
-        string[] taken = args[next..(next + count)];
+        string[] taken = args.Skip(next).Take(count).ToArray();
         next += count;
         return taken;
     }

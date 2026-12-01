@@ -16,7 +16,7 @@
 // epoch, timeout, and the partitions of its current transaction. Each id is asked of its own transaction
 // coordinator; an id the coordinator does not know fails with TransactionalIdNotFoundException.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeTransactions my-transactional-id
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeTransactions my-transactional-id
 
 using System;
 using Confluent.Kafka;

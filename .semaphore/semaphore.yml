@@ -30,20 +30,22 @@ name: build-test-release
 #      and verify-c, verify-python, verify-dotnet and verify-javascript, each
 #      over PLAINTEXT, SSL and SASL_SSL, including the gRPC multilanguage arm
 #      (__grpc_c / __grpc_python / __grpc_dotnet / __grpc_js); the PLAINTEXT
-#      arm of each binding runs in a job of its own, and the
-#      .NET one again against Native AOT builds of the .NET gRPC images. The
+#      arm of each binding runs in a job of its own, and the .NET one again
+#      against Native AOT builds of the .NET gRPC images; and the Rust admin
+#      examples test against the .NET admin examples, in a job of its own. The
 #      .NET gRPC images are built for
 #      linux/amd64: Grpc.Tools' linux_arm64 protoc SIGSEGVs during C# codegen
 #      inside an arm64 Linux container, so they need an amd64 Linux agent
 #      (which this block uses anyway).
 #   2. "Verify Rust and language bindings (macOS arm64)" -- native Rust unit +
 #      integration + perf on s1-macos-15-arm64-8, and verify-c (ctest),
-#      verify-python (pytest test/unit), verify-dotnet (dotnet test, net8.0 +
-#      net10.0, and the package check) and verify-javascript (Jest's unit
-#      project), the C, Python and JavaScript jobs followed by the gRPC
-#      multilanguage arm with the gRPC server running as a native host process
-#      (MULTILANG_BACKEND_MODE=native), which tests the macOS build of each
-#      binding; the .NET arm runs in a job of its own, and a third .NET job
+#      verify-python (pytest test/unit), verify-dotnet (dotnet test, net10.0,
+#      against the library's net10.0 and netstandard2.0 builds, and the package
+#      check) and verify-javascript (Jest's unit project), the C, Python and
+#      JavaScript jobs followed by the gRPC multilanguage arm with the gRPC
+#      server running as a native host process (MULTILANG_BACKEND_MODE=native),
+#      which tests the macOS build of each binding; the .NET arm runs in a job of
+#      its own, and a third .NET job
 #      runs the Native AOT check and the .NET arms against a Native AOT build of
 #      the server. dependencies-macos.sh brings
 #      up Docker via Colima for the broker. The native .NET server is the
@@ -51,8 +53,8 @@ name: build-test-release
 #      macosx_x64 one under Rosetta 2, which is unaffected by the linux_arm64
 #      SIGSEGV in item 1.
 #   3. "Rust additional checks (Linux amd64)" -- one job each: the rustdoc of
-#      every workspace crate with warnings denied, plus clippy over the default
-#      features (doc-check); format-check, check-generated, the custom lint
+#      every workspace crate with warnings denied, plus clippy and the
+#      trust-store tests over the default features (doc-check); format-check, check-generated, the custom lint
 #      rules and clippy over --all-features (lint); the packaged crate's
 #      contents (package-check); the Rust API and the C ABI against the last
 #      release tag, where a breaking change fails unless the Cargo.toml version
@@ -281,7 +283,8 @@ blocks:
     #     the gRPC arm (ctest; the pytest unit and broker-backed binding tests,
     #     the soak and verifiable-clients tests; the dotnet test unit and
     #     integration tests and the soak tests), and the Python and .NET perf
-    #     suites. Each folder's `verify` is that plus the arm. The Python and
+    #     suites. Each folder's `verify` is that plus the arm (and, for .NET,
+    #     the admin examples). The Python and
     #     .NET checks that are not tests (mypy, the static checks, dotnet
     #     format, the examples' build) run in "Python additional checks" and
     #     ".NET additional checks", in parallel, as Rust's do. For JavaScript,
@@ -304,8 +307,13 @@ blocks:
     #     unit tests and perf are protocol-independent, so running them once in
     #     the PLAINTEXT job is enough. The four .NET gRPC arm
     #     jobs install no host .NET: the gRPC images, the Native AOT ones
-    #     included, build inside a .NET SDK image, and the harness is Rust. The
-    #     JavaScript protocol jobs also run the Node.js client's own
+    #     included, build inside a .NET SDK image, and the harness is Rust.
+    #   - Admin examples, for .NET only: `make -C dotnet
+    #     test-examples-integration-dotnet` — the Rust harness's admin examples
+    #     test (rust/tests/integration/admin_examples_test.rs) run against the
+    #     .NET admin examples, which it starts with the host .NET over the
+    #     PLAINTEXT listener; the verify-rust jobs run it against the Rust ones.
+    #   - The JavaScript protocol jobs also run the Node.js client's own
     #     broker-backed tests over SSL / mTLS and SASL (javascript/'s
     #     test-integration-ssl / test-integration-sasl), so they install
     #     Node.js 22 on the host.
@@ -526,6 +534,15 @@ blocks:
             - (cd javascript && npm ci --no-audit --no-fund)
             - make build-javascript
             - make -C javascript test-static test-unit test-typing test-integration
+        - name: "verify-dotnet (Linux amd64) — admin examples"
+          execution_time_limit:
+            minutes: 30
+          commands:
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
+            - make -C dotnet test-examples-integration-dotnet
 
   - name: "Verify Rust and language bindings (macOS arm64)"
     # verify-rust runs the native Rust unit, integration and perf tests
@@ -663,9 +680,9 @@ blocks:
           commands:
             - ./.semaphore/install-dotnet.sh
             # The .NET 10 environment is set on each make's own command line, for the reason given in
-            # "verify-dotnet (macOS arm64)". The Native AOT check: publishes a net8.0 and a net10.0 Native AOT
-            # executable with the whole library rooted, so a trim or AOT warning fails the job, then
-            # runs them.
+            # "verify-dotnet (macOS arm64)". The Native AOT check: publishes a Native AOT executable against
+            # the library's net10.0 build and one against its netstandard2.0 build, each with the whole
+            # library rooted, so a trim or AOT warning fails the job, then runs them.
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-aot-dotnet
             # The .NET arms against a Native AOT build of the gRPC server and binding, linked with
             # Xcode's clang, over the Colima broker the prologue starts.
@@ -695,8 +712,8 @@ blocks:
   - name: "Verify language bindings (Windows amd64)"
     # The .NET client on Windows, whose package carries a win-x64 and a win-x86
     # library: each job builds the library of its platform, then runs
-    # the .NET unit tests, which drive the mock clients, on net462, net8.0 and
-    # net10.0 in a process of that platform
+    # the .NET unit tests, which drive the mock clients, on net462 and net10.0,
+    # and on net10.0 against the library's netstandard2.0 build, in a process of that platform
     # (.semaphore/verify-dotnet-windows.ps1), only those the test selection
     # selects on a pull request, as in the other blocks, then, on x64, the
     # Native AOT check. The broker-backed tests and the
@@ -738,7 +755,10 @@ blocks:
     #     the whole workspace (the doctests already run in "Verify Rust and language bindings" as part
     #     of `cargo test`), then the clippy pass over the default features,
     #     which the lint job leaves out of its lint (LINT_ARGS) so the two
-    #     clippy passes run in parallel.
+    #     clippy passes run in parallel, and the `ssl_factory` unit tests over
+    #     the default features (`test-ssl-factory-default-features`): the test
+    #     jobs build `--all-features`, where `platform-verifier` replaces the
+    #     default `webpki-roots` trust store.
     #   - lint: the protocol-independent checks of `make -C rust verify`:
     #     format-check, check-generated, and `cargo xtask lint` (the custom
     #     lint rules and the clippy pass over --all-features).
@@ -786,6 +806,7 @@ blocks:
           commands:
             - make -C rust doc-check
             - make -C rust clippy-default-features
+            - make -C rust test-ssl-factory-default-features
         - name: "lint (Linux amd64)"
           execution_time_limit:
             minutes: 20
@@ -867,9 +888,11 @@ blocks:
     # --verify-no-changes over the solution, the soak projects and
     # tools/AotSmoke, and builds and format-checks the examples. The job then
     # runs the Native AOT check, AotSmoke (`make -C dotnet test-aot-dotnet`): it
-    # publishes tools/AotSmoke as a Native AOT executable for net8.0 and net10.0
-    # with the whole Confluent.Kafka library rooted, so any trim or AOT warning
-    # fails the job, then runs both executables, whose 28 checks must pass. The
+    # publishes tools/AotSmoke as a Native AOT executable against the library's
+    # net10.0 build and one against its netstandard2.0 build, the one a .NET 8
+    # application compiles, each with the whole Confluent.Kafka library rooted, so any
+    # trim or AOT warning fails the job, then runs both executables, each of whose 30 checks
+    # must pass. The
     # macOS and Windows x64 jobs run it too, for their platforms.
     #
     # coverage-dotnet runs the .NET unit tests with code coverage
@@ -903,8 +926,7 @@ blocks:
             - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet check-dotnet
             # The Native AOT check, AotSmoke: the solution is built already. Native AOT links with
-            # clang, or with gcc where clang is missing; the net8.0 link also needs the zlib
-            # development files.
+            # clang, or with gcc where clang is missing.
             - make -C dotnet test-aot-dotnet
         - name: "coverage-dotnet (Linux amd64)"
           commands:

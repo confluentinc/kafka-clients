@@ -78,7 +78,7 @@ internal sealed partial class NativeAdminClient
         LogDirMarshal.CopyOutReplicaLogDirInfo;
 
     internal (
-        IReadOnlyDictionary<int, KafkaFutureImpl<IReadOnlyDictionary<string, LogDirDescription>>> Descriptions,
+        IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyDictionary<string, LogDirDescription>>> Descriptions,
         SafeAdminResultHandle Result) DescribeLogDirs(IReadOnlyCollection<int> brokers, DescribeLogDirsOptions? options)
     {
         EnterUse();
@@ -165,7 +165,7 @@ internal sealed partial class NativeAdminClient
         }
     }
 
-    internal (IReadOnlyDictionary<TopicPartitionReplica, KafkaFutureImpl<object?>> Values, SafeAdminResultHandle Result)
+    internal (IReadOnlyDictionary<TopicPartitionReplica, IKafkaFutureImpl<object?>> Values, SafeAdminResultHandle Result)
         AlterReplicaLogDirs(
             IReadOnlyDictionary<TopicPartitionReplica, string> replicaAssignment, AlterReplicaLogDirsOptions? options)
     {
@@ -188,14 +188,14 @@ internal sealed partial class NativeAdminClient
                         nameof(replicaAssignment), "replicaAssignment must not contain null");
                 }
 
-                AdminStrings.Validate(entry.Key.Topic(), nameof(replicaAssignment));
+                NativeStrings.Validate(entry.Key.Topic(), NativeStrings.InvalidAdminStringMessage, nameof(replicaAssignment));
                 if (entry.Value is null)
                 {
                     throw new ArgumentNullException(
                         nameof(replicaAssignment), "replicaAssignment must not contain null");
                 }
 
-                AdminStrings.Validate(entry.Value, nameof(replicaAssignment));
+                NativeStrings.Validate(entry.Value, NativeStrings.InvalidAdminStringMessage, nameof(replicaAssignment));
                 if (seen.Add(entry.Key))
                 {
                     keys.Add(entry.Key);
@@ -276,7 +276,7 @@ internal sealed partial class NativeAdminClient
     }
 
     internal (
-        IReadOnlyDictionary<TopicPartitionReplica, KafkaFutureImpl<DescribeReplicaLogDirsResult.ReplicaLogDirInfo>> Values,
+        IReadOnlyDictionary<TopicPartitionReplica, IKafkaFutureImpl<DescribeReplicaLogDirsResult.ReplicaLogDirInfo>> Values,
         SafeAdminResultHandle Result) DescribeReplicaLogDirs(
         IReadOnlyCollection<TopicPartitionReplica> replicas, DescribeReplicaLogDirsOptions? options)
     {
@@ -297,7 +297,7 @@ internal sealed partial class NativeAdminClient
                     throw new ArgumentNullException(nameof(replicas), "replicas must not contain null");
                 }
 
-                AdminStrings.Validate(replica.Topic(), nameof(replicas));
+                NativeStrings.Validate(replica.Topic(), NativeStrings.InvalidAdminStringMessage, nameof(replicas));
                 if (seen.Add(replica))
                 {
                     keys.Add(replica);
