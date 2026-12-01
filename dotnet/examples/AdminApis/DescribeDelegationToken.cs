@@ -22,7 +22,7 @@
 // The broker must have delegation tokens enabled and the connection must be authenticated with SASL (not
 // with a delegation token) or two-way TLS.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeDelegationToken \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeDelegationToken \
 //         -X security.protocol=SASL_PLAINTEXT ... User:alice
 
 using System;
@@ -78,6 +78,6 @@ internal static class DescribeDelegationToken
             throw new UsageException($"invalid principal \"{text}\", expected <type>:<name>");
         }
 
-        return new KafkaPrincipal(text[..separator], text[(separator + 1)..]);
+        return new KafkaPrincipal(text.Substring(0, separator), text.Substring(separator + 1));
     }
 }

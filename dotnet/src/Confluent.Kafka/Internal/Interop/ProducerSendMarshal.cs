@@ -132,7 +132,7 @@ internal static unsafe class ProducerSendMarshal
     // Python's mocks, pure Python, accept such a record; the mocks here build it through the C ABI and reject it too.
     private static void RejectAlteredStrings(in SerializedProducerRecord record)
     {
-        AdminStrings.Validate(record.Topic, AdminStrings.InvalidTopicMessage, RecordParameter);
+        NativeStrings.Validate(record.Topic, NativeStrings.InvalidTopicMessage, RecordParameter);
         List<IHeader>? entries = record.Headers?.Entries;
         if (entries is null)
         {
@@ -155,7 +155,7 @@ internal static unsafe class ProducerSendMarshal
             throw new IllegalArgumentException(NullHeaderKeyMessage);
         }
 
-        AdminStrings.Validate(key, AdminStrings.InvalidHeaderKeyMessage, RecordParameter);
+        NativeStrings.Validate(key, NativeStrings.InvalidHeaderKeyMessage, RecordParameter);
         return key;
     }
 
@@ -283,7 +283,7 @@ internal static unsafe class ProducerSendMarshal
 
     // Headers_add_with_key_value copies the key and the value, so both are pinned for the call only. An empty value
     // crosses as a non-null pointer: fixed over an empty array yields NULL, which the ABI reads as a null value.
-    private static void AddHeader(IntPtr view, IHeader header, ref IntPtr outErr)
+    internal static void AddHeader(IntPtr view, IHeader header, ref IntPtr outErr)
     {
         string key = HeaderKey(header);
         byte[]? value = header.Value();

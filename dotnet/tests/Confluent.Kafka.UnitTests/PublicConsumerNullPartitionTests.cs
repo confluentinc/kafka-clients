@@ -502,34 +502,44 @@ public sealed class PublicConsumerNullPartitionTests
         Assert.True(atTheCall);
     }
 
-    // With a zero timeout Java's KafkaConsumer returns an empty map without waiting for its background thread, which
-    // alone reads a null element. A timeout below a millisecond reaches the core as zero, as for any other partition.
+    // A null element is refused whatever the timeout, as Python's binding fails for a None element; Java's
+    // KafkaConsumer returns an empty map for a zero timeout, without waiting for its background thread, which alone
+    // reads the null. A timeout below a millisecond still reaches the core as zero for the other partitions.
     [Theory]
     [InlineData("KafkaConsumer")]
     [InlineData("AsyncKafkaConsumer")]
-    public async Task BeginningAndEndOffsets_ANullElement_WithAZeroTimeout_IsJavasEmptyMap(string kind)
+    public async Task BeginningAndEndOffsets_ANullElement_WithAZeroTimeout_IsArgumentNullException(string kind)
     {
         object consumer = await Create(kind);
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
 
         foreach (bool beginning in new[] { true, false })
         {
-            foreach (TopicPartition[] partitions in new[] { s_nullAfterTp0, new TopicPartition[] { null! } })
+            foreach (TimeSpan timeout in new[] { TimeSpan.Zero, TimeSpan.FromTicks(1) })
             {
-                foreach (TimeSpan timeout in new[] { TimeSpan.Zero, TimeSpan.FromTicks(1) })
+                foreach (TopicPartition[] partitions in new[] { s_nullAfterTp0, new TopicPartition[] { null! } })
                 {
-                    IReadOnlyDictionary<TopicPartition, long> offsets = consumer is IConsumer<byte[], byte[]> sync
-                        ? LookUp(sync, partitions, beginning, timeout)
-                        : await TestTimeout.Run(
-                            () => LookUp((IAsyncConsumer<byte[], byte[]>)consumer, partitions, beginning, timeout), s_deadline);
-                    Assert.Empty(offsets);
+                    (Exception? error, bool atTheCall) = await Outcome(
+                        consumer,
+                        c => _ = LookUp(c, partitions, beginning, timeout),
+                        c => LookUp(c, partitions, beginning, timeout));
+                    AssertMustNotContainNull("partitions", error);
+                    Assert.True(atTheCall);
                 }
+
+                IReadOnlyDictionary<TopicPartition, long> offsets = consumer is IConsumer<byte[], byte[]> sync
+                    ? LookUp(sync, new[] { s_tp0 }, beginning, timeout)
+                    : await TestTimeout.Run(
+                        () => LookUp((IAsyncConsumer<byte[], byte[]>)consumer, new[] { s_tp0 }, beginning, timeout),
+                        s_deadline);
+                Assert.Empty(offsets);
             }
         }
     }
 
-    // Without a timeout Java's KafkaConsumer passes default.api.timeout.ms, so a zero setting, in any form the
-    // configuration accepts, takes the zero path too, as it does for any partition.
+    // The binding does not read default.api.timeout.ms: without a timeout a null element is refused even when the
+    // setting is zero, in any form the configuration accepts, while the core still applies the zero setting to the
+    // other partitions.
     [Theory]
     [InlineData("KafkaConsumer", "0")]
     [InlineData("KafkaConsumer", " +0\t")]
@@ -539,7 +549,7 @@ public sealed class PublicConsumerNullPartitionTests
     [InlineData("AsyncKafkaConsumer", " +0\t")]
     [InlineData("AsyncKafkaConsumer", "-0")]
     [InlineData("AsyncKafkaConsumer", 0)]
-    public async Task BeginningAndEndOffsets_ANullElement_WithoutATimeout_AndAZeroDefaultApiTimeout_IsJavasEmptyMap(
+    public async Task BeginningAndEndOffsets_ANullElement_WithoutATimeout_AndAZeroDefaultApiTimeout_IsArgumentNullException(
         string kind, object defaultApiTimeoutMs)
     {
         object consumer = await Create(kind, defaultApiTimeoutMs: defaultApiTimeoutMs);
@@ -547,14 +557,22 @@ public sealed class PublicConsumerNullPartitionTests
 
         foreach (bool beginning in new[] { true, false })
         {
-            foreach (TopicPartition[] partitions in new[] { s_nullAfterTp0, new TopicPartition[] { null! }, new[] { s_tp0 } })
+            foreach (TopicPartition[] partitions in new[] { s_nullAfterTp0, new TopicPartition[] { null! } })
             {
-                IReadOnlyDictionary<TopicPartition, long> offsets = consumer is IConsumer<byte[], byte[]> sync
-                    ? LookUp(sync, partitions, beginning, timeout: null)
-                    : await TestTimeout.Run(
-                        () => LookUp((IAsyncConsumer<byte[], byte[]>)consumer, partitions, beginning, timeout: null), s_deadline);
-                Assert.Empty(offsets);
+                (Exception? error, bool atTheCall) = await Outcome(
+                    consumer,
+                    c => _ = LookUp(c, partitions, beginning, timeout: null),
+                    c => LookUp(c, partitions, beginning, timeout: null));
+                AssertMustNotContainNull("partitions", error);
+                Assert.True(atTheCall);
             }
+
+            IReadOnlyDictionary<TopicPartition, long> offsets = consumer is IConsumer<byte[], byte[]> sync
+                ? LookUp(sync, new[] { s_tp0 }, beginning, timeout: null)
+                : await TestTimeout.Run(
+                    () => LookUp((IAsyncConsumer<byte[], byte[]>)consumer, new[] { s_tp0 }, beginning, timeout: null),
+                    s_deadline);
+            Assert.Empty(offsets);
         }
     }
 
@@ -568,13 +586,13 @@ public sealed class PublicConsumerNullPartitionTests
         using IDisposable disposal = TestTimeout.Disposal((IDisposable)consumer);
         if (consumer is MockConsumer<byte[], byte[]> mock)
         {
-            mock.UpdateBeginningOffset(Topic, 0, 0);
-            mock.UpdateEndOffset(Topic, 0, 9);
+            mock.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 0 });
+            mock.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 9 });
         }
         else if (consumer is AsyncMockConsumer<byte[], byte[]> asyncMock)
         {
-            asyncMock.UpdateBeginningOffset(Topic, 0, 0);
-            asyncMock.UpdateEndOffset(Topic, 0, 9);
+            asyncMock.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 0 });
+            asyncMock.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 9 });
         }
 
         foreach (bool beginning in new[] { true, false })
@@ -691,22 +709,34 @@ public sealed class PublicConsumerNullPartitionTests
 
     // Java's MockConsumer#updateDurationOffsets stores a null key, which a native map cannot carry; refused before
     // the closed check, as a null topic is.
+    // Java's updateBeginningOffsets, updateEndOffsets and updateDurationOffsets store the null with putAll, and make no
+    // closed check.
     [Theory]
-    [InlineData("MockConsumer")]
-    [InlineData("AsyncMockConsumer")]
-    public async Task UpdateDurationOffsets_ANullKey_IsArgumentNullException_BeforeTheClosedCheck(string kind)
+    [InlineData("MockConsumer", "Beginning")]
+    [InlineData("MockConsumer", "End")]
+    [InlineData("MockConsumer", "Duration")]
+    [InlineData("AsyncMockConsumer", "Beginning")]
+    [InlineData("AsyncMockConsumer", "End")]
+    [InlineData("AsyncMockConsumer", "Duration")]
+    public async Task UpdateOffsets_ANullKey_IsArgumentNullException_BeforeTheClosedCheck(string kind, string offsets)
     {
         object consumer = await Create(kind);
         TestTimeout.Dispose((IDisposable)consumer);
         EntryMap<TopicPartition, long> newOffsets = new EntryMap<TopicPartition, long>(
             new KeyValuePair<TopicPartition, long>(s_tp0, 1),
             new KeyValuePair<TopicPartition, long>(null!, 2));
+        Action<IReadOnlyDictionary<TopicPartition, long>> update = (consumer, offsets) switch
+        {
+            (MockConsumer<byte[], byte[]> mock, "Beginning") => mock.UpdateBeginningOffsets,
+            (MockConsumer<byte[], byte[]> mock, "End") => mock.UpdateEndOffsets,
+            (MockConsumer<byte[], byte[]> mock, _) => mock.UpdateDurationOffsets,
+            (AsyncMockConsumer<byte[], byte[]> mock, "Beginning") => mock.UpdateBeginningOffsets,
+            (AsyncMockConsumer<byte[], byte[]> mock, "End") => mock.UpdateEndOffsets,
+            (AsyncMockConsumer<byte[], byte[]> mock, _) => mock.UpdateDurationOffsets,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+        };
 
-        Exception? error = consumer is MockConsumer<byte[], byte[]> mock
-            ? Record.Exception(() => mock.UpdateDurationOffsets(newOffsets))
-            : Record.Exception(() => ((AsyncMockConsumer<byte[], byte[]>)consumer).UpdateDurationOffsets(newOffsets));
-
-        AssertMustNotContainNull("newOffsets", error);
+        AssertMustNotContainNull("newOffsets", Record.Exception(() => update(newOffsets)));
     }
 
     // Java's default ConsumerRebalanceListener#onPartitionsLost passes its collection, a null element included, to
@@ -882,8 +912,8 @@ public sealed class PublicConsumerNullPartitionTests
     {
         "KafkaConsumer" => KafkaConsumer<byte[], byte[]>.Create(Config(groupId, defaultApiTimeoutMs), Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()),
         "AsyncKafkaConsumer" => await AsyncKafkaConsumer<byte[], byte[]>.Create(Config(groupId, defaultApiTimeoutMs), new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer()),
-        "MockConsumer" => new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()),
-        _ => new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer()),
+        "MockConsumer" => new MockConsumer<byte[], byte[]>("latest"),
+        _ => new AsyncMockConsumer<byte[], byte[]>("latest"),
     };
 
     private static Dictionary<string, object?> Config(bool groupId, object? defaultApiTimeoutMs)

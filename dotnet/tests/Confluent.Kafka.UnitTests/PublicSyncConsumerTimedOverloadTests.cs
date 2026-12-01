@@ -245,14 +245,14 @@ public sealed class PublicSyncConsumerTimedOverloadTests
     [Fact]
     public void OnTheMock_TheTimedOverloads_AnswerAsTheUntimedOnes()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("latest");
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         IConsumer<byte[], byte[]> sync = consumer;
         sync.Assign(new[] { s_tp0 });
         sync.Seek(s_tp0, 42L);
-        consumer.UpdateBeginningOffset(Topic, 0, 5);
-        consumer.UpdateEndOffset(Topic, 0, 77);
-        consumer.UpdatePartitions(Topic, partitionCount: 2, leaderId: 1, leaderHost: "broker-1", leaderPort: 9092);
+        consumer.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 5 });
+        consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 77 });
+        consumer.UpdatePartitions(Topic, TestPartitions.Led(Topic, partitionCount: 2, leaderId: 1, leaderHost: "broker-1", leaderPort: 9092));
 
         foreach (TimeSpan timeout in new[] { TimeSpan.Zero, TimeSpan.FromSeconds(5) })
         {
@@ -298,7 +298,7 @@ public sealed class PublicSyncConsumerTimedOverloadTests
         new Dictionary<TopicPartition, long> { [s_tp0] = timestamp };
 
     private static IConsumer<byte[], byte[]> Create(bool mock) => mock
-        ? new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer())
+        ? new MockConsumer<byte[], byte[]>("latest")
         : Real(defaultApiTimeoutMs: 60_000);
 
     private static KafkaConsumer<byte[], byte[]> Real(int defaultApiTimeoutMs) => KafkaConsumer<byte[], byte[]>.Create(

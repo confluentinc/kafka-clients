@@ -16,7 +16,7 @@
 // number of partitions it should have, which must be larger than its current count: Kafka never removes
 // partitions. The broker places the new partitions' replicas.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 CreatePartitions orders 6 payments 4
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreatePartitions orders 6 payments 4
 
 using System;
 using System.Collections.Generic;
@@ -35,7 +35,7 @@ internal static class CreatePartitions
         Dictionary<string, NewPartitions> newPartitions = [];
         foreach (string[] group in Cli.Groups(args.Positional(), 2, required: true))
         {
-            int total = Cli.Parse<int>("partition count", group[1]);
+            int total = Cli.ParseInt("partition count", group[1]);
 
             // One count per topic: a later one for the same topic wins.
             if (!totals.ContainsKey(group[0]))

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using System;
+using System.Collections.Generic;
 
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Serialization;
@@ -25,7 +26,7 @@ namespace Confluent.Kafka.UnitTests;
 #if NET8_0_OR_GREATER
 
 /// <summary>
-/// The per-call allocation of the sync BeginningOffsets and PartitionsFor on <see cref="MockConsumer{TKey, TValue}"/>:
+/// The per-call allocation of the sync BeginningOffsets and PartitionsFor on <see cref="KafkaConsumer{TKey, TValue}"/>:
 /// the marginal cost of a call stays under a ceiling for a one-entry result.
 /// </summary>
 /// <remarks>
@@ -41,9 +42,9 @@ public sealed class PublicSyncConsumerQueryAllocationBudgetTests
     [Fact]
     public void BeginningOffsets_PerOpAllocation_IsBounded()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        KafkaConsumer<byte[], byte[]> consumer = DecodingConsumers.Create<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.UpdateBeginningOffset(Topic, 0, 1);
+        consumer.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, 0)] = 1 });
         TopicPartition[] request = { new TopicPartition(Topic, 0) };
 
         for (int i = 0; i < 10; i++)
@@ -66,9 +67,9 @@ public sealed class PublicSyncConsumerQueryAllocationBudgetTests
     [Fact]
     public void PartitionsFor_PerOpAllocation_IsBounded()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        KafkaConsumer<byte[], byte[]> consumer = DecodingConsumers.Create<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.UpdatePartitions(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092);
+        consumer.UpdatePartitions(Topic, TestPartitions.Led(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092));
 
         for (int i = 0; i < 10; i++)
         {

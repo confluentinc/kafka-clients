@@ -16,7 +16,7 @@
 // partition and broker id, the log directory that holds it and, while the broker moves it, the directory it
 // moves to.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeReplicaLogDirs orders 0 1 orders 1 2
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeReplicaLogDirs orders 0 1 orders 1 2
 
 using System;
 using System.Collections.Generic;
@@ -35,7 +35,7 @@ internal static class DescribeReplicaLogDirs
         foreach (string[] group in Cli.Groups(args.Positional(), 3, required: true))
         {
             TopicPartitionReplica replica = new(
-                group[0], Cli.Parse<int>("partition", group[1]), Cli.Parse<int>("broker id", group[2]));
+                group[0], Cli.ParseInt("partition", group[1]), Cli.ParseInt("broker id", group[2]));
             if (!replicas.Contains(replica))
             {
                 replicas.Add(replica);

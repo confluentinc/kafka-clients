@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using System;
+using System.Collections.Generic;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -38,12 +39,12 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public async Task MockConsumer_AssignAddPollClose_RoundTrips()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         try
         {
             await TestTimeout.Run(() => consumer.Assign(new[] { new TopicPartition(Topic, Partition) }), s_deadline);
             await TestTimeout.Run(() => consumer.Seek(new TopicPartition(Topic, Partition), 0L), s_deadline);
-            consumer.AddRecord(Topic, Partition, offset: 5, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v"));
+            consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 5, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v")));
 
             ConsumerRecords<byte[], byte[]> records = await Poll(consumer);
 
@@ -62,7 +63,7 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public async Task MockConsumer_SubscribeUnsubscribeClose_RoundTrips()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         try
         {
             await TestTimeout.Run(() => consumer.Subscribe(new[] { Topic }), s_deadline);
@@ -77,11 +78,11 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public async Task MockConsumer_OffsetMapQueries_MarshalOnTheTfmMatrix()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         try
         {
-            consumer.UpdateBeginningOffset(Topic, Partition, 5);
-            consumer.UpdateEndOffset(Topic, Partition, 99);
+            consumer.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 5 });
+            consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 99 });
             TopicPartition[] request = { new TopicPartition(Topic, Partition) };
 
             System.Collections.Generic.IReadOnlyDictionary<TopicPartition, long> begin = default!;
@@ -111,10 +112,10 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public async Task MockConsumer_PartitionMetadataQueries_MarshalOnTheTfmMatrix()
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         try
         {
-            consumer.UpdatePartitions(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092);
+            consumer.UpdatePartitions(Topic, TestPartitions.Led(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092));
 
             System.Collections.Generic.IReadOnlyList<PartitionInfo> partitions = default!;
             await TestTimeout.Run(async () => partitions = await consumer.PartitionsFor(Topic), s_deadline);
@@ -137,12 +138,12 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public void SyncMockConsumer_AssignAddPollClose_RoundTrips()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("latest");
         try
         {
             consumer.Assign(new[] { new TopicPartition(Topic, Partition) });
             consumer.Seek(new TopicPartition(Topic, Partition), 0L);
-            consumer.AddRecord(Topic, Partition, offset: 5, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v"));
+            consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 5, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v")));
 
             ConsumerRecords<byte[], byte[]> records = default!;
             TestTimeout.Run(() => records = consumer.Poll(s_pollTimeout), s_deadline);
@@ -164,7 +165,7 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public void SyncMockConsumer_QueryFamily_MarshalsOnTheTfmMatrix()
     {
-        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> consumer = new MockConsumer<byte[], byte[]>("latest");
         try
         {
             TopicPartition tp = new TopicPartition(Topic, Partition);
@@ -180,12 +181,12 @@ public sealed class PublicConsumerTfmSmokeTests
             Assert.Equal("meta-x", committed[tp]!.Metadata());
             Assert.Equal(7, committed[tp]!.LeaderEpoch());
 
-            consumer.UpdateBeginningOffset(Topic, Partition, 5);
-            consumer.UpdateEndOffset(Topic, Partition, 99);
+            consumer.UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 5 });
+            consumer.UpdateEndOffsets(new Dictionary<TopicPartition, long> { [new TopicPartition(Topic, Partition)] = 99 });
             Assert.Equal(5, consumer.BeginningOffsets(new[] { tp })[tp]);
             Assert.Equal(99, consumer.EndOffsets(new[] { tp })[tp]);
 
-            consumer.UpdatePartitions(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092);
+            consumer.UpdatePartitions(Topic, TestPartitions.Led(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092));
             PartitionInfo info = Assert.Single(consumer.PartitionsFor(Topic));
             Assert.Equal(Topic, info.Topic());
             Assert.True(consumer.ListTopics().ContainsKey(Topic));
@@ -202,14 +203,14 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public void SyncMockConsumer_ViaIConsumerInterface_RoundTrips()
     {
-        MockConsumer<byte[], byte[]> mock = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> mock = new MockConsumer<byte[], byte[]>("latest");
         try
         {
             TopicPartition tp = new TopicPartition(Topic, Partition);
             IConsumer<byte[], byte[]> consumer = mock;
             consumer.Assign(new[] { tp });
             consumer.Seek(tp, 0L);
-            mock.AddRecord(Topic, Partition, offset: 8, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v"));
+            mock.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 8, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v")));
 
             ConsumerRecords<byte[], byte[]> records = default!;
             TestTimeout.Run(() => records = consumer.Poll(s_pollTimeout), s_deadline);
@@ -224,7 +225,7 @@ public sealed class PublicConsumerTfmSmokeTests
             Assert.Equal(5, committed[tp]!.Offset());
             Assert.Equal("m", committed[tp]!.Metadata());
 
-            mock.UpdatePartitions(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092);
+            mock.UpdatePartitions(Topic, TestPartitions.Led(Topic, partitionCount: 1, leaderId: 7, "broker-1", leaderPort: 9092));
             PartitionInfo info = Assert.Single(consumer.PartitionsFor(Topic));
             Assert.Equal(Topic, info.Topic());
             Assert.True(consumer.ListTopics().ContainsKey(Topic));
@@ -238,13 +239,12 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public void TypedMockConsumer_StringLong_RoundTripsOnTheTfmMatrix()
     {
-        MockConsumer<string, long?> consumer = new MockConsumer<string, long?>(Serdes.String().Deserializer(), Serdes.Long().Deserializer());
+        MockConsumer<string, long?> consumer = new MockConsumer<string, long?>("latest");
         try
         {
             consumer.Assign(new[] { new TopicPartition(Topic, Partition) });
             consumer.Seek(new TopicPartition(Topic, Partition), 0L);
-            consumer.AddRecord(
-                Topic, Partition, offset: 9, Serdes.String().Serializer().Serialize(Topic, "tfm-key")?.ToArray(), Serdes.Long().Serializer().Serialize(Topic, 4242L)?.ToArray());
+            consumer.AddRecord(new ConsumerRecord<string, long?>(Topic, Partition, offset: 9, "tfm-key", 4242L));
 
             ConsumerRecords<string, long?> records = default!;
             TestTimeout.Run(() => records = consumer.Poll(s_pollTimeout), s_deadline);
@@ -263,7 +263,7 @@ public sealed class PublicConsumerTfmSmokeTests
     [Fact]
     public void MockConsumer_Metrics_MarshalsOnTheTfmMatrix()
     {
-        MockConsumer<byte[], byte[]> sync = new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        MockConsumer<byte[], byte[]> sync = new MockConsumer<byte[], byte[]>("latest");
         using (TestTimeout.Disposal(sync))
         {
             System.Collections.Generic.IReadOnlyDictionary<MetricName, IMetric> metrics = sync.Metrics();
@@ -271,7 +271,7 @@ public sealed class PublicConsumerTfmSmokeTests
             Assert.Empty(metrics);
         }
 
-        AsyncMockConsumer<byte[], byte[]> async = new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
+        AsyncMockConsumer<byte[], byte[]> async = new AsyncMockConsumer<byte[], byte[]>("latest");
         using (TestTimeout.Disposal(async))
         {
             Assert.Empty(async.Metrics());

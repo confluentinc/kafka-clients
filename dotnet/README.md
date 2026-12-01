@@ -14,16 +14,48 @@ and `clients`: `KafkaProducer` is in `Confluent.Kafka.Producer`, `Serdes` in
 > Confluent.SchemaRegistry.Serdes packages, still restores beside this version, but it does not
 > work with it.
 
+## Status
+
+**Preview:** the .NET client is in preview and not yet recommended for production use. The public
+API is not stable before the GA release and may change. We welcome your feedback while the design
+is still open.
+
+Each `KafkaProducer`, `KafkaConsumer` and `KafkaAdminClient`, and each async peer, writes this
+note as a warning when it is created: to `System.Diagnostics.Trace`, and to standard error when the
+application has added no trace listener of its own (a `DefaultTraceListener` with a `LogFileName`
+counts as one). The mock clients write none. To turn the note off, set the
+`Confluent.Kafka.DisablePreviewWarning` switch before creating a client, in code:
+
+```csharp
+AppContext.SetSwitch("Confluent.Kafka.DisablePreviewWarning", true);
+```
+
+or in the application's project file:
+
+```xml
+<ItemGroup>
+  <RuntimeHostConfigurationOption Include="Confluent.Kafka.DisablePreviewWarning" Value="true" />
+</ItemGroup>
+```
+
+On .NET Framework the project-file form is the `app.config` entry
+`<runtime><AppContextSwitchOverrides value="Confluent.Kafka.DisablePreviewWarning=true" /></runtime>`.
+
 ## Platforms
 
-- .NET 8 and .NET 10, and .NET Framework 4.6.2 or later on Windows; the .NET Standard 2.0
-  assembly serves other .NET runtimes on these platforms
-- Linux x64 and arm64, with glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04 and later)
-- macOS arm64 (Apple silicon): the native library needs macOS 11 or later, and each .NET version
-  has its own macOS minimum ([.NET 8](https://github.com/dotnet/core/blob/main/release-notes/8.0/supported-os.md),
-  [.NET 10](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md))
+- .NET 10, and .NET Framework 4.6.2 or later on Windows
+- Linux x64 and arm64: the native library needs glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu
+  20.04 and later), and .NET 10 has its own
+  [Linux minimum](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md)
+- macOS arm64 (Apple silicon): the native library needs macOS 11 or later, and .NET 10 has its
+  own [macOS minimum](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md)
 - Windows x64 and x86, Windows 10 or Windows Server 2016 or later. The native library links the
   C runtime statically, so it needs no Visual C++ Redistributable.
+
+Other .NET runtimes on these platforms, such as .NET 8, get the package's .NET Standard 2.0
+assembly. An application on them builds and runs, Native AOT included, but they are not supported:
+.NET 8 is out of Microsoft support. That assembly refuses a `Half`, `Int128` or `UInt128`
+configuration value, types .NET Standard 2.0 does not have.
 
 On .NET Framework, NuGet copies the native library only into a project that has a runtime
 identifier. An SDK-style application gets one from its platform target, `win-x86` for AnyCPU and
@@ -124,10 +156,11 @@ built, as it disposes the given ones.
 
 ### Synchronous and asynchronous clients
 
-The synchronous clients (`KafkaProducer`, `KafkaConsumer` and their mocks) take `ISerializer<T>` and
-`IDeserializer<T>`. The asynchronous clients (`AsyncKafkaProducer`, `AsyncKafkaConsumer` and their
-mocks) take only `IAsyncSerializer<T>` and `IAsyncDeserializer<T>`, whose method returns a
-`ValueTask` and receives the `CancellationToken` of the `Send` or `Poll` it serves. As with the
+The synchronous clients (`KafkaProducer`, `MockProducer` and `KafkaConsumer`) take `ISerializer<T>` and
+`IDeserializer<T>`. The asynchronous clients (`AsyncKafkaProducer`, `AsyncMockProducer` and
+`AsyncKafkaConsumer`) take only `IAsyncSerializer<T>` and `IAsyncDeserializer<T>`, whose method returns a
+`ValueTask` and receives the `CancellationToken` of the `Send` or `Poll` it serves. The mock consumers
+take no deserializer: `AddRecord` takes a typed `ConsumerRecord`, and `Poll` hands back its key and value. As with the
 synchronous interfaces, a serializer or deserializer that reads the record's headers implements
 `IAsyncSerializerWithHeaders<T>` or `IAsyncDeserializerWithHeaders<T>`, and the client then calls
 its headers form; a class that declares a headers form without that interface is refused when the
@@ -265,12 +298,49 @@ foreach (var record in consumer.Poll(TimeSpan.FromSeconds(1)))
 - `KafkaProducer`, `KafkaConsumer`, `AsyncKafkaProducer` and `AsyncKafkaConsumer` have no public
   constructor: write `KafkaProducer<K, V>.Create(config, key, value)` where you wrote
   `new KafkaProducer<K, V>(config, key, value)`, and `await AsyncKafkaProducer<K, V>.Create(...)` for
-  an asynchronous client. The mocks keep their constructors.
+  an asynchronous client. The mock producers keep their constructors.
+- `MockConsumer` and `AsyncMockConsumer` take no deserializers: write `new MockConsumer<K, V>("latest")`
+  where you wrote `new MockConsumer<K, V>(keyDeserializer, valueDeserializer)`, and
+  `AddRecord(new ConsumerRecord<K, V>(topic, partition, offset, key, value))`, with the typed key and
+  value, where you wrote `AddRecord(topic, partition, offset, keyBytes, valueBytes)`. The offset reset
+  strategy is the constructor's one parameter and is required, as in Java's `MockConsumer(String)`.
 - The asynchronous clients take `IAsyncSerializer<T>` and `IAsyncDeserializer<T>` where they took
   `ISerializer<T>` and `IDeserializer<T>`: pass the `Async` class of a built-in, or an asynchronous
   class of your own. Its plain method is `Serialize(topic, data, cancellationToken)` /
   `Deserialize(topic, data, cancellationToken)`; one that reads the headers also implements
   `IAsyncSerializerWithHeaders<T>` / `IAsyncDeserializerWithHeaders<T>`.
+- `ConsumerGroupMetadata` is now the interface `IConsumerGroupMetadata`, as Java's class becomes an
+  interface in Kafka 5.0 (KIP-1136): `GroupMetadata()` returns it and `SendOffsetsToTransaction` takes
+  it. Write `IConsumerGroupMetadata` where you named the type, including in a class of your own that
+  implements a consumer or producer interface; code that uses `var` needs no change. An
+  implementation of your own can now be passed to `SendOffsetsToTransaction`.
+- The mock consumers' offset and partition helpers take Java's arguments. Write
+  `UpdateBeginningOffsets(new Dictionary<TopicPartition, long> { [tp] = offset })` where you wrote
+  `UpdateBeginningOffset(topic, partition, offset)`, and the same for `UpdateEndOffsets`; one call can set
+  several partitions. Write `UpdatePartitions(topic, partitions)`, with the `PartitionInfo` list
+  `PartitionsFor` should answer, where you wrote `UpdatePartitions(topic, partitionCount, leaderId,
+  leaderHost, leaderPort)`.
+- The mock producers' three-argument constructor takes `autoComplete` first, in Java's order: write
+  `new MockProducer<K, V>(autoComplete, keySerializer, valueSerializer)` where you wrote
+  `new MockProducer<K, V>(keySerializer, valueSerializer, autoComplete)`, and the same for
+  `AsyncMockProducer`. The two-argument constructor is unchanged.
+- No class has an `==` or `!=` operator, so `==` compares references, as Java's does. `TopicPartition`,
+  `Uuid` and `MetricName` had operators that compared values: write `tp.Equals(other)` where you wrote
+  `tp == other`, as Java's `equals`. `Dictionary`, `HashSet` and `Contains` use `Equals` and are unchanged.
+  The futures (`KafkaFuture`, `AsyncKafkaFuture` and their generic forms) also lose their `==`, `!=`,
+  `IEquatable<…>`, `Equals` and `GetHashCode`, which compared references, so every answer stays the same.
+  Rebuild an application that used these operators: one built against an earlier release fails with
+  `MissingMethodException` where it calls them.
+- A parameter Java types as a collection takes its read-only counterpart: `IReadOnlyCollection<T>` for a
+  `Collection` or a `Set`, `IReadOnlyList<T>` for a `List`. `CreateTopics`, `CreateAcls`, `DeleteAcls`,
+  `AlterClientQuotas`, `TopicCollection.OfTopicNames` / `OfTopicIds`, `TokenInformation.FromRecord`, the
+  constructors of `Config`, `TokenInformation`, `ConsumerGroupDescription`, `ClassicGroupDescription`,
+  `MemberAssignment` and `TransactionDescription`, and `TopicDescription`'s `authorizedOperations` took an
+  `IEnumerable<T>`: a list, an array or a set works as before, and a LINQ query needs `query.ToList()`, as Java
+  needs `collect` for a `Stream`. `AlterUserScramCredentials`, `DescribeUserScramCredentials`, the constructors of
+  `TopicPartitionInfo`, `UserScramCredentialsDescription` and `PartitionProducerState`, and `TopicDescription`'s
+  `partitions` take an `IReadOnlyList<T>`: pass a list or an array, as Java takes a `List`. Rebuild an application
+  built against an earlier release.
 
 ## Examples
 
