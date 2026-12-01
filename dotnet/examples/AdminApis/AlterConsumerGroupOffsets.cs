@@ -16,11 +16,12 @@
 // members: the broker rejects the change while consumers are in the group. A group that does not exist yet
 // is created with the given offsets.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AlterConsumerGroupOffsets orders-app \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AlterConsumerGroupOffsets orders-app \
 //         orders 0 42 orders 1 17
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
@@ -42,10 +43,10 @@ internal static class AlterConsumerGroupOffsets
         string group = positional[0];
         List<TopicPartition> partitions = [];
         Dictionary<TopicPartition, OffsetAndMetadata> offsets = [];
-        foreach (string[] spec in Cli.Groups(positional[1..], 3, required: true))
+        foreach (string[] spec in Cli.Groups(positional.Skip(1).ToArray(), 3, required: true))
         {
             TopicPartition partition = Cli.ParseTopicPartition(spec);
-            OffsetAndMetadata offset = new(Cli.Parse<long>("offset", spec[2]));
+            OffsetAndMetadata offset = new(Cli.ParseLong("offset", spec[2]));
 
             // One offset per partition: a later one for the same partition wins.
             if (!offsets.ContainsKey(partition))

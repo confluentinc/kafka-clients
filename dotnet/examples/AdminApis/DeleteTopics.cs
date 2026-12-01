@@ -15,7 +15,7 @@
 // Deletes topics by name with IAdmin.DeleteTopics. A topic's future completes once the controller has
 // deleted it; brokers may still report it for a short while after.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DeleteTopics orders payments
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DeleteTopics orders payments
 
 using System;
 using Confluent.Kafka;

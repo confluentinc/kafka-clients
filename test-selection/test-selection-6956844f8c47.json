@@ -1,0 +1,30 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M python/test/performance/producer_performance_test.py",
+    "M rust/tests/performance/producer_perf_test.rs"
+  ],
+  "created": 1796024746,
+  "head": "6956844f8c47c88186deab3b008a3bc82ee3bb7b",
+  "merge_base": "a0a219d990e8f19209803f88efbe89f33c5506b6",
+  "python": {
+    "performance": [
+      "test/performance/producer_performance_test.py"
+    ]
+  },
+  "reasons": {
+    "python.performance": "producer_performance_test.py now defaults the allocation strategy to full and no longer skips test_producer_e2e_latency.",
+    "rust.performance": "producer_perf_test.rs now defaults the allocation strategy to full and no longer skips its in-suite run.",
+    "rust.xtask": "perf_cloud's harness_vars_cover_what_the_harnesses_read test reads both changed harness files to collect their environment variables."
+  },
+  "rust": {
+    "performance": [
+      "producer_perf_test::"
+    ],
+    "xtask": [
+      "perf_cloud::"
+    ]
+  },
+  "tree": "1497f479e95bf1179c9bb3d91b426e420290cd34",
+  "version": 2
+}

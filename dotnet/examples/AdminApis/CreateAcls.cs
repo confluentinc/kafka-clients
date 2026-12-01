@@ -19,7 +19,7 @@
 // matched by name, ignoring case. The broker must have an authorizer configured (authorizer.class.name),
 // otherwise every binding fails with a security-disabled error.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 CreateAcls \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreateAcls \
 //         topic orders literal User:alice '*' read allow
 
 using System;

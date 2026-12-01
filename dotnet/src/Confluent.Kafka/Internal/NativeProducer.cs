@@ -229,7 +229,10 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             KafkaException.ThrowIfFfiFailed(ref outErr);
         }
 
-        return Start(new SafeKafkaProducerHandle(view, classPointer), completionThreadName, MaxBlockMsOf(prepared), disposal);
+        NativeProducer producer =
+            Start(new SafeKafkaProducerHandle(view, classPointer), completionThreadName, MaxBlockMsOf(prepared), disposal);
+        PreviewWarning.Log();
+        return producer;
     }
 
     internal static NativeProducer CreateMock(
@@ -353,7 +356,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         EnterUse();
         try
         {
-            DeliveryState state = new DeliveryState(_reporter, callback, record.Topic, record.Partition ?? -1);
+            KafkaFutureImpl<RecordMetadata> delivery = KafkaFutureImpl<RecordMetadata>.ForSend();
+            DeliveryState state = new DeliveryState(_reporter, delivery, callback, record.Topic, record.Partition ?? -1);
             KeepIfMock(state);
             IntPtr outErr = IntPtr.Zero;
             IntPtr future;
@@ -382,7 +386,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
                 KafkaException.ThrowIfFfiFailed(ref outErr);
             }
 
-            return new KafkaFuture<RecordMetadata>(state.Future);
+            return delivery;
         }
         finally
         {
@@ -467,7 +471,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     {
         if (!IsMock)
         {
-            AdminStrings.Validate(topic, AdminStrings.InvalidTopicMessage, nameof(topic));
+            NativeStrings.Validate(topic, NativeStrings.InvalidTopicMessage, nameof(topic));
         }
     }
 

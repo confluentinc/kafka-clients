@@ -20,7 +20,7 @@
 // prefixed). ANY or None as the name, principal or host matches any value. The broker must have an
 // authorizer configured (authorizer.class.name), otherwise the call fails with a security-disabled error.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeAcls topic orders match ANY ANY any any
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeAcls topic orders match ANY ANY any any
 
 using System;
 using System.Collections.Generic;
@@ -45,7 +45,7 @@ internal static class DescribeAcls
         AclBindingFilter filter = AclArgs.ParseFilter(positional);
 
         IReadOnlyCollection<AclBinding> bindings = admin.DescribeAcls(filter).Values().Get();
-        foreach (string text in bindings.Select(AclArgs.BindingText).Order(StringComparer.Ordinal))
+        foreach (string text in bindings.Select(AclArgs.BindingText).OrderBy(value => value, StringComparer.Ordinal))
         {
             Console.WriteLine($"ACL {text}");
         }

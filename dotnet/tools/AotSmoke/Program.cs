@@ -18,14 +18,16 @@ using System.Collections.Generic;
 using System.Dynamic;
 using System.Globalization;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Text;
+using System.Runtime.Versioning;
 using System.Threading.Tasks;
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Config;
 using Confluent.Kafka.Common.Errors;
 using Confluent.Kafka.Common.Record;
+using Confluent.Kafka.Common.Security.Auth;
 using Confluent.Kafka.Common.Serialization;
 using Confluent.Kafka.Consumer;
 using Confluent.Kafka.Producer;
@@ -47,8 +49,6 @@ internal static class Program
 
     private static readonly IAsyncSerializer<string> s_asyncSerializer = new AsyncStringSerializer();
 
-    private static readonly IAsyncDeserializer<string> s_asyncDeserializer = new AsyncStringDeserializer();
-
     private static int s_failures;
 
     private static async Task<int> Main()
@@ -58,6 +58,17 @@ internal static class Program
             Console.Error.WriteLine("AotSmoke checks a Native AOT executable: run it through make -C dotnet test-aot-dotnet.");
             return 1;
         }
+
+        // The library build this executable compiled: the net10.0 one, or, with -p:ConfluentKafkaNetStandard=true, the
+        // netstandard2.0 one, which a .NET 8 application compiles.
+        Check(
+            "library build",
+#if CONFLUENT_KAFKA_NETSTANDARD2_0
+            ".NETStandard,Version=v2.0",
+#else
+            ".NETCoreApp,Version=v10.0",
+#endif
+            () => typeof(KafkaException).Assembly.GetCustomAttribute<TargetFrameworkAttribute>()?.FrameworkName ?? "none");
 
         Producers();
         await AsyncProducers().ConfigureAwait(false);
@@ -91,7 +102,7 @@ internal static class Program
         });
         Check("producer: a Kafka error crosses the core", "same instance: Not authorized to access topics: [t1]", () =>
         {
-            using var producer = new MockProducer<string, string>(s_serializer, s_serializer, autoComplete: false);
+            using var producer = new MockProducer<string, string>(autoComplete: false, s_serializer, s_serializer);
             KafkaFuture<RecordMetadata> future = producer.Send(new ProducerRecord<string, string>("t", "k", "v"));
             var injected = new TopicAuthorizationException(new HashSet<string> { "t1" });
             producer.ErrorNext(injected);
@@ -99,7 +110,7 @@ internal static class Program
         });
         Check("producer: a Java built-in error crosses the core", "same instance: boom", () =>
         {
-            using var producer = new MockProducer<string, string>(s_serializer, s_serializer, autoComplete: false);
+            using var producer = new MockProducer<string, string>(autoComplete: false, s_serializer, s_serializer);
             KafkaFuture<RecordMetadata> future = producer.Send(new ProducerRecord<string, string>("t", "k", "v"));
             var injected = new ExampleIllegalState("boom");
             producer.ErrorNext(injected);
@@ -137,16 +148,16 @@ internal static class Program
                 + "headers = RecordHeaders(headers = [], isReadOnly = false), key = k, value = v)",
             () =>
             {
-                using var consumer = new MockConsumer<string, string>(s_deserializer, s_deserializer);
+                using var consumer = new MockConsumer<string, string>("latest");
                 var partition = new TopicPartition("t", 0);
                 consumer.Assign(new[] { partition });
                 consumer.Seek(partition, 0);
-                consumer.AddRecord("t", 0, 0, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v"));
+                consumer.AddRecord(new ConsumerRecord<string, string>("t", 0, 0, "k", "v"));
                 return consumer.Poll(TimeSpan.FromSeconds(1)).First().ToString();
             });
         Check("consumer: Commit, Committed, Position, Pause", "position=5, committed=5, paused=1", () =>
         {
-            using var consumer = new MockConsumer<string, string>(s_deserializer, s_deserializer);
+            using var consumer = new MockConsumer<string, string>("latest");
             var partition = new TopicPartition("t", 0);
             consumer.Assign(new[] { partition });
             consumer.Seek(partition, 5);
@@ -159,7 +170,7 @@ internal static class Program
         });
         Check("consumer: commit callback", "offsets=1", () =>
         {
-            using var consumer = new MockConsumer<string, string>(s_deserializer, s_deserializer);
+            using var consumer = new MockConsumer<string, string>("latest");
             var partition = new TopicPartition("t", 0);
             consumer.Assign(new[] { partition });
             var callback = new CommitCallback();
@@ -170,7 +181,7 @@ internal static class Program
         });
         Check("consumer: rebalance listener", "assigned t-0", () =>
         {
-            using var consumer = new MockConsumer<string, string>(s_deserializer, s_deserializer);
+            using var consumer = new MockConsumer<string, string>("latest");
             var listener = new AssignmentListener();
             consumer.Subscribe(new[] { "t" }, listener);
             consumer.Rebalance(new[] { new TopicPartition("t", 0) });
@@ -178,7 +189,7 @@ internal static class Program
         });
         Check("consumer: the user's OnPartitionsLost through its interface", "lost t-0", () =>
         {
-            using var consumer = new MockConsumer<string, string>(s_deserializer, s_deserializer);
+            using var consumer = new MockConsumer<string, string>("latest");
             var listener = new LostListener();
             consumer.Subscribe(new[] { "t" }, listener);
             consumer.Rebalance(new[] { new TopicPartition("t", 0) });
@@ -188,7 +199,7 @@ internal static class Program
         Check("consumer: the default-method guard does not fail", "no failure", () =>
         {
             // Native AOT can remove the uncalled method the guard looks for, so either answer is right.
-            using var consumer = new MockConsumer<string, string>(s_deserializer, s_deserializer);
+            using var consumer = new MockConsumer<string, string>("latest");
             try
             {
                 consumer.Subscribe(new[] { "t" }, new ForgottenInterfaceListener());
@@ -205,21 +216,25 @@ internal static class Program
                 + "isReadOnly=false, synonyms=[], type=UNKNOWN, documentation=null)}",
             () =>
             {
-                using var consumer = new MockConsumer<string, string>(s_deserializer, s_deserializer);
+                using var consumer = new MockConsumer<string, string>("latest");
                 consumer.Close(CloseOptions.GroupMembershipOperation(GroupMembershipOperation.LEAVE_GROUP));
                 return new AlterConfigOp(new ConfigEntry("a", "b"), OpType.SET).ToString();
             });
+        Check(
+            "common: SecurityProtocol names, built from its values",
+            "PLAINTEXT,SSL,SASL_PLAINTEXT,SASL_SSL",
+            () => string.Join(",", SecurityProtocolMethods.Names()));
     }
 
     private static async Task AsyncConsumers()
     {
         await CheckAsync("async consumer: Poll", "records=1, value=v", async () =>
         {
-            await using var consumer = new AsyncMockConsumer<string, string>(s_asyncDeserializer, s_asyncDeserializer);
+            await using var consumer = new AsyncMockConsumer<string, string>("latest");
             var partition = new TopicPartition("t", 0);
             await consumer.Assign(new[] { partition }).ConfigureAwait(false);
             await consumer.Seek(partition, 0).ConfigureAwait(false);
-            consumer.AddRecord("t", 0, 0, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v"));
+            consumer.AddRecord(new ConsumerRecord<string, string>("t", 0, 0, "k", "v"));
             ConsumerRecords<string, string> records =
                 await consumer.Poll(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             return $"records={records.Count()}, value={records.First().Value()}";

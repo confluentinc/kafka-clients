@@ -88,7 +88,9 @@ public sealed class JavaNameAnalyzerTests
                 + "ctor\torg.apache.kafka.common.Node\tNode(int id, String host)\n"
                 + "method\torg.apache.kafka.common.Node\tinstance\tid()\n"
                 + "method\torg.apache.kafka.common.Node\tinstance\thost()\n"
-                + "field\torg.apache.kafka.common.Node\tstatic\tNO_ID\n"));
+                + "method\torg.apache.kafka.common.Node\tinstance\tequals(Object obj)\n"
+                + "method\torg.apache.kafka.common.Node\tinstance\thashCode()\n"
+                + "field\torg.apache.kafka.common.Node\tstatic final\tNO_ID\n"));
 
     [Fact]
     public Task AJavaInterface_TranslatedAsAnInterface_IsNotReported() =>
@@ -127,6 +129,42 @@ public sealed class JavaNameAnalyzerTests
             Files(Header),
             Name(0, "kind T:Confluent.Kafka.Common.Header.Header: translates the Java interface "
                 + "org.apache.kafka.common.header.Header; declare it as the interface IHeader"));
+
+    [Fact]
+    public Task AJavaInterface_TranslatedAsAnInterfaceWithoutTheIPrefix_IsReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            namespace Confluent.Kafka.Common.Header
+            {
+                public interface {|#0:Header|}
+                {
+                    string Key();
+
+                    byte[] Value();
+                }
+            }
+            """,
+            Files(Header),
+            Name(0, "kind T:Confluent.Kafka.Common.Header.Header: translates the Java interface "
+                + "org.apache.kafka.common.header.Header; declare it as the interface IHeader"));
+
+    [Fact]
+    public Task AJavaInterface_TranslatedAsAGenericInterfaceWithoutTheIPrefix_IsReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            namespace Confluent.Kafka.Common
+            {
+                public interface {|#0:BaseFunction|}<in TA, out TB>
+                {
+                    TB Apply(TA a);
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.common.BaseFunction\tinterface\t-\n"
+                + "method\torg.apache.kafka.common.BaseFunction\tinstance\tapply(Object a)\n"),
+            Name(0, "kind T:Confluent.Kafka.Common.BaseFunction`2: translates the Java interface "
+                + "org.apache.kafka.common.BaseFunction; declare it as the interface IBaseFunction"));
 
     [Fact]
     public Task AJavaInterface_TranslatedAsADelegate_IsReported() =>
@@ -952,6 +990,40 @@ public sealed class JavaNameAnalyzerTests
             Name(0, "parameter M:Confluent.Kafka.Common.Config.ConfigException.#ctor(System.String,System.Object): names its "
                 + "parameters (key, value) where Java's ConfigException constructor names them (name, value)"));
 
+    [Fact]
+    public Task AnExceptionNamesACauseOfAThrowableSubclassInnerException() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System;
+
+            namespace Confluent.Kafka.Common.Errors
+            {
+                public class InterruptException : Exception
+                {
+                    public InterruptException(Exception innerException)
+                        : base(null, innerException)
+                    {
+                    }
+
+                    public InterruptException(string message, Exception innerException)
+                        : base(message, innerException)
+                    {
+                    }
+
+                    public InterruptException(string message)
+                        : base(message)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.common.errors.InterruptException\tclass\tRuntimeException\n"
+                + "ctor\torg.apache.kafka.common.errors.InterruptException\tInterruptException(InterruptedException cause)\n"
+                + "ctor\torg.apache.kafka.common.errors.InterruptException\t"
+                + "InterruptException(String message, InterruptedException cause)\n"
+                + "ctor\torg.apache.kafka.common.errors.InterruptException\tInterruptException(String message)\n"));
+
     private const string ScramMechanism =
         "type\torg.apache.kafka.clients.admin.ScramMechanism\tenum\t-\n"
         + "constant\torg.apache.kafka.clients.admin.ScramMechanism\tUNKNOWN\n"
@@ -1496,7 +1568,7 @@ public sealed class JavaNameAnalyzerTests
         "type\torg.apache.kafka.common.config.SslClientAuth\tenum\t-\n"
         + "constant\torg.apache.kafka.common.config.SslClientAuth\tNONE\n"
         + "constant\torg.apache.kafka.common.config.SslClientAuth\tREQUIRED\n"
-        + "field\torg.apache.kafka.common.config.SslClientAuth\tstatic\tVALUES\n";
+        + "field\torg.apache.kafka.common.config.SslClientAuth\tstatic final\tVALUES\n";
 
     [Fact]
     public Task AJavaEnumsField_IsAStaticReadonlyFieldOfItsMethodsClass() =>
@@ -1551,8 +1623,8 @@ public sealed class JavaNameAnalyzerTests
     private const string SecurityProtocol =
         "type\torg.apache.kafka.common.security.auth.SecurityProtocol\tenum\t-\n"
         + "constant\torg.apache.kafka.common.security.auth.SecurityProtocol\tPLAINTEXT\n"
-        + "field\torg.apache.kafka.common.security.auth.SecurityProtocol\tinstance\tid\n"
-        + "field\torg.apache.kafka.common.security.auth.SecurityProtocol\tstatic\tVALUES\n";
+        + "field\torg.apache.kafka.common.security.auth.SecurityProtocol\tinstance final\tid\n"
+        + "field\torg.apache.kafka.common.security.auth.SecurityProtocol\tstatic final\tVALUES\n";
 
     [Fact]
     public Task AJavaEnumsInstanceField_AsAStaticReadonlyFieldOfItsMethodsClass_IsReported() =>
@@ -1604,6 +1676,168 @@ public sealed class JavaNameAnalyzerTests
             Files(SslClientAuth),
             Name(0, "missing T:Confluent.Kafka.Common.Config.SslClientAuth org.apache.kafka.common.config.SslClientAuth#REQUIRED: has no "
                 + "counterpart of Java's org.apache.kafka.common.config.SslClientAuth#REQUIRED"));
+
+    private const string MockProducerWithFields =
+        "type\torg.apache.kafka.clients.producer.MockProducer\tclass\t-\n"
+        + "ctor\torg.apache.kafka.clients.producer.MockProducer\tMockProducer()\n"
+        + "field\torg.apache.kafka.clients.producer.MockProducer\tinstance\tsendException\n"
+        + "field\torg.apache.kafka.clients.producer.MockProducer\tinstance final\tid\n";
+
+    private const string NoSendExceptionSetter =
+        "missing T:Confluent.Kafka.Producer.MockProducer org.apache.kafka.clients.producer.MockProducer#sendException: has no "
+        + "setter SendException(sendException) for Java's public field org.apache.kafka.clients.producer.MockProducer#sendException";
+
+    [Fact]
+    public Task AJavaFieldThatIsNotFinal_AsASetterNamedAfterIt_IsNotReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System;
+
+            namespace Confluent.Kafka.Producer
+            {
+                public sealed class MockProducer
+                {
+                    public readonly int id = 0;
+
+                    public void SendException(Exception sendException)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(MockProducerWithFields));
+
+    [Fact]
+    public Task AJavaFieldThatIsNotFinal_WithoutASetter_IsReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            namespace Confluent.Kafka.Producer
+            {
+                public sealed class {|#0:MockProducer|}
+                {
+                    public readonly int id = 0;
+                }
+            }
+            """,
+            Files(MockProducerWithFields),
+            Name(0, NoSendExceptionSetter));
+
+    [Theory]
+    [InlineData("internal")]
+    [InlineData("private")]
+    public Task AJavaFieldThatIsNotFinal_WithASetterThatIsNotPublic_IsReported(string accessibility) =>
+        Verifier.VerifyWithFilesAsync(
+            $$"""
+            using System;
+
+            namespace Confluent.Kafka.Producer
+            {
+                public sealed class {|#0:MockProducer|}
+                {
+                    public readonly int id = 0;
+
+                    {{accessibility}} void SendException(Exception sendException)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(MockProducerWithFields),
+            Name(0, NoSendExceptionSetter));
+
+    [Fact]
+    public Task AJavaFieldThatIsNotFinal_AsASetPrefixedSetter_IsReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System;
+
+            namespace Confluent.Kafka.Producer
+            {
+                public sealed class {|#0:MockProducer|}
+                {
+                    public readonly int id = 0;
+
+                    public void {|#1:SetSendException|}(Exception sendException)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(MockProducerWithFields),
+            Name(0, NoSendExceptionSetter),
+            Name(1, "unmatched M:Confluent.Kafka.Producer.MockProducer.SetSendException(System.Exception): Java's "
+                + "MockProducer.sendException is a field: its setter is SendException(sendException), without Set"));
+
+    [Fact]
+    public Task AJavaFieldThatIsNotFinal_AndItsSetPrefixedSetter_ReportsOnlyTheSetPrefixedOne() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System;
+
+            namespace Confluent.Kafka.Producer
+            {
+                public sealed class MockProducer
+                {
+                    public readonly int id = 0;
+
+                    public void SendException(Exception sendException)
+                    {
+                    }
+
+                    public void {|#0:SetSendException|}(Exception sendException)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(MockProducerWithFields),
+            Name(0, "unmatched M:Confluent.Kafka.Producer.MockProducer.SetSendException(System.Exception): Java's "
+                + "MockProducer.sendException is a field: its setter is SendException(sendException), without Set"));
+
+    [Theory]
+    [InlineData("public void {|#1:SendException|}(Exception exception) { }")]
+    [InlineData("public void {|#1:SendException|}() { }")]
+    [InlineData("public void {|#1:SendException|}(Exception sendException, int extra) { }")]
+    [InlineData("public static void {|#1:SendException|}(Exception sendException) { }")]
+    public Task AJavaFieldThatIsNotFinal_AsASetterOfAnotherShape_IsReported(string setter) =>
+        Verifier.VerifyWithFilesAsync(
+            $$"""
+            using System;
+
+            namespace Confluent.Kafka.Producer
+            {
+                public sealed class {|#0:MockProducer|}
+                {
+                    public readonly int id = 0;
+
+                    {{setter}}
+                }
+            }
+            """,
+            Files(MockProducerWithFields),
+            Name(0, NoSendExceptionSetter),
+            Name(1, "unmatched M:Confluent.Kafka.Producer.MockProducer.SendException"
+                + (setter.Contains("()") ? "" : setter.Contains("extra") ? "(System.Exception,System.Int32)" : "(System.Exception)")
+                + ": Java's MockProducer.sendException is a field: its setter is SendException(sendException), "
+                + "with one parameter named after the field"));
+
+    [Fact]
+    public Task AJavaFieldThatIsFinal_IsReportedByItsSpelling_NotAsASetter() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            namespace Confluent.Kafka.Producer
+            {
+                public sealed class {|#0:MockProducer|}
+                {
+                    public void SendException(System.Exception sendException)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(MockProducerWithFields),
+            Name(0, "missing T:Confluent.Kafka.Producer.MockProducer org.apache.kafka.clients.producer.MockProducer#id: has no "
+                + "counterpart of Java's org.apache.kafka.clients.producer.MockProducer#id"));
 
     private const string GroupState =
         "type\torg.apache.kafka.common.GroupState\tenum\t-\n"
@@ -1814,7 +2048,7 @@ public sealed class JavaNameAnalyzerTests
                 + "method\torg.apache.kafka.clients.consumer.KafkaConsumer\tinstance\tsubscribe(Pattern pattern)\n"));
 
     [Fact]
-    public Task EqualityOperators_OnATypeThatOverridesEquals_AreDotNetsEquals() =>
+    public Task EqualityOperators_AreLeftToCKRDA0018_WhetherOrNotTheTypeOverridesEquals() =>
         Verifier.VerifyWithFilesAsync(
             """
             namespace Confluent.Kafka.Common
@@ -1835,12 +2069,263 @@ public sealed class JavaNameAnalyzerTests
 
                     public static bool operator !=(Uuid left, Uuid right) => !left.Equals(right);
                 }
+
+                public sealed class Node
+                {
+                    private Node()
+                    {
+                    }
+
+                    public static bool operator ==(Node left, Node right) => ReferenceEquals(left, right);
+
+                    public static bool operator !=(Node left, Node right) => !ReferenceEquals(left, right);
+                }
             }
             """,
             Files(
                 "type\torg.apache.kafka.common.Uuid\tclass\t-\n"
                 + "method\torg.apache.kafka.common.Uuid\tinstance\tequals(Object o)\n"
-                + "method\torg.apache.kafka.common.Uuid\tinstance\thashCode()\n"));
+                + "method\torg.apache.kafka.common.Uuid\tinstance\thashCode()\n"
+                + "type\torg.apache.kafka.common.Node\tclass\t-\n"));
+
+    [Fact]
+    public Task EqualsAndGetHashCode_WhereJavaDoesNotOverrideThem_AreReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            namespace Confluent.Kafka.Common
+            {
+                public abstract class KafkaFuture : System.IEquatable<KafkaFuture>
+                {
+                    protected KafkaFuture()
+                    {
+                    }
+
+                    public bool {|#0:Equals|}(KafkaFuture other) => ReferenceEquals(this, other);
+
+                    public override bool {|#1:Equals|}(object obj) => ReferenceEquals(this, obj);
+
+                    public override int {|#2:GetHashCode|}() => 0;
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.common.KafkaFuture\tabstract class\t-\n"
+                + "ctor\torg.apache.kafka.common.KafkaFuture\tKafkaFuture()\n"),
+            Name(0, "unmatched M:Confluent.Kafka.Common.KafkaFuture.Equals(Confluent.Kafka.Common.KafkaFuture): Java's "
+                + "KafkaFuture does not override equals(Object); remove this, so Equals compares references, as Java's does"),
+            Name(1, "unmatched M:Confluent.Kafka.Common.KafkaFuture.Equals(System.Object): Java's KafkaFuture does not "
+                + "override equals(Object); remove this, so Equals compares references, as Java's does"),
+            Name(2, "unmatched M:Confluent.Kafka.Common.KafkaFuture.GetHashCode: Java's KafkaFuture does not override "
+                + "hashCode(); remove this, so GetHashCode hashes the reference, as Java's does"));
+
+    [Fact]
+    public Task EqualsAndGetHashCode_WhereAJavaSupertypeOverridesThem_AreNotReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            namespace Confluent.Kafka.Admin
+            {
+                public abstract class UserScramCredentialAlteration
+                {
+                    protected UserScramCredentialAlteration()
+                    {
+                    }
+
+                    public override bool Equals(object obj) => false;
+
+                    public override int GetHashCode() => 0;
+                }
+
+                public sealed class UserScramCredentialDeletion : UserScramCredentialAlteration
+                {
+                    public override bool Equals(object obj) => false;
+
+                    public override int GetHashCode() => 0;
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.clients.admin.UserScramCredentialAlteration\tabstract class\t-\n"
+                + "ctor\torg.apache.kafka.clients.admin.UserScramCredentialAlteration\tUserScramCredentialAlteration()\n"
+                + "method\torg.apache.kafka.clients.admin.UserScramCredentialAlteration\tinstance\tequals(Object o)\n"
+                + "method\torg.apache.kafka.clients.admin.UserScramCredentialAlteration\tinstance\thashCode()\n"
+                + "type\torg.apache.kafka.clients.admin.UserScramCredentialDeletion\tclass\t"
+                + "org.apache.kafka.clients.admin.UserScramCredentialAlteration\n"
+                + "ctor\torg.apache.kafka.clients.admin.UserScramCredentialDeletion\tUserScramCredentialDeletion()\n"));
+
+    [Fact]
+    public Task ACollectionParameter_ThatTakesTheReadOnlyCounterpartOfItsJavaType_IsNotReported() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System;
+            using System.Collections.Generic;
+
+            namespace Confluent.Kafka.Common
+            {
+                public sealed class Widget
+                {
+                    private Widget()
+                    {
+                    }
+
+                    public void Take(IEnumerable<int> values)
+                    {
+                    }
+
+                    public void Count(IReadOnlyCollection<int>? values)
+                    {
+                    }
+
+                    public void Keep(IReadOnlyCollection<int> values)
+                    {
+                    }
+
+                    public void Order(IReadOnlyList<int> values)
+                    {
+                    }
+
+                    public void Index(IReadOnlyDictionary<int, int> values)
+                    {
+                    }
+
+                    public void Wrap(ReadOnlyMemory<byte> buffer)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.common.Widget\tclass\t-\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\ttake(Iterable values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\tcount(Collection values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\tkeep(Set values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\torder(List values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\tindex(Map values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\twrap(ByteBuffer buffer)\n"));
+
+    [Fact]
+    public Task ACollectionParameter_OfAnotherType_IsReported_WithTheCounterpartToTake() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System;
+            using System.Collections.Generic;
+
+            namespace Confluent.Kafka.Common
+            {
+                public sealed class Widget
+                {
+                    private Widget()
+                    {
+                    }
+
+                    public void {|#0:Take|}(IReadOnlyCollection<int> values)
+                    {
+                    }
+
+                    public void {|#1:Count|}(IEnumerable<int> values)
+                    {
+                    }
+
+                    public void {|#2:Keep|}(IEnumerable<int>? values)
+                    {
+                    }
+
+                    public void {|#3:Order|}(IReadOnlyCollection<int> values)
+                    {
+                    }
+
+                    public void {|#4:Index|}(IDictionary<int, int> values)
+                    {
+                    }
+
+                    public void Wrap(ReadOnlyMemory<byte> buffer)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.common.Widget\tclass\t-\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\ttake(Iterable values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\tcount(Collection values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\tkeep(Set values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\torder(List values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\tindex(Map values)\n"
+                + "method\torg.apache.kafka.common.Widget\tinstance\twrap(ByteBuffer buffer)\n"),
+            Name(0, "collection M:Confluent.Kafka.Common.Widget.Take(System.Collections.Generic.IReadOnlyCollection{System.Int32}) "
+                + "values: takes values as IReadOnlyCollection<int>, where Java's Widget.take takes an Iterable: take an "
+                + "IEnumerable<T>"),
+            Name(1, "collection M:Confluent.Kafka.Common.Widget.Count(System.Collections.Generic.IEnumerable{System.Int32}) "
+                + "values: takes values as IEnumerable<int>, where Java's Widget.count takes a Collection: take an "
+                + "IReadOnlyCollection<T>"),
+            Name(2, "collection M:Confluent.Kafka.Common.Widget.Keep(System.Collections.Generic.IEnumerable{System.Int32}) "
+                + "values: takes values as IEnumerable<int>?, where Java's Widget.keep takes a Set: take an "
+                + "IReadOnlyCollection<T>"),
+            Name(3, "collection M:Confluent.Kafka.Common.Widget.Order(System.Collections.Generic.IReadOnlyCollection{System.Int32}) "
+                + "values: takes values as IReadOnlyCollection<int>, where Java's Widget.order takes a List: take an "
+                + "IReadOnlyList<T>"),
+            Name(4, "collection M:Confluent.Kafka.Common.Widget.Index(System.Collections.Generic.IDictionary{System.Int32,System.Int32}) "
+                + "values: takes values as IDictionary<int, int>, where Java's Widget.index takes a Map: take an "
+                + "IReadOnlyDictionary<TKey, TValue>"));
+
+    [Fact]
+    public Task AConstructorsCollectionParameter_IsCheckedToo() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System.Collections.Generic;
+
+            namespace Confluent.Kafka.Common
+            {
+                public sealed class Widget
+                {
+                    public {|#0:Widget|}(IEnumerable<int> replicas)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.common.Widget\tclass\t-\n"
+                + "ctor\torg.apache.kafka.common.Widget\tWidget(List replicas)\n"),
+            Name(0, "collection M:Confluent.Kafka.Common.Widget.#ctor(System.Collections.Generic.IEnumerable{System.Int32}) "
+                + "replicas: takes replicas as IEnumerable<int>, where Java's Widget constructor takes a List: take an "
+                + "IReadOnlyList<T>"));
+
+    [Fact]
+    public Task AnInterfacesCollectionParameter_IsReported_OnTheInterfaceAndOnEachImplementation() =>
+        Verifier.VerifyWithFilesAsync(
+            """
+            using System.Collections.Generic;
+
+            namespace Confluent.Kafka.Admin
+            {
+                public interface IAdmin
+                {
+                    void {|#0:CreateTopics|}(IEnumerable<string> newTopics);
+                }
+
+                public sealed class KafkaAdminClient : IAdmin
+                {
+                    private KafkaAdminClient()
+                    {
+                    }
+
+                    public void {|#1:CreateTopics|}(IEnumerable<string> newTopics)
+                    {
+                    }
+                }
+            }
+            """,
+            Files(
+                "type\torg.apache.kafka.clients.admin.Admin\tinterface\t-\n"
+                + "method\torg.apache.kafka.clients.admin.Admin\tinstance\tcreateTopics(Collection newTopics)\n"
+                + "type\torg.apache.kafka.clients.admin.KafkaAdminClient\tclass\t-\n"
+                + "method\torg.apache.kafka.clients.admin.KafkaAdminClient\tinstance\tcreateTopics(Collection newTopics)\n"),
+            Name(0, "collection M:Confluent.Kafka.Admin.IAdmin.CreateTopics(System.Collections.Generic.IEnumerable{System.String}) "
+                + "newTopics: takes newTopics as IEnumerable<string>, where Java's Admin.createTopics takes a Collection: "
+                + "take an IReadOnlyCollection<T>"),
+            Name(1, "collection M:Confluent.Kafka.Admin.KafkaAdminClient.CreateTopics(System.Collections.Generic.IEnumerable{System.String}) "
+                + "newTopics: takes newTopics as IEnumerable<string>, where Java's KafkaAdminClient.createTopics takes a "
+                + "Collection: take an IReadOnlyCollection<T>"));
 
     [Fact]
     public Task APairedType_StandsForTheNestedJavaTypeItNames() =>
