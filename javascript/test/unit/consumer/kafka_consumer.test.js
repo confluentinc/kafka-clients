@@ -73,9 +73,6 @@
 //   testOffsetsForTimesAuthenticationFailure, testCommitSyncAuthenticationFailure,
 //   testCommittedAuthenticationFailure, testRebalanceException,
 //   testReturnRecordsDuringRebalance, testGetGroupMetadata,
-//   testCurrentLagPreventsMultipleInFlightRequests,
-//   testCurrentLagClearsFlagOnFatalPartitionError,
-//   testCurrentLagClearsFlagOnRetriablePartitionError,
 //   testEnforceRebalanceWithManualAssignment,
 //   testEnforceRebalanceTriggersRebalanceOnNextPoll, testEnforceRebalanceReason,
 //   testAssignorNameConflict, testSubscribeToRe2jPatternNotSupportedForClassicConsumer,
@@ -92,9 +89,14 @@
 //   testFetchResponseWithUnexpectedPartitionIsIgnored,
 //   testFetchStableOffsetThrowInCommitted, testFetchStableOffsetThrowInPoll,
 //   testFetchStableOffsetThrowInPosition, testPollAuthenticationFailure,
-//   testConstructorFailsOnNetworkClientConstructorFailure and testCurrentLag
+//   testConstructorFailsOnNetworkClientConstructorFailure, testCurrentLag
 //   (the core's translation is test_current_lag in
-//   rust/src/consumer/kafka_consumer.rs);
+//   rust/src/consumer/kafka_consumer.rs),
+//   testCurrentLagPreventsMultipleInFlightRequests,
+//   testCurrentLagClearsFlagOnFatalPartitionError and
+//   testCurrentLagClearsFlagOnRetriablePartitionError (Java runs these three
+//   for both group protocols, counting the requests its MockClient took and
+//   the calls its spied SubscriptionState got);
 // - metrics the client does not have: the KIP-1076 metric subscription, whose
 //   FFI entry points are missing
 //   (testSubscribingCustomMetricsDoesntAffectConsumerMetrics,
