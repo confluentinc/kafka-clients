@@ -19,6 +19,7 @@
 
 const assert = require('node:assert/strict');
 
+const { IllegalArgumentError } = require('@confluentinc/kafka-javascript');
 const { SubscriptionPattern } = require('@confluentinc/kafka-javascript/consumer');
 
 test('test_pattern_accessor', () => {
@@ -59,5 +60,23 @@ test('the bare form, a null pattern, toJSON()', () => {
   assert.throws(() => new SubscriptionPattern(/t.*/), {
     constructor: TypeError,
     message: "pattern must be a string: a SubscriptionPattern takes an RE2/J pattern as text, such as a RegExp's source",
+  });
+});
+
+test('a constructor call that fits no form throws, the form named', () => {
+  const form = 'SubscriptionPattern() takes one of (pattern); got';
+  // @ts-expect-error an unknown key
+  assert.throws(() => new SubscriptionPattern({ regex: 't.*' }), { constructor: IllegalArgumentError, message: `${form} (regex)` });
+  // @ts-expect-error no pattern
+  assert.throws(() => new SubscriptionPattern(), { constructor: IllegalArgumentError, message: `${form} ()` });
+  // @ts-expect-error a second argument
+  assert.throws(() => new SubscriptionPattern('a', 'b'), {
+    constructor: IllegalArgumentError,
+    message: `${form} 2 arguments, not one object of named parameters`,
+  });
+  // @ts-expect-error undefined for the pattern, where null is Java's null
+  assert.throws(() => new SubscriptionPattern({ pattern: undefined }), {
+    constructor: TypeError,
+    message: "pattern must not be undefined. Leave the key out, or pass null for Java's null",
   });
 });

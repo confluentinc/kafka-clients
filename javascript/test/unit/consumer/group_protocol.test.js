@@ -76,3 +76,24 @@ test('the enum basics', () => {
   // @ts-expect-error a wrong argument: name() only reads
   assert.throws(() => GroupProtocol.CLASSIC.name(1), { constructor: TypeError, message: 'name() only reads: it takes no argument' });
 });
+
+test('of() and valueOf(): a call that fits no form throws, the form named', () => {
+  for (const method of /** @type {const} */ (['of', 'valueOf'])) {
+    const fn = /** @type {Function} */ (GroupProtocol[method]);
+    const form = `${method}() takes one of (name); got`;
+    assert.throws(() => fn.call(GroupProtocol, 5), { constructor: IllegalArgumentError, message: `${form} a number` });
+    assert.throws(() => fn.call(GroupProtocol, { protocol: 'consumer' }), {
+      constructor: IllegalArgumentError,
+      message: `${form} (protocol)`,
+    });
+    assert.throws(() => fn.call(GroupProtocol), { constructor: IllegalArgumentError, message: `${form} ()` });
+    assert.throws(() => fn.call(GroupProtocol, 'consumer', 1), {
+      constructor: IllegalArgumentError,
+      message: `${form} 2 arguments, not one object of named parameters`,
+    });
+    assert.throws(() => fn.call(GroupProtocol, { name: undefined }), {
+      constructor: TypeError,
+      message: "name must not be undefined. Leave the key out, or pass null for Java's null",
+    });
+  }
+});

@@ -155,6 +155,32 @@ test('the bare forms, once per method', () => {
   });
 });
 
+test('the statics and the setters: a call that fits no form throws, the form named', () => {
+  const options = new CloseOptions();
+  /** @type {Array<[string, string, object]>} */
+  const single = [
+    ['timeout', 'timeout', CloseOptions],
+    ['groupMembershipOperation', 'operation', CloseOptions],
+    ['withTimeout', 'timeout', options],
+    ['withGroupMembershipOperation', 'operation', options],
+  ];
+  for (const [method, name, target] of single) {
+    const fn = /** @type {Function} */ (/** @type {Record<string, unknown>} */ (/** @type {unknown} */ (target))[method]);
+    const form = `${method}() takes one of (${name}); got`;
+    assert.throws(() => fn.call(target, 'x'), { constructor: IllegalArgumentError, message: `${form} a string` });
+    assert.throws(() => fn.call(target, { other: 1 }), { constructor: IllegalArgumentError, message: `${form} (other)` });
+    assert.throws(() => fn.call(target), { constructor: IllegalArgumentError, message: `${form} ()` });
+    assert.throws(() => fn.call(target, null, 1), {
+      constructor: IllegalArgumentError,
+      message: `${form} 2 arguments, not one object of named parameters`,
+    });
+    assert.throws(() => fn.call(target, { [name]: undefined }), {
+      constructor: TypeError,
+      message: `${name} must not be undefined. Leave the key out, or pass null for Java's null`,
+    });
+  }
+});
+
 test("GroupMembershipOperation is Java's nested enum", () => {
   assert.deepEqual(CloseOptions.GroupMembershipOperation.values(), [LEAVE_GROUP, REMAIN_IN_GROUP, DEFAULT]);
   assert.deepEqual(
@@ -173,5 +199,21 @@ test("GroupMembershipOperation is Java's nested enum", () => {
   });
   // @ts-expect-error a null the types forbid: java.lang.Enum.valueOf's requireNonNull throws
   assert.throws(() => CloseOptions.GroupMembershipOperation.valueOf(null), { constructor: TypeError, message: 'Name is null' });
+  // A call that fits no form, the form named.
+  const form = 'valueOf() takes one of (name); got';
+  // @ts-expect-error a bare number fits no form
+  assert.throws(() => CloseOptions.GroupMembershipOperation.valueOf(1), { constructor: IllegalArgumentError, message: `${form} a number` });
+  // @ts-expect-error an unknown key
+  assert.throws(() => CloseOptions.GroupMembershipOperation.valueOf({ id: 1 }), {
+    constructor: IllegalArgumentError,
+    message: `${form} (id)`,
+  });
+  // @ts-expect-error no name
+  assert.throws(() => CloseOptions.GroupMembershipOperation.valueOf(), { constructor: IllegalArgumentError, message: `${form} ()` });
+  // @ts-expect-error a second argument
+  assert.throws(() => CloseOptions.GroupMembershipOperation.valueOf('DEFAULT', 'x'), {
+    constructor: IllegalArgumentError,
+    message: `${form} 2 arguments, not one object of named parameters`,
+  });
   assert.ok(Object.isFrozen(DEFAULT));
 });
