@@ -23,7 +23,7 @@ import { JavaForms } from '../internal/args';
 import { construct, prepare, type Prepared } from '../internal/client_construction';
 import { checkConfigs } from '../internal/config';
 import { finalStatics } from '../internal/static_finals';
-import { endMark, inCallbackOf, newMark, outsideMarks, runMarked, type CallbackMark } from '../internal/callback_mark';
+import { IN_SEND_CALLBACK, outsideMarks, type CallbackMark } from '../internal/callback_mark';
 import { debug } from '../internal/debug';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
 import { liveMetrics } from '../internal/live_metrics';
@@ -114,12 +114,6 @@ const PARTITIONS_FOR_FORMS = new JavaForms('partitionsFor', [['topic']], {
   bareTypes: { topic: (value) => value === null || typeof value === 'string' },
 });
 
-/** Java's message for a flush() made from one of the producer's callbacks (KafkaProducer#flush). */
-const FLUSH_IN_CALLBACK = 'KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.';
-
-/** Java's close() timeout, Long.MAX_VALUE milliseconds, as its warning prints it. */
-const UNTIMED_CLOSE_MS = 9223372036854775807n;
-
 /** send()'s mark of a value its serializer has not run on yet. */
 const NOT_SERIALIZED: unique symbol = Symbol('not serialized');
 
@@ -140,6 +134,42 @@ const FAST_PATH_YIELD_EVERY = 1000;
 // callbacks run and their state is released in batches of at most this many
 // records (Python's AsyncProducer._PUMP_EVERY).
 const PUMP_EVERY = 64;
+
+// Java's KafkaProducer.flush() from a delivery callback, which would wait for
+// that callback's own report.
+const FLUSH_IN_CALLBACK = 'KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.';
+
+// Java's untimed close() is close(Duration.ofMillis(Long.MAX_VALUE)), the
+// timeout its warning names.
+const UNTIMED_CLOSE_MS = '9223372036854775807';
+
+/**
+ * Java's warning when a delivery callback closes its producer with a timeout
+ * that isn't zero (`KafkaProducer#close(Duration)`).
+ *
+ * @param timeoutMs - the timeout given, in milliseconds
+ * @returns the warning's text
+ */
+function closeInCallbackWarning(timeoutMs: string): string {
+  return (
+    `Overriding close timeout ${timeoutMs} ms to 0 ms in order to prevent useless blocking due to self-join. ` +
+    'This means you have incorrectly invoked close with a non-zero timeout from the producer call-back.'
+  );
+}
+
+/**
+ * Whether the current code runs in a send callback, not yet reported, of the
+ * producer whose mark name is `name`.
+ *
+ * @param name - the producer's mark name
+ * @returns whether it does
+ */
+function inSendCallback(name: object): boolean {
+  for (let mark = IN_SEND_CALLBACK.getStore(); mark !== undefined; mark = mark.outer) {
+    if (mark.name === name && !mark.reported) return true;
+  }
+  return false;
+}
 
 /**
  * The callback `send` was given, or null; throws a TypeError for a non-function.
@@ -185,7 +215,7 @@ function completeRecord(
  * @param future - the record's future
  * @param metadata - the record's metadata
  * @param error - the delivery's error, or null
- * @param mark - the callback's mark, ended once the result settled, before the delivery is recorded
+ * @param mark - the callback's mark, which ends once it settled
  * @returns a Promise of the text of the rejection, or of undefined
  */
 function completeWhenSettled(
@@ -197,11 +227,11 @@ function completeWhenSettled(
 ): Promise<string | undefined> {
   return Promise.resolve(returned).then(
     () => {
-      endMark(mark);
+      mark.reported = true;
       return completeRecord(future, metadata, error, undefined);
     },
     (reason: unknown) => {
-      endMark(mark);
+      mark.reported = true;
       return completeRecord(future, metadata, error, thrownMessage(reason));
     },
   );
@@ -316,6 +346,8 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
   }
 
   #handle: ProducerHandle;
+  // The name the send callbacks' marks give this producer.
+  readonly #markName = {};
   // The serializers given, or null: the record's bytes cross as they are.
   // (Typed over unknown: send() reads the record as ProducerRecord<unknown, unknown>.)
   readonly #keySerializer: Serializer<unknown> | null;
@@ -331,9 +363,6 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
   // Settlements waiting for the event-loop turn, or null when none is scheduled:
   // each a settle function, then the value it settles with.
   #deferred: unknown[] | null = null;
-
-  /** The token the marks of this producer's callbacks name: never the producer itself. */
-  readonly #markToken: object = Object.freeze({});
 
   /**
    * A producer is instantiated by providing a set of key-value pairs as
@@ -702,14 +731,7 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     // the thenable did, and the core's report waits for that
     // (native/producer.c, send_defer). A callback returning nothing allocates
     // no Promise. The addon calls this in the callback's turn: one callback at
-    // a time, in completion order (native/producer.c, send_on_completion), in
-    // the drain or, for a callback that waited for its turn, from
-    // send_run_queued. Either way the callback runs under its mark
-    // (src/internal/callback_mark.ts), which names this producer by its token
-    // and ends once the callback has reported: when it returns or throws, or
-    // when its Promise settles (completeWhenSettled). So flush() and close()
-    // see it before and after the callback's first await (JS conventions,
-    // Threads and callbacks).
+    // a time, in completion order (native/producer.c, send_on_completion).
     // Metadata the addon could not build is null, its error the failure: the
     // callback gets Java's metadata of a failed record, with the partition
     // the core gave the record (`assigned`) when the addon could read it.
@@ -725,9 +747,12 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       let failure: string | undefined;
       let returned: unknown;
       if (userCallback !== null) {
-        const mark = newMark(this.#markToken);
+        // The callback runs under its producer's mark, added to the marks it
+        // was delivered under, until it has reported: flush() and close()
+        // answer from it as Java's do on the I/O thread, after an await too.
+        const mark: CallbackMark = { name: this.#markName, outer: IN_SEND_CALLBACK.getStore(), reported: false };
         try {
-          returned = runMarked(mark, userCallback, { metadata, exception: error });
+          returned = IN_SEND_CALLBACK.run(mark, userCallback, { metadata, exception: error });
           // Java's void: reported at once, with no Promise (the common case).
           // Any other result is Promise.resolve(result), reported once it
           // settled (javascript/CLAUDE.md, JavaScript Binding Conventions, Threads
@@ -736,7 +761,7 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
         } catch (thrown) {
           failure = thrownMessage(thrown);
         }
-        endMark(mark);
+        mark.reported = true;
       }
       return completeRecord(future, metadata, error, failure);
     };
@@ -783,16 +808,12 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       // Java's flush() takes nothing: an argument (1.x's flush(timeout,
       // callback)) is refused, never dropped, and so is flush(undefined).
       FLUSH_FORMS.match(options, arguments.length);
-      // The mark of a send callback, one of the binding's listed checks (JS
-      // conventions, Threads and callbacks): inside one of this
-      // producer's own callbacks, before or after an await, flush() would
-      // wait for that callback, so it rejects as Java's flush() does on its
-      // I/O thread.
-      if (inCallbackOf(this.#markToken)) throw new KafkaError({ message: FLUSH_IN_CALLBACK });
     } catch (error) {
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the check threw: an Error of the client's (typed unknown by catch)
       return Promise.reject(error);
     }
+    // In its own send callback it would wait for that callback's report.
+    if (inSendCallback(this.#markName)) return Promise.reject(new KafkaError({ message: FLUSH_IN_CALLBACK }));
     return new Promise<void>((resolve, reject) => {
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with the error the core reported, a client Error src/internal/errors.ts built (typed unknown at the native boundary)
       native.producerFlush(this.#handle, (error) => (error !== null ? reject(error) : resolve()));
@@ -856,21 +877,20 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the checks threw: an Error of the client's or JavaScript's (typed unknown by catch)
       return Promise.reject(error);
     }
-    // The mark of a send callback (JS conventions, Threads and callbacks):
-    // inside one of this producer's own callbacks the core's close would wait
-    // for that callback's report, so it closes with a zero timeout and
-    // resolves at once. A negative timeout goes on to the FFI, which
-    // rejects it first, as Java checks it first.
-    if ((timeoutMs === null || timeoutMs >= 0) && inCallbackOf(this.#markToken)) return this.#closeInCallback(timeoutMs);
     debug('KafkaProducer closing, timeout %s', form === 0 ? 'none' : String(timeoutMs));
+    // In its own send callback the core's close would wait for that
+    // callback's report: as Java's returns there without joining its I/O
+    // thread, it starts a close with a zero timeout and resolves at once. A
+    // negative timeout still goes to the FFI, which rejects it.
+    if ((timeoutMs === null || timeoutMs >= 0) && inSendCallback(this.#markName)) {
+      if (timeoutMs === null || timeoutMs > 0) warn(closeInCallbackWarning(timeoutMs === null ? UNTIMED_CLOSE_MS : String(timeoutMs)));
+      this.#closeNative(0, (error) => {
+        if (error !== null) warn(error);
+      });
+      return Promise.resolve();
+    }
     return new Promise<void>((resolve, reject) => {
-      native.producerClose(this.#handle, timeoutMs, (error, closedNow) => {
-        // This close closed the producer: the core reported it closed.
-        if (closedNow) {
-          // Java's close closes the serializers last, before it returns.
-          this.#closeSerializers();
-          debug('KafkaProducer closed');
-        }
+      this.#closeNative(timeoutMs, (error) => {
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with the error the core reported, a client Error src/internal/errors.ts built (typed unknown at the native boundary)
         if (error !== null) reject(error);
         else resolve();
@@ -878,36 +898,17 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     });
   }
 
-  // Java's close(Duration) on its I/O thread (KafkaProducer#close): the
-  // warning for a timeout above zero, Java's close() naming Long.MAX_VALUE,
-  // then a close with a zero timeout, which does not join. The Promise
-  // resolves at once, before the core's answer: after the callback's first
-  // await, or in a callback that waited for its turn, that answer waits for
-  // the callback's report, while in the drain's synchronous part the core
-  // sees the callback and answers once the close ends. The answer closes the
-  // serializers, and an error in it has nowhere else to go.
-  #closeInCallback(timeoutMs: number | bigint | null): Promise<void> {
-    try {
-      const shown = timeoutMs ?? UNTIMED_CLOSE_MS;
-      if (shown > 0) {
-        process.emitWarning(
-          `Overriding close timeout ${String(shown)} ms to 0 ms in order to prevent useless blocking due to self-join. ` +
-            'This means you have incorrectly invoked close with a non-zero timeout from the producer call-back.',
-        );
+  // The core's close with `timeoutMs`, then `done` with its error: the close
+  // that closed the producer closes the serializers first, last of all as
+  // Java's close does.
+  #closeNative(timeoutMs: number | bigint | null, done: (error: unknown) => void): void {
+    native.producerClose(this.#handle, timeoutMs, (error, closedNow) => {
+      if (closedNow) {
+        this.#closeSerializers();
+        debug('KafkaProducer closed');
       }
-      debug('KafkaProducer closing from its callback, timeout 0');
-      native.producerClose(this.#handle, 0, (error, closedNow) => {
-        if (closedNow) {
-          this.#closeSerializers();
-          debug('KafkaProducer closed');
-        }
-        if (error !== null) warn(error);
-      });
-    } catch (error) {
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the addon threw (typed unknown by catch)
-      return Promise.reject(error);
-    }
-    return Promise.resolve();
+      done(error);
+    });
   }
 
   [Symbol.asyncDispose](): Promise<void> {

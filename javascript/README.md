@@ -341,6 +341,31 @@ never settles has no time limit, as in Java: it holds its record's future,
 the callbacks of the records after it, `flush()` and `close()`,
 `close({ timeout })` included.
 
+A send callback, and a `whenComplete` action or `thenApply` function on a
+future, mostly runs later, from the code that completes the record or the
+future: from the event loop or inside a later `send()`. It then has that
+code's async context, not the caller's, so an `AsyncLocalStorage` store, such
+as the request id a logger reads, is not that of the `send()` that made the
+record. Code the call itself runs keeps the caller's store, such as a function
+registered on a future that is already done, or a `MockProducer` callback
+that `send()` with `autoComplete` or `completeNext()` runs. Code after
+`await future.get()` keeps its store, as `await` does. Bind with `AsyncResource.bind` the work that needs
+the caller's context, at `send()`, and call it from the callback:
+
+<!-- snippet: fragment -->
+```js
+const { AsyncResource } = require('node:async_hooks');
+// Bound here, in the request's context; called from the callback.
+const logDelivery = AsyncResource.bind((exception) => console.log(exception ?? 'delivered'));
+await producer.send({ record, callback: ({ exception }) => logDelivery(exception) });
+```
+
+Don't bind the callback as a whole: it would then run outside the producer's
+own context, so only a callback the core runs in its drain has, before its
+first `await`, its `flush()` refused and its `close()` made
+`close({ timeout: 0 })`; after that `await`, `flush()` and `close()` there
+wait for the callback itself.
+
 ### Parameters by name
 
 Every method and constructor takes its parameters as one object, named as
@@ -623,7 +648,8 @@ the client returns a `TopicPartitionSet` (both *js-only*): JavaScript's `Map`
 and `Set` compare object keys by identity, so these key each entry by
 `'<topic>:<partition>'` and keep the original `TopicPartition`s, which
 `keys()`, `entries()` and iteration return. `get()` returns `null` for a
-missing key, `size()` is a method, `toString()` is Java's text
+missing key, `size` is a property, as on `Map` (`map.size > 0`; `map.size()`
+throws `TypeError: map.size is not a function`), `toString()` is Java's text
 (`{orders-0=5}`), and `JSON.stringify` writes a map's entries by the string
 key (`{"orders:0":"5"}`, a bigint as a decimal string) and a set as its array.
 Where Java takes a `Map<TopicPartition, V>`, pass a `TopicPartitionMap`:

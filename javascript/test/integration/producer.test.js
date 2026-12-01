@@ -907,9 +907,9 @@ async function assertSendOrder(futures) {
 (SKIP ? test.skip : test)(
   'a serde config function that reads the whole configuration leaves a working producer',
   async () => {
-    // It spreads the configuration, reading bootstrap.servers too: the producer
-    // keys reach the core, and only schema.registry.url, which the core doesn't
-    // know, is kept from it.
+    // It spreads the configuration, reading bootstrap.servers too: every key
+    // reaches the core, schema.registry.url included, which the core lists as
+    // unused and otherwise ignores.
     const topic = freshTopic('spread');
     let seen = /** @type {Record<string, unknown> | null} */ (null);
     const producer = new KafkaProducer({
@@ -1298,13 +1298,13 @@ async function warmedProducer(what) {
           ['topic', topic],
         ]),
       });
-      const before = metrics.size();
+      const before = metrics.size;
       assert.equal(metrics.has(key), false);
       assert.equal(metrics.get(key), null);
       await (await producer.send(new ProducerRecord({ topic, value: Buffer.from('v') }))).get();
       await producer.flush();
       assert.equal(metrics.has(key), true);
-      assert.ok(metrics.size() > before, `${metrics.size()} > ${before}`);
+      assert.ok(metrics.size > before, `${metrics.size} > ${before}`);
       const total = metrics.get(key);
       assert.ok(total);
       assert.equal(total.metricValue(), 1);

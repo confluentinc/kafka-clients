@@ -32,7 +32,7 @@ const tagged = (description = 'd') =>
     ]),
   });
 
-test("Java's getters are methods; tags() is the Map the constructor was given", () => {
+test("Java's getters are methods; tags() is a new Map on each call", () => {
   const name = tagged();
   assert.equal(name.name(), 'request-latency-avg');
   assert.equal(name.group(), 'consumer-fetch-manager-metrics');
@@ -45,7 +45,20 @@ test("Java's getters are methods; tags() is the Map the constructor was given", 
       ['a', 'b'],
     ],
   );
-  assert.equal(name.tags(), name.tags());
+  // Two calls, two maps, and a change to one doesn't reach the name.
+  const tags = name.tags();
+  assert.notEqual(name.tags(), tags);
+  tags.set('added', 'x');
+  tags.delete('a');
+  assert.deepEqual(
+    [...name.tags()],
+    [
+      ['client-id', 'consumer-1'],
+      ['a', 'b'],
+    ],
+  );
+  assert.equal(name.hashCode(), tagged().hashCode());
+  assert.equal(name.equals(tagged()), true);
   assert.equal(
     name.toString(),
     'MetricName [name=request-latency-avg, group=consumer-fetch-manager-metrics, description=d, tags={client-id=consumer-1, a=b}]',
@@ -73,11 +86,12 @@ test("equals and hashCode are Java's: group, name and tags, not the description"
   assert.equal(tagged().equals(null), false);
 });
 
-test('a Map of tags is kept as given, as Java keeps it; a plain object becomes a Map', () => {
+test('a Map of tags is kept as given, as Java keeps it; a plain object becomes a Map; tags() copies either', () => {
   const given = new Map([['client-id', 'c']]);
   const fromMap = new MetricName({ name: 'n', group: 'g', description: '', tags: given });
   const fromObject = new MetricName({ name: 'n', group: 'g', description: '', tags: { 'client-id': 'c' } });
-  assert.equal(fromMap.tags(), given);
+  assert.notEqual(fromMap.tags(), given);
+  assert.deepEqual([...fromMap.tags()], [...given]);
   assert.ok(fromObject.tags() instanceof Map);
   assert.deepEqual([...fromObject.tags()], [['client-id', 'c']]);
   assert.equal(fromMap.equals(fromObject), true);
@@ -122,7 +136,7 @@ test('a MetricNameMap is keyed by MetricName.equals, keeping the original keys',
     [first, 1],
     [new MetricName({ name: 'x', group: 'g', description: '', tags: new Map() }), 2],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(tagged('another description')), 1);
   assert.equal(map.has(tagged()), true);
   assert.equal(map.get(new MetricName({ name: 'y', group: 'g', description: '', tags: new Map() })), null);
@@ -149,7 +163,7 @@ test('a MetricNameMap is keyed by MetricName.equals, keeping the original keys',
     '["g","x",[]]': 2,
   });
   assert.deepEqual(new MetricNameMap().toJSON(), {});
-  assert.equal(new MetricNameMap().size(), 0);
+  assert.equal(new MetricNameMap().size, 0);
   // @ts-expect-error a bare string key: the form check throws IllegalArgumentError
   assert.throws(() => map.get('x'), { constructor: IllegalArgumentError, message: 'get() takes one of (key); got a string' });
   // @ts-expect-error a string key in the named form: the key check throws TypeError
@@ -207,7 +221,29 @@ test('a MetricNameMap tells a null tag from the string "null"', () => {
     [name(null), 'null value'],
     [name('null'), 'string value'],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(name(null)), 'null value');
   assert.equal(map.get(name('null')), 'string value');
+});
+
+// size is a property, as on JavaScript's Map, so `map.size > 0` reads the count.
+test("a MetricNameMap's size is a property", () => {
+  const empty = new MetricNameMap();
+  assert.equal(empty.size, 0);
+  assert.equal(empty.size > 0, false);
+  const map = new MetricNameMap([
+    [tagged(), 1],
+    [tagged('an equal name'), 2],
+    [new MetricName({ name: 'x', group: 'g', description: '', tags: {} }), 3],
+  ]);
+  assert.equal(map.size, 2);
+  assert.equal(map.size > 0, true);
+  assert.equal(typeof map.size, 'number');
+  // @ts-expect-error size is a property, not a method
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => {
+    // @ts-expect-error size is read-only
+    map.size = 5;
+  }, TypeError);
+  assert.equal(map.size, 2);
 });

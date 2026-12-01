@@ -480,6 +480,9 @@ async function produce(): Promise<void> {
   void new MetricName({ name: 'n', group: 'g', description: '', tags: new Map([['client-id', null]]) });
   void new MetricName({ name: 'n', group: 'g', description: '', tags: { 'client-id': null } });
   expectTypeOf(new MetricNameMap<number>()).toEqualTypeOf<MetricNameMap<number>>();
+  expectTypeOf(metrics.size).toEqualTypeOf<number>();
+  // @ts-expect-error size is a property, not a method
+  metrics.size();
   const maybeEntries: Array<[MetricName, number]> | undefined = undefined as Array<[MetricName, number]> | undefined;
   // @ts-expect-error undefined is no entries: leave the argument out
   void new MetricNameMap<number>(maybeEntries);
@@ -504,11 +507,20 @@ async function produce(): Promise<void> {
   }
   // @ts-expect-error a TopicPartitionMap is keyed by TopicPartition only
   offsets.set('t-0', 1n);
+  // size is a read-only property, as on Map and Set.
+  expectTypeOf(offsets.size).toEqualTypeOf<number>();
+  // @ts-expect-error size is a property, not a method
+  offsets.size();
+  // @ts-expect-error size is read-only
+  offsets.size = 1;
   const partitions = new TopicPartitionSet([new TopicPartition({ topic: 't', partition: 0 })]);
   expectTypeOf(partitions.has(new TopicPartition({ topic: 't', partition: 0 }))).toEqualTypeOf<boolean>();
   expectTypeOf([...partitions]).toEqualTypeOf<TopicPartition[]>();
   // @ts-expect-error a TopicPartitionSet holds TopicPartitions only
   partitions.add({ topic: 't', partition: 0 });
+  expectTypeOf(partitions.size).toEqualTypeOf<number>();
+  // @ts-expect-error size is a property, not a method
+  partitions.size();
   const closeArgs: CloseArgs = { timeout: 0 };
   await kafkaProducer.close(closeArgs);
   // @ts-expect-error undefined is no timeout: leave the argument out

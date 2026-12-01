@@ -161,9 +161,16 @@ test("a client's own serde keys never reach the core; the other client's, and ev
   const make = () => ({ serialize: () => null });
   // A producer's.
   assert.deepEqual(
-    configEntries({ 'key.serializer': make, 'value.serializer': 'org.example.Serializer', 'key.deserializer': 'org.example.D', a: 1 }),
+    configEntries({
+      'key.serializer': make,
+      'value.serializer': 'org.example.Serializer',
+      'key.deserializer': 'org.example.D',
+      'schema.registry.url': 'http://sr',
+      a: 1,
+    }),
     [
       ['key.deserializer', 'org.example.D'],
+      ['schema.registry.url', 'http://sr'],
       ['a', '1'],
     ],
   );

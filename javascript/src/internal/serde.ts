@@ -217,7 +217,9 @@ function hint(name: string | null): string {
  * `configure(configs, isKey)` (javascript/CLAUDE.md, JavaScript Binding
  * Conventions, Serialization). The configuration it gets is the client's,
  * with the `client.id` the parsed configuration generated, as Java configures
- * a serde with its `originals()` and that `client.id`.
+ * a serde with its `originals()` and that `client.id`. Every key it reads still
+ * reaches the core, which lists those it doesn't use, as a
+ * `schema.registry.url`.
  *
  * @param role - the client's role
  * @param configs - the client's configuration, as the function gets it

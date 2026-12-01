@@ -37,7 +37,7 @@ test('a TopicPartitionMap is keyed by TopicPartition.equals, keeping the origina
     [first, 1n],
     [tp('orders', 4), 2n],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(tp('orders', 3)), 1n);
   assert.equal(map.has(tp('orders', 4)), true);
   assert.equal(map.get(tp('orders', 5)), null);
@@ -67,14 +67,14 @@ test('set keeps the original key and its place; delete and clear remove entries'
   assert.equal(map.set(first, 'a'), map);
   map.set(tp('orders', 4), 'b');
   map.set(tp('orders', 3), 'c');
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal([...map.keys()][0], first);
   assert.deepEqual([...map.values()], ['c', 'b']);
   assert.equal(map.delete(tp('orders', 3)), true);
   assert.equal(map.delete({ key: tp('orders', 3) }), false);
-  assert.equal(map.size(), 1);
+  assert.equal(map.size, 1);
   map.clear();
-  assert.equal(map.size(), 0);
+  assert.equal(map.size, 0);
   // @ts-expect-error a plain object for a TopicPartition: the key check throws TypeError
   assert.throws(() => map.set({ topic: 'orders', partition: 3 }, 'x'), {
     constructor: TypeError,
@@ -89,7 +89,7 @@ test('a null topic and the topic "null" are different keys, as Java keeps them a
     [tp('a:1', 2), 'colon'],
     [tp('a', 1), 'plain'],
   ]);
-  assert.equal(map.size(), 4);
+  assert.equal(map.size, 4);
   assert.equal(map.get(tp(null, 1)), 'none');
   assert.equal(map.get(tp('null', 1)), 'text');
   assert.equal(map.get(tp('a:1', 2)), 'colon');
@@ -134,8 +134,8 @@ test("a TopicPartitionMap's arguments are checked", () => {
   assert.throws(() => map.get('x'), { constructor: IllegalArgumentError, message: 'get() takes one of (key); got a string' });
   // @ts-expect-error a string key in the named form: the key check throws TypeError
   assert.throws(() => map.has({ key: 'x' }), { constructor: TypeError, message: 'key must be a TopicPartition or null' });
-  // @ts-expect-error an argument to a reader: the read-only check throws TypeError
-  assert.throws(() => map.size(1), { constructor: TypeError, message: 'size() only reads: it takes no argument' });
+  // @ts-expect-error size is a property, not a method
+  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
   // @ts-expect-error undefined entries: the undefined check throws TypeError
   assert.throws(() => new TopicPartitionMap(undefined), {
     constructor: TypeError,
@@ -156,12 +156,12 @@ test("a TopicPartitionMap's arguments are checked", () => {
 test('a TopicPartitionSet compares its members by TopicPartition.equals, keeping the first', () => {
   const first = tp('orders', 3);
   const set = new TopicPartitionSet([first, tp('orders', 4), tp('orders', 3)]);
-  assert.equal(set.size(), 2);
+  assert.equal(set.size, 2);
   assert.equal(set.has(tp('orders', 3)), true);
   assert.equal(set.has({ value: tp('orders', 5) }), false);
   assert.equal([...set][0], first);
   assert.equal(set.add(tp('orders', 3)), set);
-  assert.equal(set.size(), 2);
+  assert.equal(set.size, 2);
   assert.equal([...set.values()][0], first);
   /** @type {Array<[string, boolean, boolean]>} */
   const seen = [];
@@ -173,7 +173,7 @@ test('a TopicPartitionSet compares its members by TopicPartition.equals, keeping
   assert.equal(set.delete(tp('orders', 3)), true);
   assert.equal(set.delete(tp('orders', 3)), false);
   set.clear();
-  assert.equal(set.size(), 0);
+  assert.equal(set.size, 0);
   assert.equal(set instanceof Set, false);
 });
 
@@ -190,8 +190,8 @@ test("a TopicPartitionSet's arguments are checked", () => {
   assert.throws(() => set.add('x'), { constructor: IllegalArgumentError, message: 'add() takes one of (value); got a string' });
   // @ts-expect-error a string member in the named form: the member check throws TypeError
   assert.throws(() => set.add({ value: 'x' }), { constructor: TypeError, message: 'value must be a TopicPartition or null' });
-  // @ts-expect-error an argument to a reader: the read-only check throws TypeError
-  assert.throws(() => set.size(1), { constructor: TypeError, message: 'size() only reads: it takes no argument' });
+  // @ts-expect-error size is a property, not a method
+  assert.throws(() => set.size(), { constructor: TypeError, message: 'set.size is not a function' });
   // @ts-expect-error a number member: the member check throws TypeError
   assert.throws(() => new TopicPartitionSet([1]), { constructor: TypeError, message: 'value must be a TopicPartition or null' });
   // @ts-expect-error a number for the values: the form check throws IllegalArgumentError
@@ -203,7 +203,7 @@ test("a null key or member is held, as Java's HashMap and HashSet hold one, and 
     [null, 1n],
     [tp('null', 0), 2n],
   ]);
-  assert.equal(map.size(), 2);
+  assert.equal(map.size, 2);
   assert.equal(map.get(null), 1n);
   assert.equal(map.has({ key: null }), true);
   assert.equal(map.get(tp('null', 0)), 2n);
@@ -215,11 +215,47 @@ test("a null key or member is held, as Java's HashMap and HashSet hold one, and 
   assert.equal(map.delete(null), true);
   assert.equal(map.has(null), false);
   const set = new TopicPartitionSet([null, tp('t', 0), null]);
-  assert.equal(set.size(), 2);
+  assert.equal(set.size, 2);
   assert.equal(set.has(null), true);
   assert.equal([...set][0], null);
   assert.equal(set.toString(), '[null, t-0]');
   assert.equal(JSON.stringify(set), '[null,{"topic":"t","partition":0}]');
-  assert.equal(set.add(null).size(), 2);
+  assert.equal(set.add(null).size, 2);
   assert.equal(set.delete(null), true);
+});
+
+// size is a property, as on JavaScript's Map and Set, so `map.size > 0` reads
+// the count.
+test("a TopicPartitionMap's and a TopicPartitionSet's size is a property that follows set, add, delete and clear", () => {
+  const map = new TopicPartitionMap();
+  assert.equal(map.size, 0);
+  assert.equal(map.size > 0, false);
+  map.set(tp('t', 0), 1).set(tp('t', 1), 2);
+  assert.equal(map.size, 2);
+  assert.equal(map.size > 0, true);
+  // An equal key replaces its entry.
+  map.set(tp('t', 0), 3);
+  assert.equal(map.size, 2);
+  assert.equal(map.delete(tp('t', 0)), true);
+  assert.equal(map.size, 1);
+  map.clear();
+  assert.equal(map.size, 0);
+  assert.equal(typeof map.size, 'number');
+  const set = new TopicPartitionSet();
+  assert.equal(set.size, 0);
+  assert.equal(set.size > 0, false);
+  set.add(tp('t', 0)).add(tp('t', 1)).add(tp('t', 0));
+  assert.equal(set.size, 2);
+  assert.equal(set.size > 0, true);
+  assert.equal(set.delete(tp('t', 1)), true);
+  assert.equal(set.size, 1);
+  set.clear();
+  assert.equal(set.size, 0);
+  assert.equal(typeof set.size, 'number');
+  // Read-only, as Map's: an assignment changes nothing, and throws in strict code.
+  assert.throws(() => {
+    // @ts-expect-error size is read-only
+    map.size = 5;
+  }, TypeError);
+  assert.equal(map.size, 0);
 });

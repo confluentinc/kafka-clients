@@ -31,7 +31,6 @@ const FORMS = new JavaForms('MetricNameMap', [[], ['entries']], {
 const isMetricName = (value: unknown): boolean => value instanceof MetricName;
 const GET_FORMS = new JavaForms('get', [['key']], { bareTypes: { key: isMetricName } });
 const HAS_FORMS = new JavaForms('has', [['key']], { bareTypes: { key: isMetricName } });
-const SIZE_FORMS = new JavaForms('size', [[]], { reader: true });
 
 /**
  * The key of `name`, which must be a MetricName.
@@ -124,13 +123,12 @@ export class MetricNameMap<V> implements Iterable<[MetricName, V]> {
   }
 
   /**
-   * The number of entries, Java's `Map.size()`.
+   * The number of entries, Java's `Map.size()`: a property, as on JavaScript's
+   * `Map`.
    *
    * @returns the number of entries
-   * @throws `TypeError` when it is given an argument
    */
-  size(): number {
-    SIZE_FORMS.match(undefined, arguments.length);
+  get size(): number {
     if (this.#source !== null) return this.#source.size();
     return this.#entries.size;
   }

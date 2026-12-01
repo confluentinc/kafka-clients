@@ -239,53 +239,30 @@ test('one completion site reached from two paths counts once: a Promise the call
   ]);
 });
 
-// The helper that runs a send callback under its mark (src/internal/callback_mark.ts).
-const MARK_TS =
-  'export function runMarked(mark: object, callback: (m: unknown, e: unknown) => unknown, m: unknown, e: unknown): unknown {\n' +
-  '  void mark;\n  return callback(m, e);\n}\n';
-/**
- * PRODUCER_TS with its callback run as `run`, importing the helper when `imported`.
- *
- * @param {string} run the statement that runs the callback
- * @param {boolean} [imported] whether producer.ts imports the helper
- */
-const runAs = (run, imported = true) =>
-  (imported ? "import { runMarked } from '../internal/callback_mark';\n" : '') + PRODUCER_TS.replace('      callback(m, e);\n', run);
-
-test("a callback run under its mark, through the helper's runMarked, is the run of the user callback", () => {
+test("a callback handed to an AsyncLocalStorage's run() is the user callback run", () => {
+  // As node:async_hooks declares it, for a fixture without Node's types.
+  const STORAGE =
+    '\nclass AsyncLocalStorage<T> {\n  run<R, A extends unknown[]>(store: T, fn: (...args: A) => R, ...args: A): R {\n    void store;\n    return fn(...args);\n  }\n}\n' +
+    'const MARK = new AsyncLocalStorage<object>();\n';
+  const ORIGINAL =
+    '    const onComplete = (m: unknown, e: unknown): void => {\n      callback(m, e);\n      future.internalSetDelivery(m);\n    };';
   let r = runN(RULE, {
-    'src/internal/callback_mark.ts': MARK_TS,
-    'src/producer/producer.ts': runAs('      runMarked({}, callback, m, e);\n'),
+    'src/producer/producer.ts':
+      PRODUCER_TS.replace(
+        ORIGINAL,
+        '    const onComplete = (m: unknown, e: unknown): void => {\n      MARK.run({}, callback, m, e);\n      future.internalSetDelivery(m);\n    };',
+      ) + STORAGE,
   });
   assert.equal(r.status, 0, r.text);
   assert.ok(r.out.includes('✅ check-completion-order: 2 item(s) checked'), r.text);
-  // A marked run of something that is no Callback runs no user callback.
   r = runN(RULE, {
-    'src/internal/callback_mark.ts': MARK_TS,
-    'src/producer/producer.ts': runAs('      runMarked({}, (x: unknown, y: unknown) => [x, y], m, e);\n'),
-  });
-  assert.deepEqual(findings(r), [
-    'src/producer/producer.ts:12: runs the user callback 0 time(s) and records the delivery 1 time(s), not once each',
-  ]);
-  // A function of the same name elsewhere is not the helper: the callee is
-  // resolved to its declaration, not matched by name.
-  r = runN(RULE, {
-    'src/internal/callback_mark.ts': MARK_TS,
     'src/producer/producer.ts':
-      runAs('      runMarked({}, callback, m, e);\n', false) +
-      'function runMarked(mark: object, callback: unknown, m: unknown, e: unknown): void {\n  void [mark, callback, m, e];\n}\n',
+      PRODUCER_TS.replace(
+        ORIGINAL,
+        '    const onComplete = (m: unknown, e: unknown): void => {\n      future.internalSetDelivery(m);\n      MARK.run({}, callback, m, e);\n    };',
+      ) + STORAGE,
   });
-  assert.deepEqual(findings(r), [
-    'src/producer/producer.ts:11: runs the user callback 0 time(s) and records the delivery 1 time(s), not once each',
-  ]);
-  // A marked run and a direct one are two runs.
-  r = runN(RULE, {
-    'src/internal/callback_mark.ts': MARK_TS,
-    'src/producer/producer.ts': runAs('      runMarked({}, callback, m, e);\n      callback(m, e);\n'),
-  });
-  assert.deepEqual(findings(r), [
-    'src/producer/producer.ts:12: runs the user callback 2 time(s) and records the delivery 1 time(s), not once each',
-  ]);
+  assert.deepEqual(findings(r), ['src/producer/producer.ts:11: records the delivery before running the user callback']);
 });
 
 test('an unlisted completion and an unused entry are findings', () => {

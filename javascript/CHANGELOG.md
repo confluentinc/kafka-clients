@@ -95,6 +95,16 @@ newer.
   of class <class> to class <serializer> specified in key.serializer", the
   `TypeError` its `cause`, the classes named as JavaScript names them; any
   other error rejects as it is.
+- Inside a `KafkaProducer`'s send callback, until the callback has
+  reported, after its `await`s too and in a callback that waited for its
+  turn, `flush()` of the same producer rejects with Java's `KafkaError`
+  "KafkaProducer.flush() invocation inside a callback is not permitted
+  because it may lead to deadlock.", and `close()`, or `close({ timeout })`
+  with a timeout that isn't negative, resolves at once and closes with a
+  zero timeout, after Java's warning for any timeout but zero, through
+  `process.emitWarning`, as
+  Java's `close()` returns from a callback. The callback runs under an
+  `AsyncLocalStorage` mark naming its producer.
 - `MockProducer`, Java's mock, over the Rust client's own mock through the
   C FFI, implementing `Producer`: the constructors `()` and `{ autoComplete,
   partitioner, keySerializer, valueSerializer }`, `send`, `flush`, `close`,
@@ -297,7 +307,7 @@ newer.
   (`common/metrics`): Java's unmodifiable live view, its keys and size read
   at each call and a kept metric's value at each `metricValue()`, after
   `close()` too. `MetricName` (`common`) has Java's methods, its `tags()` a
-  `Map` whose values may be `null`, as Java's, and Java's `equals`,
+  new `Map` on each call, whose values may be `null`, as Java's, and Java's `equals`,
   `hashCode` and `toString` (`tags={a=null}`); `KafkaMetric` has Java's public
   constructor, its value provider, configuration and time Java types this
   client does not translate (`MetricValueProvider`, `MetricConfig` and
@@ -313,8 +323,8 @@ newer.
   `Map<TopicPartition, V>` and the `Set<TopicPartition>` the client returns:
   each keys its entries by `'<topic>:<partition>'` and keeps the original
   `TopicPartition`s, which `keys()`, `entries()` and iteration return. Neither
-  extends `Map` or `Set`; `get()` returns `null` for a missing key, `size()`
-  is a method, `toString()` is Java's text and `toJSON()` writes a map by
+  extends `Map` or `Set`; `get()` returns `null` for a missing key, `size`
+  is a property, as on `Map`, and so is `MetricNameMap`'s, `toString()` is Java's text and `toJSON()` writes a map by
   the string key (a bigint as a decimal string) and a set as its array.
   Their constructors, `get`, `has`, `add` and `delete` take the value on its
   own or by name (`has({ key })`), as `MetricNameMap`'s do, and their types
@@ -504,8 +514,7 @@ newer.
   under `_GNU_SOURCE`, and compiles with `-std=c11`, which defines no feature
   macro, so it used to fail to compile there; it now defines `_GNU_SOURCE`.
 - A closed producer collected while a callback's Promise was still pending
-  (a `close()` made from the callback before its first `await` closes at
-  once) frees what the record held natively: its send context, its slot and
+  (a `close()` made from the callback closes at once) frees what the record held natively: its send context, its slot and
   its native future used to stay allocated for good.
 - Two copies of the package that load the one addon file (two versions in
   `node_modules` sharing one platform package) keep their own classes: each

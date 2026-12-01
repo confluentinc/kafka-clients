@@ -164,16 +164,18 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    * serializes. Why: the binding keeps no state, and the conversion runs in
    * JavaScript before the call reaches the core.)*
    *
-   * Inside one of a `KafkaProducer`'s own callbacks, before or after its
-   * first `await`, `flush()` of that producer rejects, as Java's throws, and
-   * `close()` does not wait: it warns and closes as `close({ timeout: 0 })`,
-   * as Java's does, failing the records still pending with "Producer is
-   * closed forcefully.". Awaiting the future of the callback's own record or
-   * of a record sent later still waits for the callback itself and can hang:
-   * it completes only once its callback ran. A callback Promise that never
+   * Inside a `KafkaProducer`'s callback, until it has reported, after its
+   * `await`s too, `flush()` of the same producer is refused, as Java's
+   * throws, and `close()` does not wait: it warns and closes as
+   * `close({ timeout: 0 })`, as Java's does, failing the records still
+   * pending with "Producer is closed forcefully.". Awaiting the future of the
+   * callback's own record or of a record sent later can hang there, as it
+   * completes only once its callback ran. A callback Promise that never
    * settles has no time limit: it holds its record's future, the callbacks of
    * the records after it, `flush()` and `close()`, `close({ timeout })`
-   * included.
+   * included. A callback that runs later has the async context of the code
+   * that runs it: bind with `AsyncResource.bind`, at `send()`, the work it
+   * calls that needs the caller's.
    */
   send(options: {
     /** The record to send. */
@@ -214,10 +216,9 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    * had resolved before `flush()` was called: their futures are all done when
    * it resolves.
    *
-   * Do not call it from a callback. On a `KafkaProducer`, from one of its
-   * own callbacks, before or after the callback's first `await`, it rejects,
-   * as Java's flush() throws there, until the callback has returned or its
-   * Promise has settled.
+   * Do not call it from a callback. From a `KafkaProducer`'s own callback,
+   * until the callback has reported, after its `await`s too, it rejects, as
+   * Java's flush() throws there.
    *
    * @returns resolving once the records sent before it completed
    * @throws `IllegalArgumentError` rejects with it when it is given an
@@ -225,9 +226,8 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    * @throws `TypeError` rejects with it when it is given `undefined`
    * @throws `InterruptError` rejects with it if the thread is interrupted while
    *   blocked
-   * @throws `KafkaError` rejects with it if the method is invoked inside one
-   *   of this `KafkaProducer`'s `send` callbacks, before or after the
-   *   callback's first `await`
+   * @throws `KafkaError` rejects with it if the method is invoked inside a
+   *   `send` callback
    *
    * @remarks A callback that returned a Promise counts as run once it
    * settled, so a callback's Promise must not wait for this flush. On a
@@ -312,7 +312,8 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    *
    * @remarks It waits for the records whose `send()` had resolved, and their
    * callbacks' Promises; it never throws. Close every producer: one keeps Node
-   * running until closed; from a callback, see `close({ timeout })`.
+   * running until closed. In a callback it resolves at once, after an
+   * `await` too.
    */
   close(): Promise<void>;
   /**
@@ -344,13 +345,10 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    *   indicate the client is no longer usable
    *
    * @remarks A callback Promise that never settles holds the close past its
-   * timeout. From one of a `KafkaProducer`'s own callbacks, before or after
-   * its first `await`, `close()` and a timeout that isn't negative close as
-   * `close({ timeout: 0 })`, after Java's warning through
-   * `process.emitWarning` for no timeout or a positive one, and resolve at
-   * once *(deviation: Java's closes the serializers before it returns. Why:
-   * it resolves before the core's answer, which after an `await` waits for
-   * the callback's report)*.
+   * timeout. Called from a `KafkaProducer`'s own callback, until the callback
+   * has reported, after its `await`s too, it resolves at once and closes as
+   * `close({ timeout: 0 })` a moment later, a positive timeout's warning
+   * going to `process.emitWarning`; a negative timeout still rejects.
    */
   close(options: CloseArgs): Promise<void>;
   /**
