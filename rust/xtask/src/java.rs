@@ -1338,8 +1338,6 @@ fn scan(src: &str) -> Vec<Scanned> {
     let mut is_final = false;
     // A `default` seen, waiting for the interface method it applies to.
     let mut is_default = false;
-    // A `final` seen, waiting for the declaration it applies to.
-    let mut is_final = false;
     // An `abstract` seen, waiting for the declaration it applies to.
     let mut is_abstract = false;
     // A `@FunctionalInterface` seen, waiting for the declaration it annotates.
@@ -1424,7 +1422,6 @@ fn scan(src: &str) -> Vec<Scanned> {
                     is_static = false;
                     is_final = false;
                     is_default = false;
-                    is_final = false;
                     is_abstract = false;
                     functional = false;
                     doc = None;
@@ -1441,7 +1438,6 @@ fn scan(src: &str) -> Vec<Scanned> {
                 is_static = false;
                 is_final = false;
                 is_default = false;
-                is_final = false;
                 is_abstract = false;
                 functional = false;
                 doc = None;
@@ -1452,7 +1448,6 @@ fn scan(src: &str) -> Vec<Scanned> {
                 is_static = false;
                 is_final = false;
                 is_default = false;
-                is_final = false;
                 is_abstract = false;
                 functional = false;
                 doc = None;
@@ -1491,7 +1486,6 @@ fn scan(src: &str) -> Vec<Scanned> {
             Tok::Ident(m) if member_level && m == "static" => is_static = true,
             Tok::Ident(m) if member_level && m == "final" => is_final = true,
             Tok::Ident(m) if member_level && m == "default" => is_default = true,
-            Tok::Ident(m) if member_level && m == "final" => is_final = true,
             Tok::Ident(m) if member_level && m == "abstract" => is_abstract = true,
             Tok::Ident(m) if member_level && matches!(m.as_str(), "public" | "protected" | "private") => {
                 visibility = Some(match m.as_str() {
