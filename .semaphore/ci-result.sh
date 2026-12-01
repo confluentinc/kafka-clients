@@ -22,8 +22,8 @@
 # such as the em dash identically; create-release-tag.yml applies the same mapping). Each Linux and
 # macOS block calls it from its own epilogue; job-start.sh records `running` when the job starts.
 #
-# A failed upload produces only a warning: the job then stays recorded as running (on a master or
-# release branch build job-start.sh guarantees that it was recorded), and create-release-tag.yml
+# A failed upload produces only a warning: the job then stays recorded as running (on a branch
+# build job-start.sh guarantees that it was recorded), and create-release-tag.yml
 # refuses to tag the commit.
 #
 # Usage: .semaphore/ci-result.sh passed|failed
