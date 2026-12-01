@@ -185,7 +185,7 @@ test('a failure at the first record of a batch returns none, and seeks every par
   );
   assert.ok(!(out instanceof Promise));
   assert.equal(out.records.isEmpty(), true);
-  assert.equal(out.records.nextOffsets().size(), 0);
+  assert.equal(out.records.nextOffsets().size, 0);
   assert.deepEqual(
     out.rewind.map((/** @type {[unknown, bigint]} */ [tp, offset]) => [String(tp), offset]),
     [

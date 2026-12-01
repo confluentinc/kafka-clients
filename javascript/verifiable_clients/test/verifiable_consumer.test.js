@@ -245,7 +245,7 @@ test('onRecordsReceived stops at the partition that finishes', async () => {
       ]),
     );
   });
-  assert.equal(offsets.size(), 1);
+  assert.equal(offsets.size, 1);
   assert.equal(consumer.consumedMessages, 1);
   assert.equal(consumer.isFinished(), true);
   assert.equal(lines.length, 1);
@@ -261,7 +261,7 @@ test('onRecordsReceived after the limit keeps nothing', async () => {
   const lines = await captured(() => {
     offsets = consumer.onRecordsReceived(records([[TP0, [1, 2]]]));
   });
-  assert.equal(offsets.size(), 0);
+  assert.equal(offsets.size, 0);
   assert.deepEqual(
     lines.map((line) => [line.count, line.partitions]),
     [[2, []]],

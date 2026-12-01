@@ -233,7 +233,7 @@ export class ConsumerRecords<K, V> implements Iterable<ConsumerRecord<K, V>> {
    */
   isEmpty(): boolean {
     IS_EMPTY_FORMS.match(undefined, arguments.length);
-    return this.#map().size() === 0;
+    return this.#map().size === 0;
   }
 
   /**

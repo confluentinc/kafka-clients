@@ -300,7 +300,7 @@ function batchProbe({ count, headers, refuse, body }) {
         await consumer.subscribe({ topics: [TOPIC], callback: {
           onPartitionsRevoked() {},
           onPartitionsAssigned({ partitions }) {
-            if (partitions.size() > 0) throw new Error('could not take ' + partitions.size() + ' partitions for ' + consumer.groupMetadata().groupId());
+            if (partitions.size > 0) throw new Error('could not take ' + partitions.size + ' partitions for ' + consumer.groupMetadata().groupId());
           },
         } });
         const deadline = Date.now() + 30000;

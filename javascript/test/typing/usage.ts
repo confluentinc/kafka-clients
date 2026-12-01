@@ -1132,8 +1132,8 @@ expectTypeOf(GroupProtocol.of({ name: 'consumer' })).toEqualTypeOf<GroupProtocol
 expectTypeOf(new SubscriptionPattern({ pattern: 't.*' }).pattern()).toEqualTypeOf<string>();
 expectTypeOf(new OffsetAndTimestamp({ offset: 1, timestamp: 2 }).leaderEpoch()).toEqualTypeOf<number | null>();
 const listener: ConsumerRebalanceListener = {
-  onPartitionsRevoked: async ({ partitions }) => void partitions.size(),
-  onPartitionsAssigned: ({ partitions }) => partitions.size(),
+  onPartitionsRevoked: async ({ partitions }) => void partitions.size,
+  onPartitionsAssigned: ({ partitions }) => partitions.size,
 };
 void listener;
 // @ts-expect-error onPartitionsAssigned is required, as Java's abstract method is
@@ -1256,7 +1256,7 @@ async function consumerUsage(): Promise<void> {
   await consumer.commitAsync(commitCallback);
   await consumer.commitAsync({ offsets, callback: commitCallback });
   // A callback may return a Promise, and its offsets may be null.
-  await consumer.commitAsync({ callback: async ({ offsets: done }) => void done?.size() });
+  await consumer.commitAsync({ callback: async ({ offsets: done }) => void done?.size });
   // Java's commitAsync() is commitAsync(null).
   await consumer.commitAsync({ callback: null });
   await consumer.commitAsync(null);

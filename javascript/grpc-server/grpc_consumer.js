@@ -190,7 +190,7 @@ class ConsumerService {
     return this.#with(request, async (consumer) => {
       const offsets = t.protoOffsetsToMap(request.offsets);
       const timeout = t.consumerTimeout(request);
-      if (offsets.size() > 0 || request.with_offsets) {
+      if (offsets.size > 0 || request.with_offsets) {
         await consumer.commitSync(timeout === undefined ? { offsets } : { offsets, timeout });
       } else if (timeout === undefined) {
         await consumer.commitSync();
@@ -207,7 +207,7 @@ class ConsumerService {
       const offsets = t.protoOffsetsToMap(request.offsets);
       // Resolves once the core has taken the commit; the callback runs inside
       // a later poll, commitSync or close, as in Java.
-      if (offsets.size() > 0 || request.with_offsets) {
+      if (offsets.size > 0 || request.with_offsets) {
         await consumer.commitAsync({ offsets, callback: callback ?? t.ignoreCommitCompletion });
       } else if (callback === null) {
         await consumer.commitAsync();

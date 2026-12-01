@@ -145,7 +145,7 @@ test('testSimpleMock', async () => {
   assert.equal(iter.next().value, rec2);
   assert.ok(iter.next().done);
   assert.equal(await consumer.position(TP0), 2n);
-  assert.equal(recs.nextOffsets().size(), 1);
+  assert.equal(recs.nextOffsets().size, 1);
   assert.ok(new OffsetAndMetadata({ offset: 2, leaderEpoch: null, metadata: '' }).equals(recs.nextOffsets().get(TP0)));
   await consumer.commitSync();
   assert.equal((await consumer.committed([TP0])).get(TP0)?.offset, 2n);
@@ -175,7 +175,7 @@ test('shouldNotClearRecordsForPausedPartitions', async () => {
   await consumer.resume(testPartitionList);
   const recordsSecondPoll = await consumer.poll(1);
   assert.equal(recordsSecondPoll.count(), 1);
-  assert.equal(recordsSecondPoll.nextOffsets().size(), 1);
+  assert.equal(recordsSecondPoll.nextOffsets().size, 1);
   assert.ok(new OffsetAndMetadata({ offset: 1, leaderEpoch: null, metadata: '' }).equals(recordsSecondPoll.nextOffsets().get(TP0)));
 });
 
@@ -251,7 +251,7 @@ test('testRebalanceListener', async () => {
     },
     /** @param {{ partitions: import('@confluentinc/kafka-javascript/common').TopicPartitionSet }} options */
     onPartitionsAssigned({ partitions }) {
-      if (partitions.size() === 0) {
+      if (partitions.size === 0) {
         return;
       }
       assigned = [...partitions];
@@ -850,7 +850,7 @@ test("a closed mock: closed() answers true, and its calls get the core's message
   assert.throws(() => consumer.addRecord(null), { constructor: TypeError, message: 'record must not be null' });
   // metrics() answers through the consumer's handle, which outlives the
   // close: an empty map, where Java's mock throws CLOSED.
-  assert.equal(consumer.metrics().size(), 0);
+  assert.equal(consumer.metrics().size, 0);
   // A second close is harmless.
   await consumer.close();
 });
@@ -1051,7 +1051,7 @@ test("a null partition or topic given to assign() or subscribe() goes to the FFI
     message: 'topics must not contain null',
   });
   // Nothing the test did not give was assigned or subscribed to.
-  assert.equal(consumer.assignment().size(), 0);
+  assert.equal(consumer.assignment().size, 0);
   assert.equal(consumer.subscription().size, 0);
 });
 
@@ -1178,7 +1178,7 @@ test("a listener's error comes back from rebalance() and losePartitions() as its
       callback: {
         onPartitionsRevoked() {},
         onPartitionsAssigned({ partitions }) {
-          if (partitions.size() > 0) throw value;
+          if (partitions.size > 0) throw value;
         },
         onPartitionsLost: () => Promise.reject(value),
       },
@@ -1204,7 +1204,7 @@ test("inside a mock's listener, the handle's commits, currentLag and sync reads 
     callback: {
       onPartitionsRevoked() {},
       async onPartitionsAssigned({ partitions }) {
-        if (partitions.size() === 0) return;
+        if (partitions.size === 0) return;
         /**
          * @param {string} name
          * @param {() => unknown} call
@@ -1262,7 +1262,7 @@ test("inside a mock's listener, its own calls: the setters with no error slot ar
     callback: {
       onPartitionsRevoked() {},
       async onPartitionsAssigned({ partitions }) {
-        if (partitions.size() === 0) return;
+        if (partitions.size === 0) return;
         /**
          * @param {string} name
          * @param {() => unknown} call
@@ -1292,7 +1292,7 @@ test("inside a mock's listener, its own calls: the setters with no error slot ar
         // The reads through the handle answer.
         await attempt('closed', () => consumer.closed());
         await attempt('lastPollTimeout', () => consumer.lastPollTimeout());
-        await attempt('metrics', () => typeof consumer.metrics().size());
+        await attempt('metrics', () => typeof consumer.metrics().size);
         await attempt('wakeup', () => consumer.wakeup());
       },
     },

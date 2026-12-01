@@ -530,7 +530,7 @@ test('a record that is no SoakRecord is a message error, not consumed and no gap
   );
   const pending = new TopicPartitionMap();
   soak.consumeRecord(record, new HighWaterMarks(), pending);
-  assert.deepEqual([soak.msgErrCnt, soak.msgCnt, pending.size()], [1, 0, 0]);
+  assert.deepEqual([soak.msgErrCnt, soak.msgCnt, pending.size], [1, 0, 0]);
 });
 
 test('errors are classified as the Python soak classifies them', () => {
@@ -616,7 +616,7 @@ test('a commit a wakeup ends is retried once', async () => {
   await soak.commit(pending);
   assert.equal(calls, 2);
   assert.deepEqual(soak.lastCommitted, { 'soak-t-0': 5 });
-  assert.equal(pending.size(), 0);
+  assert.equal(pending.size, 0);
   assert.equal(soak.consumerErrCnt, 0);
 });
 

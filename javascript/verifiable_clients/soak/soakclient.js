@@ -624,7 +624,7 @@ class SoakClient {
    * the soak's own shutdown sends one (python's _commit).
    */
   async commit(pending) {
-    if (pending.size() === 0) return;
+    if (pending.size === 0) return;
     const offsets = new TopicPartitionMap();
     for (const [tp, oam] of pending.entries()) offsets.set(tp, oam);
     try {

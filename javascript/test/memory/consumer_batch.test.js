@@ -43,7 +43,7 @@ test('consumers made, used and closed are destroyed once collected, leaving noth
           await c.assign({ partitions: [new TopicPartition({ topic: 't', partition: 0 })] });
           await c.pause({ partitions: c.assignment() });
           await (await c.poll({ timeout: 0 })).count();
-          c.metrics().size();
+          c.metrics().size;
           await c.close({ option: CloseOptions.timeout({ timeout: 0 }) });
         }
       })();

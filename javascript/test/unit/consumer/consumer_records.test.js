@@ -164,7 +164,7 @@ test('testRecordsByPartition', () => {
 
   const consumerRecords = buildTopicTestRecords(recordSize, partitionSize, emptyPartitionIndex, topics);
 
-  assert.equal(consumerRecords.nextOffsets().size(), partitionSize * topics.length);
+  assert.equal(consumerRecords.nextOffsets().size, partitionSize * topics.length);
   for (const topic of topics) {
     for (let partition = 0; partition < partitionSize; partition++) {
       const topicPartition = new TopicPartition({ topic, partition });
@@ -204,7 +204,7 @@ test('testRecordsByTopic', () => {
 
   const consumerRecords = buildTopicTestRecords(recordSize, partitionSize, emptyPartitionIndex, topics);
 
-  assert.equal(consumerRecords.nextOffsets().size(), partitionSize * topics.length);
+  assert.equal(consumerRecords.nextOffsets().size, partitionSize * topics.length);
 
   for (const topic of topics) {
     const records = consumerRecords.records({ topic });
@@ -256,7 +256,7 @@ test('testRecordsAreImmutable, as copies: changing what the methods return leave
   /** @type {ConsumerRecords<number, string>} */
   const emptyRecords = ConsumerRecords.empty();
 
-  assert.equal(records.nextOffsets().size(), partitionSize);
+  assert.equal(records.nextOffsets().size, partitionSize);
   for (const [subject, count] of /** @type {Array<[ConsumerRecords<number, string>, number]>} */ ([
     [records, recordSize * (partitionSize - 1)],
     [emptyRecords, 0],
@@ -270,7 +270,7 @@ test('testRecordsAreImmutable, as copies: changing what the methods return leave
     assert.equal(subject.records({ topic }).length, count);
     assert.equal(subject.partitions().has(new TopicPartition({ topic, partition: 99 })), false);
   }
-  assert.equal(records.nextOffsets().size(), partitionSize);
+  assert.equal(records.nextOffsets().size, partitionSize);
   assert.notEqual(records.records({ partition: topicPartition }), records.records({ partition: topicPartition }));
   assert.ok(Object.isFrozen(ConsumerRecords.EMPTY));
 });
@@ -282,7 +282,7 @@ test('testNextOffsetsDoesNotLogErrorWhenConstructedWithNextOffsets', () => {
 
   const logged = warnings(() => {
     const consumerRecords = new ConsumerRecords({ records, nextOffsets });
-    assert.equal(consumerRecords.nextOffsets().size(), 1);
+    assert.equal(consumerRecords.nextOffsets().size, 1);
     const offset = consumerRecords.nextOffsets().get(tp);
     assert.ok(offset !== null && offset.equals(new OffsetAndMetadata(1n)));
   });
@@ -290,7 +290,7 @@ test('testNextOffsetsDoesNotLogErrorWhenConstructedWithNextOffsets', () => {
 });
 
 test('testNextOffsetsDoesNotLogErrorForEmptyRecords', () => {
-  const logged = warnings(() => assert.equal(ConsumerRecords.empty().nextOffsets().size(), 0));
+  const logged = warnings(() => assert.equal(ConsumerRecords.empty().nextOffsets().size, 0));
   assert.equal(logged, 0);
 });
 
@@ -316,7 +316,7 @@ test("the deprecated { records } form is refused; nextOffsets is copied as Java'
   const nextOffsets = new TopicPartitionMap([[tp, new OffsetAndMetadata(5n)]]);
   const copied = new ConsumerRecords({ records, nextOffsets });
   nextOffsets.clear();
-  assert.equal(copied.nextOffsets().size(), 1);
+  assert.equal(copied.nextOffsets().size, 1);
 });
 
 test('null records are kept, and a method that reads them throws', () => {
@@ -333,7 +333,7 @@ test('null records are kept, and a method that reads them throws', () => {
   ]) {
     assert.throws(read, { constructor: TypeError, message: 'records must not be null' });
   }
-  assert.equal(records.nextOffsets().size(), 0);
+  assert.equal(records.nextOffsets().size, 0);
 });
 
 test('records takes its value bare, told apart by type; a partition with no list gives []', () => {

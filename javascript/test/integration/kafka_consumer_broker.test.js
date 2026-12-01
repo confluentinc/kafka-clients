@@ -298,7 +298,7 @@ it(
     try {
       await consumer.assign({ partitions: [tp0, tp1] });
       const committed = await consumer.committed({ partitions: new TopicPartitionSet([tp0, tp1]) });
-      assert.equal(committed.size(), 2);
+      assert.equal(committed.size, 2);
       assert.equal(committed.get(tp0)?.offset, 1n);
       assert.equal(committed.get(tp1), null);
     } finally {
@@ -403,7 +403,7 @@ it(
       await consumer.assign({ partitions: [tp] });
       await consumer.seek({ partition: tp, offset: 1 });
       const ends = await consumer.endOffsets({ partitions: [tp] });
-      assert.equal(ends.size(), 1);
+      assert.equal(ends.size, 1);
       assert.equal(ends.get(tp), 3n);
       assert.equal(await consumer.currentLag({ topicPartition: tp }), 2n);
     } finally {
@@ -447,7 +447,7 @@ it(
     try {
       await consumer.subscribe({ topics: [topic] });
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      assert.equal(consumer.assignment().size(), 0);
+      assert.equal(consumer.assignment().size, 0);
       const deadline = Date.now() + DEADLINE_MS;
       while (!consumer.assignment().has(tp)) {
         assert.ok(Date.now() < deadline, 'the member did not join');

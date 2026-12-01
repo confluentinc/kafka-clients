@@ -335,11 +335,11 @@ test('testSubscription', async () => {
   const consumer = newConsumer();
   await consumer.subscribe({ topics: [TOPIC] });
   assert.deepEqual(consumer.subscription(), new Set([TOPIC]));
-  assert.equal(consumer.assignment().size(), 0);
+  assert.equal(consumer.assignment().size, 0);
 
   await consumer.subscribe({ topics: [] });
   assert.equal(consumer.subscription().size, 0);
-  assert.equal(consumer.assignment().size(), 0);
+  assert.equal(consumer.assignment().size, 0);
 
   await consumer.assign({ partitions: [TP0] });
   assert.equal(consumer.subscription().size, 0);
@@ -347,7 +347,7 @@ test('testSubscription', async () => {
 
   await consumer.unsubscribe();
   assert.equal(consumer.subscription().size, 0);
-  assert.equal(consumer.assignment().size(), 0);
+  assert.equal(consumer.assignment().size, 0);
 });
 
 test('testSubscriptionOnNullTopicCollection', async () => {
@@ -393,7 +393,7 @@ test('testAssignOnEmptyTopicPartition', async () => {
   const consumer = newConsumer(null);
   await consumer.assign({ partitions: [] });
   assert.equal(consumer.subscription().size, 0);
-  assert.equal(consumer.assignment().size(), 0);
+  assert.equal(consumer.assignment().size, 0);
 });
 
 test('testAssignOnNullTopicInPartition', async () => {
@@ -420,16 +420,16 @@ test('testPause', async () => {
   const consumer = newConsumer();
   await consumer.assign({ partitions: [TP0] });
   assert.deepEqual(names(consumer.assignment()), ['test-0']);
-  assert.equal(consumer.paused().size(), 0);
+  assert.equal(consumer.paused().size, 0);
 
   await consumer.pause({ partitions: [TP0] });
   assert.deepEqual(names(consumer.paused()), ['test-0']);
 
   await consumer.resume({ partitions: [TP0] });
-  assert.equal(consumer.paused().size(), 0);
+  assert.equal(consumer.paused().size, 0);
 
   await consumer.unsubscribe();
-  assert.equal(consumer.paused().size(), 0);
+  assert.equal(consumer.paused().size, 0);
 });
 
 test('testPauseFlagPreservedForRetainedPartitionOnManualAssignmentChange', async () => {
@@ -1149,7 +1149,7 @@ test('assign, pause and resume: their forms and errors, the FFI refusing a null'
   await consumer.pause([TP0]);
   assert.deepEqual(names(consumer.paused()), ['test-0']);
   await consumer.resume(new Set([TP0]));
-  assert.equal(consumer.paused().size(), 0);
+  assert.equal(consumer.paused().size, 0);
   for (const method of /** @type {const} */ (['assign', 'pause', 'resume'])) {
     // @ts-expect-error no argument
     await assert.rejects(consumer[method](), {
@@ -1614,10 +1614,10 @@ test('committed: its forms, the group.id check of committed(null), and their err
   // Nothing asked: an empty map, the core's answer without a request.
   const none = await consumer.committed({ partitions: [] });
   assert.ok(none instanceof TopicPartitionMap);
-  assert.equal(none.size(), 0);
+  assert.equal(none.size, 0);
   // The bare form, checked once.
-  assert.equal((await consumer.committed(new Set())).size(), 0);
-  assert.equal((await consumer.committed({ partitions: [], timeout: 100 })).size(), 0);
+  assert.equal((await consumer.committed(new Set())).size, 0);
+  assert.equal((await consumer.committed({ partitions: [], timeout: 100 })).size, 0);
   // With a group.id, the FFI refuses the null.
   // @ts-expect-error a null the types forbid
   await assert.rejects(consumer.committed({ partitions: null }), { constructor: TypeError, message: 'partitions must not be null' });
@@ -1732,9 +1732,9 @@ test('offsetsForTimes: its forms, a null timestamp, a Map refused, and the core 
   // Nothing asked: an empty map, the core's answer without a request.
   const none = await consumer.offsetsForTimes({ timestampsToSearch: new TopicPartitionMap() });
   assert.ok(none instanceof TopicPartitionMap);
-  assert.equal(none.size(), 0);
+  assert.equal(none.size, 0);
   // The bare form, checked once; a number is a long too.
-  assert.equal((await consumer.offsetsForTimes(new TopicPartitionMap())).size(), 0);
+  assert.equal((await consumer.offsetsForTimes(new TopicPartitionMap())).size, 0);
   await assert.rejects(consumer.offsetsForTimes({ timestampsToSearch: new TopicPartitionMap([[TP0, 5]]), timeout: 100 }), {
     constructor: KafkaTimeoutError,
     message: 'Failed to get offsets by times in 100ms',
@@ -1771,11 +1771,11 @@ test('beginningOffsets and endOffsets: their forms and errors', async () => {
   for (const method of /** @type {const} */ (['beginningOffsets', 'endOffsets'])) {
     const none = await consumer[method]({ partitions: [] });
     assert.ok(none instanceof TopicPartitionMap);
-    assert.equal(none.size(), 0);
+    assert.equal(none.size, 0);
     // The bare form, checked once each.
-    assert.equal((await consumer[method](new Set())).size(), 0);
+    assert.equal((await consumer[method](new Set())).size, 0);
     // A zero timeout answers an empty map at once, as Java's.
-    assert.equal((await consumer[method]({ partitions: [TP0], timeout: 0 })).size(), 0);
+    assert.equal((await consumer[method]({ partitions: [TP0], timeout: 0 })).size, 0);
     await assert.rejects(consumer[method]({ partitions: [TP0], timeout: 100 }), {
       constructor: KafkaTimeoutError,
       message: 'Failed to get offsets by times in 100ms',
@@ -1835,7 +1835,7 @@ test('one call at a time: the core busy error, wakeup() ending the waiting poll,
   assert.throws(() => consumer.assignment(), { constructor: ConcurrentModificationError, message: CONCURRENT });
   assert.throws(() => consumer.groupMetadata(), { constructor: ConcurrentModificationError, message: CONCURRENT });
   // metrics() is exempt.
-  assert.ok(consumer.metrics().size() > 0);
+  assert.ok(consumer.metrics().size > 0);
   consumer.wakeup();
   await assert.rejects(polling, { constructor: WakeupError, message: '' });
   // The wakeup was used once: the next poll waits as asked.
@@ -1926,7 +1926,7 @@ test('metrics() is a live view, and answers after close()', async () => {
   // Removed by the close: the view taken before sees it go.
   await consumer.close();
   assert.equal(lastPoll(), false);
-  assert.ok(consumer.metrics().size() > 0);
+  assert.ok(consumer.metrics().size > 0);
 });
 
 test('a Promise method never throws: it rejects', () => {
@@ -1998,7 +1998,7 @@ test('a consumer keeps Node running until close(), and every call made on it get
   // open and keeps Node running.
   const refused = child(
     `${CHILD_CONSUMER}
-    c.close({ option: null }).catch((e) => console.log('refused: ' + e.message + '; ' + c.assignment().size()));`,
+    c.close({ option: null }).catch((e) => console.log('refused: ' + e.message + '; ' + c.assignment().size));`,
     3000,
   );
   assert.equal(refused.signal, 'SIGTERM', refused.stderr);

@@ -301,7 +301,7 @@ function checkRecords(records, topic, timestamps) {
       assert.equal(ends.get(tp), 3n);
       assert.equal(await consumer.currentLag({ topicPartition: tp }), 2n);
       const begins = await consumer.beginningOffsets({ partitions: [tp], timeout: 10000 });
-      assert.equal(begins.size(), 1);
+      assert.equal(begins.size, 1);
       assert.equal(begins.get(tp), 0n);
       assert.equal((await consumer.endOffsets({ partitions: [tp], timeout: 10000 })).get(tp), 3n);
       // The first record at or after each timestamp, and none past the last.
@@ -317,7 +317,7 @@ function checkRecords(records, topic, timestamps) {
         timestampsToSearch: new TopicPartitionMap([[tp, timestamps[2] + 1n]]),
         timeout: 10000,
       });
-      assert.equal(past.size(), 1);
+      assert.equal(past.size, 1);
       assert.equal(past.get(tp), null);
     } finally {
       await consumer.close({ option: CloseOptions.timeout({ timeout: 0 }) });
@@ -373,7 +373,7 @@ function checkRecords(records, topic, timestamps) {
       assert.equal(before.memberId(), '');
       await consumer.subscribe({ topics: [topic] });
       const deadline = Date.now() + 30000;
-      while (consumer.assignment().size() === 0 && Date.now() < deadline) await consumer.poll({ timeout: 200 });
+      while (consumer.assignment().size === 0 && Date.now() < deadline) await consumer.poll({ timeout: 200 });
       const after = consumer.groupMetadata();
       assert.equal(after.groupId(), group);
       assert.ok(after.generationId() > 0);
@@ -514,7 +514,7 @@ listenerTest(
       (name) =>
       /** @param {{ partitions: import('@confluentinc/kafka-javascript/common').TopicPartitionSet }} options */
       ({ partitions }) => {
-        if (partitions.size() > 0) calls.push([name, [...partitions].map(String)]);
+        if (partitions.size > 0) calls.push([name, [...partitions].map(String)]);
       };
     const { consumer, tp } = await subscribedWith('unsubscribe-close', {
       onPartitionsRevoked: record('revoked'),
@@ -553,7 +553,7 @@ listenerTest(
     const { consumer, tp } = await subscribedWith('gate', {
       onPartitionsRevoked() {},
       onPartitionsAssigned({ partitions }) {
-        if (partitions.size() === 0) return undefined;
+        if (partitions.size === 0) return undefined;
         entered = true;
         return gate;
       },
@@ -710,7 +710,7 @@ listenerTest(
 listenerTest(
   'the window: inside a listener, metrics() goes to the consumer, which answers',
   async () => {
-    const { result, consumer } = await insideListener('window-metrics', async (c) => c.metrics().size());
+    const { result, consumer } = await insideListener('window-metrics', async (c) => c.metrics().size);
     try {
       assert.ok(result > 0);
     } finally {
@@ -771,7 +771,7 @@ listenerTest(
       const { consumer } = await subscribedWith('error-poll', {
         onPartitionsRevoked() {},
         onPartitionsAssigned({ partitions }) {
-          if (partitions.size() > 0) throw value;
+          if (partitions.size > 0) throw value;
         },
       });
       try {
@@ -896,7 +896,7 @@ listenerTest(
     const { consumer } = await subscribedWith('wakeup', {
       onPartitionsRevoked() {},
       onPartitionsAssigned({ partitions }) {
-        if (partitions.size() === 0) return undefined;
+        if (partitions.size === 0) return undefined;
         entered = true;
         return gate;
       },
