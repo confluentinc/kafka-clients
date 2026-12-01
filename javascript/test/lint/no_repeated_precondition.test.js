@@ -81,3 +81,18 @@ test('a message split across a + chain, across adjacent C literals or around a t
     ],
   );
 });
+
+test("the admin client's close writes Java's negative-timeout message in its one listed file, and only there", () => {
+  const r = lint(
+    project({
+      'tsconfig.json': TSCONFIG,
+      'src/internal/admin_calls.ts': "export const A = 'The timeout cannot be negative.';\n",
+      'src/internal/other.ts': "export const B = 'The timeout cannot be negative.';\n",
+    }),
+    [RULE],
+  );
+  assert.deepEqual(
+    findings(r).map((f) => f.split(':')[0]),
+    ['src/internal/other.ts'],
+  );
+});
