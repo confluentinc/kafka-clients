@@ -193,7 +193,7 @@ macro_rules! multilanguage_admin_js_test {
         );
     };
     ($(#[$attr:meta])* $name:ident, $body:ident, $cluster_config:expr) => {
-        ::paste::paste! {
+        ::pastey::paste! {
             $(#[$attr])*
             #[cfg(feature = "multilanguage-tests")]
             #[expect(non_snake_case)]
