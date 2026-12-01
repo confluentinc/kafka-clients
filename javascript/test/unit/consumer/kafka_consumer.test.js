@@ -1766,6 +1766,24 @@ test('offsetsForTimes: its forms, a null timestamp, a Map refused, and the core 
     constructor: IllegalArgumentError,
     message: 'Timeout must not be negative',
   });
+  // A call that fits no form, the forms named.
+  const forms = 'offsetsForTimes() takes one of (timestampsToSearch), (timestampsToSearch, timeout); got';
+  // @ts-expect-error a string
+  await assert.rejects(consumer.offsetsForTimes('test-0'), { constructor: IllegalArgumentError, message: `${forms} a string` });
+  // @ts-expect-error the timestamps left out
+  await assert.rejects(consumer.offsetsForTimes({ timeout: 100 }), { constructor: IllegalArgumentError, message: `${forms} (timeout)` });
+  // @ts-expect-error an unknown key
+  await assert.rejects(consumer.offsetsForTimes({ timestampsToSearch: new TopicPartitionMap(), timeoutMs: 100 }), {
+    constructor: IllegalArgumentError,
+    message: `${forms} (timestampsToSearch, timeoutMs)`,
+  });
+  // @ts-expect-error no argument
+  await assert.rejects(consumer.offsetsForTimes(), { constructor: IllegalArgumentError, message: `${forms} ()` });
+  // @ts-expect-error a second argument
+  await assert.rejects(consumer.offsetsForTimes(new TopicPartitionMap(), 100), {
+    constructor: IllegalArgumentError,
+    message: `${forms} 2 arguments, not one object of named parameters`,
+  });
 });
 
 test('beginningOffsets and endOffsets: their forms and errors', async () => {
