@@ -24,15 +24,27 @@
 // argument forms, run-time types, the 2^53 and integer range checks, the
 // serde config keys, `new.target`, the `group.id` check of groupMetadata(),
 // the send callback's mark for flush() and close()) write their own
-// messages, none of them below. The closed-client messages
+// messages, none of them below, except the admin client's negative close
+// timeout, which writes Java's in the one file listed for it. The closed-client messages
 // are check-no-closed-flag's. Not checked: a precondition repeated under
 // another message, or with none.
 
 const { tsLiterals, cLiterals, holds } = require('../literals');
 
-/** The precondition messages of Java and the core, each with the side that checks it. */
+/**
+ * The precondition messages of Java and the core, each with the side that
+ * checks it, and the files of the binding's listed temporary checks that write
+ * it.
+ */
 const PRECONDITIONS = [
-  ['The timeout cannot be negative.', "Java's KafkaProducer.close and AsyncKafkaConsumer.close; the producer FFI's close checks it"],
+  [
+    'The timeout cannot be negative.',
+    "Java's KafkaProducer.close and AsyncKafkaConsumer.close; the producer FFI's close checks it",
+    // The admin client's close checks it itself, a temporary check of the JS
+    // conventions (Signatures, Errors): the admin FFI's close reads a
+    // negative timeout as zero.
+    ['src/internal/admin_calls.ts'],
+  ],
   ['Invalid negative timeout', "Java's Timer; the consumer FFI checks a negative timeout"],
   ['Timeout must not be negative', "the core's _with_timeout check, which the consumer FFI reports"],
   ['is not safe for multi-threaded access', "the consumer's busy check, which the FFI reports (Q48)"],
@@ -55,7 +67,7 @@ module.exports = {
     let checked = 0;
     for (const lit of [...tsLiterals(ctx), ...cLiterals(ctx)]) {
       checked++;
-      const hit = PRECONDITIONS.find(([text]) => holds(lit, text));
+      const hit = PRECONDITIONS.find(([text, , allowed]) => holds(lit, text) && !(allowed ?? []).includes(lit.rel));
       if (hit) {
         findings.push({
           kind: 'repeated-precondition',
