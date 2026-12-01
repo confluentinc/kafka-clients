@@ -77,7 +77,7 @@ name: build-test-release
 # one made for the pull request's head (SEMAPHORE_GIT_PR_SHA: the checkout is
 # that head merged with master, whose own changes master's builds verified);
 # every other build, and a pull request without a matching selection, runs
-# every test. On a build of master or of a release branch <major>.<minor>.x the
+# every test. On a build of a branch, which "Create release tag" can tag, the
 # debug builds the tests use also take the release build's opt-level 3, keeping
 # their debug assertions (.semaphore/job-start.sh, verify-dotnet-windows.ps1). The Windows block's script, which does not go through the
 # Makefiles, applies the selection's dotnet.solution section to the .NET unit
@@ -137,11 +137,11 @@ name: build-test-release
 #     runs CI and the blocks that package and test the crate (recorded in the
 #     workflow's artifacts), and skips every publish block.
 # To release a package:
-#   1. Merge the change that sets its version to master, or, for a patch or
-#      pre-release of an earlier line of the crate, to its release branch
-#      <major>.<minor>.x (1.0.x), where the fixes are backported. The wheels
-#      and the NuGet package are released only from master.
-#   2. On the build of that commit, run the manual "Create release tag"
+#   1. Commit the change that sets its version to a branch: master, a
+#      release branch <major>.<minor>.x (1.0.x) where fixes are backported,
+#      or any other branch. Every client can be released from any branch.
+#   2. On a build of that branch's commit (not a pull request build), run
+#      the manual "Create release tag"
 #      promotion (create-release-tag.yml) and enter the version of each client
 #      to release, RUST_VERSION, PYTHON_VERSION and DOTNET_VERSION; a client
 #      left empty is not released. It refuses unless every version entered
@@ -780,7 +780,7 @@ promotions:
     pipeline_file: start-translation-plan.yml
   - name: Approve plan and implement
     pipeline_file: plan-approve.yml
-  # Manual. Tags the commit of this master build as rust/v<RUST_VERSION>,
+  # Manual. Tags the commit of this branch build as rust/v<RUST_VERSION>,
   # python/v<PYTHON_VERSION> and dotnet/v<DOTNET_VERSION>, which starts the
   # release of each client (see the header and the release blocks). A client
   # left empty is not released. Each version serves as a typed confirmation:
