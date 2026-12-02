@@ -535,9 +535,14 @@ public class ProducerPerformanceTest {
                 conf.put(ProducerConfig.BUFFER_MEMORY_CONFIG,
                     Long.toString(envLong("BUFFER_MEMORY", 32) * 1024L * 1024L));
             }
+            // BUFFER_MEMORY_ALLOCATION_STRATEGY when set, else incremental for an uncompressed
+            // test with a batch of 16 KiB or more, else the client default. This branch is for
+            // incremental-allocation perf runs.
             if (System.getenv("BUFFER_MEMORY_ALLOCATION_STRATEGY") != null) {
                 conf.put(ProducerConfig.BUFFER_MEMORY_ALLOCATION_STRATEGY_CONFIG,
                     System.getenv("BUFFER_MEMORY_ALLOCATION_STRATEGY"));
+            } else if ("none".equals(envOr("COMPRESSION_TYPE", "none")) && batchSizeBytes >= 16L * 1024L) {
+                conf.put(ProducerConfig.BUFFER_MEMORY_ALLOCATION_STRATEGY_CONFIG, "incremental");
             }
             // SOCKET_BUFFER_BYTES: both socket buffers, -1 for the OS default
             // (matches the C and Rust perf tests).

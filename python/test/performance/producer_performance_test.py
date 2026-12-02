@@ -510,10 +510,14 @@ def configuration_from_env(common_default_configuration, v2=False):
             conf['compression.type'] = 'none'
 
         if not v2:
-            # BUFFER_MEMORY_ALLOCATION_STRATEGY when set, else `full`, the core's default: the core's
-            # non-blocking send fails a record whose incremental append has to start over
-            # (KAFKA-21470), so incremental is a test of its own.
-            buffer_memory_allocation_strategy = os.getenv('BUFFER_MEMORY_ALLOCATION_STRATEGY') or 'full'
+            # BUFFER_MEMORY_ALLOCATION_STRATEGY when set, else `incremental` for an uncompressed test
+            # with a batch of 16 KiB or more (the strategy refuses compression and falls back to
+            # `full` below one chunk), else `full`. This branch is for incremental-allocation perf
+            # runs; master defaults to `full` (KAFKA-21470).
+            buffer_memory_allocation_strategy = os.getenv('BUFFER_MEMORY_ALLOCATION_STRATEGY') or (
+                'incremental'
+                if conf['compression.type'] == 'none' and batch_size >= 16 * 1024
+                else 'full')
             conf['buffer.memory.allocation.strategy'] = buffer_memory_allocation_strategy
 
         if 'ENABLE_IDEMPOTENCE' in os.environ:
