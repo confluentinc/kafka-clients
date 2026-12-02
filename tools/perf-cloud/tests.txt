@@ -86,7 +86,7 @@ producer-max-1kb-200p-key100b  rust,python,dotnet  PARTITIONS=200 VALUE_SIZE=102
 # and of producer-max-1kb-200p-key100b-bufmem256. Those two run each client's
 # default strategy (incremental on the .NET Rust-core arms, full elsewhere); the
 # report shows each client's strategy.
-producer-max-1kb-200p-key100b-incremental  rust  PARTITIONS=200 VALUE_SIZE=1024 KEY_SIZE=100 LIMIT_RPS=0 BATCH_SIZE=1024 BUFFER_MEMORY_ALLOCATION_STRATEGY=incremental
+producer-max-1kb-200p-key100b-incremental  rust,python,dotnet  PARTITIONS=200 VALUE_SIZE=1024 KEY_SIZE=100 LIMIT_RPS=0 BATCH_SIZE=1024 BUFFER_MEMORY_ALLOCATION_STRATEGY=incremental
 
 # The keyed test with 256 MiB of buffer.memory, room for a full batch on every
 # partition: the control for the incremental run (full strategy except on the

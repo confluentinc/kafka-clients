@@ -52,3 +52,15 @@ dotnet-producer-1  dotnet  producer-max-1kb-200p producer-max-100b-200p producer
 dotnet-producer-2  dotnet  producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-acks0 producer-max-1kb-200p-key100b producer-max-1kb-36p-lz4 txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50
 dotnet-consumer-1  dotnet  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-36p-librdkafka-poll consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-100b-36p consumer-max-1kb-200p
 dotnet-consumer-2  dotnet  consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy consumer-fixed-350k-1kb-200p consumer-fixed-600-500kb-200p
+
+# The incremental buffer.memory allocation strategy (KIP-1332) against its
+# controls, one batch per client group, each on the Rust core only (the
+# librdkafka clients do not read BUFFER_MEMORY_ALLOCATION_STRATEGY): the keyed
+# 200-partition test with the default 32 MiB buffer.memory, with
+# buffer.memory.allocation.strategy=incremental, and with 256 MiB of
+# buffer.memory (room for a full batch on every partition). Run the groups with
+# --clients rust,java, --clients python-sync-rust,python-async-rust and
+# --clients dotnet-sync-rust,dotnet-async-rust.
+incremental-alloc-rust  rust  producer-max-1kb-200p-key100b producer-max-1kb-200p-key100b-incremental producer-max-1kb-200p-key100b-bufmem256
+incremental-alloc-python  python  producer-max-1kb-200p-key100b producer-max-1kb-200p-key100b-incremental producer-max-1kb-200p-key100b-bufmem256
+incremental-alloc-dotnet  dotnet  producer-max-1kb-200p-key100b producer-max-1kb-200p-key100b-incremental producer-max-1kb-200p-key100b-bufmem256
