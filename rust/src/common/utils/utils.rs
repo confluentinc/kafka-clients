@@ -48,6 +48,10 @@ impl Utils {
         state.write_u64(sum);
     }
 
+    // Not a translation of OpenJDK's UTF-8 decoder (CLAUDE.md §1.3): it is std's decoder
+    // plus the one rule for `ED A0..=BF` below, derived from the JDK's observed output and
+    // checked against it, so it carries this file's Apache header. Do not replace it with a
+    // port of the JDK decoder.
     /// Turn the given UTF8 byte array into a string.
     ///
     /// Malformed input is replaced with U+FFFD as Java's
