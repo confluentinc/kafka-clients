@@ -95,9 +95,9 @@ public sealed class PerfV3SmokeTests : IClassFixture<KafkaBrokerFixture>
         _output.WriteLine(stderr);
         Assert.True(exitCode == 0, $"producer perf run failed (rc={exitCode}); see output above");
 
-        // The harness defaults, which the removed keys leave in force: the full buffer, and an async run that waits
-        // for each send's acceptance.
-        Assert.Contains("Effective buffer.memory.allocation.strategy: full", stdout, StringComparison.Ordinal);
+        // The harness defaults, which the removed keys leave in force: the incremental buffer (this branch's default
+        // for an uncompressed 1 MiB batch), and an async run that waits for each send's acceptance.
+        Assert.Contains("Effective buffer.memory.allocation.strategy: incremental", stdout, StringComparison.Ordinal);
         if (asyncMode)
         {
             Assert.Contains("AWAIT_ACCEPTED: True", stdout, StringComparison.Ordinal);
