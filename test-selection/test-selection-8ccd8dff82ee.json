@@ -1,0 +1,35 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M dotnet/tests/Performance/Confluent.Kafka.PerformanceTests/PerfV3SmokeTests.cs",
+    "M dotnet/tests/Performance/PerfV3/V3Config.cs",
+    "M dotnet/tests/Performance/PerformanceCommon/ProducerBenchmarkConfig.cs",
+    "M python/test/performance/producer_performance_test.py",
+    "M rust/tests/performance/producer_perf_test.rs",
+    "M tools/java-perf-test/README.md",
+    "M tools/java-perf-test/src/main/java/io/confluent/kafka/perftest/ProducerPerformanceTest.java"
+  ],
+  "created": 1796227473,
+  "dotnet": {
+    "performance": []
+  },
+  "head": "8ccd8dff82eefce04dd9ae9d6b39c05034d79899",
+  "merge_base": "50aea351410c7a07798b648ed0cdfb8acf1a6e2d",
+  "python": {
+    "performance": [
+      "test/performance/producer_performance_test.py"
+    ]
+  },
+  "reasons": {
+    "dotnet.performance": "The shared V3Config and ProducerBenchmarkConfig defaults, used across the .NET performance test project, change, and PerfV3SmokeTests now expects the incremental strategy.",
+    "python.performance": "The Python producer perf harness changes its key size and allocation strategy defaults the same way.",
+    "rust.performance": "The Rust producer perf harness changes its defaults to 100-byte keys and to incremental allocation for uncompressed batches of 16 KiB or more."
+  },
+  "rust": {
+    "performance": [
+      "producer_perf_test::"
+    ]
+  },
+  "tree": "867fbb43b124ff840cfdfdd72e52366254fd62c7",
+  "version": 2
+}
