@@ -1,0 +1,20 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M tools/perf-cloud/batches.txt",
+    "M tools/perf-cloud/tests.txt"
+  ],
+  "created": 1796226708,
+  "head": "8aaddb6f056069fa81d51314db4a696208f63fe4",
+  "merge_base": "50aea351410c7a07798b648ed0cdfb8acf1a6e2d",
+  "reasons": {
+    "rust.xtask": "The perf_cloud tests in xtask parse and check the checked-in tools/perf-cloud/tests.txt and batches.txt, which this change edits."
+  },
+  "rust": {
+    "xtask": [
+      "perf_cloud::"
+    ]
+  },
+  "tree": "0e5e0ab7bfa336e6ef792a7a9009228b76043c27",
+  "version": 2
+}
