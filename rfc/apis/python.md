@@ -1,6 +1,6 @@
 # RFC: Python client API
 
-- **Status:** Draft
+- **Status:** Proposed
 - **Audience:** users of Confluent's Python client
 
 ## Summary
