@@ -69,7 +69,7 @@ gradle run
 | `BATCH_SIZE` | `1024` (KiB → 1 MiB) | Interpreted in **KiB** (`× 1024`). Matches the C/Rust tests. |
 | `MAX_REQUEST_SIZE` | `batch × 64`, capped 8 MiB | KiB. Matches the C/Rust tests. |
 | `BUFFER_MEMORY` | unset | MiB if set. |
-| `BUFFER_MEMORY_ALLOCATION_STRATEGY` | unset | `full` / `incremental`; maps to `buffer.memory.allocation.strategy` (kafka-clients 4.4+). |
+| `BUFFER_MEMORY_ALLOCATION_STRATEGY` | `incremental` when `COMPRESSION_TYPE=none` and `BATCH_SIZE` >= 16, else unset (this branch) | `full` / `incremental`; maps to `buffer.memory.allocation.strategy` (kafka-clients 4.4+). |
 | `LINGER_MS` | `5` | ms. Matches the C/Rust tests. |
 | `COMPRESSION_TYPE` | `none` | `none` / `gzip` / `snappy` / `lz4` / `zstd` |
 | `ENABLE_IDEMPOTENCE` | `false` | |

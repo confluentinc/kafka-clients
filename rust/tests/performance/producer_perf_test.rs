@@ -225,16 +225,21 @@ impl PerfTestConfig {
 
     /// Build the producer property map shared with the other producer
     /// performance tests (config + SASL config from the environment).
-    /// `BUFFER_MEMORY_ALLOCATION_STRATEGY` when set, else `full`, the client default: the core's
-    /// non-blocking send fails a record whose incremental append has to start over (KAFKA-21470),
-    /// so incremental is a test of its own. `USE_DEFAULTS` runs the client default, `full`.
+    /// `BUFFER_MEMORY_ALLOCATION_STRATEGY` when set, else `incremental` for an uncompressed test with
+    /// a batch of 16 KiB or more (the strategy refuses compression and falls back to `full` below one
+    /// chunk), else `full`. `USE_DEFAULTS` runs the client default, `full`. This branch is for
+    /// incremental-allocation perf runs; master defaults to `full` (KAFKA-21470).
     fn allocation_strategy(&self) -> String {
         if self.use_defaults {
             return "full".to_string();
         }
-        self.buffer_memory_allocation_strategy
-            .clone()
-            .unwrap_or_else(|| "full".to_string())
+        self.buffer_memory_allocation_strategy.clone().unwrap_or_else(|| {
+            if self.compression_type == "none" && self.batch_size >= 16 * 1024 {
+                "incremental".to_string()
+            } else {
+                "full".to_string()
+            }
+        })
     }
 
     fn producer_props(&self, bootstrap_servers: &str) -> HashMap<String, String> {

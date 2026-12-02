@@ -78,7 +78,7 @@ internal static class V3Config
             }
 
             conf["linger.ms"] = PerfEnv.GetString("LINGER_MS", "5");
-            conf[AllocationStrategyKey] = AllocationStrategy();
+            conf[AllocationStrategyKey] = AllocationStrategy(batchSize, conf["compression.type"]);
         }
 
         return conf;
@@ -103,12 +103,18 @@ internal static class V3Config
         return smallBatch && string.Equals(strategy, "incremental", StringComparison.OrdinalIgnoreCase) ? "full" : strategy;
     }
 
-    // Full unless the test sets it: the core's non-blocking send, which the async arm uses, fails a record whose
-    // incremental append has to start over (KAFKA-21470), so incremental is a test of its own.
-    private static string AllocationStrategy()
+    // The test's setting when it has one, else incremental for an uncompressed test with a batch of 16 KiB or more
+    // (the strategy refuses compression and falls back to full below one chunk), else full. This branch is for
+    // incremental-allocation perf runs; master defaults to full (KAFKA-21470).
+    private static string AllocationStrategy(int batchSize, string compressionType)
     {
         string? explicitStrategy = PerfEnv.GetStringOrNull("BUFFER_MEMORY_ALLOCATION_STRATEGY");
-        return string.IsNullOrEmpty(explicitStrategy) ? "full" : explicitStrategy;
+        if (!string.IsNullOrEmpty(explicitStrategy))
+        {
+            return explicitStrategy;
+        }
+
+        return compressionType == "none" && batchSize >= IncrementalMinBatchSize ? "incremental" : "full";
     }
 
     internal static Dictionary<string, string> BuildConsumerConfig(ConsumerBenchmarkConfig cfg)
