@@ -462,10 +462,12 @@ pub unsafe extern "C" fn kafka_common_header_Headers_remove(
     key: *const c_char,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // The key is copied, not borrowed as the lookups borrow it: `key` may be the C string
+    // `kafka_common_header_Header_key` returned for a header of this same collection, and
+    // `headers_mut` frees that string when it drops the cached views, before `remove` compares.
     // SAFETY: Per this function's `# Safety`, `key` is a valid NUL-terminated string, as
-    // `require_str_ref_or` requires; the borrow is used only within this call, which only
-    // compares the key.
-    let key = unsafe { require_str_ref_or(key, || Error::local_illegal_argument("key cannot be null.")) };
+    // `require_str_or` requires; it is copied before the views are dropped.
+    let key = unsafe { require_str_or(key, "key", || Error::local_illegal_argument("key cannot be null.")) };
     // SAFETY: Per this function's `# Safety`, `self_` is a valid headers handle whose headers may
     // be mutated and that no other call uses at the same time, as `headers_mut` requires; the
     // reference is used only within this call.
@@ -620,7 +622,8 @@ mod tests {
     use super::*;
     use crate::common::header::{RecordHeader, RecordHeaders};
     use crate::ffi::common::header::internals::record_header::{
-        kafka_common_header_internals_RecordHeader_destroy, kafka_common_header_internals_RecordHeader_new,
+        kafka_common_header_internals_RecordHeader__as_Header, kafka_common_header_internals_RecordHeader_destroy,
+        kafka_common_header_internals_RecordHeader_new,
     };
     use crate::ffi::common::header::internals::record_headers::{
         box_record_headers, kafka_common_header_internals_RecordHeaders__as_Headers,
@@ -857,6 +860,35 @@ mod tests {
             kafka_common_header_Headers_remove(view, key.as_ptr(), &mut err);
             assert!(err.is_null());
             assert_eq!(keys(kafka_common_header_Headers_to_array(view)), Vec::<String>::new());
+            kafka_common_header_internals_RecordHeaders_destroy(class);
+        }
+    }
+
+    /// `remove` given the C string `Header_key` returned for a header of the
+    /// same collection removes every header with that key, as Java's
+    /// `remove(key)` does: dropping the views frees that string, so `remove`
+    /// must compare against a copy.
+    #[test]
+    fn remove_with_a_key_read_from_the_same_headers() {
+        let a = CString::new("a").unwrap();
+        let class = box_record_headers(RecordHeaders::with_header_iter([
+            RecordHeader::new("a".to_string(), Some(vec![1])),
+            RecordHeader::new("b".to_string(), None),
+            RecordHeader::new("a".to_string(), Some(vec![2])),
+        ]));
+        // SAFETY: Test code: `class` comes from `box_record_headers` and is destroyed once, at the
+        // end; `view` is its cached `Headers` view, used only while it lives; `last` and its
+        // `Header` view are cached views of `class`, alive until `remove` mutates it, and `key`,
+        // the C string of that view, is only passed to `remove`, the call under test; `a` outlives
+        // the call reading it; `err` is a valid slot pointing at null, left null (asserted).
+        unsafe {
+            let view = kafka_common_header_internals_RecordHeaders__as_Headers(class);
+            let last = kafka_common_header_Headers_last_header(view, a.as_ptr());
+            let key = kafka_common_header_Header_key(kafka_common_header_internals_RecordHeader__as_Header(last));
+            let mut err = ptr::null_mut();
+            kafka_common_header_Headers_remove(view, key, &mut err);
+            assert!(err.is_null());
+            assert_eq!(keys(kafka_common_header_Headers_to_array(view)), ["b"]);
             kafka_common_header_internals_RecordHeaders_destroy(class);
         }
     }
