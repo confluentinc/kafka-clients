@@ -1,0 +1,38 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M dotnet/tests/Performance/Confluent.Kafka.PerformanceTests/PerfV3SmokeTests.cs",
+    "M dotnet/tests/Performance/PerfV3/V3Config.cs",
+    "M python/test/performance/producer_performance_test.py",
+    "M rust/tests/performance/producer_perf_test.rs",
+    "M tools/java-perf-test/README.md",
+    "M tools/java-perf-test/src/main/java/io/confluent/kafka/perftest/ProducerPerformanceTest.java"
+  ],
+  "created": 1796227243,
+  "dotnet": {
+    "performance": [
+      "Confluent.Kafka.Performance.Tests.PerfV3SmokeTests",
+      "Confluent.Kafka.Performance.Tests.PerfV3VersionTests",
+      "Confluent.Kafka.Performance.Tests.PerfEnvParseIntTests"
+    ]
+  },
+  "head": "5a996a65ace1d93d4523689ea7a25af7a5b80bca",
+  "merge_base": "50aea351410c7a07798b648ed0cdfb8acf1a6e2d",
+  "python": {
+    "performance": [
+      "test/performance/producer_performance_test.py"
+    ]
+  },
+  "reasons": {
+    "dotnet.performance": "V3Config.cs in the PerfV3 executable now defaults to incremental, and these three classes launch PerfV3 through PerfV3Process (PerfV3SmokeTests also checks the new default).",
+    "python.performance": "The default buffer.memory.allocation.strategy in configuration_from_env changed in producer_performance_test.py, and no other test imports that function.",
+    "rust.performance": "The default allocation strategy in rust/tests/performance/producer_perf_test.rs changed, and only the producer_perf_test module of the performance binary uses it."
+  },
+  "rust": {
+    "performance": [
+      "producer_perf_test::"
+    ]
+  },
+  "tree": "7fc5ccd701a49f3193a322236e69b778cd076bc2",
+  "version": 2
+}
