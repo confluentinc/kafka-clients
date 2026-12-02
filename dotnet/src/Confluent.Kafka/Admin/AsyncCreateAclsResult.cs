@@ -21,7 +21,7 @@ using Confluent.Kafka.Internal.Interop;
 namespace Confluent.Kafka.Admin;
 
 /// <summary>
-/// The result of <see cref="IAsyncAdmin.CreateAcls(IEnumerable{AclBinding}, CreateAclsOptions)"/> — Java's
+/// The result of <see cref="IAsyncAdmin.CreateAcls(IReadOnlyCollection{AclBinding}, CreateAclsOptions)"/> — Java's
 /// <c>org.apache.kafka.clients.admin.CreateAclsResult</c>: one future per ACL binding.
 /// </summary>
 /// <remarks>
@@ -32,12 +32,12 @@ namespace Confluent.Kafka.Admin;
 public sealed class AsyncCreateAclsResult
 {
     private readonly IReadOnlyDictionary<AclBinding, AsyncKafkaFuture> _values;
-    private readonly IReadOnlyList<KafkaFutureImpl> _nativeFutures;
+    private readonly IReadOnlyList<IKafkaFutureImpl> _nativeFutures;
     private readonly SafeAdminResultHandle _native;
 
     private AsyncCreateAclsResult(
         IReadOnlyDictionary<AclBinding, AsyncKafkaFuture> values,
-        IReadOnlyList<KafkaFutureImpl> nativeFutures,
+        IReadOnlyList<IKafkaFutureImpl> nativeFutures,
         SafeAdminResultHandle native)
     {
         _values = values;
@@ -58,17 +58,17 @@ public sealed class AsyncCreateAclsResult
     /// complete if any binding failed — Java's <c>all()</c>.
     /// </summary>
     /// <returns>A future representing the whole batch.</returns>
-    public AsyncKafkaFuture All() => new AsyncKafkaFuture(KafkaFutureImpl.AllOf(_nativeFutures));
+    public AsyncKafkaFuture All() => AsyncAdminFutures.Of(FutureState.AllOf(new AsyncKafkaFutureImpl<object?>(), _nativeFutures));
 
     internal static AsyncCreateAclsResult OfClient(
-        (IReadOnlyDictionary<AclBinding, KafkaFutureImpl<object?>> Values, SafeAdminResultHandle Result) native)
+        (IReadOnlyDictionary<AclBinding, IKafkaFutureImpl<object?>> Values, SafeAdminResultHandle Result) native)
     {
         Dictionary<AclBinding, AsyncKafkaFuture> values =
             new Dictionary<AclBinding, AsyncKafkaFuture>(native.Values.Count);
-        List<KafkaFutureImpl> nativeFutures = new List<KafkaFutureImpl>(native.Values.Count);
-        foreach (KeyValuePair<AclBinding, KafkaFutureImpl<object?>> entry in native.Values)
+        List<IKafkaFutureImpl> nativeFutures = new List<IKafkaFutureImpl>(native.Values.Count);
+        foreach (KeyValuePair<AclBinding, IKafkaFutureImpl<object?>> entry in native.Values)
         {
-            values.Add(entry.Key, new AsyncKafkaFuture(entry.Value));
+            values.Add(entry.Key, AsyncAdminFutures.Of(entry.Value));
             nativeFutures.Add(entry.Value);
         }
 

@@ -23,8 +23,8 @@ docker run -d --rm --name kafka -p 9092:9092 apache/kafka:4.4.0
 
 ```bash
 cd dotnet/examples
-dotnet run -c Release --project Consumer -- localhost:9092 my-group demo      # Ctrl+C to stop
-echo "hello" | dotnet run -c Release --project Producer -- localhost:9092 demo
+dotnet run -c Release -f net10.0 --project Consumer -- localhost:9092 my-group demo      # Ctrl+C to stop
+echo "hello" | dotnet run -c Release -f net10.0 --project Producer -- localhost:9092 demo
 ```
 
 The producers, `AdminClient` and `AsyncAdminClient` take `<bootstrap-brokers> <topic>`, the consumers
@@ -36,7 +36,14 @@ it is assigned and the ones revoked from it.
 
 `-c Release` matters: the examples reference the client's source, and a Release build loads the
 native library `make -C dotnet build-dotnet` builds, while a Debug build looks for a debug build of
-it. The examples target `net8.0` and run on .NET 8 or any later runtime.
+it.
+
+The examples target `net10.0`, which runs on .NET 10 or any later runtime, and `net462`, which runs
+on .NET Framework 4.6.2 or later, on Windows. `-f` picks one: `-f net10.0` as above, or `-f net462`
+for .NET Framework. Their code uses only the types and methods .NET Framework 4.6.2 has (no C#
+ranges such as `args[1..]` and no `record` types, which need types it lacks), so a file copied into a
+.NET Framework project builds as it is, given `<LangVersion>latest</LangVersion>` as
+[`Directory.Build.props`](Directory.Build.props) sets it: a .NET Framework project defaults to C# 7.3.
 
 To build an example against the `Confluent.Kafka` NuGet package instead, replace the
 `ProjectReference` in its `.csproj` with the `PackageReference` in the comment beside it.
@@ -49,10 +56,10 @@ example's own:
 
 ```bash
 cd dotnet/examples
-dotnet run -c Release --project AdminApis -- localhost:9092 CreateTopics orders:3:1
-dotnet run -c Release --project AdminApis -- localhost:9092 DescribeTopics orders
-dotnet run -c Release --project AdminApis -- localhost:9092 DescribeConfigs --help   # that example's arguments
-dotnet run -c Release --project AdminApis -- --help                                  # the list of examples
+dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreateTopics orders:3:1
+dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeTopics orders
+dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeConfigs --help   # that example's arguments
+dotnet run -c Release -f net10.0 --project AdminApis -- --help                                  # the list of examples
 ```
 
 The example's name is matched without regard to case or separators: `CreateTopics`, `create_topics`
@@ -111,7 +118,7 @@ docker run -d --rm --name kafka -p 9092:9092 -p 9094:9094 \
   accepts with `KAFKA_OPTS` set. The client supports the PLAIN mechanism:
 
   ```bash
-  dotnet run -c Release --project AdminApis -- localhost:9094 CreateDelegationToken \
+  dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9094 CreateDelegationToken \
     -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=PLAIN \
     -X 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";'
   ```

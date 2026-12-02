@@ -44,8 +44,10 @@ using (IAdmin admin = Admin.Create(conf))
 
     // Get() waits for a topic and throws ExecutionException for a failed one, the error being its
     // InnerException.
-    foreach ((string name, KafkaFuture future) in result.Values())
+    foreach (KeyValuePair<string, KafkaFuture> entry in result.Values())
     {
+        string name = entry.Key;
+        KafkaFuture future = entry.Value;
         try
         {
             future.Get();

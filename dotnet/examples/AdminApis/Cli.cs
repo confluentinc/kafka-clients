@@ -16,7 +16,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Numerics;
 using System.Text;
 using Confluent.Kafka;
 using Confluent.Kafka.Common;
@@ -52,22 +51,55 @@ internal static class Cli
 
         return text.ToString();
 
+        // Java's Throwable.toString(), "<class>: <message>": the class alone only for a null message, which
+        // a .NET exception never has, so an empty message keeps the ": ".
         static string Text(Exception e)
         {
-            return e.Message.Length == 0 ? e.GetType().Name : $"{e.GetType().Name}: {e.Message}";
+            return $"{e.GetType().Name}: {e.Message}";
         }
     }
 
     /// <summary>
-    /// Parses <paramref name="text"/> as a <typeparamref name="T"/>, naming it in the usage error. Only a sign
-    /// and digits are a number: no white space around it and no thousands separator, whatever the culture.
+    /// Parses <paramref name="text"/> as an <see cref="int"/>, naming it in the usage error. Only a sign and
+    /// digits are a number: no white space around it and no thousands separator, whatever the culture.
     /// </summary>
-    public static T Parse<T>(string what, string text, NumberStyles styles = NumberStyles.AllowLeadingSign)
-        where T : INumberBase<T>
+    public static int ParseInt(string what, string text)
     {
-        return T.TryParse(text, styles, CultureInfo.InvariantCulture, out T? value)
+        return int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int value)
             ? value
-            : throw new UsageException($"invalid {what}: \"{text}\"");
+            : throw Invalid(what, text);
+    }
+
+    /// <summary>Parses <paramref name="text"/> as a <see cref="long"/>, as <see cref="ParseInt"/> does.</summary>
+    public static long ParseLong(string what, string text)
+    {
+        return long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long value)
+            ? value
+            : throw Invalid(what, text);
+    }
+
+    /// <summary>Parses <paramref name="text"/> as a <see cref="short"/>, as <see cref="ParseInt"/> does.</summary>
+    public static short ParseShort(string what, string text)
+    {
+        return short.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out short value)
+            ? value
+            : throw Invalid(what, text);
+    }
+
+    /// <summary>
+    /// Parses <paramref name="text"/> as a <see cref="double"/> written in <paramref name="styles"/>, whatever
+    /// the culture, naming it in the usage error.
+    /// </summary>
+    public static double ParseDouble(string what, string text, NumberStyles styles)
+    {
+        return double.TryParse(text, styles, CultureInfo.InvariantCulture, out double value)
+            ? value
+            : throw Invalid(what, text);
+    }
+
+    private static UsageException Invalid(string what, string text)
+    {
+        return new UsageException($"invalid {what}: \"{text}\"");
     }
 
     /// <summary>Picks the value whose name matches <paramref name="text"/>, ignoring case and reading - as _.</summary>
@@ -97,13 +129,20 @@ internal static class Cli
             throw new UsageException($"expected arguments in groups of {size}");
         }
 
-        return [.. args.Chunk(size)];
+        string[][] groups = new string[args.Length / size][];
+        for (int i = 0; i < groups.Length; i++)
+        {
+            groups[i] = new string[size];
+            Array.Copy(args, i * size, groups[i], 0, size);
+        }
+
+        return groups;
     }
 
     /// <summary>Parses <c>&lt;topic&gt; &lt;partition&gt;</c> at the start of the group.</summary>
     public static TopicPartition ParseTopicPartition(string[] group)
     {
-        return new TopicPartition(group[0], Parse<int>("partition", group[1]));
+        return new TopicPartition(group[0], ParseInt("partition", group[1]));
     }
 
     /// <summary>Parses a sequence of <c>&lt;topic&gt; &lt;partition&gt;</c> pairs.</summary>
@@ -115,13 +154,13 @@ internal static class Cli
     /// <summary>Splits a comma-separated list, dropping empty items.</summary>
     public static string[] CommaList(string text)
     {
-        return text.Split(',', StringSplitOptions.RemoveEmptyEntries);
+        return text.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
     }
 
     /// <summary>Lowercase hexadecimal encoding.</summary>
     public static string ToHex(byte[] bytes)
     {
-        return Convert.ToHexString(bytes).ToLowerInvariant();
+        return BitConverter.ToString(bytes).Replace("-", string.Empty).ToLowerInvariant();
     }
 
     /// <summary>
@@ -130,14 +169,22 @@ internal static class Cli
     /// </summary>
     public static byte[] FromHex(string text)
     {
-        try
-        {
-            return Convert.FromHexString(text);
-        }
-        catch (FormatException)
+        if (text.Length % 2 != 0)
         {
             throw new UsageException("invalid hex string");
         }
+
+        byte[] bytes = new byte[text.Length / 2];
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            if (!byte.TryParse(
+                text.Substring(2 * i, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out bytes[i]))
+            {
+                throw new UsageException("invalid hex string");
+            }
+        }
+
+        return bytes;
     }
 
     /// <summary>The ids as <c>[1,2,3]</c>.</summary>

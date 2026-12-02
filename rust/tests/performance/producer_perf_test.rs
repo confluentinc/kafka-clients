@@ -44,7 +44,7 @@
 //! | `BATCH_SIZE`           | `1024` (1 MiB)     | `batch.size` in **KiB** (×1024)            |
 //! | `MAX_REQUEST_SIZE`     | (`batch×64`, ≤8MiB)| `max.request.size` in **KiB** (×1024), capped 8 MiB |
 //! | `BUFFER_MEMORY`        | (client default)   | `buffer.memory` in **MiB** (×1024×1024)    |
-//! | `BUFFER_MEMORY_ALLOCATION_STRATEGY` | `incremental` with no compression and a batch of at least 16 KiB, else `full` | `buffer.memory.allocation.strategy`: `full`/`incremental` |
+//! | `BUFFER_MEMORY_ALLOCATION_STRATEGY` | `full` | `buffer.memory.allocation.strategy`: `full`/`incremental` |
 //! | `LINGER_MS`            | `5`                | `linger.ms`                                |
 //! | `MAX_IN_FLIGHT`        | (client default)   | `max.in.flight.requests.per.connection`    |
 //! | `COMPRESSION_TYPE`     | `none`             | Compression: none/gzip/snappy/lz4/zstd     |
@@ -225,21 +225,16 @@ impl PerfTestConfig {
 
     /// Build the producer property map shared with the other producer
     /// performance tests (config + SASL config from the environment).
-    /// `BUFFER_MEMORY_ALLOCATION_STRATEGY` when set, else `incremental` where the core runs it
-    /// (no compression, a batch of at least 16 KiB) and `full` elsewhere. `USE_DEFAULTS` runs the
-    /// client default, `full`.
+    /// `BUFFER_MEMORY_ALLOCATION_STRATEGY` when set, else `full`, the client default: the core's
+    /// non-blocking send fails a record whose incremental append has to start over (KAFKA-21470),
+    /// so incremental is a test of its own. `USE_DEFAULTS` runs the client default, `full`.
     fn allocation_strategy(&self) -> String {
         if self.use_defaults {
             return "full".to_string();
         }
-        if let Some(v) = &self.buffer_memory_allocation_strategy {
-            return v.clone();
-        }
-        if self.compression_type.eq_ignore_ascii_case("none") && self.batch_size >= 16 * 1024 {
-            "incremental".to_string()
-        } else {
-            "full".to_string()
-        }
+        self.buffer_memory_allocation_strategy
+            .clone()
+            .unwrap_or_else(|| "full".to_string())
     }
 
     fn producer_props(&self, bootstrap_servers: &str) -> HashMap<String, String> {
@@ -701,13 +696,6 @@ async fn producer_perf_test() {
     // cluster): keep it short, rate-limited and latency-asserted so it fits the
     // normal test suite. Standalone benchmarks point BOOTSTRAP_SERVERS at a real
     // broker (or set the env vars explicitly) and get the full defaults.
-    if config.bootstrap_servers.is_empty() {
-        // With buffer.memory.allocation.strategy=incremental, the core's non-blocking send fails
-        // a record that has to wait for buffer memory instead of waiting for it. The in-suite run
-        // is skipped until the core waits there; a benchmark against BOOTSTRAP_SERVERS still runs.
-        println!("Skipping the in-suite producer perf run until the core waits for buffer memory");
-        return;
-    }
     if config.bootstrap_servers.is_empty() {
         if std::env::var("TEST_DURATION_SECONDS").is_err() {
             config.test_duration_seconds = 10;

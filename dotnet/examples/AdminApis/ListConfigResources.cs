@@ -16,7 +16,7 @@
 // resource type is listed; otherwise only the given types (topic, broker, broker_logger, group or
 // client_metrics).
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListConfigResources topic group
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListConfigResources topic group
 
 using System;
 using System.Collections.Generic;

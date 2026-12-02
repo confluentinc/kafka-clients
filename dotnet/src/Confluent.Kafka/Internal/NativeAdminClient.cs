@@ -64,12 +64,15 @@ internal sealed partial class NativeAdminClient : IDisposable
     private readonly HandleUses _uses = new HandleUses();
 
     private readonly bool _isMock;
+
+    private readonly AdminFlavour _flavour;
     private int _closed;
 
     private NativeAdminClient(SafeAdminClientHandle handle, bool isMock, AdminFlavour flavour)
     {
         _handle = handle;
         _isMock = isMock;
+        _flavour = flavour;
         _completion = new CompletionThread(
             flavour == AdminFlavour.Sync ? SyncDrainThreadName : AsyncDrainThreadName, DrainOf(handle, _uses));
         handle.ReleaseAfterDestroy(_completion.ReleaseNotifyOpaque);
@@ -80,7 +83,9 @@ internal sealed partial class NativeAdminClient : IDisposable
     {
         IReadOnlyList<KeyValuePair<string, string>> prepared = ClientConfigs.Prepare(configs, ClientKind.Admin);
         IntPtr admin = ConfigMarshal.NewClient(prepared, ClientKind.Admin);
-        return Start(new SafeKafkaAdminClientHandle(admin), isMock: false, flavour);
+        NativeAdminClient client = Start(new SafeKafkaAdminClientHandle(admin), isMock: false, flavour);
+        PreviewWarning.Log();
+        return client;
     }
 
     internal static NativeAdminClient CreateMock(int numBrokers, AdminFlavour flavour = AdminFlavour.Sync)
@@ -124,6 +129,9 @@ internal sealed partial class NativeAdminClient : IDisposable
 
         return client;
     }
+
+    internal static IKafkaFutureImpl<T> NewFuture<T>(AdminFlavour flavour) =>
+        flavour == AdminFlavour.Sync ? new KafkaFutureImpl<T>() : new AsyncKafkaFutureImpl<T>();
 
     // The drain holds the handle weakly so that a client never closed can still reach its finalizer and be leaked
     // with a warning.
@@ -185,7 +193,7 @@ internal sealed partial class NativeAdminClient : IDisposable
                     parameterName, parameterName + " must not contain a TopicPartition with a null topic");
             }
 
-            AdminStrings.Validate(partition.Topic(), parameterName);
+            NativeStrings.Validate(partition.Topic(), NativeStrings.InvalidAdminStringMessage, parameterName);
 
             if (seen.Add(partition))
             {
@@ -432,7 +440,7 @@ internal sealed partial class NativeAdminClient : IDisposable
                 throw new ArgumentNullException(parameterName, parameterName + " must not contain null");
             }
 
-            AdminStrings.Validate(name, parameterName);
+            NativeStrings.Validate(name, NativeStrings.InvalidAdminStringMessage, parameterName);
             if (seen.Add(name))
             {
                 keys.Add(name);
@@ -476,7 +484,7 @@ internal sealed partial class NativeAdminClient : IDisposable
             throw new ArgumentNullException(nameof(partitions));
         }
 
-        AdminStrings.Validate(name, nameof(name));
+        NativeStrings.Validate(name, NativeStrings.InvalidAdminStringMessage, nameof(name));
         TopicPartitionInfo[] partitionSnapshot = new TopicPartitionInfo[partitions.Count];
         for (int i = 0; i < partitionSnapshot.Length; i++)
         {
@@ -505,8 +513,8 @@ internal sealed partial class NativeAdminClient : IDisposable
                     throw new ArgumentNullException(nameof(configs), "configs must not contain null");
                 }
 
-                AdminStrings.Validate(entry.Key, nameof(configs));
-                AdminStrings.Validate(entry.Value, nameof(configs));
+                NativeStrings.Validate(entry.Key, NativeStrings.InvalidAdminStringMessage, nameof(configs));
+                NativeStrings.Validate(entry.Value, NativeStrings.InvalidAdminStringMessage, nameof(configs));
                 configSnapshot.Add(entry);
             }
         }
@@ -539,7 +547,7 @@ internal sealed partial class NativeAdminClient : IDisposable
             throw new ArgumentNullException(nameof(name));
         }
 
-        AdminStrings.Validate(name, nameof(name));
+        NativeStrings.Validate(name, NativeStrings.InvalidAdminStringMessage, nameof(name));
         CallMock((mock, arguments) =>
         {
             IntPtr outErr = IntPtr.Zero;
@@ -573,7 +581,7 @@ internal sealed partial class NativeAdminClient : IDisposable
             throw new ArgumentNullException(nameof(topicName));
         }
 
-        AdminStrings.Validate(topicName, nameof(topicName));
+        NativeStrings.Validate(topicName, NativeStrings.InvalidAdminStringMessage, nameof(topicName));
         CallMock((mock, arguments) =>
         {
             IntPtr outErr = IntPtr.Zero;
@@ -587,8 +595,8 @@ internal sealed partial class NativeAdminClient : IDisposable
 
     private static void ValidateNode(Node node, string parameterName)
     {
-        AdminStrings.Validate(node.Host(), parameterName);
-        AdminStrings.Validate(node.Rack(), parameterName);
+        NativeStrings.Validate(node.Host(), NativeStrings.InvalidAdminStringMessage, parameterName);
+        NativeStrings.Validate(node.Rack(), NativeStrings.InvalidAdminStringMessage, parameterName);
     }
 
     private static void ValidateNodes(IReadOnlyList<Node>? nodes, string parameterName)
@@ -636,7 +644,7 @@ internal sealed partial class NativeAdminClient : IDisposable
                     nameof(newOffsets), "newOffsets must not contain a TopicPartition with a null topic");
             }
 
-            AdminStrings.Validate(entry.Key.Topic(), nameof(newOffsets));
+            NativeStrings.Validate(entry.Key.Topic(), NativeStrings.InvalidAdminStringMessage, nameof(newOffsets));
             topics[index] = entry.Key.Topic();
             partitions[index] = entry.Key.Partition();
             values[index] = entry.Value;

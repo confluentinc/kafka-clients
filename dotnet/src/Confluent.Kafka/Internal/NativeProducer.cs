@@ -229,7 +229,10 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             KafkaException.ThrowIfFfiFailed(ref outErr);
         }
 
-        return Start(new SafeKafkaProducerHandle(view, classPointer), completionThreadName, MaxBlockMsOf(prepared), disposal);
+        NativeProducer producer =
+            Start(new SafeKafkaProducerHandle(view, classPointer), completionThreadName, MaxBlockMsOf(prepared), disposal);
+        PreviewWarning.Log();
+        return producer;
     }
 
     internal static NativeProducer CreateMock(
@@ -298,6 +301,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         }
 
         ThrowIfClosed();
+        ValidatePartitionsForTopic(topic);
         cancellationToken.ThrowIfCancellationRequested();
         if (IsMock && _completion.IsCurrentThread)
         {
@@ -352,7 +356,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         EnterUse();
         try
         {
-            DeliveryState state = new DeliveryState(_reporter, callback, record.Topic, record.Partition ?? -1);
+            KafkaFutureImpl<RecordMetadata> delivery = KafkaFutureImpl<RecordMetadata>.ForSend();
+            DeliveryState state = new DeliveryState(_reporter, delivery, callback, record.Topic, record.Partition ?? -1);
             KeepIfMock(state);
             IntPtr outErr = IntPtr.Zero;
             IntPtr future;
@@ -381,7 +386,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
                 KafkaException.ThrowIfFfiFailed(ref outErr);
             }
 
-            return new KafkaFuture<RecordMetadata>(state.Future);
+            return delivery;
         }
         finally
         {
@@ -439,6 +444,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         }
 
         ThrowIfClosed();
+        ValidatePartitionsForTopic(topic);
         if (IsMock && _completion.IsCurrentThread)
         {
             return PartitionsForBlocking(topic);
@@ -457,6 +463,16 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         }
 
         return PartitionsOf(payload);
+    }
+
+    // The mocks answer a NUL topic as Java's MockProducer does: no mock constructor takes a cluster, so the topic the
+    // C ABI cuts at the NUL finds no partitions, and an injected exception still comes first.
+    private void ValidatePartitionsForTopic(string topic)
+    {
+        if (!IsMock)
+        {
+            NativeStrings.Validate(topic, NativeStrings.InvalidTopicMessage, nameof(topic));
+        }
     }
 
     internal IReadOnlyDictionary<MetricName, IMetric> Metrics()
@@ -763,6 +779,15 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
 
     private static Exception FlushInCallback()
     {
+        try
+        {
+            Trace.TraceError(FlushInCallbackMessage);
+        }
+        catch (Exception)
+        {
+            // A throwing TraceListener must not replace the refusal.
+        }
+
         using Utf8Marshal.PinnedUtf8String message = Utf8Marshal.Pin(FlushInCallbackMessage);
         IntPtr outErr = IntPtr.Zero;
         IntPtr error = NativeMethods.ErrorKafkaMessage(message.Pointer, ref outErr);

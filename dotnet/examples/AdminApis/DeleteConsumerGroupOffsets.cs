@@ -15,7 +15,7 @@
 // Deletes a group's committed offsets for the given partitions with IAdmin.DeleteConsumerGroupOffsets. The
 // broker refuses to delete the offsets of a topic the group is still subscribed to.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DeleteConsumerGroupOffsets orders-app \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DeleteConsumerGroupOffsets orders-app \
 //         orders 0 orders 1
 
 using System;
@@ -41,7 +41,7 @@ internal static class DeleteConsumerGroupOffsets
         string group = positional[0];
 
         // Each partition once, in command-line order.
-        List<TopicPartition> partitions = [.. Cli.ParseTopicPartitions(positional[1..], required: true).Distinct()];
+        List<TopicPartition> partitions = [.. Cli.ParseTopicPartitions(positional.Skip(1).ToArray(), required: true).Distinct()];
 
         DeleteConsumerGroupOffsetsResult result = admin.DeleteConsumerGroupOffsets(group, partitions);
         foreach (TopicPartition partition in partitions)

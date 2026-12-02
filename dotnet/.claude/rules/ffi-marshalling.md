@@ -40,26 +40,23 @@ marshals strings and errors as Part A does (§A3, §A5), so it states only its o
 
 **Decision:** One `internal static class NativeMethods` (in `NativeMethods.cs`,
 the name analyzer CA1060 requires) of classic `[DllImport(...,
-Cdecl)]` declarations, uniform across `netstandard2.0` + `net8.0` + `net10.0`.
+Cdecl)]` declarations, uniform across `net462` + `netstandard2.0` + `net10.0`.
 netstandard2.0 is the floor (covers .NET Framework 4.6.2), so the modern interop
 APIs — `[LibraryImport]`, `delegate* unmanaged`, `[UnmanagedCallersOnly]`,
 `UnmanagedType.LPUTF8Str`, `Marshal.PtrToStringUTF8` — are **off-limits** (they
 don't exist on the floor). Same classic toolkit as confluent-kafka-dotnet,
 pointed at our fixed-width, handle-error ABI.
 
-**Note — support matrix (aligned with ckd 2.15.0).** We target the same reach as
-ckd's `Confluent.Kafka` — **net462 · netstandard2.0 · net8.0 · net10.0** — but
-satisfy **net462 through the `netstandard2.0` asset**, not a separate `net462`
-target. We can because we have **no Framework-specific code**: one self-built
-cdylib resolved by default `[DllImport]` probing (no `NativeLibrary` resolver, no
-distro-variant `NativeMethods`, no `#if NET462`), so a net462 build would be
-byte-identical to the ns2.0 one. ckd ships an explicit `net462` target only
-because librdkafka's loader *is* Framework-specific (`LoadNetFrameworkDelegates`,
-Mono support, hardcoded `alpine`/`centos8` DllNames) — the machinery §0.2 says
-**not** to port. The only net462-via-ns2.0 cost is the `System.Memory` facade +
-binding redirects (automatic in SDK-style projects; proven by the net462 TFM
-smoke test — §0.2 tests / CLAUDE.md §7.4). Add an explicit `net462` target later
-only if that friction bites — cheap and non-breaking.
+**Note — support matrix.** We target **net462 · netstandard2.0 · net10.0**: ckd
+2.15.0's reach (**net462 · netstandard2.0 · net8.0 · net10.0**) without `net8.0`, which
+ledger 648 dropped because .NET 8 left Microsoft support; a .NET 8 application gets the
+`netstandard2.0` asset (`dotnet/CLAUDE.md` §4 **Target frameworks**). The `net462` asset is
+the `netstandard2.0` code plus the .NET Framework native-library preload
+(`Internal/Interop/NativeMethods.NetFramework.cs`), its one Framework-specific code: one
+self-built cdylib otherwise resolved by default `[DllImport]` probing (no `NativeLibrary`
+resolver, no distro-variant `NativeMethods`). ckd's loader *is* Framework-specific
+throughout (`LoadNetFrameworkDelegates`, Mono support, hardcoded `alpine`/`centos8`
+DllNames) — the machinery §0.2 says **not** to port.
 
 ### C ABI → C# type map
 
@@ -76,6 +73,7 @@ only if that friction bites — cheap and non-breaking.
 | `T **` out-param / array | `ref IntPtr` set to `IntPtr.Zero` / `IntPtr[]` | e.g. `out_err`; `get_all` arrays. |
 | `kafka_Bytes_t` (`const uint8_t *data`, `int32_t len`) | `[StructLayout(LayoutKind.Sequential)] struct` (`KafkaBytes`) | Fixed-width ⇒ identical layout. A record (`ProducerRecord_t`) and its builder are opaque `*_t *` handles, not mirrored (§A2). |
 | `void (*cb)(...)` / `void *` | Cdecl delegate, kept alive (§A6/§B6) / `IntPtr` (`GCHandle`) | |
+| generic `void *` slot the core never reads | `IntPtr` carrying an integer id that the binding resolves | Never dereferenced, on either side; needs no `GCHandle`. First use: the mock consumers' key and value (ledger 627). |
 
 **Rule:**
 
@@ -130,7 +128,8 @@ non-goal — our signatures are already mostly blittable, not worth two sets.
   - A non-ASCII topic round-trips (guards manual UTF-8; catches `LPStr`).
   - Each `int8_t` predicate (`is_done`, `is_api_error`) reads correctly as
     `sbyte`.
-  - `NativeMethods` loads on net462, net8.0, net10.0 (TFM smoke test).
+  - `NativeMethods` loads on net462 and net10.0, and from the netstandard2.0 build on
+    net10.0 (TFM smoke test).
 
 ---
 
@@ -208,8 +207,9 @@ loading code is phase-independent.
 
 **Tests required:**
 
-  - A smoke call (`MockProducer` create → send → close) loads and works on net462,
-    net8.0, net10.0 on Windows + Linux in CI, with the native copied to output.
+  - A smoke call (`MockProducer` create → send → close) loads and works on net462 and
+    net10.0, and from the netstandard2.0 build on net10.0, on Windows + Linux in CI, with
+    the native copied to output.
   - A missing native gives a clear `DllNotFoundException`, not an obscure crash.
   - **At publish:** `dotnet pack` emits `runtimes/{rid}/native/` for every
     supported RID, and a consuming test project resolves the native **from the
@@ -227,7 +227,8 @@ are queued for the client's `__execute_callbacks`, with one exception: the produ
 and `send_with_callback_cb` fire their completion `cb` inside the call, on the calling thread,
 when the producer takes or refuses the record at once (§A1; `rust/src/ffi/producer/mod.rs:131-155`
 at `851c8d95`). No callback fires on a native thread of its own; the binding chooses the thread
-that drains. When the queue goes from empty to non-empty, the core calls the hook set with
+that drains. The one exception is the group metadata getters of §A6, which return only values the
+binding copied at the call. When the queue goes from empty to non-empty, the core calls the hook set with
 `__set_callbacks_notify`. The hook only signals. The core calls it after releasing its
 registration lock, so it can run on any thread that queues work, including a sending thread
 inside `send_with_callback_cb`, and two calls can overlap. `__set_callbacks_notify` does not wait
@@ -304,7 +305,7 @@ per-send thread and no poll loop (M19/P1, decisions 4 and 9).
    CompletionThread (1 per producer):          │       │  callback queue
      wait for the signal ◄─────────────────────│◄──────│    notify hook (empty → non-empty)
      Producer__execute_callbacks ──────────────│──────►│    runs a queued handover cb / on_completion here
-       user callback → KafkaFutureImpl.Complete│       │
+       user callback → the record's future     │       │
        Producer__set_callback_result ──────────│──────►│
    Close/Dispose: refuse calls → close → join the thread → wait for uses → destroy
 ```
@@ -421,7 +422,7 @@ awaits it (decision 9).
   - An async `Send` whose record is taken at once (`AsyncMockProducer`) completes its first
     stage synchronously, before `Send` returns.
   - Teardown settles both stages of every send exactly once, and leaves no uncompleted
-    `TaskCompletionSource` or `KafkaFutureImpl`. Two exceptions, as in Java and Python: a mock
+    `TaskCompletionSource` or record future. Two exceptions, as in Java and Python: a mock
     send left uncompleted at `Close` stays pending (`Dispose` flushes first); and a record whose
     batch a produce response did not complete, still in flight when a graceful `Close` ends, is
     dropped by the core without a delivery, so its second stage stays pending
@@ -900,6 +901,19 @@ it returns the failed future (CLAUDE.md §3, as Java's `doSend`). The mocks reth
     callback_id)` fires once, later, and the binding reports its end through
     `Producer__set_callback_result`. A plain `Send(record)` passes one too: it is what completes
     the record's future; only the user callback is absent.
+  - **The group metadata getters**, for a user's own `IConsumerGroupMetadata` passed to
+    `SendOffsetsToTransaction` (a consumer's passes the core's handle and needs none):
+    `ConsumerGroupMetadata_new_err(self_, group_id, generation_id, member_id, group_instance_id)`.
+    Unlike the forms above, the core may call them on any thread, concurrently, until the
+    operation has completed (its `# Safety`). So the binding reads the four values once, on the
+    calling thread, into one native block that `self_` points at (`ConsumerGroupMetadataValues`),
+    and the getters only return what it holds: no user code runs there, and nothing can throw.
+    The header takes `NULL` only from the group instance id getter (`Optional.empty()`): a null group
+    id or member id is refused with `ArgumentNullException` before the block is built, as Java's
+    class refuses it.
+    The handle is freed after the submit, as the core keeps its own reference; the block, in the
+    operation's completion, which the submit roots until it runs, or by the finalizer when no
+    submit took it.
 
 `RecordMetadata_copy` (the old form A) does not exist at `0035d9ff`, and the managed-only delivery
 callback of M14/P1 (the old form C) is replaced by `Callback_t`.
@@ -939,7 +953,7 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     `self_` is the only per-record identity, and `callback_id` appears only when the callback
     fires.
   - **`self_` lifetime** (decision 10): a `GCHandle` over the record's state (the user callback,
-    if any, and the record's `KafkaFutureImpl`). Keep it until `on_completion` fires, and free it
+    if any, and the record's future). Keep it until `on_completion` fires, and free it
     there, after reporting. After a send error (`out_err` set, or a handover `cb` with an error)
     keep it until the producer's destroy has returned, then free it: the callback may still fire
     once if the record reached the accumulator (BH:38221-38227, BH:38251-38254).
@@ -947,7 +961,7 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     them. `metadata` is non-null on failure too: the record's placeholder, offset -1
     (`rust/src/ffi/producer/callback.rs:29-30` at `0035d9ff`).
   - **Order** (decision 36): run the user delivery callback, if there is one; then complete the
-    record's `KafkaFutureImpl` (`Complete` / `CompleteWithError`, which releases every `Get` and
+    record's future (`Complete` / `CompleteWithError`, which releases every `Get` and
     runs the `WhenComplete` actions); then report with
     `Producer__set_callback_result(view, callback_id, NULL, error)`. On the async producer, a
     completion handled by the chain (queued behind a running async callback, or the callback's own
@@ -1030,14 +1044,15 @@ as success.
 
 ---
 
-## A7 Async / Future completion → `KafkaFutureImpl`, `Completion`, `TaskCompletionSource`
+## A7 Async / Future completion → the future engines, `Completion`, `TaskCompletionSource`
 
 **Decision (M19/P1):** one completion model. The pull-pump (the old Option A) and the push
 dispatcher (the old Option B) are both gone with the pre-`0035d9ff` ABI.
 
-  - **A record's outcome:** `on_completion` (§A6) completes the record's `KafkaFutureImpl`.
-    `KafkaFuture<RecordMetadata>` (sync) and `AsyncKafkaFuture<RecordMetadata>` (async) are views
-    over it (`dotnet/CLAUDE.md` §4 futures). The owned `KafkaFuture_t *` a send returns is freed at
+  - **A record's outcome:** `on_completion` (§A6) completes the record's future, which is its
+    flavor's engine: a `KafkaFutureImpl<RecordMetadata>`, the sync `KafkaFuture<RecordMetadata>`,
+    or an `AsyncKafkaFutureImpl<RecordMetadata>`, the async `AsyncKafkaFuture<RecordMetadata>`
+    (`dotnet/CLAUDE.md` §4 futures). The owned `KafkaFuture_t *` a send returns is freed at
     once and never read.
   - **Sync waits** (decisions 4, 4b): `Send` is the blocking `send_with_callback` (§A1). `Flush`,
     the five transaction ops, `PartitionsFor` and `Close` call their `_cb` form and wait on a
@@ -1064,7 +1079,8 @@ dispatcher (the old Option B) are both gone with the pre-`0035d9ff` ABI.
     at `851c8d95`; ledger 80, pick 4):
       - `Flush` throws at once a `KafkaException` with Java's message "KafkaProducer.flush()
         invocation inside a callback is not permitted because it may lead to deadlock."
-        (`KafkaProducer.java:1299-1300`). Python checks this itself, before calling native
+        (`KafkaProducer.java:1299-1300`), after writing that message once to `Trace.TraceError`, as
+        Java's `log.error` and Python's `_LOG.error` log it. Python checks this itself, before calling native
         (`python/confluent_kafka/producer/producer.py:593-595` at `851c8d95`); the core's
         `flush_cb` reports the same error from a `KafkaProducer`'s callback (BH:38283-38287,
         BH:38298-38313). The mocks follow Java's mock as far as the core allows:
@@ -2282,8 +2298,13 @@ ignored), and never after the consumer's destroy has returned (BH:29168-29209 at
     `local_callback` error carrying it (`kafka_common_Error_local_callback_err`, `opaque`
     a `GCHandle` over the exception, `release` a no-throw delegate that frees that
     `GCHandle`; ledger 12) and pass it to `Consumer__set_callback_result`. The core takes
-    it over, and it propagates out of the consumer call that ran the listener as the same
-    instance.
+    it over, and it propagates out of the consumer call that ran the listener: `Poll`,
+    `Unsubscribe`, and a `Subscribe` or `Assign` given an empty collection, which unsubscribes,
+    throw a `KafkaException` as the same instance and wrap any other in
+    `KafkaException("User rebalance callback throws an error")`, as Java's
+    `maybeWrapAsKafkaException` does; `Close` wraps it in
+    `KafkaException("Failed to close kafka consumer")`. Every waiting call but `Close` reads
+    its error this way (`NativeConsumer.WaitingCallException`), as Python's binding does.
   - **The partitions are borrowed** for the call: copy them out; never destroy them.
   - **Report exactly once per call**, on every path, including a method that throws
     before it returns a `Task` (the async listener, §B1). The async listener reports from
@@ -2551,10 +2572,11 @@ the core's flag's (§B1, ledger 136).
 ## C1 Drain thread, futures and teardown
 
 **Decision (M19/P1, decisions 5, 8, 4a):** every RPC returns its Result at once, as Java's
-does (`.claude/rules/admin-client.md` §1). Each future in it is a `KafkaFutureImpl`. When the
-Result is built, each native future gets one `kafka_common_KafkaFuture_get_cb`, and its delivery
-completes the `KafkaFutureImpl` on the client's drain thread. Both flavours share this path; only
-the public struct differs (`KafkaFuture` or `AsyncKafkaFuture`, `dotnet/CLAUDE.md` §4).
+does (`.claude/rules/admin-client.md` §1). Each future in it is its flavour's engine: a
+`KafkaFutureImpl` (a `KafkaFuture`) on the sync client, an `AsyncKafkaFutureImpl` (an `AsyncKafkaFuture`)
+on the async one. When the Result is built, each native future gets one `kafka_common_KafkaFuture_get_cb`,
+and its delivery completes the engine on the client's drain thread. Both flavours share this path; each
+flavour has its own engine, and the two share `FutureState<T>` (`dotnet/CLAUDE.md` §4).
 
 The C shapes (BH at `25a4d475`):
 
@@ -2608,8 +2630,9 @@ The C shapes (BH at `25a4d475`):
   - **No own-thread guard** (ledger 39). A native-backed future answers a `Get` on the drain thread
     from its handle. A derived future (`ThenApply`, `WhenComplete`, `AllOf`) has no handle: a `Get`
     on the thread that must complete it waits, as in Java and Python.
-  - **Composition** (decision 4a): `All()` and the refinements are built over `KafkaFutureImpl`
-    (`AllOf`, `ThenApply`) where Java builds them with `allOf` / `thenApply`. A Result whose Java
+  - **Composition** (decision 4a): `All()` and the refinements are built over the Result's flavour's
+    engine, `KafkaFutureImpl` or `AsyncKafkaFutureImpl` (`AllOf`, `ThenApply`), where Java builds them
+    with `allOf` / `thenApply`. A Result whose Java
     `all()` is its own future takes that future. This is Python's split (root `CLAUDE.md`,
     Futures). The C `kafka_common_KafkaFuture_all_of` and `_then_apply` are not used.
   - **Options** (ledger 176): each RPC builds its C options with `<X>Options_new`, which carries
@@ -2660,7 +2683,8 @@ lag and no drain-thread guard (decision 8).
   - A sync Result composed over Tasks (`Task.WhenAll`, an `async` projection, `ContinueWith`)
     and then blocked on (`GetAwaiter().GetResult()`, `.Wait()`, `.Result`). With
     `RunContinuationsAsynchronously` the composite needs a pool thread to complete, so a saturated
-    pool starves it. Compose over `KafkaFutureImpl` instead: its `Get` waits on the calling thread.
+    pool starves it. Compose over the sync engine, `KafkaFutureImpl`, instead: its `Get` waits on the
+    calling thread.
   - A `cb` that throws into native, or leaves its owned `error` unfreed.
   - Destroying the client inside `__execute_callbacks` (§0.3).
   - A mock `Close` that closes, frees or checks anything.

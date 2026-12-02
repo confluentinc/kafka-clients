@@ -19,7 +19,6 @@ using System.Threading.Tasks;
 
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Config;
-using Confluent.Kafka.Common.Serialization;
 using Confluent.Kafka.Internal;
 
 namespace Confluent.Kafka.Consumer;
@@ -30,80 +29,52 @@ namespace Confluent.Kafka.Consumer;
 /// <remarks>
 /// <para>
 /// The mock-only helpers (<see cref="AddRecord"/>, <see cref="SetPollException"/>,
-/// <see cref="UpdateBeginningOffset"/>, <see cref="UpdateEndOffset"/>, <see cref="UpdatePartitions"/>,
+/// <see cref="UpdateBeginningOffsets"/>, <see cref="UpdateEndOffsets"/>, <see cref="UpdatePartitions"/>,
 /// <see cref="Rebalance"/>, <see cref="LosePartitions"/>) are on this type only; hold an
 /// <see cref="AsyncMockConsumer{TKey, TValue}"/> and pass it where an <see cref="IAsyncConsumer{TKey, TValue}"/>
 /// is expected.
 /// </para>
-/// <para>
-/// Two deviations from Java's <c>MockConsumer</c>, shared with <see cref="MockConsumer{TKey, TValue}"/>: the
-/// constructor takes the deserializers, because <see cref="Poll"/> decodes bytes as
-/// <see cref="AsyncKafkaConsumer{TKey, TValue}"/> does; and <see cref="AddRecord"/> takes bytes, not a typed record.
-/// </para>
 /// </remarks>
-/// <typeparam name="TKey">The key type produced by the key deserializer.</typeparam>
-/// <typeparam name="TValue">The value type produced by the value deserializer.</typeparam>
+/// <typeparam name="TKey">The record key type.</typeparam>
+/// <typeparam name="TValue">The record value type.</typeparam>
 public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValue>
 {
     private readonly NativeConsumer _native;
-    private readonly AsyncDeserializerCall<TKey> _key;
-    private readonly AsyncDeserializerCall<TValue> _value;
+    private readonly MockRecordSlots<TKey, TValue> _slots = new MockRecordSlots<TKey, TValue>();
 
     /// <summary>
-    /// Creates a broker-free mock consumer with the default reset strategy, <c>"latest"</c>: the three-argument
-    /// constructor with <c>"latest"</c>.
+    /// Creates a broker-free mock consumer (Java <c>MockConsumer(String offsetResetStrategy)</c>).
     /// </summary>
-    /// <param name="keyDeserializer">
-    /// Deserializer for record keys, called or awaited as <see cref="AsyncKafkaConsumer{TKey, TValue}"/> does.
-    /// </param>
-    /// <param name="valueDeserializer">Deserializer for record values, as for keys.</param>
-    /// <exception cref="ConfigException">
-    /// <paramref name="keyDeserializer"/> or <paramref name="valueDeserializer"/> is null, as on
-    /// <see cref="AsyncKafkaConsumer{TKey, TValue}"/>.
-    /// </exception>
-    public AsyncMockConsumer(IAsyncDeserializer<TKey> keyDeserializer, IAsyncDeserializer<TValue> valueDeserializer)
-        : this(keyDeserializer, valueDeserializer, NativeConsumer.DefaultOffsetResetStrategy)
-    {
-    }
-
-    /// <summary>
-    /// Creates a broker-free mock consumer whose <see cref="Poll"/> decodes the records queued by
-    /// <see cref="AddRecord"/> with the two asynchronous deserializers, which it never disposes.
-    /// </summary>
-    /// <param name="keyDeserializer">
-    /// Deserializer for record keys, called or awaited as <see cref="AsyncKafkaConsumer{TKey, TValue}"/> does.
-    /// </param>
-    /// <param name="valueDeserializer">Deserializer for record values, as for keys.</param>
-    /// <param name="autoOffsetReset">
+    /// <param name="offsetResetStrategy">
     /// The reset-strategy name (<c>"earliest"</c> / <c>"latest"</c> / <c>"none"</c> /
     /// <c>"by_duration:&lt;ISO-8601&gt;"</c>).
     /// </param>
-    /// <exception cref="ConfigException">
-    /// <paramref name="keyDeserializer"/> or <paramref name="valueDeserializer"/> is null, as on
-    /// <see cref="AsyncKafkaConsumer{TKey, TValue}"/>.
-    /// </exception>
     /// <exception cref="IllegalArgumentException">
-    /// <paramref name="autoOffsetReset"/> is <see langword="null"/> ("Auto offset reset strategy is null", as
+    /// <paramref name="offsetResetStrategy"/> is <see langword="null"/> ("Auto offset reset strategy is null", as
     /// Java's <c>MockConsumer(String)</c>) or not a valid strategy.
     /// </exception>
-    public AsyncMockConsumer(
-        IAsyncDeserializer<TKey> keyDeserializer,
-        IAsyncDeserializer<TValue> valueDeserializer,
-        string autoOffsetReset)
+    public AsyncMockConsumer(string offsetResetStrategy)
     {
-        IAsyncDeserializer<TKey> key = NativeConsumer.RequireDeserializer(keyDeserializer, "key.deserializer");
-        IAsyncDeserializer<TValue> value = NativeConsumer.RequireDeserializer(valueDeserializer, "value.deserializer");
-        SerdeGuard.Check(key, DefaultMethodGuard.Consumer, disposes: false);
-        SerdeGuard.Check(value, DefaultMethodGuard.Consumer, disposes: false);
-        _key = new AsyncDeserializerCall<TKey>(key);
-        _value = new AsyncDeserializerCall<TValue>(value);
-        _native = NativeConsumer.CreateMock(autoOffsetReset);
+        _native = NativeConsumer.CreateMock(offsetResetStrategy);
+        _native.OnTornDown(_slots.Clear);
     }
 
     /// <inheritdoc/>
+    /// <param name="timeout">The maximum time to wait (must be non-negative).</param>
+    /// <param name="cancellationToken">
+    /// Cancels the wait: <c>wakeup()</c> is sent, and the <see cref="Task"/> ends with
+    /// <see cref="OperationCanceledException"/> when the poll ended before any record was delivered. A poll that
+    /// already has its records returns them, whether the token fired or not.
+    /// </param>
+    /// <remarks>
+    /// The mock removes the records a poll delivers, as Java's <c>MockConsumer.poll</c> does, so it cannot deliver
+    /// them again after a seek back. Unlike <see cref="AsyncKafkaConsumer{TKey, TValue}"/>, which drops a cancelled
+    /// poll's records and seeks back to them, this poll never drops a batch: a cancellation that comes after the
+    /// records were delivered is ignored, and one that ends the poll before any record was delivered leaves the
+    /// records added for the next <see cref="Poll"/>.
+    /// </remarks>
     public Task<ConsumerRecords<TKey, TValue>> Poll(TimeSpan timeout, CancellationToken cancellationToken = default) =>
-        _native.PollWithCallback(
-            timeout, _key, _value, cancellationToken);
+        _native.PollWithCallback(timeout, _slots, cancellationToken);
 
     /// <inheritdoc/>
     public Task Subscribe(IReadOnlyCollection<string> topics, CancellationToken cancellationToken = default) =>
@@ -289,7 +260,7 @@ public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValu
     public void Wakeup() => _native.Wakeup();
 
     /// <inheritdoc/>
-    public ConsumerGroupMetadata GroupMetadata() => _native.GroupMetadata();
+    public IConsumerGroupMetadata GroupMetadata() => _native.GroupMetadata();
 
     /// <inheritdoc/>
     public IReadOnlyCollection<TopicPartition> Assignment() => _native.Assignment();
@@ -336,61 +307,76 @@ public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValu
     public IReadOnlyDictionary<MetricName, IMetric> Metrics() => _native.Metrics();
 
     /// <summary>
-    /// Sets the beginning offset of a partition, used when <see cref="SeekToBeginning"/> resets it (Java
-    /// <c>updateBeginningOffsets</c>, one entry).
+    /// Updates the beginning offsets for the specified partitions, used when <see cref="SeekToBeginning"/> resets them
+    /// (Java <c>MockConsumer.updateBeginningOffsets(Map)</c>).
     /// </summary>
-    /// <param name="topic">The record topic.</param>
-    /// <param name="partition">The partition (non-negative).</param>
-    /// <param name="offset">The beginning offset to reset to.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="topic"/> is null.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="partition"/> is negative.</exception>
+    /// <param name="newOffsets">The beginning offsets to set.</param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="newOffsets"/> or a partition in it is null, or a partition in it has a null topic.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
-    public void UpdateBeginningOffset(string topic, int partition, long offset) =>
-        _native.UpdateBeginningOffset(topic, partition, offset);
+    /// <exception cref="ArgumentException">
+    /// A topic in <paramref name="newOffsets"/> contains a NUL character, which the native client cannot receive
+    /// unchanged.
+    /// </exception>
+    public void UpdateBeginningOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets) =>
+        _native.UpdateBeginningOffsets(newOffsets);
 
     /// <summary>
-    /// Sets the end offset of a partition, used when <see cref="SeekToEnd"/> resets it (Java
-    /// <c>updateEndOffsets</c>, one entry).
+    /// Updates the end offsets for the specified partitions, used when <see cref="SeekToEnd"/> resets them
+    /// (Java <c>MockConsumer.updateEndOffsets(Map)</c>).
     /// </summary>
-    /// <param name="topic">The record topic.</param>
-    /// <param name="partition">The partition (non-negative).</param>
-    /// <param name="offset">The end offset to reset to.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="topic"/> is null.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="partition"/> is negative.</exception>
+    /// <param name="newOffsets">The end offsets to set.</param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="newOffsets"/> or a partition in it is null, or a partition in it has a null topic.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
-    public void UpdateEndOffset(string topic, int partition, long offset) =>
-        _native.UpdateEndOffset(topic, partition, offset);
+    /// <exception cref="ArgumentException">
+    /// A topic in <paramref name="newOffsets"/> contains a NUL character, which the native client cannot receive
+    /// unchanged.
+    /// </exception>
+    public void UpdateEndOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets) =>
+        _native.UpdateEndOffsets(newOffsets);
 
     /// <summary>
-    /// Registers <paramref name="partitionCount"/> partitions of <paramref name="topic"/> for
-    /// <see cref="PartitionsFor(string, CancellationToken)"/> and <see cref="ListTopics(CancellationToken)"/> (Java
-    /// <c>updatePartitions</c>). Each partition's leader, sole replica and sole in-sync replica is the node
-    /// <c>(leaderId, leaderHost, leaderPort)</c>, with no rack and no offline replicas.
+    /// Updates the partition information for the specified topic, which <see cref="PartitionsFor(string, CancellationToken)"/> and
+    /// <see cref="ListTopics(CancellationToken)"/> answer (Java <c>MockConsumer.updatePartitions(String, List)</c>).
     /// </summary>
-    /// <param name="topic">The topic to register partition metadata for.</param>
-    /// <param name="partitionCount">The number of partitions to register (non-negative).</param>
-    /// <param name="leaderId">The leader node id for every partition.</param>
-    /// <param name="leaderHost">The leader host for every partition.</param>
-    /// <param name="leaderPort">The leader port for every partition.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="topic"/> or <paramref name="leaderHost"/> is null.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="partitionCount"/> is negative.</exception>
+    /// <param name="topic">The topic to update.</param>
+    /// <param name="partitions">The partition information.</param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> or <paramref name="partitions"/> is null, or an element of
+    /// <paramref name="partitions"/> is null or has a null topic, a null node array or a null node.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
-    public void UpdatePartitions(string topic, int partitionCount, int leaderId, string leaderHost, int leaderPort) =>
-        _native.UpdatePartitions(topic, partitionCount, leaderId, leaderHost, leaderPort);
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/>, or a topic, host or rack in <paramref name="partitions"/>, contains a NUL character,
+    /// which the native client cannot receive unchanged.
+    /// </exception>
+    public void UpdatePartitions(string topic, IReadOnlyList<PartitionInfo> partitions) =>
+        _native.UpdatePartitions(topic, partitions);
 
     /// <summary>
-    /// Queues a record for the next <see cref="Poll"/> (Java <c>addRecord</c>). The partition must be assigned.
+    /// Queues <paramref name="record"/> for the next <see cref="Poll"/> (Java <c>MockConsumer.addRecord</c>). The
+    /// record's partition must be assigned; <see cref="Poll"/> returns its key and value as the same objects.
+    /// A record that is never returned (below the position, or for a partition no longer assigned) is held until
+    /// <c>Rebalance</c>, or <c>LosePartitions</c> of its partition, discards it, or the consumer is closed. A
+    /// cancelled <see cref="Poll"/> drops no record: it returns the records it delivered, or leaves them for the
+    /// next <see cref="Poll"/>.
     /// </summary>
-    /// <param name="topic">The record topic.</param>
-    /// <param name="partition">The record partition (must be assigned; non-negative).</param>
-    /// <param name="offset">The record offset.</param>
-    /// <param name="key">The key bytes, or <see langword="null"/> for an absent key.</param>
-    /// <param name="value">The value bytes, or <see langword="null"/> for a tombstone.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="topic"/> is null.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="partition"/> is negative.</exception>
-    /// <exception cref="IllegalStateException">The consumer is closed, or the partition is not assigned.</exception>
-    public void AddRecord(string topic, int partition, long offset, byte[]? key, byte[]? value) =>
-        _native.AddRecord(topic, partition, offset, key, value);
+    /// <param name="record">The record to queue.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="record"/> is null, or its headers hold a null
+    /// header.</exception>
+    /// <exception cref="IllegalArgumentException">A header key is null.</exception>
+    /// <exception cref="ArgumentException">A header key contains a NUL character, which the native client cannot
+    /// receive unchanged.</exception>
+    /// <exception cref="IllegalStateException">The consumer is closed, or the partition is not assigned; one whose
+    /// topic holds a NUL never is.</exception>
+    /// <remarks>Java's <c>addRecord</c> refuses none of these headers; the binding refuses them as a producer
+    /// does, since the record crosses the native client. A refused record is not queued. A negative
+    /// <c>LeaderEpoch</c> or <c>DeliveryCount</c> polls back as null, which the native record stores as absent;
+    /// Java's mock returns the instance added, keeping the value.</remarks>
+    public void AddRecord(ConsumerRecord<TKey, TValue> record) => _native.AddRecord(record, _slots);
 
     /// <summary>
     /// Makes the next <see cref="Poll"/> fault with <paramref name="exception"/>, the same instance (Java
@@ -417,6 +403,10 @@ public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValu
     /// <paramref name="newOffsets"/> or a partition in it is null, or a partition in it has a null topic.
     /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
+    /// <exception cref="ArgumentException">
+    /// A topic in <paramref name="newOffsets"/> contains a NUL character, which the native client cannot receive
+    /// unchanged.
+    /// </exception>
     public void UpdateDurationOffsets(IReadOnlyDictionary<TopicPartition, long> newOffsets) =>
         _native.UpdateDurationOffsets(newOffsets);
 
@@ -459,13 +449,17 @@ public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValu
     /// </param>
     /// <returns>A <see cref="Task"/> that completes when the rebalance is done.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="newAssignment"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element or an element topic is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element or an element topic is null.
+    /// The topic of a partition in <paramref name="newAssignment"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     public Task Rebalance(
         IReadOnlyCollection<TopicPartition> newAssignment,
         CancellationToken cancellationToken = default) =>
-        _native.RebalanceWithCallback(newAssignment, cancellationToken);
+        _native.RebalanceWithCallback(newAssignment, _slots, cancellationToken);
 
     /// <summary>
     /// Simulates losing <paramref name="partitionsLost"/> without a clean revocation (Java
@@ -486,16 +480,23 @@ public sealed class AsyncMockConsumer<TKey, TValue> : IAsyncConsumer<TKey, TValu
     /// </param>
     /// <returns>A <see cref="Task"/> that completes when the partitions are lost.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="partitionsLost"/> is null.</exception>
-    /// <exception cref="ArgumentException">An element topic is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// An element topic is null.
+    /// The topic of a partition in <paramref name="partitionsLost"/> contains a NUL character, which the native client
+    /// cannot receive unchanged.
+    /// </exception>
     /// <exception cref="IllegalStateException">The consumer is closed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
     public Task LosePartitions(
         IReadOnlyCollection<TopicPartition> partitionsLost,
         CancellationToken cancellationToken = default) =>
-        _native.LosePartitionsWithCallback(partitionsLost, cancellationToken);
+        _native.LosePartitionsWithCallback(partitionsLost, _slots, cancellationToken);
 
     /// <inheritdoc/>
-    public void Dispose() => _native.Dispose();
+    public void Dispose()
+    {
+        _native.Dispose();
+    }
 
     /// <inheritdoc/>
     public ValueTask DisposeAsync() => _native.DisposeAsync();

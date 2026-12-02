@@ -17,7 +17,7 @@
 // ProducerFencedException on its next transactional call. The example prints the producer id and the new
 // epoch.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 FenceProducers my-transactional-id
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 FenceProducers my-transactional-id
 
 using System;
 using Confluent.Kafka;

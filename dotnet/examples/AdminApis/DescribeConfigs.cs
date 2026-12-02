@@ -18,7 +18,7 @@
 // With --synonyms the broker also returns the other configurations the value could come from, in order of
 // precedence, and with --documentation the description of each entry.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeConfigs --synonyms \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeConfigs --synonyms \
 //         topic orders broker 1
 
 using System;

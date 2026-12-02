@@ -18,11 +18,12 @@
 // is still open is left out of the listing, also when it was asked for by name; without it, that partition
 // is listed with its last committed offset. The call does not wait for the transaction either way.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 ListConsumerGroupOffsets orders-app \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 ListConsumerGroupOffsets orders-app \
 //         orders 0 orders 1
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Consumer;
@@ -42,7 +43,7 @@ internal static class ListConsumerGroupOffsets
         }
 
         string group = positional[0];
-        List<TopicPartition> partitions = Cli.ParseTopicPartitions(positional[1..], required: false);
+        List<TopicPartition> partitions = Cli.ParseTopicPartitions(positional.Skip(1).ToArray(), required: false);
 
         // No partitions (a null collection) means every partition with a committed offset.
         ListConsumerGroupOffsetsSpec spec =

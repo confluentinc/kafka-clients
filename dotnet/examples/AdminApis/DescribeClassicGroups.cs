@@ -16,7 +16,7 @@
 // coordinator, and per member its ids, host and assigned partitions. With --authorized-operations the broker
 // also returns the operations the caller may perform on each group.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 DescribeClassicGroups \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 DescribeClassicGroups \
 //         --authorized-operations legacy-app
 
 using System;
@@ -68,7 +68,7 @@ internal static class DescribeClassicGroups
                 // Absent unless the operations were asked for.
                 if (description.AuthorizedOperations() is { } operations)
                 {
-                    Console.WriteLine($"  authorized operations: {string.Join(", ", operations.Order())}");
+                    Console.WriteLine($"  authorized operations: {string.Join(", ", operations.OrderBy(operation => operation))}");
                 }
             }
             catch (ExecutionException e)

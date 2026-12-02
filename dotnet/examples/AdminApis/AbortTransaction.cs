@@ -21,7 +21,7 @@
 // transaction start offset in the DescribeProducers example; a negative coordinator epoch is sent as 0, as
 // Kafka's kafka-transactions.sh does.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 AbortTransaction orders 0 4001 0 5
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 AbortTransaction orders 0 4001 0 5
 
 using System;
 using Confluent.Kafka.Admin;
@@ -42,9 +42,9 @@ internal static class AbortTransaction
         }
 
         TopicPartition partition = Cli.ParseTopicPartition(positional);
-        long producerId = Cli.Parse<long>("producer id", positional[2]);
-        short producerEpoch = Cli.Parse<short>("producer epoch", positional[3]);
-        int coordinatorEpoch = Cli.Parse<int>("coordinator epoch", positional[4]);
+        long producerId = Cli.ParseLong("producer id", positional[2]);
+        short producerEpoch = Cli.ParseShort("producer epoch", positional[3]);
+        int coordinatorEpoch = Cli.ParseInt("coordinator epoch", positional[4]);
 
         AbortTransactionSpec spec = new(partition, producerId, producerEpoch, Math.Max(coordinatorEpoch, 0));
         admin.AbortTransaction(spec).All().Get();

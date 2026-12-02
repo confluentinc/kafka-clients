@@ -59,13 +59,13 @@ internal sealed class Args
                 }
 
                 string property = raw[++i];
-                args.Config[property[..separator]] = property[(separator + 1)..];
+                args.Config[property.Substring(0, separator)] = property.Substring(separator + 1);
             }
             else if (arg.StartsWith("--", StringComparison.Ordinal))
             {
-                string option = arg[2..];
+                string option = arg.Substring(2);
                 int separator = option.IndexOf('=');
-                args._options.Add(separator < 0 ? (option, null) : (option[..separator], option[(separator + 1)..]));
+                args._options.Add(separator < 0 ? (option, null) : (option.Substring(0, separator), option.Substring(separator + 1)));
             }
             else
             {
