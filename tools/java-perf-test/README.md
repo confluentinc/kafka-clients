@@ -64,7 +64,7 @@ gradle run
 | `PARTITIONS` | `-1` (broker default) | Partition count of the re-created topic; the replication factor is always the broker default. |
 | `NUM_MESSAGES` | `0` (time-based) | If > 0, run until this many messages are produced. |
 | `LIMIT_RPS` | `0` (unlimited) | Send-rate cap; the run is then bounded by `LIMIT_RPS × TEST_DURATION_SECONDS` messages or `TEST_DURATION_SECONDS` + 10 s, whichever comes first. |
-| `KEY_SIZE` | `0` (no key) | Bytes. Set to >0 to test keyed partitioning. |
+| `KEY_SIZE` | `100` (this branch; `0` = no key) | Bytes. Set to >0 to test keyed partitioning. |
 | `VALUE_SIZE` | `2048` | Bytes. |
 | `BATCH_SIZE` | `1024` (KiB → 1 MiB) | Interpreted in **KiB** (`× 1024`). Matches the C/Rust tests. |
 | `MAX_REQUEST_SIZE` | `batch × 64`, capped 8 MiB | KiB. Matches the C/Rust tests. |

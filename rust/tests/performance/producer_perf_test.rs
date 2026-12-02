@@ -193,7 +193,7 @@ impl PerfTestConfig {
             topic_name: env_or("TOPIC_NAME", "test-topic"),
             num_messages,
             limit_rps,
-            key_size: env_parse("KEY_SIZE", 0),
+            key_size: env_parse("KEY_SIZE", 100),
             value_size: env_parse("VALUE_SIZE", 2048),
             batch_size,
             max_request_size,

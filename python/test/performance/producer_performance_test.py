@@ -53,7 +53,7 @@ def message_generator(topic, key_size=100, value_size=1024,
 
 
 terminating = False
-key_size = 0
+key_size = 100
 value_size = 2048
 verified = 0
 warmup_sent = 0

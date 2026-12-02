@@ -79,7 +79,7 @@ public sealed class ProducerBenchmarkConfig
         var config = new ProducerBenchmarkConfig
         {
             TopicName = PerfEnv.GetString("TOPIC_NAME", "test-topic"),
-            KeySize = PerfEnv.GetInt("KEY_SIZE", 0),
+            KeySize = PerfEnv.GetInt("KEY_SIZE", 100),
             ValueSize = PerfEnv.GetInt("VALUE_SIZE", 2048),
             NumMessages = PerfEnv.GetLong("NUM_MESSAGES", 0),
             TestDurationSeconds = PerfEnv.GetInt("TEST_DURATION_SECONDS", 600),

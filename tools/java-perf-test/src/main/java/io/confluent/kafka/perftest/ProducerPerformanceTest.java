@@ -70,7 +70,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *                           is bounded by LIMIT_RPS * TEST_DURATION_SECONDS messages
  *                           or TEST_DURATION_SECONDS + 10 s, whichever comes first
  *                           (the time cap prints a `capped:` line, not a failure)
- *   KEY_SIZE                key size in bytes (0 = no key, default 0)
+ *   KEY_SIZE                key size in bytes (0 = no key, default 100 on this branch)
  *   VALUE_SIZE              value size in bytes (default 2048)
  *   BATCH_SIZE              batch.size in KiB (default 1024)
  *   MAX_REQUEST_SIZE        max.request.size in KiB (default 64 * BATCH_SIZE), capped at 8 MiB
@@ -120,7 +120,7 @@ public class ProducerPerformanceTest {
     private static long maxLatencyNs = 0;
 
     // --- Config from env -----------------------------------------------------
-    private static final int KEY_SIZE = envInt("KEY_SIZE", 0);
+    private static final int KEY_SIZE = envInt("KEY_SIZE", 100);
     private static final int VALUE_SIZE = envInt("VALUE_SIZE", 2048);
     private static final int MESSAGE_SIZE = KEY_SIZE + VALUE_SIZE;
     private static final String TOPIC_NAME = envOr("TOPIC_NAME", "test-topic");
