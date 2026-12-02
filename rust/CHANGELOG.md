@@ -57,7 +57,9 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
   each such record gets a buffer of its own, as in Java, and nothing is
   allocated per header. A record with headers that is kept holds its buffer
   alive (the fetch response it came in, or its decompression buffer), as a
-  `Bytes` value from `BytesDeserializer` does.
+  `Bytes` value from `BytesDeserializer` does; an application that keeps
+  records for long, such as the last record per key, should copy the headers
+  it keeps.
 - A header key that is not valid UTF-8 no longer fails `poll()` with "has
   invalid headers": the key is decoded with U+FFFD for the malformed bytes, as
   Java's `RecordHeader.key()` decodes it.
@@ -71,8 +73,8 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
   length (`kafka_Bytes_t`), with no copy and whole when the key holds a NUL
   byte. For a fetched record it points into the fetched data.
 - `kafka_common_header_Headers_add_with_key_value` copies the key once instead
-  of twice, `Headers_remove`, `Headers_last_header` and `Headers_headers`
-  compare the given key without copying it, and
+  of twice, `Headers_last_header` and `Headers_headers` compare the given key
+  without copying it, and
   `kafka_common_header_internals_RecordHeaders_with_header_slice` copies each
   header once.
 - A NULL mandatory argument (a handle, a string, a list, a map, an element, a
