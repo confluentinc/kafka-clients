@@ -24,10 +24,11 @@
 const assert = require('node:assert/strict');
 
 const { ProducerService, clampedTimeout, selectsMock } = require('../../grpc-server/grpc_server');
+const { ConsumerService } = require('../../grpc-server/grpc_consumer');
 const { kafkaErrorToProto } = require('../../grpc-server/grpc_translate');
 const { errorFfiId } = require('../../dist/internal/errors');
 const { IllegalArgumentError, IllegalStateError } = require('@confluentinc/kafka-javascript');
-const { KafkaError } = require('@confluentinc/kafka-javascript/common');
+const { KafkaError, TopicPartition } = require('@confluentinc/kafka-javascript/common');
 const { ConfigError } = require('@confluentinc/kafka-javascript/common/config');
 const {
   GroupAuthorizationError,
@@ -36,6 +37,7 @@ const {
   TopicAuthorizationError,
   UnknownServerError,
 } = require('@confluentinc/kafka-javascript/common/errors');
+const { OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, MockProducer } = require('@confluentinc/kafka-javascript/producer');
 
 // The FFI ids the server sends for the client's errors.
@@ -59,17 +61,19 @@ const NOWHERE = { 'bootstrap.servers': '127.0.0.1:9', 'max.block.ms': '500', 're
  * @typedef {{ name: string, group: string, description: string, tags: Record<string, string>, double_value?: number, string_value?: string, long_value?: string }} ProtoMetric
  */
 
-/** @type {ProducerService[]} */
+/** @type {(ProducerService | ConsumerService)[]} */
 const services = [];
 
 /**
- * A new service, closed after the test.
+ * A new service, over a ConsumerService of its own, both closed after the
+ * test.
  *
+ * @param {ConsumerService} [consumers] the ConsumerService whose group metadata it reads
  * @returns {ProducerService} the service
  */
-function newService() {
-  const service = new ProducerService();
-  services.push(service);
+function newService(consumers = new ConsumerService()) {
+  const service = new ProducerService(consumers);
+  services.push(service, consumers);
   return service;
 }
 
@@ -314,6 +318,146 @@ test('CloseTimeout takes a finite timeout, i64::MAX as no limit, and answers a n
   assert.deepEqual(await service.closeTimeout({ producer_id: absent }), {});
 });
 
+/**
+ * The mock producer the service holds under `id`.
+ *
+ * @param {ProducerService} service the service
+ * @param {string} id its producer_id
+ * @returns {MockProducer<Buffer, Buffer>} the producer
+ */
+function mockOf(service, id) {
+  const producer = service.producerFor(id);
+  assert.ok(producer instanceof MockProducer);
+  return producer;
+}
+
+/**
+ * The mock producer's transaction state: initialized, in flight, committed,
+ * aborted.
+ *
+ * @param {MockProducer<Buffer, Buffer>} producer the producer
+ * @returns {boolean[]} the four flags
+ */
+function transactionState(producer) {
+  return [
+    producer.transactionInitialized(),
+    producer.transactionInFlight(),
+    producer.transactionCommitted(),
+    producer.transactionAborted(),
+  ];
+}
+
+test('InitTransactions, BeginTransaction and CommitTransaction reach the producer', async () => {
+  const service = newService();
+  const id = await create(service, {});
+  const request = { producer_id: id };
+  assert.deepEqual(await service.initTransactions(request), {});
+  assert.deepEqual(transactionState(mockOf(service, id)), [true, false, false, false]);
+  assert.deepEqual(await service.beginTransaction(request), {});
+  assert.deepEqual(transactionState(mockOf(service, id)), [true, true, false, false]);
+  assert.deepEqual(await service.commitTransaction(request), {});
+  assert.deepEqual(transactionState(mockOf(service, id)), [true, false, true, false]);
+});
+
+test('AbortTransaction reaches the producer', async () => {
+  const service = newService();
+  const id = await create(service, {});
+  const request = { producer_id: id };
+  assert.deepEqual(await service.initTransactions(request), {});
+  assert.deepEqual(await service.beginTransaction(request), {});
+  assert.deepEqual(await service.abortTransaction(request), {});
+  assert.deepEqual(transactionState(mockOf(service, id)), [true, false, false, true]);
+});
+
+test("each transaction RPC answers the producer's error with its code and message", async () => {
+  const service = newService();
+  const id = await create(service, {});
+  const request = { producer_id: id };
+  /** @param {string} message */
+  const illegalState = (message) => ({ error: { code: KAFKA_ERROR_CODES.IllegalStateError, message } });
+  assert.deepEqual(await service.beginTransaction(request), illegalState("MockProducer hasn't been initialized for transactions."));
+  assert.deepEqual(await service.initTransactions(request), {});
+  assert.deepEqual(await service.initTransactions(request), illegalState('MockProducer has already been initialized for transactions.'));
+  assert.deepEqual(await service.commitTransaction(request), illegalState('There is no open transaction.'));
+  assert.deepEqual(await service.abortTransaction(request), illegalState('There is no open transaction.'));
+  const consumers = new ConsumerService();
+  const offsetsService = newService(consumers);
+  const producerId = await create(offsetsService, {});
+  const consumer = /** @type {{ consumer_id: number }} */ (await consumers.createConsumer({ config: {} }));
+  const stored = /** @type {{ group_metadata_id: number }} */ (
+    await consumers.groupMetadata({ consumer_id: String(consumer.consumer_id) })
+  );
+  assert.deepEqual(await offsetsService.initTransactions({ producer_id: producerId }), {});
+  assert.deepEqual(
+    await offsetsService.sendOffsetsToTransaction({
+      producer_id: producerId,
+      group_metadata_id: String(stored.group_metadata_id),
+      offsets: [{ topic: 't', partition: 0, offset: '5' }],
+    }),
+    illegalState('There is no open transaction.'),
+  );
+  // A real producer's: initTransactions against no broker times out.
+  const real = await create(service, { ...NOWHERE, 'transactional.id': 'grpc-txn' });
+  const timedOut = /** @type {{ error?: ProtoError }} */ (await service.initTransactions({ producer_id: real }));
+  assert.ok(timedOut.error);
+  assert.equal(timedOut.error.code, KAFKA_ERROR_CODES.TimeoutError);
+  assert.equal(
+    timedOut.error.message,
+    'Timeout expired after 500ms while awaiting InitProducerId. InitTransactions timed out - did not complete coordinator discovery or receive the InitProducerId response within max.block.ms.',
+  );
+});
+
+test('SendOffsetsToTransaction sends the offsets under the group metadata the ConsumerService stored', async () => {
+  const consumers = new ConsumerService();
+  const service = newService(consumers);
+  const id = await create(service, {});
+  const consumer = /** @type {{ consumer_id: number }} */ (await consumers.createConsumer({ config: {} }));
+  const stored = /** @type {{ group_metadata_id: number }} */ (
+    await consumers.groupMetadata({ consumer_id: String(consumer.consumer_id) })
+  );
+  const request = { producer_id: id };
+  assert.deepEqual(await service.initTransactions(request), {});
+  assert.deepEqual(await service.beginTransaction(request), {});
+  assert.deepEqual(
+    await service.sendOffsetsToTransaction({
+      producer_id: id,
+      group_metadata_id: String(stored.group_metadata_id),
+      offsets: [
+        { topic: 't', partition: 0, offset: '5' },
+        { topic: 't', partition: 1, offset: '9', leader_epoch: 3, metadata: 'm' },
+      ],
+    }),
+    {},
+  );
+  assert.deepEqual(await service.commitTransaction(request), {});
+  const history = mockOf(service, id).consumerGroupOffsetsHistory();
+  assert.equal(history.length, 1);
+  const [sent] = history;
+  assert.deepEqual([...sent.keys()], ['dummy.group.id']);
+  const offsets = sent.get('dummy.group.id');
+  assert.ok(offsets);
+  const t0 = offsets.get(new TopicPartition({ topic: 't', partition: 0 }));
+  const t1 = offsets.get(new TopicPartition({ topic: 't', partition: 1 }));
+  assert.ok(t0 && t0.equals(new OffsetAndMetadata({ offset: 5, leaderEpoch: null, metadata: '' })), String(t0));
+  assert.ok(t1 && t1.equals(new OffsetAndMetadata({ offset: 9, leaderEpoch: 3, metadata: 'm' })), String(t1));
+});
+
+test('SendOffsetsToTransaction naming group metadata the ConsumerService does not hold is an error', async () => {
+  const service = newService();
+  const id = await create(service, {});
+  const request = { producer_id: id };
+  assert.deepEqual(await service.initTransactions(request), {});
+  assert.deepEqual(await service.beginTransaction(request), {});
+  assert.deepEqual(await service.sendOffsetsToTransaction({ producer_id: id, group_metadata_id: '7' }), {
+    error: { code: -4, message: 'unknown group_metadata_id 7' },
+  });
+  // An absent id is the id 0, which no group metadata has.
+  assert.deepEqual(await service.sendOffsetsToTransaction({ producer_id: id }), {
+    error: { code: -4, message: 'unknown group_metadata_id 0' },
+  });
+  assert.equal(mockOf(service, id).sentOffsets(), false);
+});
+
 test('a producer id the server does not hold is an error for every call but Close, which succeeds', async () => {
   const service = newService();
   const unknown = { code: -4, message: 'unknown producer_id 42' };
@@ -322,6 +466,12 @@ test('a producer id the server does not hold is an error for every call but Clos
   assert.deepEqual(await service.flush(request), { error: unknown });
   assert.deepEqual(await service.partitionsFor({ ...request, topic: 't' }), { error: unknown });
   assert.deepEqual(await service.metrics(request), { error: unknown });
+  assert.deepEqual(await service.initTransactions(request), { error: unknown });
+  assert.deepEqual(await service.beginTransaction(request), { error: unknown });
+  assert.deepEqual(await service.commitTransaction(request), { error: unknown });
+  assert.deepEqual(await service.abortTransaction(request), { error: unknown });
+  // The producer is looked up before the group metadata.
+  assert.deepEqual(await service.sendOffsetsToTransaction({ ...request, group_metadata_id: '1' }), { error: unknown });
   assert.deepEqual(await service.close(request), {});
   assert.deepEqual(await service.closeTimeout({ ...request, timeout_ms: '10' }), {});
   // An absent id is the id 0, which no producer has.
@@ -351,14 +501,19 @@ test('the handlers answer through the gRPC callback: a response as the result, a
       service.handlers()
     );
   assert.deepEqual(Object.keys(handlers).sort(), [
+    'AbortTransaction',
+    'BeginTransaction',
     'Close',
     'CloseTimeout',
+    'CommitTransaction',
     'CreateProducer',
     'Flush',
     'GetCallbackLog',
+    'InitTransactions',
     'Metrics',
     'PartitionsFor',
     'Send',
+    'SendOffsetsToTransaction',
   ]);
   /**
    * @param {string} name the RPC
