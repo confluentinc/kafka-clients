@@ -17,9 +17,7 @@
 // Producer has no static member, so it has no runtime object.
 //
 // Left out, as on KafkaProducer (the producer package's documentation, in
-// index.ts): not in the preview, initTransactions, beginTransaction,
-// sendOffsetsToTransaction, commitTransaction and abortTransaction; for want
-// of an FFI entry point, registerMetricForSubscription,
+// index.ts), for want of an FFI entry point: registerMetricForSubscription,
 // unregisterMetricFromSubscription and clientInstanceId.
 
 import type { KafkaFuture } from '../common/kafka_future';
@@ -27,6 +25,9 @@ import type { Metric } from '../common/metric';
 import type { MetricNameMap } from '../common/metric_name_map';
 import type { PartitionInfo } from '../common/partition_info';
 import type { Duration } from '../duration';
+import type { TopicPartitionMap } from '../common/topic_partition_map';
+import type { ConsumerGroupMetadata } from '../consumer/consumer_group_metadata';
+import type { OffsetAndMetadata } from '../consumer/offset_and_metadata';
 import type { Callback } from './callback';
 import type { CloseArgs } from './kafka_producer';
 import type { ProducerRecord } from './producer_record';
@@ -41,6 +42,274 @@ import type { RecordMetadata } from './record_metadata';
  * @see KafkaProducer
  */
 export interface Producer<K = Uint8Array, V = Uint8Array> {
+  /**
+   * Needs to be called before any other methods when the `transactional.id`
+   * is set in the configuration. This method does the following:
+   *
+   * 1. Ensures any transactions initiated by previous instances of the
+   *    producer with the same `transactional.id` are completed. If the
+   *    previous instance had failed with a transaction in progress, it will
+   *    be aborted. If the last transaction had begun completion, but not yet
+   *    finished, this method awaits its completion.
+   * 2. Gets the internal producer id and epoch, used in all future
+   *    transactional messages issued by the producer.
+   *
+   * Note that this method will raise `TimeoutError` if the transactional state
+   * cannot be initialized before expiration of `max.block.ms`. It is safe to
+   * retry, but once the transactional state has been successfully
+   * initialized, this method should no longer be used.
+   *
+   * @returns resolving once the transactional state is initialized
+   * @throws `IllegalStateError` rejects with it if no `transactional.id` has
+   *   been configured
+   * @throws `UnsupportedVersionError` rejects with it, a fatal error indicating
+   *   the broker does not support transactions (i.e. if its version is lower
+   *   than 0.11.0.0)
+   * @throws `AuthorizationError` rejects with it, an error indicating that the
+   *   configured transactional.id is not authorized, or the idempotent
+   *   producer id is unavailable. See the error for more details. User may
+   *   retry this function call after fixing the permission.
+   * @throws `KafkaError` rejects with it if the producer has encountered a
+   *   previous fatal error or for any other unexpected error, or inside a
+   *   send callback of the same `KafkaProducer`
+   * @throws `TimeoutError` rejects with it if the time taken for initialize the
+   *   transaction has surpassed `max.block.ms`.
+   * @throws `InterruptError` rejects with it if the thread is interrupted while
+   *   blocked
+   * @throws `IllegalArgumentError` rejects with it when it is given an
+   *   argument
+   * @throws `TypeError` rejects with it when it is given `undefined`
+   *
+   * @remarks Calls made while another transaction call is pending reject
+   * with `ConcurrentModificationError` "Transactional methods of
+   * KafkaProducer are not safe for concurrent access." *(deviation: Java's
+   * same call shares the pending result; another throws `IllegalStateError`.
+   * Why: the core's answer. Goes when: the FFI answers as Java does.)* In a
+   * send callback the core delivers, until it has reported, after its
+   * `await`s too, each transaction call of that `KafkaProducer` rejects at
+   * once with a `KafkaError` *(deviation: Java's blocks until
+   * `max.block.ms`. Why: an awaited commit there never settles. Goes when:
+   * never.)*
+   */
+  initTransactions(): Promise<void>;
+
+  /**
+   * Should be called before the start of each new transaction. Note that
+   * prior to the first invocation of this method, you must invoke
+   * `initTransactions()` exactly one time.
+   *
+   * @returns resolving once the transaction has begun
+   * @throws `IllegalStateError` rejects with it if no `transactional.id` has
+   *   been configured or if `initTransactions()` has not yet been invoked
+   * @throws `ProducerFencedError` rejects with it if another producer with the
+   *   same transactional.id is active
+   * @throws `InvalidProducerEpochError` rejects with it if the producer has
+   *   attempted to produce with an old epoch to the partition leader. See the
+   *   error for more details
+   * @throws `UnsupportedVersionError` rejects with it, a fatal error
+   *   indicating the broker does not support transactions (i.e. if its
+   *   version is lower than 0.11.0.0)
+   * @throws `AuthorizationError` rejects with it, a fatal error indicating
+   *   that the configured `transactional.id` is not authorized. See the error
+   *   for more details
+   * @throws `KafkaError` rejects with it if the producer has encountered a
+   *   previous fatal error or for any other unexpected error
+   * @throws `IllegalArgumentError` rejects with it when it is given an
+   *   argument
+   * @throws `TypeError` rejects with it when it is given `undefined`
+   *
+   * @remarks *(deviation, as in Python: Java's returns at once. Why: it is
+   * ordered after the sends already accepted.)* At the same time as another
+   * transaction call it is refused as `initTransactions()` says, and in a
+   * send callback it rejects at once *(deviation: Java's succeeds)*.
+   */
+  beginTransaction(): Promise<void>;
+
+  /**
+   * Sends a list of specified offsets to the consumer group coordinator, and
+   * also marks those offsets as part of the current transaction. These
+   * offsets will be considered committed only if the transaction is
+   * committed successfully. The committed offset should be the next message
+   * your application will consume, i.e. `nextRecordToBeProcessed.offset`
+   * (or `ConsumerRecords.nextOffsets()`). You should also add the leader
+   * epoch as commit metadata, which can be obtained from
+   * `record.leaderEpoch` or `ConsumerRecords.nextOffsets()`.
+   *
+   * This method should be used when you need to batch consumed and produced
+   * messages together, typically in a consume-transform-produce pattern.
+   * Thus, the specified `groupMetadata` should be extracted from the used
+   * consumer via `KafkaConsumer.groupMetadata()` to leverage consumer group
+   * metadata. The full set of consumer group metadata it returns requires the
+   * brokers to be on version 2.5 or newer to understand.
+   *
+   * This method waits until the request has been received and acknowledged
+   * by the consumer group coordinator; but the offsets are not considered as
+   * committed until the transaction itself is successfully committed later
+   * (via the `commitTransaction()` call).
+   *
+   * Note, that the consumer should have `enable.auto.commit=false` and should
+   * also not commit offsets manually (via `commitSync` or `commitAsync`).
+   * This method will raise `TimeoutError` if the producer cannot resolve the
+   * metadata for the topics in `offsets` and send the offsets before
+   * expiration of `max.block.ms`.
+   *
+   * @param options - the offsets, and the consumer group metadata
+   * @returns resolving once the coordinator acknowledged the offsets
+   * @throws `IllegalStateError` rejects with it if no transactional.id has
+   *   been configured or no transaction has been started.
+   * @throws `ProducerFencedError` rejects with it, a fatal error indicating
+   *   another producer with the same transactional.id is active
+   * @throws `UnsupportedVersionError` rejects with it, a fatal error
+   *   indicating the broker does not support transactions (i.e. if its
+   *   version is lower than 0.11.0.0) or the broker doesn't support the
+   *   latest version of transactional API with all consumer group metadata
+   *   (i.e. if its version is lower than 2.5.0).
+   * @throws `UnsupportedForMessageFormatError` rejects with it, a fatal error
+   *   indicating the message format used for the offsets topic on the broker
+   *   does not support transactions
+   * @throws `AuthorizationError` rejects with it, a fatal error indicating
+   *   that the configured transactional.id is not authorized, or the consumer
+   *   group id is not authorized.
+   * @throws `CommitFailedError` rejects with it if the commit failed and cannot
+   *   be retried (e.g. if the consumer has been kicked out of the group).
+   *   Users should handle this by aborting the transaction.
+   * @throws `FencedInstanceIdError` rejects with it if this producer instance
+   *   gets fenced by broker due to a mis-configured consumer instance id
+   *   within group metadata.
+   * @throws `InvalidProducerEpochError` rejects with it if the producer has
+   *   attempted to produce with an old epoch to the partition leader. See the
+   *   error for more details
+   * @throws `KafkaError` rejects with it if the producer has encountered a
+   *   previous fatal or abortable error, or for any other unexpected error
+   * @throws `TimeoutError` rejects with it if the combined time taken for
+   *   resolving topic metadata and sending the offsets has surpassed
+   *   `max.block.ms`.
+   * @throws `InterruptError` rejects with it if the thread is interrupted while
+   *   blocked
+   * @throws `BootstrapResolutionError` rejects with it if DNS resolution of the
+   *   bootstrap servers fails within `bootstrap.resolve.timeout.ms`
+   * @throws `IllegalArgumentError` rejects with it when the given parameters
+   *   are not `{offsets, groupMetadata}`, or `groupMetadata` is null
+   *   ("Consumer group metadata could not be null", the core's)
+   * @throws `TypeError` rejects with it when `offsets` is not a
+   *   `TopicPartitionMap` of `OffsetAndMetadata`, `groupMetadata` not a
+   *   `ConsumerGroupMetadata`, a parameter is `undefined`, or a topic or the
+   *   metadata holds a null byte
+   *
+   * @remarks It is refused as `initTransactions()` says, at the same time as
+   * another transaction call or in a send callback. Any
+   * `ConsumerGroupMetadata` is taken, a `MockConsumer`'s too, as in Java.
+   */
+  sendOffsetsToTransaction(options: {
+    /**
+     * The offsets to commit: the next message your application will consume
+     * for each partition.
+     */
+    offsets: TopicPartitionMap<OffsetAndMetadata>;
+    /** The consumer group metadata, from the consumer's `groupMetadata()`. */
+    groupMetadata: ConsumerGroupMetadata;
+  }): Promise<void>;
+
+  /**
+   * Commits the ongoing transaction. This method will flush any unsent
+   * records before actually committing the transaction.
+   *
+   * Further, if any of the `send()` calls which were part of the transaction
+   * hit irrecoverable errors, this method will throw the last received error
+   * immediately and the transaction will not be committed. So all `send()`
+   * calls in a transaction must succeed in order for this method to succeed.
+   *
+   * If the transaction is committed successfully and this method returns
+   * without throwing an error, it is guaranteed that all callbacks for
+   * records in the transaction will have been invoked and completed. Note
+   * that errors thrown by callbacks are ignored; the producer proceeds to
+   * commit the transaction in any case.
+   *
+   * Note that this method will raise `TimeoutError` if the transaction cannot
+   * be committed before expiration of `max.block.ms`, but this does not mean
+   * the request did not actually reach the broker. In fact, it only indicates
+   * that we cannot get the acknowledgement response in time, so it's up to
+   * the application's logic to decide how to handle timeouts. It is safe to
+   * retry, but it is not possible to attempt a different operation (such as
+   * `abortTransaction()`) since the commit may already be in the progress of
+   * completing. If not retrying, the only option is to close the producer.
+   *
+   * @returns resolving once the transaction is committed
+   * @throws `IllegalStateError` rejects with it if no transactional.id has
+   *   been configured or no transaction has been started
+   * @throws `ProducerFencedError` rejects with it, a fatal error indicating
+   *   another producer with the same transactional.id is active
+   * @throws `UnsupportedVersionError` rejects with it, a fatal error
+   *   indicating the broker does not support transactions (i.e. if its
+   *   version is lower than 0.11.0.0)
+   * @throws `AuthorizationError` rejects with it, a fatal error indicating
+   *   that the configured transactional.id is not authorized. See the error
+   *   for more details
+   * @throws `InvalidProducerEpochError` rejects with it if the producer has
+   *   attempted to produce with an old epoch to the partition leader. See the
+   *   error for more details
+   * @throws `KafkaError` rejects with it if the producer has encountered a
+   *   previous fatal or abortable error, or for any other unexpected error
+   * @throws `TimeoutError` rejects with it if the time taken for committing
+   *   the transaction has surpassed `max.block.ms`.
+   * @throws `InterruptError` rejects with it if the thread is interrupted while
+   *   blocked
+   * @throws `IllegalArgumentError` rejects with it when it is given an
+   *   argument
+   * @throws `TypeError` rejects with it when it is given `undefined`
+   *
+   * @remarks A send is part of the transaction once its `send()` Promise has
+   * resolved. `commitTransaction()` waits for its delivery, so there's no
+   * need to await `future.get()` first. A send whose Promise hasn't resolved
+   * yet may be left out. It is refused as `initTransactions()` says, at the
+   * same time as another transaction call or in a send callback.
+   */
+  commitTransaction(): Promise<void>;
+
+  /**
+   * Aborts the ongoing transaction. Any unflushed produce messages will be
+   * aborted when this call is made. This call will throw an error immediately
+   * if any prior `send()` calls failed with a `ProducerFencedError` or an
+   * instance of `AuthorizationError`.
+   *
+   * Note that this method will raise `TimeoutError` if the transaction cannot
+   * be aborted before expiration of `max.block.ms`, but this does not mean the
+   * request did not actually reach the broker. In fact, it only indicates
+   * that we cannot get the acknowledgement response in time, so it's up to
+   * the application's logic to decide how to handle timeouts. It is safe to
+   * retry, but it is not possible to attempt a different operation (such as
+   * `commitTransaction()`) since the abort may already be in the progress of
+   * completing. If not retrying, the only option is to close the producer.
+   *
+   * @returns resolving once the transaction is aborted
+   * @throws `IllegalStateError` rejects with it if no transactional.id has
+   *   been configured or no transaction has been started
+   * @throws `ProducerFencedError` rejects with it, a fatal error indicating
+   *   another producer with the same transactional.id is active
+   * @throws `InvalidProducerEpochError` rejects with it if the producer has
+   *   attempted to produce with an old epoch to the partition leader. See the
+   *   error for more details
+   * @throws `UnsupportedVersionError` rejects with it, a fatal error
+   *   indicating the broker does not support transactions (i.e. if its
+   *   version is lower than 0.11.0.0)
+   * @throws `AuthorizationError` rejects with it, a fatal error indicating
+   *   that the configured transactional.id is not authorized. See the error
+   *   for more details
+   * @throws `KafkaError` rejects with it if the producer has encountered a
+   *   previous fatal error or for any other unexpected error
+   * @throws `TimeoutError` rejects with it if the time taken for aborting the
+   *   transaction has surpassed `max.block.ms`.
+   * @throws `InterruptError` rejects with it if the thread is interrupted while
+   *   blocked
+   * @throws `IllegalArgumentError` rejects with it when it is given an
+   *   argument
+   * @throws `TypeError` rejects with it when it is given `undefined`
+   *
+   * @remarks It is refused as `initTransactions()` says, at the same time as
+   * another transaction call or in a send callback.
+   */
+  abortTransaction(): Promise<void>;
+
   /**
    * Asynchronously send a record to a topic and invoke the provided callback
    * when the send has been acknowledged.
