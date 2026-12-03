@@ -94,6 +94,14 @@ test('the fields are own data properties, in Java order, kept by spread, JSON an
     timestamp: '5',
     headers: [{ key: 'h', value: { type: 'Buffer', data: [120] } }],
   });
+  // A bigint key or value, a Java long, is a decimal string too, which
+  // BigInt() reads back exactly.
+  const longs = new ProducerRecord({ topic: 't', key: 2n ** 63n - 1n, value: -(2n ** 63n) });
+  assert.equal(
+    JSON.stringify(longs),
+    '{"topic":"t","partition":null,"timestamp":null,"key":"9223372036854775807","value":"-9223372036854775808","headers":[]}',
+  );
+  assert.equal(BigInt(JSON.parse(JSON.stringify(longs)).value), -(2n ** 63n));
   assert.deepEqual(structuredClone(r), { ...fields, headers: {} });
   // Frozen; the headers are the record's own Headers, holding the very
   // Header objects given, as Java's new RecordHeaders(headers) does, and stay

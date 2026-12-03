@@ -214,6 +214,16 @@ test('toJSON() writes the longs as decimal strings; the record is frozen', () =>
       '"serializedKeySize":100,"serializedValueSize":1142,"headers":[{"key":"h","value":null}],"key":"key","value":"value",' +
       '"leaderEpoch":7,"deliveryCount":null}',
   );
+  // A bigint key or value, a Java long as LongDeserializer gives it, is a
+  // decimal string too, which BigInt() reads back exactly.
+  const longs = new ConsumerRecord({ topic: 't', partition: 0, offset: 7n, key: 42n, value: -(2n ** 63n) });
+  assert.equal(
+    JSON.stringify(longs),
+    '{"topic":"t","partition":0,"offset":"7","timestamp":"-1","timestampType":"NO_TIMESTAMP_TYPE",' +
+      '"serializedKeySize":-1,"serializedValueSize":-1,"headers":[],"key":"42","value":"-9223372036854775808",' +
+      '"leaderEpoch":null,"deliveryCount":null}',
+  );
+  assert.equal(BigInt(JSON.parse(JSON.stringify(longs)).value), -(2n ** 63n));
   assert.ok(Object.isFrozen(record));
   assert.throws(() => {
     // @ts-expect-error a wrong argument: the field is readonly, and the frozen object throws TypeError

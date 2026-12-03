@@ -529,8 +529,8 @@ export class ConsumerRecord<out K = never, out V = never> {
         serializedKeySize: number;
         serializedValueSize: number;
         headers: Headers_2;
-        key: K | null;
-        value: V | null;
+        key: (K extends bigint ? string : K) | null;
+        value: (V extends bigint ? string : V) | null;
         leaderEpoch: number | null;
         deliveryCount: number | null;
     };

@@ -107,6 +107,13 @@ function checkOptionalLong(value: unknown, what: string): bigint | null {
   return BigInt(value);
 }
 
+// A key or value as toJSON() writes it: a bigint, a Java long, as a decimal
+// string, which BigInt() reads back (javascript/CLAUDE.md, JavaScript Binding
+// Conventions, Types), and any other value as it is.
+function jsonOf<T>(value: T): T extends bigint ? string : T {
+  return (typeof value === 'bigint' ? value.toString() : value) as T extends bigint ? string : T;
+}
+
 // The constructor's checks of one argument: Java's, and the run-time types
 // TypeScript cannot enforce.
 
@@ -753,9 +760,10 @@ export class ProducerRecord<out K = never, out V = never> {
   }
 
   /**
-   * The record as `JSON.stringify` writes it: its fields in their order, the
-   * timestamp a decimal string (or null), which `BigInt()` reads back exactly.
-   * It ignores the key `JSON.stringify` passes.
+   * The record as `JSON.stringify` writes it: its fields in their order, with
+   * the timestamp (or null) and a `bigint` key or value as decimal strings,
+   * which `BigInt()` reads back exactly. It ignores the key `JSON.stringify`
+   * passes.
    *
    * @returns the record's fields
    *
@@ -766,16 +774,16 @@ export class ProducerRecord<out K = never, out V = never> {
     topic: string;
     partition: number | null;
     timestamp: string | null;
-    key: K | null;
-    value: V | null;
+    key: (K extends bigint ? string : K) | null;
+    value: (V extends bigint ? string : V) | null;
     headers: Headers;
   } {
     return {
       topic: this.topic,
       partition: this.partition,
       timestamp: this.timestamp === null ? null : this.timestamp.toString(),
-      key: this.key,
-      value: this.value,
+      key: jsonOf(this.key),
+      value: jsonOf(this.value),
       headers: this.headers,
     };
   }

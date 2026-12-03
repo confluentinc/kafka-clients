@@ -158,6 +158,12 @@ expectTypeOf(partition).toEqualTypeOf<number | null>();
 const recordHeaders = record.headers;
 expectTypeOf(recordHeaders).toEqualTypeOf<Headers>();
 void [topic, partition, recordHeaders];
+// toJSON() writes a bigint key or value, a Java long, as a decimal string,
+// and keeps any other.
+const longProducerRecord = new ProducerRecord({ topic: 't', key: 1n, value: 'v' });
+expectTypeOf(longProducerRecord.toJSON().key).toEqualTypeOf<string | null>();
+expectTypeOf(longProducerRecord.toJSON().value).toEqualTypeOf<string | null>();
+expectTypeOf(record.toJSON().key).toEqualTypeOf<typeof key | null>();
 // Headers: Java's members, the headers given in any of the three forms.
 const built = new Headers([new RecordHeader({ key: 'a', value: Buffer.from('1') })])
   .add(new RecordHeader({ key: 'b', value: null }))
@@ -1405,6 +1411,12 @@ expectTypeOf(ConsumerRecord.NO_TIMESTAMP).toEqualTypeOf<bigint>();
 expectTypeOf(ConsumerRecord.NULL_SIZE).toEqualTypeOf<number>();
 expectTypeOf(shortRecord.toString()).toEqualTypeOf<string>();
 expectTypeOf(shortRecord.toJSON().offset).toEqualTypeOf<string>();
+// toJSON() writes a bigint key or value, a Java long, as a decimal string,
+// and keeps any other.
+const longConsumerRecord = new ConsumerRecord({ topic: 't', partition: 0, offset: 0, key: 1n, value: 'v' });
+expectTypeOf(longConsumerRecord.toJSON().key).toEqualTypeOf<string | null>();
+expectTypeOf(longConsumerRecord.toJSON().value).toEqualTypeOf<string | null>();
+expectTypeOf(shortRecord.toJSON().value).toEqualTypeOf<number | null>();
 // ConsumerRecords: records() by partition and by topic, bare and by name.
 expectTypeOf(records.records(formsTp)).toEqualTypeOf<Array<ConsumerRecord<string, number>>>();
 expectTypeOf(records.records({ topic: 't' })).toEqualTypeOf<Array<ConsumerRecord<string, number>>>();

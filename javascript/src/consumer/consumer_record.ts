@@ -96,6 +96,13 @@ function optionalShort(value: unknown, what: string): number | null {
   return n;
 }
 
+// A key or value as toJSON() writes it: a bigint, a Java long, as a decimal
+// string, which BigInt() reads back (javascript/CLAUDE.md, JavaScript Binding
+// Conventions, Types), and any other value as it is.
+function jsonOf<T>(value: T): T extends bigint ? string : T {
+  return (typeof value === 'bigint' ? value.toString() : value) as T extends bigint ? string : T;
+}
+
 /**
  * A key/value pair to be received from Kafka. This also consists of a topic
  * name and a partition number from which the record is being received, an
@@ -670,9 +677,10 @@ export class ConsumerRecord<out K = never, out V = never> {
   }
 
   /**
-   * The record as `JSON.stringify` writes it: its fields in their order, the
-   * offset and the timestamp decimal strings, which `BigInt()` reads back
-   * exactly. It ignores the key `JSON.stringify` passes.
+   * The record as `JSON.stringify` writes it: its fields in their order, with
+   * the offset, the timestamp and a `bigint` key or value as decimal strings,
+   * which `BigInt()` reads back exactly. It ignores the key `JSON.stringify`
+   * passes.
    *
    * @returns the record's fields
    *
@@ -688,8 +696,8 @@ export class ConsumerRecord<out K = never, out V = never> {
     serializedKeySize: number;
     serializedValueSize: number;
     headers: Headers;
-    key: K | null;
-    value: V | null;
+    key: (K extends bigint ? string : K) | null;
+    value: (V extends bigint ? string : V) | null;
     leaderEpoch: number | null;
     deliveryCount: number | null;
   } {
@@ -702,8 +710,8 @@ export class ConsumerRecord<out K = never, out V = never> {
       serializedKeySize: this.serializedKeySize,
       serializedValueSize: this.serializedValueSize,
       headers: this.headers,
-      key: this.key,
-      value: this.value,
+      key: jsonOf(this.key),
+      value: jsonOf(this.value),
       leaderEpoch: this.leaderEpoch,
       deliveryCount: this.deliveryCount,
     };
