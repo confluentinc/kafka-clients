@@ -22,29 +22,39 @@
 // Not translated:
 // - testPartitioner: it builds the mock with a Cluster, Java's form the
 //   binding leaves out (Scope), so the mock's cluster is always empty.
-// - The transaction tests (shouldInitTransactions, shouldBeginTransactions,
-//   shouldCommitEmptyTransaction, the should...IfProducerGotFenced and
-//   should...IfTransactionsAreEnabled tests, the offsets tests,
-//   shouldThrowOnInitTransactionIfProducerIsClosed and the other
-//   transaction calls' ...IfProducerIsClosed tests, and
-//   shouldNotThrowOnFlushProducerIfProducerIsFenced): the binding leaves the
-//   mock's transactions out, by request.
+// - shouldThrowOnNullConsumerGroupMetadataWhenSendOffsetsToTransaction: its
+//   NullPointerException comes from Java's deprecated constructor,
+//   new ConsumerGroupMetadata(null) ("group.id can't be null"), before
+//   sendOffsetsToTransaction runs; that constructor isn't offered, as Java
+//   deprecates it, and the Python and .NET bindings skip the test too. The
+//   FFI's answer to a null group metadata, IllegalArgumentError "Consumer
+//   group metadata could not be null", is tested below.
+//
+// Java's transaction tests pass null offsets where a state check answers
+// first; the FFI reads the offsets first, refusing a null map with TypeError
+// "offsets must not be null", as .NET found, so these tests pass an empty
+// TopicPartitionMap, which reaches the same state checks. Their "ByGroupId"
+// and "ByGroupMetadata" forms are the same since Java 4.0 removed
+// sendOffsetsToTransaction(Map, String): both build Java's
+// new ConsumerGroupMetadata(groupId), whose defaults the library's factory
+// takes.
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 
 const { ExecutionError, IllegalArgumentError, IllegalStateError } = require('@confluentinc/kafka-javascript');
-const { KafkaError } = require('@confluentinc/kafka-javascript/common');
-const { RecordTooLargeError, SerializationError } = require('@confluentinc/kafka-javascript/common/errors');
+const { KafkaError, TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
+const { ProducerFencedError, RecordTooLargeError, SerializationError } = require('@confluentinc/kafka-javascript/common/errors');
 const { RecordHeader } = require('@confluentinc/kafka-javascript/common/header');
 const { IntegerSerializer, StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { MockProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/kafka-javascript/producer');
+const { OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
 // Every probe child runs with the allocator's poisoning (freed memory filled,
 // guard pages around large blocks), so a use after free or a double free in
 // the native layer, at a collection or a destroy, fails the probe.
 const { POISON } = require('../../memory/_probe');
-const { settledAfterGc } = require('../../_internal');
+const { createConsumerGroupMetadata, settledAfterGc } = require('../../_internal');
 
 /** @typedef {import('@confluentinc/kafka-javascript/common').KafkaFuture<unknown>} AnyFuture */
 /** @template T @typedef {import('@confluentinc/kafka-javascript/common/serialization').Serializer<T>} Serializer */
@@ -1963,3 +1973,758 @@ test("a mock's flush() inside a KafkaProducer's callback isn't refused", async (
     await Promise.all([producer.close(), mock.close()]);
   }
 });
+
+// ---- transactions -------------------------------------------------------------
+
+const groupId = 'group';
+const NOT_INITIALIZED = "MockProducer hasn't been initialized for transactions.";
+const NO_TRANSACTION = 'There is no open transaction.';
+const FENCED = 'MockProducer is fenced.';
+const CLOSED = 'MockProducer is already closed.';
+
+/**
+ * Java's new ConsumerGroupMetadata(groupId): generation -1, no member id, no
+ * group instance id.
+ *
+ * @param {string} id
+ */
+const groupMetadataOf = (id) => createConsumerGroupMetadata(id, -1, '', null);
+
+/**
+ * A TopicPartitionMap of Java's new OffsetAndMetadata(offset, null) by
+ * partition of `topic`.
+ *
+ * @param {Array<[number, number]>} entries partition, offset
+ */
+function commitOf(entries) {
+  /** @type {Array<[TopicPartition, OffsetAndMetadata]>} */
+  const pairs = entries.map(([partition, offset]) => [
+    new TopicPartition({ topic, partition }),
+    new OffsetAndMetadata({ offset, metadata: null }),
+  ]);
+  return new TopicPartitionMap(pairs);
+}
+
+/**
+ * A history entry as a plain object, comparable with deepEqual: group id to
+ * the partitions' `topic-partition` to offset and metadata.
+ *
+ * @param {Map<string, TopicPartitionMap<OffsetAndMetadata>>} groups
+ */
+function plain(groups) {
+  /** @type {Record<string, Record<string, string>>} */
+  const out = {};
+  for (const [group, offsets] of groups) {
+    out[group] = {};
+    for (const [tp, om] of offsets.entries()) out[group][String(tp)] = String(om);
+  }
+  return out;
+}
+
+/** @param {TopicPartitionMap<OffsetAndMetadata>} offsets */
+const plainOffsets = (offsets) => plain(new Map([['', offsets]]))[''];
+
+const EMPTY = () => new TopicPartitionMap();
+
+test('shouldInitTransactions', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  assert.ok(producer.transactionInitialized());
+  await cleanup(producer);
+});
+
+test('shouldThrowOnInitTransactionIfProducerAlreadyInitializedForTransactions', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await assert.rejects(producer.initTransactions(), {
+    constructor: IllegalStateError,
+    message: 'MockProducer has already been initialized for transactions.',
+  });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnBeginTransactionIfTransactionsNotInitialized', async () => {
+  const producer = buildMockProducer(true);
+  await assert.rejects(producer.beginTransaction(), { constructor: IllegalStateError, message: NOT_INITIALIZED });
+  await cleanup(producer);
+});
+
+test('shouldBeginTransactions', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  assert.ok(producer.transactionInFlight());
+  await cleanup(producer);
+});
+
+test('shouldThrowOnBeginTransactionsIfTransactionInflight', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await assert.rejects(producer.beginTransaction(), { constructor: IllegalStateError, message: 'Transaction already started' });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnSendOffsetsToTransactionIfTransactionsNotInitialized', async () => {
+  const producer = buildMockProducer(true);
+  await assert.rejects(producer.sendOffsetsToTransaction({ offsets: EMPTY(), groupMetadata: groupMetadataOf(groupId) }), {
+    constructor: IllegalStateError,
+    message: NOT_INITIALIZED,
+  });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnSendOffsetsToTransactionTransactionIfNoTransactionGotStarted', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await assert.rejects(producer.sendOffsetsToTransaction({ offsets: EMPTY(), groupMetadata: groupMetadataOf(groupId) }), {
+    constructor: IllegalStateError,
+    message: NO_TRANSACTION,
+  });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnCommitIfTransactionsNotInitialized', async () => {
+  const producer = buildMockProducer(true);
+  await assert.rejects(producer.commitTransaction(), { constructor: IllegalStateError, message: NOT_INITIALIZED });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnCommitTransactionIfNoTransactionGotStarted', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await assert.rejects(producer.commitTransaction(), { constructor: IllegalStateError, message: NO_TRANSACTION });
+  await cleanup(producer);
+});
+
+test('shouldCommitEmptyTransaction', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.commitTransaction();
+  assert.equal(producer.transactionInFlight(), false);
+  assert.equal(producer.transactionCommitted(), true);
+  assert.equal(producer.transactionAborted(), false);
+  await cleanup(producer);
+});
+
+test('shouldCountCommittedTransaction', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  assert.equal(producer.commitCount(), 0n);
+  await producer.commitTransaction();
+  assert.equal(producer.commitCount(), 1n);
+  await cleanup(producer);
+});
+
+test('shouldNotCountAbortedTransaction', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.abortTransaction();
+  await producer.beginTransaction();
+  await producer.commitTransaction();
+  assert.equal(producer.commitCount(), 1n);
+  await cleanup(producer);
+});
+
+test('shouldThrowOnAbortIfTransactionsNotInitialized', async () => {
+  const producer = buildMockProducer(true);
+  await assert.rejects(producer.abortTransaction(), { constructor: IllegalStateError, message: NOT_INITIALIZED });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnAbortTransactionIfNoTransactionGotStarted', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await assert.rejects(producer.abortTransaction(), { constructor: IllegalStateError, message: NO_TRANSACTION });
+  await cleanup(producer);
+});
+
+test('shouldAbortEmptyTransaction', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.abortTransaction();
+  assert.equal(producer.transactionInFlight(), false);
+  assert.equal(producer.transactionAborted(), true);
+  assert.equal(producer.transactionCommitted(), false);
+  await cleanup(producer);
+});
+
+test('shouldThrowFenceProducerIfTransactionsNotInitialized', async () => {
+  const producer = buildMockProducer(true);
+  assert.throws(() => producer.fenceProducer(), { constructor: IllegalStateError, message: NOT_INITIALIZED });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnBeginTransactionsIfProducerGotFenced', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  producer.fenceProducer();
+  await assert.rejects(producer.beginTransaction(), { constructor: ProducerFencedError, message: FENCED });
+  await cleanup(producer);
+});
+
+// Java sends a null record, which the fenced check reports first; a null
+// record is the binding's TypeError, checked before the call reaches the
+// core, so a record is sent (as for shouldThrowOnSendIfProducerIsClosed).
+test('shouldThrowOnSendIfProducerGotFenced', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  producer.fenceProducer();
+  await assert.rejects(producer.send(record1), (/** @type {Error} */ e) => {
+    assert.equal(e.constructor, KafkaError);
+    assert.equal(e.message, FENCED);
+    assert.ok(e.cause instanceof ProducerFencedError, 'The root cause of the exception should be ProducerFenced');
+    return true;
+  });
+  await cleanup(producer);
+});
+
+for (const name of [
+  'shouldThrowOnSendOffsetsToTransactionByGroupIdIfProducerGotFenced',
+  'shouldThrowOnSendOffsetsToTransactionByGroupMetadataIfProducerGotFenced',
+]) {
+  test(name, async () => {
+    const producer = buildMockProducer(true);
+    await producer.initTransactions();
+    producer.fenceProducer();
+    await assert.rejects(producer.sendOffsetsToTransaction({ offsets: EMPTY(), groupMetadata: groupMetadataOf(groupId) }), {
+      constructor: ProducerFencedError,
+      message: FENCED,
+    });
+    await cleanup(producer);
+  });
+}
+
+test('shouldThrowOnCommitTransactionIfProducerGotFenced', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  producer.fenceProducer();
+  await assert.rejects(producer.commitTransaction(), { constructor: ProducerFencedError, message: FENCED });
+  await cleanup(producer);
+});
+
+test('shouldThrowOnAbortTransactionIfProducerGotFenced', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  producer.fenceProducer();
+  await assert.rejects(producer.abortTransaction(), { constructor: ProducerFencedError, message: FENCED });
+  await cleanup(producer);
+});
+
+test('shouldPublishMessagesOnlyAfterCommitIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.send(record1);
+  await producer.send(record2);
+  assert.deepEqual(producer.history(), []);
+  await producer.commitTransaction();
+  assert.deepEqual(producer.history(), [record1, record2]);
+  await cleanup(producer);
+});
+
+test('shouldFlushOnCommitForNonAutoCompleteIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(false);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const md1 = await producer.send(record1);
+  const md2 = await producer.send(record2);
+  assert.equal(md1.isDone(), false);
+  assert.equal(md2.isDone(), false);
+  await producer.commitTransaction();
+  assert.equal(md1.isDone(), true);
+  assert.equal(md2.isDone(), true);
+  await cleanup(producer);
+});
+
+test('shouldDropMessagesOnAbortIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.send(record1);
+  await producer.send(record2);
+  await producer.abortTransaction();
+  assert.deepEqual(producer.history(), []);
+  await producer.beginTransaction();
+  await producer.commitTransaction();
+  assert.deepEqual(producer.history(), []);
+  await cleanup(producer);
+});
+
+test('shouldThrowOnAbortForNonAutoCompleteIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(false);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const md1 = await producer.send(record1);
+  assert.equal(md1.isDone(), false);
+  await producer.abortTransaction();
+  assert.equal(md1.isDone(), true);
+  await cleanup(producer);
+});
+
+test('shouldPreserveCommittedMessagesOnAbortIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.send(record1);
+  await producer.send(record2);
+  await producer.commitTransaction();
+  await producer.beginTransaction();
+  await producer.abortTransaction();
+  assert.deepEqual(producer.history(), [record1, record2]);
+  await cleanup(producer);
+});
+
+test('shouldPublishConsumerGroupOffsetsOnlyAfterCommitIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const group1 = 'g1';
+  const group1Commit = commitOf([
+    [0, 42],
+    [1, 73],
+  ]);
+  const group2 = 'g2';
+  const group2Commit = commitOf([
+    [0, 101],
+    [1, 21],
+  ]);
+  await producer.sendOffsetsToTransaction({ offsets: group1Commit, groupMetadata: groupMetadataOf(group1) });
+  await producer.sendOffsetsToTransaction({ offsets: group2Commit, groupMetadata: groupMetadataOf(group2) });
+  assert.deepEqual(producer.consumerGroupOffsetsHistory(), []);
+  await producer.commitTransaction();
+  assert.deepEqual(producer.consumerGroupOffsetsHistory().map(plain), [
+    { [group1]: plainOffsets(group1Commit), [group2]: plainOffsets(group2Commit) },
+  ]);
+  await cleanup(producer);
+});
+
+test('shouldIgnoreEmptyOffsetsWhenSendOffsetsToTransactionByGroupMetadata', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.sendOffsetsToTransaction({ offsets: EMPTY(), groupMetadata: groupMetadataOf('groupId') });
+  assert.equal(producer.sentOffsets(), false);
+  await cleanup(producer);
+});
+
+test('shouldAddOffsetsWhenSendOffsetsToTransactionByGroupMetadata', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  assert.equal(producer.sentOffsets(), false);
+  await producer.sendOffsetsToTransaction({ offsets: commitOf([[0, 42]]), groupMetadata: groupMetadataOf('groupId') });
+  assert.equal(producer.sentOffsets(), true);
+  await cleanup(producer);
+});
+
+test('shouldResetSentOffsetsFlagOnlyWhenBeginningNewTransaction', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  assert.equal(producer.sentOffsets(), false);
+  const groupCommit = commitOf([[0, 42]]);
+  await producer.sendOffsetsToTransaction({ offsets: groupCommit, groupMetadata: groupMetadataOf('groupId') });
+  await producer.commitTransaction(); // commit should not reset "sentOffsets" flag
+  assert.equal(producer.sentOffsets(), true);
+  await producer.beginTransaction();
+  assert.equal(producer.sentOffsets(), false);
+  await producer.sendOffsetsToTransaction({ offsets: groupCommit, groupMetadata: groupMetadataOf('groupId') });
+  await producer.commitTransaction(); // commit should not reset "sentOffsets" flag
+  assert.equal(producer.sentOffsets(), true);
+  await producer.beginTransaction();
+  assert.equal(producer.sentOffsets(), false);
+  await cleanup(producer);
+});
+
+test('shouldPublishLatestAndCumulativeConsumerGroupOffsetsOnlyAfterCommitIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const group = 'g';
+  await producer.sendOffsetsToTransaction({
+    offsets: commitOf([
+      [0, 42],
+      [1, 73],
+    ]),
+    groupMetadata: groupMetadataOf(group),
+  });
+  await producer.sendOffsetsToTransaction({
+    offsets: commitOf([
+      [1, 101],
+      [2, 21],
+    ]),
+    groupMetadata: groupMetadataOf(group),
+  });
+  assert.deepEqual(producer.consumerGroupOffsetsHistory(), []);
+  const expected = commitOf([
+    [0, 42],
+    [1, 101],
+    [2, 21],
+  ]);
+  await producer.commitTransaction();
+  assert.deepEqual(producer.consumerGroupOffsetsHistory().map(plain), [{ [group]: plainOffsets(expected) }]);
+  await cleanup(producer);
+});
+
+test('shouldDropConsumerGroupOffsetsOnAbortIfTransactionsAreEnabled', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const group = 'g';
+  const groupCommit = commitOf([
+    [0, 42],
+    [1, 73],
+  ]);
+  await producer.sendOffsetsToTransaction({ offsets: groupCommit, groupMetadata: groupMetadataOf(group) });
+  await producer.abortTransaction();
+  await producer.beginTransaction();
+  await producer.commitTransaction();
+  assert.deepEqual(producer.consumerGroupOffsetsHistory(), []);
+  await producer.beginTransaction();
+  await producer.sendOffsetsToTransaction({ offsets: groupCommit, groupMetadata: groupMetadataOf(group) });
+  await producer.abortTransaction();
+  await producer.beginTransaction();
+  await producer.commitTransaction();
+  assert.deepEqual(producer.consumerGroupOffsetsHistory(), []);
+  await cleanup(producer);
+});
+
+for (const name of [
+  'shouldPreserveOffsetsFromCommitByGroupIdOnAbortIfTransactionsAreEnabled',
+  'shouldPreserveOffsetsFromCommitByGroupMetadataOnAbortIfTransactionsAreEnabled',
+]) {
+  test(name, async () => {
+    const producer = buildMockProducer(true);
+    await producer.initTransactions();
+    await producer.beginTransaction();
+    const group = 'g';
+    const groupCommit = commitOf([
+      [0, 42],
+      [1, 73],
+    ]);
+    await producer.sendOffsetsToTransaction({ offsets: groupCommit, groupMetadata: groupMetadataOf(group) });
+    await producer.commitTransaction();
+    await producer.beginTransaction();
+    if (name.includes('ByGroupMetadata')) {
+      await producer.sendOffsetsToTransaction({
+        offsets: commitOf([
+          [2, 53],
+          [3, 84],
+        ]),
+        groupMetadata: groupMetadataOf('g2'),
+      });
+    }
+    await producer.abortTransaction();
+    assert.deepEqual(producer.consumerGroupOffsetsHistory().map(plain), [{ [group]: plainOffsets(groupCommit) }]);
+    await cleanup(producer);
+  });
+}
+
+test('shouldThrowOnInitTransactionIfProducerIsClosed', async () => {
+  const producer = buildMockProducer(true);
+  await producer.close();
+  await assert.rejects(producer.initTransactions(), { constructor: IllegalStateError, message: CLOSED });
+});
+
+test('shouldThrowOnBeginTransactionIfProducerIsClosed', async () => {
+  const producer = buildMockProducer(true);
+  await producer.close();
+  await assert.rejects(producer.beginTransaction(), { constructor: IllegalStateError, message: CLOSED });
+});
+
+for (const name of [
+  'shouldThrowSendOffsetsToTransactionByGroupIdIfProducerIsClosed',
+  'shouldThrowSendOffsetsToTransactionByGroupMetadataIfProducerIsClosed',
+]) {
+  test(name, async () => {
+    const producer = buildMockProducer(true);
+    await producer.close();
+    await assert.rejects(producer.sendOffsetsToTransaction({ offsets: EMPTY(), groupMetadata: groupMetadataOf(groupId) }), {
+      constructor: IllegalStateError,
+      message: CLOSED,
+    });
+  });
+}
+
+test('shouldThrowOnCommitTransactionIfProducerIsClosed', async () => {
+  const producer = buildMockProducer(true);
+  await producer.close();
+  await assert.rejects(producer.commitTransaction(), { constructor: IllegalStateError, message: CLOSED });
+});
+
+test('shouldThrowOnAbortTransactionIfProducerIsClosed', async () => {
+  const producer = buildMockProducer(true);
+  await producer.close();
+  await assert.rejects(producer.abortTransaction(), { constructor: IllegalStateError, message: CLOSED });
+});
+
+test('shouldThrowOnFenceProducerIfProducerIsClosed', async () => {
+  const producer = buildMockProducer(true);
+  await producer.close();
+  assert.throws(() => producer.fenceProducer(), { constructor: IllegalStateError, message: CLOSED });
+});
+
+test('shouldNotThrowOnFlushProducerIfProducerIsFenced', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  producer.fenceProducer();
+  await producer.flush();
+  await cleanup(producer);
+});
+
+// The binding's own.
+
+test("a null group metadata is the FFI's IllegalArgumentError, and null offsets its TypeError", async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  // @ts-expect-error Java's null group metadata
+  await assert.rejects(producer.sendOffsetsToTransaction({ offsets: EMPTY(), groupMetadata: null }), {
+    constructor: IllegalArgumentError,
+    message: 'Consumer group metadata could not be null',
+  });
+  // @ts-expect-error Java's null offsets
+  await assert.rejects(producer.sendOffsetsToTransaction({ offsets: null, groupMetadata: groupMetadataOf(groupId) }), {
+    constructor: TypeError,
+    message: 'offsets must not be null',
+  });
+  await cleanup(producer);
+});
+
+test("the new members take Java's forms: readers no argument, setters the error on its own or by name", async () => {
+  const producer = buildMockProducer(true);
+  for (const reader of /** @type {const} */ ([
+    'transactionInitialized',
+    'transactionInFlight',
+    'transactionCommitted',
+    'transactionAborted',
+    'sentOffsets',
+    'commitCount',
+    'uncommittedRecords',
+    'consumerGroupOffsetsHistory',
+    'uncommittedOffsets',
+  ])) {
+    const read = /** @type {(...args: unknown[]) => unknown} */ (producer[reader].bind(producer));
+    assert.throws(() => read(1), { constructor: TypeError, message: `${reader}() only reads: it takes no argument` }, reader);
+  }
+  const fence = /** @type {(...args: unknown[]) => unknown} */ (producer.fenceProducer.bind(producer));
+  assert.throws(() => fence(1), { constructor: IllegalArgumentError, message: 'fenceProducer() takes one of (); got a number' });
+  assert.throws(() => fence(undefined), {
+    constructor: TypeError,
+    message: 'fenceProducer() takes no argument: leave it out rather than pass undefined',
+  });
+  for (const field of ['initTransaction', 'beginTransaction', 'sendOffsetsToTransaction', 'commitTransaction', 'abortTransaction']) {
+    const setter = `set${field[0].toUpperCase()}${field.slice(1)}Exception`;
+    const set = /** @type {(...args: unknown[]) => void} */ (/** @type {any} */ (producer)[setter].bind(producer));
+    set(null);
+    set({ [`${field}Exception`]: null });
+    assert.throws(() => set('boom'), {
+      constructor: IllegalArgumentError,
+      message: `${setter}() takes one of (${field}Exception); got a string`,
+    });
+    assert.throws(() => set({ [`${field}Exception`]: 'boom' }), {
+      constructor: TypeError,
+      message: `${field}Exception must be an Error or null`,
+    });
+  }
+  await cleanup(producer);
+});
+
+test('each transaction error setter makes its call reject with the very same value; null clears it', async () => {
+  const producer = buildMockProducer(true);
+  const initError = new KafkaError('init');
+  producer.setInitTransactionException(initError);
+  await assert.rejects(producer.initTransactions(), (e) => e === initError);
+  producer.setInitTransactionException({ initTransactionException: null });
+  await producer.initTransactions();
+
+  const beginError = new IllegalStateError('begin');
+  producer.setBeginTransactionException({ beginTransactionException: beginError });
+  await assert.rejects(producer.beginTransaction(), (e) => e === beginError);
+  producer.setBeginTransactionException(null);
+  await producer.beginTransaction();
+
+  const offsetsError = new RangeError('offsets');
+  producer.setSendOffsetsToTransactionException(offsetsError);
+  await assert.rejects(
+    producer.sendOffsetsToTransaction({ offsets: commitOf([[0, 1]]), groupMetadata: groupMetadataOf(groupId) }),
+    (e) => e === offsetsError,
+  );
+  producer.setSendOffsetsToTransactionException(null);
+
+  const commitError = new Error('commit');
+  producer.setCommitTransactionException(commitError);
+  await assert.rejects(producer.commitTransaction(), (e) => e === commitError);
+  producer.setCommitTransactionException(null);
+
+  const abortError = new KafkaError('abort');
+  producer.setAbortTransactionException({ abortTransactionException: abortError });
+  await assert.rejects(producer.abortTransaction(), (e) => e === abortError);
+  producer.setAbortTransactionException(null);
+  await producer.abortTransaction();
+  assert.equal(producer.transactionAborted(), true);
+  await cleanup(producer);
+});
+
+test("uncommittedRecords() and history() return the app's own records, before and after commit and abort", async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  await producer.send(record1);
+  const pending = producer.uncommittedRecords();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0], record1);
+  assert.deepEqual(producer.history(), []);
+  // A new array each call, which the caller may change.
+  pending.push(record2);
+  assert.equal(producer.uncommittedRecords().length, 1);
+  await producer.commitTransaction();
+  assert.deepEqual(producer.uncommittedRecords(), []);
+  assert.equal(producer.history()[0], record1);
+  await producer.beginTransaction();
+  await producer.send(record2);
+  assert.equal(producer.uncommittedRecords()[0], record2);
+  await producer.abortTransaction();
+  assert.deepEqual(producer.uncommittedRecords(), []);
+  assert.deepEqual(producer.history(), [record1]);
+  await cleanup(producer);
+});
+
+test('uncommittedOffsets() and consumerGroupOffsetsHistory() return new collections each call, the leader epoch and metadata kept', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const offsets = new TopicPartitionMap([
+    [new TopicPartition({ topic, partition: 0 }), new OffsetAndMetadata({ offset: 7n, leaderEpoch: 3, metadata: 'm' })],
+  ]);
+  await producer.sendOffsetsToTransaction({ offsets, groupMetadata: groupMetadataOf('g') });
+  const uncommitted = producer.uncommittedOffsets();
+  assert.ok(uncommitted instanceof Map);
+  assert.notEqual(uncommitted, producer.uncommittedOffsets());
+  const om = /** @type {TopicPartitionMap<OffsetAndMetadata>} */ (uncommitted.get('g')).get(new TopicPartition({ topic, partition: 0 }));
+  assert.ok(om !== null && om.equals(new OffsetAndMetadata({ offset: 7n, leaderEpoch: 3, metadata: 'm' })), String(om));
+  uncommitted.clear();
+  assert.equal(producer.uncommittedOffsets().size, 1);
+  await producer.commitTransaction();
+  assert.equal(producer.uncommittedOffsets().size, 0);
+  const history = producer.consumerGroupOffsetsHistory();
+  assert.equal(history.length, 1);
+  assert.notEqual(history, producer.consumerGroupOffsetsHistory());
+  assert.deepEqual(plain(history[0]), { g: plainOffsets(offsets) });
+  producer.clear();
+  assert.deepEqual(producer.consumerGroupOffsetsHistory(), []);
+  await cleanup(producer);
+});
+
+test("a transaction call in the mock's own send callback is not refused, as Java's mock refuses none", async () => {
+  const producer = buildMockProducer(false);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  /** @type {Promise<string> | undefined} */
+  let inCallback;
+  await producer.send({
+    record: record1,
+    callback: () => {
+      // Not awaited: an awaited one would wait for this callback's report.
+      inCallback = producer.initTransactions().then(
+        () => 'resolved',
+        (/** @type {Error} */ e) => `${e.name}: ${e.message}`,
+      );
+    },
+  });
+  producer.completeNext();
+  assert.equal(await inCallback, 'IllegalStateError: MockProducer has already been initialized for transactions.');
+  await producer.commitTransaction();
+  assert.equal(producer.transactionCommitted(), true);
+  await cleanup(producer);
+});
+
+test('commitTransaction() of a non-autoComplete mock runs the waiting callbacks, and rejects with what one threw, the transaction committed all the same (a recorded deviation)', async () => {
+  const producer = buildMockProducer(false);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  /** @type {string[]} */
+  const ran = [];
+  const boom = new Error('boom');
+  await producer.send({ record: record1, callback: () => void ran.push('first') });
+  await producer.send({
+    record: record2,
+    callback: () => {
+      ran.push('second');
+      throw boom;
+    },
+  });
+  await assert.rejects(producer.commitTransaction(), (e) => e === boom);
+  assert.deepEqual(ran, ['first', 'second']);
+  // Java's commit throws before it changes anything: the transaction stays in
+  // flight with its records. The core's mock has committed (this pins it, so a
+  // core fix is noticed).
+  assert.equal(producer.transactionCommitted(), true);
+  assert.equal(producer.transactionInFlight(), false);
+  assert.equal(producer.commitCount(), 1n);
+  assert.deepEqual(producer.history(), [record1, record2]);
+  assert.deepEqual(producer.uncommittedRecords(), []);
+  await cleanup(producer);
+});
+
+test('abortTransaction() of a non-autoComplete mock rejects with what a callback threw, the transaction aborted all the same (a recorded deviation)', async () => {
+  const producer = buildMockProducer(false);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const boom = new Error('boom');
+  await producer.send({
+    record: record1,
+    callback: () => {
+      throw boom;
+    },
+  });
+  await assert.rejects(producer.abortTransaction(), (e) => e === boom);
+  // Java's abort throws before it changes anything; the core's mock has aborted.
+  assert.equal(producer.transactionAborted(), true);
+  assert.equal(producer.transactionInFlight(), false);
+  assert.deepEqual(producer.uncommittedRecords(), []);
+  assert.deepEqual(producer.history(), []);
+  await cleanup(producer);
+});
+
+for (const method of /** @type {const} */ (['commitTransaction', 'abortTransaction'])) {
+  test(`${method}() rejects with a callback Promise's rejection, as flush() does`, async () => {
+    const producer = buildMockProducer(false);
+    await producer.initTransactions();
+    await producer.beginTransaction();
+    const later = new Error('later');
+    await producer.send({ record: record1, callback: () => Promise.reject(later) });
+    await assert.rejects(producer[method](), (e) => e === later);
+    // Raised once: a later flush() has nothing left to raise.
+    await producer.flush();
+    await cleanup(producer);
+  });
+
+  test(`${method}() checks its form first: a form error rejects at once, while a callback's Promise is pending`, async () => {
+    const producer = buildMockProducer(false);
+    await producer.initTransactions();
+    await producer.beginTransaction();
+    /** @type {(value?: unknown) => void} */
+    let release = () => {};
+    const held = new Promise((resolve) => (release = resolve));
+    await producer.send({ record: record1, callback: () => held });
+    producer.completeNext();
+    const call = /** @type {(...args: unknown[]) => Promise<void>} */ (producer[method].bind(producer));
+    const refused = await Promise.race([
+      call(1).then(
+        () => 'resolved',
+        (/** @type {Error} */ e) => `${e.name}: ${e.message}`,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 300)),
+    ]);
+    assert.equal(refused, `IllegalArgumentError: ${method}() takes one of (); got a number`);
+    release();
+    await producer[method]();
+    await cleanup(producer);
+  });
+}

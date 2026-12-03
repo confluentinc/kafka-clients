@@ -16,12 +16,6 @@
  * The public classes of Java's `org.apache.kafka.clients.producer` this
  * client has.
  *
- * Not in the preview yet: `MockProducer`'s transaction state
- * (`fenceProducer`, `transactionInitialized`, `transactionInFlight`,
- * `transactionCommitted`, `transactionAborted`, `sentOffsets`,
- * `commitCount`, `uncommittedRecords`, `consumerGroupOffsetsHistory`,
- * `uncommittedOffsets`) and its transaction error fields.
- *
  * Left out because the C FFI has no entry point for them:
  * `KafkaProducer.clientInstanceId`, `registerMetricForSubscription` and
  * `unregisterMetricFromSubscription`, and `MockProducer`'s

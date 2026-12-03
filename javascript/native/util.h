@@ -596,6 +596,8 @@ napi_value js_mock_producer_clear(napi_env env, napi_callback_info info);
 napi_value js_mock_producer_set_error(napi_env env, napi_callback_info info);
 napi_value js_mock_producer_complete_next(napi_env env, napi_callback_info info);
 napi_value js_mock_producer_state(napi_env env, napi_callback_info info);
+napi_value js_mock_producer_offsets(napi_env env, napi_callback_info info);
+napi_value js_mock_producer_fence(napi_env env, napi_callback_info info);
 napi_value js_producer_send(napi_env env, napi_callback_info info);
 napi_value js_producer_flush(napi_env env, napi_callback_info info);
 napi_value js_producer_partitions_for(napi_env env, napi_callback_info info);
