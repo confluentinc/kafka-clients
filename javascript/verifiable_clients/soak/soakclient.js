@@ -40,7 +40,7 @@
 const os = require('node:os');
 
 const { ArgumentParser, ArgumentParserError, HelpRequested, logger: makeLogger, parseProperties } = require('../_common');
-const { SoakMetrics } = require('./soak_metrics');
+const { OtelSink, SoakMetrics } = require('./soak_metrics');
 
 const { TopicPartitionMap, TopicPartition } = require('@confluentinc/kafka-javascript/common');
 const {
@@ -299,11 +299,10 @@ class SoakClient {
     this.disprate = Math.max(1, Math.trunc(this.rate * 10));
     this.statusIntervalMs = (1000 * this.disprate) / this.rate;
     const hostname = os.hostname();
-    this.metrics = new SoakMetrics({
-      path: args.metricsFile,
-      baseTags: { host: `${SOAK_CLIENT_TOKEN}-${hostname}-${this.topic}`, testid: this.testid, variant: this.variant },
-      prefix: METRIC_PFX,
-    });
+    const baseTags = { host: `${SOAK_CLIENT_TOKEN}-${hostname}-${this.topic}`, testid: this.testid, variant: this.variant };
+    this.metrics = new SoakMetrics({ path: args.metricsFile, baseTags, prefix: METRIC_PFX, otel: OtelSink.create(baseTags, this.logger) });
+    // The previous sample of the process's CPU time, for cpu.user and cpu.system.
+    this.lastCpu = null;
     this.run = true;
     this.stopWakers = new Set();
     this.msgid = 0;
@@ -732,6 +731,22 @@ class SoakClient {
 
   /** Samples the process's resources into the gauges (python's get_rusage). */
   sampleResources() {
+    // CPU time since the previous sample as a percentage of one core, from
+    // the second sample on, as python's calc_rusage_deltas.
+    const now = performance.now();
+    const cpu = process.cpuUsage();
+    if (this.lastCpu !== null && now > this.lastCpu.at) {
+      const elapsedUs = (now - this.lastCpu.at) * 1000;
+      const userCpu = (100 * (cpu.user - this.lastCpu.usage.user)) / elapsedUs;
+      const systemCpu = (100 * (cpu.system - this.lastCpu.usage.system)) / elapsedUs;
+      // Node gives maxRSS in KiB on every platform.
+      const maxRss = process.resourceUsage().maxRSS / 1024;
+      this.metrics.setGauge('cpu.user', userCpu);
+      this.metrics.setGauge('cpu.system', systemCpu);
+      this.metrics.setGauge('memory.rss.max', maxRss);
+      this.logger.info(`User CPU: ${userCpu.toFixed(1)}%, System CPU: ${systemCpu.toFixed(1)}%, MaxRSS ${maxRss.toFixed(3)} MiB`);
+    }
+    this.lastCpu = { at: now, usage: cpu };
     const memory = process.memoryUsage();
     const mib = 1024 * 1024;
     this.metrics.setGauge('memory.rss', memory.rss / mib);
@@ -779,7 +794,7 @@ class SoakClient {
     return verdict;
   }
 
-  /** Closes the producer (every outstanding record settles first) and the metrics. */
+  /** Closes the producer (every outstanding record settles first), then the metrics and their export. */
   async terminate() {
     try {
       await this.producer.close();
@@ -788,7 +803,7 @@ class SoakClient {
       this.logger.error(`producer: close failed: ${error && error.name}: ${error && error.message}`);
     }
     this.sampleResources();
-    this.metrics.close();
+    await this.metrics.close();
   }
 }
 
@@ -934,15 +949,19 @@ async function main(argv) {
   }
 
   let watchdog = null;
+  /** @type {number | null} The run's exit code, once the run has ended. */
+  let finished = null;
   const shutdown = () => {
     if (watchdog !== null) return;
     process.stdout.write('Termination signal received, shutting down...\n');
     // The shutdown watchdog: flush() and close() have no time limit, and a
     // wedged shutdown must not need a human. Exits EXIT_WEDGED, which the
-    // supervisor restarts.
+    // supervisor restarts. After the run has ended, only an export to a
+    // collector that does not answer can still hold the process (up to the
+    // exporter's timeout), so the watchdog then exits with the run's code.
     watchdog = setTimeout(() => {
       process.stderr.write('Shutdown watchdog expired, hard-exiting\n');
-      process.exit(EXIT_WEDGED);
+      process.exit(finished ?? EXIT_WEDGED);
     }, args.shutdownTimeout * 1000);
     watchdog.unref();
     soak.requestStop();
@@ -982,7 +1001,8 @@ async function main(argv) {
   }
   await soak.terminate();
   soak.finalReport();
-  return exitCode(soak);
+  finished = exitCode(soak);
+  return finished;
 }
 
 /**
