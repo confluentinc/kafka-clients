@@ -952,13 +952,13 @@ blocks:
     # (ESLint and scripts/lint_rules.js), the linter's own tests (Jest's lint
     # project) and the format check. Most of its time goes to the lint
     # project's mutation test, which reruns every rule over a copy of src/ and
-    # native/ once per injected violation, so it grows with the rules: the
-    # limit is 45 minutes to leave room. It installs Node.js 22 and the
-    # devDependencies (ESLint, Prettier) from the public npm registry, as the
-    # verify-javascript jobs do.
+    # native/ once per injected violation, so it grows with the rules and with
+    # the code they read: the admin client took it past 45 minutes, so the
+    # limit is 90. It installs Node.js 22 and the devDependencies (ESLint,
+    # Prettier) from the public npm registry, as the verify-javascript jobs do.
     dependencies: []
     execution_time_limit:
-      minutes: 45
+      minutes: 90
     task:
       prologue:
         commands:

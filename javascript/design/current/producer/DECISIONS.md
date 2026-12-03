@@ -1,7 +1,7 @@
 # JavaScript producer: decisions log
 
-What was decided while aligning and completing the JavaScript producer (PRs #312 and #333), why, and where each
-decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
+What was decided while aligning and completing the JavaScript producer (PRs #312 and #333), and while building the
+admin client (its own PR, stacked on #312: entries 36 to 54), why, and where each decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
 `05abb9564`. The plan is `PLAN-producer-completion.md` in this folder. `javascript/CLAUDE.md` holds the binding's own
 rules and readings. Newest entries are at the end; dates are in IST.
 
@@ -443,3 +443,308 @@ rules and readings. Newest entries are at the end; dates are in IST.
     happen: marked **(conventions conflict)** in `javascript/CLAUDE.md` ("Threads and liveness") for the rules' owner.
     **Superseded on 2026-11-25** by the rules' owner's rule (JS conventions, Lifetime): nothing warns about a client
     that's never closed, and the "Not decided yet" row is gone, so the mark goes.
+
+## An admin future's outcome after the call (decided by the owner, 2026-11-21)
+
+36. **A `MockAdminClient` call's futures show their outcome on a later turn of the event loop, not when the call
+    returns** *(deviation)*. Java's `MockAdminClient` completes every future before it returns, so a test can read
+    `isDone()`, `isCompletedExceptionally()` and `getNow()` right after the call, and a `thenApply` / `whenComplete`
+    registered then runs inside the registering call. Here the core's mock completes its futures inside the call, but
+    `kafka_common_KafkaFuture_get_cb`, through which an admin future learns its outcome (its wait starts when its
+    Result is made), answers even a completed future from a task it spawns on the core's runtime. That
+    answer can reach the client's callback queue after the call returns, so draining the queue at the end of the call
+    (as `MockProducer`'s pump does for its callbacks) races the task. A pump was built and measured: 5 of 20
+    back-to-back `describeCluster()` calls were done at return. The JS rules forbid the blocking
+    `kafka_common_KafkaFuture_get`, which Python uses to read a done future. `await get()` is unaffected; `isDone()`,
+    `isCompletedExceptionally()` and `getNow()` show the outcome, and a `thenApply` / `whenComplete` registered
+    right after the call runs, on a later turn, once the task answers (the binding runs the answer from its queue,
+    never inside the call). The same holds for a `KafkaAdminClient` future
+    the core fails at once (a call after `close()`, an unrepresentable topic name). Marked on `MockAdminClient` and
+    on `KafkaFuture`'s `isDone()`, `isCompletedExceptionally()`, `getNow()`, `thenApply()` and `whenComplete()`. Goes when the core queues a completed future's answer before
+    `get_cb` returns (a separate core PR); the binding then answers its queued callbacks once at the end of each
+    call, as `MockProducer` does.
+
+## The admin client (decided by the owner, 2026-11-20)
+
+37. **The admin client is its own PR, stacked on #312**, on one branch, `dev/javascript-admin-client`. The removal of
+    the producer's never-closed warning went on #312 (entry 35), so the admin PR holds only the admin work. The admin
+    client gets no never-closed warning either (entry 35).
+38. **A map keyed by a value class is a class of its own, one per key type, built as `TopicPartitionMap` is**
+    *(js-only)*: `UuidMap` and `TopicPartitionReplicaMap` (`common`), `ConfigResourceMap` (`common/config`),
+    `AclBindingMap` and `AclBindingFilterMap` (`common/acl`), `ClientQuotaEntityMap` (`common/quota`), and
+    `MemberToRemoveSet` (`admin`), the set form, for `RemoveMembersFromConsumerGroupOptions`' members. JavaScript has
+    no value equality for map keys (JS conventions, Class family, Q25). Each keys its entries by a string made from
+    the fields its Java class's `equals` compares, keeps the original keys, and has `TopicPartitionMap`'s API. Where
+    Java takes such a map, only its class is taken, and a plain `Map` is a `TypeError` with a hint. The seven names
+    are invented names, which the JS conventions ask to list: they go to the rules' owner (entry 52), and a rename he asks
+    for is a mechanical change before release.
+39. **The admin data classes are the seven `*Description` classes**: `TopicDescription`, `ConsumerGroupDescription`,
+    `ClassicGroupDescription`, `MemberDescription`, `TransactionDescription`, `LogDirDescription` and
+    `UserScramCredentialsDescription` (JS conventions, Class family, Q9: the generator keeps the list). Their
+    getters are frozen `readonly` fields, and a collection they hold is read-only. Every other admin class keeps
+    Java's methods, and `PartitionInfo` stays as it is. Fields and methods meet inside one result
+    (`description.partitions[0].leader().host`), so the README and the migration guide say which classes have
+    fields. Naming the seven in the JS conventions' list goes to the rules' owner (entry 52).
+40. **Each class's TSDoc is written with its code, and its wording reviewed once, after the code** (JS conventions,
+    Documentation, Q64). The code reviews read the docs for their contract, not their wording.
+41. **Tests run the way the review does: once per group of phases**, over all of the group's commits together, and
+    the failures are fixed together, each fix a `fixup!` commit on its phase. Between commits the code is only
+    compiled.
+42. **The examples are tested by a JavaScript test**, `test/integration/admin_examples.test.js`, apart from the Rust
+    tests: it runs each example as a user does (`node examples/admin/<rpc>.js …`) against the scratch broker of
+    `make test-integration`. Since 2026-11-22 the examples, the producer's included, are also type-checked against
+    the package's own types (`make typecheck-examples`) and linted with typescript-eslint's type-checked rules, so a
+    wrong API call in an example fails a check (`javascript/CLAUDE.md`, "The rule linter").
+
+## The admin client: settled by the rules or a decided case (2026-11-20)
+
+43. **Values cross the FFI as the Python binding's rows say.** A value class a call takes crosses as a C handle built
+    through its C constructor or builder, as the producer builds a `ProducerRecord`; a value class returned is read
+    through its accessors into plain values, from which TypeScript builds the class, as the producer does for
+    `PartitionInfo` and `Node`. A Result keeps its native result handle while it lives, as Python's `AdminResult`
+    does: the futures it lends out stay valid until the Result and every future over them are gone.
+44. **An admin future's wait starts when its Result is made.** `getNow()`, `isDone()`, `isCancelled()` and
+    `isCompletedExceptionally()` are synchronous, and the binding calls no blocking C function (JS conventions,
+    Futures and waiting), so the outcome must already be in JavaScript when the core completes the future, as
+    Java's admin thread completes it. No Promise is made until a `get()` or `toCompletionStage()`, so a failed
+    future nobody reads raises no unhandled rejection. A record's future keeps its lazy wait (entry 15). The
+    outcome reaches JavaScript on a later turn of the event loop (entry 36).
+45. **`MockAdminClient` stays public** (`.claude/rules/admin-client.md` §9, as in Rust, C, Python and .NET), and it
+    wraps the FFI's mock (JS conventions, Implementation over the FFI, Q62). `AdminClient`, Java's abstract base
+    class, is not translated, as in Python and .NET.
+46. **The admin client's invented names follow decided patterns:** `AdminClientConfigs` (as `ProducerConfigs`), the
+    admin client's `CloseArgs` (the `*Args` options types), `[Symbol.asyncDispose]` on both clients, and `toJSON()`
+    on the value classes. They are listed in `lint-mapping.json`.
+47. **An RPC after `close()` returns its Result, whose futures fail with the core's error.** The binding keeps no
+    closed flag (JS conventions, Q61: "Python's deviations for the admin calls … don't carry over").
+48. **A negative `close` timeout rejects with `IllegalArgumentError("The timeout cannot be negative.")`** on a
+    `KafkaAdminClient`, Java's message, and the client stays open: a temporary check of the binding's, as the JS
+    conventions now say (Signatures, from #327's `5f4732c10`), since the FFI's `close_timeout()` reads a negative value
+    as zero (2026-11-30; it was read as zero until then). `MockAdminClient.close()` makes none, as Java's mock's
+    `close(Duration)` is empty. A negative `timeoutMs` in the options is sent as `0`, which Java's `calcDeadlineMs` makes of it; `null` is
+    `default.api.timeout.ms` (JS conventions, Signatures, Q22).
+49. **A map keyed by strings that a call takes** (`createPartitions`, `updateFeatures`, the specs of
+    `listConsumerGroupOffsets`) is a `Map` or a plain object. A plain object given alone is the options object, so
+    the map goes under its parameter name (JS conventions, Signatures, Q15).
+50. **An option class's reader with a Java name of its own keeps it**: `validateOnly(true)` sets,
+    `shouldValidateOnly()` reads, and `validateOnly()` with no argument is a `TypeError` (JS conventions, Class
+    family, Q17, the text of 2026-11-13, which decides the inline comment on Q17 of 2026-11-10).
+
+## Core issues found by the admin client (2026-11-22)
+
+51. **Divergences of the core's admin client and its C API from Java's**, found by the ported tests and the reviews.
+    Each is a core change, so a blocker by entry 3, handed to the core team and not fixed in the binding; where the
+    binding's answer differs from Java's because of one, the admin package's documentation (`src/admin/index.ts`)
+    marks it *(deviation)*, with its Goes when, except two marked on `MockAdminClient`'s class doc, which that
+    documentation points to: the futures not done when the call returns (entry 36, also on `KafkaFuture`) and
+    `createDelegationToken` with no renewer.
+    - **The FFI's mock answers through the Result where Java's mock throws from the call.** Java's
+      `MockAdminClient` throws `UnsupportedOperationException` ("Not implemented yet") from the calls it does not
+      implement; the core's mock fails their futures instead: `createPartitions`, a non-empty `deleteRecords`, the
+      group calls (`describeConsumerGroups`, `describeClassicGroups`, `deleteConsumerGroups`,
+      `deleteConsumerGroupOffsets`, `alterConsumerGroupOffsets`, `removeMembersFromConsumerGroup`), `electLeaders`,
+      `listOffsets` with a timestamp spec, `listConsumerGroupOffsets` with other than one group, the ACL, quota and
+      SCRAM calls, and the transaction and producer calls. Given an empty collection, several of them answer where
+      Java throws. An RPC's entry point reports no error at the call but a caught panic, so no binding can follow
+      Java there.
+    - **The core's mock throws other classes, or none, where Java's mock throws:** `createTopics` on
+      `new MockAdminClient()` (Java: `IndexOutOfBoundsException`, from `Node.noNode()`'s id; the core:
+      `IllegalArgumentError`); `Builder.controller(index)` out of range and `numBrokers` shrinking below the log-dir
+      list (Java: `IndexOutOfBoundsException`; the core: `IllegalArgumentError`); `setFetchesRemainingUntilVisible`
+      on an unknown topic (Java: a bare `RuntimeException`; the core: `IllegalArgumentError`);
+      `controller(null)` (Java: `IllegalArgumentException` "The controller node must be in the list of brokers";
+      the FFI: `TypeError`); `addTopic` with a null name (Java adds a topic named null; the FFI: `TypeError`);
+      `alterReplicaLogDirs` with a broker id beyond the log dirs, `listPartitionReassignments` after the topic is
+      deleted or shrinks, and a BROKER resource named `abc` in `describeConfigs` and `incrementalAlterConfigs`
+      (Java's mock throws `IndexOutOfBoundsException`, a bare `RuntimeException` or `NumberFormatException`; the
+      core fails the future); `listOffsets` on a partition never seeded (Java's mock: a `NullPointerException`; the
+      core: offset -1); `listConsumerGroupOffsets(groupId)` with seeded offsets (Java 4.4's default spec has null
+      partitions, which Java's mock dereferences; the core answers every offset);
+      `alterPartitionReassignments` on an unknown partition (Java's mock: `UnknownTopicOrPartitionException` with no
+      message; the core: "This server does not host this topic-partition."); `createDelegationToken` with no renewer
+      (Java's mock: `IndexOutOfBoundsException` from the call; the core: a failed future, `IllegalArgumentError`
+      "createDelegationToken requires at least one renewer: …"; the FFI enum has no id for
+      `IndexOutOfBoundsException` yet); `describeDelegationToken` with null owners, Java's default (Java's mock: a
+      `NullPointerException`; the core lists every token). Where Java's mock returns null, the core's mock returns
+      an empty list or `UNKNOWN`.
+    - **`get_cb` answers a completed future from a task it spawns** (`kafka_common_KafkaFuture_get_cb`), so no
+      binding can have a mock's future done when the RPC returns (entry 36).
+    - **Nulls the C API cannot carry**, which Java reads only later, or never: a null topic name in `deleteTopics` and
+      `describeTopics` (Java fails that topic's future with `InvalidTopicException`), a `NewTopic` with a null name
+      (Java fails its future with "The given topic name 'null' cannot be represented in a request."), a null group id
+      or group instance id, a null transactional id, a null isolation level, election type, spec,
+      `OffsetAndMetadata` or seeded offset, a null HMAC, a null quota entity map or op key, a null filter state or
+      producer id, a null `FeatureUpdate` or upgrade type, a null `AbortTransactionSpec` partition, and null options.
+      The FFI refuses them at the call (`TypeError`), or reads them as another value: a `NaN` quota as null, a null
+      log directory in `alterReplicaLogDirs` as `""` (Java's request carries a null path, which fails it), and a
+      null feature name in `updateFeatures` as `""`, by which the mock keys its Result and words its message.
+    - **`update_features_with_options` reads the options and each update before the core's checks**, so a null
+      option, update or upgrade type is reported before Java's "Feature updates can not be null or empty." and
+      "Provided feature can not be empty.".
+    - **`KafkaAdminClient#nodeFor` with a BROKER or BROKER_LOGGER resource whose name is not a number**: Java throws
+      `NumberFormatException` from `describeConfigs` and `incrementalAlterConfigs`; the core reads it as "any
+      broker", so the call returns, the broker refuses the resource ("Broker id must be an integer, but it is: abc"),
+      and its future fails with `InvalidRequestError`.
+    - **`RemoveMembersFromConsumerGroupResult.memberResult` for a member not in the request**: the core's message is
+      "Member other was not included in the original request", where Java prints the member's `Object.toString()`.
+      A client's Result and one built through Java's constructor give different texts.
+    - **Java's five-parameter `MockAdminClient.addTopic(…, usesTopicId)`** has no entry point, so it is left out.
+
+## Open questions for the owner (2026-11-22)
+
+52. **Open, each waiting for the owner or the rules' owner** (none blocks the admin client; the code records the
+    current choice):
+    - **Q24, strings that skip `encodeLikeJava`.** The rule lists the string serializer, the headers code and the
+      config code, and says topic names skip it; the admin client adds the SCRAM upsertion's password, which Java
+      turns into bytes with `getBytes(UTF_8)`. Every other admin string (ACL resource names, principals, hosts, user
+      names, group ids, transactional ids, feature names) crosses as a C string, which writes a lone surrogate as U+FFFD where
+      Java writes `?`. A Result keyed by such a string is rebuilt from the core's keys, so it no longer finds the
+      caller's own object: `createAcls([b]).values().get(b)` is `null` for a resource name `'a\uD800b'`, where
+      Java's map is keyed by the caller's object. Should these strings go through `encodeLikeJava`, should the
+      Results key by the caller's objects, or is this an accepted limit? The JS conventions' Q24 list would also gain the
+      SCRAM password, or a principle in its place ("wherever Java turns a `String` into bytes with
+      `getBytes(UTF_8)`").
+    - **`ClientQuotaFilterComponent.match()`** has three states in Java (an `Optional` that is itself null for
+      `ofEntityType`, empty for `ofDefaultEntity`, or a name) and two in `T | null`: both of the first two read as
+      `null`, as in Python. The class keeps the three for `equals`, `hashCode`, `toString`, `toJSON` and the wire. Is
+      a Types row wanted, or is the loss accepted?
+    - **`OptionalLong` typed `bigint | null`**, the composition of the JS conventions' `long` and `Optional<T>` rows (Python's
+      table lists `OptionalLong` with `Optional`), and a returned `Map<Integer, V>` as a `Map<number, V>` (a
+      `ReadonlyMap` for Java's unmodifiable view). Answered by #327's Types table (`86fe9bb7f`), which has both rows;
+      a returned `Set<MemberToRemove>` still has none of its own (entry 38).
+    - **`Throwable` typed `unknown`** (`ElectLeadersResult.partitions()`, `ListGroupsResult.errors()`). Answered by
+      #327's Types row (`72696c244`): a returned `Throwable` is `Error`, and only a place that can hold what the user's
+      code threw (an error's `cause`, the error a `whenComplete` action gets) stays `unknown`; both methods now resolve
+      to `Error`s (2026-11-30).
+    - **The invented names, for the JS conventions' list:** `MemberToRemoveSet` and the other six classes of entry 38, and the
+      seven data classes of entry 39 for the JS conventions' data-class list.
+    - **For the rules' owner, smaller points:** whether an `*Options` class whose Java class has a public constructor
+      with an argument (`ListOffsetsOptions`, `RemoveMembersFromConsumerGroupOptions`) gets the keyed constructor
+      (built: it does not, as Python's rule says); Python's rule-4 sentence for a null the C API cannot carry, which
+      Java reads only later (built: a `TypeError` at the call, marked *(deviation)*); Python's nullability rule (a
+      `| null` only where Java gives null a meaning); and where a Java mock's `UnsupportedOperationException`
+      surfaces when the FFI's mock answers through the Result (entry 51).
+
+## `toJSON()` on `Node` and `PartitionInfo` (decided by the owner, 2026-11-21)
+
+53. **`Node` and `PartitionInfo` get `toJSON()` on #312's branch, not in the admin PR.** Value classes have
+    `toJSON()` (`javascript/CLAUDE.md`, "Java shape, JS idiom"; entry 46), and #312's `Node` and `PartitionInfo`,
+    the producer's `partitionsFor()` value, had none: `JSON.stringify` wrote a `PartitionInfo` as `{}`, while a
+    `Node`, a data object, already wrote its fields. With it, a `Node` writes the same fields a spread of it gives,
+    and a `PartitionInfo` its topic, partition, leader and replica lists, each node in its own JSON form. Both
+    classes are #312's code, so the owner put the change on #312's branch, as its own commit, on 2026-11-21, rather
+    than in the admin PR's diff; the admin branch takes it when it is rebased onto #312.
+
+## The admin client's null checks (2026-11-30)
+
+54. **The binding repeats none of Java's null checks** (the JS conventions, Errors, Q35, Q36; a review comment on the
+    admin PR asked for it). Every null check of the admin client was listed and sorted into three cases:
+    1. a **plain TypeScript class** (value class, options, spec, a Result built in TypeScript) follows Java's own
+       body: the check stays where Java throws, and goes where Java takes the null;
+    2. an **FFI call whose entry point refuses the NULL**: the binding's check goes, the addon passes the NULL on, and
+       the FFI's `LocalNullPointerError` reaches the caller as a `TypeError` with the FFI's message (`fromNative`),
+       whose parameter names are the C ones (`new_topics must not be null`);
+    3. an **FFI call that cannot carry the null** (the addon builds a value whose C constructor refuses it, a
+       `TopicPartition`'s topic, an HMAC passed as bytes): the check stays, as a temporary deviation whose Goes when is
+       the FFI change that would carry the null. A constructor's refusal is not case 2: the caller never called that constructor, and Java's
+       constructor takes the null; the check goes when the constructor takes it and the core then answers as Java
+       does.
+
+    Where the FFI refuses a null that Java takes, the call fails at once where Java fails the future later. Changing
+    the FFI so that it takes such a null, or reports it as Java does, is a separate item, to be evaluated for every
+    binding before any FFI change is made; this round changes no FFI. Where a kept check is one Java makes after
+    reading the options, null options are reported first, as Java does; elsewhere the FFI's order decides when
+    several arguments are null. Java was read in `kafka/` 4.4.0 and run (`kafka-clients-4.4.0.jar` with
+    `bootstrap.servers=localhost:1`, its `MockAdminClient` from the test fixtures); "later" means the future fails
+    once the request is built. The checks, by call:
+
+    | Call or class | Null | FFI or TS | Java 4.4.0 | FFI today | Decision |
+    |---|---|---|---|---|---|
+    | `Admin.create` | `configs` | FFI | NPE at the call | `AdminClientConfig_new`: "props must not be null" | drop (2) |
+    | every RPC with options | `options` (`optionsFirst`) | FFI | NPE at the call | "options must not be null", after the other arguments | drop (2); kept only before a kept check Java makes after the options |
+    | `createTopics` | `newTopics`, an element | FFI | NPE at the call | "new_topics must not be null" / "... contain null" | drop (2) |
+    | `createTopics` | a `NewTopic`'s replica list | FFI | taken, AT | "replicas_assignments must not be null", in the `NewTopic` constructor the addon calls | keep, temporary |
+    | `deleteTopics`, `describeTopics` | the names, a `TopicCollection` | FFI | NPE / IAE at the call | "topics must not be null", "topic_names must not be null" | drop (2) |
+    | `deleteTopics` | a topic id | FFI | NPE at the call | "topics must not contain null" | drop (2) |
+    | `describeTopics` | a topic id | FFI | that id's future fails `InvalidTopicException` | "topics must not contain null" | drop (2) |
+    | `createPartitions` | the map, a value | FFI | NPE at the call | "new_partitions must not be null" / "... contain null" | drop (2) |
+    | `deleteRecords` | the map, a key | FFI | NPE at the call | "records_to_delete must not be null" / "... contain null" | drop (2) |
+    | `deleteRecords` | a value | FFI | taken, fails later | "records_to_delete must not contain null" | drop (2) |
+    | `describeConfigs` | the resources, an element | FFI | NPE at the call | "config_resources must not be null" / "... contain null" | drop (2) |
+    | `incrementalAlterConfigs` | the map, a key | FFI | NPE at the call | "configs must not be null" / "... contain null" | drop (2) |
+    | `incrementalAlterConfigs` | an ops list, an op | FFI | taken, IE | "configs must not contain null" | drop (2) |
+    | `incrementalAlterConfigs` | an op's `configEntry`, `opType` | FFI | taken, IE | `AlterConfigOp_new`: "config_entry must not be null", "operation_type must not be null" | keep, temporary |
+    | `listConfigResources` | the types, a type | FFI | taken, IE | "config_resource_types must not be null" / "... contain null" | drop (2) |
+    | `describeLogDirs` | the brokers, a broker | FFI | NPE at the call | "brokers must not be null" / "... contain null" | drop (2) |
+    | `alterReplicaLogDirs` | the map, a key | FFI | NPE at the call | "replica_assignment must not be null" / "... contain null" | drop (2) |
+    | `describeReplicaLogDirs` | the replicas, an element | FFI | NPE at the call | "replicas must not be null" / "... contain null" | drop (2) |
+    | `updateFeatures` | the map | FFI | NPE at the call | "feature_updates must not be null" | drop (2) |
+    | `updateFeatures` | a `FeatureUpdate` | FFI | taken, IE | "feature_updates must not contain null" | drop (2) |
+    | `updateFeatures` | an upgrade type | FFI | taken, IE | `FeatureUpdate_new`: "upgrade_type must not be null" | keep, temporary |
+    | `describeConsumerGroups`, `describeClassicGroups`, `deleteConsumerGroups` | the ids | FFI | NPE at the call | "group_ids must not be null" | drop (2) |
+    | the same three | an id | FFI | a lone null: IAE at the call ("Unexpected size of key set: expected >= 1, but got 0"); beside others: taken, its future fails later | "group_ids must not contain null" | drop (2) |
+    | `listConsumerGroupOffsets` | `groupId`, the specs map, a key | FFI | IAE / NPE at the call | "group_id must not be null", "group_specs must not be null" / "... contain null" | drop (2) |
+    | `listConsumerGroupOffsets` | a spec | FFI | taken, fails later | "group_specs must not contain null" | drop (2) |
+    | `listConsumerGroupOffsets` | a spec's partition | FFI | taken, fails later | "topic_partitions must not contain null" | drop (2) |
+    | `alterConsumerGroupOffsets` | `groupId` | FFI | IAE at the call | "group_id must not be null" | drop (2) |
+    | `alterConsumerGroupOffsets` | the map, a key, a value | FFI | taken, fails later | "offsets must not be null" / "... contain null" | drop (2) |
+    | `deleteConsumerGroupOffsets` | `groupId` | FFI | IAE at the call | "group_id must not be null" | drop (2) |
+    | `deleteConsumerGroupOffsets` | the partitions, an element | FFI | taken, fails later | "partitions must not be null" / "... contain null" | drop (2) |
+    | `removeMembersFromConsumerGroup` | `groupId` | FFI | the future never completes | "group_id must not be null" | drop (2) |
+    | `removeMembersFromConsumerGroup` | a member | FFI | NPE at the call | "members must not contain null" | drop (2) |
+    | `removeMembersFromConsumerGroup` | a member's group instance id | FFI | taken, fails later | `MemberToRemove_new`: "group_instance_id must not be null" | keep, temporary |
+    | `electLeaders` | the election type | FFI | taken, AT | "election_type must not be null" | drop (2) |
+    | `electLeaders` | a partition | FFI | taken, AT | "partitions must not contain null" | drop (2) |
+    | `alterPartitionReassignments` | the map, a key | FFI | NPE at the call | "reassignments must not be null" / "... contain null" | drop (2) |
+    | `listPartitionReassignments` | the set, an element | FFI | NPE at the call | "partitions must not be null" / "... contain null" | drop (2) |
+    | `listOffsets` | the map, a key | FFI | NPE at the call | "topic_partition_offsets must not be null" / "... contain null" | drop (2) |
+    | `listOffsets` | the options' isolation level | FFI | taken, fails later | `ListOffsetsOptions_with_isolation_level`: "isolation_level must not be null" | keep, temporary |
+    | every call taking partitions | a `TopicPartition` with a null topic | FFI | taken, fails per partition (`electLeaders`: AT) | `TopicPartition_new`: "topic must not be null" | keep, temporary |
+    | `AlterConsumerGroupOffsetsResult.partitionResult` | `partition` | FFI | a future failing IAE "Alter offset for partition "null" was not attempted" | "partition must not be null" at the call | drop (2) |
+    | `CreateTopicsResult.config` and its three siblings | `topic` | FFI (client), TS (constructor) | NPE at the call | `CreateTopicsResult_*`: "topic must not be null" | drop on the client's Result (2); keep on a Result built in TypeScript (1) |
+    | `createAcls`, `deleteAcls` | the collection, an element | FFI | NPE at the call | "acls" / "filters must not be null" / "... contain null" | drop (2) |
+    | `describeAcls` | `filter` | FFI | NPE at the call | "filter must not be null" | drop (2) |
+    | `describeClientQuotas` | `filter` | FFI | taken, IE | "filter must not be null" | drop (2) |
+    | `describeClientQuotas` | the components, a component | FFI | taken, IE | `ClientQuotaFilter_contains`: "components must not be null" / "... contain null" | keep, temporary |
+    | `alterClientQuotas` | the entries, an entry | FFI | NPE at the call | "entries must not be null" / "... contain null" | drop (2) |
+    | `alterClientQuotas` | an entity, its entries, the ops, an op, an op's key | FFI | taken, IE (a null key: AT) | the quota constructors refuse each | keep, temporary |
+    | `describeUserScramCredentials` | a user | FFI | skipped by the request builder | "users must not contain null" | the binding leaves null users out, as Java's builder does |
+    | `alterUserScramCredentials` | the list, an element | FFI | NPE at the call | "alterations must not be null" / "... contain null" | drop (2) |
+    | `createDelegationToken` | the options' renewers, a renewer | FFI | NPE at the call | `CreateDelegationTokenOptions_set_renewers`: "renewers must not be null" / "... contain null" | drop (2) |
+    | `renewDelegationToken`, `expireDelegationToken` | `hmac` | FFI | taken, AT | read as an empty HMAC | keep, temporary |
+    | `describeDelegationToken` | an owner | FFI | taken, IE | "owners must not contain null" | drop (2) |
+    | `describeTransactions`, `fenceProducers` | the ids | FFI | NPE at the call | "transactional_ids must not be null" | drop (2) |
+    | `describeTransactions`, `fenceProducers` | an id | FFI | IAE at the call, or its future fails | "transactional_ids must not contain null" | drop (2) |
+    | `forceTerminateTransaction` | the id | FFI | IAE at the call | "transactional_id must not be null" | drop (2) |
+    | `describeProducers` | the partitions, an element | FFI | NPE at the call | "partitions must not be null" / "... contain null" | drop (2) |
+    | `abortTransaction` | the spec, its partition | FFI | NPE at the call | "spec must not be null", "topic_partition must not be null" | drop (2) |
+    | `listTransactions` | a filtered state, a producer id | FFI | taken, AT | "states" / "producer_ids must not contain null" | drop (2) |
+    | `MockAdminClient` constructor, `Builder.brokers` | a broker | FFI | stored | "brokers must not contain null" | drop (2) |
+    | `MockAdminClient.addTopic` | the partitions, an element | FFI | NPE at the call | "partitions must not be null" / "... contain null" | drop (2) |
+    | `MockAdminClient.update*Offsets` | the map | FFI | NPE at the call | "new_offsets must not be null" | drop (2) |
+    | `MockAdminClient.update*Offsets` | a key | FFI | stored | "new_offsets must not contain null" | drop (2) |
+    | `MockAdminClient.update*Offsets` | a value | FFI | stored, NPE when read | read as 0 | keep, temporary |
+    | `MockAdminClient.Builder` feature levels, group configs | a key; a level | FFI | stored (a level NPEs at `build()`) | refused at the setter | drop (2) |
+    | `MockAdminClient.Builder.defaultGroupConfigs` | a value | FFI | stored | read as `""` | keep, temporary |
+    | `MockAdminClient.Builder.brokerLogDirs` | an inner list, a string | FFI | stored | "broker_log_dirs must not contain null" | drop (2) |
+    | `Config`, `ClassicGroupDescription`'s and `ConsumerGroupDescription`'s members, `MemberAssignment`, `NewPartitionReassignment`, `PartitionReassignment`, `ScramCredentialInfo`, `UserScramCredentialAlteration` and its subclasses, `UserScramCredentialsDescription`, `AccessControlEntry(Filter)`, `AclBinding(Filter)`, `ResourcePattern(Filter)`, `ClientQuotaFilterComponent`, `KafkaPrincipal`, `TopicPartitionReplica`, `TopicPartitionInfo`, `TopicCollection`, `RemoveMembersFromConsumerGroupOptions`, `ListGroupsOptions`, `ListTransactionsOptions` | their constructor's or setter's arguments | TS | NPE (or `requireNonNull`) | n/a | keep (1) |
+    | `FeatureUpdate`, `GroupListing`, `MemberToRemove`, `DelegationToken`, `TokenInformation`, `AclBindingFilter`, `AccessControlEntryFilter`, `ResourcePatternFilter`, the enums' `valueOf` / `fromString` / `parse`, `Uuid.fromString` and `compareTo` | the method's argument or field | TS | NPE where Java dereferences it | n/a | keep (1) |
+    | `ListOffsetsResult`, `DescribeConsumerGroupsResult`, `DescribeClassicGroupsResult`, `DeleteRecordsResult`, `AlterClientQuotasResult`, `AlterUserScramCredentialsResult` | null futures | TS | NPE where Java reads them | n/a | keep (1) |
+    | `DescribeConsumerGroupsResult`, `DescribeClassicGroupsResult` constructors | a null key or a null future | TS | taken (`all()` NPEs on a null future) | n/a | drop (1): taken, as Java does |
+    | `LogDirDescription` | `replicaInfos` | TS | the constructor takes it; `replicaInfos()` then throws NPE (`unmodifiableMap(null)`) | n/a | drop (1): taken; the field reads null, a deviation in the package doc (it is a field, set at construction) |
+    | `NewTopic` | a null replica list | TS | taken | n/a | drop (1): taken; `createTopics` keeps its check |
+    | `TopicDescription` | the partitions, a partition, an operation | TS | taken (stored as given; only `toString` dereferences the partitions, NPE) | n/a | drop (1): taken; `toString` throws `TypeError` where Java's throws NPE |
+    | `ConsumerGroupDescription`, `ClassicGroupDescription` | an operation | TS | taken (the set is stored as given) | n/a | drop (1): taken |
+
+    "AT" marks a null Java takes and then cannot serialize: its admin thread throws `NullPointerException` outside a
+    `try` and exits, the call's futures never complete, and every later call fails with `TimeoutException` "The
+    AdminClient thread has exited." (run against a fake broker; `MockClient` never serializes, so it hides this). "IE"
+    is Java's "Internal error sending <call> to <node>." future. Corrected on 2026-11-30 after a review: the
+    `createTopics` replica list and both `electLeaders` rows are AT, not "fails later"; four checks the C API can carry
+    (the election type, a spec, an owner, a filter member) are dropped, the addon now passing their NULL; and the
+    description classes store the nulls Java's constructors store.
+
+    The admin module doc's null deviation is now short: it names the nulls the FFI refuses where Java takes them, and
+    the checks the binding keeps.
+    Run-time type checks (an element of another type, a string where an iterable belongs) are not null checks and
+    stay, as the JS conventions list them (Implementation over the FFI).
