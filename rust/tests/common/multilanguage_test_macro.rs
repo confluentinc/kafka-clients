@@ -23,9 +23,9 @@
 //! `name__grpc_dotnet_async`, `name__grpc_js`. The double underscore is
 //! intentional so the backend label is easy to grep for in `cargo test` output.
 //!
-//! `__grpc_js` drives the Node.js producer. The binding has no admin client
-//! yet, so this macro and `multilanguage_consumer_test!` have a `__grpc_js` arm
-//! and the admin macro has none. [`crate::multilanguage_js_test`] expands to
+//! `__grpc_js` drives the Node.js client: this macro,
+//! `multilanguage_consumer_test!` and `multilanguage_admin_test!` each have a
+//! `__grpc_js` arm. [`crate::multilanguage_js_test`] expands to
 //! that arm alone, for a scenario that runs on the JavaScript backend only.
 //!
 //! Every backend that runs in a container behind gRPC shares the `__grpc_`
@@ -83,7 +83,7 @@ macro_rules! multilanguage_test {
         );
     };
     ($(#[$attr:meta])* $name:ident, $body:ident, $cluster_config:expr) => {
-        ::paste::paste! {
+        ::pastey::paste! {
             // Double underscore is intentional so backend labels are
             // easy to grep in cargo test output, hence non_snake_case.
             $(#[$attr])*
@@ -209,7 +209,7 @@ macro_rules! multilanguage_js_test {
         );
     };
     ($(#[$attr:meta])* $name:ident, $body:ident, $cluster_config:expr) => {
-        ::paste::paste! {
+        ::pastey::paste! {
             $(#[$attr])*
             #[cfg(feature = "multilanguage-tests")]
             #[expect(non_snake_case)]

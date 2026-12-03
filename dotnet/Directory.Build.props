@@ -26,6 +26,13 @@
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all" />
   </ItemGroup>
 
+  <!-- The test projects run with the clients' preview warning off (src/Confluent.Kafka/Internal/PreviewWarning.cs),
+       so a run that creates thousands of clients writes no line to standard error for each; PreviewWarningTests
+       turns it back on for its own tests. A .NET Framework test run does not read this option. -->
+  <ItemGroup Condition="'$(IsTestProject)' == 'true'">
+    <RuntimeHostConfigurationOption Include="Confluent.Kafka.DisablePreviewWarning" Value="true" />
+  </ItemGroup>
+
   <!-- Common package metadata (Authors/Company = Confluent Inc.). -->
   <PropertyGroup>
     <Authors>Confluent Inc.</Authors>
@@ -44,7 +51,22 @@
        dotnet/v<version> tag releases it (.semaphore/semaphore.yml, the "Release (.NET):" blocks). The one
        <Version> element in this file: cargo xtask bump-version and the release scripts read and write it. -->
   <PropertyGroup>
-    <Version>4.4.0-alpha.1</Version>
+    <Version>4.4.0-beta.0.dev.2</Version>
+  </PropertyGroup>
+
+  <!-- The facade packages of the library's net462 and netstandard2.0 builds
+       (src/Confluent.Kafka/Confluent.Kafka.csproj), which tests/Confluent.Kafka.UnitTests.NetStandard and
+       tools/AotSmoke (-p:ConfluentKafkaNetStandard=true) reference too, as they get the netstandard2.0 build
+       without its dependencies. The package's nuspec lists them, and .semaphore/check-nupkg.py checks it.
+       Microsoft.Bcl.AsyncInterfaces is from the .NET 10 line, which Microsoft supports; the .NET 8 one is out
+       of support. System.Memory must come from the dotnet/maintenance-packages release of the
+       System.Threading.Tasks.Extensions that Microsoft.Bcl.AsyncInterfaces brings (4.6.3 for 10.0.15), so that
+       they reference one System.Runtime.CompilerServices.Unsafe (6.0.3.0) and a .NET Framework application needs
+       no binding redirect: System.Memory 4.5.5 references 4.0.4.1. .semaphore/test-nupkg.ps1 fails the release
+       verification when the package's .NET Framework build needs one. -->
+  <PropertyGroup>
+    <SystemMemoryVersion>4.6.3</SystemMemoryVersion>
+    <MicrosoftBclAsyncInterfacesVersion>10.0.15</MicrosoftBclAsyncInterfacesVersion>
   </PropertyGroup>
 
   <!-- A CI build (Semaphore sets CI=true) maps the source paths in the PDBs to the repository's, so a

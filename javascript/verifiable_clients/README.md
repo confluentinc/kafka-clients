@@ -173,8 +173,9 @@ configuration the client rejects, 4 a consumer that gave up or a shutdown that
 wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s restart policy
 applies to it.
 
-Not ported from the Python soak: topic
-creation (the binding has no admin client), the OpenTelemetry pipeline (the
+Not ported from the Python soak: topic creation (the soak was written before
+the binding had an admin client, and creating its topic through `Admin` is not
+ported yet), the OpenTelemetry pipeline (the
 package has no OpenTelemetry dependency; the JSONL file is written always),
 and the EC2, bootstrap, build and supervisor scripts.
 

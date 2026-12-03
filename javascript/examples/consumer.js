@@ -26,6 +26,12 @@ const { StringDeserializer } = require('@confluentinc/kafka-javascript/common/se
 const { WakeupError } = require('@confluentinc/kafka-javascript/common/errors');
 const { KafkaConsumer } = require('@confluentinc/kafka-javascript/consumer');
 
+/**
+ * Reads, prints and commits the records the command line asks for.
+ *
+ * @param {string[]} argv the command-line arguments
+ * @returns {Promise<number>} the exit code
+ */
 async function main(argv) {
   const [bootstrap, topic, group, max = '1'] = argv;
   if (!bootstrap || !topic || !group) {
@@ -75,8 +81,8 @@ main(process.argv.slice(2)).then(
   (code) => {
     process.exitCode = code;
   },
-  (error) => {
-    console.error(`${error.name}: ${error.message}`);
+  (/** @type {unknown} */ error) => {
+    console.error(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
     process.exitCode = 1;
   },
 );

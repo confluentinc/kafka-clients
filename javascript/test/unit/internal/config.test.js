@@ -27,6 +27,7 @@ const { checkConfigs, configEntries: untypedEntries, decimal } = require('../../
 const { ConfigError } = require('@confluentinc/kafka-javascript/common/config');
 const { KafkaError } = require('@confluentinc/kafka-javascript/common');
 const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
+const { Admin } = require('@confluentinc/kafka-javascript/admin');
 
 // The compiled JavaScript carries no signature: configEntries is typed by its source's.
 const entriesAsBytes = /** @type {typeof import('../../../src/internal/config').configEntries} */ (untypedEntries);
@@ -250,6 +251,31 @@ const TYPED_KEYS = {
 test('the producer takes a typed key of every type', async () => {
   const producer = new KafkaProducer({ configs: { 'bootstrap.servers': 'localhost:1', 'enable.idempotence': true, ...TYPED_KEYS } });
   await producer.close();
+});
+
+// The admin client takes the same keys, and its own: the gRPC server hands
+// every value over as a string, so the typed values are checked here.
+test('the admin client takes a typed key of every type', async () => {
+  const admin = Admin.create({
+    'bootstrap.servers': 'localhost:1',
+    ...TYPED_KEYS,
+    'enable.metrics.push': false, // BOOLEAN
+    retries: 3, // INT
+    'default.api.timeout.ms': 60000, // INT
+    'retry.backoff.ms': 100n, // LONG
+    'connections.max.idle.ms': 300000n, // LONG
+    'metadata.recovery.strategy': 'rebootstrap', // STRING
+  });
+  // A wrong type is the core's ConfigError, as Java's parseType gives it.
+  assert.throws(
+    () => Admin.create({ 'bootstrap.servers': 'localhost:1', 'request.timeout.ms': true }),
+    (/** @type {unknown} */ e) => {
+      assert.ok(e instanceof ConfigError, String(e));
+      assert.match(e.message, /request\.timeout\.ms/);
+      return true;
+    },
+  );
+  await admin.close();
 });
 
 test('an unsupported SASL mechanism is rejected by the core', () => {

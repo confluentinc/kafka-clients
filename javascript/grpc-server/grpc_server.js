@@ -18,19 +18,19 @@
 // gRPC server exposing the Node.js clients over the services of
 // rust/multilanguage-test-server/proto, the JavaScript twin of
 // python/grpc_server_async.py: the Rust multilanguage integration tests run
-// each producer and consumer test body against a `__grpc_js` backend that
-// tunnels every call to this server (rust/tests/common/backend_pool.rs,
+// each producer, consumer and admin test body against a `__grpc_js` backend
+// that tunnels every call to this server (rust/tests/common/backend_pool.rs,
 // BackendKind::Js).
 //
 // ProducerService serves the producer (dist/producer, compiled from
 // src/producer), ConsumerService the consumer (dist/consumer,
-// grpc_consumer.js), every one of its RPCs, and ChaosWorkloadService the chaos
-// harness. AdminService is not registered: the binding has no admin client
-// yet. Within ProducerService, the RPCs for what the JS producer does not have
-// yet are deliberately left out, so grpc-js answers them with UNIMPLEMENTED
-// rather than this server inventing a result: InitTransactions,
-// BeginTransaction, CommitTransaction, AbortTransaction and
-// SendOffsetsToTransaction, as there is no transaction surface.
+// grpc_consumer.js), every one of its RPCs, AdminService the admin client
+// (dist/admin, grpc_admin.js), and ChaosWorkloadService the chaos harness.
+// Within ProducerService, the RPCs for what the JS producer does not have yet
+// are deliberately left out, so grpc-js answers them with UNIMPLEMENTED rather
+// than this server inventing a result: InitTransactions, BeginTransaction,
+// CommitTransaction, AbortTransaction and SendOffsetsToTransaction, as there
+// is no transaction surface.
 // The tests needing them are skipped for this backend only, by JS_GRPC_SKIPS in
 // rust/Makefile, each with the condition for removing its skip.
 //
@@ -70,6 +70,7 @@ const {
   serverError,
   unknownProducer,
 } = require('./grpc_translate');
+const { AdminService } = require('./grpc_admin');
 const { ChaosWorkloadService } = require('../verifiable_clients/chaos_workload');
 const { ConsumerService } = require('./grpc_consumer');
 
@@ -358,6 +359,8 @@ function main() {
   const chaos = new ChaosWorkloadService({ errorToProto: kafkaErrorToProto });
   const server = new grpc.Server();
   server.addService(pkg.ProducerService.service, service.handlers());
+  const admin = new AdminService();
+  server.addService(pkg.AdminService.service, admin.handlers());
   server.addService(pkg.ChaosWorkloadService.service, chaos.handlers());
   const consumers = new ConsumerService();
   server.addService(pkg.ConsumerService.service, consumers.handlers());
@@ -378,7 +381,13 @@ function main() {
     // The chaos workloads stop first, before the clients close.
     chaos
       .stopAll()
-      .then(() => Promise.all([service.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS), consumers.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS)]))
+      .then(() =>
+        Promise.all([
+          service.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS),
+          consumers.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS),
+          admin.closeAll(SHUTDOWN_CLOSE_TIMEOUT_MS),
+        ]),
+      )
       .finally(() => {
         // In-flight calls (a Send awaiting delivery) would hold tryShutdown open.
         setTimeout(() => {
@@ -396,4 +405,4 @@ function main() {
 // the service, whose handlers the tests call in-process.
 if (require.main === module) main();
 
-module.exports = { ProducerService, clampedTimeout, selectsMock };
+module.exports = { ProducerService, clampedTimeout, loadProtos, selectsMock };

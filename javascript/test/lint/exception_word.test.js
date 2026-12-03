@@ -99,6 +99,35 @@ test('`exception` is exempt only as a property name: a local, a parameter or a c
   ]);
 });
 
+test("`exception` is exempt as the name of FilterResult's getter only: the same method on another class is a finding", () => {
+  const root = project({
+    'src/a.ts':
+      'export class FilterResult { exception(): number { return 1; } }\n' +
+      'export class Other { exception(): number { return 1; } }\n' +
+      KEPT,
+    'native/a.c': 'int a;\n',
+  });
+  const r = lint(root, [RULE]);
+  assert.equal(r.status, 1);
+  assert.deepEqual(findings(r), ['src/a.ts:2: identifier `exception` contains "exception"']);
+});
+
+test("`exception` is exempt as the parameter of TopicMetadataAndConfig's constructor only: another class's is a finding", () => {
+  const root = project({
+    'src/a.ts':
+      'export class TopicMetadataAndConfig { constructor(exception: number | null); constructor(options: unknown) { void options; } }\n' +
+      'export class Other { constructor(exception: number | null) { void exception; } }\n' +
+      KEPT,
+    'native/a.c': 'int a;\n',
+  });
+  const r = lint(root, [RULE]);
+  assert.equal(r.status, 1);
+  assert.deepEqual(findings(r), [
+    'src/a.ts:2: identifier `exception` contains "exception"',
+    'src/a.ts:2: identifier `exception` contains "exception"',
+  ]);
+});
+
 test('an exemption no identifier uses is a finding', () => {
   const root = project({ 'src/a.ts': 'export const a = 1;\n', 'native/a.c': 'int a;\n' });
   const r = lint(root, [RULE]);
@@ -116,7 +145,7 @@ test('an exemption no identifier uses is a finding', () => {
     "DeserializationExceptionOrigin: exempt as Java's nested enum RecordDeserializationException.DeserializationExceptionOrigin: only a class name's Exception suffix becomes Error (javascript/CLAUDE.md, JavaScript Binding Conventions, Names), as the Python client keeps the name, but no src/ identifier is named so: delete the exemption",
     "setPollException: exempt as Java's MockConsumer#setPollException(KafkaException), as Python's set_poll_exception, but no src/ identifier is named so: delete the exemption",
     "setOffsetsException: exempt as Java's MockConsumer#setOffsetsException(KafkaException), as Python's set_offsets_exception, but no src/ identifier is named so: delete the exemption",
-    "exception: exempt as the parameter of Java's Callback#onCompletion, a named parameter of the send callback's one object, and of MockConsumer#setPollException and #setOffsetsException, an option key (javascript/CLAUDE.md \"Java shape, JS idiom\": parameters are named as Java names them, as the Python client's are), as a property name only, and as the parameter of those two setters' signatures, but no src/ identifier is named so: delete the exemption",
+    "exception: exempt as the parameter of Java's Callback#onCompletion, a named parameter of the send callback's one object, and of MockConsumer#setPollException and #setOffsetsException and Java's CreateTopicsResult.TopicMetadataAndConfig constructor, an option key (javascript/CLAUDE.md \"Java shape, JS idiom\": parameters are named as Java names them, as the Python client's are), as a property name, as the parameter of those two setters' signatures, and as that constructor's bare value, the name of its parameter; and Java's getter DeleteAclsResult.FilterResult#exception(), as the name of that method, but no src/ identifier is named so: delete the exemption",
   ]);
 });
 

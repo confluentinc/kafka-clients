@@ -22,7 +22,7 @@ using Confluent.Kafka.Internal.Interop;
 namespace Confluent.Kafka.Admin;
 
 /// <summary>
-/// The result of <see cref="IAdmin.DescribeUserScramCredentials(IReadOnlyCollection{string}, DescribeUserScramCredentialsOptions)"/> — Java's
+/// The result of <see cref="IAdmin.DescribeUserScramCredentials(IReadOnlyList{string}, DescribeUserScramCredentialsOptions)"/> — Java's
 /// <c>org.apache.kafka.clients.admin.DescribeUserScramCredentialsResult</c>: three accessors over one response,
 /// each treating a per-user failure differently.
 /// </summary>
@@ -47,8 +47,7 @@ public sealed class DescribeUserScramCredentialsResult
     /// </summary>
     /// <returns>A future over the whole map.</returns>
     public KafkaFuture<IReadOnlyDictionary<string, UserScramCredentialsDescription>> All() =>
-        new KafkaFuture<IReadOnlyDictionary<string, UserScramCredentialsDescription>>(
-            NativeAdminClient.DescribeUserScramCredentialsAll(_native));
+        SyncAdminFutures.Of(NativeAdminClient.DescribeUserScramCredentialsAll(_native, AdminFlavour.Sync));
 
     /// <summary>
     /// The users the response carried — Java's <c>users()</c>.
@@ -59,7 +58,7 @@ public sealed class DescribeUserScramCredentialsResult
     /// </remarks>
     /// <returns>A future over the user names.</returns>
     public KafkaFuture<IReadOnlyList<string>> Users() =>
-        new KafkaFuture<IReadOnlyList<string>>(NativeAdminClient.DescribeUserScramCredentialsUsers(_native));
+        SyncAdminFutures.Of(NativeAdminClient.DescribeUserScramCredentialsUsers(_native, AdminFlavour.Sync));
 
     /// <summary>
     /// One user's credentials — Java's <c>description(String)</c>. Fails with <c>RESOURCE_NOT_FOUND</c> when the
@@ -73,10 +72,9 @@ public sealed class DescribeUserScramCredentialsResult
     /// </exception>
     public KafkaFuture<UserScramCredentialsDescription> Description(string? userName)
     {
-        AdminStrings.Validate(userName, nameof(userName));
+        NativeStrings.Validate(userName, NativeStrings.InvalidAdminStringMessage, nameof(userName));
 
-        return new KafkaFuture<UserScramCredentialsDescription>(
-            NativeAdminClient.DescribeUserScramCredentialsDescription(_native, userName));
+        return SyncAdminFutures.Of(NativeAdminClient.DescribeUserScramCredentialsDescription(_native, userName, AdminFlavour.Sync));
     }
 
     internal static DescribeUserScramCredentialsResult OfClient(SafeAdminResultHandle native) =>

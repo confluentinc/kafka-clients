@@ -19,7 +19,7 @@
 // Only the owner or a renewer may renew a token, over a connection authenticated with SASL (not with a
 // delegation token) or two-way TLS.
 //
-//     dotnet run -c Release --project AdminApis -- localhost:9092 RenewDelegationToken \
+//     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 RenewDelegationToken \
 //         -X security.protocol=SASL_PLAINTEXT ... --period-ms=3600000 <hmac_hex>
 
 using System;
@@ -32,7 +32,7 @@ internal static class RenewDelegationToken
 
     public static void Run(IAdmin admin, Args args)
     {
-        long? periodMs = args.Value("period-ms") is { } text ? Cli.Parse<long>("renew period", text) : null;
+        long? periodMs = args.Value("period-ms") is { } text ? Cli.ParseLong("renew period", text) : null;
         string[] positional = args.Positional();
         if (positional.Length != 1)
         {

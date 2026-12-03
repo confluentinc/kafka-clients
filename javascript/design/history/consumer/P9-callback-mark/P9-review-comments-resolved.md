@@ -81,7 +81,7 @@ The commits and the gate are in `javascript/design/current/consumer/P9.md`, "Res
 - **Commit**: `af8ce7baf` (the comment); `aa37065a4` (the docs)
 - **File**: `javascript/src/producer/kafka_producer.ts:878-883` ("the core's answer comes only once the callback has
   reported, so it closes the serializers then"); `javascript/design/current/producer/DECISIONS.md:450-451` (entry
-  36: "The core's close waits for every callback's report, this one's included, so its answer, which closes the
+  55: "The core's close waits for every callback's report, this one's included, so its answer, which closes the
   serializers, comes once the callback has reported"); `javascript/src/producer/producer.ts:351-352` (the
   deviation's "Why: the core's close waits for the callback's report"); and `javascript/README.md:310-312` ("the
   producer finishes closing, and closes its serializers, once the callback has returned or its Promise has
@@ -102,7 +102,7 @@ The commits and the gate are in `javascript/design/current/consumer/P9.md`, "Res
   Why can be that `close()` resolves before the core's answer, which after an `await` waits for the callback's
   report.
 - **Actual**: each says the answer always waits for the report.
-- **Resolution**: fix-up `1f79b8a60` (the `#closeInCallback` comment) and reword `33dbd5a16` of `af8ce7baf`; fix-up `6fcf93e72` of `aa37065a4` (README, DECISIONS.md entry 36, the deviation's Why on `close({ timeout })`).
+- **Resolution**: fix-up `1f79b8a60` (the `#closeInCallback` comment) and reword `33dbd5a16` of `af8ce7baf`; fix-up `6fcf93e72` of `aa37065a4` (README, DECISIONS.md entry 55, the deviation's Why on `close({ timeout })`).
 
 ## Issue 158-4: the README still says flush() and close() inside the callback's Promise wait for it
 - **Commit**: `aa37065a4` (kept the sentence; it predates P9)

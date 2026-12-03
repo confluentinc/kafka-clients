@@ -64,6 +64,33 @@ function isSetterParameter(ts, node, methods) {
 }
 
 /**
+ * Whether `node` names the method `exception()` declared by the class
+ * `FilterResult`, Java's DeleteAclsResult.FilterResult#exception().
+ */
+function isFilterResultGetter(ts, node) {
+  const parent = node.parent;
+  if (parent === undefined || !ts.isMethodDeclaration(parent) || parent.name !== node) return false;
+  const cls = parent.parent;
+  return cls !== undefined && ts.isClassDeclaration(cls) && cls.name !== undefined && cls.name.text === 'FilterResult';
+}
+
+/**
+ * Whether `node` names the parameter of a constructor signature of the class
+ * `TopicMetadataAndConfig`: the bare value of Java's
+ * CreateTopicsResult.TopicMetadataAndConfig(ApiException exception) form,
+ * named as Java names it (javascript/CLAUDE.md, JavaScript Binding
+ * Conventions, Signatures).
+ */
+function isTopicMetadataAndConfigParameter(ts, node) {
+  const parent = node.parent;
+  if (parent === undefined || !ts.isParameter(parent) || parent.name !== node) return false;
+  const ctor = parent.parent;
+  if (ctor === undefined || !ts.isConstructorDeclaration(ctor)) return false;
+  const cls = ctor.parent;
+  return cls !== undefined && ts.isClassDeclaration(cls) && cls.name !== undefined && cls.name.text === 'TopicMetadataAndConfig';
+}
+
+/**
  * The TypeScript names kept from Java: why, and in which positions (`where`,
  * absent for every position).
  */
@@ -151,10 +178,16 @@ const JAVA_NAMES = new Map([
     {
       reason:
         "the parameter of Java's Callback#onCompletion, a named parameter of the send callback's one object, and of " +
-        'MockConsumer#setPollException and #setOffsetsException, an option key ' +
+        "MockConsumer#setPollException and #setOffsetsException and Java's CreateTopicsResult.TopicMetadataAndConfig " +
+        'constructor, an option key ' +
         '(javascript/CLAUDE.md "Java shape, JS idiom": parameters are named as Java names them, as the Python client\'s are), ' +
-        "as a property name only, and as the parameter of those two setters' signatures",
-      where: (ts, node) => isPropertyName(ts, node) || isSetterParameter(ts, node, ['setPollException', 'setOffsetsException']),
+        "as a property name, as the parameter of those two setters' signatures, and as that constructor's bare value, " +
+        "the name of its parameter; and Java's getter DeleteAclsResult.FilterResult#exception(), as the name of that method",
+      where: (ts, node) =>
+        isPropertyName(ts, node) ||
+        isSetterParameter(ts, node, ['setPollException', 'setOffsetsException']) ||
+        isTopicMetadataAndConfigParameter(ts, node) ||
+        isFilterResultGetter(ts, node),
     },
   ],
 ]);

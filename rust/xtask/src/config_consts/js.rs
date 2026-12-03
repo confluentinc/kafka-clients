@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! The Node.js client's config classes: the constants of the Python ones
-//! ([`super::SPECS`]) that a producer or a consumer reaches, each a class of
-//! static properties in the src/ folder of its Java package.
+//! ([`super::SPECS`]) that a producer, a consumer or an admin client reaches,
+//! each a class of static properties in the src/ folder of its Java package.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -30,16 +30,20 @@ const PRODUCER_CONFIG: &str = "org.apache.kafka.clients.producer.ProducerConfig"
 
 /// The consumer's Java config class, whose `ConfigDef` documents its keys.
 const CONSUMER_CONFIG: &str = "org.apache.kafka.clients.consumer.ConsumerConfig";
+/// The admin client's Java config class, whose `ConfigDef` documents its keys.
+const ADMIN_CLIENT_CONFIG: &str = "org.apache.kafka.clients.admin.AdminClientConfig";
 
-/// The config classes of the Node.js client: Java class and src/ folder. The
-/// others the Python client generates (`AdminClientConfig`, `TopicConfig`,
-/// `LogLevelConfig`) wait for an admin client.
+/// The config classes of the Node.js client, the same as the Python client's:
+/// Java class and src/ folder.
 const JS_SPECS: &[(&str, &str)] = &[
     (PRODUCER_CONFIG, "producer"),
     (CONSUMER_CONFIG, "consumer"),
+    (ADMIN_CLIENT_CONFIG, "admin"),
     ("org.apache.kafka.common.config.SaslConfigs", "common/config"),
     ("org.apache.kafka.common.config.SslConfigs", "common/config"),
     ("org.apache.kafka.common.config.SecurityConfig", "common/config"),
+    ("org.apache.kafka.common.config.TopicConfig", "common/config"),
+    ("org.apache.kafka.common.config.LogLevelConfig", "common/config"),
 ];
 
 /// Translation notes on single constants: Java's value is kept, and the note
@@ -66,8 +70,9 @@ const NOTES: &[(&str, &str, &str)] = &[
 ///    TSDoc stays within 150% of it, as Rust's constants do (check-doc-size);
 /// 2. else, for a configuration key, the documentation argument of the
 ///    `define` call of the client's `ConfigDef` for that key (`docs`: the
-///    consumer's for `ConsumerConfig`, the producer's for every other class),
-///    which may be another class's `_DOC`
+///    consumer's for `ConsumerConfig`, the admin client's for
+///    `AdminClientConfig`, the producer's for every other class), which may
+///    be another class's `_DOC`
 ///    (`CommonClientConfigs.BOOTSTRAP_SERVERS_DOC`);
 /// 3. else the sibling `<NAME>_DOC` or, for an `X_CONFIG`, `X_DOC` (any
 ///    visibility) of `owner`;
@@ -209,15 +214,18 @@ pub(crate) fn modules(repo_root: &Path) -> Res<Vec<JsModule>> {
         .collect();
     let mut reader = Reader::new(repo_root);
     // The documentation of every key a producer's configuration takes, and
-    // a consumer's.
+    // a consumer's and an admin client's.
     let producer_docs = crate::config_types::define_docs(repo_root, PRODUCER_CONFIG)?;
     let consumer_docs = crate::config_types::define_docs(repo_root, CONSUMER_CONFIG)?;
+    let admin_docs = crate::config_types::define_docs(repo_root, ADMIN_CLIENT_CONFIG)?;
     // The Javadoc of each constant Java documents, by the class declaring it.
     let mut field_docs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut out = Vec::new();
     for (java, dir) in JS_SPECS {
         let docs = if *java == CONSUMER_CONFIG {
             &consumer_docs
+        } else if *java == ADMIN_CLIENT_CONFIG {
+            &admin_docs
         } else {
             &producer_docs
         };
@@ -450,6 +458,28 @@ mod tests {
                 m.name
             );
         }
+        let admin = modules.iter().find(|m| m.name == "AdminClientConfig").unwrap();
+        assert_eq!((admin.dir.as_str(), admin.stem.as_str()), ("admin", "admin_client_config"));
+        assert!(admin
+            .content
+            .contains("  static readonly BOOTSTRAP_CONTROLLERS_CONFIG: string = 'bootstrap.controllers';\n"));
+        assert!(admin
+            .content
+            .contains("throw new TypeError('AdminClientConfig is not instantiable"));
+        let topic = modules.iter().find(|m| m.name == "TopicConfig").unwrap();
+        assert_eq!((topic.dir.as_str(), topic.stem.as_str()), ("common/config", "topic_config"));
+        assert!(topic
+            .content
+            .contains("  static readonly CLEANUP_POLICY_CONFIG: string = 'cleanup.policy';\n"));
+        assert!(topic.content.contains("  constructor() {}\n"));
+        let log_level = modules.iter().find(|m| m.name == "LogLevelConfig").unwrap();
+        assert_eq!(
+            (log_level.dir.as_str(), log_level.stem.as_str()),
+            ("common/config", "log_level_config")
+        );
+        assert!(log_level
+            .content
+            .contains("  static readonly INFO_LOG_LEVEL: string = 'INFO';\n"));
         let sasl = modules.iter().find(|m| m.name == "SaslConfigs").unwrap();
         assert!(sasl
             .content

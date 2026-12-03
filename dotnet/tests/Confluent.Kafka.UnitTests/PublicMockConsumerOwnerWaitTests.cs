@@ -262,7 +262,7 @@ public sealed class PublicMockConsumerOwnerWaitTests
             Task rebalance;
             bool waited;
             bool woken;
-            using (new ConsumerPumpStall(consumer))
+            using (ConsumerPumpStall stall = new ConsumerPumpStall(consumer))
             {
                 subscribed = consumer.Subscribe(new[] { Topic });
                 Thread other = StartThread(() =>
@@ -273,6 +273,9 @@ public sealed class PublicMockConsumerOwnerWaitTests
                 });
                 SpinUntilWaitingOrEnded(other, () => Volatile.Read(ref state[0]) == 1, () => Volatile.Read(ref state[1]) == 1);
                 waited = Volatile.Read(ref state[1]) == 0;
+                // The core mock holds its single-owner flag until the subscribe has queued its completion; a rebalance
+                // that reaches it before then is refused with -2, so wait for the completion to be queued.
+                stall.WaitUntilSignaled();
                 rebalance = consumer.Rebalance(new[] { s_tp0 });
                 woken = other.Join(s_bound);
             }
@@ -855,7 +858,7 @@ public sealed class PublicMockConsumerOwnerWaitTests
     private static void Block(Func<Task> operation) => TestTimeout.Run(operation, s_deadline).GetAwaiter().GetResult();
 
     private static AsyncMockConsumer<byte[], byte[]> NewAsyncMock() =>
-        new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
+        new AsyncMockConsumer<byte[], byte[]>("latest");
 
     private static Dictionary<TopicPartition, OffsetAndMetadata> Offsets() =>
         new Dictionary<TopicPartition, OffsetAndMetadata> { [s_tp0] = new OffsetAndMetadata(1) };
@@ -877,7 +880,7 @@ public sealed class PublicMockConsumerOwnerWaitTests
 
         internal static Mock Create(bool asyncMock) => asyncMock
             ? new Mock(null, NewAsyncMock())
-            : new Mock(new MockConsumer<byte[], byte[]>(Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer()), null);
+            : new Mock(new MockConsumer<byte[], byte[]>("latest"), null);
 
         internal void Subscribe(IConsumerRebalanceListener listener)
         {

@@ -70,7 +70,7 @@ KAFKA_PORT ?= 39092
 # $(CONFLUENT_KAFKA_LIB_DIR) and its header under $(CONFLUENT_KAFKA_INCLUDE_DIR):
 # the repository root's Makefile orders that (`build-javascript` depends on the
 # Rust build); run standalone, build it first.
-# The gRPC server of the Rust multilanguage harness's `__grpc_js` producer and consumer arms
+# The gRPC server of the Rust multilanguage harness's `__grpc_js` producer, consumer and admin arms
 # (grpc-server/grpc_server.js; see rust/tests/common/backend_pool.rs). Its two packages are
 # pinned once, in package.json's devDependencies: `npm ci` installs them in
 # node_modules/, where the server finds them natively, and Dockerfile.grpc
@@ -94,7 +94,7 @@ HOST_PLATFORM = $(shell $(NODE) -p "process.platform + '-' + process.arch + (pro
 	test-integration-ssl test-integration-sasl security-certs test-memory test-memory-mutation test-asan \
 	grpc-image grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
 	test-verifiable-clients test-grpc-server test-stress soak check-api update-api docs format format-check \
-	typecheck-tests
+	typecheck-tests typecheck-examples
 
 # The addon and the compiled library: the package cannot run without either.
 build: build-addon build-ts
@@ -134,7 +134,7 @@ test: test-except-grpc-arm
 # "verify-javascript (Linux amd64) — plaintext" runs it, through the root
 # `test-javascript-except-grpc-arm`, and "verify-javascript (Linux amd64) —
 # plaintext gRPC arm" runs the arm.
-test-except-grpc-arm: test-static test-unit test-memory test-typing check-api typecheck-tests test-verifiable-clients test-grpc-server \
+test-except-grpc-arm: test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples test-verifiable-clients test-grpc-server \
 	test-integration
 	$(MAKE) test-stress
 
@@ -219,6 +219,13 @@ test-typing: build-ts
 typecheck-tests: build-ts
 	$(NODE) scripts/typecheck_tests.js
 
+# The type check of the examples (scripts/typecheck_tests.js examples,
+# examples/tsconfig.json): `tsc --strict` over examples/ through `checkJs`,
+# against the compiled declarations in dist/, as an app's code types against
+# them, so an example calling the API in a form it has not fails here.
+typecheck-examples: build-ts
+	$(NODE) scripts/typecheck_tests.js examples
+
 # The interface check (JS conventions, Stability; scripts/api_report.js):
 # api-extractor's report of each import path's compiled declarations and the
 # exports map of package.json, against the committed baseline in api/. A change
@@ -254,6 +261,7 @@ test-integration: build
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
 	    -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
 	    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+	    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
 	    $(KAFKA_IMAGE) >/dev/null || exit 1; \
 	  status=0; \
 	  KAFKA_BOOTSTRAP_SERVERS=localhost:$(KAFKA_PORT) KAFKA_CONTAINER=$(KAFKA_CONTAINER) \
@@ -283,6 +291,7 @@ test-memory-mutation: build
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
 	    -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
 	    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+	    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
 	    $(KAFKA_IMAGE) >/dev/null || exit 1; \
 	  status=0; \
 	  KAFKA_BOOTSTRAP_SERVERS=localhost:$(KAFKA_PORT) KAFKA_CONTAINER=$(KAFKA_CONTAINER) \
@@ -335,6 +344,7 @@ test-stress: build
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
 	    -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
 	    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+	    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
 	    $(KAFKA_IMAGE) >/dev/null || exit 1; \
 	  status=0; \
 	  KAFKA_BOOTSTRAP_SERVERS=localhost:$(KAFKA_PORT) KAFKA_CONTAINER=$(KAFKA_CONTAINER) \
@@ -374,6 +384,7 @@ soak: build
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
 	    -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
 	    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+	    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
 	    $(KAFKA_IMAGE) >/dev/null || exit 1; \
 	  status=0; \
 	  $(SOAK_RUN) localhost:$(KAFKA_PORT) || status=$$?; \
@@ -404,6 +415,7 @@ SECURITY_BROKER = --memory 2500m --memory-swap 2500m -v $(SECURITY_DIR):/etc/kaf
 	-e CLUSTER_ID=$(SECURITY_CLUSTER_ID) -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
 	-e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9099 \
 	-e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+	    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
 	-e KAFKA_HEAP_OPTS='-Xmx512m -Xms256m' \
 	-e KAFKA_SSL_KEYSTORE_TYPE=PEM -e KAFKA_SSL_KEYSTORE_LOCATION=/etc/kafka/secrets/broker-keystore.pem \
 	-e KAFKA_SSL_TRUSTSTORE_TYPE=PEM -e KAFKA_SSL_TRUSTSTORE_LOCATION=/etc/kafka/secrets/ca.pem
@@ -430,9 +442,11 @@ security-certs:
 	rm -f ./*.csr ./*.ext; chmod a+r ./*
 
 # The files the SSL broker runs: the producer's and the consumer's SSL tests,
-# and the consumer's broker tests again, over the TLS listener
-# (KAFKA_TEST_LISTENER, test/integration/_security.js).
-SSL_TESTS = test/integration/ssl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js
+# the consumer's broker tests again, over the TLS listener
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), and the admin client's
+# SSL test.
+SSL_TESTS = test/integration/ssl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
+  test/integration/admin_ssl.test.js
 
 # SSL on KAFKA_SSL_PORT + 1 (server authentication only) and mTLS on
 # KAFKA_SSL_PORT + 2 (ssl.client.auth required), PLAINTEXT on KAFKA_SSL_PORT.
@@ -453,9 +467,13 @@ test-integration-ssl: build security-certs
 	exit $$status
 
 # The files the SASL broker runs: the producer's and the consumer's SASL tests,
-# and the consumer's broker tests again, over the SASL_SSL listener as admin
-# (KAFKA_TEST_LISTENER, test/integration/_security.js).
-SASL_TESTS = test/integration/sasl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js
+# the consumer's broker tests again, over the SASL_SSL listener as admin
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), the admin client's ACL,
+# authorization and delegation-token tests, and the admin examples, whose
+# token examples run against this broker's token secret (the others skip
+# without KAFKA_BOOTSTRAP_SERVERS).
+SASL_TESTS = test/integration/sasl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
+  test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
 
 # SASL_PLAINTEXT on KAFKA_SASL_PORT + 1 and SASL_SSL on KAFKA_SASL_PORT + 2,
 # both SASL/PLAIN, PLAINTEXT on KAFKA_SASL_PORT, under the StandardAuthorizer:
@@ -474,6 +492,7 @@ test-integration-sasl: build security-certs
 	  -e KAFKA_OPTS=-Djava.security.auth.login.config=/etc/kafka/secrets/kafka_server_jaas.conf \
 	  -e KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer \
 	  -e 'KAFKA_SUPER_USERS=User:admin;User:ANONYMOUS' \
+	  -e KAFKA_DELEGATION_TOKEN_SECRET_KEY=js-tests-delegation-token-secret \
 	  $(KAFKA_IMAGE) >/dev/null || exit 1; \
 	status=0; \
 	KAFKA_SECURITY_DIR='$(SECURITY_DIR)' KAFKA_SASL_ADMIN_BOOTSTRAP_SERVERS=localhost:$$p \

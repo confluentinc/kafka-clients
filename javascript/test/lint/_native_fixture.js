@@ -67,6 +67,10 @@ static napi_value js_config_stats(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+static napi_value js_admin_stats(napi_env env, napi_callback_info info) {
+    return NULL;
+}
+
 napi_value addon_init(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
         {"probe", NULL, js_probe, NULL, NULL, NULL, napi_default, NULL},
@@ -79,6 +83,7 @@ napi_value addon_init(napi_env env, napi_value exports) {
         {"consumerStats", NULL, js_consumer_stats, NULL, NULL, NULL, napi_default, NULL},
         {"consumerRefuseExternalBuffers", NULL, js_consumer_refuse_external_buffers, NULL, NULL, NULL, napi_default, NULL},
         {"configStats", NULL, js_config_stats, NULL, NULL, NULL, napi_default, NULL},
+        {"adminStats", NULL, js_admin_stats, NULL, NULL, NULL, napi_default, NULL},
         {"flush", NULL, js_flush, NULL, NULL, NULL, napi_default, NULL},
         {"pump", NULL, js_pump, NULL, NULL, NULL, napi_default, NULL},
         {"setFactories", NULL, js_setup, NULL, NULL, NULL, napi_default, NULL},
@@ -119,6 +124,7 @@ const NATIVE_TS = `interface Native {
   consumerStats(): object;
   consumerRefuseExternalBuffers(on: boolean): void;
   configStats(): object;
+  adminStats(): object;
   flush(done: () => void): void;
   pump(): void;
   setFactories(): void;
@@ -158,6 +164,7 @@ const FILES = {
   'test/unit/producer/kafka_producer.test.js': "const native = require('../../../dist/internal/native');\nnative.faultNext(null);\n",
   'test/memory/consumer_batch.test.js':
     "const native = require('../../dist/internal/native');\nnative.consumerStats();\nnative.consumerRefuseExternalBuffers(false);\n",
+  'test/unit/admin/kafka_admin_client.test.js': "const native = require('../../../dist/internal/native');\nnative.adminStats();\n",
 };
 
 module.exports = { FILES, ADDON, PRODUCER_C, NATIVE_TS, PRODUCER_TS };

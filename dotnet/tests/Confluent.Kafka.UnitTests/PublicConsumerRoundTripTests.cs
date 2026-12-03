@@ -17,6 +17,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Confluent.Kafka.Common;
@@ -44,7 +45,7 @@ public sealed class PublicConsumerRoundTripTests
 
     private static async Task<AsyncMockConsumer<byte[], byte[]>> ReadyToPoll(string topic = Topic, int partition = Partition)
     {
-        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>(new AsyncByteArrayDeserializer(), new AsyncByteArrayDeserializer());
+        AsyncMockConsumer<byte[], byte[]> consumer = new AsyncMockConsumer<byte[], byte[]>("latest");
         await TestTimeout.Run(
             () => consumer.Assign(new[] { new TopicPartition(topic, partition) }), s_deadline);
         await TestTimeout.Run(() => consumer.Seek(new TopicPartition(topic, partition), offset: 0), s_deadline);
@@ -58,7 +59,7 @@ public sealed class PublicConsumerRoundTripTests
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         byte[] key = Encoding.UTF8.GetBytes("key-1");
         byte[] value = Encoding.UTF8.GetBytes("value-1");
-        consumer.AddRecord(Topic, Partition, offset: 42, key, value);
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 42, key, value));
 
         ConsumerRecords<byte[], byte[]> records = await Poll(consumer);
 
@@ -83,7 +84,7 @@ public sealed class PublicConsumerRoundTripTests
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         byte[] key = Encoding.UTF8.GetBytes("café-key-Ω");
         byte[] value = Encoding.UTF8.GetBytes("naïve-value-🎉");
-        consumer.AddRecord(nonAsciiTopic, Partition, offset: 7, key, value);
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(nonAsciiTopic, Partition, offset: 7, key, value));
 
         ConsumerRecords<byte[], byte[]> records = await Poll(consumer);
 
@@ -98,7 +99,7 @@ public sealed class PublicConsumerRoundTripTests
     {
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyToPoll();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.AddRecord(Topic, Partition, offset: 1, key: null, value: null);
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 1, key: null, value: null));
 
         ConsumerRecords<byte[], byte[]> records = await Poll(consumer);
 
@@ -112,7 +113,7 @@ public sealed class PublicConsumerRoundTripTests
     {
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyToPoll();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.AddRecord(Topic, Partition, offset: 2, key: Array.Empty<byte>(), value: Array.Empty<byte>());
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 2, key: Array.Empty<byte>(), value: Array.Empty<byte>()));
 
         ConsumerRecords<byte[], byte[]> records = await Poll(consumer);
 
@@ -130,7 +131,7 @@ public sealed class PublicConsumerRoundTripTests
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
         for (int i = 0; i < 5; i++)
         {
-            consumer.AddRecord(Topic, Partition, offset: i, Encoding.UTF8.GetBytes($"k{i}"), Encoding.UTF8.GetBytes($"v{i}"));
+            consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: i, Encoding.UTF8.GetBytes($"k{i}"), Encoding.UTF8.GetBytes($"v{i}")));
         }
 
         ConsumerRecords<byte[], byte[]> records = await Poll(consumer);
@@ -157,7 +158,7 @@ public sealed class PublicConsumerRoundTripTests
         // The mock's AddRecord takes no headers, so only an empty RecordHeaders is reachable.
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyToPoll();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.AddRecord(Topic, Partition, offset: 0, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v"));
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 0, Encoding.UTF8.GetBytes("k"), Encoding.UTF8.GetBytes("v")));
 
         ConsumerRecords<byte[], byte[]> records = await Poll(consumer);
 
@@ -212,7 +213,7 @@ public sealed class PublicConsumerRoundTripTests
     {
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyToPoll();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        WeakReference consumed = await PollAnUnreferencedPollException(consumer);
+        WeakReference consumed = PollAnUnreferencedPollException(consumer);
 
         Assert.False(await StaysAlive(consumed), "the poll that threw the exception must release it");
         Assert.Empty(await Poll(consumer));
@@ -229,7 +230,7 @@ public sealed class PublicConsumerRoundTripTests
             switch (i % 3)
             {
                 case 0:
-                    consumer.AddRecord(Topic, Partition, offset: i, Encoding.UTF8.GetBytes($"k{i}"), Encoding.UTF8.GetBytes($"v{i}"));
+                    consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: i, Encoding.UTF8.GetBytes($"k{i}"), Encoding.UTF8.GetBytes($"v{i}")));
                     Assert.Single(await Poll(consumer));
                     break;
 
@@ -255,7 +256,7 @@ public sealed class PublicConsumerRoundTripTests
 
         AsyncMockConsumer<byte[], byte[]> consumer = await ReadyToPoll();
         using IDisposable consumerDisposal = TestTimeout.Disposal(consumer);
-        consumer.AddRecord(Topic, Partition, offset: 0, null, Encoding.UTF8.GetBytes("v"));
+        consumer.AddRecord(new ConsumerRecord<byte[], byte[]>(Topic, Partition, offset: 0, null, Encoding.UTF8.GetBytes("v")));
         ConsumerRecord<byte[], byte[]> record = Assert.Single(await Poll(consumer));
         Assert.True(Enum.IsDefined(typeof(TimestampType), record.TimestampType()));
     }
@@ -275,12 +276,38 @@ public sealed class PublicConsumerRoundTripTests
         return new WeakReference(exception);
     }
 
+    // On .NET Framework the exception has stayed reachable past StaysAlive when the test awaited the poll through
+    // Assert.ThrowsAsync and TestTimeout.Run, and what held it was not found; the sync twin, whose poll blocks, has
+    // never failed. So the poll is waited for, and its exception caught, on a thread of its own that has ended when
+    // this returns, and only a bool leaves that thread.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<WeakReference> PollAnUnreferencedPollException(AsyncMockConsumer<byte[], byte[]> consumer)
+    private static WeakReference PollAnUnreferencedPollException(AsyncMockConsumer<byte[], byte[]> consumer)
     {
         WeakReference pending = SetAnUnreferencedPollException(consumer);
-        KafkaException thrown = await Assert.ThrowsAsync<KafkaException>(() => Poll(consumer));
-        Assert.Same(pending.Target, thrown);
+        bool threwIt = false;
+        string? otherwise = null;
+        Thread poller = new Thread(() =>
+        {
+            try
+            {
+                consumer.Poll(s_pollTimeout).GetAwaiter().GetResult();
+                otherwise = "the poll returned";
+            }
+            catch (KafkaException e) when (ReferenceEquals(e, pending.Target))
+            {
+                threwIt = true;
+            }
+            catch (Exception e)
+            {
+                otherwise = $"the poll threw {e}";
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        poller.Start();
+        Assert.True(poller.Join(s_deadline), $"the poll did not end within {s_deadline}");
+        Assert.True(threwIt, otherwise);
         return pending;
     }
 

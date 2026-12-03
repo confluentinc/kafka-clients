@@ -224,21 +224,34 @@ fn find_generated_files() -> anyhow::Result<Vec<PathBuf>> {
         return Ok(files);
     }
 
+    // The build script's output directories, one per build configuration.
+    // Cargo 1.100 changed the build-dir layout from
+    // `build/confluent-kafka-<hash>/out` to `build/confluent-kafka/<hash>/out`;
+    // both are searched, so a target directory holding either one works.
+    let mut hash_dirs = Vec::new();
+    for entry in fs::read_dir(&target_dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name == "confluent-kafka" && path.is_dir() {
+            for hash_entry in fs::read_dir(&path)? {
+                hash_dirs.push(hash_entry?.path());
+            }
+        } else if name.starts_with("confluent-kafka-") {
+            hash_dirs.push(path);
+        }
+    }
+
     // Find the most recently modified generated directory to avoid
     // formatting stale build artifacts (there can be many).
     let mut newest_dir: Option<(PathBuf, std::time::SystemTime)> = None;
-
-    for entry in fs::read_dir(&target_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_dir() && path.file_name().unwrap().to_str().unwrap().starts_with("confluent-kafka-") {
-            let generated_dir = path.join("out/generated");
-            if generated_dir.exists() {
-                let modified = entry.metadata()?.modified()?;
-                if newest_dir.as_ref().is_none_or(|(_, t)| modified > *t) {
-                    newest_dir = Some((generated_dir, modified));
-                }
+    for hash_dir in hash_dirs {
+        let generated_dir = hash_dir.join("out/generated");
+        if generated_dir.is_dir() {
+            let modified = fs::metadata(&hash_dir)?.modified()?;
+            if newest_dir.as_ref().is_none_or(|(_, t)| modified > *t) {
+                newest_dir = Some((generated_dir, modified));
             }
         }
     }
@@ -2962,6 +2975,13 @@ fn print_help() {
                     --javascript-version SEMVER sets the Node.js package's version
                     (javascript/package.json and its lockfile), 4.0.0 or higher, a fourth
                     line, left as it is without it; it only moves up too
+                    rust/, python/ and dotnet/CHANGELOG.md: [Unreleased] becomes the
+                    version their package moves to (a dev build too), dated today in PST,
+                    after an agent fills in the missing entries from the commits since
+                    the last release: --agent COMMAND (claude), --model MODEL (opus),
+                    --timeout SECS (1200); --no-agent releases the sections as they are;
+                    a later pre-release of the same release, or the release itself,
+                    renames the pre-release's section
   select-tests    Ask an agent which tests the changes from a base branch can affect and write
                   them to ../test-selection/test-selection-<HEAD>.json, keeping the four most
                   recent files there (or to $TEST_SELECTION, relative to the repository root, when
@@ -3056,6 +3076,7 @@ Usage:
   cargo xtask package-check
   cargo xtask api-compat [--baseline TAG]
   cargo xtask bump-version X.Y.Z[-alpha.N|-beta.N|-dev.N|-rc.N] [--python-version PEP440] [--dotnet-version SEMVER] [--javascript-version SEMVER]
+                           [--agent COMMAND] [--model MODEL] [--timeout SECS] [--no-agent]
   cargo xtask chaos [FLAGS | --help]
   cargo xtask chaos-matrix --matrix FILE
   cargo xtask chaos-matrix-status [--watch [SECS]]
