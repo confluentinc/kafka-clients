@@ -31,9 +31,9 @@
 // anything else.
 const { UNKNOWN_SERVER_ERROR, errorFfiId } = require('../dist/internal/errors');
 const { ExecutionError } = require('../dist');
-const { KafkaError } = require('../dist/common');
+const { KafkaError, TopicPartition, TopicPartitionMap } = require('../dist/common');
 const { ApiError, GroupAuthorizationError, InvalidTopicError, TopicAuthorizationError } = require('../dist/common/errors');
-const { NoOffsetForPartitionError, OffsetOutOfRangeError } = require('../dist/consumer');
+const { NoOffsetForPartitionError, OffsetAndMetadata, OffsetOutOfRangeError } = require('../dist/consumer');
 const { ProducerRecord } = require('../dist/producer');
 
 // The FFI error codes (kafka_common_Error_e in confluent_kafka_bindings.h,
@@ -189,6 +189,11 @@ function unknownProducer(producerId) {
   return { code: LOCAL_ILLEGAL_STATE, message: `unknown producer_id ${producerId}` };
 }
 
+/** The error for a SendOffsetsToTransaction naming group metadata the ConsumerService does not hold. */
+function unknownGroupMetadata(groupMetadataId) {
+  return { code: LOCAL_ILLEGAL_STATE, message: `unknown group_metadata_id ${groupMetadataId}` };
+}
+
 /**
  * A proto int64 (a decimal string under `longs: String`) as a bigint, Java's
  * long (exact at every value), or null when absent.
@@ -225,6 +230,31 @@ function protoToProducerRecord(proto) {
     options.headers = headers.map((h) => [h.key === undefined ? '' : h.key, h.value || Buffer.alloc(0)]);
   }
   return new ProducerRecord(options);
+}
+
+/**
+ * SendOffsetsToTransaction's repeated OffsetEntry as the TopicPartitionMap
+ * sendOffsetsToTransaction takes (python/grpc_translate.py's
+ * `_proto_offset_entries_to_dict`): Java's OffsetAndMetadata(offset,
+ * leaderEpoch, metadata), an absent leader epoch Java's empty one and an
+ * absent metadata the empty string.
+ */
+function protoOffsetEntriesToMap(entries) {
+  const offsets = new TopicPartitionMap();
+  for (const entry of entries || []) {
+    offsets.set(
+      new TopicPartition({
+        topic: entry.topic === undefined ? '' : entry.topic,
+        partition: entry.partition === undefined ? 0 : entry.partition,
+      }),
+      new OffsetAndMetadata({
+        offset: int64(entry.offset) ?? 0n,
+        leaderEpoch: entry.leader_epoch === undefined ? null : entry.leader_epoch,
+        metadata: entry.metadata === undefined ? '' : entry.metadata,
+      }),
+    );
+  }
+  return offsets;
 }
 
 /** Translate a RecordMetadata into its proto form (`_record_metadata_to_proto`). */
@@ -368,7 +398,9 @@ module.exports = {
   metricToProto,
   nodeToProto,
   partitionInfoToProto,
+  protoOffsetEntriesToMap,
   recordMetadataToProto,
   serverError,
+  unknownGroupMetadata,
   unknownProducer,
 };
