@@ -219,19 +219,11 @@ int injected_error_carry(napi_env env, InjectedError** list, napi_value value, n
 
 // ---- test-only --------------------------------------------------------------
 
-static int count_put(napi_env env, napi_value obj, const char* name, atomic_long* count) {
-    napi_value v;
-    return napi_create_int64(env, (int64_t)atomic_load(count), &v) == napi_ok
-                   && napi_set_named_property(env, obj, name, v) == napi_ok
-               ? 0
-               : -1;
-}
-
 int mock_values_stats_put(napi_env env, napi_value obj) {
-    return count_put(env, obj, "mockRecordsMade", &stat_mock_records_made)
-                   || count_put(env, obj, "mockRecordsFreed", &stat_mock_records_freed)
-                   || count_put(env, obj, "injectedMade", &stat_injected_made)
-                   || count_put(env, obj, "injectedFreed", &stat_injected_freed)
+    return stat_put(env, obj, "mockRecordsMade", &stat_mock_records_made)
+                   || stat_put(env, obj, "mockRecordsFreed", &stat_mock_records_freed)
+                   || stat_put(env, obj, "injectedMade", &stat_injected_made)
+                   || stat_put(env, obj, "injectedFreed", &stat_injected_freed)
                ? -1
                : 0;
 }

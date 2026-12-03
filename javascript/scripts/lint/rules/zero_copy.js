@@ -17,8 +17,9 @@
 // check-zero-copy (javascript/CLAUDE.md boundary rule 8: no copy of the
 // app's key and value; the addon borrows each Buffer until the hand-over). A
 // heuristic (PLAN.md §8 decision 13), on the send path (native/record.c,
-// native/producer.c, and native/mock_values.c, where a mock's send keeps its
-// record):
+// native/producer.c, native/mock_values.c, where a mock's send keeps its
+// record, and native/slot_table.c, where an accepted record's future takes
+// its slot):
 //   - the key and value cross from JavaScript through
 //     `napi_get_typedarray_info` / `napi_get_buffer_info` into a
 //     `kafka_Bytes_t` (a function that reads one of them sets a `.data`
@@ -76,7 +77,7 @@
 const { cModel, applyAllowlist, siteKey } = require('../c_model');
 const { scan } = require('../c_source');
 
-const SEND_PATH = ['native/record.c', 'native/producer.c', 'native/mock_values.c'];
+const SEND_PATH = ['native/record.c', 'native/producer.c', 'native/mock_values.c', 'native/slot_table.c'];
 /** The receive path: the file that turns a consumed record's key and value into Buffers. */
 const RECEIVE_PATH = ['native/consumer.c'];
 /** A consumed record's key and value readers of the bindings header, by part. */
@@ -170,11 +171,6 @@ const ALLOWED = [
   { key: 'native/producer.c:js_producer_send:calloc#1', reason: "the send's context" },
   { key: 'native/producer.c:js_producer_flush:calloc#1', reason: "the flush's context" },
   { key: 'native/producer.c:js_producer_partitions_for:calloc#1', reason: "one partitionsFor call's context, not a record's" },
-  {
-    key: 'native/producer.c:slot_take:realloc#1',
-    reason: "the producer's table of record futures, grown by doubling: a context pointer per slot",
-  },
-  { key: 'native/producer.c:slot_take:realloc#2', reason: 'the free list of that table, grown with it' },
   { key: 'native/producer.c:js_record_future_get:calloc#1', reason: "one wait's context on a record's future" },
   { key: 'native/producer.c:js_producer_close:calloc#1', reason: "the close's context" },
   { key: 'native/producer.c:producer_handle_new:calloc#1', reason: 'the producer struct' },
@@ -187,6 +183,11 @@ const ALLOWED = [
     key: 'native/mock_values.c:injected_error_carry:calloc#1',
     reason: "an error JS gives a mock, or a callback's thrown value: a reference to it, no record",
   },
+  {
+    key: 'native/slot_table.c:slot_table_take:realloc#1',
+    reason: "a client's table of what JS holds by slot number (the producer's record futures), grown by doubling: a pointer per slot",
+  },
+  { key: 'native/slot_table.c:slot_table_take:realloc#2', reason: 'the free list of that table, grown with it' },
   {
     key: 'native/consumer.c:mock_record_to_js:kafka_consumer_ConsumerRecord_key_err#1',
     reason: "a mock's record, whose key is the address of the MockRecord holding the app's own record, not fetched bytes",

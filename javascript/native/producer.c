@@ -97,12 +97,8 @@ typedef struct {
     int running_queue;                         // send_run_queued's loop runs
     int owners;                                // the handle object, the tsfn, each awaited callback's function
     // The send contexts whose record's future JS may wait on, by the slot
-    // number JS holds (a small integer, so no object is made per record);
-    // a free slot holds NULL and is chained through `free_next`.
-    SendCtx** slots;
-    int32_t* free_next;
-    int32_t slot_count;
-    int32_t free_head;                         // -1: none free
+    // number JS holds (a small integer, so no object is made per record).
+    SlotTable slots;
     MockRecord* kept;                          // a mock's records taken by its hand-over, held until clear() or destroy
     InjectedError* injected;                   // the errors JS gave a mock, held while the core holds a copy
     SendCtx* mock_pending;                     // a mock's sends taken and not delivered yet: freed at destroy
@@ -195,43 +191,9 @@ static void producer_release(Producer* p) {
     atomic_fetch_add(&stat_owner_units_released, 1);
     if (--p->owners != 0) return;
     cbq_dispose(&p->queue);
-    free(p->slots);
-    free(p->free_next);
+    slot_table_free(&p->slots);
     free(p);
     atomic_fetch_add(&stat_producers_freed, 1);
-}
-
-// A free slot for `ctx`, growing the table when none is: its number, or -1
-// when out of memory.
-static int32_t slot_take(Producer* p, SendCtx* ctx) {
-    if (p->free_head < 0) {
-        int32_t grown = p->slot_count == 0 ? 64 : p->slot_count * 2;
-        if (grown <= p->slot_count) return -1;
-        SendCtx** slots = (SendCtx**)realloc(p->slots, (size_t)grown * sizeof(SendCtx*));
-        if (slots == NULL) return -1;
-        p->slots = slots;
-        int32_t* next = (int32_t*)realloc(p->free_next, (size_t)grown * sizeof(int32_t));
-        if (next == NULL) return -1;
-        p->free_next = next;
-        for (int32_t i = grown - 1; i >= p->slot_count; i--) {
-            p->slots[i] = NULL;
-            p->free_next[i] = p->free_head;
-            p->free_head = i;
-        }
-        p->slot_count = grown;
-    }
-    int32_t i = p->free_head;
-    p->free_head = p->free_next[i];
-    p->slots[i] = ctx;
-    atomic_fetch_add(&stat_slots_taken, 1);
-    return i;
-}
-
-static void slot_give_back(Producer* p, int32_t i) {
-    p->slots[i] = NULL;
-    p->free_next[i] = p->free_head;
-    p->free_head = i;
-    atomic_fetch_add(&stat_slots_returned, 1);
 }
 
 // ---- RecordMetadata ---------------------------------------------------------
@@ -284,11 +246,6 @@ static napi_value metadata_to_js(napi_env env, const kafka_producer_RecordMetada
     return fault_due(FAULT_METADATA) ? NULL : call_ref(env, data->metadata_factory, 1, &obj, NULL);
 }
 
-static int is_function(napi_env env, napi_value v) {
-    napi_valuetype type;
-    return napi_typeof(env, v, &type) == napi_ok && type == napi_function;
-}
-
 // ---- send -------------------------------------------------------------------
 
 // The core no longer reads the key and value (the hand-over completion, or a
@@ -304,7 +261,8 @@ static void send_ctx_release_buffers(napi_env env, SendCtx* ctx) {
 // the JS thread, it runs no JS.
 static void send_ctx_destroy_future(napi_env env, SendCtx* ctx) {
     if (ctx->slot >= 0) {
-        slot_give_back(ctx->p, ctx->slot);
+        slot_table_give_back(&ctx->p->slots, ctx->slot);
+        atomic_fetch_add(&stat_slots_returned, 1);
         ctx->slot = -1;
     }
     if (ctx->future == NULL) return;
@@ -469,11 +427,11 @@ napi_value js_record_future_get(napi_env env, napi_callback_info info) {
     Producer* p = (Producer*)data;
     // Unreachable for a slot JS was given: it is given back only once JS
     // reads the future no more (send_ctx_destroy_future).
-    if (slot < 0 || slot >= p->slot_count || p->slots[slot] == NULL || p->slots[slot]->future == NULL) {
+    SendCtx* ctx = (SendCtx*)slot_table_get(&p->slots, slot);
+    if (ctx == NULL || ctx->future == NULL) {
         napi_throw_error(env, NULL, "no record's future in this slot");
         return NULL;
     }
-    SendCtx* ctx = p->slots[slot];
     napi_valuetype type;
     NAPI_CHECK(env, napi_typeof(env, argv[2], &type), NULL);
     int64_t timeout = 0;
@@ -538,7 +496,8 @@ static void send_on_handover(kafka_common_KafkaFuture_t* value, kafka_common_Err
             if (napi_get_null(env, &argv[1]) != napi_ok) argv[1] = NULL;
             if (argv[0] == NULL && argv[1] != NULL) argv[0] = js_take_failure(env, "converting a send's answer");
         } else if (argv[0] != NULL) {
-            ctx->slot = slot_take(p, ctx);
+            ctx->slot = slot_table_take(&p->slots, ctx);
+            if (ctx->slot >= 0) atomic_fetch_add(&stat_slots_taken, 1);
             // faultNext('slot'): the slot taken can't be made a number.
             if (ctx->slot >= 0 && !fault_due(FAULT_SLOT) && napi_create_int32(env, ctx->slot, &argv[1]) == napi_ok)
                 holds = 1;
@@ -1431,10 +1390,6 @@ static void free_orphans(napi_env env, Producer* p) {
     }
 }
 
-static void noop_notify(void* opaque) {
-    (void)opaque;
-}
-
 // Destroys the class handle of a closed producer, on the JS thread, from the
 // handle object's finalizer, outside any drain: the core runs the
 // still-pending callbacks here, inline, once each, running no JS. Then
@@ -1616,7 +1571,7 @@ static void producer_tsfn_finalized(napi_env env, void* client) {
         // Environment teardown finalized the tsfn before the handle object: a
         // later hook call need not even take the lock.
         kafka_common_Error_t* ffi_err = NULL;
-        FFI_DISCARD(kafka_producer_Producer__set_callbacks_notify_err(p->view, noop_notify, NULL, &ffi_err));
+        FFI_DISCARD(kafka_producer_Producer__set_callbacks_notify_err(p->view, cbq_noop_notify, NULL, &ffi_err));
     }
     producer_release(p);
 }
@@ -1684,7 +1639,7 @@ static napi_value producer_handle_new(napi_env env, kafka_producer_KafkaProducer
     p->env = env;
     p->kp = kp;
     p->mock = mock;
-    p->free_head = -1;
+    slot_table_init(&p->slots, 64);
     kafka_common_Error_t* err = kp != NULL
         ? FFI_SET(p->view, kafka_producer_KafkaProducer__as_Producer_err(kp, &ffi_err))
         : FFI_SET(p->view, kafka_producer_MockProducer__as_Producer_err(mock, &ffi_err));
@@ -2041,14 +1996,6 @@ napi_value js_mock_producer_state(napi_env env, napi_callback_info info) {
 }
 
 // ---- the counts, for the tests ------------------------------------------------
-
-static int stat_put(napi_env env, napi_value obj, const char* name, atomic_long* count) {
-    napi_value v;
-    return napi_create_int64(env, (int64_t)atomic_load(count), &v) == napi_ok
-                   && napi_set_named_property(env, obj, name, v) == napi_ok
-               ? 0
-               : -1;
-}
 
 // producerStats(): the counts of the native producers, their units of
 // ownership, the send contexts, the future slots, the record futures, the

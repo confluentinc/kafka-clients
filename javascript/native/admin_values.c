@@ -377,7 +377,7 @@ static kafka_List_t* int_list(napi_env env, napi_value array) {
         napi_value v = element(env, array, i);
         if (v != NULL && is_js_null(env, v)) {
             if (list_add(env, list, NULL, NULL) < 0) {
-                admin_list_free(env, list, free_item);
+                list_free(env, list, free_item);
                 return NULL;
             }
             continue;
@@ -385,12 +385,12 @@ static kafka_List_t* int_list(napi_env env, napi_value array) {
         int32_t* box = (int32_t*)malloc(sizeof(int32_t));
         if (v == NULL || box == NULL || napi_get_value_int32(env, v, box) != napi_ok) {
             free(box);
-            admin_list_free(env, list, free_item);
+            list_free(env, list, free_item);
             if (v != NULL) napi_throw_type_error(env, NULL, "a broker id must be a number");
             return NULL;
         }
         if (list_add(env, list, box, free_item) < 0) {
-            admin_list_free(env, list, free_item);
+            list_free(env, list, free_item);
             return NULL;
         }
     }
@@ -411,7 +411,7 @@ static kafka_List_t* string_list(napi_env env, napi_value array, const char* wha
         napi_value v = element(env, array, i);
         char* s = v == NULL ? NULL : string_or_null(env, v, what, &ok);
         if (v == NULL || !ok || list_add(env, list, s, free_item) < 0) {
-            admin_list_free(env, list, free_item);
+            list_free(env, list, free_item);
             return NULL;
         }
     }
@@ -438,7 +438,7 @@ static kafka_List_t* uuid_list(napi_env env, napi_value array) {
         napi_value pair = element(env, array, i);
         if (pair != NULL && is_js_null(env, pair)) {
             if (list_add(env, list, NULL, NULL) < 0) {
-                admin_list_free(env, list, uuid_item_destroy);
+                list_free(env, list, uuid_item_destroy);
                 return NULL;
             }
             continue;
@@ -449,19 +449,19 @@ static kafka_List_t* uuid_list(napi_env env, napi_value array) {
         bool lossless = false;
         if (m == NULL || l == NULL || napi_get_value_bigint_int64(env, m, &most, &lossless) != napi_ok
             || napi_get_value_bigint_int64(env, l, &least, &lossless) != napi_ok) {
-            admin_list_free(env, list, uuid_item_destroy);
+            list_free(env, list, uuid_item_destroy);
             napi_throw_type_error(env, NULL, "a topic id's halves must be bigints");
             return NULL;
         }
         kafka_common_Uuid_t* id = NULL;
         kafka_common_Error_t* err = FFI_SET(id, kafka_common_Uuid_new_err(most, least, &ffi_err));
         if (err != NULL) {
-            admin_list_free(env, list, uuid_item_destroy);
+            list_free(env, list, uuid_item_destroy);
             error_throw_owned(env, err);
             return NULL;
         }
         if (list_add(env, list, id, uuid_item_destroy) < 0) {
-            admin_list_free(env, list, uuid_item_destroy);
+            list_free(env, list, uuid_item_destroy);
             return NULL;
         }
     }
@@ -477,7 +477,7 @@ static kafka_common_TopicCollection_t* topic_collection(napi_env env, int32_t fo
     kafka_common_TopicCollection_t* topics = NULL;
     kafka_common_Error_t* err = form == 2 ? FFI_SET(topics, kafka_common_TopicCollection_of_topic_ids_err(list, &ffi_err))
                                           : FFI_SET(topics, kafka_common_TopicCollection_of_topic_names_err(list, &ffi_err));
-    admin_list_free(env, list, form == 2 ? uuid_item_destroy : free_item);
+    list_free(env, list, form == 2 ? uuid_item_destroy : free_item);
     if (err != NULL) {
         error_throw_owned(env, err);
         return NULL;
@@ -569,7 +569,7 @@ static kafka_common_TopicPartitionInfo_t* topic_partition_info_from_js(napi_env 
             : FFI_SET(info, kafka_common_TopicPartitionInfo_with_elr_last_known_elr_err(partition, leader, lists[0], lists[1],
                                                                                       lists[2], lists[3], &ffi_err));
     }
-    for (int i = 0; i < 4; i++) admin_list_free(env, lists[i], node_item_destroy);
+    for (int i = 0; i < 4; i++) list_free(env, lists[i], node_item_destroy);
     if (leader != NULL) error_warn(env, 1, FFI_ERR(kafka_common_Node_destroy_err(leader, &ffi_err)));
     if (err != NULL) {
         error_throw_owned(env, err);
@@ -951,20 +951,20 @@ napi_value js_admin_create_topics(napi_env env, napi_callback_info info) {
         int null_item = t != NULL && is_js_null(env, t);
         kafka_admin_NewTopic_t* topic = t == NULL || null_item ? NULL : new_topic_from_js(env, t);
         if ((topic == NULL && !null_item) || list_add(env, topics, topic, new_topic_item_destroy) < 0) {
-            admin_list_free(env, topics, new_topic_item_destroy);
+            list_free(env, topics, new_topic_item_destroy);
             return NULL;
         }
     }
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, topics, new_topic_item_destroy);
+        list_free(env, topics, new_topic_item_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = FFI_SET(
         r, kafka_admin_Admin_create_topics_with_options_err(a->view, topics, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, topics, new_topic_item_destroy);
+    list_free(env, topics, new_topic_item_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -1017,7 +1017,7 @@ napi_value js_admin_delete_topics(napi_env env, napi_callback_info info) {
         err = form == 0 ? FFI_SET(r, kafka_admin_Admin_delete_topics_with_string_slice_options_err(a->view, names, opts, &ffi_err))
                         : FFI_SET(r, kafka_admin_Admin_delete_topics_with_topic_collection_options_err(a->view, topics, opts, &ffi_err));
     }
-    admin_list_free(env, names, free_item);
+    list_free(env, names, free_item);
     if (topics != NULL) error_warn(env, 1, FFI_ERR(kafka_common_TopicCollection_destroy_err(topics, &ffi_err)));
     if (o == NULL) return NULL;
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
@@ -1074,7 +1074,7 @@ napi_value js_admin_describe_topics(napi_env env, napi_callback_info info) {
         err = form == 0 ? FFI_SET(r, kafka_admin_Admin_describe_topics_with_topic_names_options_err(a->view, names, opts, &ffi_err))
                         : FFI_SET(r, kafka_admin_Admin_describe_topics_with_topics_options_err(a->view, topics, opts, &ffi_err));
     }
-    admin_list_free(env, names, free_item);
+    list_free(env, names, free_item);
     if (topics != NULL) error_warn(env, 1, FFI_ERR(kafka_common_TopicCollection_destroy_err(topics, &ffi_err)));
     if (o == NULL) return NULL;
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
@@ -1134,12 +1134,12 @@ static kafka_admin_NewPartitions_t* new_partitions_from_js(napi_env env, napi_va
             napi_value inner = element(env, assignments, i);
             kafka_List_t* ids = inner == NULL ? NULL : int_list(env, inner);
             if (ids == NULL || list_add(env, outer, ids, int_list_destroy) < 0) {
-                admin_list_free(env, outer, int_list_destroy);
+                list_free(env, outer, int_list_destroy);
                 return NULL;
             }
         }
         err = FFI_SET(p, kafka_admin_NewPartitions_increase_to_with_new_assignments_err(total, outer, &ffi_err));
-        admin_list_free(env, outer, int_list_destroy);
+        list_free(env, outer, int_list_destroy);
     }
     if (err != NULL) {
         error_throw_owned(env, err);
@@ -1343,7 +1343,7 @@ napi_value js_mock_admin_add_topic(napi_env env, napi_callback_info info) {
         int null_item = p != NULL && is_js_null(env, p);
         kafka_common_TopicPartitionInfo_t* tpi = p == NULL || null_item ? NULL : topic_partition_info_from_js(env, p);
         if ((tpi == NULL && !null_item) || list_add(env, partitions, tpi, tpi_item_destroy) < 0) {
-            admin_list_free(env, partitions, tpi_item_destroy);
+            list_free(env, partitions, tpi_item_destroy);
             partitions = NULL;
             ok = 0;
         }
@@ -1352,14 +1352,14 @@ napi_value js_mock_admin_add_topic(napi_env env, napi_callback_info info) {
     kafka_Map_t* configs = !ok ? NULL : string_map(env, argv[4], &is_null);
     if (!ok || (configs == NULL && !is_null)) {
         free(name);
-        admin_list_free(env, partitions, tpi_item_destroy);
+        list_free(env, partitions, tpi_item_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     kafka_common_Error_t* err =
         FFI_ERR(kafka_admin_MockAdminClient_add_topic(a->mock, internal ? 1 : 0, name, partitions, configs, &ffi_err));
     free(name);
-    admin_list_free(env, partitions, tpi_item_destroy);
+    list_free(env, partitions, tpi_item_destroy);
     admin_map_free(env, configs);
     if (err != NULL) error_throw_owned(env, err);
     return NULL;
@@ -1530,7 +1530,7 @@ static kafka_List_t* handle_list(napi_env env, napi_value array, void* (*from_js
         int null_item = v != NULL && is_js_null(env, v);
         void* item = v == NULL || null_item ? NULL : from_js(env, v);
         if ((item == NULL && !null_item) || list_add(env, list, item, destroy) < 0) {
-            admin_list_free(env, list, destroy);
+            list_free(env, list, destroy);
             return NULL;
         }
     }
@@ -1744,14 +1744,14 @@ napi_value js_admin_describe_configs(napi_env env, napi_callback_info info) {
     if (resources == NULL && !is_null) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, resources, config_resource_item_destroy);
+        list_free(env, resources, config_resource_item_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = FFI_SET(
         r, kafka_admin_Admin_describe_configs_with_options_err(a->view, resources, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, resources, config_resource_item_destroy);
+    list_free(env, resources, config_resource_item_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -1915,7 +1915,7 @@ napi_value js_admin_list_config_resources(napi_env env, napi_callback_info info)
         napi_value v = element(env, argv[1], i);
         if (v != NULL && is_js_null(env, v)) {
             if (list_add(env, types, NULL, NULL) < 0) {
-                admin_list_free(env, types, NULL);
+                list_free(env, types, NULL);
                 return NULL;
             }
             continue;
@@ -1925,19 +1925,19 @@ napi_value js_admin_list_config_resources(napi_env env, napi_callback_info info)
         kafka_common_Error_t* err = ok ? FFI_SET(type, kafka_common_config_ConfigResource_Type_for_id_err((int8_t)id, &ffi_err)) : NULL;
         if (err != NULL) error_throw_owned(env, err);
         if (!ok || err != NULL || list_add(env, types, (void*)type, NULL) < 0) {
-            admin_list_free(env, types, NULL);
+            list_free(env, types, NULL);
             return NULL;
         }
     }
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, types, NULL);
+        list_free(env, types, NULL);
         return NULL;
     }
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = FFI_SET(
         r, kafka_admin_Admin_list_config_resources_with_options_err(a->view, types, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, types, NULL);
+    list_free(env, types, NULL);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -1975,14 +1975,14 @@ napi_value js_admin_describe_log_dirs(napi_env env, napi_callback_info info) {
     if (brokers == NULL && !null_brokers) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, brokers, free_item);
+        list_free(env, brokers, free_item);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = FFI_SET(
         r, kafka_admin_Admin_describe_log_dirs_with_options_err(a->view, brokers, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, brokers, free_item);
+    list_free(env, brokers, free_item);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -2091,14 +2091,14 @@ napi_value js_admin_describe_replica_log_dirs(napi_env env, napi_callback_info i
     if (replicas == NULL && !is_null) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, replicas, tpr_item_destroy);
+        list_free(env, replicas, tpr_item_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = FFI_SET(
         r, kafka_admin_Admin_describe_replica_log_dirs_with_options_err(a->view, replicas, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, replicas, tpr_item_destroy);
+    list_free(env, replicas, tpr_item_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -2265,12 +2265,12 @@ napi_value js_admin_elect_leaders(napi_env env, napi_callback_info info) {
     if (partitions == NULL && !is_null) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[3]);
     if (o == NULL) {
-        admin_list_free(env, partitions, tp_item_destroy);
+        list_free(env, partitions, tp_item_destroy);
         return NULL;
     }
     ADMIN_RESULT_T* r = NULL;
     err = FFI_SET(r, kafka_admin_Admin_elect_leaders_with_options_err(a->view, type, partitions, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, partitions, tp_item_destroy);
+    list_free(env, partitions, tp_item_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -2342,7 +2342,7 @@ napi_value js_admin_alter_partition_reassignments(napi_env env, napi_callback_in
                 break;
             }
             err = FFI_SET(target, kafka_admin_NewPartitionReassignment_new(replicas, &ffi_err));
-            admin_list_free(env, replicas, free_item);
+            list_free(env, replicas, free_item);
             if (err != NULL) {
                 if (tp != NULL) FFI_DISCARD(kafka_common_TopicPartition_destroy_err(tp, &ffi_err));
                 break;
@@ -2408,7 +2408,7 @@ napi_value js_admin_list_partition_reassignments(napi_env env, napi_callback_inf
     if (partitions == NULL && !is_null) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[3]);
     if (o == NULL) {
-        admin_list_free(env, partitions, tp_item_destroy);
+        list_free(env, partitions, tp_item_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
@@ -2419,7 +2419,7 @@ napi_value js_admin_list_partition_reassignments(napi_env env, napi_callback_inf
         : partitions == NULL
             ? FFI_SET(r, kafka_admin_Admin_list_partition_reassignments_with_options_err(a->view, opts, &ffi_err))
             : FFI_SET(r, kafka_admin_Admin_list_partition_reassignments_with_partitions_options_err(a->view, partitions, opts, &ffi_err));
-    admin_list_free(env, partitions, tp_item_destroy);
+    list_free(env, partitions, tp_item_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -2678,7 +2678,7 @@ static kafka_List_t* singleton_list(napi_env env, napi_value array, const void* 
         // A null element is a NULL item, for the FFI to report.
         if (v != NULL && is_js_null(env, v)) {
             if (list_add(env, list, NULL, NULL) < 0) {
-                admin_list_free(env, list, NULL);
+                list_free(env, list, NULL);
                 return NULL;
             }
             continue;
@@ -2687,12 +2687,12 @@ static kafka_List_t* singleton_list(napi_env env, napi_value array, const void* 
         const void* item = NULL;
         kafka_common_Error_t* err = ok ? FFI_SET(item, of(ordinal, &ffi_err)) : NULL;
         if (!ok || err != NULL) {
-            admin_list_free(env, list, NULL);
+            list_free(env, list, NULL);
             if (err != NULL) error_throw_owned(env, err);
             return NULL;
         }
         if (list_add(env, list, (void*)item, NULL) < 0) {
-            admin_list_free(env, list, NULL);
+            list_free(env, list, NULL);
             return NULL;
         }
     }
@@ -2936,14 +2936,14 @@ static int ADMIN_SETTER_FN(inGroupStates)(napi_env env, void* o, napi_value v, k
     kafka_List_t* list = singleton_list(env, v, group_state_item);
     if (list == NULL) return -1;
     kafka_admin_ListGroupsOptions_in_group_states_err((ADMIN_OPTIONS_T*)o, list, out_err);
-    admin_list_free(env, list, NULL);
+    list_free(env, list, NULL);
     return 0;
 }
 static int ADMIN_SETTER_FN(withTypes)(napi_env env, void* o, napi_value v, kafka_common_Error_t** out_err) {
     kafka_List_t* list = singleton_list(env, v, group_type_item);
     if (list == NULL) return -1;
     kafka_admin_ListGroupsOptions_with_types_err((ADMIN_OPTIONS_T*)o, list, out_err);
-    admin_list_free(env, list, NULL);
+    list_free(env, list, NULL);
     return 0;
 }
 // `withProtocolTypes`: the stored set of strings.
@@ -2951,7 +2951,7 @@ static int ADMIN_SETTER_FN(withProtocolTypes)(napi_env env, void* o, napi_value 
     kafka_List_t* list = string_list(env, v, "protocolTypes must contain only strings");
     if (list == NULL) return -1;
     kafka_admin_ListGroupsOptions_with_protocol_types_err((ADMIN_OPTIONS_T*)o, list, out_err);
-    admin_list_free(env, list, free_item);
+    list_free(env, list, free_item);
     return 0;
 }
 static const AdminOptionsDesc ADMIN_OPTIONS_DESC = {
@@ -3017,14 +3017,14 @@ napi_value js_admin_describe_consumer_groups(napi_env env, napi_callback_info in
     if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, ids, free_item);
+        list_free(env, ids, free_item);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_describe_consumer_groups_with_options_err(a->view, ids, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, ids, free_item);
+    list_free(env, ids, free_item);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -3063,14 +3063,14 @@ napi_value js_admin_describe_classic_groups(napi_env env, napi_callback_info inf
     if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, ids, free_item);
+        list_free(env, ids, free_item);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_describe_classic_groups_with_options_err(a->view, ids, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, ids, free_item);
+    list_free(env, ids, free_item);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -3146,7 +3146,7 @@ static kafka_Map_t* group_specs_from_js(napi_env env, napi_value rows) {
         err = FFI_SET(spec, kafka_admin_ListConsumerGroupOffsetsSpec_new_err(&ffi_err));
         if (err == NULL && partitions != NULL)
             err = FFI_ERR(kafka_admin_ListConsumerGroupOffsetsSpec_set_topic_partitions_err(spec, partitions, &ffi_err));
-        admin_list_free(env, partitions, tp_item_destroy);
+        list_free(env, partitions, tp_item_destroy);
         if (err == NULL) err = FFI_ERR(kafka_Map_put_err(map, group, spec, &ffi_err));
         if (err != NULL) {
             free(group);
@@ -3370,7 +3370,7 @@ napi_value js_admin_delete_consumer_group_offsets(napi_env env, napi_callback_in
         err = FFI_SET(r, kafka_admin_Admin_delete_consumer_group_offsets_with_options_err(a->view, group, partitions,
                                                                                          (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
     free(group);
-    admin_list_free(env, partitions, tp_item_destroy);
+    list_free(env, partitions, tp_item_destroy);
     if (o == NULL) return NULL;
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
@@ -3407,14 +3407,14 @@ napi_value js_admin_delete_consumer_groups(napi_env env, napi_callback_info info
     if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, ids, free_item);
+        list_free(env, ids, free_item);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_delete_consumer_groups_with_options_err(a->view, ids, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, ids, free_item);
+    list_free(env, ids, free_item);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -3520,14 +3520,14 @@ napi_value js_admin_remove_members_from_consumer_group(napi_env env, napi_callba
     int ok = 1;
     char* group = string_or_null(env, argv[1], "groupId must be a string", &ok);
     if (!ok) {
-        admin_list_free(env, members, member_to_remove_destroy);
+        list_free(env, members, member_to_remove_destroy);
         return NULL;
     }
     const AdminOptionsDesc* odesc = members != NULL ? &RemoveMembersFromConsumerGroupWithMembersOptions_desc : &ADMIN_OPTIONS_DESC;
     remove_members_pending = members;
     void* o = admin_options_build(env, odesc, argv[3]);
     remove_members_pending = NULL;
-    admin_list_free(env, members, member_to_remove_destroy);
+    list_free(env, members, member_to_remove_destroy);
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = NULL;
@@ -3843,14 +3843,14 @@ napi_value js_admin_create_acls(napi_env env, napi_callback_info info) {
     if (acls == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, acls, acl_binding_destroy);
+        list_free(env, acls, acl_binding_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_create_acls_with_options_err(a->view, acls, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, acls, acl_binding_destroy);
+    list_free(env, acls, acl_binding_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -3930,14 +3930,14 @@ napi_value js_admin_delete_acls(napi_env env, napi_callback_info info) {
     if (filters == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, filters, acl_binding_filter_destroy);
+        list_free(env, filters, acl_binding_filter_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_delete_acls_with_options_err(a->view, filters, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, filters, acl_binding_filter_destroy);
+    list_free(env, filters, acl_binding_filter_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -4004,19 +4004,19 @@ static kafka_List_t* quota_ops_from_js(napi_env env, napi_value ops) {
                 napi_throw_type_error(env, NULL, "a quota op's value must be a number or null");
             }
             free(key);
-            admin_list_free(env, list, quota_op_destroy);
+            list_free(env, list, quota_op_destroy);
             return NULL;
         }
         kafka_common_quota_ClientQuotaAlteration_Op_t* op = NULL;
         kafka_common_Error_t* err = FFI_SET(op, kafka_common_quota_ClientQuotaAlteration_Op_new_err(key, value, &ffi_err));
         free(key);
         if (err != NULL) {
-            admin_list_free(env, list, quota_op_destroy);
+            list_free(env, list, quota_op_destroy);
             error_throw_owned(env, err);
             return NULL;
         }
         if (list_add(env, list, op, quota_op_destroy) < 0) {
-            admin_list_free(env, list, quota_op_destroy);
+            list_free(env, list, quota_op_destroy);
             return NULL;
         }
     }
@@ -4039,7 +4039,7 @@ static void* quota_alteration_from_js(napi_env env, napi_value row) {
     }
     kafka_common_quota_ClientQuotaAlteration_t* alteration = NULL;
     kafka_common_Error_t* err = FFI_SET(alteration, kafka_common_quota_ClientQuotaAlteration_new_err(entity, ops, &ffi_err));  // copies
-    admin_list_free(env, ops, quota_op_destroy);
+    list_free(env, ops, quota_op_destroy);
     error_warn(env, 1, FFI_ERR(kafka_common_quota_ClientQuotaEntity_destroy_err(entity, &ffi_err)));
     if (err != NULL) error_throw_owned(env, err);
     return alteration;
@@ -4076,7 +4076,7 @@ static kafka_common_quota_ClientQuotaFilter_t* quota_filter_from_js(napi_env env
             }
             free(type);
             free(name);
-            admin_list_free(env, list, quota_component_destroy);
+            list_free(env, list, quota_component_destroy);
             return NULL;
         }
         kafka_common_quota_ClientQuotaFilterComponent_t* c = NULL;
@@ -4087,19 +4087,19 @@ static kafka_common_quota_ClientQuotaFilter_t* quota_filter_from_js(napi_env env
         free(type);
         free(name);
         if (err != NULL) {
-            admin_list_free(env, list, quota_component_destroy);
+            list_free(env, list, quota_component_destroy);
             error_throw_owned(env, err);
             return NULL;
         }
         if (list_add(env, list, c, quota_component_destroy) < 0) {
-            admin_list_free(env, list, quota_component_destroy);
+            list_free(env, list, quota_component_destroy);
             return NULL;
         }
     }
     kafka_common_quota_ClientQuotaFilter_t* filter = NULL;
     kafka_common_Error_t* err = strict ? FFI_SET(filter, kafka_common_quota_ClientQuotaFilter_contains_only_err(list, &ffi_err))
                                        : FFI_SET(filter, kafka_common_quota_ClientQuotaFilter_contains_err(list, &ffi_err));  // copies
-    admin_list_free(env, list, quota_component_destroy);
+    list_free(env, list, quota_component_destroy);
     if (err != NULL) error_throw_owned(env, err);
     return filter;
 }
@@ -4213,14 +4213,14 @@ napi_value js_admin_alter_client_quotas(napi_env env, napi_callback_info info) {
     if (entries == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, entries, quota_alteration_destroy);
+        list_free(env, entries, quota_alteration_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_alter_client_quotas_with_options_err(a->view, entries, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, entries, quota_alteration_destroy);
+    list_free(env, entries, quota_alteration_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -4414,14 +4414,14 @@ napi_value js_admin_describe_user_scram_credentials(napi_env env, napi_callback_
     }
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        if (users != NULL) admin_list_free(env, users, free_item);
+        if (users != NULL) list_free(env, users, free_item);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = FFI_SET(
         r, kafka_admin_Admin_describe_user_scram_credentials_with_users_options_err(a->view, users, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    if (users != NULL) admin_list_free(env, users, free_item);
+    if (users != NULL) list_free(env, users, free_item);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -4459,14 +4459,14 @@ napi_value js_admin_alter_user_scram_credentials(napi_env env, napi_callback_inf
     if (alterations == NULL && !null_list) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, alterations, scram_alteration_destroy);
+        list_free(env, alterations, scram_alteration_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err = FFI_SET(
         r, kafka_admin_Admin_alter_user_scram_credentials_with_options_err(a->view, alterations, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, alterations, scram_alteration_destroy);
+    list_free(env, alterations, scram_alteration_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -4616,7 +4616,7 @@ static int ADMIN_SETTER_FN(renewers)(napi_env env, void* o, napi_value v, kafka_
     kafka_List_t* list = handle_list_or_null(env, v, principal_from_js_item, principal_destroy, &null_list);
     if (list == NULL && !null_list) return -1;
     kafka_admin_CreateDelegationTokenOptions_set_renewers_err((ADMIN_OPTIONS_T*)o, list, out_err);  // copies
-    admin_list_free(env, list, principal_destroy);
+    list_free(env, list, principal_destroy);
     return 0;
 }
 // `owner`: [principalType, name], or null, which leaves the request
@@ -4757,7 +4757,7 @@ static int ADMIN_SETTER_FN(owners)(napi_env env, void* o, napi_value v, kafka_co
     kafka_List_t* list = handle_list(env, v, principal_from_js_item, principal_destroy);
     if (list == NULL) return -1;
     kafka_admin_DescribeDelegationTokenOptions_set_owners_err((ADMIN_OPTIONS_T*)o, list, out_err);  // copies
-    admin_list_free(env, list, principal_destroy);
+    list_free(env, list, principal_destroy);
     return 0;
 }
 static const AdminOptionsDesc ADMIN_OPTIONS_DESC = {
@@ -4922,14 +4922,14 @@ napi_value js_admin_describe_producers(napi_env env, napi_callback_info info) {
     if (partitions == NULL && !null_partitions) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, partitions, tp_item_destroy);
+        list_free(env, partitions, tp_item_destroy);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_describe_producers_with_options_err(a->view, partitions, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, partitions, tp_item_destroy);
+    list_free(env, partitions, tp_item_destroy);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -5004,14 +5004,14 @@ napi_value js_admin_describe_transactions(napi_env env, napi_callback_info info)
     if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, ids, free_item);
+        list_free(env, ids, free_item);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_describe_transactions_with_options_err(a->view, ids, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, ids, free_item);
+    list_free(env, ids, free_item);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 
@@ -5251,7 +5251,7 @@ static int ADMIN_SETTER_FN(filterProducerIds)(napi_env env, void* o, napi_value 
         }
     }
     if (rc == 0) kafka_admin_ListTransactionsOptions_filter_producer_ids_err((ADMIN_OPTIONS_T*)o, list, out_err);  // copies
-    if (list != NULL) admin_list_free(env, list, NULL);
+    if (list != NULL) list_free(env, list, NULL);
     free(ids);
     return rc;
 }
@@ -5260,7 +5260,7 @@ static int ADMIN_SETTER_FN(filterStates)(napi_env env, void* o, napi_value v, ka
     kafka_List_t* list = singleton_list(env, v, transaction_state_item);
     if (list == NULL) return -1;
     kafka_admin_ListTransactionsOptions_filter_states_err((ADMIN_OPTIONS_T*)o, list, out_err);  // copies
-    admin_list_free(env, list, NULL);
+    list_free(env, list, NULL);
     return 0;
 }
 // `filterOnDuration`: a bigint.
@@ -5349,14 +5349,14 @@ napi_value js_admin_fence_producers(napi_env env, napi_callback_info info) {
     if (ids == NULL && !null_ids) return NULL;
     void* o = admin_options_build(env, &ADMIN_OPTIONS_DESC, argv[2]);
     if (o == NULL) {
-        admin_list_free(env, ids, free_item);
+        list_free(env, ids, free_item);
         return NULL;
     }
     kafka_common_Error_t* ffi_err = NULL;
     ADMIN_RESULT_T* r = NULL;
     kafka_common_Error_t* err =
         FFI_SET(r, kafka_admin_Admin_fence_producers_with_options_err(a->view, ids, (ADMIN_OPTIONS_T*)admin_opts(o), &ffi_err));
-    admin_list_free(env, ids, free_item);
+    list_free(env, ids, free_item);
     return admin_rpc_return(env, &ADMIN_OPTIONS_DESC, o, err, r, &ADMIN_RESULT_DESC);
 }
 

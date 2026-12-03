@@ -69,8 +69,7 @@ static atomic_long stat_waits_completed;
 static void admin_release(Admin* a) {
     if (--a->owners != 0) return;
     cbq_dispose(&a->queue);
-    free(a->slots);
-    free(a->free_next);
+    slot_table_free(&a->slots);
     free(a);
     atomic_fetch_add(&stat_admins_freed, 1);
 }
@@ -81,36 +80,7 @@ static int admin_alive(const Admin* a) {
     return a->owned != NULL || a->mock != NULL;
 }
 
-// ---- the slot table of futures ----------------------------------------------
-
-static int32_t slot_take(Admin* a, AdminFuture* f) {
-    if (a->free_head < 0) {
-        int32_t grown = a->slot_count == 0 ? 16 : a->slot_count * 2;
-        if (grown <= a->slot_count) return -1;
-        AdminFuture** slots = (AdminFuture**)realloc(a->slots, (size_t)grown * sizeof(AdminFuture*));
-        if (slots == NULL) return -1;
-        a->slots = slots;
-        int32_t* next = (int32_t*)realloc(a->free_next, (size_t)grown * sizeof(int32_t));
-        if (next == NULL) return -1;
-        a->free_next = next;
-        for (int32_t i = grown - 1; i >= a->slot_count; i--) {
-            a->slots[i] = NULL;
-            a->free_next[i] = a->free_head;
-            a->free_head = i;
-        }
-        a->slot_count = grown;
-    }
-    int32_t i = a->free_head;
-    a->free_head = a->free_next[i];
-    a->slots[i] = f;
-    return i;
-}
-
-static void slot_give_back(Admin* a, int32_t i) {
-    a->slots[i] = NULL;
-    a->free_next[i] = a->free_head;
-    a->free_head = i;
-}
+// ---- the futures JS holds ---------------------------------------------------
 
 // Drops one reference on a future's context: the last one gives its slot
 // back, destroys the future it owns (or drops the reference on the box that
@@ -120,7 +90,7 @@ static void future_release(napi_env env, AdminFuture* f) {
     Admin* a = f->a;
     AdminFuture* parent = f->parent;
     kafka_common_Error_t* ffi_err = NULL;
-    if (f->slot >= 0) slot_give_back(a, f->slot);
+    if (f->slot >= 0) slot_table_give_back(&a->slots, f->slot);
     if (f->owned && f->future != NULL)
         error_warn(env, !a->queue.finalizing, FFI_ERR(kafka_common_KafkaFuture_destroy_err(f->future, &ffi_err)));
     delete_ref(env, &f->keep);
@@ -153,7 +123,7 @@ int32_t admin_future_new(napi_env env, Admin* a, kafka_common_KafkaFuture_t* fut
         js_throw_last_napi_error(env, "napi_create_reference");
         return -1;
     }
-    f->slot = slot_take(a, f);
+    f->slot = slot_table_take(&a->slots, f);
     if (f->slot < 0) {
         future_release(env, f);
         napi_throw_error(env, NULL, "out of memory");
@@ -175,13 +145,13 @@ int32_t admin_future_new_borrowed_from_value(napi_env env, kafka_common_KafkaFut
     int32_t slot = admin_future_new(env, parent->a, future, 0, NULL, conv);
     if (slot < 0) return -1;
     parent->refs++;
-    parent->a->slots[slot]->parent = parent;
+    ((AdminFuture*)slot_table_get(&parent->a->slots, slot))->parent = parent;
     return slot;
 }
 
 void admin_future_drop_borrowed(napi_env env, int32_t slot) {
-    if (converting != NULL && slot >= 0 && slot < converting->a->slot_count && converting->a->slots[slot] != NULL)
-        future_release(env, converting->a->slots[slot]);
+    AdminFuture* f = converting != NULL ? (AdminFuture*)slot_table_get(&converting->a->slots, slot) : NULL;
+    if (f != NULL) future_release(env, f);
 }
 
 // ---- unwrapping -------------------------------------------------------------
@@ -354,21 +324,14 @@ static void future_on_timed_wait(void* value, kafka_common_Error_t* error, void*
     admin_release(a);
 }
 
-static int is_function(napi_env env, napi_value v) {
-    napi_valuetype type;
-    return napi_typeof(env, v, &type) == napi_ok && type == napi_function;
-}
-
 // The future in `slot`, or NULL with an Error pending: unreachable for a slot
 // JS was given, which is given back only once JS reads it no more.
 static AdminFuture* future_at(napi_env env, Admin* a, napi_value slot_value) {
     int32_t slot = -1;
-    if (napi_get_value_int32(env, slot_value, &slot) != napi_ok || slot < 0 || slot >= a->slot_count
-        || a->slots[slot] == NULL) {
-        napi_throw_error(env, NULL, "no admin future in this slot");
-        return NULL;
-    }
-    return a->slots[slot];
+    AdminFuture* f =
+        napi_get_value_int32(env, slot_value, &slot) == napi_ok ? (AdminFuture*)slot_table_get(&a->slots, slot) : NULL;
+    if (f == NULL) napi_throw_error(env, NULL, "no admin future in this slot");
+    return f;
 }
 
 // adminFutureWait(handle, slot, done): the untimed wait on the future in
@@ -589,7 +552,7 @@ napi_value js_admin_result_futures(napi_env env, napi_callback_info info) {
         }
     }
     if (!ok) {
-        for (int32_t j = 0; j < count; j++) future_release(env, a->slots[made[j]]);
+        for (int32_t j = 0; j < count; j++) future_release(env, (AdminFuture*)slot_table_get(&a->slots, made[j]));
     }
     free(made);
     if (err != NULL) {
@@ -736,10 +699,6 @@ typedef struct {
     napi_ref done;
 } CloseCtx;
 
-static void noop_notify(void* opaque) {
-    (void)opaque;
-}
-
 // Destroys the class handle of a closed client, on the JS thread, from the
 // handle object's finalizer: the core fires the waits still pending here,
 // inline, running no JS. Then releases the tsfn.
@@ -846,7 +805,7 @@ static void admin_tsfn_finalized(napi_env env, void* client) {
     if (admin_alive(a) && !a->destroying) {
         // Environment teardown finalized the tsfn before the handle object.
         kafka_common_Error_t* ffi_err = NULL;
-        FFI_DISCARD(kafka_admin_Admin__set_callbacks_notify_err(a->view, noop_notify, NULL, &ffi_err));
+        FFI_DISCARD(kafka_admin_Admin__set_callbacks_notify_err(a->view, cbq_noop_notify, NULL, &ffi_err));
     }
     admin_release(a);
 }
@@ -886,7 +845,7 @@ static napi_value admin_handle_new(napi_env env, kafka_admin_Admin_t* owned, kaf
     a->env = env;
     a->owned = owned;
     a->mock = mock;
-    a->free_head = -1;
+    slot_table_init(&a->slots, 16);
     kafka_common_Error_t* err = NULL;
     if (owned != NULL) a->view = owned;
     else err = FFI_SET(a->view, kafka_admin_MockAdminClient__as_Admin_err(mock, &ffi_err));
@@ -1047,24 +1006,6 @@ kafka_common_Node_t* admin_node_from_js(napi_env env, napi_value node) {
     return n;
 }
 
-static void node_destroy(void* item, kafka_common_Error_t** out_err) {
-    kafka_common_Node_destroy_err((kafka_common_Node_t*)item, out_err);
-}
-
-void admin_list_free(napi_env env, kafka_List_t* list, void (*destroy)(void*, kafka_common_Error_t**)) {
-    if (list == NULL) return;
-    kafka_common_Error_t* ffi_err = NULL;
-    int32_t n = 0;
-    kafka_common_Error_t* err = FFI_SET(n, kafka_List_size_err(list, &ffi_err));
-    for (int32_t i = 0; err == NULL && destroy != NULL && i < n; i++) {
-        void* item = NULL;
-        err = FFI_SET(item, kafka_List_get_err(list, i, &ffi_err));
-        if (err == NULL && item != NULL) err = FFI_ERR(destroy(item, &ffi_err));
-    }
-    error_warn(env, 1, err);
-    error_warn(env, 1, FFI_ERR(kafka_List_destroy_err(list, &ffi_err)));
-}
-
 static void string_list_destroy(void* item, kafka_common_Error_t** out_err) {
     kafka_List_t* list = (kafka_List_t*)item;
     kafka_common_Error_t* ffi_err = NULL;
@@ -1107,13 +1048,13 @@ kafka_List_t* admin_nodes_from_js(napi_env env, napi_value array, int* is_null) 
         kafka_common_Node_t* n = NULL;
         if (napi_get_element(env, array, i, &item) != napi_ok
             || (!is_js_null(env, item) && (n = admin_node_from_js(env, item)) == NULL)) {
-            admin_list_free(env, list, node_destroy);
+            list_free(env, list, node_item_destroy);
             return NULL;
         }
         err = FFI_ERR(kafka_List_add_err(list, n, &ffi_err));
         if (err != NULL) {
             if (n != NULL) FFI_DISCARD(kafka_common_Node_destroy_err(n, &ffi_err));
-            admin_list_free(env, list, node_destroy);
+            list_free(env, list, node_item_destroy);
             error_throw_owned(env, err);
             return NULL;
         }
@@ -1141,11 +1082,11 @@ napi_value js_mock_admin_create(napi_env env, napi_callback_info info) {
         kafka_common_Node_t* controller = NULL;
         if (napi_typeof(env, argv[1], &type) != napi_ok
             || (type != napi_null && (controller = admin_node_from_js(env, argv[1])) == NULL)) {
-            admin_list_free(env, brokers, node_destroy);
+            list_free(env, brokers, node_item_destroy);
             return NULL;
         }
         err = FFI_SET(mock, kafka_admin_MockAdminClient_with_brokers_controller(brokers, controller, &ffi_err));
-        admin_list_free(env, brokers, node_destroy);
+        list_free(env, brokers, node_item_destroy);
         if (controller != NULL) error_warn(env, 1, FFI_ERR(kafka_common_Node_destroy_err(controller, &ffi_err)));
     } else {
         napi_throw_type_error(env, NULL, "mockAdminCreate() or mockAdminCreate(brokers, controller)");
@@ -1327,7 +1268,7 @@ static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null)
     kafka_common_Error_t* err = FFI_SET(outer, kafka_List_new_err(&ffi_err));
     uint32_t count = 0;
     if (err == NULL && napi_get_array_length(env, arrays, &count) != napi_ok) {
-        admin_list_free(env, outer, string_list_destroy);
+        list_free(env, outer, string_list_destroy);
         napi_throw_type_error(env, NULL, "brokerLogDirs must be an array of arrays of strings");
         return NULL;
     }
@@ -1336,7 +1277,7 @@ static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null)
         uint32_t n = 0;
         kafka_List_t* inner = NULL;
         if (napi_get_element(env, arrays, i, &inner_value) != napi_ok) {
-            admin_list_free(env, outer, string_list_destroy);
+            list_free(env, outer, string_list_destroy);
             js_throw_last_napi_error(env, "napi_get_element");
             return NULL;
         }
@@ -1345,7 +1286,7 @@ static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null)
             continue;
         }
         if (napi_get_array_length(env, inner_value, &n) != napi_ok) {
-            admin_list_free(env, outer, string_list_destroy);
+            list_free(env, outer, string_list_destroy);
             napi_throw_type_error(env, NULL, "brokerLogDirs must be an array of arrays of strings");
             return NULL;
         }
@@ -1360,7 +1301,7 @@ static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null)
             char* s = NULL;
             if (napi_get_element(env, inner_value, j, &s_value) != napi_ok
                 || (!is_js_null(env, s_value) && (s = js_string_dup(env, s_value, "a log dir must be a string")) == NULL)) {
-                admin_list_free(env, outer, string_list_destroy);
+                list_free(env, outer, string_list_destroy);
                 return NULL;
             }
             err = FFI_ERR(kafka_List_add_err(inner, s, &ffi_err));
@@ -1368,7 +1309,7 @@ static kafka_List_t* string_lists(napi_env env, napi_value arrays, int* is_null)
         }
     }
     if (err != NULL) {
-        admin_list_free(env, outer, string_list_destroy);
+        list_free(env, outer, string_list_destroy);
         error_throw_owned(env, err);
         return NULL;
     }
@@ -1409,7 +1350,7 @@ napi_value js_mock_admin_builder_set(napi_env env, napi_callback_info info) {
         kafka_List_t* nodes = admin_nodes_from_js(env, argv[2], &is_null);
         if (nodes == NULL && !is_null) return NULL;
         err = FFI_ERR(kafka_admin_MockAdminClient_Builder_set_brokers(b, nodes, &ffi_err));
-        admin_list_free(env, nodes, node_destroy);
+        list_free(env, nodes, node_item_destroy);
     } else if (strcmp(name, "numBrokers") == 0 || strcmp(name, "controller") == 0
                || strcmp(name, "defaultReplicationFactor") == 0 || strcmp(name, "defaultPartitions") == 0) {
         int32_t n = 0;
@@ -1433,7 +1374,7 @@ napi_value js_mock_admin_builder_set(napi_env env, napi_callback_info info) {
         kafka_List_t* dirs = string_lists(env, argv[2], &is_null);
         if (dirs == NULL && !is_null) return NULL;
         err = FFI_ERR(kafka_admin_MockAdminClient_Builder_set_broker_log_dirs_err(b, dirs, &ffi_err));
-        admin_list_free(env, dirs, string_list_destroy);
+        list_free(env, dirs, string_list_destroy);
     } else if (strcmp(name, "defaultGroupConfigs") == 0) {
         kafka_Map_t* map = pairs_map(env, argv[2], 0, &is_null);
         if (map == NULL && !is_null) return NULL;
@@ -1480,13 +1421,6 @@ napi_value js_mock_admin_builder_build(napi_env env, napi_callback_info info) {
 }
 
 // ---- stats ----------------------------------------------------------------------
-
-static int stat_put(napi_env env, napi_value obj, const char* name, atomic_long* count) {
-    napi_value v;
-    if (napi_create_int64(env, (int64_t)atomic_load(count), &v) != napi_ok || napi_set_named_property(env, obj, name, v) != napi_ok)
-        return -1;
-    return 0;
-}
 
 // adminStats(): the counts of the admin client's native objects, for the
 // lifetime tests. Test-only.

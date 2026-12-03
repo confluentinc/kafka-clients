@@ -543,14 +543,6 @@ napi_value js_set_factories(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
-static int stat_put(napi_env env, napi_value obj, const char* name, atomic_long* count) {
-    napi_value v;
-    return napi_create_int64(env, (int64_t)atomic_load(count), &v) == napi_ok
-                   && napi_set_named_property(env, obj, name, v) == napi_ok
-               ? 0
-               : -1;
-}
-
 // errorStats(): the counts of the owned errors received, made, freed and given
 // to the core. Test-only.
 napi_value js_error_stats(napi_env env, napi_callback_info info) {

@@ -57,6 +57,7 @@
         "producer.c",
         "record.c",
         "record_spy.c",
+        "slot_table.c",
         "values.c"
       ],
       "include_dirs": [

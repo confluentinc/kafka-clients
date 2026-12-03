@@ -99,6 +99,14 @@ void js_warn_thrown(napi_env env);
 // Deletes `*ref` (a no-op for NULL) and resets it to NULL.
 void delete_ref(napi_env env, napi_ref* ref);
 
+// Whether `v` is a function: 0 when it is not, or when Node-API failed.
+int is_function(napi_env env, napi_value v);
+
+// Sets `obj[name]` to the count `count` holds, for the test-only stats
+// functions (adminStats(), consumerStats(), errorStats(), producerStats()).
+// Returns 0, or -1 when Node-API failed, which the caller reports.
+int stat_put(napi_env env, napi_value obj, const char* name, atomic_long* count);
+
 // The steps the test-only faultNext() makes fail: a client's notify
 // registration, the conversion of a completion's answer to JS (a record's
 // metadata, a core error, a send's slot number, a partitionsFor list, a
@@ -266,6 +274,12 @@ int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq
 // 0, or -1 with a JS exception pending.
 int cbq_attach(napi_env env, CallbackQueue* q, napi_value handle);
 
+// A notify hook that does nothing, which a client installs, with a NULL
+// opaque, when environment teardown finalized its threadsafe function before
+// its handle object, so a later call of the hook touches nothing of the
+// client's.
+void cbq_noop_notify(void* opaque);
+
 // The notify hook (`kafka_producer_Producer__set_callbacks_notify`'s, opaque
 // the CallbackQueue): from any thread, it only signals the threadsafe
 // function, under `notify_mtx` and while `notify_open`.
@@ -313,6 +327,36 @@ void cbq_detach(napi_env env, CallbackQueue* q);
 // Frees what cbq_init allocated besides the tsfn; called when the client is
 // freed.
 void cbq_dispose(CallbackQueue* q);
+
+// ---- slot_table.c -----------------------------------------------------------
+
+// A client's table of the native objects JS holds by slot number, a small
+// integer, so no JS object is made per object: the producer's send contexts
+// whose record future JS may wait on, the admin client's futures. A free
+// slot holds NULL and is chained through `free_next`. JS thread.
+typedef struct {
+    void** items;
+    int32_t* free_next;
+    int32_t count;
+    int32_t free_head;                         // -1: none free
+    int32_t first;                             // the size of the first growth
+} SlotTable;
+
+// An empty table, whose first growth makes `first` slots.
+void slot_table_init(SlotTable* t, int32_t first);
+
+// A free slot holding `item`, the table doubled when none is free: its
+// number, or -1 when out of memory.
+int32_t slot_table_take(SlotTable* t, void* item);
+
+// Frees slot `i`, taken and not given back yet.
+void slot_table_give_back(SlotTable* t, int32_t i);
+
+// The item in slot `i`: NULL for a free slot or a number out of range.
+void* slot_table_get(const SlotTable* t, int32_t i);
+
+// Frees the table's memory; the items stay their owners'.
+void slot_table_free(SlotTable* t);
 
 // ---- record.c ---------------------------------------------------------------
 

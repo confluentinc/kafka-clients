@@ -221,11 +221,6 @@ static int consumer_alive(const Consumer* c) {
     return c->kc != NULL || c->mock != NULL;
 }
 
-static int is_function(napi_env env, napi_value v) {
-    napi_valuetype type;
-    return napi_typeof(env, v, &type) == napi_ok && type == napi_function;
-}
-
 static Consumer* unwrap_consumer(napi_env env, napi_value handle) {
     void* data = NULL;
     if (napi_unwrap(env, handle, &data) != napi_ok || data == NULL) {
@@ -2463,10 +2458,6 @@ static int32_t consumer_execute(void* client, kafka_common_Error_t** out_err) {
     return kafka_consumer_Consumer__execute_callbacks_err(((Consumer*)client)->view, out_err);
 }
 
-static void noop_notify(void* opaque) {
-    (void)opaque;
-}
-
 // Destroys the class handle of a closed consumer, on the JS thread, from the
 // handle object's finalizer, outside any drain: the core runs the
 // still-pending completions here, inline, once each, running no JS. Then
@@ -2502,7 +2493,7 @@ static void consumer_tsfn_finalized(napi_env env, void* client) {
     if (consumer_alive(c)) {
         // Environment teardown finalized the tsfn before the handle object.
         kafka_common_Error_t* ffi_err = NULL;
-        FFI_DISCARD(kafka_consumer_Consumer__set_callbacks_notify_err(c->view, noop_notify, NULL, &ffi_err));
+        FFI_DISCARD(kafka_consumer_Consumer__set_callbacks_notify_err(c->view, cbq_noop_notify, NULL, &ffi_err));
     }
     consumer_release(c);
 }
@@ -2899,15 +2890,6 @@ napi_value js_mock_consumer_last_poll_timeout(napi_env env, napi_callback_info i
 
 // ---- test-only --------------------------------------------------------------
 
-static int stat_put(napi_env env, napi_value obj, const char* name, atomic_long* count) {
-    napi_value v;
-    if (napi_create_int64(env, (int64_t)atomic_load(count), &v) != napi_ok || napi_set_named_property(env, obj, name, v) != napi_ok) {
-        js_throw_last_napi_error(env, name);
-        return -1;
-    }
-    return 0;
-}
-
 // consumerStats(): the counts of the consumers, batches, external buffers,
 // header sources and copies made and freed, the listeners' and commit
 // callbacks' contexts and the deferred reports, and the mocks' records and
@@ -2924,10 +2906,9 @@ napi_value js_consumer_stats(napi_env env, napi_callback_info info) {
         || stat_put(env, obj, "listenersFreed", &stat_listeners_freed)
         || stat_put(env, obj, "commitCallbacksMade", &stat_commit_callbacks_made)
         || stat_put(env, obj, "commitCallbacksFreed", &stat_commit_callbacks_freed) || stat_put(env, obj, "deferralsMade", &stat_deferrals_made)
-        || stat_put(env, obj, "deferralsFreed", &stat_deferrals_freed))
-        return NULL;
-    // The mocks' records and injected errors, counted for every mock.
-    if (mock_values_stats_put(env, obj) != 0) {
+        || stat_put(env, obj, "deferralsFreed", &stat_deferrals_freed)
+        // The mocks' records and injected errors, counted for every mock.
+        || mock_values_stats_put(env, obj) != 0) {
         js_throw_last_napi_error(env, "consumerStats");
         return NULL;
     }
