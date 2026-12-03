@@ -37,7 +37,7 @@ CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.ex
 MULTILANG_IMAGE_TAG ?= dev
 export MULTILANG_IMAGE_TAG
 
-.PHONY: build build-integration-tests build-all-features build-cdylib \
+.PHONY: build build-integration-tests build-all-features build-cdylib header \
 	devel-build devel-build-integration-tests devel-build-all-features build-tests-all-features \
 	test test-all-features test-all-features-ssl test-all-features-sasl-ssl \
 	test-integration test-integration-plaintext test-integration-ssl test-integration-sasl-ssl \
@@ -54,6 +54,29 @@ build-integration-tests:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --features ffi,integration-tests --release
 build-all-features:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --all-features --release
+
+# The C bindings header alone, target/include/confluent_kafka_bindings.h, for
+# the Node.js client's rule linter, which reads it and links nothing. build.rs
+# writes it under the `ffi` feature, and build scripts run under `cargo check`
+# too, so a check build writes the same header, byte for byte, as
+# `build-all-features`, in about a third of the time (51 s against 167 s,
+# clean). It is a file target: up to date while the header is newer than what
+# cbindgen reads (src/, cbindgen.toml) and what decides how it runs (build.rs,
+# Cargo.toml, Cargo.lock), so it costs nothing after a check made it.
+# cbindgen leaves a header whose content did not change untouched, so the
+# recipe touches it. After a source edit a build that wrote no new header
+# leaves it older than the edit, and the next `header` makes a check build
+# again; the content is the same either way. A header removed while the build
+# script's own inputs did not change would not be written again, so the recipe
+# then marks cbindgen.toml changed first, and fails if no header came out.
+HEADER = target/include/confluent_kafka_bindings.h
+HEADER_INPUTS = $(shell find src -type f) cbindgen.toml build.rs Cargo.toml Cargo.lock
+header: $(HEADER)
+$(HEADER): $(HEADER_INPUTS)
+	@if [ ! -f $@ ]; then touch cbindgen.toml; fi
+	cargo check --all-features --lib
+	touch -c $@
+	@test -f $@ || { echo "cargo check wrote no $@" >&2; exit 1; }
 
 # The library the C binding, the Python wheel and the .NET package link: the C
 # API with every codec, TLS and SCRAM, the platform verifier as the default

@@ -1635,8 +1635,8 @@ adds:
   `eslint-baseline.txt` lists the members of Java's `Admin`,
   `KafkaAdminClient` and `MockAdminClient` left out for want of an entry
   point, with the admin package's documentation as their reason.
-  `test/lint/mutation.test.js` injects a violation into the admin files for
-  the C rules too.
+  The mutation test (`test/lint/_mutations.js`) injects a violation into the
+  admin files for the C rules too.
 - **The examples** (`examples/admin/`, `examples/README.md`): one per RPC,
   the JavaScript twin of `rust/examples/admin/`'s of the same name, with the
   same command line (`admin/common.js`: `-X key=value`, `--flag`,

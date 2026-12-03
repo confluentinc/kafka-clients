@@ -17,7 +17,9 @@
 // The ESLint half as users run it, with the client's typed configuration, on
 // a copy of the real tree: the client directory is the configuration's
 // whatever ESLint's working directory, a run of part of the client fails
-// while a rule cannot run, and an edit is always seen.
+// while a rule cannot run, and an edit is always seen by a long-lived ESLint,
+// while a run with the static-run switch reads the inputs once. The copy is
+// made and baselined once for the file; each test gets a file copy of it.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -27,6 +29,7 @@ const { spawnSync } = require('node:child_process');
 const { ESLint } = require('eslint');
 
 const { project, copy, baselineCurrent, TODO_MARK } = require('./_project');
+const { signatureCount } = require('../../scripts/lint/eslint/analysis');
 
 const ROOT = path.join(__dirname, '..', '..');
 const BIN = path.join(ROOT, 'node_modules', '.bin', 'eslint');
@@ -36,8 +39,10 @@ const CONFIG = path.join(ROOT, 'scripts', 'lint', 'eslint', 'config.js');
  * A directory holding `client/`, a copy of the client with its own
  * eslint.config.cjs, and `stray.js`, a file outside the client carrying a
  * marker the analysis must never read.
+ *
+ * @returns {{ parent: string, root: string }}
  */
-function layout() {
+function prepare() {
   const parent = project({ 'stray.js': `// ${TODO_MARK} outside the client\n` });
   const root = path.join(parent, 'client');
   fs.mkdirSync(root);
@@ -59,6 +64,29 @@ function layout() {
   return { parent: fs.realpathSync(parent), root: fs.realpathSync(root) };
 }
 
+/** The layout `prepare` made for this file: never handed to a test itself. */
+/** @type {{ parent: string, root: string } | undefined} */
+let prepared;
+
+beforeAll(() => {
+  prepared = prepare();
+});
+
+/**
+ * A new directory holding a file copy of the prepared layout (its symbolic link to node_modules/ kept): what a test lints and edits.
+ *
+ * @returns {{ parent: string, root: string }}
+ */
+function layout() {
+  assert.ok(prepared !== undefined, 'the layout is prepared in beforeAll');
+  const parent = fs.realpathSync(project({}));
+  fs.cpSync(prepared.parent, parent, { recursive: true, verbatimSymlinks: true });
+  return { parent, root: path.join(parent, 'client') };
+}
+
+/** The environment of a CLI run: nothing changes while it lints, as under `make lint-rules`. */
+const STATIC_RUN = { ...process.env, KAFKA_LINT_STATIC_RUN: '1' };
+
 /**
  * `eslint <args>` from `cwd`: `{status, messages}`, each message `<file relative to root>:<line> <rule> <text>`.
  *
@@ -68,7 +96,12 @@ function layout() {
  * @returns {{ status: number | null, messages: string[] }}
  */
 function eslint(cwd, root, args) {
-  const r = spawnSync(process.execPath, [BIN, '-f', 'json', ...args], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync(process.execPath, [BIN, '-f', 'json', ...args], {
+    cwd,
+    env: STATIC_RUN,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
   assert.ok(r.stdout.startsWith('['), r.stderr);
   // ESLint reports real paths (a temporary directory's /var is /private/var).
   const real = fs.realpathSync(root);
@@ -135,16 +168,56 @@ test('a run of part of the client fails while a rule cannot run, or the baseline
 test('in one process, an edit, a removed Java index and a removed baseline line are seen at once', async () => {
   const { root } = layout();
   const file = path.join(root, 'src', 'producer', 'record_metadata.ts');
-  const lint = async () => {
-    const results = await new ESLint({ cwd: root }).lintFiles([file]);
-    return results.flatMap((r) => r.messages.map((m) => `${m.ruleId} ${m.messageId}`)).sort();
-  };
+  const eslint = new ESLint({ cwd: root });
+  const messages = async (target = file) => (await eslint.lintFiles([target])).flatMap((r) => r.messages);
+  const lint = async () => (await messages()).map((m) => `${m.ruleId} ${m.messageId}`).sort();
   assert.deepEqual(await lint(), []);
   addMember(root);
   assert.deepEqual(await lint(), ['kafka/java-members no-java-member']);
+  // A baseline line removed: the finding it waived, a KafkaProducer member left out, is absent from
+  // its class's file while the line stands, and reported there at once when it goes.
+  const baseline = path.join(root, 'eslint-baseline.txt');
+  const lines = fs.readFileSync(baseline, 'utf8').split('\n');
+  const waiver = lines.find((l) => l.startsWith('missing clients.producer.KafkaProducer#'));
+  assert.ok(waiver !== undefined, 'the baseline waives a KafkaProducer member left out');
+  const subject = waiver.slice('missing '.length);
+  const producer = path.join(root, 'src', 'producer', 'kafka_producer.ts');
+  const findingOf = async () => (await messages(producer)).filter((m) => m.message.startsWith(`${subject}: `));
+  const before = await findingOf();
+  assert.deepEqual(before, [], before.map((m) => m.message).join('\n'));
+  fs.writeFileSync(baseline, lines.filter((l) => l !== waiver).join('\n'));
+  const waived = await findingOf();
+  assert.deepEqual(
+    waived.map((m) => `${m.ruleId} ${m.messageId}`),
+    ['kafka/java-completeness missing'],
+    waived.map((m) => m.message).join('\n'),
+  );
   fs.rmSync(path.join(root, 'java-index.json'));
   const missing = await lint();
   assert.ok(missing.includes('kafka/java-name cannot-run'), missing.join('\n'));
+});
+
+test('with the static-run switch, a run of every file computes the signature of its inputs once; without it, once a file', async () => {
+  const { root } = layout();
+  const files = [path.join(root, 'src', 'producer', 'record_metadata.ts'), path.join(root, 'src', 'common', 'topic_partition.ts')];
+  const run = async (/** @type {boolean} */ on) => {
+    const before = signatureCount();
+    const saved = process.env.KAFKA_LINT_STATIC_RUN;
+    if (on) process.env.KAFKA_LINT_STATIC_RUN = '1';
+    else delete process.env.KAFKA_LINT_STATIC_RUN;
+    try {
+      const results = await new ESLint({ cwd: root }).lintFiles(files);
+      assert.equal(results.length, files.length);
+    } finally {
+      if (saved === undefined) delete process.env.KAFKA_LINT_STATIC_RUN;
+      else process.env.KAFKA_LINT_STATIC_RUN = saved;
+    }
+    return signatureCount() - before;
+  };
+  // A new directory: one signature, for the first file, whose analysis serves the second.
+  assert.equal(await run(true), 1);
+  // Off, as in an editor: every file compares the signature again.
+  assert.equal(await run(false), files.length);
 });
 
 test('a nested ESLint configuration is a finding, even though ESLint uses it below it', () => {
@@ -185,6 +258,7 @@ test("the formatter of make lint-rules prints a project finding once, with its f
   fs.writeFileSync(path.join(root, 'src', 'producer', 'stray.ts'), '/** A stray class. */\nexport class Stray {\n  _x = 1;\n}\n');
   const r = spawnSync(process.execPath, [BIN, '.', '--format', path.join(ROOT, 'scripts', 'lint', 'eslint', 'formatter.js')], {
     cwd: root,
+    env: STATIC_RUN,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
   });
