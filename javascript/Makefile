@@ -61,7 +61,12 @@ JEST_ARGS ?=
 JEST_RUN = $(NODE) $(JEST) --ci $(JEST_ARGS) --selectProjects
 
 # The integration test's scratch broker (test-integration starts one unless
-# KAFKA_BOOTSTRAP_SERVERS is already set).
+# KAFKA_BOOTSTRAP_SERVERS is already set). Its PLAINTEXT listener listens on
+# KAFKA_PORT inside the container too, the port it advertises: the broker
+# reaches itself at that address as well, which the transaction coordinator
+# does to write its markers, so a transaction never completes on a broker
+# whose advertised port nothing listens on inside its container. The SSL and
+# SASL brokers below do the same.
 KAFKA_IMAGE ?= apache/kafka:4.3.1
 KAFKA_CONTAINER ?= kafka-js-test
 KAFKA_PORT ?= 39092
@@ -255,9 +260,9 @@ test-integration: build
 	  $(JEST_RUN) integration --runInBand; \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -285,9 +290,9 @@ test-memory-mutation: build
 	  $(MEMORY_MUTATION_RUN); \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -338,9 +343,9 @@ test-stress: build
 	  $(JEST_RUN) stress --runInBand; \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -378,9 +383,9 @@ soak: build
 	  $(SOAK_RUN) "$$KAFKA_BOOTSTRAP_SERVERS"; \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -445,18 +450,20 @@ security-certs:
 
 # The files the SSL broker runs: the producer's and the consumer's SSL tests,
 # the consumer's broker tests again, over the TLS listener
-# (KAFKA_TEST_LISTENER, test/integration/_security.js), and the admin client's
-# SSL test.
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), the exactly-once
+# transaction round trip over the same listener, and the admin client's SSL
+# test.
 SSL_TESTS = test/integration/ssl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
-  test/integration/admin_ssl.test.js
+  test/integration/transactions.test.js test/integration/admin_ssl.test.js
 
 # SSL on KAFKA_SSL_PORT + 1 (server authentication only) and mTLS on
-# KAFKA_SSL_PORT + 2 (ssl.client.auth required), PLAINTEXT on KAFKA_SSL_PORT.
+# KAFKA_SSL_PORT + 2 (ssl.client.auth required), PLAINTEXT on KAFKA_SSL_PORT,
+# inside the container as outside (see KAFKA_PORT).
 test-integration-ssl: build security-certs
 	@p=$(KAFKA_SSL_PORT); tls=$$((p + 1)); mtls=$$((p + 2)); \
 	docker rm -f $(KAFKA_SSL_CONTAINER) >/dev/null 2>&1 || true; \
-	docker run -d --rm --name $(KAFKA_SSL_CONTAINER) -p $$p:9092 -p $$tls:9093 -p $$mtls:9094 $(SECURITY_BROKER) \
-	  -e KAFKA_LISTENERS=PLAINTEXT://:9092,TLSONLY://:9093,MTLS://:9094,CONTROLLER://:9099 \
+	docker run -d --rm --name $(KAFKA_SSL_CONTAINER) -p $$p:$$p -p $$tls:9093 -p $$mtls:9094 $(SECURITY_BROKER) \
+	  -e KAFKA_LISTENERS=PLAINTEXT://:$$p,TLSONLY://:9093,MTLS://:9094,CONTROLLER://:9099 \
 	  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$$p,TLSONLY://localhost:$$tls,MTLS://localhost:$$mtls \
 	  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,TLSONLY:SSL,MTLS:SSL \
 	  -e KAFKA_LISTENER_NAME_MTLS_SSL_CLIENT_AUTH=required \
@@ -470,19 +477,21 @@ test-integration-ssl: build security-certs
 
 # The files the SASL broker runs: the producer's and the consumer's SASL tests,
 # the consumer's broker tests again, over the SASL_SSL listener as admin
-# (KAFKA_TEST_LISTENER, test/integration/_security.js), the admin client's ACL,
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), the exactly-once
+# transaction round trip over the same listener, the admin client's ACL,
 # authorization and delegation-token tests, and the admin examples, whose
 # token examples run against this broker's token secret (the others skip
 # without KAFKA_BOOTSTRAP_SERVERS).
 SASL_TESTS = test/integration/sasl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
-  test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
+  test/integration/transactions.test.js test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
 
 # SASL_PLAINTEXT on KAFKA_SASL_PORT + 1 and SASL_SSL on KAFKA_SASL_PORT + 2,
 # both SASL/PLAIN, PLAINTEXT on KAFKA_SASL_PORT, under the StandardAuthorizer:
 # admin, and ANONYMOUS (the PLAINTEXT listener), are super users; alice has
 # only the ACLs a test gives her. The PLAINTEXT listener listens on the same
 # port inside the container as outside, so kafka-acls.sh, run in the
-# container, reaches the address the broker advertises.
+# container, and the broker itself reach the address it advertises (see
+# KAFKA_PORT).
 test-integration-sasl: build security-certs
 	@p=$(KAFKA_SASL_PORT); plain=$$((p + 1)); tls=$$((p + 2)); \
 	docker rm -f $(KAFKA_SASL_CONTAINER) >/dev/null 2>&1 || true; \
