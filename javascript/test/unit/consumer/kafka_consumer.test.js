@@ -1027,8 +1027,12 @@ test('subscribe: its forms, bare and by name, and their errors', async () => {
   await consumer.unsubscribe();
   // @ts-expect-error no argument
   await assert.rejects(consumer.subscribe(), { constructor: IllegalArgumentError, message: `${forms}; got ()` });
-  // A bare string, which TypeScript takes as an Iterable<string>.
-  await assert.rejects(consumer.subscribe('t'), { constructor: IllegalArgumentError, message: `${forms}; got a string` });
+  // A bare string, which TypeScript takes as an Iterable<string>: the
+  // TypeError of a string under topics, not the form error.
+  await assert.rejects(consumer.subscribe('t'), {
+    constructor: TypeError,
+    message: 'topics must be an iterable of strings, not string',
+  });
   // A string under topics, which TypeScript takes as an Iterable<string>.
   await assert.rejects(consumer.subscribe({ topics: 't' }), {
     constructor: TypeError,

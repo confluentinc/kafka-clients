@@ -88,7 +88,10 @@ const SUBSCRIBE_FORMS = new JavaForms('subscribe', [['topics'], ['topics', 'call
   // The earliest-declared form's parameter first (Python's Signatures).
   order: ['topics', 'pattern', 'callback'],
   bareTypes: {
-    topics: (value) => isIterable(value) && !(value instanceof SubscriptionPattern),
+    // A bare string picks topics, whose check refuses it with the TypeError a
+    // string under topics gets (javascript/CLAUDE.md, JavaScript Binding
+    // Conventions, Class family).
+    topics: (value) => typeof value === 'string' || (isIterable(value) && !(value instanceof SubscriptionPattern)),
     pattern: (value) => value instanceof SubscriptionPattern,
   },
 });

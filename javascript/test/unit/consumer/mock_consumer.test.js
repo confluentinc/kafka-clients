@@ -1034,6 +1034,14 @@ test("the Consumer methods' null arguments get the FFI's errors, where Java's mo
   }
 });
 
+test('subscribe: a string, given alone or under topics, gets the TypeError of a string where Java takes Collection<String>', async () => {
+  const consumer = newMock();
+  const message = 'topics must be an iterable of strings, not string';
+  await assert.rejects(consumer.subscribe('t'), { constructor: TypeError, message });
+  await assert.rejects(consumer.subscribe({ topics: 't' }), { constructor: TypeError, message });
+  assert.equal(consumer.subscription().size, 0);
+});
+
 test("a null partition or topic given to assign() or subscribe() goes to the FFI, which refuses it, where Java's mock stores it", async () => {
   const consumer = newMock();
   // Java's mock throws NullPointerException at partition.topic().
