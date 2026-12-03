@@ -64,6 +64,33 @@ function copyNextOffsets(value: unknown): TopicPartitionMap<OffsetAndMetadata> {
   return copy;
 }
 
+// A partition's records as the methods read them (javascript/CLAUDE.md,
+// JavaScript Binding Conventions, Types: any iterable where Java takes a
+// List): an array or null as given, as Java keeps its list, and any other
+// iterable, such as a Set or a generator, read into an array once, as Python's
+// constructor reads each one into a tuple.
+function recordList(value: unknown, partition: TopicPartition | null): unknown {
+  if (value === null || Array.isArray(value)) return value;
+  if (typeof value !== 'object' || typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function') {
+    throw new TypeError(`records for ${String(partition)} must be an iterable of ConsumerRecord`);
+  }
+  return [...(value as Iterable<unknown>)];
+}
+
+// The records' map as the methods read it: kept as given, as Java keeps it,
+// while every partition's records are an array or null, so a poll's arrays
+// cost no copy; otherwise a copy holding each partition's records as an array.
+function recordLists(records: TopicPartitionMap<unknown>): TopicPartitionMap<unknown> {
+  for (const list of records.values()) {
+    if (list !== null && !Array.isArray(list)) {
+      const copy = new TopicPartitionMap<unknown>();
+      for (const [tp, each] of records) copy.set(tp, recordList(each, tp));
+      return copy;
+    }
+  }
+  return records;
+}
+
 /**
  * A container that holds the list `ConsumerRecord` per partition for a
  * particular topic. There is one `ConsumerRecord` list for every topic
@@ -93,16 +120,18 @@ export class ConsumerRecords<K, V> implements Iterable<ConsumerRecord<K, V>> {
    * @throws `IllegalArgumentError` when the given parameters are not
    *   `{records, nextOffsets}`
    * @throws `TypeError` when `nextOffsets` is null or holds a null, either is
-   *   not a `TopicPartitionMap`, or a next offset is not an `OffsetAndMetadata`
+   *   not a `TopicPartitionMap`, a next offset is not an `OffsetAndMetadata`,
+   *   or a partition's records are neither null nor iterable
    *
-   * @remarks The records are kept as given, as Java keeps its map: a method
-   * that reads them throws `TypeError` when they are null. The next offsets are
-   * copied, as Java's `Map.copyOf` copies them. Java's one-argument
-   * constructor is deprecated, so `{ records }` alone is refused.
+   * @remarks The records are kept as given, as Java keeps its map, unless a
+   * partition's records aren't an array: then the map is copied, with each
+   * read into an array. A method reading null records throws `TypeError`. The
+   * next offsets are copied (Java's `Map.copyOf`). `{ records }` alone is
+   * refused, as Java deprecated that constructor.
    */
   constructor(options: {
     /** The records for each partition. */
-    records: TopicPartitionMap<ConsumerRecord<K, V>[]>;
+    records: TopicPartitionMap<Iterable<ConsumerRecord<K, V>>>;
     /**
      * The next offset and metadata for each partition whose position was
      * advanced during the poll call. These represent the offsets that the
@@ -112,10 +141,10 @@ export class ConsumerRecords<K, V> implements Iterable<ConsumerRecord<K, V>> {
   });
   constructor(options: unknown) {
     FORMS.match(options, arguments.length);
-    const records = FORMS.value(options, 'records');
-    if (records !== null) topicPartitionMap(records, 'records');
+    const value = FORMS.value(options, 'records');
+    const records = value === null ? null : topicPartitionMap(value, 'records');
     this.#nextOffsets = copyNextOffsets(FORMS.value(options, 'nextOffsets'));
-    this.#records = records as TopicPartitionMap<ConsumerRecord<K, V>[]> | null;
+    this.#records = records === null ? null : (recordLists(records) as TopicPartitionMap<ConsumerRecord<K, V>[]>);
   }
 
   /**

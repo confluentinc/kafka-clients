@@ -336,6 +336,46 @@ test('null records are kept, and a method that reads them throws', () => {
   assert.equal(records.nextOffsets().size, 0);
 });
 
+test("a partition's records may be any iterable: a Set or a generator is read into an array once, and arrays keep the map as given", () => {
+  const tp0 = new TopicPartition({ topic: 't', partition: 0 });
+  const tp1 = new TopicPartition({ topic: 't', partition: 1 });
+  const tp2 = new TopicPartition({ topic: 'u', partition: 0 });
+  /** @type {(partition: number, offset: number) => Record} */
+  const record = (partition, offset) => new ConsumerRecord({ topic: 't', partition, offset, key: offset, value: 'v' });
+  const [r0, r1, r2] = [record(0, 0), record(0, 1), record(1, 0)];
+  function* generated() {
+    yield r2;
+  }
+  /** @type {TopicPartitionMap<Iterable<Record>>} */
+  const byPartition = new TopicPartitionMap();
+  byPartition
+    .set(tp0, new Set([r0, r1]))
+    .set(tp1, generated())
+    .set(tp2, []);
+  const records = new ConsumerRecords({ records: byPartition, nextOffsets: new TopicPartitionMap() });
+  // Read twice: the constructor read the generator once.
+  for (let i = 0; i < 2; i++) {
+    assert.equal(records.count(), 3);
+    assert.deepEqual(records.records(tp0), [r0, r1]);
+    assert.deepEqual(records.records(tp1), [r2]);
+    assert.deepEqual(records.records('t'), [r0, r1, r2]);
+    assert.deepEqual([...records], [r0, r1, r2]);
+  }
+  // Arrays alone: the map is kept as given, as Java keeps it, so a later change shows.
+  const list = [r0];
+  const map = new TopicPartitionMap([[tp0, list]]);
+  const kept = new ConsumerRecords({ records: map, nextOffsets: new TopicPartitionMap() });
+  list.push(r1);
+  map.set(tp1, [r2]);
+  assert.equal(kept.count(), 3);
+  const notIterable = new TopicPartitionMap([[tp0, 5]]);
+  // @ts-expect-error a wrong argument: a partition's records are an iterable of records
+  assert.throws(() => new ConsumerRecords({ records: notIterable, nextOffsets: new TopicPartitionMap() }), {
+    constructor: TypeError,
+    message: 'records for t-0 must be an iterable of ConsumerRecord',
+  });
+});
+
 test('records takes its value bare, told apart by type; a partition with no list gives []', () => {
   const tp = new TopicPartition({ topic: 't', partition: 0 });
   const record = new ConsumerRecord({ topic: 't', partition: 0, offset: 0, key: 0, value: 'v' });

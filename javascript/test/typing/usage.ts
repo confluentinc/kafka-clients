@@ -1120,6 +1120,12 @@ const records = new ConsumerRecords({
   records: new TopicPartitionMap([[new TopicPartition({ topic: 't', partition: 0 }), [shortRecord]]]),
   nextOffsets: new TopicPartitionMap<OffsetAndMetadata>(),
 });
+// A partition's records may be any iterable, such as a Set.
+const recordsFromSet = new ConsumerRecords({
+  records: new TopicPartitionMap([[new TopicPartition({ topic: 't', partition: 0 }), new Set([shortRecord])]]),
+  nextOffsets: new TopicPartitionMap<OffsetAndMetadata>(),
+});
+expectTypeOf(recordsFromSet).toEqualTypeOf<ConsumerRecords<string, number>>();
 expectTypeOf(records.records('t')).toEqualTypeOf<Array<ConsumerRecord<string, number>>>();
 expectTypeOf(records.records({ partition: new TopicPartition({ topic: 't', partition: 0 }) })).toEqualTypeOf<
   Array<ConsumerRecord<string, number>>

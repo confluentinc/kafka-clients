@@ -543,7 +543,7 @@ export class ConsumerRecord<out K = never, out V = never> {
 export class ConsumerRecords<K, V> implements Iterable<ConsumerRecord<K, V>> {
     [Symbol.iterator](): Iterator<ConsumerRecord<K, V>>;
     constructor(options: {
-        records: TopicPartitionMap<ConsumerRecord<K, V>[]>;
+        records: TopicPartitionMap<Iterable<ConsumerRecord<K, V>>>;
         nextOffsets: TopicPartitionMap<OffsetAndMetadata>;
     });
     count(): number;
