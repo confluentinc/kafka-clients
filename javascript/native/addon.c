@@ -274,6 +274,8 @@ static napi_value addon_init(napi_env env, napi_value exports) {
         {"mockProducerSetError", NULL, js_mock_producer_set_error, NULL, NULL, NULL, napi_default, NULL},
         {"mockProducerCompleteNext", NULL, js_mock_producer_complete_next, NULL, NULL, NULL, napi_default, NULL},
         {"mockProducerState", NULL, js_mock_producer_state, NULL, NULL, NULL, napi_default, NULL},
+        {"mockProducerOffsets", NULL, js_mock_producer_offsets, NULL, NULL, NULL, napi_default, NULL},
+        {"mockProducerFence", NULL, js_mock_producer_fence, NULL, NULL, NULL, napi_default, NULL},
         {"recordFutureGet", NULL, js_record_future_get, NULL, NULL, NULL, napi_default, NULL},
         {"producerStats", NULL, js_producer_stats, NULL, NULL, NULL, napi_default, NULL},
         // consumer.c
