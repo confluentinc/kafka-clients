@@ -17,7 +17,7 @@
 // The memory probes have teeth: each mutant of the addon (or of dist/), made
 // in a scratch copy of the package, makes the probes that guard what it
 // breaks fail, while the unmutated copy passes them, as
-// test/lint/mutation.test.js shows for the rule linter. A copy holds dist/,
+// test/lint/_mutations.js shows for the rule linter. A copy holds dist/,
 // native/'s sources, package.json and a link to node_modules; its addon is
 // built with node-gyp as `make build-addon` builds it (NODE_GYP and
 // NODEDIR_FLAG, which `make test-memory-mutation` passes), linked to the

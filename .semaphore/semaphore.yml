@@ -957,9 +957,12 @@ blocks:
     # tests (Jest's lint project) and takes the block's time: most of it goes
     # to the mutation test, which lints a copy of src/ and native/ once per
     # injected violation, so it grows with the rules and with the code they
-    # read. It prints the agent's vCPUs and memory first. Both install Node.js
-    # 22 and the devDependencies (ESLint, Prettier, Jest) from the public npm
-    # registry, as the verify-javascript jobs do.
+    # read. Its cases are spread over four files, which Jest's workers run side
+    # by side: Jest's default is one worker per vCPU but one, 7 on this
+    # pipeline's agent type (8 vCPUs and 16 GB), as on a local run. The job
+    # prints the agent's vCPUs and memory first, to confirm it. Both jobs
+    # install Node.js 22 and the devDependencies (ESLint, Prettier, Jest) from
+    # the public npm registry, as the verify-javascript jobs do.
     #
     # Both job limits, and the block's, are provisional, about three times the
     # times projected from local runs, until the first CI run measures them.
