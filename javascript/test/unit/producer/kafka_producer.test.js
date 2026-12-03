@@ -3608,8 +3608,7 @@ function assertRefused(configs, message) {
 
 // KafkaProducerTest.testAcksAndIdempotenceForIdempotentProducers. Java checks
 // only the class; the message is ProducerConfig#postProcessAndValidateIdempotenceConfigs'.
-// The transactional.id forms are left out with transactions (the preview has
-// no transaction surface).
+// The transactional.id forms are ported with the transaction tests, below.
 test('the idempotent producer refuses acks other than all when enable.idempotence is set; without it acks builds', async () => {
   await assertBuilds({ acks: '0', 'enable.idempotence': false });
   await assertBuilds({ acks: 'all', 'enable.idempotence': false });
@@ -3622,7 +3621,7 @@ test('the idempotent producer refuses acks other than all when enable.idempotenc
 });
 
 // KafkaProducerTest.testRetriesAndIdempotenceForIdempotentProducers (the
-// transactional.id forms left out, as above).
+// transactional.id forms are ported with the transaction tests, below).
 test('the idempotent producer refuses retries 0 when enable.idempotence is set; without it retries 0 builds', async () => {
   await assertBuilds({ retries: 0, 'enable.idempotence': false });
   await assertBuilds({ retries: 0 });
@@ -3630,8 +3629,8 @@ test('the idempotent producer refuses retries 0 when enable.idempotence is set; 
 });
 
 // KafkaProducerTest.testInflightRequestsAndIdempotenceForIdempotentProducers
-// (Java pins this message with assertEquals; the transactional.id forms left
-// out, as above).
+// (Java pins this message with assertEquals; the transactional.id forms are
+// ported with the transaction tests, below).
 test('the idempotent producer refuses more than 5 in-flight requests per connection', async () => {
   const message = 'To use the idempotent producer, max.in.flight.requests.per.connection must be set to at most 5. Current value is 6.';
   await assertBuilds({ 'max.in.flight.requests.per.connection': 6, 'enable.idempotence': false });
@@ -4635,4 +4634,400 @@ test("a serializer's failure of null or undefined is passed on as it is, by Kafk
       }
     }
   }
+});
+
+// ---- transactions -------------------------------------------------------------
+//
+// KafkaProducerTest's transaction tests that need no test double, and the
+// binding's own, against an unreachable broker. The core's translation of
+// KafkaProducerTest (rust/src/producer/kafka_producer.rs) runs the others, which
+// need Java's MockClient or MockTime to script the coordinator's answers: not
+// translated here, as the binding can't inject them:
+// testInitTransactionsResponseAfterTimeout, testInitTransactionWhileThrottled,
+// testAbortTransaction, testTransactionV2ProduceWithConcurrentTransactionError,
+// testMeasureAbortTransactionDuration, testCommitTransactionWithRecordTooLargeException,
+// testCommitTransactionWithMetadataTimeoutForMissingTopic,
+// testCommitTransactionWithMetadataTimeoutForPartitionOutOfRange,
+// testCommitTransactionWithSendToInvalidTopic, testSendTxnOffsetsWithGroupId,
+// testSendTxnOffsetsWithGroupIdTransactionV2,
+// testSendOffsetsToTransactionNegotiatesV6WhenMetadataKnowsTopicId,
+// testSendOffsetsToTransactionTriggersMetadataRefreshThenNegotiatesV6,
+// testTransactionV2Produce, testMeasureTransactionDurations,
+// testSendTxnOffsetsWithGroupMetadata, testCloseIsForcedOnPendingAddOffsetRequest,
+// testPartitionAddedToTransaction, testClusterAuthorizationFailure
+// (test_cluster_authorization_failure), and testCloseIsForcedOnPendingFindCoordinator
+// and testCloseIsForcedOnPendingInitProducerId
+// (test_close_is_forced_on_pending_find_coordinator,
+// test_close_is_forced_on_pending_init_producer_id): with no request in
+// flight against an unreachable broker, nothing forces the close. testInitTransactionTimeout,
+// testOnlyCanExecuteCloseAfterInitTransactionsTimeout,
+// testTransactionalMethodThrowsWhenSenderClosed, testNullGroupMetadataInSendOffsets
+// and testInvalidGenerationIdAndMemberIdCombinedInSendOffsets use their double
+// only to make a call fail, or not at all before the call they test: they run
+// against an unreachable broker, as Python's do.
+
+const { ConcurrentModificationError } = require('@confluentinc/kafka-javascript');
+const { TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
+const { MockConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
+const { MockProducer } = require('@confluentinc/kafka-javascript/producer');
+const { createConsumerGroupMetadata } = require('../../_internal');
+
+const TXN_CALLS = /** @type {const} */ (['initTransactions', 'beginTransaction', 'commitTransaction', 'abortTransaction']);
+const NO_TRANSACTION_MANAGER =
+  'Cannot use transactional methods without enabling transactions by setting the transactional.id configuration property';
+const NOT_TRANSACTIONAL = 'Transactional method invoked on a non-transactional producer.';
+const INIT_TXN_TIMEOUT_MSG =
+  'InitTransactions timed out - did not complete coordinator discovery or receive the InitProducerId response within max.block.ms.';
+const CONCURRENT = 'Transactional methods of KafkaProducer are not safe for concurrent access.';
+const NO_TRANSIENT_GROUP = 'Consumer group metadata could not be null';
+/** @param {string} method */
+const IN_CALLBACK = (method) => `KafkaProducer.${method}() invocation inside a callback is not permitted because it may lead to deadlock.`;
+
+/** A transactional producer against an unreachable broker. @param {Record<string, unknown>} [configs] */
+function txnProducer(configs = {}) {
+  return new KafkaProducer({ configs: { ...UNREACHABLE, 'transactional.id': 'unit-txn', ...configs } });
+}
+
+/** One partition's offset, as sendOffsetsToTransaction takes it. */
+function someOffsets() {
+  const offsets = new TopicPartitionMap();
+  offsets.set(new TopicPartition({ topic: 'test-topic', partition: 0 }), new OffsetAndMetadata(0));
+  return offsets;
+}
+
+// An unjoined consumer's metadata, which Java's new ConsumerGroupMetadata(groupId) builds.
+const GROUP_METADATA = createConsumerGroupMetadata('test-group', -1, '', null);
+
+// KafkaProducerTest.testOverwriteAcksAndRetriesForIdempotentProducers: a
+// transactional.id builds an idempotent producer (Java reads the parsed
+// values back; ProducerConfig is translated for its constants only).
+test('a transactional.id alone builds the producer', async () => {
+  await assertBuilds({ 'transactional.id': 'transactionalId' });
+});
+
+// The transactional.id forms of testAcksAndIdempotenceForIdempotentProducers,
+// testRetriesAndIdempotenceForIdempotentProducers and
+// testInflightRequestsAndIdempotenceForIdempotentProducers: Java asserts the
+// class; the messages are the core's, Java's ProducerConfig#postProcessAndValidateIdempotenceConfigs'.
+test('a transactional.id with idempotence off, or with acks, retries or in-flight requests idempotence refuses, is a ConfigError', async () => {
+  const noIdempotence = 'Cannot set a transactional.id without also enabling idempotence.';
+  await assertBuilds({ 'transactional.id': 'transactionalId', acks: 'all' });
+  assertRefused({ acks: '0', 'enable.idempotence': false, 'transactional.id': 'transactionalId' }, noIdempotence);
+  // acks 0 alone disables idempotence, which a transactional.id then needs.
+  assertRefused({ acks: '0', 'transactional.id': 'transactionalId' }, noIdempotence);
+  assertRefused({ retries: 0, 'enable.idempotence': false, 'transactional.id': 'transactionalId' }, noIdempotence);
+  assertRefused({ retries: 0, 'transactional.id': 'transactionalId' }, noIdempotence);
+  assertRefused(
+    { 'max.in.flight.requests.per.connection': 5, 'enable.idempotence': false, 'transactional.id': 'transactionalId' },
+    noIdempotence,
+  );
+  assertRefused(
+    { 'max.in.flight.requests.per.connection': 6, 'transactional.id': 'transactionalId' },
+    'To use the idempotent producer, max.in.flight.requests.per.connection must be set to at most 5. Current value is 6.',
+  );
+});
+
+// KafkaProducerTest.testInitTransactionTimeout: Java scripts the
+// FindCoordinator answer, then lets a retry succeed; with no broker only the
+// timeout half runs, with Java's whole message.
+test('initTransactions() against an unreachable broker rejects with TimeoutError after max.block.ms', async () => {
+  const producer = txnProducer({ 'max.block.ms': 500 });
+  try {
+    await assert.rejects(producer.initTransactions(), (e) => {
+      assert.ok(e instanceof errors.TimeoutError && e instanceof KafkaError, `${e}`);
+      assert.equal(e.message, `Timeout expired after 500ms while awaiting InitProducerId. ${INIT_TXN_TIMEOUT_MSG}`);
+      return true;
+    });
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
+// KafkaProducerTest.testOnlyCanExecuteCloseAfterInitTransactionsTimeout.
+test('after initTransactions() timed out, beginTransaction() rejects with IllegalStateError', async () => {
+  const producer = txnProducer({ 'max.block.ms': 5 });
+  try {
+    await assert.rejects(producer.initTransactions(), (e) => e instanceof errors.TimeoutError && e.message.includes(INIT_TXN_TIMEOUT_MSG));
+    // other transactional operations should not be allowed if we catch the error after initTransactions failed
+    await assert.rejects(producer.beginTransaction(), {
+      constructor: IllegalStateError,
+      message: 'Cannot attempt operation `beginTransaction` because the previous call to `initTransactions` timed out and must be retried',
+    });
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
+// KafkaProducerTest.testTransactionalMethodThrowsWhenSenderClosed, and every
+// other transaction call on a closed producer: the core's closed error.
+test('every transaction call on a closed transactional producer rejects with the closed error', async () => {
+  const producer = txnProducer();
+  await producer.close();
+  for (const method of TXN_CALLS) {
+    await assert.rejects(producer[method](), { constructor: IllegalStateError, message: CLOSED_MESSAGE }, method);
+  }
+  await assert.rejects(producer.sendOffsetsToTransaction({ offsets: someOffsets(), groupMetadata: GROUP_METADATA }), {
+    constructor: IllegalStateError,
+    message: CLOSED_MESSAGE,
+  });
+});
+
+// KafkaProducerTest.testNullGroupMetadataInSendOffsets and
+// testInvalidGenerationIdAndMemberIdCombinedInSendOffsets: Java runs
+// initTransactions and beginTransaction against a MockClient first, but
+// sendOffsetsToTransaction checks the group metadata before anything else, so
+// a producer with no transaction answers the same.
+test('sendOffsetsToTransaction() refuses a null group metadata, and one of generation > 0 with no member id', async () => {
+  const producer = txnProducer({ 'max.block.ms': 10000 });
+  try {
+    await assert.rejects(
+      producer.sendOffsetsToTransaction({ offsets: new TopicPartitionMap(), groupMetadata: /** @type {any} */ (null) }),
+      {
+        constructor: IllegalArgumentError,
+        message: NO_TRANSIENT_GROUP,
+      },
+    );
+    const invalid = createConsumerGroupMetadata('group', 2, '', null);
+    await assert.rejects(producer.sendOffsetsToTransaction({ offsets: new TopicPartitionMap(), groupMetadata: invalid }), {
+      constructor: IllegalArgumentError,
+      message: `Passed in group metadata ${invalid} has generationId > 0 but the member.id is unknown`,
+    });
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
+// KafkaProducerTest.testProducerSendOffsetsToTransactionBootstrapResolutionExceptionPropagated:
+// sendOffsetsToTransaction waits for its topics' metadata (KIP-1319), so it
+// can fail on the bootstrap, and every later call too.
+test('an unresolvable bootstrap fails sendOffsetsToTransaction() with BootstrapResolutionError, and every later call too', async () => {
+  const producer = new KafkaProducer({
+    configs: { 'bootstrap.servers': 'unresolvable.invalid:9092', 'bootstrap.resolve.timeout.ms': 3000, 'transactional.id': 'test-tx-id' },
+    keySerializer: new StringSerializer(),
+    valueSerializer: new StringSerializer(),
+  });
+  const message = 'Failed to resolve bootstrap servers after 3000ms. Please check your bootstrap.servers configuration and DNS settings.';
+  /** @param {unknown} e */
+  const isBootstrapError = (e) => {
+    assert.ok(e instanceof errors.BootstrapResolutionError, `${e}`);
+    assert.equal(e.message, message);
+    return true;
+  };
+  try {
+    await assert.rejects(producer.sendOffsetsToTransaction({ offsets: someOffsets(), groupMetadata: GROUP_METADATA }), isBootstrapError);
+    await assert.rejects(producer.sendOffsetsToTransaction({ offsets: someOffsets(), groupMetadata: GROUP_METADATA }), isBootstrapError);
+  } finally {
+    await producer.close();
+  }
+}, 30000);
+
+test("the transaction calls take Java's forms: none for four, { offsets, groupMetadata } for sendOffsetsToTransaction", async () => {
+  const producer = txnProducer();
+  try {
+    for (const method of TXN_CALLS) {
+      const call = /** @type {(...args: unknown[]) => Promise<void>} */ (producer[method].bind(producer));
+      const returned = call(1);
+      assert.ok(returned instanceof Promise, `${method} returns a Promise, never throws`);
+      await assert.rejects(returned, { constructor: IllegalArgumentError, message: `${method}() takes one of (); got a number` });
+      await assert.rejects(call({}, 2), {
+        constructor: IllegalArgumentError,
+        message: `${method}() takes one of (); got 2 arguments, not one object of named parameters`,
+      });
+      await assert.rejects(call(undefined), {
+        constructor: TypeError,
+        message: `${method}() takes no argument: leave it out rather than pass undefined`,
+      });
+    }
+    const send = /** @type {(...args: unknown[]) => Promise<void>} */ (producer.sendOffsetsToTransaction.bind(producer));
+    const forms = 'sendOffsetsToTransaction() takes one of (offsets, groupMetadata)';
+    await assert.rejects(send(), { constructor: IllegalArgumentError, message: `${forms}; got ()` });
+    await assert.rejects(send({ offsets: someOffsets() }), { constructor: IllegalArgumentError, message: `${forms}; got (offsets)` });
+    await assert.rejects(send({ offsets: someOffsets(), groupMetadata: GROUP_METADATA, groupId: 'g' }), {
+      constructor: IllegalArgumentError,
+      message: `${forms}; got (offsets, groupMetadata, groupId)`,
+    });
+    await assert.rejects(send(someOffsets(), GROUP_METADATA), {
+      constructor: IllegalArgumentError,
+      message: `${forms}; got 2 arguments, not one object of named parameters`,
+    });
+    await assert.rejects(send({ offsets: someOffsets(), groupMetadata: undefined }), {
+      constructor: TypeError,
+      message: "groupMetadata must not be undefined. Leave the key out, or pass null for Java's null",
+    });
+    // A Map keyed by TopicPartition compares its keys by identity.
+    await assert.rejects(
+      send({
+        offsets: new Map([[new TopicPartition({ topic: 't', partition: 0 }), new OffsetAndMetadata(1)]]),
+        groupMetadata: GROUP_METADATA,
+      }),
+      {
+        constructor: TypeError,
+        message:
+          'offsets must be a TopicPartitionMap, not a Map: a Map keyed by TopicPartition compares its keys by identity, so build one with new TopicPartitionMap(entries)',
+      },
+    );
+    await assert.rejects(send({ offsets: { 't-0': 1 }, groupMetadata: GROUP_METADATA }), {
+      constructor: TypeError,
+      message: /^offsets must be a TopicPartitionMap, not object/,
+    });
+    const notOffsets = new TopicPartitionMap();
+    notOffsets.set(new TopicPartition({ topic: 't', partition: 0 }), 5n);
+    await assert.rejects(send({ offsets: notOffsets, groupMetadata: GROUP_METADATA }), {
+      constructor: TypeError,
+      message: 'a value of offsets must be an OffsetAndMetadata',
+    });
+    // Only an instance of the value class: a plain object of its fields is refused.
+    await assert.rejects(send({ offsets: someOffsets(), groupMetadata: GROUP_METADATA.toJSON() }), {
+      constructor: TypeError,
+      message: 'groupMetadata must be a ConsumerGroupMetadata, not object: take it from the consumer, with consumer.groupMetadata()',
+    });
+    // A null map goes to the FFI, which refuses it before the state checks.
+    await assert.rejects(send({ offsets: null, groupMetadata: GROUP_METADATA }), {
+      constructor: TypeError,
+      message: 'offsets must not be null',
+    });
+    // A null byte in the metadata can't cross the C ABI.
+    const nul = new TopicPartitionMap();
+    nul.set(new TopicPartition({ topic: 't', partition: 0 }), new OffsetAndMetadata({ offset: 1, metadata: 'a\u0000b' }));
+    await assert.rejects(send({ offsets: nul, groupMetadata: GROUP_METADATA }), { constructor: TypeError, message: /null bytes/ });
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
+test("without a transactional.id the transaction calls reject with Java's messages, by enable.idempotence", async () => {
+  const idempotent = new KafkaProducer({ configs: UNREACHABLE });
+  const plain = new KafkaProducer({ configs: { ...UNREACHABLE, 'enable.idempotence': false } });
+  try {
+    for (const method of TXN_CALLS) {
+      await assert.rejects(idempotent[method](), { constructor: IllegalStateError, message: NOT_TRANSACTIONAL }, method);
+      await assert.rejects(plain[method](), { constructor: IllegalStateError, message: NO_TRANSACTION_MANAGER }, method);
+    }
+    // Empty offsets send no request: Java's idempotent producer has a
+    // transaction manager, so it returns; without one it throws.
+    await idempotent.sendOffsetsToTransaction({ offsets: new TopicPartitionMap(), groupMetadata: GROUP_METADATA });
+    await assert.rejects(plain.sendOffsetsToTransaction({ offsets: new TopicPartitionMap(), groupMetadata: GROUP_METADATA }), {
+      constructor: IllegalStateError,
+      message: NO_TRANSACTION_MANAGER,
+    });
+    await plain.close();
+    // Without a transaction manager the transactional-methods message comes
+    // before the closed one, in Java's order.
+    await assert.rejects(plain.initTransactions(), { constructor: IllegalStateError, message: NO_TRANSACTION_MANAGER });
+  } finally {
+    await idempotent.close({ timeout: 0 });
+    await plain.close();
+  }
+});
+
+test("a transaction call made while another is pending rejects with the core's ConcurrentModificationError", async () => {
+  const producer = txnProducer({ 'max.block.ms': 300 });
+  try {
+    const first = producer.initTransactions();
+    const outcomes = await Promise.allSettled([first, producer.initTransactions(), producer.commitTransaction()]);
+    const [a, b, c] = outcomes.map((o) => (o.status === 'rejected' ? o.reason : null));
+    assert.ok(a instanceof errors.TimeoutError, `${a}`);
+    for (const e of [b, c]) {
+      assert.ok(e instanceof ConcurrentModificationError, `${e}`);
+      assert.equal(e.message, CONCURRENT);
+    }
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
+test("sendOffsetsToTransaction() takes any ConsumerGroupMetadata, a MockConsumer's too", async () => {
+  const consumer = new MockConsumer({ offsetResetStrategy: 'earliest' });
+  const producer = txnProducer();
+  try {
+    // Empty offsets send no request, as Java's return once the group
+    // metadata, the transaction manager and the closed state are checked.
+    await producer.sendOffsetsToTransaction({ offsets: new TopicPartitionMap(), groupMetadata: consumer.groupMetadata() });
+  } finally {
+    await producer.close({ timeout: 0 });
+    await consumer.close();
+  }
+});
+
+describe('a transaction call inside a send callback', () => {
+  /**
+   * The outcome of each transaction call made through `call`: the name and
+   * message of its rejection, or 'resolved'.
+   *
+   * @param {KafkaProducer<Uint8Array, Uint8Array>} producer
+   */
+  const allCalls = (producer) => [
+    producer.initTransactions(),
+    producer.beginTransaction(),
+    producer.sendOffsetsToTransaction({ offsets: someOffsets(), groupMetadata: GROUP_METADATA }),
+    producer.commitTransaction(),
+    producer.abortTransaction(),
+  ];
+  const METHODS = ['initTransactions', 'beginTransaction', 'sendOffsetsToTransaction', 'commitTransaction', 'abortTransaction'];
+  const refused = METHODS.map((m) => `KafkaError: ${IN_CALLBACK(m)}`);
+
+  test('rejects at once with a KafkaError naming the call, before and after an await, and nothing reaches the core', async () => {
+    const producer = txnProducer();
+    try {
+      /** @type {Promise<void>[]} */
+      let sync = [];
+      const outcomes = await inCallback(producer, async () => {
+        sync = allCalls(producer);
+        // Settled before the callback's next turn: refused before the core.
+        const before = await Promise.all(sync.map((p, i) => outcome(p, METHODS[i])));
+        await null;
+        const after = await Promise.all(allCalls(producer).map((p, i) => outcome(p, METHODS[i])));
+        return { before, after };
+      });
+      assert.deepEqual(outcomes.before, refused);
+      assert.deepEqual(outcomes.after, refused);
+      for (const p of sync) {
+        await assert.rejects(p, (/** @type {Error} */ e) => {
+          assert.equal(e.constructor, KafkaError);
+          return true;
+        });
+      }
+      // Once the callback has reported, the calls reach the core again.
+      await assert.rejects(producer.beginTransaction(), {
+        constructor: IllegalStateError,
+        message: 'TransactionalId unit-txn: Invalid transition attempted from state UNINITIALIZED to state IN_TRANSACTION',
+      });
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+  });
+
+  test('refuses only its own producer: another producer, a timer run after it reported and a MockProducer are not refused', async () => {
+    const producer = new KafkaProducer({ configs: UNREACHABLE });
+    const other = new KafkaProducer({ configs: UNREACHABLE });
+    const mock = new MockProducer();
+    try {
+      /** @type {Promise<string>} */
+      let later = Promise.resolve('');
+      const outcomes = await inCallback(producer, async () => {
+        // A timer the callback starts runs unmarked, once the callback reported.
+        later = new Promise((resolve) => setTimeout(() => resolve(outcome(producer.initTransactions(), 'later')), 50));
+        return Promise.all([outcome(other.initTransactions(), 'other'), outcome(mock.initTransactions(), 'mock')]);
+      });
+      assert.deepEqual(outcomes, [`IllegalStateError: ${NOT_TRANSACTIONAL}`, 'resolved']);
+      assert.equal(await later, `IllegalStateError: ${NOT_TRANSACTIONAL}`);
+    } finally {
+      await producer.close({ timeout: 0 });
+      await other.close({ timeout: 0 });
+      await mock.close();
+    }
+  });
+});
+
+test('a pending transaction call keeps the process running until its answer, after close() too', () => {
+  const r = runNode(`
+    const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
+    const p = new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1', 'transactional.id': 'live', 'max.block.ms': 1000 } });
+    p.initTransactions().catch((e) => console.log('init', e.message));
+    // close() ends the producer's own hold; the pending call and the one
+    // made after it still hold the process until their answers ran.
+    p.close({ timeout: 0 }).then(() => p.commitTransaction().catch((e) => console.log('commit', e.message)));
+  `);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trim().split('\n').sort(), ['commit ' + CLOSED_MESSAGE, 'init The producer closed forcefully'].sort());
 });

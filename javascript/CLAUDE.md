@@ -324,6 +324,25 @@ These decide every question, in this order:
      its synchronous part in its drain, and its close waits for every
      callback's report unless it sees the callback. Goes when: never, as
      only JavaScript sees a callback's `await`s.
+   - **The send callback's mark, for the transaction calls** of a
+     `KafkaProducer` (`src/producer/kafka_producer.ts` `#refusal`, over
+     `src/internal/transaction_calls.ts`): under its own mark, in the
+     callback's synchronous part as after an `await`, `initTransactions()`,
+     `beginTransaction()`, `sendOffsetsToTransaction()`,
+     `commitTransaction()` and `abortTransaction()` reject at once, before
+     the core, with a `KafkaError` on the model of Java's `flush()` text,
+     naming the call: "KafkaProducer.commitTransaction() invocation inside a
+     callback is not permitted because it may lead to deadlock.". Nothing is
+     sent and the transaction's state doesn't change; the form of the
+     arguments and their types are checked first. A `MockProducer` makes no
+     such check, as Java's doesn't. Why: an awaited commit or abort there
+     never settles although the transaction is committed or aborted, because
+     the core's `_cb` commit and abort wait for the reports of earlier
+     callbacks, this one included; refusing all five gives one answer for
+     every transaction call made from a send callback *(deviation: in Java,
+     four of the calls block the I/O thread and time out after
+     `max.block.ms`, and `beginTransaction()` succeeds)*. Goes when: never,
+     because only JavaScript sees a callback's `await`s.
    - **A negative admin `close` timeout** (`KafkaAdminClient.close`,
      `src/internal/admin_calls.ts` `close`). Why: the FFI's `close_timeout()`
      reads a negative value as zero, so the client would close at once and
@@ -630,7 +649,10 @@ binding:
   (`send_with_callback_cb`, ended in `send_on_handover`), `flush_cb`,
   `partitions_for_cb` (ended in `partitions_for_on_complete`), `close_cb` and
   `close_with_timeout_cb` (ended in `close_on_complete`, after the JS
-  callback), and the waits on a record's future (`get_cb`,
+  callback), the five transaction calls (`init_transactions_cb`,
+  `begin_transaction_cb`, `send_offsets_to_transaction_cb`,
+  `commit_transaction_cb`, `abort_transaction_cb`, ended in
+  `txn_on_complete`), and the waits on a record's future (`get_cb`,
   `get_with_timeout_cb`, ended in `future_on_wait`). A `MockProducer` makes
   the same calls through the same view and sites, so its calls are counted
   the same way; the mock's own calls (`history`, `clear`, `completeNext`,
@@ -1138,14 +1160,39 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   warning, failing the records still pending with "Producer is closed
   forcefully.", as Java's `KafkaProducer.close` documents. Another
   producer's calls and a `MockProducer`'s are not refused, and a timer the
-  callback starts runs unmarked, after the callback reported. The
-  transaction calls and awaiting the future of the callback's own record or
-  of a later one stay anti-patterns (JS conventions, Threads and callbacks):
-  a later record's future completes only after its own callback ran, which
-  waits for this one (rule 6).
+  callback starts runs unmarked, after the callback reported. The same mark
+  refuses the five transaction calls of its own producer at once (rule 1's
+  list of checks), so an awaited commit or abort, which would end the
+  transaction and then never settle, is never made there. Awaiting the
+  future of the callback's own record or of a later one stays an
+  anti-pattern (JS conventions, Threads and callbacks): a later record's
+  future completes only after its own callback ran, which waits for this one
+  (rule 6). **(conventions conflict)** The JS conventions' Q46 bullet keeps
+  the transaction calls among the anti-patterns and says the core runs them
+  "without waiting for the callbacks' reports"; that holds only for the
+  blocking forms the binding never calls: the `_cb` commit and abort the
+  binding calls wait for the reports of the callbacks registered before
+  they ended, this one included, so an awaited one never settles although
+  the transaction is committed or aborted (`DECISIONS.md`, entry 56).
+  The owner, with the rules' owner, decided that the binding refuses all five
+  calls under the mark, and the code follows that decision. The wording
+  proposed to the rules' owner for Q46: "…closes as `close({ timeout: 0 })`
+  with Java's warning. The core's `_cb` transaction calls don't know about the
+  callback: a commit or abort awaited there would wait for this callback's
+  own report and never settle, although the transaction ended. … Under its
+  own mark … A `KafkaProducer`'s `flush()` rejects with that `KafkaError`,
+  and so do its five transaction calls, each with the same text naming
+  itself, such as "KafkaProducer.commitTransaction() invocation inside a
+  callback is not permitted because it may lead to deadlock.", before the
+  core, so nothing is sent and the transaction's state doesn't change. … The
+  futures of the callback's own record and of later ones stay
+  anti-patterns, which the docs list", and in Implementation over the FFI's
+  list of checks "the mark of a send callback, for `flush()`, `close()` and
+  the transaction calls (Q46)".
 - Java's `Producer` interface is a TypeScript `interface` (JS conventions,
-  Class family, Q10) with the members `KafkaProducer` translates (`send`,
-  `flush`, `close`, and `[Symbol.asyncDispose]` for Java's `Closeable`), in
+  Class family, Q10) with the members `KafkaProducer` translates (the five
+  transaction calls, `send`, `flush`, `close`, and `[Symbol.asyncDispose]`
+  for Java's `Closeable`), in
   `src/producer/producer.ts`; `KafkaProducer implements Producer`. Java's
   `Producer` has no static member, so it has no runtime object (one would
   hold the statics, as `Admin`'s holds `Admin.create()`).
@@ -1268,9 +1315,12 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   `HashMap.put` does, and `metrics()` returns the same read-only
   `MetricNameMap`, live over it, as Java's mock returns its own map. *(A null
   name throws `TypeError`, where Java's `HashMap` takes a null key: the map is
-  keyed by a `MetricName`'s value.)* Left out: transactions (by request), and
-  the telemetry and metric-subscription calls (no FFI). The mock emits no
-  preview warning.
+  keyed by a `MetricName`'s value.)* Its five transaction calls go through
+  the view's `_cb` twins, as `KafkaProducer`'s do, with no refusal in a send
+  callback, as Java's mock makes none. Not in the preview yet: its
+  transaction state, `fenceProducer()` and its transaction error fields.
+  Left out: the telemetry and metric-subscription calls (no FFI). The mock
+  emits no preview warning.
 - A Java `long` is a `bigint` (JS conventions, Types): returned always as a
   `bigint` (`RecordMetadata.offset` and `.timestamp`, `ProducerRecord.timestamp`,
   a `long` constant such as `SaslConfigs.DEFAULT_KERBEROS_MIN_TIME_BEFORE_RELOGIN`),

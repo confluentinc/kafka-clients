@@ -170,6 +170,11 @@ const ALLOWED = [
   { key: 'native/producer.c:string_or_null:malloc#1', reason: 'the message a user callback threw or rejected with' },
   { key: 'native/producer.c:js_producer_send:calloc#1', reason: "the send's context" },
   { key: 'native/producer.c:js_producer_flush:calloc#1', reason: "the flush's context" },
+  { key: 'native/producer.c:txn_ctx_new:calloc#1', reason: "one transaction call's context, not a record's" },
+  {
+    key: 'native/producer.c:group_metadata_from_js:calloc#1',
+    reason: 'the group metadata sendOffsetsToTransaction registers, copied for the core to read until the call completes',
+  },
   { key: 'native/producer.c:js_producer_partitions_for:calloc#1', reason: "one partitionsFor call's context, not a record's" },
   { key: 'native/producer.c:js_record_future_get:calloc#1', reason: "one wait's context on a record's future" },
   { key: 'native/producer.c:js_producer_close:calloc#1', reason: "the close's context" },

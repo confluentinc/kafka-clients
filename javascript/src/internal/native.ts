@@ -129,6 +129,9 @@ interface ProducerStats {
   mockRecordsFreed: number;
   injectedMade: number;
   injectedFreed: number;
+  // The C implementations of ConsumerGroupMetadata sendOffsetsToTransaction registers, made and freed.
+  groupMetadataMade: number;
+  groupMetadataFreed: number;
 }
 
 /** The counts of native/error.c, for the memory tests: owned errors received, made, freed and given to the core. */
@@ -355,6 +358,19 @@ interface Native {
     onComplete: (error: unknown, closedNow: boolean) => void,
   ): void;
   producerPump(handle: ProducerHandle): void;
+  // Java's initTransactions(), beginTransaction(), commitTransaction() or
+  // abortTransaction() through its _cb twin on the producer's view.
+  producerTransaction(handle: ProducerHandle, op: 'init' | 'begin' | 'commit' | 'abort', onComplete: (error: unknown) => void): void;
+  // Java's sendOffsetsToTransaction through its _cb twin: the offsets as
+  // consumerCommitSync takes them, or null, and the group metadata's fields,
+  // registered as a C implementation of ConsumerGroupMetadata, or null; a
+  // null goes to the FFI as NULL, which refuses it.
+  producerSendOffsetsToTransaction(
+    handle: ProducerHandle,
+    offsets: Array<[[string | null, number] | null, [bigint, number, string] | null]> | null,
+    group: [string, number, string, string | null] | null,
+    onComplete: (error: unknown) => void,
+  ): void;
   // A native producer handle over the FFI's MockProducer, Java's
   // MockProducer(autoComplete, null, null, null): every producer* function
   // takes it, through its __as_Producer view.
