@@ -212,10 +212,13 @@ test-javascript-macos-docker: build-javascript
 # devDependency, so `npm ci` in javascript/ first, as for the build. It reads
 # the bindings header the Rust build writes and the committed Java index
 # (javascript/java-index.json, `cargo xtask java-index`), not the kafka submodule.
+# The header comes from a check build (rust/Makefile `header`), not a release
+# build: the same bytes, a third of the time, and nothing when a build has made
+# it since the last source edit.
 # It never builds or reads javascript/dist/, so it may run beside the tests;
 # the type check of the tests, which needs dist/, is in test-javascript-unit.
 lint-javascript:
-	$(MAKE) -C rust build-all-features
+	$(MAKE) -C rust header
 	$(MAKE) -C javascript lint-rules test-lint format-check
 
 # Every Node.js check on one machine: the tests with the gRPC arm, and the rule
