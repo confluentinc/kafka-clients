@@ -264,6 +264,8 @@ function eslintSections(root, selected, all, options, everything) {
     javaIndexPath: options.javaIndexPath,
     loadTypescript: options.loadTypescript,
     baseline: !options.noBaseline,
+    // Nothing changes while this run lints: the inputs' signature once, not per file.
+    staticRun: true,
   });
   const project = /** @type {AnalysisProject} */ (projectOf(root));
   const on = new Set(selected.map((c) => `kafka/${eslintName(c)}`));
@@ -366,6 +368,7 @@ function eslintMessages(root, options = {}) {
     headerPath: options.headerPath || path.join(root, 'confluent_kafka_bindings.h'),
     javaIndexPath: options.javaIndexPath,
     baseline: !options.noBaseline,
+    staticRun: true,
   });
   return verifyAll(root, /** @type {AnalysisProject} */ (projectOf(root)), new Set(Object.keys(KAFKA_RULES))).filter((m) => !m.suppressed);
 }
