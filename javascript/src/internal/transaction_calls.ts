@@ -71,6 +71,18 @@ function completion(start: (done: (error: unknown) => void) => void): Promise<vo
 }
 
 /**
+ * Checks the form of a transaction call without parameters: none.
+ *
+ * @param op - the call
+ * @param options - the argument given
+ * @param count - the number of arguments given
+ * @throws `IllegalArgumentError` or `TypeError` when an argument is given
+ */
+export function checkTransactionForm(op: TransactionOp, options: unknown, count: number): void {
+  FORMS[op].match(options, count);
+}
+
+/**
  * The body of `initTransactions()`, `beginTransaction()`,
  * `commitTransaction()` or `abortTransaction()`, over a native producer
  * handle: the form first, then the refusal, then the call.
@@ -84,7 +96,7 @@ function completion(start: (done: (error: unknown) => void) => void): Promise<vo
  */
 export function transaction(handle: ProducerHandle, op: TransactionOp, options: unknown, count: number, refused: Refusal): Promise<void> {
   try {
-    FORMS[op].match(options, count);
+    checkTransactionForm(op, options, count);
     const refusal = refused(TRANSACTION_METHODS[op]);
     if (refusal !== null) return Promise.reject(refusal);
   } catch (error) {

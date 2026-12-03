@@ -1315,12 +1315,41 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   `HashMap.put` does, and `metrics()` returns the same read-only
   `MetricNameMap`, live over it, as Java's mock returns its own map. *(A null
   name throws `TypeError`, where Java's `HashMap` takes a null key: the map is
-  keyed by a `MetricName`'s value.)* Its five transaction calls go through
-  the view's `_cb` twins, as `KafkaProducer`'s do, with no refusal in a send
-  callback, as Java's mock makes none. Not in the preview yet: its
-  transaction state, `fenceProducer()` and its transaction error fields.
-  Left out: the telemetry and metric-subscription calls (no FFI). The mock
-  emits no preview warning.
+  keyed by a `MetricName`'s value.)* Its transactions are the core's mock's,
+  reached as `KafkaProducer`'s are (`src/internal/transaction_calls.ts`): the
+  five calls through the view's `_cb` twins, so they return Promises and are
+  counted for liveness the same way, with no refusal in a send callback, as
+  Java's mock makes none; `commitTransaction()` and `abortTransaction()`
+  flush first, as Java's do, so they are completing calls, as `flush()` is:
+  a callback that throws, or whose Promise rejects, rejects them, the form
+  checked first. The transaction is committed or aborted all the same
+  *(deviation: Java's mock stops at the throw, the transaction still in
+  flight with its records. Why: the core's mock commits or aborts inside the
+  FFI call, before the JavaScript callbacks of the records it flushes run.
+  Goes when: the core's mock runs the flushed callbacks before it changes
+  its state, and stops at a throw)*. Awaited from one of the mock's own
+  send callbacks, a commit or abort never settles, as `flush()` there
+  doesn't: it waits for that callback, where Java's mock just commits,
+  unless it fails first (an error set with `setCommitTransactionException`
+  or `setAbortTransactionException`), as the core waits for the callbacks
+  only after a call that succeeded. `fenceProducer()` is synchronous
+  (`MockProducer_fence_producer`, a fallible entry point with no twin) and
+  throws the core's error. The six readers (`transactionInitialized()`,
+  `transactionInFlight()`, `transactionCommitted()`, `transactionAborted()`,
+  `sentOffsets()`, `commitCount()`, a `bigint`) read the core's mock;
+  `uncommittedRecords()` returns the app's own records, as `history()` does;
+  `consumerGroupOffsetsHistory()` and `uncommittedOffsets()` return new
+  `Map`s of group id to `TopicPartitionMap` each call (Types). Java's five
+  transaction error fields are setters, as `sendException` is
+  (`setInitTransactionException`, ...), each error thrown again as the same
+  instance. The records the core's mock drops on `abortTransaction()` stay
+  held by the addon until `clear()` or the destroy, as every record the mock
+  took is. A null group metadata is the FFI's `IllegalArgumentError`
+  "Consumer group metadata could not be null", where Java's mock throws a
+  `NullPointerException` *(deviation. Why: the FFI checks its mandatory
+  parameters. Goes when: the FFI's mock throws Java's error)*. Left out: the
+  telemetry and metric-subscription calls (no FFI). The mock emits no
+  preview warning.
 - A Java `long` is a `bigint` (JS conventions, Types): returned always as a
   `bigint` (`RecordMetadata.offset` and `.timestamp`, `ProducerRecord.timestamp`,
   a `long` constant such as `SaslConfigs.DEFAULT_KERBEROS_MIN_TIME_BEFORE_RELOGIN`),
