@@ -1093,6 +1093,27 @@ async function mocks(): Promise<void> {
   // @ts-expect-error an error to throw is an Error
   typed.setSendException('boom');
   typed.clear();
+  // The mock's transactions: the calls are Promises, its state synchronous.
+  await typed.initTransactions();
+  expectTypeOf(typed.transactionInitialized()).toEqualTypeOf<boolean>();
+  expectTypeOf(typed.transactionInFlight()).toEqualTypeOf<boolean>();
+  expectTypeOf(typed.transactionCommitted()).toEqualTypeOf<boolean>();
+  expectTypeOf(typed.transactionAborted()).toEqualTypeOf<boolean>();
+  expectTypeOf(typed.sentOffsets()).toEqualTypeOf<boolean>();
+  expectTypeOf(typed.commitCount()).toEqualTypeOf<bigint>();
+  expectTypeOf(typed.uncommittedRecords()).toEqualTypeOf<Array<ProducerRecord<string, Order>>>();
+  expectTypeOf(typed.consumerGroupOffsetsHistory()).toEqualTypeOf<Array<Map<string, TopicPartitionMap<OffsetAndMetadata>>>>();
+  expectTypeOf(typed.uncommittedOffsets()).toEqualTypeOf<Map<string, TopicPartitionMap<OffsetAndMetadata>>>();
+  expectTypeOf(typed.fenceProducer()).toEqualTypeOf<void>();
+  typed.setInitTransactionException(null);
+  typed.setBeginTransactionException({ beginTransactionException: new KafkaError('begin') });
+  typed.setSendOffsetsToTransactionException(new Error('offsets'));
+  typed.setCommitTransactionException({ commitTransactionException: null });
+  typed.setAbortTransactionException(null);
+  // @ts-expect-error an error to throw is an Error
+  typed.setCommitTransactionException('boom');
+  // @ts-expect-error a reader takes no argument
+  typed.commitCount(1);
   // Java's MockProducer() binds nothing: the type arguments are written.
   const untyped: MockProducer<string, string> = new MockProducer<string, string>();
   await untyped.send(new ProducerRecord({ topic: 't', key: 'k', value: 'v' }));
