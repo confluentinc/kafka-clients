@@ -147,10 +147,26 @@ const PROBES = {
     name: 'every metrics view and metric handle is destroyed once',
   },
   metricsKept: { file: 'test/memory/metrics.test.js', project: 'memory', name: 'a map kept after its producer is closed' },
+  configsFreed: {
+    file: 'test/memory/serdes.test.js',
+    project: 'memory',
+    name: "a client's parsed configuration is freed once it is built",
+  },
+  serdesLetGo: {
+    file: 'test/memory/serdes.test.js',
+    project: 'memory',
+    name: 'serdes and serde config functions that reference their own client are let go with it',
+  },
   handOver: {
     file: 'test/integration/memory_probes.test.js',
     project: 'integration',
     name: 'a future dropped before its delivery',
+    broker: true,
+  },
+  copyPath: {
+    file: 'test/integration/memory_probes.test.js',
+    project: 'integration',
+    name: 'where external buffers are refused, keys and values are copies',
     broker: true,
   },
 };
@@ -199,6 +215,18 @@ function probeOutcome(root, probe) {
 
 /** @type {Mutant[]} */
 const MUTANTS = [
+  {
+    name: 'a consumed key or value copied where external buffers are refused still holds its batch',
+    native: true,
+    edits: [
+      [
+        'native/consumer.c',
+        '    if (len > 0) atomic_fetch_add(&stat_copies, 1);\n',
+        '    if (len > 0) atomic_fetch_add(&stat_copies, 1);\n    if (len > 0) b->refs++;\n',
+      ],
+    ],
+    probes: [PROBES.copyPath],
+  },
   {
     name: "a dropped napi_delete_reference: a callback Promise's settle function is never released",
     native: true,
@@ -357,9 +385,44 @@ const MUTANTS = [
     name: "setReadOnly() that leaves the headers writable: a sent record's headers take a change",
     native: false,
     edits: [
-      ['dist/common/header/headers.js', '    setReadOnly() {\n        this.#isReadOnly = true;\n    }\n', '    setReadOnly() {\n    }\n'],
+      [
+        'dist/common/header/headers.js',
+        '    setReadOnly() {\n        this.#list();\n        this.#isReadOnly = true;\n    }\n',
+        '    setReadOnly() {\n        this.#list();\n    }\n',
+      ],
     ],
     probes: [PROBES.headersModel, PROBES.headersUnderStress],
+  },
+  {
+    // configFree() is how a client lets go of its parsed configuration once built.
+    name: 'a configFree() that frees nothing: a parsed configuration waits for a collection',
+    native: true,
+    edits: [
+      [
+        'native/config.c',
+        '    if (h == NULL) return NULL;\n    config_destroy(env, h, 1);\n    return NULL;\n',
+        '    if (h == NULL) return NULL;\n    return NULL;\n',
+      ],
+    ],
+    probes: [PROBES.configsFreed],
+  },
+  {
+    // What create() made is handed to the constructor through a module variable, cleared once taken.
+    name: "create()'s hand-over never cleared: the consumer's module keeps the deserializers it made",
+    native: false,
+    edits: [
+      [
+        'dist/consumer/kafka_consumer.js',
+        '        const prepared = awaited;\n        awaited = null;\n',
+        '        const prepared = awaited;\n',
+      ],
+      [
+        'dist/consumer/kafka_consumer.js',
+        '                finally {\n                    awaited = null;\n                }\n',
+        '                finally {\n                }\n',
+      ],
+    ],
+    probes: [PROBES.serdesLetGo],
   },
 ];
 

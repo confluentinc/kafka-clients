@@ -17,33 +17,26 @@
 // producer is given run here, in JavaScript, inside send() (javascript/CLAUDE.md,
 // JavaScript Binding Conventions, Serialization).
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way (the addon is loaded there alone, javascript/CLAUDE.md "Files and layout")
 import native = require('../internal/native');
 import { JavaForms } from '../internal/args';
-import { checkConfigs, configEntries } from '../internal/config';
+import { construct, prepare, type Prepared } from '../internal/client_construction';
+import { checkConfigs } from '../internal/config';
 import { finalStatics } from '../internal/static_finals';
+import { IN_SEND_CALLBACK, outsideMarks, type CallbackMark } from '../internal/callback_mark';
 import { debug } from '../internal/debug';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
 import { liveMetrics } from '../internal/live_metrics';
 import { warnPreview } from '../internal/lifecycle';
-import { warn } from '../internal/warn';
-import {
-  awaitedSerializers,
-  checkSerializer,
-  closeSerializer,
-  configuredSerializer,
-  isThenable,
-  serializedBytes,
-  serializerFailure,
-} from '../internal/serde';
+import { partitionInfoOf } from '../internal/metadata';
+import { checkSerde, closeSerde, isThenable, SERIALIZER, serializedBytes, serializerFailure } from '../internal/serde';
 import { ApiError } from '../common/errors/api_error';
-import { KafkaError } from '../common/kafka_error';
 import { KafkaFuture } from '../common/kafka_future';
+import { KafkaError } from '../common/kafka_error';
+import { warn } from '../internal/warn';
 import type { Metric } from '../common/metric';
 import type { MetricNameMap } from '../common/metric_name_map';
-import { Node } from '../common/node';
-import { PartitionInfo } from '../common/partition_info';
+import type { PartitionInfo } from '../common/partition_info';
 import { TopicPartition } from '../common/topic_partition';
 import type { Serializer } from '../common/serialization/serializer';
 import type { Duration } from '../duration';
@@ -86,10 +79,11 @@ type SerdeConfigs<K, V> = {
 };
 
 /**
- * The serializers `create()` awaited, handed to the constructor it calls
- * next; null outside that call.
+ * What `create()` made, handed to the constructor it calls next: the parsed
+ * configuration and the serializers its functions made; null outside that
+ * call.
  */
-let awaited: { key: Serializer<unknown> | null; value: Serializer<unknown> | null } | null = null;
+let awaited: Prepared | null = null;
 
 /** The native producer handle (`internal/native.ts`). */
 type ProducerHandle = ReturnType<typeof native.producerCreate>;
@@ -120,16 +114,6 @@ const PARTITIONS_FOR_FORMS = new JavaForms('partitionsFor', [['topic']], {
   bareTypes: { topic: (value) => value === null || typeof value === 'string' },
 });
 
-/**
- * The native layer's node fields as a Node, Java's five-parameter constructor.
- *
- * @param fields - the node's fields, or null
- * @returns the node, or null
- */
-function nodeOf(fields: { id: number; host: string | null; port: number; rack: string | null; isFenced: boolean } | null): Node | null {
-  return fields === null ? null : new Node(fields);
-}
-
 /** send()'s mark of a value its serializer has not run on yet. */
 const NOT_SERIALIZED: unique symbol = Symbol('not serialized');
 
@@ -150,10 +134,6 @@ const FAST_PATH_YIELD_EVERY = 1000;
 // callbacks run and their state is released in batches of at most this many
 // records (Python's AsyncProducer._PUMP_EVERY).
 const PUMP_EVERY = 64;
-
-// The core's relabelled failure of the producer's construction, Java's
-// KafkaException("Failed to construct kafka producer", t).
-const CONSTRUCTION_FAILED = 'Failed to construct kafka producer';
 
 // Java's KafkaProducer.flush() from a delivery callback, which would wait for
 // that callback's own report.
@@ -178,20 +158,6 @@ function closeInCallbackWarning(timeoutMs: string): string {
 }
 
 /**
- * A send callback's mark: the name of the producer whose callback runs, until
- * the callback has reported to the core, and the mark the callback was
- * delivered under. The name is a token the producer owns, never the producer:
- * whatever the callback starts keeps the mark, and must not keep the
- * producer from being collected.
- */
-type CallbackMark = { readonly name: object; readonly outer: CallbackMark | undefined; reported: boolean };
-
-// The marks of the send callbacks the current code runs in, carried across
-// each callback's awaits: Java's Thread.currentThread() == ioThread, which the
-// core sees only during a callback's synchronous part in its drain.
-const IN_SEND_CALLBACK = new AsyncLocalStorage<CallbackMark>();
-
-/**
  * Whether the current code runs in a send callback, not yet reported, of the
  * producer whose mark name is `name`.
  *
@@ -203,16 +169,6 @@ function inSendCallback(name: object): boolean {
     if (mark.name === name && !mark.reported) return true;
   }
   return false;
-}
-
-/**
- * Whether `error` is the construction failure Java's constructor throws from its catch.
- *
- * @param error - the error thrown
- * @returns whether it is the construction failure
- */
-function isConstructionFailure(error: unknown): boolean {
-  return error instanceof KafkaError && error.constructor === KafkaError && error.message === CONSTRUCTION_FAILED;
 }
 
 /**
@@ -420,22 +376,20 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
    *   function) or the producer cannot be built ("Failed to construct kafka
    *   producer", also when a serializer function throws)
    * @throws `IllegalArgumentError` when the given parameters are not
-   *   `{configs}` or `{configs, keySerializer, valueSerializer}`, the configs
-   *   are not an object, or a serializer is a function that makes one
-   *   ("did you forget '()'?")
+   *   `{configs}` or `{configs, keySerializer, valueSerializer}`, or the
+   *   configs are not an object
    * @throws `TypeError` when `configs` is null, `undefined` or not a plain
-   *   object (a `Map` included), a config key or value holds a null byte,
-   *   which the C ABI would read as the end of the string, or a serializer is
-   *   neither null nor an object with a `serialize` method
+   *   object (a `Map` included), a config key or value holds a null byte, or
+   *   a serializer is a function ("did you forget `new`?") or neither null
+   *   nor an object with a `serialize` method
    *
    * @remarks Java's `Map` and `Properties` forms are `configs`.
    * `key.serializer` and `value.serializer` take a synchronous function
    * `({ configs, isKey }) => serializer` *(deviation: Java takes a class)*,
-   * or, through `create()`, one returning a Promise; these keys don't reach
-   * the core. *(deviation)* The function gets the configuration as given,
-   * without Java's `client.id`, before the core checks it. Without
-   * serializers, keys and values are sent as bytes *(deviation)*. Once per
-   * process it emits an `ExperimentalWarning`.
+   * or, through `create()`, one returning a Promise, called with the
+   * generated `client.id`, as Java's; these keys don't reach the core.
+   * Without serializers, keys and values are sent as bytes *(deviation)*.
+   * Once per process it emits an `ExperimentalWarning`.
    */
   constructor(options: {
     /** The producer configs: a plain object of Java's ProducerConfig keys. */
@@ -482,43 +436,29 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
    */
   constructor(configs: ProducerConfigs & SerdeConfigs<K, V>);
   constructor(options: unknown) {
-    // The serializers create() awaited for this construction, taken before
-    // anything else runs.
-    const given = awaited;
+    // What create() made for this construction, taken before anything else
+    // runs: the constructor frees its parsed configuration.
+    const prepared = awaited;
     awaited = null;
-    const form = CONSTRUCTOR_FORMS.match(options, arguments.length);
-    const configs = checkConfigs(CONSTRUCTOR_FORMS.value(options, 'configs'));
-    const keyArgument = form === 0 ? null : checkSerializer(CONSTRUCTOR_FORMS.value(options, 'keySerializer'), 'keySerializer');
-    const valueArgument = form === 0 ? null : checkSerializer(CONSTRUCTOR_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
-    // A serializer given wins, and its config key is ignored; a null one (or
-    // none) is the config key's, as Java's `if (keySerializer == null)`.
-    let keyConfigured: Serializer<unknown> | null = given?.key ?? null;
-    let valueConfigured: Serializer<unknown> | null = given?.value ?? null;
-    // How many serializers construction has taken, key first: Java's
-    // constructor assigns the key serializer's plugin, then the value's, and
-    // its catch closes only those already assigned.
-    let taken = 0;
+    let built;
     try {
-      if (keyArgument === null && given === null) keyConfigured = configuredSerializer(configs, 'key.serializer');
-      taken = 1;
-      if (valueArgument === null && given === null) valueConfigured = configuredSerializer(configs, 'value.serializer');
-      taken = 2;
-      this.#keySerializer = keyArgument ?? keyConfigured;
-      this.#valueSerializer = valueArgument ?? valueConfigured;
-      this.#handle = native.producerCreate(configEntries(configs));
+      const form = CONSTRUCTOR_FORMS.match(options, arguments.length);
+      const configs = checkConfigs(CONSTRUCTOR_FORMS.value(options, 'configs'));
+      const keyArgument = form === 0 ? null : checkSerde(SERIALIZER, CONSTRUCTOR_FORMS.value(options, 'keySerializer'), 'keySerializer');
+      const valueArgument =
+        form === 0 ? null : checkSerde(SERIALIZER, CONSTRUCTOR_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
+      built = construct(SERIALIZER, configs, [keyArgument, valueArgument], prepared, (config) =>
+        // Outside every mark: its drains run in the context it is built in.
+        outsideMarks(() => native.producerCreate(config)),
+      );
     } catch (error) {
-      // Java's constructor closes the serializers it has taken in the catch
-      // around its body, whose failure it relabels "Failed to construct kafka
-      // producer" (the core's KafkaError, or the config function's failure).
-      // A ConfigError of the configuration's check is thrown before that
-      // catch: the serializers given stay open, as in Java. Those the config
-      // functions made are the producer's own, and nobody else can close
-      // them.
-      const construction = isConstructionFailure(error);
-      if (taken >= 1) closeSerializer(construction ? (keyArgument ?? keyConfigured) : keyConfigured, 'keySerializer');
-      if (taken >= 2) closeSerializer(construction ? (valueArgument ?? valueConfigured) : valueConfigured, 'valueSerializer');
+      // A check that failed before construct() took the parsed configuration.
+      if (prepared !== null) native.configFree(prepared.config);
       throw error;
     }
+    this.#keySerializer = built.key as Serializer<unknown> | null;
+    this.#valueSerializer = built.value as Serializer<unknown> | null;
+    this.#handle = built.handle;
     warnPreview();
     debug('KafkaProducer created');
   }
@@ -583,12 +523,16 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
       // The arguments as checked now, so that the constructor gets the same
       // ones once the functions have returned.
       const configs = { ...checkConfigs(CREATE_FORMS.value(options, 'configs')) };
-      const keySerializer = form === 0 ? null : checkSerializer(CREATE_FORMS.value(options, 'keySerializer'), 'keySerializer');
-      const valueSerializer = form === 0 ? null : checkSerializer(CREATE_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
-      return awaitedSerializers(configs, [keySerializer, valueSerializer]).then(([key, value]) => {
-        awaited = { key, value };
+      const keySerializer = form === 0 ? null : checkSerde(SERIALIZER, CREATE_FORMS.value(options, 'keySerializer'), 'keySerializer');
+      const valueSerializer = form === 0 ? null : checkSerde(SERIALIZER, CREATE_FORMS.value(options, 'valueSerializer'), 'valueSerializer');
+      return prepare(SERIALIZER, configs, [keySerializer, valueSerializer]).then((made) => {
+        awaited = made;
         try {
-          return new KafkaProducer<unknown, unknown>({ configs: configs as ProducerConfigs, keySerializer, valueSerializer });
+          return new KafkaProducer<unknown, unknown>({
+            configs: configs as ProducerConfigs,
+            keySerializer: keySerializer as Serializer<unknown> | null,
+            valueSerializer: valueSerializer as Serializer<unknown> | null,
+          });
         } finally {
           awaited = null;
         }
@@ -601,8 +545,8 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
 
   // Java's close closes both serializers; a failure is a process warning.
   #closeSerializers(): void {
-    closeSerializer(this.#keySerializer, 'keySerializer');
-    closeSerializer(this.#valueSerializer, 'valueSerializer');
+    closeSerde(SERIALIZER, this.#keySerializer, 'keySerializer');
+    closeSerde(SERIALIZER, this.#valueSerializer, 'valueSerializer');
   }
 
   send(options: {
@@ -897,19 +841,7 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with the error the core reported, a client Error src/internal/errors.ts built (typed unknown at the native boundary)
         if (error !== null) return reject(error);
         try {
-          resolve(
-            (partitions ?? []).map(
-              (fields) =>
-                new PartitionInfo({
-                  topic: fields.topic,
-                  partition: fields.partition,
-                  leader: nodeOf(fields.leader),
-                  replicas: fields.replicas === null ? null : fields.replicas.map((n) => nodeOf(n) as Node),
-                  inSyncReplicas: fields.inSyncReplicas === null ? null : fields.inSyncReplicas.map((n) => nodeOf(n) as Node),
-                  offlineReplicas: fields.offlineReplicas === null ? null : fields.offlineReplicas.map((n) => nodeOf(n) as Node),
-                }),
-            ),
-          );
+          resolve((partitions ?? []).map(partitionInfoOf));
         } catch (thrown) {
           // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what building the values threw (typed unknown by catch)
           reject(thrown);

@@ -318,10 +318,6 @@ static void free_item(void* item, kafka_common_Error_t** out_err) {
     free(item);
 }
 
-static void node_item_destroy(void* item, kafka_common_Error_t** out_err) {
-    kafka_common_Node_destroy_err((kafka_common_Node_t*)item, out_err);
-}
-
 static void int_list_destroy(void* item, kafka_common_Error_t** out_err) {
     kafka_List_t* list = (kafka_List_t*)item;
     kafka_common_Error_t* ffi_err = NULL;
@@ -1619,7 +1615,7 @@ static napi_value key_tpr(napi_env env, const void* k) {
     return triple;
 }
 
-static napi_value js_int64(napi_env env, int64_t n) {
+static napi_value int64_to_js(napi_env env, int64_t n) {
     napi_value v = NULL;
     if (napi_create_bigint_int64(env, n, &v) != napi_ok) js_throw_last_napi_error(env, "napi_create_bigint_int64");
     return v;
@@ -1640,7 +1636,7 @@ static napi_value item_replica_info(napi_env env, const void* item) {
     }
     napi_value obj;
     NAPI_CHECK(env, napi_create_object(env, &obj), NULL);
-    if (set(env, obj, "size", js_int64(env, size)) < 0 || set(env, obj, "offsetLag", js_int64(env, lag)) < 0
+    if (set(env, obj, "size", int64_to_js(env, size)) < 0 || set(env, obj, "offsetLag", int64_to_js(env, lag)) < 0
         || set(env, obj, "isFuture", js_bool(env, future)) < 0)
         return NULL;
     return obj;
@@ -1675,7 +1671,7 @@ static napi_value item_log_dir_description(napi_env env, const void* item) {
     napi_value obj;
     NAPI_CHECK(env, napi_create_object(env, &obj), NULL);
     if (set(env, obj, "error", js_error) < 0 || set(env, obj, "replicaInfos", replicas) < 0
-        || set(env, obj, "totalBytes", js_int64(env, total)) < 0 || set(env, obj, "usableBytes", js_int64(env, usable)) < 0
+        || set(env, obj, "totalBytes", int64_to_js(env, total)) < 0 || set(env, obj, "usableBytes", int64_to_js(env, usable)) < 0
         || set(env, obj, "isCordoned", js_bool(env, cordoned)) < 0)
         return NULL;
     return obj;
@@ -1710,9 +1706,9 @@ static napi_value conv_replica_log_dir_info(napi_env env, void* v) {
     napi_value obj;
     NAPI_CHECK(env, napi_create_object(env, &obj), NULL);
     if (set(env, obj, "currentReplicaLogDir", js_string_or_null(env, current)) < 0
-        || set(env, obj, "currentReplicaOffsetLag", js_int64(env, current_lag)) < 0
+        || set(env, obj, "currentReplicaOffsetLag", int64_to_js(env, current_lag)) < 0
         || set(env, obj, "futureReplicaLogDir", js_string_or_null(env, future)) < 0
-        || set(env, obj, "futureReplicaOffsetLag", js_int64(env, future_lag)) < 0)
+        || set(env, obj, "futureReplicaOffsetLag", int64_to_js(env, future_lag)) < 0)
         return NULL;
     return obj;
 }
@@ -2112,13 +2108,10 @@ napi_value js_admin_describe_replica_log_dirs(napi_env env, napi_callback_info i
 
 // ---- leaders, reassignments and offsets: shared values ----------------------------------
 
-static void tp_item_destroy(void* item, kafka_common_Error_t** out_err) {
-    kafka_common_TopicPartition_destroy_err((kafka_common_TopicPartition_t*)item, out_err);
-}
-
 // A JS [topic, partition] as an owned TopicPartition, or NULL with a JS
-// exception pending.
-static kafka_common_TopicPartition_t* tp_from_js(napi_env env, napi_value pair) {
+// exception pending. Unlike util.h's tp_from_js, which hands a null topic
+// to the FFI, it refuses one and range-checks the partition (int32_of).
+static kafka_common_TopicPartition_t* admin_tp_from_js(napi_env env, napi_value pair) {
     int ok = 1;
     napi_value t = element(env, pair, 0);
     napi_value p = t == NULL ? NULL : element(env, pair, 1);
@@ -2139,7 +2132,7 @@ static kafka_common_TopicPartition_t* tp_from_js(napi_env env, napi_value pair) 
 }
 
 static void* tp_from_js_item(napi_env env, napi_value v) {
-    return tp_from_js(env, v);
+    return admin_tp_from_js(env, v);
 }
 
 // An array of [topic, partition] as an owned list of owned TopicPartitions;
@@ -2221,7 +2214,7 @@ static napi_value conv_list_offsets_info(napi_env env, void* v) {
     }
     napi_value obj;
     NAPI_CHECK(env, napi_create_object(env, &obj), NULL);
-    if (set(env, obj, "offset", js_int64(env, offset)) < 0 || set(env, obj, "timestamp", js_int64(env, timestamp)) < 0
+    if (set(env, obj, "offset", int64_to_js(env, offset)) < 0 || set(env, obj, "timestamp", int64_to_js(env, timestamp)) < 0
         || set(env, obj, "leaderEpoch", epoch < 0 ? js_null(env) : js_int32(env, epoch)) < 0)
         return NULL;
     return obj;
@@ -2328,7 +2321,7 @@ napi_value js_admin_alter_partition_reassignments(napi_env env, napi_callback_in
         napi_value k = pair == NULL ? NULL : element(env, pair, 0);
         napi_value v = k == NULL ? NULL : element(env, pair, 1);
         int null_key = k != NULL && is_js_null(env, k);
-        kafka_common_TopicPartition_t* tp = v == NULL || null_key ? NULL : tp_from_js(env, k);
+        kafka_common_TopicPartition_t* tp = v == NULL || null_key ? NULL : admin_tp_from_js(env, k);
         if (v == NULL || (tp == NULL && !null_key)) {
             ok = 0;
             break;
@@ -2468,7 +2461,7 @@ static const AdminOptionsDesc ListOffsetsReadCommittedOptions_desc = {
 // `partition_result(partition)`, the key a [topic, partition] pair.
 static kafka_common_KafkaFuture_t* list_offsets_partition_result(napi_env env, const void* result, napi_value key,
                                                                   kafka_common_Error_t** out_err) {
-    kafka_common_TopicPartition_t* tp = tp_from_js(env, key);
+    kafka_common_TopicPartition_t* tp = admin_tp_from_js(env, key);
     if (tp == NULL) return NULL;
     kafka_common_KafkaFuture_t* future = kafka_admin_ListOffsetsResult_partition_result((const ADMIN_RESULT_T*)result, tp, out_err);
     kafka_common_Error_t* ffi_err = NULL;
@@ -2539,7 +2532,7 @@ napi_value js_admin_list_offsets(napi_env env, napi_callback_info info) {
             break;
         }
         int null_key = is_js_null(env, k);
-        kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, k);
+        kafka_common_TopicPartition_t* tp = null_key ? NULL : admin_tp_from_js(env, k);
         if (tp == NULL && !null_key) {
             ok = 0;
             break;
@@ -2597,7 +2590,7 @@ static kafka_Map_t* offsets_map_from_js(napi_env env, napi_value rows, int* is_n
             break;
         }
         int null_key = is_js_null(env, k);
-        kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, k);
+        kafka_common_TopicPartition_t* tp = null_key ? NULL : admin_tp_from_js(env, k);
         if (tp == NULL && !null_key) {
             free(offset);
             ok = 0;
@@ -2921,7 +2914,7 @@ static napi_value item_offset_and_metadata(napi_env env, const void* item) {
     }
     napi_value obj;
     NAPI_CHECK(env, napi_create_object(env, &obj), NULL);
-    if (set(env, obj, "offset", js_int64(env, offset)) < 0 || set(env, obj, "metadata", js_string_or_null(env, metadata)) < 0
+    if (set(env, obj, "offset", int64_to_js(env, offset)) < 0 || set(env, obj, "metadata", js_string_or_null(env, metadata)) < 0
         || set(env, obj, "leaderEpoch", epoch < 0 ? js_null(env) : js_int32(env, epoch)) < 0)
         return NULL;
     return obj;
@@ -3229,7 +3222,7 @@ static const AdminOptionsDesc ADMIN_OPTIONS_DESC = {
 static kafka_common_KafkaFuture_t* alter_offsets_partition_result(napi_env env, const void* result, napi_value key,
                                                                   kafka_common_Error_t** out_err) {
     int null_key = is_js_null(env, key);
-    kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, key);
+    kafka_common_TopicPartition_t* tp = null_key ? NULL : admin_tp_from_js(env, key);
     if (tp == NULL && !null_key) return NULL;
     kafka_common_KafkaFuture_t* future = kafka_admin_AlterConsumerGroupOffsetsResult_partition_result_err((const ADMIN_RESULT_T*)result, tp, out_err);
     kafka_common_Error_t* ffi_err = NULL;
@@ -3288,7 +3281,7 @@ napi_value js_admin_alter_consumer_group_offsets(napi_env env, napi_callback_inf
             break;
         }
         int null_key = is_js_null(env, k);
-        kafka_common_TopicPartition_t* tp = null_key ? NULL : tp_from_js(env, k);
+        kafka_common_TopicPartition_t* tp = null_key ? NULL : admin_tp_from_js(env, k);
         if (tp == NULL && !null_key) {
             free(metadata);
             ok = 0;
@@ -3336,7 +3329,7 @@ static const AdminOptionsDesc ADMIN_OPTIONS_DESC = {
 // `partition_result(partition)`, the key a [topic, partition] pair.
 static kafka_common_KafkaFuture_t* delete_offsets_partition_result(napi_env env, const void* result, napi_value key,
                                                                    kafka_common_Error_t** out_err) {
-    kafka_common_TopicPartition_t* tp = tp_from_js(env, key);
+    kafka_common_TopicPartition_t* tp = admin_tp_from_js(env, key);
     if (tp == NULL) return NULL;
     kafka_common_KafkaFuture_t* future = kafka_admin_DeleteConsumerGroupOffsetsResult_partition_result((const ADMIN_RESULT_T*)result, tp, out_err);
     kafka_common_Error_t* ffi_err = NULL;
@@ -4571,8 +4564,8 @@ static napi_value item_delegation_token(napi_env env, const void* item) {
     napi_value buffer = NULL;
     void* ignored = NULL;
     napi_value vals[8] = {js_string_or_null(env, id), principal_to_js(env, owner), principal_to_js(env, requester),
-                          owned_list_to_js(env, renewers, item_principal, 0), js_int64(env, issue), js_int64(env, max),
-                          js_int64(env, expiry), NULL};
+                          owned_list_to_js(env, renewers, item_principal, 0), int64_to_js(env, issue), int64_to_js(env, max),
+                          int64_to_js(env, expiry), NULL};
     NAPI_CHECK(env, napi_create_buffer_copy(env, (size_t)(hmac.data == NULL || hmac.len < 0 ? 0 : hmac.len), hmac.data, &ignored, &buffer), NULL);
     vals[7] = buffer;
     napi_value out;
@@ -4594,7 +4587,7 @@ static napi_value conv_delegation_tokens(napi_env env, void* v) {
 
 // An expiry timestamp: the future's `int64_t *`, as a bigint.
 static napi_value conv_int64_ptr(napi_env env, void* v) {
-    return js_int64(env, v == NULL ? 0 : *(const int64_t*)v);
+    return int64_to_js(env, v == NULL ? 0 : *(const int64_t*)v);
 }
 
 // An HMAC argument, a Uint8Array, as a borrowed byte view; -1 with a JS
@@ -4803,7 +4796,7 @@ napi_value js_admin_describe_delegation_token(napi_env env, napi_callback_info i
 
 // A value of `long` that is -1 for Java's empty `OptionalLong` (or `OptionalInt`), as `null`.
 static napi_value js_int64_or_null(napi_env env, int64_t n) {
-    return n == -1 ? js_null(env) : js_int64(env, n);
+    return n == -1 ? js_null(env) : int64_to_js(env, n);
 }
 
 // A TransactionState singleton as Java's ordinal (the C enum's order is Java's
@@ -4866,7 +4859,7 @@ static napi_value item_producer_state(napi_env env, const void* item) {
     }
     napi_value out;
     NAPI_CHECK(env, napi_create_array_with_length(env, 6, &out), NULL);
-    napi_value parts[6] = {js_int64(env, id), js_int32(env, epoch), js_int32(env, sequence), js_int64(env, timestamp),
+    napi_value parts[6] = {int64_to_js(env, id), js_int32(env, epoch), js_int32(env, sequence), int64_to_js(env, timestamp),
                            coordinator_epoch == -1 ? js_null(env) : js_int32(env, coordinator_epoch), js_int64_or_null(env, start)};
     for (uint32_t i = 0; i < 6; i++) {
         if (parts[i] == NULL || napi_set_element(env, out, i, parts[i]) != napi_ok) {
@@ -4895,7 +4888,7 @@ static napi_value conv_partition_producer_state(napi_env env, void* v) {
 
 static kafka_common_KafkaFuture_t* describe_producers_partition_result(napi_env env, const void* result, napi_value key,
                                                                          kafka_common_Error_t** out_err) {
-    kafka_common_TopicPartition_t* tp = tp_from_js(env, key);
+    kafka_common_TopicPartition_t* tp = admin_tp_from_js(env, key);
     if (tp == NULL) return NULL;
     kafka_common_KafkaFuture_t* future = kafka_admin_DescribeProducersResult_partition_result((const ADMIN_RESULT_T*)result, tp, out_err);
     kafka_common_Error_t* ffi_err = NULL;
@@ -4975,8 +4968,8 @@ static napi_value conv_transaction_description(napi_env env, void* v) {
     if (tps == NULL) return NULL;
     napi_value out;
     NAPI_CHECK(env, napi_create_array_with_length(env, 7, &out), NULL);
-    napi_value parts[7] = {js_int32(env, coordinator), transaction_state_to_js(env, state), js_int64(env, producer),
-                           js_int32(env, epoch), js_int64(env, timeout), js_int64_or_null(env, start), tps};
+    napi_value parts[7] = {js_int32(env, coordinator), transaction_state_to_js(env, state), int64_to_js(env, producer),
+                           js_int32(env, epoch), int64_to_js(env, timeout), js_int64_or_null(env, start), tps};
     for (uint32_t i = 0; i < 7; i++) {
         if (parts[i] == NULL || napi_set_element(env, out, i, parts[i]) != napi_ok) {
             if (parts[i] != NULL) js_throw_last_napi_error(env, "napi_set_element");
@@ -5071,7 +5064,7 @@ napi_value js_admin_abort_transaction(napi_env env, napi_callback_info info) {
         int32_t coordinator_epoch = ok ? int32_of(env, c, "a coordinator epoch", &ok) : 0;
         if (!ok) return NULL;
         int null_tp = is_js_null(env, k);
-        kafka_common_TopicPartition_t* tp = null_tp ? NULL : tp_from_js(env, k);
+        kafka_common_TopicPartition_t* tp = null_tp ? NULL : admin_tp_from_js(env, k);
         if (tp == NULL && !null_tp) return NULL;
         err = FFI_SET(spec, kafka_admin_AbortTransactionSpec_new_err(tp, producer_id, (int16_t)epoch, coordinator_epoch, &ffi_err));
         // The spec copies the partition.
@@ -5159,7 +5152,7 @@ static napi_value item_transaction_listing(napi_env env, const void* item) {
     }
     napi_value out;
     NAPI_CHECK(env, napi_create_array_with_length(env, 3, &out), NULL);
-    napi_value parts[3] = {js_string_or_null(env, id), js_int64(env, producer), transaction_state_to_js(env, state)};
+    napi_value parts[3] = {js_string_or_null(env, id), int64_to_js(env, producer), transaction_state_to_js(env, state)};
     for (uint32_t i = 0; i < 3; i++) {
         if (parts[i] == NULL || napi_set_element(env, out, i, parts[i]) != napi_ok) {
             if (parts[i] != NULL) js_throw_last_napi_error(env, "napi_set_element");

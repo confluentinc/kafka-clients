@@ -68,7 +68,26 @@ const MERGED_FORMS = new Map([
     'org.apache.kafka.common.serialization.Serializer#serialize',
     "javascript/CLAUDE.md, JavaScript Binding Conventions, Serialization: a serde has one method for Java's two serialize methods (a deviation), which the user implements",
   ],
+  [
+    'org.apache.kafka.common.serialization.Deserializer#deserialize',
+    "javascript/CLAUDE.md, JavaScript Binding Conventions, Serialization: a serde has one method for Java's three deserialize methods (a deviation), which the user implements",
+  ],
 ]);
+
+/**
+ * Whether Java member `jm` is a merged form (`MERGED_FORMS`): listed itself,
+ * or the method of that name of a class implementing a listed interface, as
+ * each built-in serde class's `serialize` and `deserialize` implement the
+ * interface's one method.
+ *
+ * @param {{ name: string, owner: { fqn: string, supertype_fqns: Array<string | null> } }} jm
+ * @returns {boolean}
+ */
+function isMergedForm(jm) {
+  if (MERGED_FORMS.has(`${jm.owner.fqn}#${jm.name}`)) return true;
+  return (jm.owner.supertype_fqns || []).some((fqn) => fqn !== null && MERGED_FORMS.has(`${fqn}#${jm.name}`));
+}
+
 /**
  * The Java parameters the conventions rename, by `<class fqn>#<member>`:
  * each Java name to the client's, with the reason. The set is checked as any
@@ -92,7 +111,8 @@ const RENAMED_PARAMS = new Map([
 ]);
 /**
  * The Java forms the JS conventions leave out (Scope: a form whose
- * only extra parameter has a type that isn't translated), by
+ * only extra parameter has a type that isn't translated; Signatures: a
+ * pattern is only a SubscriptionPattern), by
  * `<class fqn>#<formKey>`, with the reason: such a form is not asked for.
  */
 const LEFT_OUT = new Map([
@@ -103,6 +123,30 @@ const LEFT_OUT = new Map([
   [
     'org.apache.kafka.common.metrics.KafkaMetric#config(MetricConfig)',
     "javascript/CLAUDE.md, JavaScript Binding Conventions, Scope (Q30): the setter's only extra parameter over the getter is config, and Java says it is for the server only",
+  ],
+  [
+    'org.apache.kafka.clients.consumer.Consumer#subscribe(Pattern,ConsumerRebalanceListener)',
+    'javascript/CLAUDE.md, JavaScript Binding Conventions, Signatures (Q15): a pattern is only a SubscriptionPattern, and a RegExp throws an error that points to it',
+  ],
+  [
+    'org.apache.kafka.clients.consumer.Consumer#subscribe(Pattern)',
+    'javascript/CLAUDE.md, JavaScript Binding Conventions, Signatures (Q15): a pattern is only a SubscriptionPattern, and a RegExp throws an error that points to it',
+  ],
+  [
+    'org.apache.kafka.clients.consumer.KafkaConsumer#subscribe(Pattern)',
+    'javascript/CLAUDE.md, JavaScript Binding Conventions, Signatures (Q15): a pattern is only a SubscriptionPattern, and a RegExp throws an error that points to it',
+  ],
+  [
+    'org.apache.kafka.clients.consumer.KafkaConsumer#subscribe(Pattern,ConsumerRebalanceListener)',
+    'javascript/CLAUDE.md, JavaScript Binding Conventions, Signatures (Q15): a pattern is only a SubscriptionPattern, and a RegExp throws an error that points to it',
+  ],
+  [
+    'org.apache.kafka.clients.consumer.MockConsumer#subscribe(Pattern)',
+    'javascript/CLAUDE.md, JavaScript Binding Conventions, Signatures (Q15): a pattern is only a SubscriptionPattern, and a RegExp throws an error that points to it',
+  ],
+  [
+    'org.apache.kafka.clients.consumer.MockConsumer#subscribe(Pattern,ConsumerRebalanceListener)',
+    'javascript/CLAUDE.md, JavaScript Binding Conventions, Signatures (Q15): a pattern is only a SubscriptionPattern, and a RegExp throws an error that points to it',
   ],
 ]);
 const { shortName, constantsOnly, signaturesOf, formParameters } = require('../java_ts');
@@ -238,6 +282,7 @@ module.exports = {
     'Conventions, Signatures).',
   LEFT_OUT,
   MERGED_FORMS,
+  isMergedForm,
   RENAMED_PARAMS,
   liveForms,
   optionName,
@@ -269,7 +314,7 @@ module.exports = {
       }
       if (jm.kind === 'field' || (m.kind !== 'method' && m.kind !== 'constructor')) continue;
       let forms = liveForms(jm.overloads, `${jm.owner.fqn}#${jm.name}`).filter((f) => !LEFT_OUT.has(`${jm.owner.fqn}#${formKey(f)}`));
-      if (MERGED_FORMS.has(`${jm.owner.fqn}#${jm.name}`)) forms = [forms.reduce((a, f) => (f.params.length > a.params.length ? f : a))];
+      if (isMergedForm(jm)) forms = [forms.reduce((a, f) => (f.params.length > a.params.length ? f : a))];
       if (forms.length < 2) continue;
       const javaName = `${shortName(jm.owner)}#${jm.name}`;
       const allNames = formOptionNames(forms);

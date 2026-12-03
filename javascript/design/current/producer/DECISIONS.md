@@ -1,7 +1,7 @@
 # JavaScript producer: decisions log
 
 What was decided while aligning and completing the JavaScript producer (PRs #312 and #333), and while building the
-admin client (its own PR, stacked on #312: entries 36 to 54), why, and where each decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
+admin client (its own PR, stacked on #312: entries 36 to 54) and the consumer (entry 55), why, and where each decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
 `05abb9564`. The plan is `PLAN-producer-completion.md` in this folder. `javascript/CLAUDE.md` holds the binding's own
 rules and readings. Newest entries are at the end; dates are in IST.
 
@@ -271,6 +271,9 @@ rules and readings. Newest entries are at the end; dates are in IST.
     **(conventions conflict)** marked in `javascript/CLAUDE.md`, the docs following Java and the core (entry 4's exception
     for text that, read literally, misdescribes what the client does). The second no longer holds since entry 34:
     callbacks run one at a time, so a later record's future completes only after its own callback, which waits for
+    this one, as Q46 says; the docs name both futures, and only the first conflict stays marked. Since entry 55 the
+    binding answers `flush()` and `close()` itself in every callback of the producer, before or after its first
+    `await`: `close()` resolves at once, its warning going to `process.emitWarning`.
     this one, as Q46 says; the docs name both futures, and only the first conflict stays marked.
     **Superseded on 2026-11-30** by the rules' owner's rule (JS conventions, Threads and callbacks, Q46): each send
     callback the core delivers runs under an `AsyncLocalStorage` mark naming its producer until it has reported, so
@@ -418,7 +421,8 @@ rules and readings. Newest entries are at the end; dates are in IST.
     its turn runs from the settled Promise's continuation, outside the core's drain, so the core sees no callback
     running and it is as after its first `await`. Its `flush()` is not refused and its `close()` is not made
     `close(0)`, so one it awaits waits for that same callback; refusing them there stays the JS conventions' Future
-    improvement. The docs say "before its first `await`" only of a callback the core runs in its drain.
+    improvement. The docs say "before its first `await`" only of a callback the core runs in its drain. Superseded
+    on 2026-11-30 by entry 55: the binding marks every callback the core delivers, waiting or not.
     `MockProducer` shares the producer's native layer, so its callbacks go through the same run queue (entry 30 says
     what changes there): a callback that waits for its turn runs after the `completeNext()` or `errorNext()` that
     completed its record returned, so its throw is kept as a rejection is, as Python's `AsyncMockProducer` keeps a
@@ -748,3 +752,51 @@ rules and readings. Newest entries are at the end; dates are in IST.
     the checks the binding keeps.
     Run-time type checks (an element of another type, a string where an iterable belongs) are not null checks and
     stay, as the JS conventions list them (Implementation over the FFI).
+
+## A send callback's mark (decided by the owner, 2026-11-30)
+
+55. **Each send callback the core delivers runs under a binding-side mark** (numbered 36 until the admin client's
+    entries were merged), as Python's asyncio producer does with
+    its `ContextVar` (`_in_async_callback`), by the owner's decision of 2026-11-30 and the rule of `0927b761e` on the
+    rules branch (the JS conventions' Q46 bullet of Threads and callbacks, and the mark among the binding's listed
+    checks of Implementation over the FFI). This branch's `javascript/CLAUDE.md` is not merged with that rule, and
+    the decision overrides its older lines (the Future improvement, the Threads and callbacks sentence, the listed
+    checks and binding-notes rule 6); P9.md §7 holds the wording proposed for the notes.
+    - `src/internal/callback_mark.ts` keeps the mark in an `AsyncLocalStorage`: `{ token, outer, pending }`, where
+      `token` is a private object each `KafkaProducer` makes, never the producer itself, since the mark is copied
+      onto every timer and Promise made under it and would otherwise keep a closed producer alive. Marks stack
+      (`outer`), so a callback of producer B run from B's `send()` pump inside producer A's callback carries both.
+      `onComplete` runs the user callback through `runMarked`, one wrap for the drain and for a callback that waited
+      for its turn (`send_run_queued` calls the same `onComplete`); the mark ends when the callback returns or
+      throws, or when its Promise settles. The callback a serializer's `ApiError` runs inside `send()` is not the
+      core's and gets no mark, and `MockProducer` neither marks nor checks, as Java's mock doesn't.
+    - Every client is built outside every mark: `KafkaProducer`, `MockProducer`, `KafkaConsumer` and `MockConsumer`
+      make their native client through `outsideMarks` (`marks.exit`), because on Node 22 the threadsafe function a
+      construction makes takes the async context it is built in, and the client's drain runs its callbacks there;
+      a client built inside a pending callback would otherwise run all its callbacks under that callback's mark.
+    - Under its own mark, in the callback's synchronous part as after an `await` (the owner's choice 4(a)),
+      `flush()` rejects with Java's `KafkaError`, before calling the core, and `close()`, and `close({ timeout })`
+      with a timeout that isn't negative, emit Java's "Overriding close timeout" warning through
+      `process.emitWarning` (no timeout naming `Long.MAX_VALUE`, 9223372036854775807; none for zero), start a close
+      with a zero timeout and resolve at once, before the core's answer. After an `await`, or in a callback that
+      waited for its turn, the core's close waits for every callback's report, this one's included, so its answer,
+      which closes the serializers, comes once the callback has reported; in the drain's synchronous part the core
+      sees the callback (`Client::in_callback`) and answers as soon as the close ends. An error in the answer
+      goes to `warn()`. A negative timeout still goes to the FFI, which rejects it with Java's "The timeout cannot
+      be negative." first. So the core's ERROR line for a refused `flush()` in the drain is gone, and `close()` there
+      no longer waits for the core's close to end.
+    - The rule linter learned the mark: `check-completion-order` counts a call of `runMarked`, resolved to its
+      declaration, whose `callback` is a `Callback` as the run of the user callback, and
+      `check-no-repeated-precondition` allows the flush message only at its one site, `src/producer/kafka_producer.ts`,
+      a site that writes it no more being a finding.
+    - Cost (P9.md, the spike's result; `tools/producer-measurements/measure.js`, 11 interleaved fresh-process runs of
+      3 million records): with a callback returning `undefined` on every record, 2.58% by median on Node 22 and
+      6.53% under `--experimental-async-context-frame`; with an `async` callback, 8.31%; with no callback, none
+      (-0.94%). The owner accepted it on 2026-11-30. On Node 22, the first marked callback turns on a promise hook
+      for the whole process, so every Promise the app makes afterwards costs a little more.
+    - **Since the merge of the new producer base (2026-12-01)** the producer's mark is the base's (`a2e0c6356`),
+      which makes the same answers: `{ name, outer, reported }`, run through the storage's own `run()` in
+      `onComplete`, with `inSendCallback` in `src/producer/kafka_producer.ts`; `check-completion-order` reads that
+      `run()`, and the flush message is no longer in `check-no-repeated-precondition`'s list. Its storage moved to
+      `src/internal/callback_mark.ts`, beside `outsideMarks`, so that every client is still built outside every mark
+      (the second bullet). The first and fourth bullets describe the code this branch had before.

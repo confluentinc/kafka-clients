@@ -13,7 +13,9 @@
 // limitations under the License.
 
 // kafka_common_Error_t -> a JS error. The C layer reads the error through its
-// accessors into a plain object {code, message, apiError, payload, cause} and hands it to the factory src/internal/native.ts registered:
+// accessors into a plain object {code, message, apiError, payload, cause}, or
+// {code, message, carried} for a JS value the core carries, and hands it to
+// the factory src/internal/native.ts registered:
 // src/internal/errors.ts `fromNative` constructs the class of its code (KafkaError or a
 // subclass, or a Java built-in such as IllegalStateError). An OWNED error is
 // destroyed once read; a BORROWED one (a delivery callback's, a cause) never.
@@ -118,15 +120,18 @@ static napi_value error_object(napi_env env, const kafka_common_Error_t* e, int 
     error_discard(FFI_SET(api, kafka_common_Error_is_api_error_err(e, &ffi_err)));
     error_discard(FFI_SET(source, kafka_common_Error_source_err(e, &ffi_err)));
 
-    // An error JS gave a mock comes back as the very same value
-    // (javascript/CLAUDE.md, JavaScript Binding Conventions, Errors).
+    // A value the core carries (an error JS gave a mock, what a listener
+    // method or commit callback threw or rejected with) comes back as the very
+    // same value (JS conventions, Errors), under `carried`, so no value is
+    // read as an error's fields, with the LocalCallbackError's message, which
+    // a layer the core built from it alone repeats.
+    napi_value injected = NULL;
     if (code == kafka_common_Error_LOCAL_CALLBACK) {
         const kafka_common_LocalCallbackError_t* local = NULL;
         void* opaque = NULL;
         error_discard(FFI_SET(local, kafka_common_Error_local_callback_error_err(e, &ffi_err)));
         if (local != NULL) error_discard(FFI_SET(opaque, kafka_common_LocalCallbackError_opaque_err(local, &ffi_err)));
-        napi_value injected = opaque != NULL ? injected_error_value(env, opaque) : NULL;
-        if (injected != NULL) return injected;
+        injected = opaque != NULL ? injected_error_value(env, opaque) : NULL;
     }
 
     // apiError tells a bare KafkaException (UNKNOWN_SERVER_ERROR) from
@@ -135,10 +140,11 @@ static napi_value error_object(napi_env env, const kafka_common_Error_t* e, int 
     if (napi_create_object(env, &obj) != napi_ok
         || napi_create_int32(env, code, &v) != napi_ok || set_named(env, obj, "code", v)
         || napi_create_string_utf8(env, message != NULL ? message : "", NAPI_AUTO_LENGTH, &v) != napi_ok
-        || set_named(env, obj, "message", v)
-        || napi_get_boolean(env, api != 0, &v) != napi_ok || set_named(env, obj, "apiError", v)) {
+        || set_named(env, obj, "message", v)) {
         return NULL;
     }
+    if (injected != NULL) return set_named(env, obj, "carried", injected) ? NULL : obj;
+    if (napi_get_boolean(env, api != 0, &v) != napi_ok || set_named(env, obj, "apiError", v)) return NULL;
     // The payload the FFI's view of the class gives: its fields, keyed
     // by Java field name, which src/internal/throwable.ts reads.
     napi_value payload = error_payload_to_js(env, code, e);
@@ -167,8 +173,7 @@ static napi_value string_or_null(napi_env env, const char* s) {
     return napi_create_string_utf8(env, s, NAPI_AUTO_LENGTH, &v) == napi_ok ? v : NULL;
 }
 
-// A kafka_common_TopicPartition_t as [topic, partition].
-static napi_value topic_partition_pair(napi_env env, const kafka_common_TopicPartition_t* tp) {
+napi_value topic_partition_to_js(napi_env env, const kafka_common_TopicPartition_t* tp) {
     kafka_common_Error_t* ffi_err = NULL;
     const char* topic = NULL;
     int32_t partition = -1;
@@ -207,7 +212,7 @@ static napi_value list_string(napi_env env, const void* item) {
 }
 
 static napi_value list_topic_partition(napi_env env, const void* item) {
-    return topic_partition_pair(env, (const kafka_common_TopicPartition_t*)item);
+    return topic_partition_to_js(env, (const kafka_common_TopicPartition_t*)item);
 }
 
 int payload_string_list(napi_env env, napi_value obj, const char* name, kafka_List_t* list, kafka_common_Error_t* failed) {
@@ -246,6 +251,14 @@ int payload_topic_partition_long_map(napi_env env, napi_value obj, const char* n
     }
     napi_value arr;
     if (map == NULL) return napi_get_null(env, &arr) == napi_ok ? set_named(env, obj, name, arr) : -1;
+    arr = long_map_to_js(env, map);
+    kafka_common_Error_t* ffi_err = NULL;
+    error_discard(FFI_ERR(kafka_Map_destroy_err(map, &ffi_err)));
+    return arr == NULL ? -1 : set_named(env, obj, name, arr);
+}
+
+napi_value long_map_to_js(napi_env env, const kafka_Map_t* map) {
+    napi_value arr;
     kafka_common_Error_t* ffi_err = NULL;
     int32_t size = 0;
     error_discard(FFI_SET(size, kafka_Map_size_err(map, &ffi_err)));
@@ -255,7 +268,7 @@ int payload_topic_partition_long_map(napi_env env, napi_value obj, const char* n
         const int64_t* offset = NULL;
         error_discard(FFI_SET(tp, (const kafka_common_TopicPartition_t*)kafka_Map_key_err(map, i, &ffi_err)));
         error_discard(FFI_SET(offset, (const int64_t*)kafka_Map_value_err(map, i, &ffi_err)));
-        napi_value entry = tp == NULL ? NULL : topic_partition_pair(env, tp);
+        napi_value entry = tp == NULL ? NULL : topic_partition_to_js(env, tp);
         napi_value value;
         if (entry == NULL
             || (offset == NULL ? napi_get_null(env, &value) : napi_create_bigint_int64(env, *offset, &value)) != napi_ok
@@ -263,9 +276,7 @@ int payload_topic_partition_long_map(napi_env env, napi_value obj, const char* n
             rc = -1;
         }
     }
-    error_discard(FFI_ERR(kafka_Map_destroy_err(map, &ffi_err)));
-    if (rc == 0) rc = set_named(env, obj, name, arr);
-    return rc;
+    return rc == 0 ? arr : NULL;
 }
 
 int payload_string(napi_env env, napi_value obj, const char* name, const char* value, kafka_common_Error_t* failed) {
@@ -344,7 +355,7 @@ int payload_topic_partition(napi_env env, napi_value obj, const char* name, cons
     if (accessor_failed(failed)) return 0;
     napi_value v;
     if (value == NULL) return napi_get_null(env, &v) == napi_ok ? set_named(env, obj, name, v) : -1;
-    v = topic_partition_pair(env, value);
+    v = topic_partition_to_js(env, value);
     return v == NULL ? -1 : set_named(env, obj, name, v);
 }
 
@@ -407,43 +418,8 @@ int payload_headers(napi_env env, napi_value obj, const char* name, const kafka_
     if (accessor_failed(failed)) return 0;
     napi_value arr;
     if (value == NULL) return napi_get_null(env, &arr) == napi_ok ? set_named(env, obj, name, arr) : -1;
-    kafka_common_Error_t* ffi_err = NULL;
-    kafka_common_header_Headers_t* view = NULL;
-    kafka_List_t* list = NULL;
-    kafka_common_Error_t* err = FFI_SET(view, kafka_common_header_internals_RecordHeaders__as_Headers_err(value, &ffi_err));
-    if (err != NULL || view == NULL) {
-        error_discard(err);
-        return 0;
-    }
-    err = FFI_SET(list, kafka_common_header_Headers_to_array_err(view, &ffi_err));
-    if (err != NULL || list == NULL) {
-        error_discard(err);
-        return 0;
-    }
-    int32_t size = 0;
-    error_discard(FFI_SET(size, kafka_List_size_err(list, &ffi_err)));
-    int rc = napi_create_array_with_length(env, (size_t)size, &arr) == napi_ok ? 0 : -1;
-    for (int32_t i = 0; i < size && rc == 0; i++) {
-        const kafka_common_header_internals_RecordHeader_t* rh = NULL;
-        const kafka_common_header_Header_t* h = NULL;
-        const char* key = NULL;
-        kafka_Bytes_t bytes = { NULL, 0 };
-        error_discard(FFI_SET(rh, (const kafka_common_header_internals_RecordHeader_t*)kafka_List_get_err(list, i, &ffi_err)));
-        if (rh != NULL) error_discard(FFI_SET(h, kafka_common_header_internals_RecordHeader__as_Header_err(rh, &ffi_err)));
-        if (h != NULL) {
-            error_discard(FFI_SET(key, kafka_common_header_Header_key_err(h, &ffi_err)));
-            error_discard(FFI_SET(bytes, kafka_common_header_Header_value_err(h, &ffi_err)));
-        }
-        napi_value pair, k, v;
-        if (napi_create_array_with_length(env, 2, &pair) != napi_ok || (k = string_or_null(env, key)) == NULL
-            || (v = bytes_copy(env, bytes)) == NULL || napi_set_element(env, pair, 0, k) != napi_ok
-            || napi_set_element(env, pair, 1, v) != napi_ok || napi_set_element(env, arr, (uint32_t)i, pair) != napi_ok) {
-            rc = -1;
-        }
-    }
-    error_discard(FFI_ERR(kafka_List_destroy_err(list, &ffi_err)));
-    if (rc == 0) rc = set_named(env, obj, name, arr);
-    return rc;
+    arr = headers_to_js(env, value);
+    return arr == NULL ? -1 : set_named(env, obj, name, arr);
 }
 
 // A map of kafka_common_TopicPartition_t * to kafka_consumer_OffsetAndMetadata_t
@@ -460,6 +436,14 @@ int payload_topic_partition_offset_map(napi_env env, napi_value obj, const char*
     }
     napi_value arr;
     if (map == NULL) return napi_get_null(env, &arr) == napi_ok ? set_named(env, obj, name, arr) : -1;
+    arr = offset_map_to_js(env, map);
+    kafka_common_Error_t* ffi_err = NULL;
+    error_discard(FFI_ERR(kafka_Map_destroy_err(map, &ffi_err)));
+    return arr == NULL ? -1 : set_named(env, obj, name, arr);
+}
+
+napi_value offset_map_to_js(napi_env env, const kafka_Map_t* map) {
+    napi_value arr;
     kafka_common_Error_t* ffi_err = NULL;
     int32_t size = 0;
     error_discard(FFI_SET(size, kafka_Map_size_err(map, &ffi_err)));
@@ -477,18 +461,23 @@ int payload_topic_partition_offset_map(napi_env env, napi_value obj, const char*
             error_discard(FFI_SET(epoch, kafka_consumer_OffsetAndMetadata_leader_epoch_err(om, &ffi_err)));
             error_discard(FFI_SET(metadata, kafka_consumer_OffsetAndMetadata_metadata_err(om, &ffi_err)));
         }
-        napi_value entry = tp == NULL ? NULL : topic_partition_pair(env, tp);
+        napi_value entry = tp == NULL ? NULL : topic_partition_to_js(env, tp);
         napi_value o, e, m;
-        if (entry == NULL || om == NULL || napi_create_bigint_int64(env, offset, &o) != napi_ok
+        if (entry != NULL && om == NULL) {
+            // A partition with no offset, as committed() answers it.
+            if (napi_get_null(env, &o) != napi_ok || napi_set_element(env, entry, 2, o) != napi_ok
+                || napi_set_element(env, arr, (uint32_t)i, entry) != napi_ok)
+                rc = -1;
+            continue;
+        }
+        if (entry == NULL || napi_create_bigint_int64(env, offset, &o) != napi_ok
             || napi_create_int32(env, epoch, &e) != napi_ok || (m = string_or_null(env, metadata != NULL ? metadata : "")) == NULL
             || napi_set_element(env, entry, 2, o) != napi_ok || napi_set_element(env, entry, 3, e) != napi_ok
             || napi_set_element(env, entry, 4, m) != napi_ok || napi_set_element(env, arr, (uint32_t)i, entry) != napi_ok) {
             rc = -1;
         }
     }
-    error_discard(FFI_ERR(kafka_Map_destroy_err(map, &ffi_err)));
-    if (rc == 0) rc = set_named(env, obj, name, arr);
-    return rc;
+    return rc == 0 ? arr : NULL;
 }
 
 // Wraps a plain error object through the registered factory, which also turns
