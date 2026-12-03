@@ -16,14 +16,11 @@
  * The public classes of Java's `org.apache.kafka.clients.producer` this
  * client has.
  *
- * Transactions aren't in the preview: `KafkaProducer`'s transaction calls
- * (`initTransactions`, `beginTransaction`, `sendOffsetsToTransaction`,
- * `commitTransaction`, `abortTransaction`) come in a later release, and so
- * do `MockProducer`'s (those five, `fenceProducer`, `transactionInitialized`,
- * `transactionInFlight`, `transactionCommitted`, `transactionAborted`,
- * `sentOffsets`, `commitCount`, `uncommittedRecords`,
- * `consumerGroupOffsetsHistory`, `uncommittedOffsets` and their error
- * fields).
+ * Not in the preview yet: `MockProducer`'s transaction state
+ * (`fenceProducer`, `transactionInitialized`, `transactionInFlight`,
+ * `transactionCommitted`, `transactionAborted`, `sentOffsets`,
+ * `commitCount`, `uncommittedRecords`, `consumerGroupOffsetsHistory`,
+ * `uncommittedOffsets`) and its transaction error fields.
  *
  * Left out because the C FFI has no entry point for them:
  * `KafkaProducer.clientInstanceId`, `registerMetricForSubscription` and
