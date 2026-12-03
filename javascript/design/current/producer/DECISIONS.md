@@ -800,3 +800,25 @@ rules and readings. Newest entries are at the end; dates are in IST.
       `run()`, and the flush message is no longer in `check-no-repeated-precondition`'s list. Its storage moved to
       `src/internal/callback_mark.ts`, beside `outsideMarks`, so that every client is still built outside every mark
       (the second bullet). The first and fourth bullets describe the code this branch had before.
+
+## The transaction calls inside a send callback (decided by the owner, 2026-12-03)
+
+56. **Inside a `KafkaProducer`'s send callback, under its mark, all five transaction calls reject at once**,
+    before the core, with a `KafkaError` on the model of Java's `flush()` text, naming the call:
+    "KafkaProducer.commitTransaction() invocation inside a callback is not permitted because it may lead to
+    deadlock.". Nothing is sent and the transaction's state doesn't change, so the app makes the call once the
+    callback has returned. The check uses the mark of entry 55 (`#refusal` in `src/producer/kafka_producer.ts`,
+    over `src/internal/transaction_calls.ts`), in the callback's synchronous part as after an `await`, and runs
+    after the form and argument checks. A `MockProducer` makes none, as Java's mock doesn't.
+    - Why: the core's `_cb` commit and abort, after a successful commit or abort, wait for the reports of the
+      callbacks registered before they ended, this one included, so an awaited one there never settles although
+      the transaction ended. Probed on 2026-12-04 against a broker, with no binding check: an awaited
+      `commitTransaction()` or `abortTransaction()` in a send callback did not settle within 20 s, while a
+      `read_committed` reader saw the commit's records (and none after the abort); not awaited, each settled at
+      once. The same awaited calls in a `MockProducer` callback did not settle within 5 s. Refusing all five gives
+      one answer for every transaction call made from a send callback.
+    - *(deviation: in Java, four of the calls block the I/O thread and time out after `max.block.ms`, and
+      `beginTransaction()` succeeds. Goes when: never, because only JavaScript sees a callback's `await`s.)*
+    - The JS conventions' Q46 bullet still lists the transaction calls as anti-patterns that the core runs
+      without waiting for the callbacks' reports; the binding's notes mark it as a conventions conflict, with the
+      wording proposed to the rules' owner.

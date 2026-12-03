@@ -1179,6 +1179,229 @@ napi_value js_producer_flush(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+// ---- transactions -----------------------------------------------------------
+
+// A C implementation of ConsumerGroupMetadata (kafka_consumer_ConsumerGroupMetadata_new_err):
+// the four fields JS gave, copied before the call. The getters only read
+// them, so they are safe from any thread and at the same time, as the FFI
+// requires. It lives until the registration's handle is destroyed and the
+// call it was passed to has completed, since the core may call the getters
+// from its own thread until then (two owners, both on the JS thread).
+typedef struct {
+    int owners;                                // the registration's handle, the call's completion
+    char* group_id;
+    int32_t generation_id;
+    char* member_id;
+    char* group_instance_id;                   // NULL for Optional.empty()
+} GroupMetadataImpl;
+
+// One transaction call: its JS completion, and the group metadata
+// sendOffsetsToTransaction registered, freed in the completion.
+typedef struct {
+    Producer* p;
+    napi_ref done;                             // JS (error | null) => void
+    GroupMetadataImpl* group;
+} TxnCtx;
+
+// The counts producerStats() reads, for the memory tests. Test-only.
+static atomic_long stat_group_metadata_made;
+static atomic_long stat_group_metadata_freed;
+
+static const char* group_metadata_group_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->group_id;
+}
+
+static int32_t group_metadata_generation_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->generation_id;
+}
+
+static const char* group_metadata_member_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->member_id;
+}
+
+static const char* group_metadata_group_instance_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->group_instance_id;
+}
+
+static void group_metadata_free(GroupMetadataImpl* g) {
+    if (g == NULL || --g->owners > 0) return;
+    free(g->group_id);
+    free(g->member_id);
+    free(g->group_instance_id);
+    free(g);
+    atomic_fetch_add(&stat_group_metadata_freed, 1);
+}
+
+// The group metadata of [groupId, generationId, memberId, groupInstanceId |
+// null], copied; NULL with a JS exception pending (a NUL in a string is
+// js_string_dup's TypeError).
+static GroupMetadataImpl* group_metadata_from_js(napi_env env, napi_value fields) {
+    napi_value v[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        if (napi_get_element(env, fields, i, &v[i]) != napi_ok) {
+            js_throw_last_napi_error(env, "napi_get_element");
+            return NULL;
+        }
+    }
+    GroupMetadataImpl* g = (GroupMetadataImpl*)calloc(1, sizeof(GroupMetadataImpl));
+    if (g == NULL) {
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
+    atomic_fetch_add(&stat_group_metadata_made, 1);
+    g->owners = 1;
+    napi_valuetype type;
+    if ((g->group_id = js_string_dup(env, v[0], "groupId must be a string")) == NULL
+        || napi_get_value_int32(env, v[1], &g->generation_id) != napi_ok
+        || (g->member_id = js_string_dup(env, v[2], "memberId must be a string")) == NULL
+        || napi_typeof(env, v[3], &type) != napi_ok
+        || (type != napi_null && (g->group_instance_id = js_string_dup(env, v[3], "groupInstanceId must be a string")) == NULL)) {
+        bool pending = false;
+        if (napi_is_exception_pending(env, &pending) != napi_ok || !pending)
+            napi_throw_type_error(env, NULL, "the group metadata must be [groupId, generationId, memberId, groupInstanceId]");
+        group_metadata_free(g);
+        return NULL;
+    }
+    return g;
+}
+
+static void txn_on_complete(kafka_common_Error_t* error, void* opaque) {
+    error_stat_owned(error);
+    TxnCtx* ctx = (TxnCtx*)opaque;
+    Producer* p = ctx->p;
+    napi_env env = p->env;
+    if (!p->queue.finalizing) {
+        napi_value arg = error_take_to_js(env, error);
+        error = NULL;
+        // An answer that can't be built rejects the call with the failure.
+        if (arg == NULL) arg = js_take_failure(env, "converting a transaction call's answer");
+        if (arg != NULL) call_ref(env, ctx->done, 1, &arg, NULL);
+        else js_warn_thrown(env);
+    }
+    error_discard(error);
+    delete_ref(env, &ctx->done);
+    // The call reads the group metadata no more.
+    group_metadata_free(ctx->group);
+    free(ctx);
+    cbq_call_end(env, &p->queue);
+}
+
+// The context of a transaction call, its `done` given; NULL with a JS
+// exception pending.
+static TxnCtx* txn_ctx_new(napi_env env, Producer* p, napi_value done) {
+    TxnCtx* ctx = (TxnCtx*)calloc(1, sizeof(TxnCtx));
+    if (ctx == NULL) {
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
+    ctx->p = p;
+    if (napi_create_reference(env, done, 1, &ctx->done) != napi_ok) {
+        free(ctx);
+        js_throw_last_napi_error(env, "napi_create_reference");
+        return NULL;
+    }
+    return ctx;
+}
+
+// producerTransaction(handle, op, done): Java's initTransactions(),
+// beginTransaction(), commitTransaction() or abortTransaction(), for `op`
+// "init", "begin", "commit" or "abort", through its `_cb` twin on the
+// producer's view (a KafkaProducer's or a MockProducer's); `done(error |
+// null)` once it completed.
+napi_value js_producer_transaction(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    char* op = argc == 3 && is_function(env, argv[2]) ? js_string_dup(env, argv[1], "the operation must be a string") : NULL;
+    if (op == NULL) {
+        if (argc != 3 || !is_function(env, argv[2])) napi_throw_type_error(env, NULL, "producerTransaction(handle, op, done)");
+        return NULL;
+    }
+    int which = strcmp(op, "init") == 0 ? 0 : strcmp(op, "begin") == 0 ? 1 : strcmp(op, "commit") == 0 ? 2 : strcmp(op, "abort") == 0 ? 3 : -1;
+    free(op);
+    if (which < 0) {
+        napi_throw_type_error(env, NULL, "the operation must be init, begin, commit or abort");
+        return NULL;
+    }
+    Producer* p = unwrap_producer(env, argv[0]);
+    if (p == NULL) return NULL;
+    TxnCtx* ctx = txn_ctx_new(env, p, argv[2]);
+    if (ctx == NULL) return NULL;
+    if (which == 0) {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_init_transactions_cb(p->view, txn_on_complete, ctx);
+    } else if (which == 1) {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_begin_transaction_cb(p->view, txn_on_complete, ctx);
+    } else if (which == 2) {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_commit_transaction_cb(p->view, txn_on_complete, ctx);
+    } else {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_abort_transaction_cb(p->view, txn_on_complete, ctx);
+    }
+    return NULL;
+}
+
+// producerSendOffsetsToTransaction(handle, offsets, group, done): Java's
+// sendOffsetsToTransaction(offsets, groupMetadata) through its `_cb` twin.
+// `offsets` is an array of [[topic, partition], [offset, leaderEpoch (-1 for
+// none), metadata] | null] entries, or null, as commitSync's (offset_map_from_js:
+// the FFI copies the map during the call, so it is freed right after);
+// `group` is [groupId, generationId, memberId, groupInstanceId | null], or
+// null, passed as NULL, which the FFI refuses. The group metadata is
+// registered as a C implementation (kafka_consumer_ConsumerGroupMetadata_new_err)
+// over a copy of its fields: the registration's handle is destroyed after the
+// call, the core keeping its own reference, and the copy in the completion.
+napi_value js_producer_send_offsets_to_transaction(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    if (argc != 4 || !is_function(env, argv[3])) {
+        napi_throw_type_error(env, NULL, "producerSendOffsetsToTransaction(handle, offsets, group, done)");
+        return NULL;
+    }
+    Producer* p = unwrap_producer(env, argv[0]);
+    if (p == NULL) return NULL;
+    napi_valuetype offsets_type, group_type;
+    NAPI_CHECK(env, napi_typeof(env, argv[1], &offsets_type), NULL);
+    NAPI_CHECK(env, napi_typeof(env, argv[2], &group_type), NULL);
+    GroupMetadataImpl* group = NULL;
+    if (group_type != napi_null && (group = group_metadata_from_js(env, argv[2])) == NULL) return NULL;
+    kafka_Map_t* offsets = NULL;
+    if (offsets_type != napi_null && (offsets = offset_map_from_js(env, argv[1])) == NULL) {
+        group_metadata_free(group);
+        return NULL;
+    }
+    kafka_consumer_ConsumerGroupMetadata_t* metadata = NULL;
+    if (group != NULL) {
+        kafka_common_Error_t* ffi_err = NULL;
+        kafka_common_Error_t* err = FFI_SET(
+            metadata, kafka_consumer_ConsumerGroupMetadata_new_err(group, group_metadata_group_id, group_metadata_generation_id,
+                                                                   group_metadata_member_id, group_metadata_group_instance_id, &ffi_err));
+        if (err != NULL) {
+            offset_map_free(env, offsets);
+            group_metadata_free(group);
+            error_throw_owned(env, err);
+            return NULL;
+        }
+    }
+    TxnCtx* ctx = txn_ctx_new(env, p, argv[3]);
+    if (ctx != NULL) {
+        // The completion owns the group metadata too.
+        if (group != NULL) group->owners++;
+        ctx->group = group;
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_send_offsets_to_transaction_cb(p->view, offsets, metadata, txn_on_complete, ctx);
+    }
+    // The call copied the offsets and took its own reference on the metadata.
+    offset_map_free(env, offsets);
+    kafka_common_Error_t* ffi_err = NULL;
+    if (metadata != NULL) error_warn(env, 1, FFI_ERR(kafka_consumer_ConsumerGroupMetadata_destroy_err(metadata, &ffi_err)));
+    group_metadata_free(group);
+    return NULL;
+}
+
 // ---- partitionsFor ----------------------------------------------------------
 
 // A node's fields as src/common/node.ts's constructor takes them: { id, host,
@@ -2073,6 +2296,8 @@ napi_value js_producer_stats(napi_env env, napi_callback_info info) {
         || stat_put(env, obj, "deferralsReleased", &stat_deferrals_released)
         || stat_put(env, obj, "bufferRefsTaken", &stat_buffer_refs_taken)
         || stat_put(env, obj, "bufferRefsReleased", &stat_buffer_refs_released)
+        || stat_put(env, obj, "groupMetadataMade", &stat_group_metadata_made)
+        || stat_put(env, obj, "groupMetadataFreed", &stat_group_metadata_freed)
         || mock_values_stats_put(env, obj) != 0) {
         js_throw_last_napi_error(env, "producerStats");
         return NULL;
