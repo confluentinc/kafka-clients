@@ -467,6 +467,31 @@ async function produce(): Promise<void> {
   await kafkaProducer.flush();
   // @ts-expect-error flush takes no argument
   await kafkaProducer.flush(100);
+  // The transaction calls: Java's names, each a Promise<void>.
+  expectTypeOf(kafkaProducer.initTransactions()).toEqualTypeOf<Promise<void>>();
+  expectTypeOf(kafkaProducer.beginTransaction()).toEqualTypeOf<Promise<void>>();
+  expectTypeOf(kafkaProducer.commitTransaction()).toEqualTypeOf<Promise<void>>();
+  expectTypeOf(asInterface.abortTransaction()).toEqualTypeOf<Promise<void>>();
+  const txnOffsets = new TopicPartitionMap([[new TopicPartition({ topic: 't', partition: 0 }), new OffsetAndMetadata(5n)]]);
+  const groupMetadata = new MockConsumer<string, string>({ offsetResetStrategy: 'earliest' }).groupMetadata();
+  expectTypeOf(kafkaProducer.sendOffsetsToTransaction({ offsets: txnOffsets, groupMetadata })).toEqualTypeOf<Promise<void>>();
+  expectTypeOf(asInterface.sendOffsetsToTransaction).parameter(0).toEqualTypeOf<{
+    offsets: TopicPartitionMap<OffsetAndMetadata>;
+    groupMetadata: ConsumerGroupMetadata;
+  }>();
+  void kafkaProducer.sendOffsetsToTransaction({
+    // @ts-expect-error the offsets are a TopicPartitionMap: a Map compares TopicPartition keys by identity
+    offsets: new Map([[new TopicPartition({ topic: 't', partition: 0 }), new OffsetAndMetadata(5n)]]),
+    groupMetadata,
+  });
+  // @ts-expect-error the group metadata is a ConsumerGroupMetadata, not a plain object of its fields
+  void kafkaProducer.sendOffsetsToTransaction({ offsets: txnOffsets, groupMetadata: groupMetadata.toJSON() });
+  // @ts-expect-error both parameters are required
+  void kafkaProducer.sendOffsetsToTransaction({ offsets: txnOffsets });
+  // @ts-expect-error Java's two parameters are one object of named parameters
+  void kafkaProducer.sendOffsetsToTransaction(txnOffsets, groupMetadata);
+  // @ts-expect-error commitTransaction takes no argument
+  void kafkaProducer.commitTransaction(1000);
   // partitionsFor: Java's List as an array, through a Promise.
   expectTypeOf(kafkaProducer.partitionsFor('t')).toEqualTypeOf<Promise<PartitionInfo[]>>();
   expectTypeOf(asInterface.partitionsFor({ topic: 't' })).toEqualTypeOf<Promise<PartitionInfo[]>>();

@@ -264,6 +264,8 @@ static napi_value addon_init(napi_env env, napi_value exports) {
         {"producerPartitionsFor", NULL, js_producer_partitions_for, NULL, NULL, NULL, napi_default, NULL},
         {"producerMetrics", NULL, js_producer_metrics, NULL, NULL, NULL, napi_default, NULL},
         {"producerClose", NULL, js_producer_close, NULL, NULL, NULL, napi_default, NULL},
+        {"producerTransaction", NULL, js_producer_transaction, NULL, NULL, NULL, napi_default, NULL},
+        {"producerSendOffsetsToTransaction", NULL, js_producer_send_offsets_to_transaction, NULL, NULL, NULL, napi_default, NULL},
         {"producerPump", NULL, js_producer_pump, NULL, NULL, NULL, napi_default, NULL},
         {"mockProducerCreate", NULL, js_mock_producer_create, NULL, NULL, NULL, napi_default, NULL},
         {"mockProducerSend", NULL, js_mock_producer_send, NULL, NULL, NULL, napi_default, NULL},

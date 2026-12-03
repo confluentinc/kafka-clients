@@ -23,13 +23,11 @@
 //
 // Left out (Scope): Java's MockProducer(Cluster, boolean, Partitioner,
 // Serializer, Serializer), whose only extra parameter is the untranslated
-// Cluster, so the mock's cluster is always Java's Cluster.empty(). Left out by
-// request: the transaction calls (initTransactions, beginTransaction,
-// sendOffsetsToTransaction, commitTransaction, abortTransaction,
-// fenceProducer), their state (transactionInitialized, transactionInFlight,
-// transactionCommitted, transactionAborted, sentOffsets, commitCount,
-// uncommittedRecords, consumerGroupOffsetsHistory, uncommittedOffsets) and
-// their error fields. Left out for want of an FFI entry point: clientInstanceId,
+// Cluster, so the mock's cluster is always Java's Cluster.empty(). Not in the
+// preview yet: the transaction state (fenceProducer, transactionInitialized,
+// transactionInFlight, transactionCommitted, transactionAborted, sentOffsets,
+// commitCount, uncommittedRecords, consumerGroupOffsetsHistory,
+// uncommittedOffsets) and the transaction error fields. Left out for want of an FFI entry point: clientInstanceId,
 // disableTelemetry, injectTimeoutException, setClientInstanceId,
 // registerMetricForSubscription, unregisterMetricFromSubscription and
 // addedMetrics.
@@ -42,12 +40,16 @@ import { isErrorOrNull } from '../internal/throwable';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
 import { partitionInfoOf } from '../internal/metadata';
 import { checkSerde, isThenable, SERIALIZER } from '../internal/serde';
+import { sendOffsetsToTransaction, transaction, type Refusal } from '../internal/transaction_calls';
 import { KafkaFuture } from '../common/kafka_future';
 import type { Metric } from '../common/metric';
 import { MetricName } from '../common/metric_name';
 import { MetricNameMap } from '../common/metric_name_map';
 import type { PartitionInfo } from '../common/partition_info';
 import { TopicPartition } from '../common/topic_partition';
+import type { TopicPartitionMap } from '../common/topic_partition_map';
+import type { ConsumerGroupMetadata } from '../consumer/consumer_group_metadata';
+import type { OffsetAndMetadata } from '../consumer/offset_and_metadata';
 import { Headers } from '../common/header/headers';
 import type { Serializer } from '../common/serialization/serializer';
 import type { Duration } from '../duration';
@@ -91,6 +93,10 @@ const SET_CLOSE_FORMS = new JavaForms('setCloseException', [['closeException']],
 // FAST_PATH_YIELD_EVERY), so a loop awaiting the mock's sends lets timers
 // and I/O run.
 const FAST_PATH_YIELD_EVERY = 1000;
+
+// The mock refuses no transaction call: Java's mock makes no check of the
+// thread it is called from.
+const NO_REFUSAL: Refusal = () => null;
 
 /**
  * The callback `send` was given, or null; throws a TypeError for a non-function.
@@ -287,6 +293,44 @@ export class MockProducer<K, V> implements Producer<K, V> {
     // Outside every mark: its drains run in the context it is built in
     // (src/internal/callback_mark.ts).
     this.#handle = outsideMarks(() => native.mockProducerCreate(autoComplete));
+  }
+
+  /**
+   * @remarks The mock's transaction state is the core's mock's. A
+   * `MockProducer` refuses no transaction call in its send callbacks, as
+   * Java's mock doesn't.
+   */
+  initTransactions(): Promise<void>;
+  initTransactions(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'init', options, arguments.length, NO_REFUSAL);
+  }
+
+  beginTransaction(): Promise<void>;
+  beginTransaction(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'begin', options, arguments.length, NO_REFUSAL);
+  }
+
+  sendOffsetsToTransaction(options: {
+    /**
+     * The offsets to commit: the next message your application will consume
+     * for each partition.
+     */
+    offsets: TopicPartitionMap<OffsetAndMetadata>;
+    /** The consumer group metadata, from the consumer's `groupMetadata()`. */
+    groupMetadata: ConsumerGroupMetadata;
+  }): Promise<void>;
+  sendOffsetsToTransaction(options: unknown): Promise<void> {
+    return sendOffsetsToTransaction(this.#handle, options, arguments.length, NO_REFUSAL);
+  }
+
+  commitTransaction(): Promise<void>;
+  commitTransaction(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'commit', options, arguments.length, NO_REFUSAL);
+  }
+
+  abortTransaction(): Promise<void>;
+  abortTransaction(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'abort', options, arguments.length, NO_REFUSAL);
   }
 
   /**
