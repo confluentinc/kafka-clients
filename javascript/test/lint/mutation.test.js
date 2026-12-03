@@ -19,12 +19,18 @@
 // and native/ passes every rule; one known violation per rule, injected into the
 // copy, makes exactly that rule fail. It catches a rule whose path through
 // the real sources is broken, which a fixture of the rule alone would miss.
+//
+// The copy is made and baselined once for the file (`beforeAll`); each test
+// lints a file copy of it in a folder of its own, so no mutation reaches
+// another test, and is judged from its one run: the sections of the report
+// that fail are exactly its rules, ESLint's own errors and both baselines
+// included.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { TODO_MARK, project, copy, lint, failedRules, baselineCurrent } = require('./_project');
+const { TODO_MARK, project, copy, lint, failedSections, baselineCurrent } = require('./_project');
 
 const ROOT = path.join(__dirname, '..', '..');
 
@@ -81,8 +87,50 @@ function edit(root, rel, from, to) {
   fs.writeFileSync(file, text.replace(from, to));
 }
 
+/** The baselined copy (`realCopy`), made once for the file: never linted itself, nor handed to a test. */
+/** @type {string | undefined} */
+let prepared;
+
+beforeAll(() => {
+  prepared = realCopy();
+});
+
+/**
+ * A new folder holding a file copy of the prepared copy: what a test lints and mutates.
+ *
+ * @returns {string}
+ */
+function freshCopy() {
+  assert.ok(prepared !== undefined, 'the copy is prepared in beforeAll');
+  const root = project({});
+  fs.cpSync(prepared, root, { recursive: true });
+  return root;
+}
+
+/**
+ * Judges a mutated copy's report: it fails, and the sections that fail
+ * (`failedSections`: the rules, `eslint` for ESLint's own errors, and both
+ * baselines) are exactly `rules`, in the report's order. A mutation that also
+ * trips another rule, breaks ESLint's parse or leaves a stale baseline line
+ * fails here.
+ *
+ * @param {import('./_project').Report} report
+ * @param {string[]} rules
+ */
+function judge(report, rules) {
+  assert.equal(report.status, 1, report.text);
+  assert.deepEqual(failedSections(report), rules, report.text);
+}
+
 test('the unmutated copy passes every rule', () => {
-  const r = lint(realCopy());
+  const root = freshCopy();
+  // Its baselines name files by relative path, as the committed ones do: a copy of it passes.
+  for (const file of ['lint-baseline.txt', 'eslint-baseline.txt']) {
+    const text = fs.readFileSync(path.join(root, file), 'utf8');
+    assert.ok(!text.includes(/** @type {string} */ (prepared)), `${file} names the prepared copy's folder`);
+    assert.ok(!text.includes(fs.realpathSync(/** @type {string} */ (prepared))), `${file} names the prepared copy's folder`);
+  }
+  const r = lint(root);
   assert.equal(r.status, 0, r.text);
 });
 
@@ -1347,13 +1395,41 @@ for (const m of MUTATIONS) {
   // Each mutation names its rule or its rules.
   const rules = /** @type {string[]} */ (m.rules || [m.rule]);
   test(`${m.what} fails exactly ${rules.join(' and ')}`, () => {
-    const root = realCopy();
+    const root = freshCopy();
     m.apply(root);
-    const r = lint(root);
-    assert.equal(r.status, 1, r.text);
-    assert.deepEqual(failedRules(r), rules, r.text);
-    // No other rule catches it: with its rules turned off, the copy passes.
-    const off = lint(root, [], { disable: rules });
-    assert.equal(off.status, 0, off.text);
+    judge(lint(root), rules);
   });
 }
+
+/**
+ * The mutation of `MUTATIONS` with rule `rule` and description `what`.
+ *
+ * @param {string} rule
+ * @param {string} what
+ */
+function mutation(rule, what) {
+  const m = MUTATIONS.find((x) => x.rule === rule && x.what === what);
+  assert.ok(m !== undefined, `no mutation ${what} of ${rule}`);
+  return m;
+}
+
+// The judge's own tests: two mutations that are wrong on purpose, which it must reject.
+
+test('the judge rejects a mutation that also trips a second rule', () => {
+  const root = freshCopy();
+  mutation('check-no-todo', 'a marker in a comment').apply(root);
+  mutation('check-exception-word', 'a C identifier with the word').apply(root);
+  const r = lint(root);
+  assert.deepEqual(failedSections(r), ['check-no-todo', 'check-exception-word'], r.text);
+  assert.throws(() => judge(r, ['check-no-todo']), assert.AssertionError);
+});
+
+test('the judge rejects a mutation that also leaves a stale baseline line', () => {
+  const root = freshCopy();
+  mutation('check-no-todo', 'a marker in a comment').apply(root);
+  // A waiver of a file the copy does not have, in each baseline: a finding of the baseline itself.
+  for (const file of ['lint-baseline.txt', 'eslint-baseline.txt']) fs.appendFileSync(path.join(root, file), 'prefix:src/gone/\n');
+  const r = lint(root);
+  assert.deepEqual(failedSections(r), ['check-no-todo', 'eslint-baseline.txt', 'lint-baseline.txt'], r.text);
+  assert.throws(() => judge(r, ['check-no-todo']), assert.AssertionError);
+});
