@@ -37,6 +37,14 @@
 // are not reported, and a line that waives nothing, or is listed twice, is a
 // finding of the check owning its kind; `prefix:` lines and unknown kinds are
 // `kafka/baseline`'s.
+//
+// A long-lived ESLint, an editor's, lints file after file while the client
+// changes, so before each file the analysis compares the signature of its
+// inputs (`signature`: a walk and a stat of every file) and starts again when
+// they changed. A run whose inputs stay as they are, a CLI run or a test's,
+// says so with the static-run switch (`staticRun`), and the analysis then
+// computes the signature once per client directory, until the next
+// `configure()`.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -68,7 +76,9 @@ const bySource = new WeakMap();
  * Replaces, for the client directory `root`, the checks (`checks`, the tests'
  * allowlists in place), the Java index (`javaIndexPath`), the header
  * (`headerPath`), the loading of `typescript` (`loadTypescript`) or the use
- * of the baseline (`baseline: false`); `null` restores the defaults.
+ * of the baseline (`baseline: false`), or turns the static-run switch on
+ * (`staticRun: true`, see `staticRun`); `null` restores the defaults. Either
+ * way the next file starts a new analysis.
  */
 function configure(root, options) {
   const key = path.resolve(root);
@@ -250,17 +260,39 @@ function signature(root, options = {}) {
 }
 
 /**
+ * Whether the static-run switch is on for a client directory whose
+ * `configure()` options are `options`: the inputs do not change until the next
+ * `configure()`, so the analysis made for the first file serves every other.
+ * The CLI turns it on with `KAFKA_LINT_STATIC_RUN=1` (`make lint-rules`), the
+ * tests' lint helper with `staticRun: true`. Off, as in an editor, every new
+ * file compares the inputs' signature.
+ */
+function staticRun(options) {
+  return (options !== undefined && options.staticRun === true) || process.env.KAFKA_LINT_STATIC_RUN === '1';
+}
+
+/** How many times the inputs' signature was computed in this process, for the test of the static-run switch. */
+let signatures = 0;
+
+/**
  * The analysis of client directory `root` (the configuration's
  * `settings.kafka.root`), for the file whose SourceCode is `sourceCode`: the
  * rules of one file share one; a new file compares the inputs' signature,
- * and a change makes a new analysis.
+ * and a change makes a new analysis. With the static-run switch on, a client
+ * directory analysed already keeps its analysis, and the signature is not
+ * computed again.
  */
 function projectOf(root, sourceCode) {
   if (sourceCode !== undefined && bySource.has(sourceCode)) return bySource.get(sourceCode);
   const key = path.resolve(root);
   const options = overrides.get(key);
-  const sig = signature(key, options);
   let hit = cache.get(key);
+  if (hit && staticRun(options)) {
+    if (sourceCode !== undefined) bySource.set(sourceCode, hit.project);
+    return hit.project;
+  }
+  const sig = signature(key, options);
+  signatures += 1;
   if (!hit || hit.sig !== sig) {
     // One client directory at a time: a lint run reads one, and a program is large.
     cache.clear();
@@ -271,4 +303,9 @@ function projectOf(root, sourceCode) {
   return hit.project;
 }
 
-module.exports = { BASELINE, configure, projectOf, Project };
+/** How many times the inputs' signature was computed in this process so far. */
+function signatureCount() {
+  return signatures;
+}
+
+module.exports = { BASELINE, configure, projectOf, signatureCount, Project };

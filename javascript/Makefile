@@ -157,14 +157,16 @@ test-static:
 # than the one cached (the baselines, the Java index, the C sources). The
 # formatter (scripts/lint/eslint/formatter.js) prints a finding about the
 # project, which the kafka/ rules report on every file, once, with its file
-# count.
+# count. KAFKA_LINT_STATIC_RUN=1 tells the analysis that nothing changes during
+# the run, so it reads the client's files once, not again before each file as
+# an editor's ESLint must (scripts/lint/eslint/analysis.js).
 ESLINT ?= node_modules/.bin/eslint
 ESLINT_ARGS ?=
 LINT_RULES_ARGS ?=
 
 lint-rules:
 	@status=0; \
-	$(NODE) $(ESLINT) . --format ./scripts/lint/eslint/formatter.js $(ESLINT_ARGS) || status=1; \
+	KAFKA_LINT_STATIC_RUN=1 $(NODE) $(ESLINT) . --format ./scripts/lint/eslint/formatter.js $(ESLINT_ARGS) || status=1; \
 	$(NODE) scripts/lint_rules.js $(LINT_RULES_ARGS) || status=1; \
 	exit $$status
 
