@@ -173,11 +173,42 @@ configuration the client rejects, 4 a consumer that gave up or a shutdown that
 wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s restart policy
 applies to it.
 
+The JSONL file is written always. As the Python soak's, the counters and
+gauges are also exported over OTLP when `OTEL_METRICS_EXPORTER` asks for it
+(`otlp`, `console`, `none`, or a comma-separated list):
+
+    OTEL_METRICS_EXPORTER=otlp OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 \
+    OTEL_SERVICE_NAME=njc-rust-soak-tests \
+        node soak/soakclient.js -i soak1 -t my-soak-topic -f ccloud.config
+
+The instrument names, attributes (`host`, `testid`, `variant`), scope
+(`confluent.kafka.soak.rust`) and resource are the Python soak's, so the
+series reach Prometheus as `kafka_client_soak_rust_javascript_*` and its
+dashboards and alerts read them; `producer.latency` and `consumer.e2e_latency`
+are exported in seconds, as there, and kept in milliseconds in the file. The
+protocol is gRPC unless `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or
+`OTEL_EXPORTER_OTLP_PROTOCOL` names `http/protobuf` or `http/json`; the
+exporter reads the rest of `OTEL_EXPORTER_OTLP_*` itself, and
+`OTEL_METRIC_EXPORT_INTERVAL` (60000 ms by default), `OTEL_SERVICE_NAME` and
+`OTEL_RESOURCE_ATTRIBUTES` apply. `service.name` defaults to
+`kafka-client-soak-rust`, and each process is a new `service.instance.id`, so
+a restart starts new series. The OpenTelemetry packages are the client's
+development dependencies, loaded only when an export is asked for. The log
+states the outcome, the first line at `VERIFIABLE_CLIENT_LOG_LEVEL=INFO`:
+
+    telemetry: OTLP pipeline installed (exporters=otlp, interval=60000ms, endpoint=..., scope=confluent.kafka.soak.rust)
+    telemetry: OTEL_METRICS_EXPORTER is unset or 'none'; metrics go to the JSONL file only
+    telemetry: DISABLED — could not build the otlp exporter pipeline: <reason>. Metrics go to the JSONL file only.
+
+A failed export is logged as a `telemetry:` warning. The final export at
+shutdown waits at most 5 s; a request to a collector that does not answer
+still holds the exit until the exporter's own timeout
+(`OTEL_EXPORTER_OTLP_TIMEOUT`, 10 s by default), and the run keeps its exit
+code if `--shutdown-timeout` expires meanwhile.
+
 Not ported from the Python soak: topic creation (the soak was written before
 the binding had an admin client, and creating its topic through `Admin` is not
-ported yet), the OpenTelemetry pipeline (the
-package has no OpenTelemetry dependency; the JSONL file is written always),
-and the EC2, bootstrap, build and supervisor scripts.
+ported yet), and the EC2, bootstrap, build and supervisor scripts.
 
 ## Tests
 
@@ -189,4 +220,5 @@ producer logic runs over a stand-in for Java's `MockProducer`
 which the client's `MockProducer` does not expose; the consumer logic runs
 over a stand-in for Java's `MockConsumer` (`test/_mock_consumer.js`), whose
 `schedulePollTask` the client's `MockConsumer` does not have; and the scripts
-run end to end against an unreachable broker.
+run end to end against an unreachable broker, the soak exporting to OTLP
+collectors the tests run (HTTP/JSON, gRPC, and one that never answers).

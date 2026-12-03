@@ -15,18 +15,26 @@
 'use strict';
 
 // The soak. The SoakRecord, configuration-routing, high-water-mark,
-// error-classification, poll-bound and metric tests translate
+// error-classification, poll-bound, metric and OpenTelemetry tests translate
 // python/soak/test/test_soakclient.py's for the parts this soak has (it has
-// no admin client and no OTLP pipeline); the delivery accounting runs over
-// the MockProducer stand-in and the consumer's over the MockConsumer one; and
-// the script runs end to end against an unreachable broker. Needs the compiled
-// library (dist/).
+// no admin client, and its one thread needs no thread-safety test of the
+// gauge store); the delivery accounting runs over the MockProducer stand-in
+// and the consumer's over the MockConsumer one; the export runs through the
+// SDK to a reader the tests collect from; and the script runs end to end
+// against an unreachable broker, exporting to collectors in the test. Needs
+// the compiled library (dist/).
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+
+const grpc = require('@grpc/grpc-js');
+const resources = require('@opentelemetry/resources');
+const { MeterProvider, MetricReader } = require('@opentelemetry/sdk-metrics');
 
 const { KafkaError, TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
 const {
@@ -39,7 +47,7 @@ const {
 } = require('@confluentinc/kafka-javascript/common/errors');
 const { ConsumerRecord } = require('@confluentinc/kafka-javascript/consumer');
 
-const { LatencyBucket, Bucket, SoakMetrics, percentileFromHist } = require('../soak/soak_metrics');
+const { LastValueGauges, LatencyBucket, Bucket, OtelSink, SoakMetrics, percentileFromHist } = require('../soak/soak_metrics');
 const {
   EXIT_DELIVERY_FAILURE,
   EXIT_FATAL,
@@ -267,8 +275,6 @@ test("the metrics file holds one window per line in the Python soak's schema", (
 });
 
 test("the latency gauges keep their percentiles, in milliseconds, as python's LATENCY_GAUGES", () => {
-  // The JSONL half of python's test_latency_gauges_record_ms_and_export_seconds
-  // (this soak exports no OpenTelemetry, so it has no seconds half).
   const file = path.join(tmpDir(), 'm.jsonl');
   const metrics = new SoakMetrics({ path: file, baseTags: { host: 'h', testid: 't', variant: 'v' }, prefix: METRIC_PFX });
   // 17 ms, the order of magnitude a healthy soak reports.
@@ -282,6 +288,386 @@ test("the latency gauges keep their percentiles, in milliseconds, as python's LA
     assert.deepEqual([gauges[key].p50, gauges[key].p90, gauges[key].p99, gauges[key].p999], ['17', '17', '17', '17'], key);
   }
   assert.equal('p50' in gauges['consumer.assignment_size'], false);
+});
+
+// ---------------------------------------------------------------------------
+// OpenTelemetry export
+// ---------------------------------------------------------------------------
+
+/** A metric reader the tests collect from when they choose, as the SDK's periodic reader does on its timer. */
+class CollectingReader extends MetricReader {
+  /** @override */
+  async onForceFlush() {}
+
+  /** @override */
+  async onShutdown() {}
+}
+
+/** A reader whose shutdown fails, as an export to a collector that has gone does. */
+class FailingReader extends MetricReader {
+  /** @override */
+  async onForceFlush() {}
+
+  /** @override */
+  async onShutdown() {
+    throw new Error('collector gone');
+  }
+}
+
+/** An OTLP exporter that exports nothing and succeeds, standing in for each protocol's. */
+class NullExporter {
+  /**
+   * @param {unknown} _metrics
+   * @param {(result: { code: number }) => void} resultCallback
+   */
+  export(_metrics, resultCallback) {
+    resultCallback({ code: 0 });
+  }
+
+  async forceFlush() {}
+
+  async shutdown() {}
+}
+
+/**
+ * A logger keeping each line it is given, as `<LEVEL> <message>`.
+ *
+ * @returns {{ lines: string[], logger: Record<'debug' | 'info' | 'warning' | 'error', (message: string) => void> }}
+ */
+function capturingLogger() {
+  /** @type {string[]} */
+  const lines = [];
+  const at = (/** @type {string} */ level) => (/** @type {string} */ message) => {
+    lines.push(`${level} ${message}`);
+  };
+  return { lines, logger: { debug: at('DEBUG'), info: at('INFO'), warning: at('WARNING'), error: at('ERROR') } };
+}
+
+/** The variables the export reads, all unset: a test sets those it needs over them. */
+const NO_OTEL = Object.freeze({
+  OTEL_METRICS_EXPORTER: undefined,
+  OTEL_METRIC_EXPORT_INTERVAL: undefined,
+  OTEL_EXPORTER_OTLP_PROTOCOL: undefined,
+  OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: undefined,
+  OTEL_EXPORTER_OTLP_ENDPOINT: undefined,
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: undefined,
+  OTEL_SERVICE_NAME: undefined,
+  OTEL_RESOURCE_ATTRIBUTES: undefined,
+});
+
+/**
+ * Runs `fn` with `vars` over NO_OTEL in the environment, `undefined` unsetting
+ * one, and restores the environment.
+ *
+ * @template T
+ * @param {Record<string, string | undefined>} vars
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function withEnv(vars, fn) {
+  const wanted = { ...NO_OTEL, ...vars };
+  const saved = Object.fromEntries(Object.keys(wanted).map((name) => [name, process.env[name]]));
+  const apply = (/** @type {Record<string, string | undefined>} */ values) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  apply(wanted);
+  try {
+    return fn();
+  } finally {
+    apply(saved);
+  }
+}
+
+/**
+ * A SoakMetrics exporting through an OtelSink to a reader the test collects from.
+ *
+ * @param {string | null} [file]
+ */
+function exportingMetrics(file = null) {
+  const reader = new CollectingReader();
+  const { lines, logger } = capturingLogger();
+  const otel = new OtelSink(new MeterProvider({ readers: [reader] }), { host: 'h', testid: 't', variant: 'v' }, logger);
+  const metrics = new SoakMetrics({ path: file, baseTags: { host: 'h', testid: 't', variant: 'v' }, prefix: METRIC_PFX, otel });
+  return { metrics, reader, lines };
+}
+
+/**
+ * One collection's data points, by metric name, the prefix left out.
+ *
+ * @param {MetricReader} reader
+ * @returns {Promise<Map<string, { attributes: Record<string, unknown>, value: unknown }[]>>}
+ */
+async function collect(reader) {
+  const { resourceMetrics, errors } = await reader.collect();
+  assert.deepEqual(errors, []);
+  const points = new Map();
+  for (const { scope, metrics } of resourceMetrics.scopeMetrics) {
+    assert.equal(scope.name, 'confluent.kafka.soak.rust');
+    for (const metric of metrics) {
+      assert.ok(metric.descriptor.name.startsWith(METRIC_PFX), metric.descriptor.name);
+      const series = [];
+      for (const point of metric.dataPoints) series.push({ attributes: { ...point.attributes }, value: point.value });
+      points.set(metric.descriptor.name.slice(METRIC_PFX.length), series);
+    }
+  }
+  return points;
+}
+
+test('a gauge is observed again at every collection after its last update', () => {
+  const gauges = new LastValueGauges();
+  gauges.record('consumer.assignment_size', 2, { host: 'h' });
+  for (let i = 0; i < 5; i++) {
+    assert.deepEqual(gauges.snapshot('consumer.assignment_size'), [{ value: 2, tags: { host: 'h' } }]);
+  }
+});
+
+test('a gauge keeps the latest value of a tag set', () => {
+  const gauges = new LastValueGauges();
+  for (const value of [1, 2, 3]) gauges.record('g', value, { host: 'h' });
+  assert.deepEqual(gauges.snapshot('g'), [{ value: 3, tags: { host: 'h' } }]);
+  assert.equal(gauges.seriesCount('g'), 1);
+});
+
+test('each tag set of a gauge is a series of its own, whatever its keys’ order', () => {
+  const gauges = new LastValueGauges();
+  gauges.record('consumer.e2e_latency', 10, { partition: '0', host: 'h' });
+  gauges.record('consumer.e2e_latency', 20, { partition: '1', host: 'h' });
+  gauges.record('consumer.e2e_latency', 11, { host: 'h', partition: '0' });
+  assert.equal(gauges.seriesCount('consumer.e2e_latency'), 2);
+  assert.deepEqual(
+    gauges.snapshot('consumer.e2e_latency').sort((a, b) => a.tags.partition.localeCompare(b.tags.partition)),
+    [
+      { value: 11, tags: { host: 'h', partition: '0' } },
+      { value: 20, tags: { partition: '1', host: 'h' } },
+    ],
+  );
+});
+
+test('the gauges of two metrics are kept apart', () => {
+  const gauges = new LastValueGauges();
+  gauges.record('a', 1, {});
+  gauges.record('b', 2, {});
+  assert.deepEqual(gauges.snapshot('a'), [{ value: 1, tags: {} }]);
+  assert.deepEqual(gauges.snapshot('b'), [{ value: 2, tags: {} }]);
+  assert.deepEqual(gauges.snapshot('never-recorded'), []);
+  assert.equal(gauges.seriesCount('never-recorded'), 0);
+});
+
+test('a snapshot is a copy', () => {
+  const gauges = new LastValueGauges();
+  const tags = { k: 'v' };
+  gauges.record('g', 1, tags);
+  tags.k = 'changed';
+  const snapshot = gauges.snapshot('g');
+  snapshot[0].tags.k = 'changed';
+  snapshot.length = 0;
+  assert.deepEqual(gauges.snapshot('g'), [{ value: 1, tags: { k: 'v' } }]);
+});
+
+test('OTEL_METRICS_EXPORTER is read as a list of lowercase exporter names', () => {
+  for (const [value, expected] of /** @type {[string | undefined, string[]][]} */ ([
+    [undefined, []],
+    ['', []],
+    ['none', []],
+    ['NONE', []],
+    ['otlp', ['otlp']],
+    ['OTLP', ['otlp']],
+    ['otlp,console', ['otlp', 'console']],
+    [' otlp , console ', ['otlp', 'console']],
+    ['otlp,,', ['otlp']],
+  ])) {
+    assert.deepEqual(
+      withEnv({ OTEL_METRICS_EXPORTER: value }, () => OtelSink.requestedExporters()),
+      expected,
+      String(value),
+    );
+  }
+});
+
+test('without OTEL_METRICS_EXPORTER nothing is exported, and the log says so', () => {
+  for (const value of [undefined, 'none']) {
+    const { lines, logger } = capturingLogger();
+    assert.equal(
+      withEnv({ OTEL_METRICS_EXPORTER: value }, () => OtelSink.create({ host: 'h' }, logger)),
+      null,
+    );
+    assert.deepEqual(lines, ["INFO telemetry: OTEL_METRICS_EXPORTER is unset or 'none'; metrics go to the JSONL file only"]);
+  }
+});
+
+test('an SDK that cannot be loaded turns the export off with a warning, never silently', () => {
+  const { lines, logger } = capturingLogger();
+  const missing = (/** @type {string} */ id) => {
+    throw new Error(`Cannot find module '${id}'`);
+  };
+  assert.equal(
+    withEnv({ OTEL_METRICS_EXPORTER: 'otlp' }, () => OtelSink.create({ host: 'h' }, logger, missing)),
+    null,
+  );
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].startsWith('WARNING telemetry: DISABLED — OTEL_METRICS_EXPORTER=otlp was requested'), lines[0]);
+  assert.ok(lines[0].includes("Cannot find module '@opentelemetry/api'"), lines[0]);
+  assert.ok(lines[0].endsWith('(npm ci). Metrics go to the JSONL file only.'), lines[0]);
+});
+
+test('an exporter, protocol or interval the soak does not take turns the export off with a warning', () => {
+  for (const [vars, reason] of /** @type {[Record<string, string>, string][]} */ ([
+    [{ OTEL_METRICS_EXPORTER: 'prometheus' }, "unsupported OTEL_METRICS_EXPORTER 'prometheus' (supported: otlp, console, none)"],
+    [{ OTEL_METRICS_EXPORTER: 'otlp,none' }, "unsupported OTEL_METRICS_EXPORTER 'none' (supported: otlp, console, none)"],
+    [
+      { OTEL_METRICS_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_PROTOCOL: 'thrift' },
+      "unsupported OTLP protocol 'thrift' (supported: grpc, http/protobuf, http/json)",
+    ],
+    [
+      { OTEL_METRICS_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: 'thrift', OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc' },
+      "unsupported OTLP protocol 'thrift' (supported: grpc, http/protobuf, http/json)",
+    ],
+    [
+      { OTEL_METRICS_EXPORTER: 'console', OTEL_METRIC_EXPORT_INTERVAL: '10s' },
+      "OTEL_METRIC_EXPORT_INTERVAL must be a positive whole number of milliseconds, not '10s'",
+    ],
+    [
+      { OTEL_METRICS_EXPORTER: 'console', OTEL_METRIC_EXPORT_INTERVAL: '0' },
+      "OTEL_METRIC_EXPORT_INTERVAL must be a positive whole number of milliseconds, not '0'",
+    ],
+  ])) {
+    const { lines, logger } = capturingLogger();
+    assert.equal(
+      withEnv(vars, () => OtelSink.create({ host: 'h' }, logger)),
+      null,
+      JSON.stringify(vars),
+    );
+    const exporters = vars.OTEL_METRICS_EXPORTER;
+    assert.deepEqual(lines, [
+      `WARNING telemetry: DISABLED — could not build the ${exporters} exporter pipeline: ${reason}. Metrics go to the JSONL file only.`,
+    ]);
+  }
+});
+
+test('each OTLP protocol loads its exporter, the metrics-specific variable first, gRPC by default', async () => {
+  for (const [vars, expected] of /** @type {[Record<string, string>, string][]} */ ([
+    [{}, '@opentelemetry/exporter-metrics-otlp-grpc'],
+    [{ OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc' }, '@opentelemetry/exporter-metrics-otlp-grpc'],
+    [{ OTEL_EXPORTER_OTLP_PROTOCOL: 'HTTP/Protobuf' }, '@opentelemetry/exporter-metrics-otlp-proto'],
+    [{ OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json' }, '@opentelemetry/exporter-metrics-otlp-http'],
+    [
+      { OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc', OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: 'http/json' },
+      '@opentelemetry/exporter-metrics-otlp-http',
+    ],
+  ])) {
+    /** @type {string[]} */
+    const exporters = [];
+    const load = (/** @type {string} */ id) => {
+      if (!id.startsWith('@opentelemetry/exporter-')) return require(id);
+      exporters.push(id);
+      return { OTLPMetricExporter: NullExporter };
+    };
+    const { lines, logger } = capturingLogger();
+    const sink = withEnv({ OTEL_METRICS_EXPORTER: 'otlp', OTEL_METRIC_EXPORT_INTERVAL: '5000', ...vars }, () =>
+      OtelSink.create({ host: 'h' }, logger, load),
+    );
+    assert.ok(sink !== null, lines.join('\n'));
+    await sink.shutdown();
+    assert.deepEqual(exporters, [expected], JSON.stringify(vars));
+    assert.deepEqual(lines, [
+      'INFO telemetry: OTLP pipeline installed (exporters=otlp, interval=5000ms, endpoint=<sdk default>, scope=confluent.kafka.soak.rust)',
+    ]);
+  }
+});
+
+test('the startup line names the endpoint, the metrics-specific one first', async () => {
+  for (const [vars, endpoint] of /** @type {[Record<string, string>, string][]} */ ([
+    [{ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4317' }, 'http://127.0.0.1:4317'],
+    [{ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://a:4317', OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://b:4317' }, 'http://b:4317'],
+  ])) {
+    const { lines, logger } = capturingLogger();
+    const sink = withEnv({ OTEL_METRICS_EXPORTER: 'console', ...vars }, () => OtelSink.create({ host: 'h' }, logger));
+    assert.ok(sink !== null, lines.join('\n'));
+    await sink.shutdown();
+    assert.deepEqual(lines, [
+      `INFO telemetry: OTLP pipeline installed (exporters=console, interval=60000ms, endpoint=${endpoint}, scope=confluent.kafka.soak.rust)`,
+    ]);
+  }
+});
+
+test("the resource is the soak's service and a UUID per process, under what the environment sets", () => {
+  const first = withEnv({}, () => OtelSink.buildResource(resources)).attributes;
+  assert.equal(first['service.name'], 'kafka-client-soak-rust');
+  assert.match(String(first['service.instance.id']), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(first['telemetry.sdk.language'], 'nodejs');
+  assert.equal(withEnv({}, () => OtelSink.buildResource(resources)).attributes['service.instance.id'], first['service.instance.id']);
+  assert.equal(
+    withEnv({ OTEL_SERVICE_NAME: 'njc-rust-soak-tests' }, () => OtelSink.buildResource(resources)).attributes['service.name'],
+    'njc-rust-soak-tests',
+  );
+  const set = withEnv({ OTEL_RESOURCE_ATTRIBUTES: 'service.name=a,service.instance.id=b' }, () =>
+    OtelSink.buildResource(resources),
+  ).attributes;
+  assert.deepEqual([set['service.name'], set['service.instance.id']], ['a', 'b']);
+});
+
+test('the counters and gauges are exported under the prefix, the base tags over their own', async () => {
+  const { metrics, reader } = exportingMetrics();
+  assert.equal(metrics.otelEnabled, true);
+  metrics.incrCounter('producer.send', 2);
+  metrics.incrCounter('producer.send', 1, { host: 'mine' });
+  metrics.incrCounter('consumer.error', 1, { error: 'NetworkError' });
+  metrics.setGauge('consumer.assignment_size', 2);
+  const base = { host: 'h', testid: 't', variant: 'v' };
+  const first = await collect(reader);
+  assert.deepEqual(first.get('producer.send'), [{ attributes: base, value: 3 }]);
+  assert.deepEqual(first.get('consumer.error'), [{ attributes: { error: 'NetworkError', ...base }, value: 1 }]);
+  assert.deepEqual(first.get('consumer.assignment_size'), [{ attributes: base, value: 2 }]);
+  // Nothing changes: the counter is cumulative and the gauge keeps its value.
+  const second = await collect(reader);
+  assert.deepEqual(second.get('producer.send'), [{ attributes: base, value: 3 }]);
+  assert.deepEqual(second.get('consumer.assignment_size'), [{ attributes: base, value: 2 }]);
+  metrics.setGauge('consumer.assignment_size', 3);
+  assert.deepEqual((await collect(reader)).get('consumer.assignment_size'), [{ attributes: base, value: 3 }]);
+  await metrics.close();
+});
+
+test('the latency gauges are exported in seconds and kept in milliseconds', async () => {
+  // python's test_latency_gauges_record_ms_and_export_seconds.
+  const { metrics, reader } = exportingMetrics(path.join(tmpDir(), 'm.jsonl'));
+  // 17 ms, the order of magnitude a healthy soak reports.
+  metrics.setGauge('producer.latency', 17, { partition: '0' });
+  metrics.setGauge('consumer.e2e_latency', 17, { partition: '0' });
+  metrics.setGauge('consumer.recovery_ms', 17);
+  const exported = await collect(reader);
+  assert.equal(exported.get('producer.latency')?.[0].value, 0.017);
+  assert.equal(exported.get('consumer.e2e_latency')?.[0].value, 0.017);
+  assert.equal(exported.get('consumer.recovery_ms')?.[0].value, 17);
+  const gauges = /** @type {Record<string, Record<string, string>>} */ (metrics.rollover().gauges);
+  for (const key of ['producer.latency{partition=0}', 'consumer.e2e_latency{partition=0}', 'consumer.recovery_ms']) {
+    assert.equal(gauges[key].p99, '17', key);
+  }
+  await metrics.close();
+});
+
+test('close writes the file before it stops the export, and can be called twice', async () => {
+  const file = path.join(tmpDir(), 'm.jsonl');
+  const { metrics, reader } = exportingMetrics(file);
+  metrics.incrCounter('producer.send', 1);
+  const closing = metrics.close();
+  // Before the first await: the record is written and the file closed.
+  assert.equal(metrics.fd, null);
+  assert.match(fs.readFileSync(file, 'utf8'), /^\{[^\n]*"producer\.send"[^\n]*\}\n$/);
+  await closing;
+  await metrics.close();
+  await assert.rejects(reader.collect(), /MetricReader is shutdown/);
+});
+
+test('a failed shutdown of the export neither rejects nor throws, and runs once', async () => {
+  const { lines, logger } = capturingLogger();
+  const sink = new OtelSink(new MeterProvider({ readers: [new FailingReader()] }), { host: 'h' }, logger);
+  const shutdown = sink.shutdown();
+  assert.equal(sink.shutdown(), shutdown);
+  await shutdown;
+  assert.deepEqual(lines, ['DEBUG telemetry: shutdown: collector gone']);
 });
 
 // ---------------------------------------------------------------------------
@@ -708,3 +1094,186 @@ test('the script runs for --runtime-seconds against an unreachable broker and ac
   assert.equal(last.tags.testid, 's');
   assert.ok(last.counters['producer.drerr'].total >= 1, JSON.stringify(last.counters));
 });
+
+/**
+ * Runs the script for 2 s against an unreachable broker, exporting as `otel`
+ * sets the environment, without blocking the event loop the test's collector
+ * answers on.
+ *
+ * @param {Record<string, string>} otel the OTEL_* variables, over none
+ * @param {string[]} [extraArgs]
+ * @returns {Promise<{ status: number | null, stdout: string, stderr: string, elapsedMs: number }>}
+ */
+function runExporting(otel, extraArgs = []) {
+  const dir = tmpDir();
+  const conf = path.join(dir, 'c.config');
+  fs.writeFileSync(
+    conf,
+    'bootstrap.servers=localhost:1\nproducer.max.block.ms=200\nconsumer.group.id=g\nconsumer.group.protocol=consumer\n',
+  );
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!name.startsWith('OTEL_') && name !== 'SOAK_VARIANT') env[name] = value;
+  }
+  const args = [SCRIPT, '-i', 's', '-t', 'soak-t', '-r', '10', '-f', conf, '--metrics-file', path.join(dir, 'm.jsonl')];
+  args.push('--metrics-interval', '0.5', '--runtime-seconds', '2', '--variant', 'otel', ...extraArgs);
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { env: { ...env, ...otel }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 50_000 });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr, elapsedMs: Date.now() - started }));
+  });
+}
+
+/**
+ * An OTLP/JSON attribute list as an object of its string values.
+ *
+ * @param {{ key: string, value: { stringValue?: string } }[]} list
+ * @returns {Record<string, string | undefined>}
+ */
+function otlpAttributes(list) {
+  return Object.fromEntries(list.map(({ key, value }) => [key, value.stringValue]));
+}
+
+test('the script exports its counters and gauges over OTLP, the last values at shutdown', async () => {
+  /** @type {{ url: string | undefined, body: string }[]} */
+  const requests = [];
+  const collector = http.createServer((request, response) => {
+    let body = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk) => {
+      body += chunk;
+    });
+    request.on('end', () => {
+      requests.push({ url: request.url, body });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  await new Promise((resolve) => collector.listen(0, '127.0.0.1', () => resolve(undefined)));
+  try {
+    const { port } = /** @type {net.AddressInfo} */ (collector.address());
+    const result = await runExporting({
+      OTEL_METRICS_EXPORTER: 'otlp',
+      OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json',
+      OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${port}`,
+      // Longer than the run: the one export is the shutdown's.
+      OTEL_METRIC_EXPORT_INTERVAL: '60000',
+      VERIFIABLE_CLIENT_LOG_LEVEL: 'INFO',
+    });
+    assert.equal(result.status, EXIT_OK, result.stderr);
+    assert.match(result.stdout, / verdict=PASS$/m);
+    assert.ok(
+      result.stderr.includes(
+        `telemetry: OTLP pipeline installed (exporters=otlp, interval=60000ms, endpoint=http://127.0.0.1:${port}, scope=confluent.kafka.soak.rust)`,
+      ),
+      result.stderr,
+    );
+    assert.equal(requests.length, 1, JSON.stringify(requests.map((r) => r.url)));
+    assert.equal(requests[0].url, '/v1/metrics');
+    const [resourceMetrics] = JSON.parse(requests[0].body).resourceMetrics;
+    const resource = otlpAttributes(resourceMetrics.resource.attributes);
+    assert.equal(resource['service.name'], 'kafka-client-soak-rust');
+    assert.match(String(resource['service.instance.id']), /^[0-9a-f-]{36}$/);
+    const [scopeMetrics] = resourceMetrics.scopeMetrics;
+    assert.equal(scopeMetrics.scope.name, 'confluent.kafka.soak.rust');
+    /** @type {Map<string, { sum?: { isMonotonic: boolean, aggregationTemporality: number, dataPoints: { attributes: { key: string, value: { stringValue?: string } }[], asDouble?: number }[] }, gauge?: { dataPoints: { attributes: { key: string, value: { stringValue?: string } }[] }[] } }>} */
+    const byName = new Map(scopeMetrics.metrics.map((/** @type {{ name: string }} */ metric) => [metric.name, metric]));
+    const base = { host: `rust_javascript-${os.hostname()}-soak-t`, testid: 's', variant: 'otel' };
+    for (const [name, metric] of byName) {
+      assert.ok(name.startsWith(METRIC_PFX), name);
+      for (const point of (metric.sum ?? metric.gauge)?.dataPoints ?? []) {
+        assert.deepEqual({ ...otlpAttributes(point.attributes), ...base }, otlpAttributes(point.attributes), name);
+      }
+    }
+    const send = byName.get(`${METRIC_PFX}producer.send`)?.sum;
+    assert.ok(send, [...byName.keys()].join(', '));
+    // Monotonic and cumulative (AGGREGATION_TEMPORALITY_CUMULATIVE), as Prometheus takes a counter.
+    assert.deepEqual([send.isMonotonic, send.aggregationTemporality], [true, 2]);
+    assert.ok((byName.get(`${METRIC_PFX}producer.drerr`)?.sum?.dataPoints[0].asDouble ?? 0) >= 1);
+    for (const gauge of ['memory.rss', 'memory.rss.delta', 'memory.rss.max', 'cpu.user', 'cpu.system', 'producer.outq']) {
+      assert.ok(byName.get(`${METRIC_PFX}${gauge}`)?.gauge, gauge);
+    }
+  } finally {
+    collector.close();
+  }
+}, 60_000);
+
+test('the script exports over gRPC when no protocol is named', async () => {
+  /** @type {Buffer[]} */
+  const requests = [];
+  const collector = new grpc.Server();
+  /** @type {grpc.handleUnaryCall<Buffer, Buffer>} */
+  const exportMetrics = (call, callback) => {
+    requests.push(call.request);
+    // An empty ExportMetricsServiceResponse: no fields, no bytes.
+    callback(null, Buffer.alloc(0));
+  };
+  collector.addService(
+    {
+      export: {
+        path: '/opentelemetry.proto.collector.metrics.v1.MetricsService/Export',
+        requestStream: false,
+        responseStream: false,
+        requestSerialize: (/** @type {Buffer} */ value) => value,
+        requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        responseSerialize: (/** @type {Buffer} */ value) => value,
+        responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+      },
+    },
+    { export: exportMetrics },
+  );
+  const port = await new Promise((resolve, reject) => {
+    collector.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (error, bound) => (error ? reject(error) : resolve(bound)));
+  });
+  try {
+    const result = await runExporting({
+      OTEL_METRICS_EXPORTER: 'otlp',
+      OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${port}`,
+      OTEL_METRIC_EXPORT_INTERVAL: '60000',
+      OTEL_SERVICE_NAME: 'njc-rust-soak-tests',
+    });
+    assert.equal(result.status, EXIT_OK, result.stderr);
+    assert.equal(requests.length, 1);
+    // The request's protobuf holds its strings as they are.
+    const bytes = requests[0].toString('latin1');
+    for (const text of ['njc-rust-soak-tests', 'confluent.kafka.soak.rust', `${METRIC_PFX}producer.send`, `${METRIC_PFX}memory.rss`]) {
+      assert.ok(bytes.includes(text), text);
+    }
+  } finally {
+    collector.forceShutdown();
+  }
+}, 60_000);
+
+test('a collector that never answers costs the shutdown its cap, and the run keeps its exit code', async () => {
+  // Accepts the connection and says nothing, so every export runs to its
+  // timeout. The watchdog fires while the shutdown's export still holds the
+  // process: past the 5 s cap, before the exporter's own 10 s timeout.
+  const silent = net.createServer(() => {});
+  /** @type {Set<net.Socket>} */
+  const sockets = new Set();
+  silent.on('connection', (socket) => sockets.add(socket));
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', () => resolve(undefined)));
+  try {
+    const { port } = /** @type {net.AddressInfo} */ (silent.address());
+    const result = await runExporting(
+      { OTEL_METRICS_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${port}`, OTEL_METRIC_EXPORT_INTERVAL: '60000' },
+      ['--shutdown-timeout', '8'],
+    );
+    assert.equal(result.status, EXIT_OK, result.stderr);
+    assert.match(result.stdout, / verdict=PASS$/m);
+    assert.ok(result.elapsedMs < 20_000, `${result.elapsedMs} ms`);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    silent.close();
+  }
+}, 60_000);
