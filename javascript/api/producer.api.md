@@ -123,13 +123,16 @@ export class MockProducer<K, V> implements Producer<K, V> {
     // (undocumented)
     close(timeout: Duration): Promise<void>;
     closed(): boolean;
+    commitCount(): bigint;
     // (undocumented)
     commitTransaction(): Promise<void>;
     completeNext(): boolean;
+    consumerGroupOffsetsHistory(): Array<Map<string, TopicPartitionMap<OffsetAndMetadata>>>;
     errorNext(options: {
         e: Error | null;
     }): boolean;
     errorNext(e: Error | null): boolean;
+    fenceProducer(): void;
     // (undocumented)
     flush(): Promise<void>;
     flushed(): boolean;
@@ -161,14 +164,31 @@ export class MockProducer<K, V> implements Producer<K, V> {
         offsets: TopicPartitionMap<OffsetAndMetadata>;
         groupMetadata: ConsumerGroupMetadata;
     }): Promise<void>;
+    sentOffsets(): boolean;
+    setAbortTransactionException(options: {
+        abortTransactionException: Error | null;
+    }): void;
+    setAbortTransactionException(abortTransactionException: Error | null): void;
+    setBeginTransactionException(options: {
+        beginTransactionException: Error | null;
+    }): void;
+    setBeginTransactionException(beginTransactionException: Error | null): void;
     setCloseException(options: {
         closeException: Error | null;
     }): void;
     setCloseException(closeException: Error | null): void;
+    setCommitTransactionException(options: {
+        commitTransactionException: Error | null;
+    }): void;
+    setCommitTransactionException(commitTransactionException: Error | null): void;
     setFlushException(options: {
         flushException: Error | null;
     }): void;
     setFlushException(flushException: Error | null): void;
+    setInitTransactionException(options: {
+        initTransactionException: Error | null;
+    }): void;
+    setInitTransactionException(initTransactionException: Error | null): void;
     setMockMetrics(options: {
         name: MetricName;
         metric: Metric;
@@ -181,6 +201,16 @@ export class MockProducer<K, V> implements Producer<K, V> {
         sendException: Error | null;
     }): void;
     setSendException(sendException: Error | null): void;
+    setSendOffsetsToTransactionException(options: {
+        sendOffsetsToTransactionException: Error | null;
+    }): void;
+    setSendOffsetsToTransactionException(sendOffsetsToTransactionException: Error | null): void;
+    transactionAborted(): boolean;
+    transactionCommitted(): boolean;
+    transactionInFlight(): boolean;
+    transactionInitialized(): boolean;
+    uncommittedOffsets(): Map<string, TopicPartitionMap<OffsetAndMetadata>>;
+    uncommittedRecords(): Array<ProducerRecord<K, V>>;
 }
 
 // @public

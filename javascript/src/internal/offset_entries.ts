@@ -16,7 +16,8 @@
 // commitSync({ offsets }) and commitAsync({ offsets, callback }) and the
 // producer's sendOffsetsToTransaction({ offsets, groupMetadata }), so that
 // each answers a null key or value alike; and the offsets as the addon reads
-// them, shared by the consumer's commit callbacks and committed().
+// them, shared by the consumer's commit callbacks and committed() and the
+// mock producer's offsets.
 
 import { topicPartitionOffsetMap } from './payload';
 import { TopicPartition } from '../common/topic_partition';
@@ -78,4 +79,15 @@ export function offsetMapOf(entries: NativeOffsetEntry[]): TopicPartitionMap<Off
     if (offset !== null) map.set(new TopicPartition({ topic, partition }), offsetAndMetadataOf(offset, leaderEpoch, metadata));
   }
   return map;
+}
+
+/**
+ * The offsets of consumer groups the addon read, `[groupId, entries]` pairs,
+ * as a new `Map` of group id to a `TopicPartitionMap`.
+ *
+ * @param groups - the addon's pairs
+ * @returns the map
+ */
+export function groupOffsetsOf(groups: Array<[string, NativeOffsetEntry[]]>): Map<string, TopicPartitionMap<OffsetAndMetadata>> {
+  return new Map(groups.map(([groupId, entries]) => [groupId, offsetMapOf(entries)]));
 }
