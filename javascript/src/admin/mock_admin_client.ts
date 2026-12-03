@@ -34,6 +34,7 @@ import { isPlainObject, JavaForms, kind } from '../internal/args';
 import * as calls from '../internal/admin_calls';
 import { finalStatics } from '../internal/static_finals';
 import type { AdminHandle } from '../internal/admin_result';
+import { outsideMarks } from '../internal/callback_mark';
 import { checkInt, checkLong, checkShort } from '../internal/java_number';
 import { applyOptionKeys, checkBoolean, Setter } from '../internal/options';
 import { Node } from '../common/node';
@@ -293,14 +294,14 @@ export class MockAdminClient implements Admin {
       adopting = null;
       return;
     }
+    // Outside every mark: its drains run in the context it is built in.
     if (CONSTRUCTOR_FORMS.match(options, arguments.length) === 0) {
-      this.#handle = native.mockAdminCreate();
+      this.#handle = outsideMarks(() => native.mockAdminCreate());
       return;
     }
-    this.#handle = native.mockAdminCreate(
-      nodesFields(CONSTRUCTOR_FORMS.value(options, 'brokers'), 'brokers'),
-      nodeFieldsOrNull(CONSTRUCTOR_FORMS.value(options, 'controller'), 'controller'),
-    );
+    const brokers = nodesFields(CONSTRUCTOR_FORMS.value(options, 'brokers'), 'brokers');
+    const controller = nodeFieldsOrNull(CONSTRUCTOR_FORMS.value(options, 'controller'), 'controller');
+    this.#handle = outsideMarks(() => native.mockAdminCreate(brokers, controller));
   }
 
   /**
@@ -1909,7 +1910,8 @@ export namespace MockAdminClient {
     build(): MockAdminClient;
     build(args?: unknown): MockAdminClient {
       BUILD_FORMS.match(args, arguments.length);
-      return MockAdminClient.internalCreate(native.mockAdminBuilderBuild(this.#native));
+      // Outside every mark: the mock's drains run in the context it is built in.
+      return MockAdminClient.internalCreate(outsideMarks(() => native.mockAdminBuilderBuild(this.#native)));
     }
   }
 }

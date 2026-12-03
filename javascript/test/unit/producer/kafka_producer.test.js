@@ -846,14 +846,33 @@ test("marks stack: in B's callback, run from B's send() pump inside A's callback
 // built at the top level. Each case runs a callback from its client's drain:
 // a KafkaProducer's delivery callback, a MockProducer's callback of a send its
 // flush() completes (on the core's task, as Java's MockProducer#flush loops on
-// completeNext()), and a MockConsumer's commit callback, so each fails without
+// completeNext()), a MockConsumer's commit callback, and the whenComplete
+// action of an admin call's future, which a KafkaAdminClient completes when
+// the core times the call out, and a MockAdminClient, built by either
+// constructor or by its Builder, a turn after the call; so each fails without
 // outsideMarks. KafkaConsumer, built the same way through outsideMarks, runs
 // its callbacks only with a broker.
 test("a client built inside A's pending callback runs its callbacks outside A's mark", async () => {
-  const { TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
+  const { Admin, ListTopicsOptions, MockAdminClient } = require('@confluentinc/kafka-javascript/admin');
+  const { Node, TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
   const { MockConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
   const { MockProducer } = require('@confluentinc/kafka-javascript/producer');
   const tp = new TopicPartition({ topic: 'unit-built-inside', partition: 0 });
+  /**
+   * Runs `callback` as the whenComplete action of `future`, from where the
+   * future completes, and settles once it has run.
+   *
+   * @param {KafkaFuture<unknown>} future
+   * @param {() => void} callback
+   * @returns {Promise<void>}
+   */
+  const asAction = (future, callback) =>
+    new Promise((resolve) => {
+      future.whenComplete(() => {
+        callback();
+        resolve();
+      });
+    });
   /** @type {Record<string, { make: () => { close(): Promise<void> }, deliver: (client: any, callback: () => void) => Promise<unknown> }>} */
   const clients = {
     KafkaProducer: {
@@ -875,6 +894,25 @@ test("a client built inside A's pending callback runs its callbacks outside A's 
         await c.assign([tp]);
         await c.commitAsync({ offsets: new TopicPartitionMap([[tp, new OffsetAndMetadata(1)]]), callback });
       },
+    },
+    KafkaAdminClient: {
+      make: () => Admin.create({ 'bootstrap.servers': UNREACHABLE['bootstrap.servers'] }),
+      deliver: (c, callback) => asAction(c.listTopics(new ListTopicsOptions({ timeoutMs: 300 })).names(), callback),
+    },
+    MockAdminClient: {
+      make: () => new MockAdminClient(),
+      deliver: (c, callback) => asAction(c.listTopics().names(), callback),
+    },
+    'MockAdminClient({ brokers, controller })': {
+      make: () => {
+        const broker = new Node({ id: 0, host: 'localhost', port: 9092 });
+        return new MockAdminClient({ brokers: [broker], controller: broker });
+      },
+      deliver: (c, callback) => asAction(c.listTopics().names(), callback),
+    },
+    'MockAdminClient.Builder': {
+      make: () => new MockAdminClient.Builder().build(),
+      deliver: (c, callback) => asAction(c.listTopics().names(), callback),
     },
   };
   for (const [name, { make, deliver }] of Object.entries(clients)) {
