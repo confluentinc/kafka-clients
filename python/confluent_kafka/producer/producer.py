@@ -53,7 +53,8 @@ the transaction although the call raised: a retried ``begin_transaction``
 raises Java's ``IllegalStateError`` for a transaction already in progress.
 ``send()`` there calls the C API's blocking send instead, which hands its
 record over on that thread, as Java's ``send()`` does on the I/O thread. So
-does a ``send()`` from another producer's completion thread: two producers
+does a ``send()`` from another producer's completion thread (or from an
+asyncio producer's completions, on its event loop): two producers
 whose callbacks send to each other would otherwise each wait for the
 completion thread the other's callback blocks, where Java's sends time out
 after ``max.block.ms``.
