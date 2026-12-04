@@ -14,15 +14,18 @@
 
 'use strict';
 
-// The soak. The SoakRecord, configuration-routing, high-water-mark,
-// error-classification, poll-bound, metric and OpenTelemetry tests translate
-// python/soak/test/test_soakclient.py's for the parts this soak has (it has
-// no admin client, and its one thread needs no thread-safety test of the
-// gauge store); the delivery accounting runs over the MockProducer stand-in
-// and the consumer's over the MockConsumer one; the export runs through the
-// SDK to a reader the tests collect from; and the script runs end to end
-// against an unreachable broker, exporting to collectors in the test. Needs
-// the compiled library (dist/).
+// The soak. The SoakRecord, configuration-routing, topic-creation,
+// high-water-mark, error-classification, poll-bound, metric and
+// OpenTelemetry tests translate python/soak/test/test_soakclient.py's for the
+// parts this soak has (it has no --recreate-topic, and its one thread needs
+// no thread-safety test of the gauge store); the delivery accounting runs
+// over the MockProducer stand-in, the consumer's over the MockConsumer one,
+// and the topic creation over the client's MockAdminClient and, for the
+// failures that one does not give, a stand-in like Python's; the export runs
+// through the SDK to a reader the tests collect from; and the script runs end
+// to end against an unreachable broker, its topic created on a
+// MockAdminClient (_preload_mock_admin.js), exporting to collectors in the
+// test. Needs the compiled library (dist/).
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -36,10 +39,13 @@ const grpc = require('@grpc/grpc-js');
 const resources = require('@opentelemetry/resources');
 const { MeterProvider, MetricReader } = require('@opentelemetry/sdk-metrics');
 
+const { ExecutionError } = require('@confluentinc/kafka-javascript');
+const { MockAdminClient, NewTopic } = require('@confluentinc/kafka-javascript/admin');
 const { KafkaError, TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
 const {
   NetworkError,
   NotCoordinatorError,
+  SaslAuthenticationError,
   TimeoutError,
   TopicAuthorizationError,
   UnknownServerError,
@@ -53,12 +59,16 @@ const {
   EXIT_FATAL,
   EXIT_MESSAGE_LOSS,
   EXIT_OK,
+  EXIT_TRANSIENT_STARTUP,
   EXIT_WEDGED,
+  FatalStartupError,
   HighWaterMarks,
   METRIC_PFX,
   NON_RETRIABLE_POLL_FAILURE_LIMIT,
   SoakClient,
   SoakRecord,
+  TransientStartupError,
+  adminConfig,
   consumerConfig,
   exitCode,
   parseArgs,
@@ -68,6 +78,9 @@ const { MockConsumer } = require('./_mock_consumer');
 const { MockProducer } = require('./_mock_producer');
 
 const SCRIPT = path.join(__dirname, '..', 'soak', 'soakclient.js');
+// Preloaded by the script tests that run to the end: the topic is created on
+// a MockAdminClient, as no broker answers.
+const PRELOAD_MOCK_ADMIN = path.join(__dirname, '_preload_mock_admin.js');
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'js-soak-'));
@@ -196,6 +209,19 @@ test('shared connection keys stay with the consumer too', () => {
   assert.deepEqual(consumerConfig(shared), [shared, []]);
 });
 
+test("the admin configuration strips its prefix, drops the other clients' and keeps every unprefixed key", () => {
+  // python's aconf: filter_config(conf, ["consumer.", "producer."], "admin.").
+  const conf = adminConfig({
+    'bootstrap.servers': 'x',
+    'admin.request.timeout.ms': '500',
+    'producer.linger.ms': '5',
+    'consumer.group.id': 'g',
+    acks: 'all',
+    'group.id': 'h',
+  });
+  assert.deepEqual(conf, { 'bootstrap.servers': 'x', 'request.timeout.ms': '500', acks: 'all', 'group.id': 'h' });
+});
+
 test("the command line takes the Python soak's flags and defaults", () => {
   // The tool's argument parser carries no types: its result is read as a record.
   const args = /** @type {Record<string, unknown>} */ (parseArgs(['-i', 'soak1', '-t', 'topic']));
@@ -204,9 +230,18 @@ test("the command line takes the Python soak's flags and defaults", () => {
     ['soak1', 'topic', 80, 50, 10, 0, 60],
   );
   assert.deepEqual([args.commitInterval, args.pollTimeout, args.stallThreshold, args.maxPollFailures], [5, 1, 5, 20]);
+  // -1: the broker's default replication factor.
+  assert.deepEqual([args.partitions, args.replicationFactor], [2, -1]);
   assert.equal(args.metricsFile, `soak-metrics-${args.variant}-soak1.jsonl`);
+  const sized = /** @type {Record<string, unknown>} */ (
+    parseArgs(['-i', 's', '-t', 't', '--partitions', '6', '--replication-factor', '3'])
+  );
+  assert.deepEqual([sized.partitions, sized.replicationFactor], [6, 3]);
   assert.throws(() => parseArgs(['-i', 's', '-t', 't', '-r', '0']), { message: '-r must be greater than zero' });
   assert.throws(() => parseArgs(['-i', 's', '-t', 't', '-r', 'x']), { message: "argument -r: invalid float value: 'x'" });
+  assert.throws(() => parseArgs(['-i', 's', '-t', 't', '--partitions', 'x']), {
+    message: "argument --partitions: invalid int value: 'x'",
+  });
   assert.throws(() => parseArgs(['-t', 't']), { message: 'the following arguments are required: -i' });
 });
 
@@ -675,16 +710,19 @@ test('a failed shutdown of the export neither rejects nor throws, and runs once'
 // ---------------------------------------------------------------------------
 
 /**
- * A SoakClient over `mock` and `consumer`.
+ * A SoakClient over `mock`, `consumer` and the admin `createAdmin` builds.
  *
  * @param {MockProducer} mock
  * @param {Record<string, unknown>} [overrides] arguments over the defaults
  * @param {MockConsumer} [consumer]
+ * @param {(configs: Record<string, string>) => unknown} [createAdmin] a MockAdminClient's by default
  */
-function soakOver(mock, overrides = {}, consumer = new MockConsumer()) {
+function soakOver(mock, overrides = {}, consumer = new MockConsumer(), createAdmin = () => MockAdminClient.create().numBrokers(1).build()) {
   const args = {
     testid: 't',
     topic: 'soak-t',
+    partitions: 2,
+    replicationFactor: -1,
     rate: 1000,
     variant: 'test',
     payloadSize: 50,
@@ -701,7 +739,11 @@ function soakOver(mock, overrides = {}, consumer = new MockConsumer()) {
   return new SoakClient(
     args,
     { 'bootstrap.servers': 'x' },
-    { createProducer: () => producer, createConsumer: () => /** @type {any} */ (consumer) },
+    {
+      createProducer: () => producer,
+      createConsumer: () => /** @type {any} */ (consumer),
+      createAdmin: (configs) => /** @type {any} */ (createAdmin(configs)),
+    },
   );
 }
 
@@ -980,9 +1022,11 @@ test('the non-retriable tier never exceeds the configured bound', () => {
   assert.equal(soak.pollFailureIsTerminal(new UnknownServerError('auth'), 2), true);
 });
 
-test('the exit codes are distinct', () => {
-  assert.equal(new Set([EXIT_OK, EXIT_MESSAGE_LOSS, EXIT_FATAL, EXIT_WEDGED]).size, 4);
+test("the exit codes are distinct, and the Python soak's", () => {
+  assert.equal(new Set([EXIT_OK, EXIT_MESSAGE_LOSS, EXIT_FATAL, EXIT_TRANSIENT_STARTUP, EXIT_WEDGED]).size, 5);
   assert.equal(EXIT_MESSAGE_LOSS, EXIT_DELIVERY_FAILURE);
+  // run.sh's restart policy: 2 stops, 3 and 4 restart.
+  assert.deepEqual([EXIT_FATAL, EXIT_TRANSIENT_STARTUP, EXIT_WEDGED], [2, 3, 4]);
 });
 
 test('a commit a wakeup ends is retried once', async () => {
@@ -1024,6 +1068,128 @@ test('the consumer loop consumes, commits at the end and closes the consumer', a
 });
 
 // ---------------------------------------------------------------------------
+// Topic creation
+// ---------------------------------------------------------------------------
+
+/**
+ * Stands in for the client's admin, as python's _FakeAdmin does, for the
+ * failures a MockAdminClient does not give: `topicError` fails the topic's
+ * future, in an ExecutionError as the client's do, and `callError` the call
+ * itself.
+ */
+class FakeAdmin {
+  /** @param {{ topicError?: Error, callError?: Error }} [failures] */
+  constructor({ topicError, callError } = {}) {
+    this.topicError = topicError;
+    this.callError = callError;
+    /** @type {[string, number, number][]} each topic created: its name, partitions and replication factor */
+    this.created = [];
+    this.closed = false;
+  }
+
+  /** @param {NewTopic[]} newTopics */
+  createTopics(newTopics) {
+    if (this.callError !== undefined) throw this.callError;
+    for (const topic of newTopics) this.created.push([topic.name(), topic.numPartitions(), topic.replicationFactor()]);
+    const cause = this.topicError;
+    const get = async () => {
+      if (cause !== undefined) throw new ExecutionError({ message: cause.message, cause });
+    };
+    return { values: () => new Map(newTopics.map((topic) => [topic.name(), { get }])) };
+  }
+
+  async close() {
+    this.closed = true;
+  }
+}
+
+test('the topic is created with --partitions and --replication-factor, and the admin closed', async () => {
+  const admin = new FakeAdmin();
+  /** @type {Record<string, string>[]} */
+  const configs = [];
+  const soak = soakOver(new MockProducer(), { partitions: 3, replicationFactor: 1 }, new MockConsumer(), (conf) => {
+    configs.push(conf);
+    return admin;
+  });
+  const { lines, logger } = capturingLogger();
+  soak.logger = /** @type {any} */ (logger);
+  await soak.createTopic();
+  assert.deepEqual(admin.created, [['soak-t', 3, 1]]);
+  assert.equal(admin.closed, true);
+  // The admin's configuration: every unprefixed key, and the test id as its client.id.
+  assert.deepEqual(configs, [{ 'bootstrap.servers': 'x', 'group.id': configs[0]['group.id'], 'client.id': 't' }]);
+  assert.deepEqual(lines, ['INFO Created topic soak-t (partitions=3, rf=1)']);
+});
+
+test('the topic is created on the client, and a second run finds it there', async () => {
+  const admin = MockAdminClient.create().numBrokers(1).build();
+  await admin
+    .createTopics([new NewTopic({ name: 'soak-t', numPartitions: 2, replicationFactor: 1 })])
+    .all()
+    .get();
+  const soak = soakOver(new MockProducer(), {}, new MockConsumer(), () => admin);
+  const { lines, logger } = capturingLogger();
+  soak.logger = /** @type {any} */ (logger);
+  await soak.createTopic();
+  assert.deepEqual(lines, ['INFO Topic soak-t already exists: good']);
+});
+
+test('an authentication or authorization failure is fatal, and the admin closed', async () => {
+  for (const [failures, error] of /** @type {[{ topicError?: Error, callError?: Error }, Error][]} */ ([
+    [{ topicError: new TopicAuthorizationError('not authorized') }, new TopicAuthorizationError('not authorized')],
+    // python's call_error: the call itself fails.
+    [{ callError: new SaslAuthenticationError('bad creds') }, new SaslAuthenticationError('bad creds')],
+  ])) {
+    const admin = new FakeAdmin(failures);
+    const soak = soakOver(new MockProducer(), {}, new MockConsumer(), () => admin);
+    await assert.rejects(soak.createTopic(), (/** @type {unknown} */ thrown) => {
+      assert.ok(thrown instanceof FatalStartupError);
+      assert.equal(
+        thrown.message,
+        `authentication/authorization failed creating topic 'soak-t': ${error.message}. ` +
+          "Check sasl.jaas.config (username/password) and the API key's ACLs. Restarting will not fix this.",
+      );
+      assert.ok(thrown.cause instanceof error.constructor);
+      return true;
+    });
+    assert.equal(admin.closed, true);
+  }
+});
+
+test('any other failure is transient', async () => {
+  const moved = new FakeAdmin({ topicError: new NotCoordinatorError('moved') });
+  const timedOut = MockAdminClient.create().numBrokers(1).build();
+  timedOut.timeoutNextRequest(1);
+  for (const [admin, overrides, cause] of /** @type {[unknown, Record<string, unknown>, string][]} */ ([
+    [moved, {}, 'NotCoordinatorError'],
+    [timedOut, {}, 'TimeoutError'],
+    // More replicas than brokers: python's create_topic retries this too.
+    [MockAdminClient.create().numBrokers(1).build(), { replicationFactor: 3 }, 'InvalidReplicationFactorError'],
+  ])) {
+    const soak = soakOver(new MockProducer(), overrides, new MockConsumer(), () => admin);
+    await assert.rejects(soak.createTopic(), (/** @type {unknown} */ thrown) => {
+      assert.ok(thrown instanceof TransientStartupError);
+      assert.match(
+        thrown.message,
+        /^could not create or verify topic 'soak-t': .+\. If the cluster is reachable this may clear on retry\.$/,
+      );
+      assert.equal(/** @type {Error} */ (thrown.cause).name, cause);
+      return true;
+    });
+  }
+  assert.equal(moved.closed, true);
+});
+
+test('the clients of a run that never started close without waiting', async () => {
+  const producer = new MockProducer();
+  const consumer = new MockConsumer();
+  const soak = soakOver(producer, {}, consumer);
+  await soak.closeClients();
+  assert.equal(producer.isClosed, true);
+  assert.equal(consumer.closed(), true);
+});
+
+// ---------------------------------------------------------------------------
 // The script
 // ---------------------------------------------------------------------------
 
@@ -1045,6 +1211,43 @@ test('the script with a configuration the client rejects exits EXIT_FATAL', () =
   assert.ok(result.stderr.startsWith('soakclient: fatal startup error: ConfigError: '), result.stderr);
 });
 
+test('the script with a configuration the admin client rejects exits EXIT_FATAL', () => {
+  // The producer and the consumer take the configuration; the admin, built
+  // next, refuses its own key.
+  const dir = tmpDir();
+  const conf = path.join(dir, 'c.config');
+  fs.writeFileSync(conf, 'bootstrap.servers=localhost:1\nadmin.request.timeout.ms=abc\n');
+  const result = spawnSync(process.execPath, [SCRIPT, '-i', 's', '-t', 't', '-f', conf, '--metrics-file', path.join(dir, 'm.jsonl')], {
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(result.status, EXIT_FATAL, result.stderr);
+  assert.match(
+    result.stderr,
+    /^soakclient: fatal startup error: ConfigError: Invalid value abc for configuration request\.timeout\.ms: Not a number of type INT$/m,
+  );
+});
+
+test('the script that cannot create its topic exits EXIT_TRANSIENT_STARTUP', () => {
+  // The real admin client, against no broker: createTopics times out, which
+  // a restart may fix.
+  const dir = tmpDir();
+  const conf = path.join(dir, 'c.config');
+  fs.writeFileSync(conf, 'bootstrap.servers=localhost:1\nadmin.default.api.timeout.ms=1000\nadmin.request.timeout.ms=500\n');
+  const started = Date.now();
+  const result = spawnSync(process.execPath, [SCRIPT, '-i', 's', '-t', 'soak-t', '-f', conf, '--metrics-file', path.join(dir, 'm.jsonl')], {
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  assert.equal(result.status, EXIT_TRANSIENT_STARTUP, result.stderr);
+  assert.match(
+    result.stderr,
+    /^soakclient: transient startup error: could not create or verify topic 'soak-t': .+\. If the cluster is reachable this may clear on retry\.$/m,
+  );
+  // The clients closed without waiting: nothing held the process.
+  assert.ok(Date.now() - started < 15_000, `${Date.now() - started} ms`);
+});
+
 test('the script runs for --runtime-seconds against an unreachable broker and accounts for every record', () => {
   // No broker: every send fails after max.block.ms, in its callback, so the
   // run passes (each record reported once) with nothing delivered.
@@ -1058,6 +1261,8 @@ test('the script runs for --runtime-seconds against an unreachable broker and ac
   const result = spawnSync(
     process.execPath,
     [
+      '--require',
+      PRELOAD_MOCK_ADMIN,
       SCRIPT,
       '-i',
       's',
@@ -1096,9 +1301,9 @@ test('the script runs for --runtime-seconds against an unreachable broker and ac
 });
 
 /**
- * Runs the script for 2 s against an unreachable broker, exporting as `otel`
- * sets the environment, without blocking the event loop the test's collector
- * answers on.
+ * Runs the script for 2 s against an unreachable broker, its topic created on
+ * a MockAdminClient, exporting as `otel` sets the environment, without
+ * blocking the event loop the test's collector answers on.
  *
  * @param {Record<string, string>} otel the OTEL_* variables, over none
  * @param {string[]} [extraArgs]
@@ -1116,7 +1321,21 @@ function runExporting(otel, extraArgs = []) {
   for (const [name, value] of Object.entries(process.env)) {
     if (!name.startsWith('OTEL_') && name !== 'SOAK_VARIANT') env[name] = value;
   }
-  const args = [SCRIPT, '-i', 's', '-t', 'soak-t', '-r', '10', '-f', conf, '--metrics-file', path.join(dir, 'm.jsonl')];
+  const args = [
+    '--require',
+    PRELOAD_MOCK_ADMIN,
+    SCRIPT,
+    '-i',
+    's',
+    '-t',
+    'soak-t',
+    '-r',
+    '10',
+    '-f',
+    conf,
+    '--metrics-file',
+    path.join(dir, 'm.jsonl'),
+  ];
   args.push('--metrics-interval', '0.5', '--runtime-seconds', '2', '--variant', 'otel', ...extraArgs);
   const started = Date.now();
   return new Promise((resolve, reject) => {
@@ -1172,6 +1391,7 @@ test('the script exports its counters and gauges over OTLP, the last values at s
     });
     assert.equal(result.status, EXIT_OK, result.stderr);
     assert.match(result.stdout, / verdict=PASS$/m);
+    assert.ok(result.stderr.includes('Created topic soak-t (partitions=2, rf=-1)'), result.stderr);
     assert.ok(
       result.stderr.includes(
         `telemetry: OTLP pipeline installed (exporters=otlp, interval=60000ms, endpoint=http://127.0.0.1:${port}, scope=confluent.kafka.soak.rust)`,

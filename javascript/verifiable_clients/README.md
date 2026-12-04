@@ -150,11 +150,26 @@ flags, configuration file and JSONL metrics schema (prefix
         --variant 848-normal --payload-size 50
 
 Its producer and its consumer run side by side on the same topic. The
-configuration file routes a `producer.` or `consumer.` key to that client,
-prefix stripped, and an unprefixed key that only one client takes to that
-client alone, as the Python soak routes them; the consumer's
-`group.protocol` is `consumer` unless the file names one (the Python soak
-takes it from its configuration file alone). As the Python soak's, the
+configuration file routes a `producer.`, `consumer.` or `admin.` key to that
+client, prefix stripped, and an unprefixed key that only the producer or the
+consumer takes to that client alone, as the Python soak routes them (the
+admin client takes every unprefixed key); the consumer's `group.protocol` is
+`consumer` unless the file names one (the Python soak takes it from its
+configuration file alone).
+
+Before the run, once the producer and the consumer are built (so a key they
+reject leaves no topic behind), it creates its topic through the admin
+client unless the topic exists, as the Python soak does, with
+`--partitions` (2 by default) and `--replication-factor` (-1 by default, the
+broker's). A topic that exists is good, and a restart never deletes it. An
+authentication or authorization failure exits 2, since a restart cannot fix
+it; any other failure (an unreachable broker, a timeout) exits 3, which the
+supervisor retries:
+
+    soakclient: fatal startup error: authentication/authorization failed creating topic 'my-soak-topic': ...
+    soakclient: transient startup error: could not create or verify topic 'my-soak-topic': ... If the cluster is reachable this may clear on retry.
+
+As the Python soak's, the
 consumer judges loss: each record's offset against its partition's high-water
 mark counts duplicates (reported) and missed records (a failure), and each
 record's `SoakRecord` payload gives its end-to-end latency
@@ -169,9 +184,10 @@ run), and `close()` succeeds. A partition's delivered offsets that go
 backwards are counted (`producer.offset_regression`) but do not fail it, since
 a retry without idempotence may reorder batches. Its exit codes are the
 Python soak's (0 PASS, 1 a missed record or a delivery-report failure, 2 a
-configuration the client rejects, 4 a consumer that gave up or a shutdown that
-wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s restart policy
-applies to it.
+configuration a client rejects or an authentication or authorization failure,
+3 a topic that could not be created or verified, 4 a consumer that gave up or
+a shutdown that wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s
+restart policy applies to it.
 
 The JSONL file is written always. As the Python soak's, the counters and
 gauges are also exported over OTLP when `OTEL_METRICS_EXPORTER` asks for it
@@ -206,9 +222,12 @@ still holds the exit until the exporter's own timeout
 (`OTEL_EXPORTER_OTLP_TIMEOUT`, 10 s by default), and the run keeps its exit
 code if `--shutdown-timeout` expires meanwhile.
 
-Not ported from the Python soak: topic creation (the soak was written before
-the binding had an admin client, and creating its topic through `Admin` is not
-ported yet), and the EC2, bootstrap, build and supervisor scripts.
+Not ported from the Python soak: `--recreate-topic` (which deletes the topic
+first), the SASL configuration check before the topic is created (python's
+`check_admin_credentials`: SASL keys under a `security.protocol` that is not
+SASL, or a `sasl.jaas.config` without a username and password; a wrong
+credential still exits 2, from the topic creation), and the EC2, bootstrap,
+build and supervisor scripts.
 
 ## Tests
 
@@ -219,6 +238,10 @@ producer logic runs over a stand-in for Java's `MockProducer`
 (`test/_mock_producer.js`), whose pending completions the tests reach into,
 which the client's `MockProducer` does not expose; the consumer logic runs
 over a stand-in for Java's `MockConsumer` (`test/_mock_consumer.js`), whose
-`schedulePollTask` the client's `MockConsumer` does not have; and the scripts
-run end to end against an unreachable broker, the soak exporting to OTLP
-collectors the tests run (HTTP/JSON, gRPC, and one that never answers).
+`schedulePollTask` the client's `MockConsumer` does not have; the soak's
+topic creation runs over the client's `MockAdminClient`, and over a stand-in
+for the failures that one does not give (an authorization failure); and the
+scripts run end to end against an unreachable broker, the soak exporting to
+OTLP collectors the tests run (HTTP/JSON, gRPC, and one that never answers)
+with its topic created on a `MockAdminClient` (`test/_preload_mock_admin.js`,
+preloaded with `node --require`).
