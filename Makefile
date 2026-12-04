@@ -24,7 +24,7 @@ export MULTILANG_IMAGE_TAG
 .PHONY: build build-all devel-build build-grpc-images clean-grpc-images submodules init init-hooks \
 	test test-integration-perf verify verify-commit verify-commit-checks bump-version \
 	select-tests pre-push-test-selection clean-test-selection clean \
-	build-javascript test-javascript test-javascript-except-grpc-arm test-javascript-unit lint-javascript verify-javascript \
+	build-javascript test-javascript test-javascript-except-grpc-arm test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
 	test-javascript-macos-docker verify-javascript-macos-docker \
 	build-grpc-images-javascript test-integration-javascript \
 	test-integration-javascript-ssl test-integration-javascript-sasl-ssl \
@@ -119,13 +119,15 @@ test-integration-perf:
 
 # The whole gate: the release builds, the Rust checks, the tests, the Python
 # binding's checks (mypy --strict and the static checks) and the Node.js
-# client's rule linter (lint-javascript). It runs no .NET target: `make -C
-# dotnet verify` is the .NET gate.
+# client's rule linter and its own tests (lint-javascript,
+# test-lint-javascript). It runs no .NET target: `make -C dotnet verify` is
+# the .NET gate.
 verify: build
 	$(MAKE) -C rust format-check check-generated lint
 	$(MAKE) test
 	$(MAKE) -C python check
 	$(MAKE) lint-javascript
+	$(MAKE) test-lint-javascript
 
 # The pre-commit hook's verification. It first selects the tests the changes
 # since the last commit can affect into its own .test-selection-commit.json
@@ -181,9 +183,10 @@ test-javascript: build-javascript
 # test-javascript without the gRPC multilanguage arm, as c/'s and python/'s
 # `verify-except-grpc-arm` are: the CI job "verify-javascript (Linux amd64) —
 # plaintext". CI runs the arm in "verify-javascript (Linux amd64) — plaintext
-# gRPC arm" (test-integration-javascript) and the rule linter in
-# "lint-javascript (Linux amd64)" (lint-javascript): in one job, the three took
-# longer than its 30 minutes.
+# gRPC arm" (test-integration-javascript), the rule linter in
+# "lint-javascript (Linux amd64)" (lint-javascript) and its tests in
+# "test-lint-javascript (Linux amd64)" (test-lint-javascript): in one job, they
+# took longer than its 30 minutes.
 test-javascript-except-grpc-arm: build-javascript
 	$(MAKE) -C javascript test-except-grpc-arm
 
@@ -208,19 +211,29 @@ test-javascript-macos-docker: build-javascript
 	$(MAKE) -C javascript test-unit test-memory
 
 # The Node.js client's rule linter (ESLint, javascript/eslint.config.cjs, and
-# the runner, javascript/scripts/lint_rules.js) and its own tests; ESLint is a
-# devDependency, so `npm ci` in javascript/ first, as for the build. It reads
-# the bindings header the Rust build writes and the committed Java index
-# (javascript/java-index.json, `cargo xtask java-index`), not the kafka submodule.
-# It never builds or reads javascript/dist/, so it may run beside the tests;
-# the type check of the tests, which needs dist/, is in test-javascript-unit.
+# the runner, javascript/scripts/lint_rules.js) and the format check; in
+# test-lint-javascript, the linter's own tests (Jest's lint project). CI runs
+# them in two jobs, so a finding of the rules and a broken linter test fail
+# apart. ESLint is a devDependency, so `npm ci` in javascript/ first, as for
+# the build. Both read the bindings header and the committed Java index
+# (javascript/java-index.json, `cargo xtask java-index`), not the kafka
+# submodule. The header comes from a check build (rust/Makefile `header`), not
+# a release build: the same bytes, a third of the time, and nothing when a
+# build has made it since the last source edit. Neither builds or reads
+# javascript/dist/, so they may run beside the tests; the type check of the
+# tests, which needs dist/, is in test-javascript-unit.
 lint-javascript:
-	$(MAKE) -C rust build-all-features
-	$(MAKE) -C javascript lint-rules test-lint format-check
+	$(MAKE) -C rust header
+	$(MAKE) -C javascript lint-rules format-check
 
-# Every Node.js check on one machine: the tests with the gRPC arm, and the rule
-# linter. CI runs them in three jobs (see test-javascript-except-grpc-arm).
-verify-javascript: test-javascript lint-javascript
+test-lint-javascript:
+	$(MAKE) -C rust header
+	$(MAKE) -C javascript test-lint
+
+# Every Node.js check on one machine: the tests with the gRPC arm, the rule
+# linter and its tests. CI runs them in four jobs (see
+# test-javascript-except-grpc-arm).
+verify-javascript: test-javascript lint-javascript test-lint-javascript
 
 # macOS verify-javascript: the unit tests, then the gRPC multilanguage arm with
 # the gRPC server as a native host process, as python/'s `verify-macos` does.
