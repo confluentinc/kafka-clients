@@ -332,6 +332,12 @@ if [[ "$GIT_SHA" == "unknown" ]]; then
 WARNEOF
 fi
 
+# Asked in rust/, where cargo ran, so that rustup picks the toolchain that built
+# the library: the one rust/rust-toolchain.toml pins. Asked anywhere else, they
+# name rustup's default toolchain, which need not be that one.
+RUSTC_VERSION="$(cd "$ROOT/rust" && rustc --version 2>/dev/null || echo unknown)"
+CARGO_VERSION="$(cd "$ROOT/rust" && cargo --version 2>/dev/null || echo unknown)"
+
 # Written by node, not by interpolating into a quoted literal: BUILD_LABEL is
 # operator-supplied (--label) and a `"` in it would break the JSON (and so
 # could one in GIT_BRANCH). Every value goes through the environment rather
@@ -346,8 +352,8 @@ MANIFEST_GIT_REF_REQUESTED="${GIT_REF:-<local source>}" \
 MANIFEST_SOURCE_ROOT="$ROOT" \
 MANIFEST_CARGO_PROFILE="$CARGO_PROFILE" \
 MANIFEST_ADDON_LINK="$LINK" \
-MANIFEST_RUSTC_VERSION="$(rustc --version 2>/dev/null || echo unknown)" \
-MANIFEST_CARGO_VERSION="$(cargo --version 2>/dev/null || echo unknown)" \
+MANIFEST_RUSTC_VERSION="$RUSTC_VERSION" \
+MANIFEST_CARGO_VERSION="$CARGO_VERSION" \
 MANIFEST_NPM_VERSION="$("$NPM" --version)" \
 MANIFEST_LIB_DIR="$LIB_DIR" \
 MANIFEST_ADDON="$ADDON" \
