@@ -16,20 +16,22 @@ limitations under the License.
 
 # Verifiable clients, chaos and soak
 
-The JavaScript binding has no consumer yet, so the tools here are the
-producer's: the verifiable producer for Kafka's system tests, the producer
-workload of the chaos harness, and a producer soak. Each runs over the public
-API (`@confluentinc/kafka-javascript/producer`), which the files import by the
+The tools here run the JavaScript binding's producer and consumer: the
+verifiable producer and consumer for Kafka's system tests, the producer and
+consumer workloads of the chaos harness, and a soak. Each runs over
+the public API (`@confluentinc/kafka-javascript/producer`,
+`@confluentinc/kafka-javascript/consumer`), which the files import by the
 package's own name (Node's self-reference), so they run from this checkout
 once the package is built (`make -C javascript build`).
 
 | File | What it is | Python counterpart |
 |---|---|---|
 | `verifiable_producer.js` | `org.apache.kafka.tools.VerifiableProducer` | `python/verifiable_clients/verifiable_producer.py` |
+| `verifiable_consumer.js` | `org.apache.kafka.tools.VerifiableConsumer` | `python/verifiable_clients/verifiable_consumer.py` |
 | `throughput_throttler.js` | `org.apache.kafka.server.util.ThroughputThrottler` | `python/verifiable_clients/throughput_throttler.py` |
 | `_common.js` | argument parser, properties reader, `printJson`, shutdown hook | `python/verifiable_clients/_common.py` |
-| `chaos_workload.js` | the chaos harness's `ChaosWorkloadService`, producer only | `python/grpc_chaos.py` |
-| `soak/soakclient.js`, `soak/soak_metrics.js` | the producer half of the soak | `python/soak/soakclient.py`, `soak_metrics.py` |
+| `chaos_workload.js` | the chaos harness's `ChaosWorkloadService`, producer and consumer | `python/grpc_chaos.py` |
+| `soak/soakclient.js`, `soak/soak_metrics.js` | the soak, its producer and consumer | `python/soak/soakclient.py`, `soak_metrics.py` |
 | `test/` | their tests (Jest, `make test-verifiable-clients`) | `python/verifiable_clients/test/`, `python/soak/test/` |
 
 ## Verifiable producer
@@ -50,9 +52,7 @@ place of the Java tool through `VerifiableClientApp`:
 Copy a Linux build of `javascript/` (its `package.json`, `dist/`,
 `native/build/Release/` and this directory) under the Kafka checkout's `tests/`,
 built as `python/verifiable_clients/README.md` describes for the Python tools;
-the nodes need Node.js 22.14 or later. There is no verifiable consumer: the
-binding has no consumer yet, so the consumer side of a system test must use
-the Java, Python or Rust tool.
+the nodes need Node.js 22.14 or later.
 
 Where the JavaScript tool differs from Java's:
 
@@ -66,8 +66,49 @@ Where the JavaScript tool differs from Java's:
 - Command-line errors carry Python's argparse messages, since argparse4j is a
   port of argparse.
 
+## Verifiable consumer
+
+`verifiable_consumer.js` takes Java's arguments and prints Java's JSON events
+(`startup_complete`, `partitions_assigned`, `partitions_revoked`,
+`records_consumed`, `record_data`, `offsets_committed`, `shutdown_requested`
+and `shutdown_complete`, with Java's fields in Java's order), so the ducktape
+`VerifiableConsumer` service runs it in place of the Java tool through
+`VerifiableClientApp`:
+
+    {
+      "VerifiableConsumer": {
+        "class": "kafkatest.services.verifiable_client.VerifiableClientApp",
+        "exec_cmd": "node /opt/kafka-dev/tests/js-clients/javascript/verifiable_clients/verifiable_consumer.js",
+        "pids": "pgrep -f /opt/kafka-dev/tests/js-clients/javascript/verifiable_clients/verifiable_consumer.js",
+        "kill_signal": 15
+      }
+    }
+
+As Java's, it subscribes with itself as the rebalance listener, polls with no
+time limit, commits each poll's offsets with `commitSync` unless
+`--enable-autocommit` is given, and on SIGTERM or SIGINT prints
+`shutdown_requested` and wakes the consumer, which then closes within
+`--close-timeout`. A run that ends at `--max-messages` prints
+`shutdown_requested` after `shutdown_complete`, as Java's shutdown hook runs
+at the JVM's exit.
+
+Where the JavaScript tool differs from Java's:
+
+- The client implements only the KIP-848 `consumer` group protocol, so
+  `--group-protocol classic`, Java's default, fails when the consumer is built
+  with `UnsupportedOperationError`; the system tests pass
+  `--group-protocol consumer`.
+- `shutdown_complete` comes at least 3 seconds after `startup_complete` (as
+  the Rust and Python tools do): a consumer fenced on its first heartbeat
+  closes too fast for the ducktape service to see it started. The consumer is
+  closed before the wait.
+- An error closing the consumer is logged and `shutdown_complete` still
+  printed, where it ends Java's `run()` without one (as the Rust and Python
+  tools do).
+- Command-line errors carry Python's argparse messages, as the producer's do.
+
 `VERIFIABLE_CLIENT_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`, the default, or
-`ERROR`) sets the tool's own log level on stderr; the core logs to stderr
+`ERROR`) sets the tools' own log level on stderr; the core logs to stderr
 under `RUST_LOG`.
 
 ## Chaos
@@ -78,43 +119,63 @@ gRPC server (`javascript/grpc-server/`, image
 `confluent-kafka-rust/javascript-grpc-server`, which copies the module in).
 Its producer loop is the asyncio Python server's, step for step: it sends on
 the harness's schedule, awaiting each `send()` to its hand-over only, and
-reports every record from its delivery callback. The harness runs it as
+reports every record from its delivery callback. Its consumer loop is the
+asyncio Python server's too: it subscribes with a listener that reports each
+callback and commits, then reads the commit back, in `onPartitionsRevoked`;
+it reports every record it polls as `Consumed`, or `Corrupted` when it is not
+what a producer wrote, and commits after each non-empty poll, synchronously
+or with `commitAsync`, as the harness asks. The harness runs them as
 
     cargo xtask chaos --workload producer:javascript --workload consumer:rust --cycles 3
+    cargo xtask chaos --workload producer:rust --workload consumer:javascript --cycles 3
 
-(`Backend::Js` in `rust/tests/chaos/workload.rs`, over `BackendKind::Js`);
-`consumer:javascript` is rejected before a run starts. The server registers
-the service with
+(`Backend::Js` in `rust/tests/chaos/workload.rs`, over `BackendKind::Js`).
+`make chaos-javascript` and `make chaos-javascript-native`, from the
+repository root, run each pairing under two schedules, leader movement and an
+unclean broker roll. The server registers the service with
 
     const { ChaosWorkloadService } = require('../verifiable_clients/chaos_workload');
     const chaos = new ChaosWorkloadService({ errorToProto: kafkaErrorToProto });
     server.addService(pkg.ChaosWorkloadService.service, chaos.handlers());
 
-and calls `await chaos.stopAll()` at shutdown, before it closes its producers.
+and calls `await chaos.stopAll()` at shutdown, before it closes its clients.
 
 ## Soak
 
-`soak/soakclient.js` is the producer half of the Python soak, run the same way
-and with the same flags, configuration file and JSONL metrics schema (prefix
+`soak/soakclient.js` is the Python soak, run the same way and with the same
+flags, configuration file and JSONL metrics schema (prefix
 `kafka.client.soak.rust_javascript.`):
 
     node soak/soakclient.js -i soak1 -t my-soak-topic -r 80 -f ccloud.config \
         --variant 848-normal --payload-size 50
 
-With no consumer, it judges what a producer can: every record's delivery
-callback runs exactly once (a missing or a second report fails the run), and
-`close()` succeeds. A partition's delivered offsets that go backwards are
-counted (`producer.offset_regression`) but do not fail it, since a retry
-without idempotence may reorder batches. The records carry the Python soak's
-`SoakRecord` payload, so a Python or .NET soak consumer on the same topic does
-the end-to-end loss accounting. Its exit codes are the Python soak's (0 PASS,
-1 a delivery-report failure, 2 a configuration the client rejects, 4 a
-shutdown that wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s
-restart policy applies to it.
+Its producer and its consumer run side by side on the same topic. The
+configuration file routes a `producer.` or `consumer.` key to that client,
+prefix stripped, and an unprefixed key that only one client takes to that
+client alone, as the Python soak routes them; the consumer's
+`group.protocol` is `consumer` unless the file names one (the Python soak
+takes it from its configuration file alone). As the Python soak's, the
+consumer judges loss: each record's offset against its partition's high-water
+mark counts duplicates (reported) and missed records (a failure), and each
+record's `SoakRecord` payload gives its end-to-end latency
+(`consumer.e2e_latency`, per partition, in the latency buckets). It registers
+no rebalance listener, as the Python soak does not, and counts a rebalance
+when `assignment()` changes; it commits every `--commit-interval` seconds,
+classifies its errors (coordinator moves, disconnects), and gives up after
+`--max-poll-failures` consecutive failed polls (fewer when they are not
+retriable). The producer also judges what a producer alone can: every record's
+delivery callback runs exactly once (a missing or a second report fails the
+run), and `close()` succeeds. A partition's delivered offsets that go
+backwards are counted (`producer.offset_regression`) but do not fail it, since
+a retry without idempotence may reorder batches. Its exit codes are the
+Python soak's (0 PASS, 1 a missed record or a delivery-report failure, 2 a
+configuration the client rejects, 4 a consumer that gave up or a shutdown that
+wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s restart policy
+applies to it.
 
-Not ported from the Python soak: the consumer and its accounting, topic
-creation (the soak was written before the binding had an admin client, and
-creating its topic through `Admin` is not ported yet), the OpenTelemetry pipeline (the
+Not ported from the Python soak: topic creation (the soak was written before
+the binding had an admin client, and creating its topic through `Admin` is not
+ported yet), the OpenTelemetry pipeline (the
 package has no OpenTelemetry dependency; the JSONL file is written always),
 and the EC2, bootstrap, build and supervisor scripts.
 
@@ -125,5 +186,7 @@ and the EC2, bootstrap, build and supervisor scripts.
 builds the package and runs `test/*.test.js`. They need no broker: the
 producer logic runs over a stand-in for Java's `MockProducer`
 (`test/_mock_producer.js`), whose pending completions the tests reach into,
-which the client's `MockProducer` does not expose, and the scripts run end to
-end against an unreachable broker.
+which the client's `MockProducer` does not expose; the consumer logic runs
+over a stand-in for Java's `MockConsumer` (`test/_mock_consumer.js`), whose
+`schedulePollTask` the client's `MockConsumer` does not have; and the scripts
+run end to end against an unreachable broker.

@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { debug } from './debug';
 import { fromNative } from './errors';
 import { loadAddon, platformKey } from './native_loader';
+import type { PartitionInfoArgs } from './metadata';
 import { warn } from './warn';
 import { RecordMetadata } from '../producer/record_metadata';
 
@@ -88,6 +89,15 @@ interface RecordMetadataFields {
 /** A native producer handle (native/producer.c), opaque to JavaScript. */
 type ProducerHandle = object;
 
+/** A client's parsed configuration (native/config.c), opaque to JavaScript. */
+type ConfigHandle = object;
+
+/** The counts of native/config.c, for the memory tests: the parsed configurations made, and freed. */
+interface ConfigStats {
+  configsMade: number;
+  configsFreed: number;
+}
+
 /** The counts of native/headers.c, for the memory tests: the native RecordHeaders the sends made, and destroyed. */
 interface HeaderStats {
   made: number;
@@ -144,6 +154,77 @@ interface SpiedRecord {
   headers: [string, Buffer | null][];
 }
 
+/** A native consumer handle (native/consumer.c), opaque to JavaScript. */
+type ConsumerHandle = object;
+
+/** A partition's records of a poll, as the addon builds them: its topic and partition, then its records. */
+type NativePartitionRecords = [string, number, unknown[]];
+
+/**
+ * A rebalance listener's method as the addon calls it, with the partitions as
+ * `[topic, partition]` pairs: `undefined` once it returned, or a Promise the
+ * report waits for, rejecting with what the method threw or rejected with.
+ */
+type ListenerRun = (pairs: Array<[string, number]>) => Promise<unknown> | undefined;
+
+/**
+ * An `OffsetCommitCallback` as the addon calls it, with the offsets as
+ * `[topic, partition, offset, leaderEpoch, metadata]` entries and the error or
+ * null: `undefined` once it returned, or a Promise the report waits for.
+ */
+type CommitRun = (entries: NativeNextOffset[], error: Error | null) => Promise<unknown> | undefined;
+
+/** A next offset of a poll, as the addon reads it: topic, partition, offset, leader epoch (-1 for none), metadata. */
+type NativeNextOffset = [string, number, bigint, number, string];
+
+/** What the addon builds each record of a poll with (src/consumer/consumer_record.ts `internalCreate`). */
+type RecordFactory = (
+  topic: string,
+  partition: number,
+  offset: bigint,
+  timestamp: bigint,
+  timestampTypeId: number,
+  serializedKeySize: number,
+  serializedValueSize: number,
+  // The record's headers, until its Headers copies them out, or null for none.
+  headers: object | null,
+  // A Buffer over the batch's memory, or a copy where external buffers are refused.
+  key: Buffer | null,
+  value: Buffer | null,
+  leaderEpoch: number,
+  deliveryCount: number,
+) => unknown;
+
+/** The counts of native/consumer.c, for the memory tests: each object made, and freed. */
+interface ConsumerStats {
+  consumersMade: number;
+  consumersFreed: number;
+  batchesMade: number;
+  batchesDestroyed: number;
+  // The external buffers over a batch's memory, made and collected.
+  buffersMade: number;
+  buffersFreed: number;
+  // The handles of a record's headers, made and collected.
+  sourcesMade: number;
+  sourcesFreed: number;
+  // The keys and values copied, where external buffers are refused.
+  copies: number;
+  // Every mock's records and injected errors (native/mock_values.c), made and freed.
+  mockRecordsMade: number;
+  mockRecordsFreed: number;
+  injectedMade: number;
+  injectedFreed: number;
+  // The rebalance listeners' contexts, made and freed.
+  listenersMade: number;
+  listenersFreed: number;
+  // The commit callbacks' contexts, made and freed.
+  commitCallbacksMade: number;
+  commitCallbacksFreed: number;
+  // The reports that waited for a callback's Promise, made and freed.
+  deferralsMade: number;
+  deferralsFreed: number;
+}
+
 /** A native admin client handle (native/admin.c), opaque to JavaScript. */
 type AdminHandle = object;
 
@@ -197,8 +278,17 @@ interface Native {
   ): void;
   // True the first time any environment of the process asks.
   previewNoticeDue(): boolean;
-  // The configuration's [key, value] pairs, encodeLikeJava's bytes of each.
-  producerCreate(entries: Array<[Uint8Array, Uint8Array]>): ProducerHandle;
+  // A consumer's (or a producer's) configuration, parsed from its [key,
+  // value] pairs, encodeLikeJava's bytes of each.
+  configCreate(consumer: boolean, entries: Array<[Uint8Array, Uint8Array]>): ConfigHandle;
+  // The STRING configuration `key`, null for none: `client.id` is the
+  // resolved id, generated when it was unset.
+  configGetString(handle: ConfigHandle, key: string): string | null;
+  // Frees the parsed configuration now; a second call does nothing.
+  configFree(handle: ConfigHandle): void;
+  // KafkaProducer(config) with NULL serializers, over a producer's parsed
+  // configuration, which it borrows.
+  producerCreate(config: ConfigHandle): ProducerHandle;
   producerSend(
     handle: ProducerHandle,
     topic: string,
@@ -306,10 +396,230 @@ interface Native {
     timeoutMs: number | null,
     done: (metadata: RecordMetadata | null, error: unknown, timedOut: boolean, failed: boolean) => void,
   ): void;
+  // KafkaConsumer(config) with NULL deserializers, over a consumer's parsed
+  // configuration, which it borrows.
+  consumerCreate(config: ConfigHandle): ConsumerHandle;
+  // Java's poll(Duration) through poll_cb; each record built by `factory`.
+  // timeoutMs as it was given, a negative one included.
+  consumerPoll(
+    handle: ConsumerHandle,
+    timeoutMs: number | bigint,
+    factory: RecordFactory,
+    done: (error: unknown, partitions: NativePartitionRecords[] | null, nextOffsets: NativeNextOffset[] | null) => void,
+  ): void;
+  // Java's subscribe(Collection) through subscribe_with_topics_cb, or with
+  // `withListener` subscribe(Collection, ConsumerRebalanceListener) through
+  // subscribe_with_topics_listener_cb, `runs` the listener's three methods
+  // (null for a missing required one, which the FFI refuses), or null for a
+  // null listener; a null collection or topic goes to the FFI as NULL.
+  consumerSubscribeTopics(
+    handle: ConsumerHandle,
+    topics: Array<string | null> | null,
+    withListener: boolean,
+    runs: [ListenerRun | null, ListenerRun | null, ListenerRun] | null,
+    done: (error: unknown) => void,
+  ): void;
+  // Java's subscribe(SubscriptionPattern) through subscribe_with_pattern_cb,
+  // or with `withListener` subscribe(SubscriptionPattern,
+  // ConsumerRebalanceListener) through subscribe_with_pattern_listener_cb:
+  // `given` false for a null pattern, else the pattern's string; `runs` as for
+  // consumerSubscribeTopics.
+  consumerSubscribePattern(
+    handle: ConsumerHandle,
+    given: boolean,
+    pattern: string | null,
+    withListener: boolean,
+    runs: [ListenerRun | null, ListenerRun | null, ListenerRun] | null,
+    done: (error: unknown) => void,
+  ): void;
+  // Java's assign, pause and resume of a Collection<TopicPartition>, as
+  // [topic, partition] pairs; a null collection or element goes to the FFI as NULL.
+  consumerAssign(handle: ConsumerHandle, partitions: Array<[string | null, number] | null> | null, done: (error: unknown) => void): void;
+  consumerPause(handle: ConsumerHandle, partitions: Array<[string | null, number] | null> | null, done: (error: unknown) => void): void;
+  consumerResume(handle: ConsumerHandle, partitions: Array<[string | null, number] | null> | null, done: (error: unknown) => void): void;
+  consumerUnsubscribe(handle: ConsumerHandle, done: (error: unknown) => void): void;
+  // Java's commitSync forms through their `_cb` twins: `offsets` as
+  // [[topic, partition], [offset, leaderEpoch (-1 for none), metadata]]
+  // entries when withOffsets, a null map, key or value going to the FFI as
+  // NULL; timeoutMs null for the forms without a timeout.
+  consumerCommitSync(
+    handle: ConsumerHandle,
+    withOffsets: boolean,
+    offsets: Array<[[string | null, number] | null, [bigint, number, string] | null]> | null,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown) => void,
+  ): void;
+  // Java's commitAsync(), commitAsync(callback) and commitAsync(offsets,
+  // callback) (form 0, 1 or 2), settling once the core took the commit:
+  // `offsets` as consumerCommitSync's, `run` the callback, null for form 2's
+  // null one, which the FFI refuses.
+  consumerCommitAsync(
+    handle: ConsumerHandle,
+    form: number,
+    offsets: Array<[[string | null, number] | null, [bigint, number, string] | null]> | null,
+    run: CommitRun | null,
+    done: (error: unknown) => void,
+  ): void;
+  // Java's seek(TopicPartition, long), or with withMetadata
+  // seek(TopicPartition, OffsetAndMetadata), `offset` then the
+  // OffsetAndMetadata's [offset, leaderEpoch (-1 for none), metadata]; a null
+  // partition or OffsetAndMetadata goes to the FFI as NULL.
+  consumerSeek(
+    handle: ConsumerHandle,
+    partition: [string | null, number] | null,
+    withMetadata: boolean,
+    offset: bigint | [bigint, number, string] | null,
+    done: (error: unknown) => void,
+  ): void;
+  consumerSeekToBeginning(
+    handle: ConsumerHandle,
+    partitions: Array<[string | null, number] | null> | null,
+    done: (error: unknown) => void,
+  ): void;
+  consumerSeekToEnd(handle: ConsumerHandle, partitions: Array<[string | null, number] | null> | null, done: (error: unknown) => void): void;
+  // Java's position, timeoutMs null for the form without a timeout.
+  consumerPosition(
+    handle: ConsumerHandle,
+    partition: [string | null, number] | null,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown, position: bigint | null) => void,
+  ): void;
+  // Java's committed: each partition's [topic, partition, offset, leaderEpoch
+  // (-1 for none), metadata], or [topic, partition, null] for none.
+  consumerCommitted(
+    handle: ConsumerHandle,
+    partitions: Array<[string | null, number] | null> | null,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown, entries: Array<[string, number, bigint | null, number?, string?]> | null) => void,
+  ): void;
+  // Java's currentLag: null for an empty OptionalLong.
+  consumerCurrentLag(
+    handle: ConsumerHandle,
+    partition: [string | null, number] | null,
+    done: (error: unknown, lag: bigint | null) => void,
+  ): void;
+  // Java's groupMetadata() through its fallible form: groupId, generationId,
+  // memberId and groupInstanceId (null for none).
+  consumerGroupMetadata(handle: ConsumerHandle): [string, number, string, string | null];
+  // Java's partitionsFor, timeoutMs null for the form without a timeout; a
+  // null topic goes to the FFI as NULL.
+  consumerPartitionsFor(
+    handle: ConsumerHandle,
+    topic: string | null,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown, partitions: NativePartitionInfo[] | null) => void,
+  ): void;
+  // Java's listTopics: each topic with its partitions.
+  consumerListTopics(
+    handle: ConsumerHandle,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown, topics: Array<[string, NativePartitionInfo[]]> | null) => void,
+  ): void;
+  // Java's offsetsForTimes: [[topic, partition], timestamp] entries, a null
+  // map or key going to the FFI as NULL; each answer [topic, partition,
+  // offset, timestamp, leaderEpoch (-1 for none)], or [topic, partition, null].
+  consumerOffsetsForTimes(
+    handle: ConsumerHandle,
+    timestampsToSearch: Array<[[string | null, number] | null, bigint]> | null,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown, entries: Array<[string, number, bigint | null, bigint?, number?]> | null) => void,
+  ): void;
+  // Java's beginningOffsets and endOffsets: each answer [topic, partition, offset].
+  consumerBeginningOffsets(
+    handle: ConsumerHandle,
+    partitions: Array<[string | null, number] | null> | null,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown, entries: Array<[string, number, bigint]> | null) => void,
+  ): void;
+  consumerEndOffsets(
+    handle: ConsumerHandle,
+    partitions: Array<[string | null, number] | null> | null,
+    timeoutMs: number | bigint | null,
+    done: (error: unknown, entries: Array<[string, number, bigint]> | null) => void,
+  ): void;
+  // Java's assignment(), subscription() and paused(), through their fallible forms.
+  consumerAssignment(handle: ConsumerHandle): Array<[string, number]>;
+  consumerSubscription(handle: ConsumerHandle): string[];
+  consumerPaused(handle: ConsumerHandle): Array<[string, number]>;
+  consumerWakeup(handle: ConsumerHandle): void;
+  // Java's metrics(): the live view, valid after the consumer is destroyed.
+  consumerMetrics(handle: ConsumerHandle): MetricsViewHandle;
+  // Java's close() (withOptions false), or close(CloseOptions) from its
+  // timeout (null: not set) and its operation's name, a null operation for
+  // a null option. closedNow: this close closed the consumer.
+  consumerClose(
+    handle: ConsumerHandle,
+    withOptions: boolean,
+    timeoutMs: number | bigint | null,
+    operation: string | null,
+    done: (error: unknown, closedNow: boolean) => void,
+  ): void;
+  // A consumed record's headers, copied out of the native record: each key a
+  // string, each value a Buffer of its own or null.
+  consumerRecordHeaders(source: object): Array<[string, Buffer | null]>;
+  // The counts of native/consumer.c. Test-only.
+  consumerStats(): ConsumerStats;
+  // Makes the addon act as if Node-API refused external buffers, as Electron
+  // does, for the polls completed from now on. Test-only.
+  consumerRefuseExternalBuffers(on: boolean): void;
+  // A native consumer handle over the FFI's MockConsumer, Java's
+  // MockConsumer(String); a null strategy goes to the FFI as NULL. Every
+  // consumer* function takes it, through its __as_Consumer view, and a poll
+  // of it returns the records addRecord was given (native/consumer.c).
+  mockConsumerCreate(offsetResetStrategy: string | null): ConsumerHandle;
+  // Java's rebalance(Collection) and losePartitions(Collection), through their
+  // `_cb` twins; a null collection or element goes to the FFI as NULL.
+  mockConsumerRebalance(
+    handle: ConsumerHandle,
+    partitions: Array<[string | null, number] | null> | null,
+    done: (error: unknown) => void,
+  ): void;
+  mockConsumerLosePartitions(
+    handle: ConsumerHandle,
+    partitions: Array<[string | null, number] | null> | null,
+    done: (error: unknown) => void,
+  ): void;
+  // Java's addRecord of the app's own record, which the addon holds until the
+  // mock is destroyed, its key and value crossing as the FFI's `void *`
+  // (native/mock_values.c, MockRecord); a null record goes to the FFI as NULL.
+  // The C record carries the topic, partition, offset and leader epoch (-1
+  // for none).
+  mockConsumerAddRecord(
+    handle: ConsumerHandle,
+    record: object | null,
+    topic: string | null,
+    partition: number,
+    offset: bigint,
+    leaderEpoch: number,
+  ): void;
+  // Java's setMaxPollRecords(long).
+  mockConsumerSetMaxPollRecords(handle: ConsumerHandle, maxPollRecords: bigint): void;
+  // Java's setPollException or setOffsetsException, cleared by null; the mock
+  // throws the very same value.
+  mockConsumerSetError(handle: ConsumerHandle, which: 'poll' | 'offsets', error: Error | null): void;
+  // Java's updateBeginningOffsets, updateEndOffsets or updateDurationOffsets:
+  // [[topic, partition], offset] entries, a null map or key going to the FFI
+  // as NULL.
+  mockConsumerUpdateOffsets(
+    handle: ConsumerHandle,
+    which: 'beginning' | 'end' | 'duration',
+    newOffsets: Array<[[string | null, number] | null, bigint]> | null,
+  ): void;
+  // Java's updatePartitions: each partition's fields as partitionsFor answers
+  // them (src/internal/metadata.ts), a null topic, list, element or field
+  // going to the FFI as NULL.
+  mockConsumerUpdatePartitions(handle: ConsumerHandle, topic: string | null, partitions: Array<PartitionInfoArgs | null> | null): void;
+  // Java's closed(), scheduleNopPollTask() and lastPollTimeout() (-1n for
+  // Java's null).
+  mockConsumerClosed(handle: ConsumerHandle): boolean;
+  mockConsumerScheduleNopPollTask(handle: ConsumerHandle): void;
+  mockConsumerLastPollTimeout(handle: ConsumerHandle): bigint;
   // The counts of native/metrics.c. Test-only.
   metricsStats(): MetricsStats;
   // The counts of native/headers.c. Test-only.
   headerStats(): HeaderStats;
+  // The counts of native/config.c. Test-only.
+  configStats(): ConfigStats;
   // Admin.create(configs): the configuration's [key, value] pairs,
   // encodeLikeJava's bytes of each.
   adminCreate(entries: Array<[Uint8Array, Uint8Array]> | null): AdminHandle;

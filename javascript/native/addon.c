@@ -100,6 +100,19 @@ void js_warn_thrown(napi_env env) {
     }
 }
 
+int is_function(napi_env env, napi_value v) {
+    napi_valuetype type;
+    return napi_typeof(env, v, &type) == napi_ok && type == napi_function;
+}
+
+int stat_put(napi_env env, napi_value obj, const char* name, atomic_long* count) {
+    napi_value v;
+    return napi_create_int64(env, (int64_t)atomic_load(count), &v) == napi_ok
+                   && napi_set_named_property(env, obj, name, v) == napi_ok
+               ? 0
+               : -1;
+}
+
 static void addon_data_finalize(napi_env env, void* data, void* hint) {
     (void)hint;
     AddonData* d = (AddonData*)data;
@@ -239,6 +252,11 @@ static napi_value addon_init(napi_env env, napi_value exports) {
         {"errorStats", NULL, js_error_stats, NULL, NULL, NULL, napi_default, NULL},
         {"previewNoticeDue", NULL, js_preview_notice_due, NULL, NULL, NULL, napi_default, NULL},
         {"faultNext", NULL, js_fault_next, NULL, NULL, NULL, napi_default, NULL},
+        // config.c
+        {"configCreate", NULL, js_config_create, NULL, NULL, NULL, napi_default, NULL},
+        {"configGetString", NULL, js_config_get_string, NULL, NULL, NULL, napi_default, NULL},
+        {"configFree", NULL, js_config_free, NULL, NULL, NULL, napi_default, NULL},
+        {"configStats", NULL, js_config_stats, NULL, NULL, NULL, napi_default, NULL},
         // producer.c
         {"producerCreate", NULL, js_producer_create, NULL, NULL, NULL, napi_default, NULL},
         {"producerSend", NULL, js_producer_send, NULL, NULL, NULL, napi_default, NULL},
@@ -256,6 +274,49 @@ static napi_value addon_init(napi_env env, napi_value exports) {
         {"mockProducerState", NULL, js_mock_producer_state, NULL, NULL, NULL, napi_default, NULL},
         {"recordFutureGet", NULL, js_record_future_get, NULL, NULL, NULL, napi_default, NULL},
         {"producerStats", NULL, js_producer_stats, NULL, NULL, NULL, napi_default, NULL},
+        // consumer.c
+        {"consumerCreate", NULL, js_consumer_create, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerPoll", NULL, js_consumer_poll, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerSubscribeTopics", NULL, js_consumer_subscribe_topics, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerSubscribePattern", NULL, js_consumer_subscribe_pattern, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerAssign", NULL, js_consumer_assign, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerPause", NULL, js_consumer_pause, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerResume", NULL, js_consumer_resume, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerUnsubscribe", NULL, js_consumer_unsubscribe, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerAssignment", NULL, js_consumer_assignment, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerSubscription", NULL, js_consumer_subscription, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerPaused", NULL, js_consumer_paused, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerWakeup", NULL, js_consumer_wakeup, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerMetrics", NULL, js_consumer_metrics, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerCommitSync", NULL, js_consumer_commit_sync, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerCommitAsync", NULL, js_consumer_commit_async, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerSeek", NULL, js_consumer_seek, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerSeekToBeginning", NULL, js_consumer_seek_to_beginning, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerSeekToEnd", NULL, js_consumer_seek_to_end, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerPosition", NULL, js_consumer_position, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerCommitted", NULL, js_consumer_committed, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerCurrentLag", NULL, js_consumer_current_lag, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerGroupMetadata", NULL, js_consumer_group_metadata, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerPartitionsFor", NULL, js_consumer_partitions_for, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerListTopics", NULL, js_consumer_list_topics, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerOffsetsForTimes", NULL, js_consumer_offsets_for_times, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerBeginningOffsets", NULL, js_consumer_beginning_offsets, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerEndOffsets", NULL, js_consumer_end_offsets, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerClose", NULL, js_consumer_close, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerRecordHeaders", NULL, js_consumer_record_headers, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerStats", NULL, js_consumer_stats, NULL, NULL, NULL, napi_default, NULL},
+        {"consumerRefuseExternalBuffers", NULL, js_consumer_refuse_external_buffers, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerCreate", NULL, js_mock_consumer_create, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerRebalance", NULL, js_mock_consumer_rebalance, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerLosePartitions", NULL, js_mock_consumer_lose_partitions, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerAddRecord", NULL, js_mock_consumer_add_record, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerSetMaxPollRecords", NULL, js_mock_consumer_set_max_poll_records, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerSetError", NULL, js_mock_consumer_set_error, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerUpdateOffsets", NULL, js_mock_consumer_update_offsets, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerUpdatePartitions", NULL, js_mock_consumer_update_partitions, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerClosed", NULL, js_mock_consumer_closed, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerScheduleNopPollTask", NULL, js_mock_consumer_schedule_nop_poll_task, NULL, NULL, NULL, napi_default, NULL},
+        {"mockConsumerLastPollTimeout", NULL, js_mock_consumer_last_poll_timeout, NULL, NULL, NULL, napi_default, NULL},
         // metrics.c
         {"metricsViewSize", NULL, js_metrics_view_size, NULL, NULL, NULL, napi_default, NULL},
         {"metricsViewHas", NULL, js_metrics_view_has, NULL, NULL, NULL, napi_default, NULL},

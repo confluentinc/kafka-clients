@@ -445,8 +445,8 @@ export class ProducerRecord<out K = never, out V = never> {
         topic: string;
         partition: number | null;
         timestamp: string | null;
-        key: K | null;
-        value: V | null;
+        key: (K extends bigint ? string : K) | null;
+        value: (V extends bigint ? string : V) | null;
         headers: Headers_2;
     };
     readonly topic: string;

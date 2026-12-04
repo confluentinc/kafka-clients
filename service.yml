@@ -105,12 +105,12 @@ semaphore:
       branch: master
       at: "0 2 * * 0"
       pipeline_file: .semaphore/chaos-javascript.yml
-      description: Weekly (Sundays 02:00 UTC), or by hand, run the chaos harness (cargo xtask chaos, rust/tests/chaos) with the Node.js producer in its gRPC container and the Rust consumer on a three-broker cluster, twice (make chaos-javascript) -- leader changes and partition reassignments every cycle without broker restarts, then an unclean broker roll under the idempotent producer -- and fail when an acknowledged record is lost, duplicated or out of order. Not part of the pull-request or release checks.
+      description: Weekly (Sundays 02:00 UTC), or by hand, run the chaos harness (cargo xtask chaos, rust/tests/chaos) four times on a three-broker cluster, the Node.js clients in their gRPC container (make chaos-javascript), twice with the Node.js producer and the Rust consumer, then twice with the Rust producer and the Node.js consumer, each pairing under leader changes and partition reassignments every cycle without broker restarts, then an unclean broker roll under the idempotent producer -- and fail when an acknowledged record is lost, duplicated or out of order. Not part of the pull-request or release checks.
     - name: soak-javascript
       branch: master
       at: "0 2 * * 6"
       pipeline_file: .semaphore/soak-javascript.yml
-      description: Weekly (Saturdays 02:00 UTC), or by hand, run the Node.js producer's soak client for SOAK_HOURS hours against a scratch broker (make -C javascript soak) and fail when its steady state does not hold -- the RSS, the JavaScript heap or the external memory still growing after the warm-up, open file descriptors or threads not flat, or a delivery callback that did not run exactly once. Not part of the pull-request or release checks.
+      description: Weekly (Saturdays 02:00 UTC), or by hand, run the Node.js soak client, its producer and its consumer on the same topic, for SOAK_HOURS hours against a scratch broker (make -C javascript soak) and fail when its steady state does not hold -- the RSS, the JavaScript heap or the external memory still growing after the warm-up, open file descriptors or threads not flat, a delivery callback that did not run exactly once, or a record the consumer missed. Not part of the pull-request or release checks.
       parameters:
         - name: SOAK_HOURS
           required: false

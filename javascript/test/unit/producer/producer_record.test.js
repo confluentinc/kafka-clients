@@ -94,6 +94,14 @@ test('the fields are own data properties, in Java order, kept by spread, JSON an
     timestamp: '5',
     headers: [{ key: 'h', value: { type: 'Buffer', data: [120] } }],
   });
+  // A bigint key or value, a Java long, is a decimal string too, which
+  // BigInt() reads back exactly.
+  const longs = new ProducerRecord({ topic: 't', key: 2n ** 63n - 1n, value: -(2n ** 63n) });
+  assert.equal(
+    JSON.stringify(longs),
+    '{"topic":"t","partition":null,"timestamp":null,"key":"9223372036854775807","value":"-9223372036854775808","headers":[]}',
+  );
+  assert.equal(BigInt(JSON.parse(JSON.stringify(longs)).value), -(2n ** 63n));
   assert.deepEqual(structuredClone(r), { ...fields, headers: {} });
   // Frozen; the headers are the record's own Headers, holding the very
   // Header objects given, as Java's new RecordHeaders(headers) does, and stay
@@ -526,7 +534,7 @@ test("the caller's key and value bytes cross as they are, for the addon to borro
   assert.equal(headers, null);
 });
 
-test('a string key or value points to stringSerializer(); null stays null', () => {
+test('a string key or value points to StringSerializer; null stays null', () => {
   const r = new ProducerRecord({
     topic: 't',
     partition: null,
@@ -549,8 +557,8 @@ test('a string key or value points to stringSerializer(); null stays null', () =
   assert.throws(() => sending(s).internalToNative(), {
     name: 'TypeError',
     message:
-      "key is a string, and the producer has no key serializer: give the producer keySerializer: stringSerializer() (or 'key.serializer': " +
-      'stringSerializer in its configuration), from @confluentinc/kafka-javascript/common/serialization, or send a Buffer or a Uint8Array',
+      "key is a string, and the producer has no key serializer: give the producer keySerializer: new StringSerializer() (or 'key.serializer': " +
+      '() => new StringSerializer() in its configuration), from @confluentinc/kafka-javascript/common/serialization, or send a Buffer or a Uint8Array',
   });
   s.headers.add({ key: 'still', value: null });
   // Bytes a serializer returned are what crosses.

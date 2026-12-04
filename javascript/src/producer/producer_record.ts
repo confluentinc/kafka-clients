@@ -14,14 +14,14 @@
 
 // Java's ProducerRecord<K, V>: the key and the value are what the producer's
 // serializers take. A producer without a serializer takes a Buffer, a
-// Uint8Array or null, checked at send: a string needs stringSerializer()
+// Uint8Array or null, checked at send: a string needs a StringSerializer
 // (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family).
 // The headers are a Headers (common/header), made read-only by send().
 
 import { JavaForms } from '../internal/args';
-import { bytesToString } from '../internal/bytes';
 import { illegalArgument } from '../internal/errors';
 import { objectHashCode, objectsEquals } from '../internal/java_object';
+import { show } from '../internal/java_string';
 import type { Header } from '../common/header/header';
 import { Headers } from '../common/header/headers';
 
@@ -60,7 +60,7 @@ function isBytes(value: unknown): value is Uint8Array {
 // The bytes of a key or value a producer without a serializer sends: bytes as
 // they are. The run-time type TypeScript cannot enforce on a
 // ProducerRecord<K, V> (javascript/CLAUDE.md); a string can't reach the FFI
-// as bytes, so it points to stringSerializer() (javascript/CLAUDE.md, JavaScript
+// as bytes, so it points to StringSerializer (javascript/CLAUDE.md, JavaScript
 // Binding Conventions, Class family).
 function rawBytes(value: unknown, what: 'key' | 'value'): Uint8Array | null {
   if (value === null) return null;
@@ -68,7 +68,7 @@ function rawBytes(value: unknown, what: 'key' | 'value'): Uint8Array | null {
   if (typeof value === 'string') {
     throw new TypeError(
       `${what} is a string, and the producer has no ${what} serializer: give the producer ` +
-        `${what}Serializer: stringSerializer() (or '${what}.serializer': stringSerializer in its configuration), ` +
+        `${what}Serializer: new StringSerializer() (or '${what}.serializer': () => new StringSerializer() in its configuration), ` +
         'from @confluentinc/kafka-javascript/common/serialization, or send a Buffer or a Uint8Array',
     );
   }
@@ -105,6 +105,13 @@ function checkOptionalLong(value: unknown, what: string): bigint | null {
     throw new RangeError(`${what} must be a bigint beyond 2^53 - 1: a number holds no larger integer exactly`);
   }
   return BigInt(value);
+}
+
+// A key or value as toJSON() writes it: a bigint, a Java long, as a decimal
+// string, which BigInt() reads back (javascript/CLAUDE.md, JavaScript Binding
+// Conventions, Types), and any other value as it is.
+function jsonOf<T>(value: T): T extends bigint ? string : T {
+  return (typeof value === 'bigint' ? value.toString() : value) as T extends bigint ? string : T;
 }
 
 // The constructor's checks of one argument: Java's, and the run-time types
@@ -753,9 +760,10 @@ export class ProducerRecord<out K = never, out V = never> {
   }
 
   /**
-   * The record as `JSON.stringify` writes it: its fields in their order, the
-   * timestamp a decimal string (or null), which `BigInt()` reads back exactly.
-   * It ignores the key `JSON.stringify` passes.
+   * The record as `JSON.stringify` writes it: its fields in their order, with
+   * the timestamp (or null) and a `bigint` key or value as decimal strings,
+   * which `BigInt()` reads back exactly. It ignores the key `JSON.stringify`
+   * passes.
    *
    * @returns the record's fields
    *
@@ -766,16 +774,16 @@ export class ProducerRecord<out K = never, out V = never> {
     topic: string;
     partition: number | null;
     timestamp: string | null;
-    key: K | null;
-    value: V | null;
+    key: (K extends bigint ? string : K) | null;
+    value: (V extends bigint ? string : V) | null;
     headers: Headers;
   } {
     return {
       topic: this.topic,
       partition: this.partition,
       timestamp: this.timestamp === null ? null : this.timestamp.toString(),
-      key: this.key,
-      value: this.value,
+      key: jsonOf(this.key),
+      value: jsonOf(this.value),
       headers: this.headers,
     };
   }
@@ -792,7 +800,7 @@ export class ProducerRecord<out K = never, out V = never> {
    *
    * `key` and `value` are what a serializer returned; one left out is the
    * record's own field, sent without a serializer: bytes as they are,
-   * anything else a `TypeError`, a string's pointing to `stringSerializer()`
+   * anything else a `TypeError`, a string's pointing to `new StringSerializer()`
    * (the headers are then left writable).
    *
    * @param key - the serialized key, or null; the record's key when left out
@@ -815,13 +823,4 @@ export class ProducerRecord<out K = never, out V = never> {
       headers.internalToNative(),
     ];
   }
-}
-
-// Java's `key.toString()`: bytes as Arrays.toString writes them, anything
-// else as JavaScript writes it.
-function show(value: unknown): string {
-  if (value === null) return 'null';
-  if (isBytes(value)) return bytesToString(value);
-  // eslint-disable-next-line @typescript-eslint/no-base-to-string -- Java's toString() of a key or value of the caller's type: an object without its own toString() prints as JavaScript prints it, as Java's prints Object.toString()
-  return String(value);
 }

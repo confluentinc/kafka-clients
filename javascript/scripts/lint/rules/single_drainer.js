@@ -44,6 +44,7 @@ const { scan, matching } = require('../c_source');
 /** The functions allowed to call `__execute_callbacks_err`: the queue's executors. */
 const EXECUTORS = [
   { key: 'producer_execute', reason: "the producer's cbq_execute_fn, which cbq_drain alone calls (q->execute)" },
+  { key: 'consumer_execute', reason: "the consumer's cbq_execute_fn, which cbq_drain alone calls (q->execute)" },
   { key: 'admin_execute', reason: "the admin client's cbq_execute_fn, which cbq_drain alone calls (q->execute)" },
 ];
 
@@ -62,6 +63,15 @@ const DESTROY_CALLERS = [
   {
     key: 'js_mock_producer_create',
     reason: "the mock's constructor's failure paths: the class handle is destroyed before a handle object, and so a finalizer, exists",
+  },
+  {
+    key: 'js_consumer_create',
+    reason: "the consumer's constructor's failure paths: the class handle is destroyed before a handle object, and so a finalizer, exists",
+  },
+  {
+    key: 'js_mock_consumer_create',
+    reason:
+      "the mock consumer's constructor's failure paths: the class handle is destroyed before a handle object, and so a finalizer, exists",
   },
   {
     key: 'js_admin_create',
