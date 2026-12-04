@@ -70,12 +70,15 @@ function writeStub(dir, body, preflight = 'exit 0') {
   return stub;
 }
 
-/** The soak client that records its argv, the configuration `-f` names and two variables, then exits 2. */
+/**
+ * The soak client that records its argv, the configuration `-f` names (and that
+ * file's permissions) and two variables, then exits 2.
+ */
 const RECORDING_CLIENT = [
   'printf "%s\\n" "$@" > "$STUB_DIR/argv"',
   'printf "%s\\n" "$VERIFIABLE_CLIENT_LOG_LEVEL" "$SOAK_BUILD_MANIFEST" > "$STUB_DIR/env"',
   'while [ $# -gt 0 ]; do',
-  '  if [ "$1" = "-f" ]; then cp "$2" "$STUB_DIR/config"; fi',
+  '  if [ "$1" = "-f" ]; then cp "$2" "$STUB_DIR/config"; ls -ln "$2" | cut -c1-10 > "$STUB_DIR/config-mode"; fi',
   '  shift',
   'done',
   'exit 2',
@@ -131,16 +134,22 @@ function readOr(dir, name) {
 
 /**
  * Runs run.sh to its end over the soak client `body` (the recording one by
- * default), with `config` as the client configuration.
+ * default), with `config` as the client configuration, written to `configName`
+ * in the run's directory once `setup` has had that directory.
  *
  * @param {Record<string, string | undefined>} [extra] the environment, over supervisorEnv's
- * @param {{ config?: string, body?: string, preflight?: string }} [options]
+ * @param {{ config?: string, configName?: string, body?: string, preflight?: string,
+ *   setup?: (dir: string) => void }} [options]
  */
-function runSupervisor(extra = {}, { config = 'bootstrap.servers=localhost:9092\n', body = RECORDING_CLIENT, preflight } = {}) {
+function runSupervisor(
+  extra = {},
+  { config = 'bootstrap.servers=localhost:9092\n', configName = 'client.config', body = RECORDING_CLIENT, preflight, setup } = {},
+) {
   const dir = tmpDir();
   const stub = writeStub(dir, body, preflight);
-  fs.writeFileSync(path.join(dir, 'client.config'), config);
-  const result = spawnSync('bash', [RUN_SH, 'client.config'], {
+  setup?.(dir);
+  fs.writeFileSync(path.join(dir, configName), config);
+  const result = spawnSync('bash', [RUN_SH, configName], {
     cwd: dir,
     env: supervisorEnv(dir, stub, extra),
     encoding: 'utf8',
@@ -153,6 +162,7 @@ function runSupervisor(extra = {}, { config = 'bootstrap.servers=localhost:9092\
     result,
     argv: lines('argv'),
     config: readOr(dir, 'config'),
+    configMode: readOr(dir, 'config-mode').trim(),
     env: lines('env'),
     calls: lines('calls').length,
   };
@@ -210,21 +220,58 @@ function compressionFinished(dir) {
 }
 
 test("run.sh starts the soak client with the Python soak's flags", () => {
-  const { dir, result, argv, config, calls } = runSupervisor();
+  const { dir, result, argv, config, configMode, calls } = runSupervisor();
   assert.equal(result.status, EXIT_FATAL, result.stdout + result.stderr);
   // The pre-flight, then one start: exit 2 is never restarted.
   assert.equal(calls, 2);
   assert.equal(fs.realpathSync(argv[0]), fs.realpathSync(SOAKCLIENT));
-  const conffile = argValue(argv, '-f');
+  const conffile = String(argValue(argv, '-f'));
   assert.deepEqual(argv.slice(1), [
-    ...['-i', 't1', '-t', 'rustsoak-t1-848-normal', '-r', '80', '-f', String(conffile)],
+    ...['-i', 't1', '-t', 'rustsoak-t1-848-normal', '-r', '80', '-f', conffile],
     ...['--variant', '848-normal', '--payload-size', '50', '--partitions', '2', '--replication-factor', '-1'],
     ...['--metrics-file', path.join(dir, 'soak-metrics-848-normal-t1.jsonl')],
   ]);
-  // A copy of the configuration, removed when run.sh exits.
+  // A copy of the configuration beside it, not in TMPDIR (which a box empties
+  // during a soak), readable by its owner only, and removed when run.sh exits.
   assert.equal(config, 'bootstrap.servers=localhost:9092\n');
-  assert.equal(fs.existsSync(String(conffile)), false);
+  assert.equal(path.basename(conffile), '.t1-848-normal.config');
+  assert.equal(fs.realpathSync(path.dirname(conffile)), fs.realpathSync(dir));
+  assert.equal(configMode, '-rw-------');
+  assert.equal(fs.existsSync(conffile), false);
   assert.match(readOr(dir, 't1-848-normal.FAILED'), /^reason: {2}child exited 2 \(fatal: /m);
+});
+
+test('a copy of the configuration that a killed run.sh left behind is replaced, not reused', () => {
+  const leftBehind = (/** @type {string} */ dir) =>
+    fs.writeFileSync(path.join(dir, '.t1-848-normal.config'), 'bootstrap.servers=stale:9092\n', { mode: 0o644 });
+  const { dir, config, configMode } = runSupervisor({}, { setup: leftBehind });
+  assert.equal(config, 'bootstrap.servers=localhost:9092\n');
+  assert.equal(configMode, '-rw-------');
+  assert.equal(fs.existsSync(path.join(dir, '.t1-848-normal.config')), false);
+});
+
+test('run.sh refuses a configuration with the name of its copy, and leaves it as it was', () => {
+  const own = 'bootstrap.servers=localhost:9092\n';
+  const { dir, result, calls } = runSupervisor({}, { config: own, configName: '.t1-848-normal.config' });
+  assert.equal(result.status, EXIT_FATAL, result.stdout + result.stderr);
+  assert.match(result.stderr, /has the name run\.sh gives its copy/);
+  assert.equal(calls, 0);
+  assert.equal(readOr(dir, '.t1-848-normal.config'), own);
+});
+
+test('run.sh removes its copy of the configuration when it stops before starting the soak client', () => {
+  // SOAK_JEMALLOC=true, and an ldconfig that knows no libjemalloc: run.sh
+  // stops after writing the copy, before the pre-flight.
+  const bin = tmpDir();
+  fs.writeFileSync(path.join(bin, 'ldconfig'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const { dir, result, calls } = runSupervisor({
+    SOAK_JEMALLOC: 'true',
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+  });
+  assert.equal(result.status, EXIT_FATAL, result.stdout + result.stderr);
+  assert.match(result.stderr, /no libjemalloc/);
+  assert.equal(calls, 0);
+  assert.equal(fs.existsSync(path.join(dir, '.t1-848-normal.config')), false);
 });
 
 test('the flags run.sh passes are flags the soak client takes', () => {

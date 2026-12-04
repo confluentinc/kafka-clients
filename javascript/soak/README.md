@@ -54,6 +54,12 @@ HI=true TESTID=js-soak2 ./run.sh ccloud.config      # 1000 msg/s, 10 KB payloads
 - **Service name.** `service.name` defaults to the Python soak's,
   `kafka-client-soak-rust`. If the box's other soaks set `OTEL_SERVICE_NAME`,
   set the same value here.
+- **Config.** run.sh starts the client with a copy of `ccloud.config` (plus the
+  `HI=true` tuning), kept beside it as `.<TESTID>-<SOAK_VARIANT>.config`,
+  readable by you only, and deleted when run.sh exits. Keep `ccloud.config` in a
+  directory you can write to, and out of `/tmp`: every restart of the client
+  reads the copy, and a box empties `/tmp` of files nobody has read for some
+  days.
 
 ## The EC2 flow
 

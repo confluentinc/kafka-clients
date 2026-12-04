@@ -57,7 +57,12 @@ Usage: TESTID=<id> [HI=true] ./run.sh <client.config>
 
 HI=true is the high-throughput mode: 1000 msg/s at a 10240 B payload (~10 MB/s),
 plus the client tuning 10 KB records need (larger fetches, a 1 MiB producer batch
-and lz4), appended to your client config.
+and lz4), appended to a copy of your client config.
+
+The soak client starts with that copy, which run.sh writes beside your client
+config as .<TESTID>-<SOAK_VARIANT>.config, readable by you only, and deletes when
+it exits. Keep your client config in a directory you can write to, and out of
+/tmp: a box may empty /tmp while a soak runs.
 
 There is no "rolling" switch: rolling is a property of the CLUSTER, driven by an
 external CronJob. Point bootstrap.servers at the rolled cluster and set
@@ -275,8 +280,35 @@ mkdir -p "$LOG_DIR"
 # high-throughput variant perform sensibly rather than just carrying bigger
 # records: without them the consumer fetches a handful of records per poll and
 # the producer sends a batch per record.
-EFFECTIVE_CONFIG="$(mktemp "${TMPDIR:-/tmp}/soak-config.XXXXXX")"
-cat "$CLIENT_CONFIG" > "$EFFECTIVE_CONFIG"
+#
+# Every start of the soak client reads this copy, so it has to last as long as
+# the soak. It is kept beside the operator's file, which holds the same
+# credentials and must last as long anyway, and never in /tmp: a box empties
+# /tmp of files nobody has read for some days (Ubuntu's systemd-tmpfiles: 10),
+# so a client that runs that long without a restart would find no config at its
+# next start, exit EXIT_FATAL and stop the soak. It is written afresh, readable
+# by its owner only, at every start of run.sh, and deleted when run.sh exits.
+CONFIG_DIR="$(cd "$(dirname "$CLIENT_CONFIG")" && pwd)"
+EFFECTIVE_CONFIG="$CONFIG_DIR/.${TESTID}-${SOAK_VARIANT}.config"
+if [[ "$EFFECTIVE_CONFIG" -ef "$CLIENT_CONFIG" ]]; then
+    # Writing the copy would empty the operator's file, and exiting delete it.
+    echo "ERROR: $CLIENT_CONFIG has the name run.sh gives its copy of the" \
+         "client config; rename it" >&2
+    exit "$EXIT_FATAL"
+fi
+# shellcheck disable=SC2329  # invoked via trap
+cleanup() {
+    rm -f "$EFFECTIVE_CONFIG"
+}
+trap cleanup EXIT
+# A copy that a killed run.sh left is replaced, never reused.
+rm -f "$EFFECTIVE_CONFIG"
+if ! (umask 077 && set -o noclobber && cat "$CLIENT_CONFIG" > "$EFFECTIVE_CONFIG"); then
+    echo "ERROR: could not write $EFFECTIVE_CONFIG, the copy of the client" \
+         "config that the soak client starts with. run.sh keeps it beside" \
+         "$CLIENT_CONFIG, so that directory must be writable." >&2
+    exit "$EXIT_FATAL"
+fi
 if [[ "$HI_MODE" == true ]]; then
     cat >> "$EFFECTIVE_CONFIG" <<'HIEOF'
 
@@ -601,12 +633,6 @@ on_signal() {
     stop_child
 }
 trap on_signal INT TERM
-
-# shellcheck disable=SC2329  # invoked via trap
-cleanup() {
-    rm -f "$EFFECTIVE_CONFIG"
-}
-trap cleanup EXIT
 
 log "Starting soak client: variant=$SOAK_VARIANT topic=$TOPIC rate=$SOAK_RATE"
 log "  payload=${SOAK_PAYLOAD_SIZE}B hi=$HI_MODE"
