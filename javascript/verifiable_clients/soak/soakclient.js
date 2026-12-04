@@ -27,35 +27,49 @@
 // at close, and the delivered offsets of a partition only grow.
 //
 // Run: `node soakclient.js -i soak1 -t my-soak-topic -r 80 -f ccloud.config`.
-// The configuration file is the Python soak's: `key=value` lines, a
-// `producer.` or `consumer.` prefix routing a key to that client with the
-// prefix stripped, `admin.` keys left out, and an unprefixed key that only the
-// other client takes routed to it alone (python's route_shared_config). The
-// exit codes are the Python soak's, so its supervisor's restart policy
-// applies: 0 PASS, 1 a missed record or a delivery-report failure (the
-// headline failure), 2 a configuration the client rejects, 4 a consumer whose
-// poll() failed past its bound, or a shutdown that wedged past
-// --shutdown-timeout.
+// It first creates its topic unless the topic exists (--partitions,
+// --replication-factor), as the Python soak does. The configuration file is
+// the Python soak's: `key=value` lines, a `producer.`, `consumer.` or `admin.`
+// prefix routing a key to that client with the prefix stripped, and an
+// unprefixed key that only the other client takes routed to it alone
+// (python's route_shared_config); the admin client takes every unprefixed
+// key. The exit codes are the Python soak's, so its supervisor's restart
+// policy applies: 0 PASS, 1 a missed record or a delivery-report failure (the
+// headline failure), 2 a configuration the client rejects or an
+// authentication or authorization failure, 3 a topic that could not be
+// created or verified (a restart may fix it), 4 a consumer whose poll()
+// failed past its bound, or a shutdown that wedged past --shutdown-timeout.
 
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 
 const { ArgumentParser, ArgumentParserError, HelpRequested, logger: makeLogger, parseProperties } = require('../_common');
-const { SoakMetrics } = require('./soak_metrics');
+const { OtelSink, SoakMetrics } = require('./soak_metrics');
 
+const { ExecutionError } = require('@confluentinc/kafka-javascript');
+const { Admin, NewTopic } = require('@confluentinc/kafka-javascript/admin');
 const { TopicPartitionMap, TopicPartition } = require('@confluentinc/kafka-javascript/common');
 const {
   BrokerNotAvailableError,
+  ClusterAuthorizationError,
   CoordinatorLoadInProgressError,
   CoordinatorNotAvailableError,
+  GroupAuthorizationError,
+  IllegalSaslStateError,
   LeaderNotAvailableError,
   NetworkError,
   NotCoordinatorError,
   NotLeaderOrFollowerError,
   RetriableError,
+  SaslAuthenticationError,
   TimeoutError,
+  TopicAuthorizationError,
+  TopicExistsError,
+  UnsupportedSaslMechanismError,
   WakeupError,
 } = require('@confluentinc/kafka-javascript/common/errors');
-const { KafkaConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
+const { CloseOptions, KafkaConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
 
 // The thing being soaked: the Rust client driven through its JavaScript
@@ -70,6 +84,7 @@ const EXIT_DELIVERY_FAILURE = 1;
 // The Python soak's name for 1: a missed record, the headline failure.
 const EXIT_MESSAGE_LOSS = EXIT_DELIVERY_FAILURE;
 const EXIT_FATAL = 2;
+const EXIT_TRANSIENT_STARTUP = 3;
 const EXIT_WEDGED = 4;
 
 // Consecutive non-retriable poll failures before the consumer is declared
@@ -87,6 +102,42 @@ const NON_RETRIABLE_POLL_FAILURE_LIMIT = 3;
 const COORDINATOR_ERRORS = [CoordinatorLoadInProgressError, CoordinatorNotAvailableError, NotCoordinatorError];
 const DISCONNECT_ERRORS = [LeaderNotAvailableError, NotLeaderOrFollowerError, TimeoutError, BrokerNotAvailableError, NetworkError];
 const DISCONNECT_MESSAGE_MARKERS = ['disconnect', 'connection', 'timed out', 'timeout'];
+
+// The failures to create the topic that a restart cannot fix, an
+// authentication or an authorization failure (python's create_topic
+// auth_codes), by class. Any other failure may clear on a retry.
+const AUTH_ERRORS = [
+  TopicAuthorizationError,
+  GroupAuthorizationError,
+  ClusterAuthorizationError,
+  UnsupportedSaslMechanismError,
+  IllegalSaslStateError,
+  SaslAuthenticationError,
+];
+
+/** A startup failure a restart cannot fix (bad credentials, no authorization): EXIT_FATAL. */
+class FatalStartupError extends Error {
+  /**
+   * @param {string} message what failed, and what to do about it
+   * @param {ErrorOptions} [options] the failure, as its `cause`
+   */
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'FatalStartupError';
+  }
+}
+
+/** A startup failure that may clear on its own (an unreachable broker): EXIT_TRANSIENT_STARTUP. */
+class TransientStartupError extends Error {
+  /**
+   * @param {string} message what failed, and what to do about it
+   * @param {ErrorOptions} [options] the failure, as its `cause`
+   */
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'TransientStartupError';
+  }
+}
 
 // Unprefixed keys of a shared soak configuration that belong to the consumer
 // only (python's route_shared_config, its CONSUMER_CONFIG_KEYS less its
@@ -220,6 +271,25 @@ function consumerConfig(conf) {
 }
 
 /**
+ * The admin client's configuration (python's aconf): the producer's and the
+ * consumer's keys left out and the `admin.` prefix stripped. It takes every
+ * unprefixed key, as the Python soak's does: the admin client ignores the
+ * keys it does not know.
+ *
+ * @param {Record<string, string>} conf the soak's configuration
+ * @returns {Record<string, string>} the admin client's
+ */
+function adminConfig(conf) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [key, value] of Object.entries(conf)) {
+    if (key.startsWith('producer.') || key.startsWith('consumer.')) continue;
+    out[key.startsWith('admin.') ? key.slice('admin.'.length) : key] = value;
+  }
+  return out;
+}
+
+/**
  * Per-partition high-water-mark bookkeeping, the Python soak's
  * HighWaterMarks, itself its librdkafka soak's consumer loop:
  *
@@ -278,15 +348,58 @@ function errorText(error) {
   return error && typeof error.message === 'string' ? error.message : String(error);
 }
 
+/** Where javascript/soak/build.sh writes its manifest, beside run.sh. */
+const DEFAULT_BUILD_MANIFEST = path.join(__dirname, '..', '..', 'soak', 'build-manifest.json');
+
+/**
+ * Logs the manifest build.sh wrote (SOAK_BUILD_MANIFEST, else beside run.sh),
+ * so a two-week run is traceable to an exact commit (python's
+ * _log_build_manifest).
+ *
+ * @param {{ info(message: string): void, warning(message: string): void }} logger the soak's
+ * @param {string} [manifestPath] the manifest to read
+ */
+function logBuildManifest(logger, manifestPath = process.env.SOAK_BUILD_MANIFEST || DEFAULT_BUILD_MANIFEST) {
+  /** @type {Record<string, unknown>} */
+  let manifest;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
+    manifest = parsed;
+  } catch (error) {
+    logger.warning(`no build manifest at ${manifestPath} (${errorText(error)}); this build is not traceable to a commit`);
+    return;
+  }
+  const sorted = Object.fromEntries(Object.entries(manifest).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  logger.info(`build manifest: ${JSON.stringify(sorted)}`);
+  // build.sh warns at build time; repeat it here, because this log is what
+  // someone reads in two weeks when the manifest file is long gone.
+  const sha = manifest.git_sha;
+  if (manifest.traceable === false || sha === undefined || sha === null || sha === '' || sha === 'unknown') {
+    logger.warning(
+      `BUILD IS NOT TRACEABLE TO A COMMIT: the manifest carries no git sha (source_root=${manifest.source_root ?? '?'}, ` +
+        `label=${JSON.stringify(manifest.build_label ?? '')}). Rebuild with build.sh --src <dir> --sha <commit> ` +
+        "if this run's results need to be attributed to code.",
+    );
+  }
+}
+
 /** The soak: its producer and consumer loops, their accounting and the verdict. */
 class SoakClient {
   constructor(
     args,
     conf,
-    { createProducer = (configs) => new KafkaProducer({ configs }), createConsumer = (configs) => new KafkaConsumer({ configs }) } = {},
+    {
+      createProducer = (configs) => new KafkaProducer({ configs }),
+      createConsumer = (configs) => new KafkaConsumer({ configs }),
+      createAdmin = (configs) => Admin.create({ configs }),
+    } = {},
   ) {
     this.testid = args.testid;
     this.topic = args.topic;
+    this.partitions = args.partitions;
+    this.replicationFactor = args.replicationFactor;
+    this.createAdmin = createAdmin;
     this.rate = args.rate;
     this.variant = args.variant;
     this.payloadSize = args.payloadSize;
@@ -299,11 +412,10 @@ class SoakClient {
     this.disprate = Math.max(1, Math.trunc(this.rate * 10));
     this.statusIntervalMs = (1000 * this.disprate) / this.rate;
     const hostname = os.hostname();
-    this.metrics = new SoakMetrics({
-      path: args.metricsFile,
-      baseTags: { host: `${SOAK_CLIENT_TOKEN}-${hostname}-${this.topic}`, testid: this.testid, variant: this.variant },
-      prefix: METRIC_PFX,
-    });
+    const baseTags = { host: `${SOAK_CLIENT_TOKEN}-${hostname}-${this.topic}`, testid: this.testid, variant: this.variant };
+    this.metrics = new SoakMetrics({ path: args.metricsFile, baseTags, prefix: METRIC_PFX, otel: OtelSink.create(baseTags, this.logger) });
+    // The previous sample of the process's CPU time, for cpu.user and cpu.system.
+    this.lastCpu = null;
     this.run = true;
     this.stopWakers = new Set();
     this.msgid = 0;
@@ -336,7 +448,12 @@ class SoakClient {
     if (!('group.id' in shared) && !('consumer.group.id' in shared)) {
       shared['group.id'] = `soakclient-${SOAK_CLIENT_TOKEN}-${hostname}-${this.topic}-${process.versions.node}`;
     }
-    // Both configurations are routed before either client is built.
+    // The configurations are routed before any client is built, and the
+    // producer and the consumer are built (which checks their configurations)
+    // before the topic is created: a rejected key must not leave a topic
+    // behind.
+    this.adminConf = adminConfig(shared);
+    this.adminConf['client.id'] = this.testid;
     const [pconf, toConsumer] = producerConfig(shared);
     pconf['client.id'] = this.testid;
     if (toConsumer.length > 0) this.logger.info(`producer: not a producer key, routed to the consumer only: ${toConsumer.join(', ')}`);
@@ -376,6 +493,68 @@ class SoakClient {
       this.metrics.incrCounter(name, 0);
     }
     this.baselineRss = process.memoryUsage().rss;
+  }
+
+  /**
+   * Creates the topic unless it exists (python's create_topic): run.sh
+   * restarts the soak in a loop, and a restart must never discard the topic.
+   * Throws a FatalStartupError for an authentication or authorization
+   * failure, which a restart cannot fix, and a TransientStartupError for any
+   * other failure.
+   */
+  async createTopic() {
+    const admin = this.createAdmin(this.adminConf);
+    try {
+      const newTopic = new NewTopic({ name: this.topic, numPartitions: this.partitions, replicationFactor: this.replicationFactor });
+      // A failure of the whole call is thrown by the call, a topic's by its
+      // future's get(), as an ExecutionError whose cause is the failure.
+      let futures;
+      try {
+        futures = admin.createTopics([newTopic]).values();
+      } catch (error) {
+        this.topicCreationFailed(this.topic, error);
+        return;
+      }
+      for (const [topic, future] of futures) {
+        try {
+          await future.get();
+          this.logger.info(`Created topic ${topic} (partitions=${this.partitions}, rf=${this.replicationFactor})`);
+        } catch (error) {
+          this.topicCreationFailed(topic, error instanceof ExecutionError ? error.cause : error);
+        }
+      }
+    } finally {
+      await admin.close();
+    }
+  }
+
+  /**
+   * Logs a topic that exists already as good; throws the startup error of any
+   * other failure to create `topic`.
+   *
+   * @param {string} topic the topic
+   * @param {unknown} error the failure
+   */
+  topicCreationFailed(topic, error) {
+    if (error instanceof TopicExistsError) {
+      this.logger.info(`Topic ${topic} already exists: good`);
+    } else if (AUTH_ERRORS.some((type) => error instanceof type)) {
+      throw new FatalStartupError(
+        `authentication/authorization failed creating topic '${topic}': ${errorText(error)}. ` +
+          "Check sasl.jaas.config (username/password) and the API key's ACLs. Restarting will not fix this.",
+        { cause: error },
+      );
+    } else {
+      throw new TransientStartupError(
+        `could not create or verify topic '${topic}': ${errorText(error)}. If the cluster is reachable this may clear on retry.`,
+        { cause: error },
+      );
+    }
+  }
+
+  /** Closes the producer and the consumer of a run that never started, without waiting. */
+  async closeClients() {
+    await Promise.allSettled([this.producer.close({ timeout: 0 }), this.consumer.close({ option: CloseOptions.timeout({ timeout: 0 }) })]);
   }
 
   /** Waits `ms`, returning early once stop is requested. */
@@ -732,6 +911,22 @@ class SoakClient {
 
   /** Samples the process's resources into the gauges (python's get_rusage). */
   sampleResources() {
+    // CPU time since the previous sample as a percentage of one core, from
+    // the second sample on, as python's calc_rusage_deltas.
+    const now = performance.now();
+    const cpu = process.cpuUsage();
+    if (this.lastCpu !== null && now > this.lastCpu.at) {
+      const elapsedUs = (now - this.lastCpu.at) * 1000;
+      const userCpu = (100 * (cpu.user - this.lastCpu.usage.user)) / elapsedUs;
+      const systemCpu = (100 * (cpu.system - this.lastCpu.usage.system)) / elapsedUs;
+      // Node gives maxRSS in KiB on every platform.
+      const maxRss = process.resourceUsage().maxRSS / 1024;
+      this.metrics.setGauge('cpu.user', userCpu);
+      this.metrics.setGauge('cpu.system', systemCpu);
+      this.metrics.setGauge('memory.rss.max', maxRss);
+      this.logger.info(`User CPU: ${userCpu.toFixed(1)}%, System CPU: ${systemCpu.toFixed(1)}%, MaxRSS ${maxRss.toFixed(3)} MiB`);
+    }
+    this.lastCpu = { at: now, usage: cpu };
     const memory = process.memoryUsage();
     const mib = 1024 * 1024;
     this.metrics.setGauge('memory.rss', memory.rss / mib);
@@ -779,7 +974,7 @@ class SoakClient {
     return verdict;
   }
 
-  /** Closes the producer (every outstanding record settles first) and the metrics. */
+  /** Closes the producer (every outstanding record settles first), then the metrics and their export. */
   async terminate() {
     try {
       await this.producer.close();
@@ -788,7 +983,7 @@ class SoakClient {
       this.logger.error(`producer: close failed: ${error && error.name}: ${error && error.message}`);
     }
     this.sampleResources();
-    this.metrics.close();
+    await this.metrics.close();
   }
 }
 
@@ -811,6 +1006,20 @@ function buildArgParser() {
     defaultValue: 50,
     metavar: 'PAYLOAD_SIZE',
     help: 'Target serialized record size in bytes',
+  });
+  parser.addArgument('--partitions', {
+    dest: 'partitions',
+    type: 'int',
+    defaultValue: 2,
+    metavar: 'N',
+    help: 'Partitions to create the topic with',
+  });
+  parser.addArgument('--replication-factor', {
+    dest: 'replicationFactor',
+    type: 'int',
+    defaultValue: -1,
+    metavar: 'N',
+    help: "Replication factor to create the topic with (-1: the broker's default)",
   });
   parser.addArgument('--metrics-file', {
     dest: 'metricsFile',
@@ -914,7 +1123,7 @@ async function main(argv) {
   let conf = {};
   if (args.conffile !== null) {
     try {
-      conf = parseProperties(require('node:fs').readFileSync(args.conffile, 'latin1'));
+      conf = parseProperties(fs.readFileSync(args.conffile, 'latin1'));
     } catch (error) {
       process.stderr.write(`soakclient: configuration error: ${error.message}\n`);
       return EXIT_FATAL;
@@ -922,6 +1131,9 @@ async function main(argv) {
   }
   // Overwrite any brokers from the configuration file.
   if (args.brokers !== null) conf['bootstrap.servers'] = args.brokers;
+
+  // First, so that even a run whose clients are rejected says what was built.
+  logBuildManifest(makeLogger(`soak.${args.testid}`));
 
   let soak;
   try {
@@ -933,16 +1145,37 @@ async function main(argv) {
     return EXIT_FATAL;
   }
 
+  try {
+    await soak.createTopic();
+  } catch (error) {
+    // Nothing has run yet, so the clients close without waiting, and the
+    // process can exit.
+    await soak.closeClients();
+    if (error instanceof TransientStartupError) {
+      process.stderr.write(`soakclient: transient startup error: ${error.message}\n`);
+      return EXIT_TRANSIENT_STARTUP;
+    }
+    // An authentication or authorization failure, or a configuration the
+    // admin client rejects, will never work.
+    const reason = error instanceof FatalStartupError ? error.message : `${errorName(error)}: ${errorText(error)}`;
+    process.stderr.write(`soakclient: fatal startup error: ${reason}\n`);
+    return EXIT_FATAL;
+  }
+
   let watchdog = null;
+  /** @type {number | null} The run's exit code, once the run has ended. */
+  let finished = null;
   const shutdown = () => {
     if (watchdog !== null) return;
     process.stdout.write('Termination signal received, shutting down...\n');
     // The shutdown watchdog: flush() and close() have no time limit, and a
     // wedged shutdown must not need a human. Exits EXIT_WEDGED, which the
-    // supervisor restarts.
+    // supervisor restarts. After the run has ended, only an export to a
+    // collector that does not answer can still hold the process (up to the
+    // exporter's timeout), so the watchdog then exits with the run's code.
     watchdog = setTimeout(() => {
       process.stderr.write('Shutdown watchdog expired, hard-exiting\n');
-      process.exit(EXIT_WEDGED);
+      process.exit(finished ?? EXIT_WEDGED);
     }, args.shutdownTimeout * 1000);
     watchdog.unref();
     soak.requestStop();
@@ -982,7 +1215,8 @@ async function main(argv) {
   }
   await soak.terminate();
   soak.finalReport();
-  return exitCode(soak);
+  finished = exitCode(soak);
+  return finished;
 }
 
 /**
@@ -1000,14 +1234,19 @@ module.exports = {
   EXIT_FATAL,
   EXIT_MESSAGE_LOSS,
   EXIT_OK,
+  EXIT_TRANSIENT_STARTUP,
   EXIT_WEDGED,
+  FatalStartupError,
   HighWaterMarks,
   METRIC_PFX,
   NON_RETRIABLE_POLL_FAILURE_LIMIT,
   SoakClient,
   SoakRecord,
+  TransientStartupError,
+  adminConfig,
   consumerConfig,
   exitCode,
+  logBuildManifest,
   main,
   parseArgs,
   producerConfig,

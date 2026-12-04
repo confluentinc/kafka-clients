@@ -1,0 +1,65 @@
+# The soak client's one configuration file (Confluent Cloud example).
+#
+# Copy to ccloud.config, fill in the endpoint and API key, and run:
+#   TESTID=js-soak1 ./run.sh ccloud.config              # 80 msg/s, 50 B
+#   HI=true TESTID=js-soak2 ./run.sh ccloud.config      # 1000 msg/s, 10240 B
+#
+# Give a JavaScript soak a TESTID of its own: the topic is rustsoak-$TESTID-<variant>,
+# as the Python and .NET soaks name theirs, so a TESTID they use would put two
+# soaks on one topic.
+#
+# There is no profile file and no "rolling" switch: rolling is a property of the
+# cluster (an external CronJob rolls it), so a rolling soak is just this file
+# pointed at the rolled cluster. Label it with SOAK_VARIANT=848-rolling so its
+# metrics are distinguishable.
+#
+# HI=true appends its own consumer.fetch.max.bytes /
+# consumer.max.partition.fetch.bytes / producer.batch.size /
+# producer.compression.type to a copy of this file; you do not need to set them.
+#
+# Format: a Java .properties file, as the Python soak's `key=value` lines read:
+# the value is everything after the first '=', so a JAAS string containing '='
+# needs no escaping. Lines starting with '#' or '!' and blank lines are ignored.
+# A backslash is an escape character, as in any .properties file: a secret that
+# contains one must write it as '\\'.
+#
+# Keys may be prefixed with `producer.`, `consumer.` or `admin.` to target one
+# client only; unprefixed keys go to all of them. Unprefixed keys that only one
+# client knows (e.g. `group.id`) are routed automatically.
+#
+# Unlike the Python soak, this one does not check the keys itself: the client
+# fails on a value it rejects (exit 2, never restarted), but it accepts a key it
+# does not know, and the default is used. Check spelling: a typo would start a
+# two-week run against the default value.
+
+bootstrap.servers=pkc-xxxxx.us-west-2.aws.confluent.cloud:9092
+
+security.protocol=SASL_SSL
+sasl.mechanism=PLAIN
+
+# !! sasl.username / sasl.password DO NOT EXIST in this client. Credentials go
+# !! in `sasl.jaas.config`, in Java JAAS form; the admin client (topic
+# !! creation), the producer and the consumer all take this line as it is.
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="API_KEY" password="API_SECRET";
+
+# --- consumer -------------------------------------------------------------
+# The client implements only the KIP-848 consumer protocol, and its default is
+# still `classic`, for which construction fails. The soak sets `consumer` when
+# the file names none; it is set here so the file reads the same everywhere.
+consumer.group.protocol=consumer
+
+# MANDATORY for the soak's accounting: it commits each batch itself, with the
+# confirming commit (commitSync with explicit offsets), so every commit failure
+# is counted where it happens. Auto-commit would commit as well, behind its
+# back.
+consumer.enable.auto.commit=false
+
+consumer.auto.offset.reset=earliest
+
+# --- producer -------------------------------------------------------------
+producer.acks=all
+producer.linger.ms=5
+
+# NOTE: `enable.idempotence` is accepted but INERT in this client -- there is no
+# producer-id/sequence machinery behind it, and transactions are not exposed.
+# Duplicates are therefore expected; only gaps are a soak failure.
