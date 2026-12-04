@@ -195,6 +195,7 @@
   "devDependencies": {
     "@grpc/grpc-js": "1.14.4",
     "@grpc/proto-loader": "0.8.1",
+    "@jest/test-sequencer": "30.5.2",
     "@js-temporal/polyfill": "0.5.1",
     "@microsoft/api-extractor": "7.60.1",
     "@types/jest": "30.0.0",
