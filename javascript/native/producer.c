@@ -1138,6 +1138,229 @@ napi_value js_producer_flush(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+// ---- transactions -----------------------------------------------------------
+
+// A C implementation of ConsumerGroupMetadata (kafka_consumer_ConsumerGroupMetadata_new_err):
+// the four fields JS gave, copied before the call. The getters only read
+// them, so they are safe from any thread and at the same time, as the FFI
+// requires. It lives until the registration's handle is destroyed and the
+// call it was passed to has completed, since the core may call the getters
+// from its own thread until then (two owners, both on the JS thread).
+typedef struct {
+    int owners;                                // the registration's handle, the call's completion
+    char* group_id;
+    int32_t generation_id;
+    char* member_id;
+    char* group_instance_id;                   // NULL for Optional.empty()
+} GroupMetadataImpl;
+
+// One transaction call: its JS completion, and the group metadata
+// sendOffsetsToTransaction registered, freed in the completion.
+typedef struct {
+    Producer* p;
+    napi_ref done;                             // JS (error | null) => void
+    GroupMetadataImpl* group;
+} TxnCtx;
+
+// The counts producerStats() reads, for the memory tests. Test-only.
+static atomic_long stat_group_metadata_made;
+static atomic_long stat_group_metadata_freed;
+
+static const char* group_metadata_group_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->group_id;
+}
+
+static int32_t group_metadata_generation_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->generation_id;
+}
+
+static const char* group_metadata_member_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->member_id;
+}
+
+static const char* group_metadata_group_instance_id(void* self_) {
+    return ((const GroupMetadataImpl*)self_)->group_instance_id;
+}
+
+static void group_metadata_free(GroupMetadataImpl* g) {
+    if (g == NULL || --g->owners > 0) return;
+    free(g->group_id);
+    free(g->member_id);
+    free(g->group_instance_id);
+    free(g);
+    atomic_fetch_add(&stat_group_metadata_freed, 1);
+}
+
+// The group metadata of [groupId, generationId, memberId, groupInstanceId |
+// null], copied; NULL with a JS exception pending (a NUL in a string is
+// js_string_dup's TypeError).
+static GroupMetadataImpl* group_metadata_from_js(napi_env env, napi_value fields) {
+    napi_value v[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        if (napi_get_element(env, fields, i, &v[i]) != napi_ok) {
+            js_throw_last_napi_error(env, "napi_get_element");
+            return NULL;
+        }
+    }
+    GroupMetadataImpl* g = (GroupMetadataImpl*)calloc(1, sizeof(GroupMetadataImpl));
+    if (g == NULL) {
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
+    atomic_fetch_add(&stat_group_metadata_made, 1);
+    g->owners = 1;
+    napi_valuetype type;
+    if ((g->group_id = js_string_dup(env, v[0], "groupId must be a string")) == NULL
+        || napi_get_value_int32(env, v[1], &g->generation_id) != napi_ok
+        || (g->member_id = js_string_dup(env, v[2], "memberId must be a string")) == NULL
+        || napi_typeof(env, v[3], &type) != napi_ok
+        || (type != napi_null && (g->group_instance_id = js_string_dup(env, v[3], "groupInstanceId must be a string")) == NULL)) {
+        bool pending = false;
+        if (napi_is_exception_pending(env, &pending) != napi_ok || !pending)
+            napi_throw_type_error(env, NULL, "the group metadata must be [groupId, generationId, memberId, groupInstanceId]");
+        group_metadata_free(g);
+        return NULL;
+    }
+    return g;
+}
+
+static void txn_on_complete(kafka_common_Error_t* error, void* opaque) {
+    error_stat_owned(error);
+    TxnCtx* ctx = (TxnCtx*)opaque;
+    Producer* p = ctx->p;
+    napi_env env = p->env;
+    if (!p->queue.finalizing) {
+        napi_value arg = error_take_to_js(env, error);
+        error = NULL;
+        // An answer that can't be built rejects the call with the failure.
+        if (arg == NULL) arg = js_take_failure(env, "converting a transaction call's answer");
+        if (arg != NULL) call_ref(env, ctx->done, 1, &arg, NULL);
+        else js_warn_thrown(env);
+    }
+    error_discard(error);
+    delete_ref(env, &ctx->done);
+    // The call reads the group metadata no more.
+    group_metadata_free(ctx->group);
+    free(ctx);
+    cbq_call_end(env, &p->queue);
+}
+
+// The context of a transaction call, its `done` given; NULL with a JS
+// exception pending.
+static TxnCtx* txn_ctx_new(napi_env env, Producer* p, napi_value done) {
+    TxnCtx* ctx = (TxnCtx*)calloc(1, sizeof(TxnCtx));
+    if (ctx == NULL) {
+        napi_throw_error(env, NULL, "out of memory");
+        return NULL;
+    }
+    ctx->p = p;
+    if (napi_create_reference(env, done, 1, &ctx->done) != napi_ok) {
+        free(ctx);
+        js_throw_last_napi_error(env, "napi_create_reference");
+        return NULL;
+    }
+    return ctx;
+}
+
+// producerTransaction(handle, op, done): Java's initTransactions(),
+// beginTransaction(), commitTransaction() or abortTransaction(), for `op`
+// "init", "begin", "commit" or "abort", through its `_cb` twin on the
+// producer's view (a KafkaProducer's or a MockProducer's); `done(error |
+// null)` once it completed.
+napi_value js_producer_transaction(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    char* op = argc == 3 && is_function(env, argv[2]) ? js_string_dup(env, argv[1], "the operation must be a string") : NULL;
+    if (op == NULL) {
+        if (argc != 3 || !is_function(env, argv[2])) napi_throw_type_error(env, NULL, "producerTransaction(handle, op, done)");
+        return NULL;
+    }
+    int which = strcmp(op, "init") == 0 ? 0 : strcmp(op, "begin") == 0 ? 1 : strcmp(op, "commit") == 0 ? 2 : strcmp(op, "abort") == 0 ? 3 : -1;
+    free(op);
+    if (which < 0) {
+        napi_throw_type_error(env, NULL, "the operation must be init, begin, commit or abort");
+        return NULL;
+    }
+    Producer* p = unwrap_producer(env, argv[0]);
+    if (p == NULL) return NULL;
+    TxnCtx* ctx = txn_ctx_new(env, p, argv[2]);
+    if (ctx == NULL) return NULL;
+    if (which == 0) {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_init_transactions_cb(p->view, txn_on_complete, ctx);
+    } else if (which == 1) {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_begin_transaction_cb(p->view, txn_on_complete, ctx);
+    } else if (which == 2) {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_commit_transaction_cb(p->view, txn_on_complete, ctx);
+    } else {
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_abort_transaction_cb(p->view, txn_on_complete, ctx);
+    }
+    return NULL;
+}
+
+// producerSendOffsetsToTransaction(handle, offsets, group, done): Java's
+// sendOffsetsToTransaction(offsets, groupMetadata) through its `_cb` twin.
+// `offsets` is an array of [[topic, partition], [offset, leaderEpoch (-1 for
+// none), metadata] | null] entries, or null, as commitSync's (offset_map_from_js:
+// the FFI copies the map during the call, so it is freed right after);
+// `group` is [groupId, generationId, memberId, groupInstanceId | null], or
+// null, passed as NULL, which the FFI refuses. The group metadata is
+// registered as a C implementation (kafka_consumer_ConsumerGroupMetadata_new_err)
+// over a copy of its fields: the registration's handle is destroyed after the
+// call, the core keeping its own reference, and the copy in the completion.
+napi_value js_producer_send_offsets_to_transaction(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    if (argc != 4 || !is_function(env, argv[3])) {
+        napi_throw_type_error(env, NULL, "producerSendOffsetsToTransaction(handle, offsets, group, done)");
+        return NULL;
+    }
+    Producer* p = unwrap_producer(env, argv[0]);
+    if (p == NULL) return NULL;
+    napi_valuetype offsets_type, group_type;
+    NAPI_CHECK(env, napi_typeof(env, argv[1], &offsets_type), NULL);
+    NAPI_CHECK(env, napi_typeof(env, argv[2], &group_type), NULL);
+    GroupMetadataImpl* group = NULL;
+    if (group_type != napi_null && (group = group_metadata_from_js(env, argv[2])) == NULL) return NULL;
+    kafka_Map_t* offsets = NULL;
+    if (offsets_type != napi_null && (offsets = offset_map_from_js(env, argv[1])) == NULL) {
+        group_metadata_free(group);
+        return NULL;
+    }
+    kafka_consumer_ConsumerGroupMetadata_t* metadata = NULL;
+    if (group != NULL) {
+        kafka_common_Error_t* ffi_err = NULL;
+        kafka_common_Error_t* err = FFI_SET(
+            metadata, kafka_consumer_ConsumerGroupMetadata_new_err(group, group_metadata_group_id, group_metadata_generation_id,
+                                                                   group_metadata_member_id, group_metadata_group_instance_id, &ffi_err));
+        if (err != NULL) {
+            offset_map_free(env, offsets);
+            group_metadata_free(group);
+            error_throw_owned(env, err);
+            return NULL;
+        }
+    }
+    TxnCtx* ctx = txn_ctx_new(env, p, argv[3]);
+    if (ctx != NULL) {
+        // The completion owns the group metadata too.
+        if (group != NULL) group->owners++;
+        ctx->group = group;
+        cbq_call_begin(env, &p->queue);
+        kafka_producer_Producer_send_offsets_to_transaction_cb(p->view, offsets, metadata, txn_on_complete, ctx);
+    }
+    // The call copied the offsets and took its own reference on the metadata.
+    offset_map_free(env, offsets);
+    kafka_common_Error_t* ffi_err = NULL;
+    if (metadata != NULL) error_warn(env, 1, FFI_ERR(kafka_consumer_ConsumerGroupMetadata_destroy_err(metadata, &ffi_err)));
+    group_metadata_free(group);
+    return NULL;
+}
+
 // ---- partitionsFor ----------------------------------------------------------
 
 // A node's fields as src/common/node.ts's constructor takes them: { id, host,
@@ -1818,25 +2041,10 @@ napi_value js_mock_producer_send(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
-// mockProducerHistory(handle): the records the mock holds since the last
-// clear(), in send order, each the app's own ProducerRecord (Java's history()).
-napi_value js_mock_producer_history(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1];
-    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
-    if (argc != 1) {
-        napi_throw_type_error(env, NULL, "mockProducerHistory(handle)");
-        return NULL;
-    }
-    Producer* p = unwrap_mock(env, argv[0]);
-    if (p == NULL) return NULL;
+// The app's own ProducerRecords of a list of the mock's records, which is
+// destroyed; NULL with a JS exception pending.
+static napi_value mock_records_take_to_js(napi_env env, kafka_List_t* list) {
     kafka_common_Error_t* ffi_err = NULL;
-    kafka_List_t* list = NULL;
-    kafka_common_Error_t* err = FFI_SET(list, kafka_producer_MockProducer_history_err(p->mock, &ffi_err));
-    if (err != NULL) {
-        error_throw_owned(env, err);
-        return NULL;
-    }
     int32_t size = 0;
     error_warn(env, 1, FFI_SET(size, kafka_List_size_err(list, &ffi_err)));
     napi_value arr;
@@ -1859,8 +2067,135 @@ napi_value js_mock_producer_history(napi_env env, napi_callback_info info) {
         }
     }
     error_warn(env, 1, FFI_ERR(kafka_List_destroy_err(list, &ffi_err)));
-    if (result == NULL) js_throw_last_napi_error(env, "reading the mock's history");
+    if (result == NULL) js_throw_last_napi_error(env, "reading the mock's records");
     return result;
+}
+
+// mockProducerHistory(handle, uncommitted): the records the mock holds since
+// the last clear(), in send order, each the app's own ProducerRecord (Java's
+// history()), or, with `uncommitted`, those of the transaction in flight
+// (Java's uncommittedRecords()).
+napi_value js_mock_producer_history(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    bool uncommitted = false;
+    if (argc != 2 || napi_get_value_bool(env, argv[1], &uncommitted) != napi_ok) {
+        napi_throw_type_error(env, NULL, "mockProducerHistory(handle, uncommitted)");
+        return NULL;
+    }
+    Producer* p = unwrap_mock(env, argv[0]);
+    if (p == NULL) return NULL;
+    kafka_common_Error_t* ffi_err = NULL;
+    kafka_List_t* list = NULL;
+    kafka_common_Error_t* err = uncommitted ? FFI_SET(list, kafka_producer_MockProducer_uncommitted_records_err(p->mock, &ffi_err))
+                                            : FFI_SET(list, kafka_producer_MockProducer_history_err(p->mock, &ffi_err));
+    if (err != NULL) {
+        error_throw_owned(env, err);
+        return NULL;
+    }
+    return mock_records_take_to_js(env, list);
+}
+
+// A borrowed map of group id to a map of TopicPartition to OffsetAndMetadata
+// as an array of [groupId, entries], the entries as offset_map_to_js gives
+// them; NULL with a JS exception pending.
+static napi_value group_offsets_to_js(napi_env env, const kafka_Map_t* map) {
+    kafka_common_Error_t* ffi_err = NULL;
+    int32_t size = 0;
+    error_warn(env, 1, FFI_SET(size, kafka_Map_size_err(map, &ffi_err)));
+    napi_value arr;
+    if (napi_create_array_with_length(env, (size_t)(size > 0 ? size : 0), &arr) != napi_ok) {
+        js_throw_last_napi_error(env, "reading the mock's offsets");
+        return NULL;
+    }
+    for (int32_t i = 0; i < size; i++) {
+        const char* group = NULL;
+        const kafka_Map_t* offsets = NULL;
+        error_warn(env, 1, FFI_SET(group, (const char*)kafka_Map_key_err(map, i, &ffi_err)));
+        error_warn(env, 1, FFI_SET(offsets, (const kafka_Map_t*)kafka_Map_value_err(map, i, &ffi_err)));
+        napi_value pair, g, entries;
+        if (group == NULL || offsets == NULL || napi_create_array_with_length(env, 2, &pair) != napi_ok
+            || napi_create_string_utf8(env, group, NAPI_AUTO_LENGTH, &g) != napi_ok || (entries = offset_map_to_js(env, offsets)) == NULL
+            || napi_set_element(env, pair, 0, g) != napi_ok || napi_set_element(env, pair, 1, entries) != napi_ok
+            || napi_set_element(env, arr, (uint32_t)i, pair) != napi_ok) {
+            js_throw_last_napi_error(env, "reading the mock's offsets");
+            return NULL;
+        }
+    }
+    return arr;
+}
+
+// mockProducerOffsets(handle, history): Java's uncommittedOffsets(), the
+// offsets of the transaction in flight, as [groupId, entries] pairs, or, with
+// `history`, Java's consumerGroupOffsetsHistory(), one such array per commit.
+napi_value js_mock_producer_offsets(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    bool history = false;
+    if (argc != 2 || napi_get_value_bool(env, argv[1], &history) != napi_ok) {
+        napi_throw_type_error(env, NULL, "mockProducerOffsets(handle, history)");
+        return NULL;
+    }
+    Producer* p = unwrap_mock(env, argv[0]);
+    if (p == NULL) return NULL;
+    kafka_common_Error_t* ffi_err = NULL;
+    napi_value result = NULL;
+    if (!history) {
+        kafka_Map_t* map = NULL;
+        kafka_common_Error_t* err = FFI_SET(map, kafka_producer_MockProducer_uncommitted_offsets_err(p->mock, &ffi_err));
+        if (err != NULL) {
+            error_throw_owned(env, err);
+            return NULL;
+        }
+        result = group_offsets_to_js(env, map);
+        error_warn(env, 1, FFI_ERR(kafka_Map_destroy_err(map, &ffi_err)));
+        return result;
+    }
+    kafka_List_t* list = NULL;
+    kafka_common_Error_t* err = FFI_SET(list, kafka_producer_MockProducer_consumer_group_offsets_history_err(p->mock, &ffi_err));
+    if (err != NULL) {
+        error_throw_owned(env, err);
+        return NULL;
+    }
+    int32_t size = 0;
+    error_warn(env, 1, FFI_SET(size, kafka_List_size_err(list, &ffi_err)));
+    napi_value arr;
+    if (napi_create_array_with_length(env, (size_t)(size > 0 ? size : 0), &arr) == napi_ok) {
+        result = arr;
+        for (int32_t i = 0; i < size && result != NULL; i++) {
+            const kafka_Map_t* map = NULL;
+            error_warn(env, 1, FFI_SET(map, (const kafka_Map_t*)kafka_List_get_err(list, i, &ffi_err)));
+            napi_value groups = map == NULL ? NULL : group_offsets_to_js(env, map);
+            if (groups == NULL || napi_set_element(env, arr, (uint32_t)i, groups) != napi_ok) result = NULL;
+        }
+    }
+    error_warn(env, 1, FFI_ERR(kafka_List_destroy_err(list, &ffi_err)));
+    if (result == NULL) {
+        bool pending = false;
+        if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) js_throw_last_napi_error(env, "reading the mock's offsets");
+    }
+    return result;
+}
+
+// mockProducerFence(handle): Java's fenceProducer(), a fallible entry point
+// answered inside the call; the core's error is thrown.
+napi_value js_mock_producer_fence(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    if (argc != 1) {
+        napi_throw_type_error(env, NULL, "mockProducerFence(handle)");
+        return NULL;
+    }
+    Producer* p = unwrap_mock(env, argv[0]);
+    if (p == NULL) return NULL;
+    kafka_common_Error_t* ffi_err = NULL;
+    // A fallible entry point: no _err twin, its own error slot.
+    kafka_common_Error_t* err = FFI_ERR(kafka_producer_MockProducer_fence_producer(p->mock, &ffi_err));
+    if (err != NULL) error_throw_owned(env, err);
+    return NULL;
 }
 
 // mockProducerClear(handle): Java's clear(). The records the mock's
@@ -1892,9 +2227,11 @@ napi_value js_mock_producer_clear(napi_env env, napi_callback_info info) {
 }
 
 // mockProducerSetError(handle, field, error): Java's public error field
-// `field` ("send", "flush", "partitionsFor" or "close") of the mock set to
-// `error`, or cleared by `null`, through MockProducer_set_<field>_error; the
-// mock throws the very same value.
+// `field` ("send", "flush", "partitionsFor", "close", "initTransaction",
+// "beginTransaction", "sendOffsetsToTransaction", "commitTransaction" or
+// "abortTransaction") of the mock set to `error`, or cleared by `null`,
+// through MockProducer_set_<field>_error; the mock throws the very same
+// value.
 napi_value js_mock_producer_set_error(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3];
@@ -1912,18 +2249,33 @@ napi_value js_mock_producer_set_error(napi_env env, napi_callback_info info) {
     }
     kafka_common_Error_t* ffi_err = NULL;
     kafka_common_Error_t* err = NULL;
-    if (strcmp(field, "send") == 0 || strcmp(field, "flush") == 0 || strcmp(field, "partitionsFor") == 0
-        || strcmp(field, "close") == 0)
-        error_stat_given(error);
-    if (strcmp(field, "send") == 0) err = FFI_ERR(kafka_producer_MockProducer_set_send_error_err(p->mock, error, &ffi_err));
-    else if (strcmp(field, "flush") == 0) err = FFI_ERR(kafka_producer_MockProducer_set_flush_error_err(p->mock, error, &ffi_err));
-    else if (strcmp(field, "partitionsFor") == 0)
-        err = FFI_ERR(kafka_producer_MockProducer_set_partitions_for_error_err(p->mock, error, &ffi_err));
-    else if (strcmp(field, "close") == 0) err = FFI_ERR(kafka_producer_MockProducer_set_close_error_err(p->mock, error, &ffi_err));
+    const char* const fields[] = {"send",
+                                  "flush",
+                                  "partitionsFor",
+                                  "close",
+                                  "initTransaction",
+                                  "beginTransaction",
+                                  "sendOffsetsToTransaction",
+                                  "commitTransaction",
+                                  "abortTransaction"};
+    int which = -1;
+    for (int i = 0; i < (int)(sizeof(fields) / sizeof(fields[0])); i++) {
+        if (strcmp(field, fields[i]) == 0) which = i;
+    }
+    if (which >= 0) error_stat_given(error);
+    if (which == 0) err = FFI_ERR(kafka_producer_MockProducer_set_send_error_err(p->mock, error, &ffi_err));
+    else if (which == 1) err = FFI_ERR(kafka_producer_MockProducer_set_flush_error_err(p->mock, error, &ffi_err));
+    else if (which == 2) err = FFI_ERR(kafka_producer_MockProducer_set_partitions_for_error_err(p->mock, error, &ffi_err));
+    else if (which == 3) err = FFI_ERR(kafka_producer_MockProducer_set_close_error_err(p->mock, error, &ffi_err));
+    else if (which == 4) err = FFI_ERR(kafka_producer_MockProducer_set_init_transaction_error_err(p->mock, error, &ffi_err));
+    else if (which == 5) err = FFI_ERR(kafka_producer_MockProducer_set_begin_transaction_error_err(p->mock, error, &ffi_err));
+    else if (which == 6) err = FFI_ERR(kafka_producer_MockProducer_set_send_offsets_to_transaction_error_err(p->mock, error, &ffi_err));
+    else if (which == 7) err = FFI_ERR(kafka_producer_MockProducer_set_commit_transaction_error_err(p->mock, error, &ffi_err));
+    else if (which == 8) err = FFI_ERR(kafka_producer_MockProducer_set_abort_transaction_error_err(p->mock, error, &ffi_err));
     else {
         error_discard(error);
         free(field);
-        napi_throw_type_error(env, NULL, "the field must be send, flush, partitionsFor or close");
+        napi_throw_type_error(env, NULL, "the field must be one of the mock's error fields");
         return NULL;
     }
     free(field);
@@ -1960,7 +2312,9 @@ napi_value js_mock_producer_complete_next(napi_env env, napi_callback_info info)
 }
 
 // mockProducerState(handle, which): Java's closed() for "closed", flushed()
-// for "flushed".
+// for "flushed", transactionInitialized(), transactionInFlight(),
+// transactionCommitted(), transactionAborted() and sentOffsets() for their
+// names, each a boolean, and commitCount() for "commitCount", a bigint.
 napi_value js_mock_producer_state(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2];
@@ -1978,11 +2332,25 @@ napi_value js_mock_producer_state(napi_env env, napi_callback_info info) {
     kafka_common_Error_t* ffi_err = NULL;
     kafka_common_Error_t* err = NULL;
     int8_t state = 0;
+    int64_t count = 0;
+    int is_count = 0;
     if (strcmp(which, "closed") == 0) err = FFI_SET(state, kafka_producer_MockProducer_closed_err(p->mock, &ffi_err));
     else if (strcmp(which, "flushed") == 0) err = FFI_SET(state, kafka_producer_MockProducer_flushed_err(p->mock, &ffi_err));
-    else {
+    else if (strcmp(which, "transactionInitialized") == 0)
+        err = FFI_SET(state, kafka_producer_MockProducer_transaction_initialized_err(p->mock, &ffi_err));
+    else if (strcmp(which, "transactionInFlight") == 0)
+        err = FFI_SET(state, kafka_producer_MockProducer_transaction_in_flight_err(p->mock, &ffi_err));
+    else if (strcmp(which, "transactionCommitted") == 0)
+        err = FFI_SET(state, kafka_producer_MockProducer_transaction_committed_err(p->mock, &ffi_err));
+    else if (strcmp(which, "transactionAborted") == 0)
+        err = FFI_SET(state, kafka_producer_MockProducer_transaction_aborted_err(p->mock, &ffi_err));
+    else if (strcmp(which, "sentOffsets") == 0) err = FFI_SET(state, kafka_producer_MockProducer_sent_offsets_err(p->mock, &ffi_err));
+    else if (strcmp(which, "commitCount") == 0) {
+        is_count = 1;
+        err = FFI_SET(count, kafka_producer_MockProducer_commit_count_err(p->mock, &ffi_err));
+    } else {
         free(which);
-        napi_throw_type_error(env, NULL, "the state must be closed or flushed");
+        napi_throw_type_error(env, NULL, "the state must be one of the mock's readers");
         return NULL;
     }
     free(which);
@@ -1991,7 +2359,8 @@ napi_value js_mock_producer_state(napi_env env, napi_callback_info info) {
         return NULL;
     }
     napi_value result;
-    NAPI_CHECK(env, napi_get_boolean(env, state != 0, &result), NULL);
+    if (is_count) NAPI_CHECK(env, napi_create_bigint_int64(env, count, &result), NULL);
+    else NAPI_CHECK(env, napi_get_boolean(env, state != 0, &result), NULL);
     return result;
 }
 
@@ -2020,6 +2389,8 @@ napi_value js_producer_stats(napi_env env, napi_callback_info info) {
         || stat_put(env, obj, "deferralsReleased", &stat_deferrals_released)
         || stat_put(env, obj, "bufferRefsTaken", &stat_buffer_refs_taken)
         || stat_put(env, obj, "bufferRefsReleased", &stat_buffer_refs_released)
+        || stat_put(env, obj, "groupMetadataMade", &stat_group_metadata_made)
+        || stat_put(env, obj, "groupMetadataFreed", &stat_group_metadata_freed)
         || mock_values_stats_put(env, obj) != 0) {
         js_throw_last_napi_error(env, "producerStats");
         return NULL;
