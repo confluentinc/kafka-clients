@@ -86,6 +86,13 @@ interface RecordMetadataFields {
   serializedValueSize: number;
 }
 
+/**
+ * A mock's consumer group offsets, as the addon reads them (native/producer.c,
+ * group_offsets_to_js): [groupId, entries] pairs, each entry topic,
+ * partition, offset, leader epoch (-1 for none) and metadata.
+ */
+type NativeGroupOffsets = Array<[string, Array<[string, number, bigint | null, number?, string?]>]>;
+
 /** A native producer handle (native/producer.c), opaque to JavaScript. */
 type ProducerHandle = object;
 
@@ -129,6 +136,9 @@ interface ProducerStats {
   mockRecordsFreed: number;
   injectedMade: number;
   injectedFreed: number;
+  // The C implementations of ConsumerGroupMetadata sendOffsetsToTransaction registers, made and freed.
+  groupMetadataMade: number;
+  groupMetadataFreed: number;
 }
 
 /** The counts of native/error.c, for the memory tests: owned errors received, made, freed and given to the core. */
@@ -355,6 +365,19 @@ interface Native {
     onComplete: (error: unknown, closedNow: boolean) => void,
   ): void;
   producerPump(handle: ProducerHandle): void;
+  // Java's initTransactions(), beginTransaction(), commitTransaction() or
+  // abortTransaction() through its _cb twin on the producer's view.
+  producerTransaction(handle: ProducerHandle, op: 'init' | 'begin' | 'commit' | 'abort', onComplete: (error: unknown) => void): void;
+  // Java's sendOffsetsToTransaction through its _cb twin: the offsets as
+  // consumerCommitSync takes them, or null, and the group metadata's fields,
+  // registered as a C implementation of ConsumerGroupMetadata, or null; a
+  // null goes to the FFI as NULL, which refuses it.
+  producerSendOffsetsToTransaction(
+    handle: ProducerHandle,
+    offsets: Array<[[string | null, number] | null, [bigint, number, string] | null]> | null,
+    group: [string, number, string, string | null] | null,
+    onComplete: (error: unknown) => void,
+  ): void;
   // A native producer handle over the FFI's MockProducer, Java's
   // MockProducer(autoComplete, null, null, null): every producer* function
   // takes it, through its __as_Producer view.
@@ -376,15 +399,51 @@ interface Native {
       partition?: number,
     ) => string | undefined | Promise<string | undefined>,
   ): void;
-  // The records the mock holds, the app's own, in send order.
-  mockProducerHistory(handle: ProducerHandle): object[];
+  // The records the mock holds, the app's own, in send order: all of them
+  // since clear() (Java's history()), or, with `uncommitted`, those of the
+  // transaction in flight (Java's uncommittedRecords()).
+  mockProducerHistory(handle: ProducerHandle, uncommitted: boolean): object[];
+  // The offsets of the transaction in flight (Java's uncommittedOffsets()),
+  // as [groupId, entries] pairs, each entry as consumerCommitted reads it,
+  // or, with `history`, one such array per commit (Java's
+  // consumerGroupOffsetsHistory()).
+  mockProducerOffsets(handle: ProducerHandle, history: false): NativeGroupOffsets;
+  mockProducerOffsets(handle: ProducerHandle, history: true): NativeGroupOffsets[];
+  // Java's fenceProducer(): throws the core's error.
+  mockProducerFence(handle: ProducerHandle): void;
   mockProducerClear(handle: ProducerHandle): void;
   // Java's public error field of the mock, set to `error` or cleared by null.
-  mockProducerSetError(handle: ProducerHandle, field: 'send' | 'flush' | 'partitionsFor' | 'close', error: Error | null): void;
+  mockProducerSetError(
+    handle: ProducerHandle,
+    field:
+      | 'send'
+      | 'flush'
+      | 'partitionsFor'
+      | 'close'
+      | 'initTransaction'
+      | 'beginTransaction'
+      | 'sendOffsetsToTransaction'
+      | 'commitTransaction'
+      | 'abortTransaction',
+    error: Error | null,
+  ): void;
   // Java's errorNext(error), completeNext() for null: whether a send waited.
   mockProducerCompleteNext(handle: ProducerHandle, error: Error | null): boolean;
-  // Java's closed() or flushed().
-  mockProducerState(handle: ProducerHandle, which: 'closed' | 'flushed'): boolean;
+  // Java's closed(), flushed(), transactionInitialized(),
+  // transactionInFlight(), transactionCommitted(), transactionAborted() or
+  // sentOffsets(); commitCount() a bigint.
+  mockProducerState(
+    handle: ProducerHandle,
+    which:
+      | 'closed'
+      | 'flushed'
+      | 'transactionInitialized'
+      | 'transactionInFlight'
+      | 'transactionCommitted'
+      | 'transactionAborted'
+      | 'sentOffsets',
+  ): boolean;
+  mockProducerState(handle: ProducerHandle, which: 'commitCount'): bigint;
   // A wait on a record's future through get_cb (timeoutMs null) or
   // get_with_timeout_cb; `done` runs once it completed, from the producer's
   // drain, or inside the call once the producer is destroyed. timedOut: the

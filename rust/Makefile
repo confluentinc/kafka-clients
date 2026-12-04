@@ -322,85 +322,19 @@ test-integration-grpc-dotnet-native-aot:
 # javascript/grpc-server/grpc_server.js registers ProducerService,
 # ConsumerService (grpc_consumer.js) and AdminService (grpc_admin.js).
 #
-# THE SKIPS BELOW ARE FOR JAVASCRIPT ONLY. They are defined once, in
-# JS_GRPC_SKIPS, and used only by the two targets below, which only ever run
-# __grpc_js, so no other backend loses coverage. They come in blocks, one per
-# reason, each saying why its scenarios cannot pass on this backend (a core or
-# C FFI limit, or a feature the JS binding leaves out by its rules) and the
-# condition for removing it.
-#
-# Block 1, the producer's transaction tests. The JS producer has no
-# transaction surface (initTransactions /
-# beginTransaction / sendOffsetsToTransaction / commitTransaction /
-# abortTransaction), so grpc-server/grpc_server.js leaves the five transaction
-# RPCs out and they answer gRPC UNIMPLEMENTED (the bodies that read back
-# through a consumer have the ConsumerService of grpc-server/grpc_consumer.js).
-# Every `multilanguage_test!`
-# case that calls the transaction API is listed, one per line, by its module:
-# the producer transaction suite but its idempotent-producer case
-# (test_producer_id_expiration_with_no_transactions, which runs), the bounce
-# test and the transactional producer's authentication failure.
-# REMOVE them when the JS producer implements transactions.
-#
-# Every `multilanguage_consumer_test!` scenario passes on this backend, so none
-# has a block.
-#
-# With all of them gone, remove JS_GRPC_SKIPS (the definition below and its uses in
-# test-integration-grpc-js and test-integration-grpc-js-native).
+# The targets skip no scenario: the arm runs every `multilanguage_test!`,
+# `multilanguage_consumer_test!` and `multilanguage_admin_test!` case, the
+# producer's transaction cases included.
 #
 # Plain `cargo test`, with the other arms' features: the test selection has no
 # section for the JavaScript arm, so the arm runs whole whatever TEST_SELECTION
 # names.
-JS_GRPC_SKIPS = --skip client_authentication_failure_test::test_transactional_producer_with_invalid_credentials \
-	--skip producer_transactions_test::test_abort_transaction_timeout \
-	--skip producer_transactions_test::test_aborted_transaction_records_are_discarded \
-	--skip producer_transactions_test::test_bump_transactional_epoch_with_tv2_disabled \
-	--skip producer_transactions_test::test_bump_transactional_epoch_with_tv2_enabled \
-	--skip producer_transactions_test::test_commit_transaction_timeout \
-	--skip producer_transactions_test::test_consecutively_run_init_transactions \
-	--skip producer_transactions_test::test_consume_transform_produce_with_offsets \
-	--skip producer_transactions_test::test_consume_transform_produce_with_offsets_tv0 \
-	--skip producer_transactions_test::test_consume_transform_produce_with_offsets_tv1 \
-	--skip producer_transactions_test::test_delayed_fetch_includes_aborted_transaction \
-	--skip producer_transactions_test::test_empty_abort_after_commit \
-	--skip producer_transactions_test::test_failure_to_fence_epoch_tv1 \
-	--skip producer_transactions_test::test_failure_to_fence_epoch_tv2 \
-	--skip producer_transactions_test::test_fatal_error_after_invalid_producer_id_mapping_with_tv1 \
-	--skip producer_transactions_test::test_fatal_error_after_invalid_producer_id_mapping_with_tv2 \
-	--skip producer_transactions_test::test_fence_after_producer_commit \
-	--skip producer_transactions_test::test_fence_before_producer_commit \
-	--skip producer_transactions_test::test_fencing_on_commit \
-	--skip producer_transactions_test::test_fencing_on_send \
-	--skip producer_transactions_test::test_fencing_on_send_offsets \
-	--skip producer_transactions_test::test_fencing_on_transaction_expiration \
-	--skip producer_transactions_test::test_idempotent_produce_survives_a_forced_epoch_bump \
-	--skip producer_transactions_test::test_init_transactions_timeout \
-	--skip producer_transactions_test::test_multiple_markers_one_leader \
-	--skip producer_transactions_test::test_offset_metadata_in_send_offsets_to_transaction \
-	--skip producer_transactions_test::test_read_committed_consumer_should_not_see_undecided_data \
-	--skip producer_transactions_test::test_send_offsets_to_transaction_timeout \
-	--skip producer_transactions_test::test_send_offsets_with_group_metadata \
-	--skip producer_transactions_test::test_transaction_after_producer_id_expires_with_tv1 \
-	--skip producer_transactions_test::test_transaction_after_producer_id_expires_with_tv2 \
-	--skip producer_transactions_test::test_transaction_after_transaction_id_expires_but_producer_id_remains \
-	--skip producer_transactions_test::test_transaction_with_and_without_send \
-	--skip producer_transactions_test::test_transaction_with_and_without_send_tv0 \
-	--skip producer_transactions_test::test_transaction_with_and_without_send_tv1 \
-	--skip producer_transactions_test::test_transaction_with_invalid_send_and_end_txn_request_sent \
-	--skip producer_transactions_test::test_transaction_with_invalid_send_and_end_txn_request_sent_tv0 \
-	--skip producer_transactions_test::test_transaction_with_invalid_send_and_end_txn_request_sent_tv1 \
-	--skip producer_transactions_test::test_transactional_producer_single_broker_max_in_flight_one \
-	--skip producer_transactions_test::test_transactional_records_are_visible_only_after_commit \
-	--skip transactions_bounce_test::test_with_group_metadata
-
 test-integration-grpc-js:
-	cargo test --all-features --test integration -- __grpc_js \
-		$(JS_GRPC_SKIPS)
+	cargo test --all-features --test integration -- __grpc_js
 
 test-integration-grpc-js-native:
 	MULTILANG_BACKEND_MODE=native \
-		cargo test --all-features --test integration -- __grpc_js \
-		$(JS_GRPC_SKIPS)
+		cargo test --all-features --test integration -- __grpc_js
 
 # ── Chaos runs of the JavaScript producer and consumer ───────────────────
 #
