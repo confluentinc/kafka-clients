@@ -1536,6 +1536,134 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   `NODE_DEBUG=confluent_kafka`; no constructor takes a logger or an error
   callback.
 
+### Transactions
+
+The rules are the JS conventions' (Futures and waiting: the transaction
+calls, Q51; Signatures; Threads and callbacks, Q46). The decisions they rest
+on are `DECISIONS.md` entries 56 to 61. What this binding adds:
+
+- **The native layer** (`native/producer.c`, "transactions"). The four calls
+  without arguments are one addon function, `producerTransaction(handle, op,
+  done)`, `op` being `init`, `begin`, `commit` or `abort`, which calls
+  `kafka_producer_Producer_init_transactions_cb`, `_begin_transaction_cb`,
+  `_commit_transaction_cb` or `_abort_transaction_cb` on the producer's view, a
+  `KafkaProducer`'s or a `MockProducer`'s, with a `TxnCtx` as its opaque;
+  `producerSendOffsetsToTransaction(handle, offsets, group, done)` calls
+  `kafka_producer_Producer_send_offsets_to_transaction_cb`. Each is a counted
+  call ("Threads and liveness": `cbq_call_begin` right before it,
+  `cbq_call_end` last in `txn_on_complete`), so a pending transaction call
+  keeps Node running until its answer, on a closed producer too, and its
+  completion runs in the producer's drain (boundary rules 3 and 4). The
+  completion copies the core's owned error into JavaScript and frees it before
+  `done` runs (rule 9).
+- **The offsets** cross as `commitSync({ offsets })`'s do
+  (`src/internal/offset_entries.ts`, shared with the consumer, and
+  `offset_map_from_js` in `native/values.c`): a `kafka_Map_t` of
+  `TopicPartition` to `OffsetAndMetadata`, which the FFI copies during the
+  call, so the addon frees it right after. A null map, key or value goes to
+  the FFI as NULL, which refuses it, so the two calls answer them alike.
+- **The group metadata is a C implementation** of
+  `kafka_consumer_ConsumerGroupMetadata_t`, made with
+  `kafka_consumer_ConsumerGroupMetadata_new_err` over `GroupMetadataImpl`, a
+  copy of the four fields JavaScript gives (`group_metadata_from_js`): three
+  owned strings, the instance id NULL for none, and the generation id. Its
+  four getters only read the copy, so they are safe from any thread and at
+  the same time, as the FFI requires; they run on a core thread after the
+  call has returned. The copy has two owners, both on the JS thread
+  (`owners`): the addon function, which destroys the registration's handle
+  right after the call, the core keeping its own reference, and the call's
+  completion, since the FFI reads the metadata until every operation it was
+  passed to has completed. Whichever ends last frees it
+  (`group_metadata_free`). So any `ConsumerGroupMetadata` is taken, a
+  `MockConsumer`'s or one built through `internalCreate` included, as in
+  Java: the class stays plain TypeScript and calls no addon, where Python's
+  passes the consumer's native handle and refuses a mock consumer's. A
+  `null` group is passed as NULL, which the FFI answers with Java's
+  `IllegalArgumentError` "Consumer group metadata could not be null"; a NUL
+  in one of its strings is `js_string_dup`'s `TypeError` (boundary rule 1).
+  `producerStats()`, for the memory tests, counts the copies made and freed.
+- **The TypeScript layer** (`src/internal/transaction_calls.ts`, used by
+  `KafkaProducer` and `MockProducer`): the form of the arguments (the four
+  calls take none; `sendOffsetsToTransaction` takes only
+  `{ offsets, groupMetadata }`, Java's two parameters), then the run-time
+  types (`offsets` a `TopicPartitionMap`, a `Map` refused with the hint;
+  `groupMetadata` a `ConsumerGroupMetadata` or `null`, a plain object
+  refused with the hint), each a rejection, never a throw (JS conventions,
+  Errors, Q34). No state is kept (Q61): a closed or non-transactional
+  producer gets the core's error with Java's message.
+- **The binding's one check of its own**: the send callback's mark refuses
+  the five calls of its own `KafkaProducer`, after the form and type checks
+  (boundary rule 1's list, `DECISIONS.md` entry 56). A `MockProducer` makes
+  none, as Java's mock makes none.
+- **Where the client answers otherwise than Java, and the core's items**
+  (each client deviation is marked in the TSDoc and the README; the core's
+  items are for the core team, in their own pull request):
+  - `beginTransaction()` returns a Promise *(as in Python: Java's returns at
+    once)*; its `_cb` twin waits.
+  - A transaction call made while another is pending rejects with the FFI's
+    `ConcurrentModificationError` "Transactional methods of KafkaProducer are
+    not safe for concurrent access.", where Java's second
+    `initTransactions()`, `commitTransaction()` or `abortTransaction()`
+    shares the pending result and another call throws
+    `IllegalStateException` (core). A `MockProducer`, on the same path,
+    answers so too, where Java's mock answers each call from its state.
+  - The core's `_cb` commit and abort wait, after a successful commit or
+    abort, with no time limit, for the reports of the callbacks registered
+    before they ended, even when called from a callback's synchronous part,
+    where the blocking forms skip that wait in a callback (core). So a slow
+    callback Promise delays the call and one that never settles keeps it
+    pending, where Java's commit times out after `max.block.ms`; the busy
+    flag is released before that wait, so another transaction call, such as
+    the next `beginTransaction()`, is not refused meanwhile. An awaited one in
+    a send callback therefore never settles, although the transaction ended. The
+    mark keeps a `KafkaProducer`'s apps from reaching it; a `MockProducer`,
+    which has no mark, still can, and its TSDoc says so.
+  - `sendOffsetsToTransaction`'s null map is reported before the
+    transaction-manager and closed checks, where Java checks those first (the
+    producer package's documentation), and
+    on the mock a null group is `IllegalArgumentError`, where Java's mock
+    throws `NullPointerException` (core; `MockProducerTest`'s
+    null-metadata test is left out, entry 58).
+  - The core's `MockProducer` commits or aborts inside the FFI call, before
+    the JavaScript callbacks of the records it flushes run, so a callback that
+    throws rejects `commitTransaction()` or `abortTransaction()` although the
+    transaction ended, where Java's mock stops at the throw (core).
+  - `kafka_producer_MockProducer_fence_producer`'s doc comment in the C header
+    starts with `complete_next`'s text (core, docs only).
+- **Used as the conventions say, and so not tested** (How the client is
+  used): a send or a `beginTransaction()` not awaited before the next call
+  is a misuse, documented in the README ("Transactions"), with no test
+  (entry 61). What it does: a send that reaches the core outside a
+  transaction rejects with Java's `IllegalStateError`, and, as in Java, its
+  record is appended anyway and is committed with the first later
+  transaction that writes to its partition; until then a commit that doesn't
+  write there waits for it and rejects with `TimeoutError` after
+  `max.block.ms`, an abort fails the record, and `close()` waits until it
+  expires. The broker tests pin a send made outside one.
+- **The broker tests** (`test/integration/transactions.test.js`) check what
+  a reader gets with the client's own consumer, `read_committed` and
+  `read_uncommitted`, and the committed offsets with its `committed()`; the
+  admin client checks what no reader sees, `describeTransactions` for the
+  coordinator's state after a close and `fenceProducers` for fencing (entry
+  57). The scratch broker's PLAINTEXT listener is on the published port
+  (entry 60).
+- **The gRPC server** serves the five RPCs (`grpc-server/grpc_server.js`),
+  each `await producer.<call>()`, an error going out through
+  `kafkaErrorToProto`; `SendOffsetsToTransaction` reads its
+  `group_metadata_id` from the `ConsumerService` the `ProducerService` is
+  built with (`groupMetadataFor(id)`), as Python's servers share their
+  registry. The Rust harness runs every transaction case on the
+  `__grpc_js` arm.
+- **The rule linter** knows the calls: `check-waiting-call-promise` follows
+  the ten Promise methods (five on each producer class) to their `_cb` twins,
+  with no entry of its own; `check-zero-copy` allows the two allocations that
+  aren't a record's, a call's `TxnCtx` and the group metadata's copy;
+  `check-completion-order` takes
+  `kafka_consumer_ConsumerGroupMetadata_new_err` as an interface whose
+  getters answer values, with no completion to order (`VALUE_INTERFACES`);
+  `check-exception-word` keeps the mock's five setters' parameters, Java's
+  public fields.
+
 ### The admin client
 
 The rules are the JS conventions' (Scope, Class family, Futures and
@@ -1686,7 +1814,7 @@ adds:
   argument the server refuses is `LOCAL_ILLEGAL_ARGUMENT` "js server: ...".
   The Rust harness runs `multilanguage_admin_test!`'s `__grpc_js` arm through
   `multilanguage_admin_js_test!` and `JsGrpcFactory`'s `AdminBackendFactory`;
-  every admin case runs, so `JS_GRPC_SKIPS` has no admin entry.
+  every admin case runs.
   `test/grpc_server/admin_service.test.js` calls the handlers in-process,
   every RPC of the proto included.
 - **The rule linter reads the admin client as it reads the producer** (The
@@ -1873,10 +2001,16 @@ The layout is the JS conventions' (Layout and modules).
   `grpc_admin_translate.js`) and serves, over the public API, the
   `ProducerService`, the `AdminService` ("The admin client") and the chaos
   harness's `ChaosWorkloadService` (`verifiable_clients/chaos_workload.js`),
-  with an image on port 50054; the consumer service comes with its client. The Rust harness runs
-  it as `BackendKind::Js`, one backend, and its `JS_GRPC_SKIPS` list
-  (`rust/Makefile`) gives each skip a reason and a removal condition (JS
-  conventions, Tests).
+  with an image on port 50054, and the `ConsumerService`
+  (`grpc_consumer.js`, `grpc_consumer_translate.js`). The Rust harness runs
+  it as `BackendKind::Js`, one backend, and skips no case on it: the
+  `JS_GRPC_SKIPS` list the JS conventions' Tests group names is gone from
+  `rust/Makefile`, its last block, the transaction cases, with the producer's
+  transactions **(conventions conflict**: the JS conventions still describe
+  the list; the wording proposed to the rules' owner: "…runs it as
+  `BackendKind::Js`. It's one backend, because JavaScript has one interface,
+  and a case it can't run is skipped with a reason and a removal
+  condition."**)**.
 
 ### Packaging
 

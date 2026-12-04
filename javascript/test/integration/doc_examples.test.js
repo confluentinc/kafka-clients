@@ -20,10 +20,11 @@
 // each run as a user runs it, and what they wrote read back; then the
 // consumer's: its example, its create(), listener, wakeup() and
 // MockConsumer blocks, and examples/consumer.js, each reading back records
-// the producer wrote; then examples/transactional_producer.js and
-// examples/exactly_once.js, whose records a read_committed consumer reads
-// back; then the admin client's blocks, as its producer blocks are run. test/unit/producer/index.test.js runs the producer's blocks
-// without a broker.
+// the producer wrote; then examples/transactional_producer.js,
+// examples/exactly_once.js and the Transactions block, whose records a
+// read_committed consumer reads back; then the admin client's blocks, as its
+// producer blocks are run. test/unit/producer/index.test.js runs the
+// producer's blocks without a broker.
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -433,6 +434,31 @@ async function readCommitted(topic, n) {
     );
   },
   60_000,
+);
+
+(SKIP ? test.skip : test)(
+  "README's Transactions block commits its three records, which read_committed reads back",
+  async () => {
+    const topic = freshTopic('transactions-block');
+    await createTopic(BOOTSTRAP, topic);
+    const { run, error } = await runBlock(jsBlock('README.md', 'Transactions', 'initTransactions'), {
+      replace: [
+        ["'bootstrap.servers': 'localhost:9092'", `'bootstrap.servers': ${JSON.stringify(BOOTSTRAP)}`],
+        ["'transactional.id': 'demo-txn'", `'transactional.id': ${JSON.stringify(`${topic}-txn`)}`],
+        ["topic: 'demo'", `topic: ${JSON.stringify(topic)}`],
+      ],
+    });
+    assert.equal(error, undefined);
+    assert.equal(run.created.length, 1);
+    assert.deepEqual(run.printed, ['committed 3 records']);
+    // The sends are awaited together, so their order is not promised.
+    assert.deepEqual((await readCommitted(topic, 3)).sort(), [
+      ['a', 'value-a'],
+      ['b', 'value-b'],
+      ['c', 'value-c'],
+    ]);
+  },
+  90_000,
 );
 
 // ---- the README's admin blocks --------------------------------------------------------

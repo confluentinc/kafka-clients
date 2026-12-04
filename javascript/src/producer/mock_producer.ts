@@ -324,7 +324,11 @@ export class MockProducer<K, V> implements Producer<K, V> {
   /**
    * @remarks The mock's transaction state is the core's mock's. A
    * `MockProducer` refuses no transaction call in its send callbacks, as
-   * Java's mock doesn't.
+   * Java's mock doesn't. A transaction call made while another is pending
+   * rejects with `ConcurrentModificationError`, as the producer's does
+   * *(deviation: Java's mock answers each call from its state. Why: the
+   * core's mock takes the producer's path. Goes when: the FFI answers as Java
+   * does.)*
    */
   initTransactions(): Promise<void>;
   initTransactions(options?: unknown): Promise<void> {
@@ -336,6 +340,12 @@ export class MockProducer<K, V> implements Producer<K, V> {
     return transaction(this.#handle, 'begin', options, arguments.length, NO_REFUSAL);
   }
 
+  /**
+   * @remarks A `null` `groupMetadata` rejects with `IllegalArgumentError`
+   * "Consumer group metadata could not be null" *(deviation: Java's mock
+   * throws `NullPointerException`. Why: the FFI checks its mandatory
+   * parameters. Goes when: the FFI's mock throws Java's error.)*
+   */
   sendOffsetsToTransaction(options: {
     /**
      * The offsets to commit: the next message your application will consume
