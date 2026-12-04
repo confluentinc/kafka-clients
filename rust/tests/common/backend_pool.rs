@@ -119,8 +119,8 @@ pub enum BackendKind {
     /// (since the producer M12/P1 work) and `AdminService` (since M15/P14, over the
     /// binding's `IAsyncAdmin`).
     DotnetAsync,
-    /// The Node.js producer (`javascript/grpc-server/grpc_server.js`). Serves only
-    /// `ProducerService`; see that file for the RPCs it leaves unimplemented.
+    /// The Node.js binding (`javascript/grpc-server/grpc_server.js`). Serves
+    /// `ProducerService`, `ConsumerService` and `AdminService`, every RPC of each.
     Js,
 }
 
