@@ -70,7 +70,7 @@ KAFKA_PORT ?= 39092
 # $(CONFLUENT_KAFKA_LIB_DIR) and its header under $(CONFLUENT_KAFKA_INCLUDE_DIR):
 # the repository root's Makefile orders that (`build-javascript` depends on the
 # Rust build); run standalone, build it first.
-# The gRPC server of the Rust multilanguage harness's `__grpc_js` producer and admin arms
+# The gRPC server of the Rust multilanguage harness's `__grpc_js` producer, consumer and admin arms
 # (grpc-server/grpc_server.js; see rust/tests/common/backend_pool.rs). Its two packages are
 # pinned once, in package.json's devDependencies: `npm ci` installs them in
 # node_modules/, where the server finds them natively, and Dockerfile.grpc
@@ -322,13 +322,15 @@ test-asan: build
 	cd $(ASAN_DIR) && LD_PRELOAD="$$(gcc -print-file-name=libasan.so)" ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
 	  $(NODE) $(JEST) --ci $(JEST_ARGS) --selectProjects unit memory
 
-# A short stress of the producer (test/stress/; JS conventions, Tests, Q68):
-# a million records sent in batches whose sends are awaited together, under
-# buffer pressure, and producers made, used and closed one after another, at
-# most a few minutes. Against KAFKA_BOOTSTRAP_SERVERS when set, otherwise
-# against a scratch broker started and removed as for test-integration;
-# `test` runs it after the broker-backed tests, so the two never hold a
-# broker at once. STRESS_RECORDS and STRESS_PRODUCERS scale it down.
+# A short stress of the producer and of the consumer (test/stress/; JS
+# conventions, Tests, Q68): a million records sent in batches whose sends are
+# awaited together, under buffer pressure, and producers made, used and closed
+# one after another; and a million records polled through StringDeserializers,
+# each read once; at most a few minutes. Against KAFKA_BOOTSTRAP_SERVERS when
+# set, otherwise against a scratch broker started and removed as for
+# test-integration; `test` runs it after the broker-backed tests, so the two
+# never hold a broker at once. STRESS_RECORDS and STRESS_PRODUCERS scale it
+# down.
 test-stress: build
 	@if [ -n "$$KAFKA_BOOTSTRAP_SERVERS" ]; then \
 	  $(JEST_RUN) stress --runInBand; \
@@ -351,11 +353,12 @@ test-stress: build
 	  exit $$status; \
 	fi
 
-# The producer soak (verifiable_clients/soak/soak_check.js; JS conventions,
-# Tests, Q68): soakclient.js for SOAK_HOURS hours, judged on its steady state
-# after the warm-up: the RSS, the heap and the external memory may not keep
-# growing, the open file descriptors and threads stay flat, and every delivery
-# callback runs once. Against KAFKA_BOOTSTRAP_SERVERS when set, otherwise
+# The soak (verifiable_clients/soak/soak_check.js; JS conventions, Tests,
+# Q68): soakclient.js, its producer and its consumer, for SOAK_HOURS hours,
+# judged on its steady state after the warm-up: the RSS, the heap and the
+# external memory may not keep growing, the open file descriptors and threads
+# stay flat, every delivery callback runs once, and the consumer misses no
+# record. Against KAFKA_BOOTSTRAP_SERVERS when set, otherwise
 # against a scratch broker started and removed as for test-integration. Its
 # report and the client's metrics go to SOAK_OUT. By hand, or weekly
 # (.semaphore/soak-javascript.yml); never part of `test`. SOAK_ARGS goes to
@@ -438,6 +441,13 @@ security-certs:
 	  > kafka_server_jaas.conf; \
 	rm -f ./*.csr ./*.ext; chmod a+r ./*
 
+# The files the SSL broker runs: the producer's and the consumer's SSL tests,
+# the consumer's broker tests again, over the TLS listener
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), and the admin client's
+# SSL test.
+SSL_TESTS = test/integration/ssl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
+  test/integration/admin_ssl.test.js
+
 # SSL on KAFKA_SSL_PORT + 1 (server authentication only) and mTLS on
 # KAFKA_SSL_PORT + 2 (ssl.client.auth required), PLAINTEXT on KAFKA_SSL_PORT.
 test-integration-ssl: build security-certs
@@ -451,16 +461,19 @@ test-integration-ssl: build security-certs
 	  $(KAFKA_IMAGE) >/dev/null || exit 1; \
 	status=0; \
 	KAFKA_SECURITY_DIR='$(SECURITY_DIR)' KAFKA_SSL_PLAINTEXT_BOOTSTRAP_SERVERS=localhost:$$p \
-	  KAFKA_SSL_BOOTSTRAP_SERVERS=localhost:$$tls KAFKA_MTLS_BOOTSTRAP_SERVERS=localhost:$$mtls \
-	  $(NODE) $(JEST) --ci $(or $(JEST_ARGS),test/integration/ssl.test.js test/integration/admin_ssl.test.js) --selectProjects integration --runInBand || status=$$?; \
+	  KAFKA_SSL_BOOTSTRAP_SERVERS=localhost:$$tls KAFKA_MTLS_BOOTSTRAP_SERVERS=localhost:$$mtls KAFKA_TEST_LISTENER=SSL \
+	  $(NODE) $(JEST) --ci $(or $(JEST_ARGS),$(SSL_TESTS)) --selectProjects integration --runInBand || status=$$?; \
 	docker rm -f $(KAFKA_SSL_CONTAINER) >/dev/null 2>&1 || true; \
 	exit $$status
 
-# The files the SASL broker runs: the producer's SASL test, the admin client's
-# ACL, authorization and delegation-token tests, and the admin examples, whose
+# The files the SASL broker runs: the producer's and the consumer's SASL tests,
+# the consumer's broker tests again, over the SASL_SSL listener as admin
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), the admin client's ACL,
+# authorization and delegation-token tests, and the admin examples, whose
 # token examples run against this broker's token secret (the others skip
 # without KAFKA_BOOTSTRAP_SERVERS).
-SASL_TESTS = test/integration/sasl.test.js test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
+SASL_TESTS = test/integration/sasl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
+  test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
 
 # SASL_PLAINTEXT on KAFKA_SASL_PORT + 1 and SASL_SSL on KAFKA_SASL_PORT + 2,
 # both SASL/PLAIN, PLAINTEXT on KAFKA_SASL_PORT, under the StandardAuthorizer:
@@ -484,7 +497,7 @@ test-integration-sasl: build security-certs
 	status=0; \
 	KAFKA_SECURITY_DIR='$(SECURITY_DIR)' KAFKA_SASL_ADMIN_BOOTSTRAP_SERVERS=localhost:$$p \
 	  KAFKA_SASL_PLAINTEXT_BOOTSTRAP_SERVERS=localhost:$$plain KAFKA_SASL_SSL_BOOTSTRAP_SERVERS=localhost:$$tls \
-	  KAFKA_SASL_CONTAINER=$(KAFKA_SASL_CONTAINER) \
+	  KAFKA_SASL_CONTAINER=$(KAFKA_SASL_CONTAINER) KAFKA_TEST_LISTENER=SASL_SSL \
 	  $(NODE) $(JEST) --ci $(or $(JEST_ARGS),$(SASL_TESTS)) --selectProjects integration --runInBand || status=$$?; \
 	docker rm -f $(KAFKA_SASL_CONTAINER) >/dev/null 2>&1 || true; \
 	exit $$status

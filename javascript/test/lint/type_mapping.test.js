@@ -171,6 +171,38 @@ test('a Duration is a number of milliseconds or a Temporal.Duration, nothing els
   assert.deepEqual(findings(r), ['Typed.pause: parameter timeout: Java Duration is not TypeScript number | { other(): void; }']);
 });
 
+test("a bare Duration is named after its own Java form, not after the set's first one-parameter form", () => {
+  // MockConsumer declares commitSync(Map offsets) before commitSync(Duration timeout).
+  const commit = javaClass('clients.producer.Committer', {
+    overloads: [
+      method('commit', ['Map<String, Long>'], { return_type: 'void', param_names: ['offsets'] }),
+      method('commit', ['Duration'], { return_type: 'void', param_names: ['timeout'] }),
+    ],
+  });
+  const duration = "number | { readonly [Symbol.toStringTag]: 'Temporal.Duration'; total(options: { unit: 'millisecond' }): number }";
+  const r = lint(
+    project({
+      'tsconfig.json': TSCONFIG,
+      'java-index.json': javaIndex([...classes, commit]),
+      ...FILES,
+      ...LIB,
+      'src/producer/typed.ts': TYPED_TS,
+      'src/common/kafka_future.ts': FUTURE_TS,
+      'src/producer/committer.ts': `export class Committer {
+  commit(options: { offsets: Map<string, bigint | number>; timeout?: never }): void;
+  commit(offsets: Map<string, bigint | number>): void;
+  commit(options: { timeout: ${duration}; offsets?: never }): void;
+  commit(timeout: ${duration}): void;
+  commit(options: unknown): void { void options; }
+}
+`,
+    }),
+    [RULE],
+  );
+  assert.deepEqual(findings(r), []);
+  assert.equal(r.status, 0);
+});
+
 test('a union holding the translated class and more is a mismatch', () => {
   const r = lint(
     fixture({ 'src/producer/typed.ts': TYPED_TS.replace('future(): KafkaFuture<Rec>', 'future(): KafkaFuture<Rec | string>') }),
@@ -462,7 +494,7 @@ test("a serializer's serialize may also return a Promise of the bytes it takes (
   assert.match(findings(r)[0], /^Serializer\.serialize: return: Java byte\[\] is not TypeScript /);
 });
 
-test('a Java array or collection taken is any iterable; one returned is an array, a Set, or the TopicPartition, MetricName, Uuid, ConfigResource, TopicPartitionReplica, AclBinding, AclBindingFilter, ClientQuotaEntity and MemberToRemove collections, a set of Uuid included; integer keys are a Map of numbers; an OptionalLong is a bigint or null', () => {
+test('a Java array or collection taken is any iterable; one returned is an array, a Set, or the TopicPartition, MetricName, Uuid, ConfigResource, TopicPartitionReplica, AclBinding, AclBindingFilter, ClientQuotaEntity and MemberToRemove collections, a set of Uuid included; a map keyed by strings is a Map of its values; integer keys are a Map of numbers; an OptionalLong is a bigint or null', () => {
   const coll = javaClass('clients.producer.Coll', {
     overloads: [
       method('take', ['Node[]'], { param_types: ['Node[]'], return_type: 'void', param_names: ['nodes'] }),
@@ -474,6 +506,7 @@ test('a Java array or collection taken is any iterable; one returned is an array
       method('metrics', [], { return_type: 'Map<MetricName, ? extends Metric>' }),
       method('labels', [], { return_type: 'Map<String, String>' }),
       method('label', ['Map'], { param_types: ['Map<String, String>'], return_type: 'void', param_names: ['labels'] }),
+      method('topics', [], { return_type: 'Map<String, List<Node>>' }),
       method('byId', [], { return_type: 'Map<Uuid, Long>' }),
       method('byResource', [], { return_type: 'Map<ConfigResource, Long>' }),
       method('byReplica', [], { return_type: 'Map<TopicPartitionReplica, String>' }),
@@ -510,6 +543,7 @@ test('a Java array or collection taken is any iterable; one returned is an array
     metrics: 'metrics(): MetricNameMap<Metric> { return new MetricNameMap(); }',
     labels: 'labels(): Map<string, string> { return new Map(); }',
     label: 'label(labels: ReadonlyMap<string, string> | Readonly<Record<string, string>>): void { void labels; }',
+    topics: 'topics(): Map<string, Node[]> { return new Map(); }',
     byId: 'byId(): UuidMap<bigint> { return new UuidMap(); }',
     byResource: 'byResource(): ConfigResourceMap<bigint> { return new ConfigResourceMap(); }',
     byReplica: 'byReplica(): TopicPartitionReplicaMap<string> { return new TopicPartitionReplicaMap(); }',
@@ -621,6 +655,11 @@ test('a Java array or collection taken is any iterable; one returned is an array
       'metrics(): Map<MetricName, Metric> { return new Map(); }',
       'Coll.metrics: return: Java Map<MetricName, Metric> is not TypeScript Map<MetricName, Metric>',
     ],
+    [
+      'topics',
+      'topics(): Map<string, Iterable<Node>> { return new Map(); }',
+      'Coll.topics: return: Java Map<String, List<Node>> is not TypeScript Map<string, Iterable<Node>>',
+    ],
   ]) {
     r = lint(files({ ...GOOD, [name]: member }), [RULE]);
     assert.deepEqual(findings(r), [finding], member);
@@ -650,6 +689,152 @@ test("a nested class's members are typed as its Java nested class's, and the nes
   const r = lint(outer('string'), [RULE]);
   assert.equal(r.status, 0, r.text);
   assert.deepEqual(findings(lint(outer('number'), [RULE])), ['Outer.Inner.name: return: Java String is not TypeScript number']);
+});
+
+test("a form the JS conventions leave out (overload_shape.js LEFT_OUT) is not compared: subscribe's pattern is a SubscriptionPattern", () => {
+  const consumer = javaClass('clients.consumer.Consumer', {
+    kind: 'interface',
+    overloads: [
+      method('subscribe', ['Pattern'], { return_type: 'void', param_names: ['pattern'] }),
+      method('subscribe', ['SubscriptionPattern'], { return_type: 'void', param_names: ['pattern'] }),
+    ],
+  });
+  const pattern = javaClass('clients.consumer.SubscriptionPattern');
+  const files = (/** @type {string} */ type) =>
+    project({
+      'tsconfig.json': TSCONFIG,
+      'java-index.json': javaIndex([...classes, consumer, pattern]),
+      ...FILES,
+      ...LIB,
+      'src/producer/typed.ts': TYPED_TS,
+      'src/common/kafka_future.ts': FUTURE_TS,
+      'src/consumer/subscription_pattern.ts': 'export class SubscriptionPattern {\n  pattern(): string { return ""; }\n}\n',
+      'src/consumer/consumer.ts': `import type { SubscriptionPattern } from './subscription_pattern';\nexport interface Consumer {\n  subscribe(options: { pattern: ${type} }): void;\n  subscribe(pattern: ${type}): void;\n}\n`,
+    });
+  let r = lint(files('SubscriptionPattern'), [RULE]);
+  assert.deepEqual(
+    findings(r).filter((f) => f.startsWith('Consumer.')),
+    [],
+    r.text,
+  );
+  // The kept form is still compared.
+  r = lint(files('string'), [RULE]);
+  assert.deepEqual(
+    findings(r).filter((f) => f.startsWith('Consumer.')),
+    [
+      'Consumer.subscribe: option pattern: Java SubscriptionPattern is not TypeScript string',
+      'Consumer.subscribe#2: parameter pattern: Java SubscriptionPattern is not TypeScript string',
+    ],
+  );
+});
+
+test("the serde classes' rows: a deserializer's byte[] or ByteBuffer is a Buffer, a serializer returns Uint8Array, Long | T is bigint | number, Void is null and a UUID a string, there only", () => {
+  const SERDE = 'org.apache.kafka.common.serialization.';
+  const serializer = javaClass('common.serialization.Serializer', {
+    kind: 'interface',
+    overloads: [method('serialize', ['String', 'Object', 'T'], { return_type: 'byte[]', param_names: ['topic', 'headers', 'data'] })],
+  });
+  const deserializer = javaClass('common.serialization.Deserializer', {
+    kind: 'interface',
+    overloads: [
+      method('deserialize', ['String', 'Object', 'byte[]'], { return_type: 'T', param_names: ['topic', 'headers', 'data'] }),
+      method('deserialize', ['String', 'Object', 'ByteBuffer'], { return_type: 'T', param_names: ['topic', 'headers', 'data'] }),
+    ],
+  });
+  /**
+   * A serde class of the fixture: its Java forms, and what implements them.
+   *
+   * @param {string} name
+   * @param {boolean} isSerializer
+   * @param {string} type Java's type of its data
+   * @param {string} supertypeFqn the interface's fqn, or '' for none
+   */
+  const serde = (name, isSerializer, type, supertypeFqn = `${SERDE}${isSerializer ? 'Serializer' : 'Deserializer'}`) =>
+    javaClass(`common.serialization.${name}`, {
+      supertypes: [isSerializer ? `Serializer<${type}>` : `Deserializer<${type}>`],
+      supertype_fqns: [supertypeFqn === '' ? null : supertypeFqn],
+      overloads: isSerializer
+        ? [
+            method('serialize', ['String', type], { return_type: 'byte[]', param_names: ['topic', 'data'] }),
+            method('serialize', ['String', 'Object', 'T'], { return_type: 'byte[]', param_names: ['topic', 'headers', 'data'] }),
+          ]
+        : [
+            method('deserialize', ['String', 'byte[]'], { return_type: type, param_names: ['topic', 'data'] }),
+            method('deserialize', ['String', 'Object', 'ByteBuffer'], { return_type: type, param_names: ['topic', 'headers', 'data'] }),
+          ],
+    });
+  const ts = (/** @type {string} */ name, /** @type {string} */ body) =>
+    `declare class Buffer extends Uint8Array {}\nexport class ${name} {\n  constructor() {}\n${body}\n}\n`;
+  const files = (/** @type {Record<string, string>} */ bodies, /** @type {string} */ longFqn = `${SERDE}Serializer`) =>
+    project({
+      'tsconfig.json': TSCONFIG,
+      'java-index.json': javaIndex([
+        ...classes,
+        serializer,
+        deserializer,
+        serde('LongSerializer', true, 'Long', longFqn),
+        serde('LongDeserializer', false, 'Long'),
+        serde('VoidDeserializer', false, 'Void'),
+        serde('UUIDSerializer', true, 'UUID'),
+      ]),
+      ...FILES,
+      ...LIB,
+      'src/producer/typed.ts': TYPED_TS,
+      'src/common/kafka_future.ts': FUTURE_TS,
+      'src/common/serialization/long_serializer.ts': ts('LongSerializer', bodies.longSerializer),
+      'src/common/serialization/long_deserializer.ts': ts('LongDeserializer', bodies.longDeserializer),
+      'src/common/serialization/void_deserializer.ts': ts('VoidDeserializer', bodies.voidDeserializer),
+      'src/common/serialization/uuid_serializer.ts': ts('UUIDSerializer', bodies.uuidSerializer),
+    });
+  const good = {
+    longSerializer:
+      '  serialize(options: { topic: string; headers: unknown; data: bigint | number | null }): Uint8Array | null { void options; return null; }',
+    longDeserializer:
+      '  deserialize(options: { topic: string; headers: unknown; data: Buffer | null }): bigint | null { void options; return null; }',
+    voidDeserializer:
+      '  deserialize(options: { topic: string; headers: unknown; data: Buffer | null }): null { void options; return null; }',
+    uuidSerializer:
+      '  serialize(options: { topic: string; headers: unknown; data: string | null }): Uint8Array | null { void options; return null; }',
+  };
+  let r = lint(files(good), [RULE]);
+  assert.deepEqual(
+    findings(r).filter((f) => f.includes('Serializer') || f.includes('Deserializer')),
+    [],
+    r.text,
+  );
+  // Each row refuses another type.
+  r = lint(
+    files({
+      longSerializer:
+        '  serialize(options: { topic: string; headers: unknown; data: bigint | null }): Buffer | null { void options; return null; }',
+      longDeserializer:
+        '  deserialize(options: { topic: string; headers: unknown; data: string | null }): bigint | number | null { void options; return null; }',
+      voidDeserializer:
+        '  deserialize(options: { topic: string; headers: unknown; data: Buffer | null }): undefined { void options; return undefined; }',
+      uuidSerializer:
+        '  serialize(options: { topic: string; headers: unknown; data: number | null }): Uint8Array | null { void options; return null; }',
+    }),
+    [RULE],
+  );
+  const bad = findings(r).filter((f) => f.includes('Serializer') || f.includes('Deserializer'));
+  for (const expected of [
+    /^LongSerializer\.serialize: option data: Java Long is not TypeScript /,
+    /^LongDeserializer\.deserialize: option data: Java byte\[\] \| ByteBuffer is not TypeScript string/,
+    /^LongDeserializer\.deserialize: return: Java Long is not TypeScript /,
+    /^VoidDeserializer\.deserialize: return: Java Void is not TypeScript undefined/,
+    /^UUIDSerializer\.serialize: option data: Java UUID is not TypeScript /,
+  ]) {
+    assert.ok(
+      bad.some((f) => expected.test(f)),
+      `${expected}: ${bad.join('\n')}`,
+    );
+  }
+  // A class implementing no serde interface gets no serde row: its return is Java's byte[] returned, a Buffer.
+  r = lint(files(good, ''), [RULE]);
+  assert.ok(
+    findings(r).some((f) => /^LongSerializer\.serialize: return: Java byte\[\] is not TypeScript Uint8Array/.test(f)),
+    r.text,
+  );
 });
 
 test("Admin.create's renamed configs is checked as the configuration, in its { configs } signature and its bare one", () => {

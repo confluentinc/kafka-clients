@@ -30,7 +30,10 @@
 //     most --fd-spread and --thread-spread;
 //   - every callback ran once: the client's SUMMARY line reports no missing
 //     and no duplicate delivery report, every record produced was delivered
-//     or failed, and its verdict is PASS.
+//     or failed, and its verdict is PASS;
+//   - no record was missed: the SUMMARY line's consumer reports no record
+//     missed against its partition's high-water mark, as the Python soak's
+//     verdict requires (duplicates are reported, not failed, as there).
 // It prints a JSON report, also written to <dir>/report.json beside the
 // client's metrics (<dir>/metrics.jsonl) and the descriptor and thread samples
 // (<dir>/handles.jsonl), <dir> being --out or a new temporary directory, and exits 0 on a pass, 1 on a failure and 2 when it
@@ -219,6 +222,7 @@ function judge(run, options) {
     if (Number(s.produced) !== Number(s.delivered) + Number(s.failed)) {
       failures.push(`produced ${s.produced}, but delivered ${s.delivered} and failed ${s.failed}`);
     }
+    if (s.missed !== undefined && s.missed !== '0') failures.push(`the consumer missed ${s.missed} records`);
     if (s.verdict !== 'PASS') failures.push(`the client's verdict: ${s.verdict}`);
   }
   if (run.exitCode !== 0) failures.push(`the client exited with ${run.exitCode}`);

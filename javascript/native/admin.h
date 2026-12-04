@@ -34,12 +34,7 @@ typedef struct {
     CallbackQueue queue;                       // notify hook, tsfn, drain, liveness
     int destroying;                            // the destroy began
     int owners;                                // the handle object, the tsfn, each future's context
-    // The futures JS holds, by the slot number JS keeps (a free slot holds
-    // NULL and is chained through `free_next`).
-    AdminFuture** slots;
-    int32_t* free_next;
-    int32_t slot_count;
-    int32_t free_head;                         // -1: none free
+    SlotTable slots;                           // the AdminFutures JS holds, by the slot number JS keeps
 } Admin;
 
 // Converts the BORROWED value a future delivered into its plain JS shape, or
@@ -249,8 +244,6 @@ void admin_future_drop_borrowed(napi_env env, int32_t slot);
 // pending on failure.
 kafka_common_Node_t* admin_node_from_js(napi_env env, napi_value node);
 kafka_List_t* admin_nodes_from_js(napi_env env, napi_value array, int* is_null);
-// Frees a list, each item through `destroy` (NULL: borrowed items).
-void admin_list_free(napi_env env, kafka_List_t* list, void (*destroy)(void*, kafka_common_Error_t**));
 // Frees a map whose keys and values were malloc'ed.
 void admin_map_free(napi_env env, kafka_Map_t* map);
 

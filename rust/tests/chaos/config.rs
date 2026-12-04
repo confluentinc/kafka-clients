@@ -1195,12 +1195,6 @@ fn parse_workloads(s: &str) -> Result<Vec<WorkloadSpec>, String> {
                  '{backend}'"
             )
         })?;
-        if role == Role::Consumer && backend == Backend::Js {
-            return Err(format!(
-                "workload '{tok}': the javascript backend has a producer only (the binding has no consumer yet); \
-                 use consumer:<another backend>"
-            ));
-        }
         let n = counters.entry((role, backend)).or_insert(0);
         *n += 1;
         specs.push(WorkloadSpec { role, backend, instance: *n });
@@ -1354,20 +1348,22 @@ mod tests {
         );
     }
 
-    /// The JavaScript backend runs a producer; it has no consumer to run.
+    /// The JavaScript backend runs a producer and a consumer, each behind its
+    /// gRPC server.
     #[test]
-    fn javascript_workloads_are_producers_only() {
+    fn javascript_workloads_are_producers_and_consumers() {
         let cfg =
             parse(&[("CHAOS_WORKLOADS", "producer:javascript,consumer:rust")]).expect("javascript producer parses");
         let labels: Vec<String> = cfg.workloads.iter().map(WorkloadSpec::label).collect();
         assert_eq!(labels, ["producer-javascript-1", "consumer-rust-1"]);
         assert!(cfg.workloads[0].backend.is_grpc());
 
-        assert_eq!(
-            parse_err(&[("CHAOS_WORKLOADS", "producer:rust,consumer:javascript")]),
-            "workload 'consumer:javascript': the javascript backend has a producer only (the binding has no consumer \
-             yet); use consumer:<another backend>"
-        );
+        let cfg =
+            parse(&[("CHAOS_WORKLOADS", "producer:rust,consumer:javascript")]).expect("javascript consumer parses");
+        let labels: Vec<String> = cfg.workloads.iter().map(WorkloadSpec::label).collect();
+        assert_eq!(labels, ["producer-rust-1", "consumer-javascript-1"]);
+        assert_eq!(cfg.workloads[1].role, Role::Consumer);
+        assert!(cfg.workloads[1].backend.is_grpc());
     }
 
     /// A .NET workload takes SASL_PLAINTEXT like the other gRPC ones, in

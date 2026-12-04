@@ -1,8 +1,9 @@
 # Examples
 
 Runnable programs that use the client against a real Kafka broker:
-`producer.js`, which produces one record, and `admin/`, one example per call
-of the admin client, 45 in all. They import the package by its own name
+`producer.js`, which produces one record, `consumer.js`, which reads records
+as a member of a group, and `admin/`, one example per call of the admin
+client, 45 in all. They import the package by its own name
 (`require('@confluentinc/kafka-javascript/admin')`), which resolves inside
 this directory through `package.json`'s `exports`, so they run without an
 `npm install`, against the compiled `dist/`: build first, from the repository
@@ -58,6 +59,19 @@ node javascript/examples/producer.js localhost:9092 js-demo k1 hello-from-node
 It takes the brokers and the topic, and optionally a key and a value, as
 positional arguments, and prints the record's `RecordMetadata`. Without the
 two arguments it prints its usage and exits with 2.
+
+## The consumer example
+
+```bash
+node javascript/examples/consumer.js localhost:9092 js-demo js-demo-group 1
+```
+
+It takes the brokers, the topic and the group id, and optionally how many
+records to read (1 by default), as positional arguments. It subscribes, polls
+until it has read that many records, prints each one, commits after each poll
+that returned records, and closes. Ctrl+C wakes the poll and ends the loop
+before the consumer is closed. Without the three arguments it prints its usage
+and exits with 2.
 
 ## The admin examples
 

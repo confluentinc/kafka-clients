@@ -25,7 +25,7 @@ const { ExecutionError, TimeoutError: RootTimeoutError } = require('@confluentin
 const { KafkaFuture } = require('@confluentinc/kafka-javascript/common');
 const { TimeoutError } = require('@confluentinc/kafka-javascript/common/errors');
 const { Headers, RecordHeader } = require('@confluentinc/kafka-javascript/common/header');
-const { stringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { KafkaProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/kafka-javascript/producer');
 const { fetchRecords } = require('./_fetch_records');
 const { createFuture } = require('../_internal');
@@ -868,10 +868,10 @@ async function assertSendOrder(futures) {
   "strings are encoded as Java's StringSerializer encodes them: a lone surrogate as ?",
   async () => {
     const topic = freshTopic('surrogates');
-    // stringSerializer() as a constructor argument, and in a serde config key without ().
+    // A StringSerializer as a constructor argument, and through a serde config key.
     const producer = new KafkaProducer({
-      configs: { 'bootstrap.servers': BOOTSTRAP, 'client.id': 'js-\uD800', 'value.serializer': stringSerializer },
-      keySerializer: stringSerializer(),
+      configs: { 'bootstrap.servers': BOOTSTRAP, 'client.id': 'js-\uD800', 'value.serializer': () => new StringSerializer() },
+      keySerializer: new StringSerializer(),
       valueSerializer: null,
     });
     // Java's StringSerializer bytes for each string.
@@ -3363,6 +3363,101 @@ async function withBrokerPaused(body) {
   120000,
 );
 
+// A send callback's mark (src/internal/callback_mark.ts; JS conventions,
+// Threads and callbacks): after the callback's first await, flush() rejects
+// with Java's KafkaError and close() closes with a zero timeout, settling at
+// once after Java's warning, which reaches process.emitWarning a turn later.
+// The records lingering in the producer then fail with Java's "Producer is
+// closed forcefully.", each callback once, after the closing callback has
+// reported. The same holds in a callback that waited for its turn behind an
+// earlier callback's Promise.
+(SKIP ? test.skip : test)(
+  'after an await, a callback is refused flush() and closes at once, failing the lingering records, waiting or not',
+  () => {
+    for (const waiting of [false, true]) {
+      const topic = freshTopic(waiting ? 'mark-waiting' : 'mark');
+      const script = `
+      const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
+      const warnings = [];
+      process.on('warning', (w) => { if (/Overriding close timeout/.test(w.message)) warnings.push(w.name + ': ' + w.message); });
+      const producer = new KafkaProducer({ configs: { 'bootstrap.servers': process.env.BOOTSTRAP, 'linger.ms': 60000, 'delivery.timeout.ms': 120000 } });
+      const record = () => new ProducerRecord({ topic: process.env.TOPIC, partition: 0, key: null, value: Buffer.from('v') });
+      const outcome = (p) => p.then(() => 'resolved', (e) => e.name + ': ' + e.message);
+      (async () => {
+        // The warm-up record, flushed so it doesn't linger.
+        const warm = await producer.send(record());
+        await producer.flush();
+        await warm.get();
+        const errors = [];
+        const futures = [];
+        let reported;
+        const result = new Promise((resolve) => (reported = resolve));
+        let firstRan = ${waiting ? 'false' : 'true'};
+        let release;
+        const held = new Promise((resolve) => (release = resolve));
+        const callback = async () => {
+          if (!firstRan) {
+            // The first callback holds the next one, which waits for its turn.
+            firstRan = true;
+            setTimeout(release, 200);
+            return held;
+          }
+          await null;
+          for (let i = 0; i < 50; i++) {
+            futures.push(await producer.send({ record: record(), callback: ({ exception }) => errors.push(exception && exception.message) }));
+          }
+          const flushed = await outcome(producer.flush());
+          const started = Date.now();
+          const closed = await outcome(producer.close());
+          reported({ flushed, closed, fast: Date.now() - started < 1000 });
+        };
+        const triggers = [];
+        for (let i = 0; i < ${waiting ? 2 : 1}; i++) triggers.push(await producer.send({ record: record(), callback }));
+        // Only a flush sends the triggers out of the lingering batch; it
+        // settles once their callbacks reported.
+        const outer = producer.flush().catch(() => {});
+        let hangTimer;
+        const r = await Promise.race([result, new Promise((resolve) => (hangTimer = setTimeout(() => resolve('the callback hung'), 30000)))]);
+        // The bound is cleared, so it keeps the child alive no longer.
+        clearTimeout(hangTimer);
+        await outer;
+        const deadline = Date.now() + 30000;
+        while (errors.length < 50 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((resolve) => setImmediate(resolve));
+        console.log(JSON.stringify(r));
+        console.log('callbacks', errors.length, [...new Set(errors)].join('|'));
+        console.log('failed', futures.filter((f) => f.isCompletedExceptionally()).length);
+        console.log(warnings.join('\\n'));
+        console.log('closed', await outcome(producer.send(record())));
+        await producer.close();
+      })();
+    `;
+      const r = spawnSync(process.execPath, ['--no-warnings', '-e', script], {
+        cwd: path.join(__dirname, '..', '..'),
+        encoding: 'utf8',
+        timeout: 110000,
+        env: { ...process.env, ...POISON, BOOTSTRAP, TOPIC: topic, RUST_LOG: 'warn' },
+      });
+      assert.equal(r.signal, null, `${waiting ? 'waiting' : 'drain'}: killed by ${r.signal}\n${r.stdout}\n${r.stderr}`);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(
+        r.stdout,
+        JSON.stringify({
+          flushed: 'KafkaError: KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.',
+          closed: 'resolved',
+          fast: true,
+        }) +
+          '\ncallbacks 50 Producer is closed forcefully.\nfailed 50\n' +
+          'Warning: Overriding close timeout 9223372036854775807 ms to 0 ms in order to prevent useless blocking due to self-join. ' +
+          'This means you have incorrectly invoked close with a non-zero timeout from the producer call-back.\n' +
+          'closed IllegalStateError: Cannot perform operation after producer has been closed\n',
+        waiting ? 'waiting' : 'drain',
+      );
+    }
+  },
+  240000,
+);
+
 // The errors a producer meets in practice, each provoked for real: its class,
 // its parents (the instanceof chain of Java's extends), its name, its message,
 // its payload getters and the path it takes. An ApiError reaches the callback
@@ -3442,12 +3537,12 @@ async function withBrokerPaused(body) {
         message: /^Timestamp 1000 of message with offset 0 is out of range\./,
       },
       {
-        name: 'a value the configured stringSerializer cannot convert',
+        name: 'a value the configured StringSerializer cannot convert',
         run: async () => {
           const producer = new KafkaProducer({
             configs: { 'bootstrap.servers': BOOTSTRAP },
-            keySerializer: stringSerializer(),
-            valueSerializer: stringSerializer(),
+            keySerializer: new StringSerializer(),
+            valueSerializer: new StringSerializer(),
           });
           try {
             return await sendOutcome(
@@ -3461,8 +3556,8 @@ async function withBrokerPaused(body) {
         cls: errors.SerializationError,
         parents: [KafkaError, Error],
         path: 'send() rejects',
-        message: /^Can't convert value of class /,
-        check: (e) => assert.ok(e.cause instanceof TypeError),
+        message: /^Can't convert value of class Buffer to class StringSerializer specified in value.serializer$/,
+        check: (e) => assert.ok(e.cause instanceof errors.SerializationError),
       },
       {
         name: 'a forced close of a lingering record',
