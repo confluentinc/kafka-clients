@@ -47,11 +47,13 @@ def run_supervisor(tmp_path, args, env=None, config_body=None):
     """Invoke run.sh with a stub child.
 
     Returns `(result, argv, effective_config)` — the argv run.sh assembled and
-    the contents of the client config it actually passed with `-f`.
+    the contents of the client config it actually passed with `-f`, whose
+    permissions, as `ls -l` prints them, are `result.config_mode`.
     """
     stub = tmp_path / "stub-python"
     argv_file = tmp_path / "argv.txt"
     config_copy = tmp_path / "effective-config.txt"
+    config_mode = tmp_path / "effective-config-mode.txt"
     calls_file = tmp_path / "calls.txt"
     stub.write_text(
         "#!/bin/sh\n"
@@ -64,7 +66,8 @@ def run_supervisor(tmp_path, args, env=None, config_body=None):
         "# at, then exit 2 so the supervisor treats it as fatal and stops.\n"
         'printf "%s\\n" "$@" > ' + str(argv_file) + "\n"
         "while [ $# -gt 0 ]; do\n"
-        '  if [ "$1" = "-f" ]; then cp "$2" ' + str(config_copy) + "; fi\n"
+        '  if [ "$1" = "-f" ]; then cp "$2" ' + str(config_copy) + "; "
+        'ls -ln "$2" | cut -c1-10 > ' + str(config_mode) + "; fi\n"
         "  shift\n"
         "done\n"
         "exit 2\n")
@@ -93,6 +96,8 @@ def run_supervisor(tmp_path, args, env=None, config_body=None):
         capture_output=True, text=True, timeout=120)
     argv = argv_file.read_text().splitlines() if argv_file.exists() else []
     effective = config_copy.read_text() if config_copy.exists() else ""
+    result.config_mode = (config_mode.read_text().strip()
+                          if config_mode.exists() else "")
     result.interpreter_calls = (len(calls_file.read_text().splitlines())
                                 if calls_file.exists() else 0)
     return result, argv, effective
@@ -163,6 +168,70 @@ def test_hi_off_keeps_the_normal_payload(tmp_path, flag):
                                             {"HI": flag})
     assert arg_value(argv, "--payload-size") == "50"
     assert arg_value(argv, "--variant") == "848-normal"
+
+
+# ---------------------------------------------------------------------------
+# The copy of the client config that the soak client starts with
+# ---------------------------------------------------------------------------
+#: The name run.sh gives the copy, beside the operator's file.
+CONFIG_COPY = ".t1-848-normal.config"
+
+
+def test_the_config_copy_is_beside_the_config_private_and_removed_at_exit(
+        tmp_path):
+    """Every start of the soak client reads the copy, so it has to last as
+    long as the soak: not in TMPDIR, which a box empties of files nobody has
+    read for some days (Ubuntu's systemd-tmpfiles: 10), but beside the
+    operator's file, which holds the same credentials."""
+    result, argv, config = run_supervisor(tmp_path, ["client.config"])
+    copy = arg_value(argv, "-f")
+    assert os.path.basename(copy) == CONFIG_COPY
+    assert os.path.samefile(os.path.dirname(copy), str(tmp_path))
+    assert result.config_mode == "-rw-------"
+    assert config == "bootstrap.servers=localhost:9092\n"
+    assert not os.path.exists(copy)
+
+
+def test_a_config_copy_left_by_a_killed_run_sh_is_replaced(tmp_path):
+    stale = tmp_path / CONFIG_COPY
+    stale.write_text("bootstrap.servers=stale:9092\n")
+    stale.chmod(0o644)
+    result, _argv, config = run_supervisor(tmp_path, ["client.config"])
+    assert config == "bootstrap.servers=localhost:9092\n"
+    assert result.config_mode == "-rw-------"
+    assert not stale.exists()
+
+
+def test_a_config_named_as_the_copy_is_refused_and_left_as_it_was(tmp_path):
+    """Writing the copy would empty the operator's file, and run.sh's exit
+    would then delete it."""
+    own = tmp_path / CONFIG_COPY
+    own.write_text("bootstrap.servers=localhost:9092\n")
+    result, argv, _config = run_supervisor(tmp_path, [CONFIG_COPY])
+    assert result.returncode == 2
+    assert "has the name run.sh gives its copy" in result.stderr
+    assert argv == []
+    assert result.interpreter_calls == 0
+    assert own.read_text() == "bootstrap.servers=localhost:9092\n"
+
+
+def test_the_config_copy_is_removed_when_run_sh_stops_before_the_client(
+        tmp_path):
+    """SOAK_JEMALLOC=true, and an ldconfig that knows no libjemalloc: run.sh
+    stops after writing the copy, before the pre-flight."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ldconfig = bin_dir / "ldconfig"
+    ldconfig.write_text("#!/bin/sh\nexit 0\n")
+    ldconfig.chmod(0o755)
+    result, _argv, _config = run_supervisor(
+        tmp_path, ["client.config"],
+        {"SOAK_JEMALLOC": "true",
+         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]})
+    assert result.returncode == 2
+    assert "no libjemalloc" in result.stderr
+    assert result.interpreter_calls == 0
+    assert not (tmp_path / CONFIG_COPY).exists()
 
 
 # ---------------------------------------------------------------------------
