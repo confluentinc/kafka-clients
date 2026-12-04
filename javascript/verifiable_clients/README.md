@@ -186,8 +186,18 @@ a retry without idempotence may reorder batches. Its exit codes are the
 Python soak's (0 PASS, 1 a missed record or a delivery-report failure, 2 a
 configuration a client rejects or an authentication or authorization failure,
 3 a topic that could not be created or verified, 4 a consumer that gave up or
-a shutdown that wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s
-restart policy applies to it.
+a shutdown that wedged past `--shutdown-timeout`), so the Python soak's
+supervisor and its restart policy apply to it: on the box, `../soak/run.sh`
+(`python/soak/run.sh`, ported; see [`../soak/README.md`](../soak/README.md))
+keeps it running.
+
+At startup it logs the build manifest `../soak/build.sh` writes
+(`SOAK_BUILD_MANIFEST`, else `../soak/build-manifest.json`), as the Python
+soak does, so a run is traceable to a commit, and warns when there is none or
+it names no commit:
+
+    build manifest: {"addon":"...","build_label":"js-soak1","git_sha":"...",...}
+    no build manifest at <path> (<reason>); this build is not traceable to a commit
 
 The JSONL file is written always. As the Python soak's, the counters and
 gauges are also exported over OTLP when `OTEL_METRICS_EXPORTER` asks for it
@@ -226,8 +236,9 @@ Not ported from the Python soak: `--recreate-topic` (which deletes the topic
 first), the SASL configuration check before the topic is created (python's
 `check_admin_credentials`: SASL keys under a `security.protocol` that is not
 SASL, or a `sasl.jaas.config` without a username and password; a wrong
-credential still exits 2, from the topic creation), and the EC2, bootstrap,
-build and supervisor scripts.
+credential still exits 2, from the topic creation), and the EC2 provisioning
+script (`create-ec2.sh`, which is language-agnostic). The box's scripts,
+`run.sh`, `build.sh` and `bootstrap.sh`, are in [`../soak/`](../soak/README.md).
 
 ## Tests
 
@@ -244,4 +255,7 @@ for the failures that one does not give (an authorization failure); and the
 scripts run end to end against an unreachable broker, the soak exporting to
 OTLP collectors the tests run (HTTP/JSON, gRPC, and one that never answers)
 with its topic created on a `MockAdminClient` (`test/_preload_mock_admin.js`,
-preloaded with `node --require`).
+preloaded with `node --require`). The box's scripts run over stand-ins:
+`../soak/run.sh` over a stand-in node, and once over the soak client itself
+(`test/soak_run_sh.test.js`), and `../soak/bootstrap.sh` over stand-ins for
+every command that would change the machine (`test/soak_bootstrap_sh.test.js`).

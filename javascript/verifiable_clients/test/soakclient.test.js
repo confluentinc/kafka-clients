@@ -71,6 +71,7 @@ const {
   adminConfig,
   consumerConfig,
   exitCode,
+  logBuildManifest,
   parseArgs,
   producerConfig,
 } = require('../soak/soakclient');
@@ -1190,6 +1191,79 @@ test('the clients of a run that never started close without waiting', async () =
 });
 
 // ---------------------------------------------------------------------------
+// The build manifest
+// ---------------------------------------------------------------------------
+
+test('the build manifest is logged with its keys sorted', () => {
+  const manifest = path.join(tmpDir(), 'build-manifest.json');
+  fs.writeFileSync(manifest, JSON.stringify({ traceable: true, git_sha: 'abc123', build_label: 'batch-1' }));
+  const { lines, logger } = capturingLogger();
+  logBuildManifest(logger, manifest);
+  assert.deepEqual(lines, ['INFO build manifest: {"build_label":"batch-1","git_sha":"abc123","traceable":true}']);
+});
+
+test('a build manifest with no git sha is logged, and warned about', () => {
+  for (const fields of [{ git_sha: 'unknown', traceable: false }, { git_sha: '' }, { traceable: false, git_sha: 'abc123' }, {}]) {
+    const manifest = path.join(tmpDir(), 'build-manifest.json');
+    fs.writeFileSync(manifest, JSON.stringify({ ...fields, source_root: '/src', build_label: 'b' }));
+    const { lines, logger } = capturingLogger();
+    logBuildManifest(logger, manifest);
+    assert.equal(lines.length, 2, JSON.stringify(lines));
+    assert.match(lines[0], /^INFO build manifest: \{/);
+    assert.equal(
+      lines[1],
+      'WARNING BUILD IS NOT TRACEABLE TO A COMMIT: the manifest carries no git sha (source_root=/src, label="b"). ' +
+        "Rebuild with build.sh --src <dir> --sha <commit> if this run's results need to be attributed to code.",
+    );
+  }
+});
+
+test('a missing or unreadable build manifest is warned about', () => {
+  const dir = tmpDir();
+  const missing = path.join(dir, 'none.json');
+  const garbled = path.join(dir, 'garbled.json');
+  fs.writeFileSync(garbled, '{"git_sha":');
+  const array = path.join(dir, 'array.json');
+  fs.writeFileSync(array, '[]');
+  /** @type {[string, RegExp][]} */
+  const cases = [
+    [missing, /ENOENT/],
+    [garbled, /JSON/],
+    [array, /^not a JSON object$/],
+  ];
+  for (const [manifest, reason] of cases) {
+    const { lines, logger } = capturingLogger();
+    logBuildManifest(logger, manifest);
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    const match = /^WARNING no build manifest at (.+) \((.+)\); this build is not traceable to a commit$/.exec(lines[0]);
+    assert.ok(match, lines[0]);
+    assert.equal(match[1], manifest);
+    assert.match(match[2], reason);
+  }
+});
+
+test('the build manifest is SOAK_BUILD_MANIFEST, else the one beside run.sh', () => {
+  const saved = process.env.SOAK_BUILD_MANIFEST;
+  try {
+    process.env.SOAK_BUILD_MANIFEST = path.join(tmpDir(), 'none.json');
+    const named = capturingLogger();
+    logBuildManifest(named.logger);
+    assert.ok(named.lines[0].includes(` at ${process.env.SOAK_BUILD_MANIFEST} (`), named.lines[0]);
+    delete process.env.SOAK_BUILD_MANIFEST;
+    const beside = capturingLogger();
+    logBuildManifest(beside.logger);
+    // javascript/soak/build-manifest.json, which a local build.sh may have
+    // written: whatever it holds, it is the one read.
+    const explicit = capturingLogger();
+    logBuildManifest(explicit.logger, path.join(__dirname, '..', '..', 'soak', 'build-manifest.json'));
+    assert.deepEqual(beside.lines, explicit.lines);
+  } finally {
+    if (saved === undefined) delete process.env.SOAK_BUILD_MANIFEST;
+    else process.env.SOAK_BUILD_MANIFEST = saved;
+  }
+});
+
+// ---------------------------------------------------------------------------
 // The script
 // ---------------------------------------------------------------------------
 
@@ -1208,7 +1282,7 @@ test('the script with a configuration the client rejects exits EXIT_FATAL', () =
     timeout: 30_000,
   });
   assert.equal(result.status, EXIT_FATAL, result.stderr);
-  assert.ok(result.stderr.startsWith('soakclient: fatal startup error: ConfigError: '), result.stderr);
+  assert.match(result.stderr, /^soakclient: fatal startup error: ConfigError: /m);
 });
 
 test('the script with a configuration the admin client rejects exits EXIT_FATAL', () => {

@@ -40,7 +40,9 @@
 // created or verified (a restart may fix it), 4 a consumer whose poll()
 // failed past its bound, or a shutdown that wedged past --shutdown-timeout.
 
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 
 const { ArgumentParser, ArgumentParserError, HelpRequested, logger: makeLogger, parseProperties } = require('../_common');
 const { OtelSink, SoakMetrics } = require('./soak_metrics');
@@ -344,6 +346,42 @@ function errorName(error) {
 /** A client error's message, or its text. */
 function errorText(error) {
   return error && typeof error.message === 'string' ? error.message : String(error);
+}
+
+/** Where javascript/soak/build.sh writes its manifest, beside run.sh. */
+const DEFAULT_BUILD_MANIFEST = path.join(__dirname, '..', '..', 'soak', 'build-manifest.json');
+
+/**
+ * Logs the manifest build.sh wrote (SOAK_BUILD_MANIFEST, else beside run.sh),
+ * so a two-week run is traceable to an exact commit (python's
+ * _log_build_manifest).
+ *
+ * @param {{ info(message: string): void, warning(message: string): void }} logger the soak's
+ * @param {string} [manifestPath] the manifest to read
+ */
+function logBuildManifest(logger, manifestPath = process.env.SOAK_BUILD_MANIFEST || DEFAULT_BUILD_MANIFEST) {
+  /** @type {Record<string, unknown>} */
+  let manifest;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
+    manifest = parsed;
+  } catch (error) {
+    logger.warning(`no build manifest at ${manifestPath} (${errorText(error)}); this build is not traceable to a commit`);
+    return;
+  }
+  const sorted = Object.fromEntries(Object.entries(manifest).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  logger.info(`build manifest: ${JSON.stringify(sorted)}`);
+  // build.sh warns at build time; repeat it here, because this log is what
+  // someone reads in two weeks when the manifest file is long gone.
+  const sha = manifest.git_sha;
+  if (manifest.traceable === false || sha === undefined || sha === null || sha === '' || sha === 'unknown') {
+    logger.warning(
+      `BUILD IS NOT TRACEABLE TO A COMMIT: the manifest carries no git sha (source_root=${manifest.source_root ?? '?'}, ` +
+        `label=${JSON.stringify(manifest.build_label ?? '')}). Rebuild with build.sh --src <dir> --sha <commit> ` +
+        "if this run's results need to be attributed to code.",
+    );
+  }
 }
 
 /** The soak: its producer and consumer loops, their accounting and the verdict. */
@@ -1085,7 +1123,7 @@ async function main(argv) {
   let conf = {};
   if (args.conffile !== null) {
     try {
-      conf = parseProperties(require('node:fs').readFileSync(args.conffile, 'latin1'));
+      conf = parseProperties(fs.readFileSync(args.conffile, 'latin1'));
     } catch (error) {
       process.stderr.write(`soakclient: configuration error: ${error.message}\n`);
       return EXIT_FATAL;
@@ -1093,6 +1131,9 @@ async function main(argv) {
   }
   // Overwrite any brokers from the configuration file.
   if (args.brokers !== null) conf['bootstrap.servers'] = args.brokers;
+
+  // First, so that even a run whose clients are rejected says what was built.
+  logBuildManifest(makeLogger(`soak.${args.testid}`));
 
   let soak;
   try {
@@ -1205,6 +1246,7 @@ module.exports = {
   adminConfig,
   consumerConfig,
   exitCode,
+  logBuildManifest,
   main,
   parseArgs,
   producerConfig,
