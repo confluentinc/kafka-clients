@@ -1,7 +1,8 @@
 # JavaScript producer: decisions log
 
 What was decided while aligning and completing the JavaScript producer (PRs #312 and #333), and while building the
-admin client (its own PR, stacked on #312: entries 36 to 54) and the consumer (entry 55), why, and where each decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
+admin client (its own PR, stacked on #312: entries 36 to 54), the consumer (entry 55) and the transactions (entries 56
+to 61), why, and where each decision is recorded. The rules are `javascript/CLAUDE.md` "JavaScript Binding Conventions" from PR #327, checked against
 `05abb9564`. The plan is `PLAN-producer-completion.md` in this folder. `javascript/CLAUDE.md` holds the binding's own
 rules and readings. Newest entries are at the end; dates are in IST.
 
@@ -822,3 +823,57 @@ rules and readings. Newest entries are at the end; dates are in IST.
     - The JS conventions' Q46 bullet still lists the transaction calls as anti-patterns that the core runs
       without waiting for the callbacks' reports; the binding's notes mark it as a conventions conflict, with the
       wording proposed to the rules' owner.
+
+## The transactions: the rest (decided by the owner, 2026-12-03)
+
+57. **The broker tests check what happened with the client's own consumer, and with the admin client only where no
+    reader can see it** (decided 2026-12-03). `test/integration/transactions.test.js` reads what a reader gets with
+    a `KafkaConsumer` under `read_committed` and `read_uncommitted`, and the group's committed offsets with its
+    `committed()`. Two admin calls check the rest: `describeTransactions` the coordinator's state after `close()`
+    and `close({ timeout: 0 })` with a transaction open, and `fenceProducers` the fencing of a producer.
+    - Why: the consumer tests the client end to end, and these two cases leave nothing a reader can see.
+    - Not chosen: the consumer alone, which can't see the coordinator's state; and teaching `_fetch_records.js`
+      `READ_COMMITTED`, aborted transactions and control batches, which only a test of a raw batch field would need.
+58. **`MockProducerTest.shouldThrowOnNullConsumerGroupMetadataWhenSendOffsetsToTransaction` is left out**
+    (decided 2026-12-03), with its reason in `test/unit/producer/mock_producer.test.js`, as Python and .NET leave it
+    out. Its `NullPointerException` comes from Java's deprecated `new ConsumerGroupMetadata(null)`, before
+    `sendOffsetsToTransaction` runs, and that constructor isn't offered. The FFI's answer to a `null` group metadata,
+    `IllegalArgumentError` "Consumer group metadata could not be null", is tested instead; that the core's mock
+    answers it where Java's mock throws `NullPointerException` is on the core list (the binding's notes,
+    "Transactions").
+    - Why: a test the client can't pass is left out and documented until its fix, by the owner's rule for failing
+      tests, rather than made to assert the core's answer.
+59. **`sendOffsetsToTransaction` registers the group metadata as a C implementation**
+    (`kafka_consumer_ConsumerGroupMetadata_new_err`) over a copy of its four fields, made for each call (decided
+    2026-12-03, .NET's route). The copy lives until the addon has destroyed the registration's handle, right after
+    the call, and the call has completed, since the core reads it from its own thread until then (the binding's
+    notes, "Transactions").
+    - Why: `ConsumerGroupMetadata` is plain TypeScript, built from the consumer's fields, so there is never a core
+      handle to pass, and keeping one would make a value class call the addon, which the rules don't allow. So any
+      `ConsumerGroupMetadata` works with a real producer, a `MockConsumer`'s included, as in Java, where Python's
+      producer refuses a mock consumer's. Probed on 2026-12-04: the four getters run on a core thread after the call
+      has returned; a `MockConsumer`'s metadata is taken, and the broker answers `CommitFailedError` "Transaction
+      offset Commit failed due to consumer group metadata mismatch: Specified group generation id is not valid.",
+      after which the commit rejects with `KafkaError` "Cannot execute transactional method because we are in an
+      error state".
+
+## The transactions: settled by the rules, or found by a probe (2026-12-04)
+
+60. **The scratch brokers' PLAINTEXT listener listens on the port it advertises** (2026-12-04), inside the container
+    as outside (`KAFKA_LISTENERS=PLAINTEXT://:<port>`, `-p <port>:<port>`), in `test-integration`,
+    `test-memory-mutation`, `test-stress`, the soak target and the SSL broker; the SASL broker already did.
+    - Why: the broker published port 9092 as another port and advertised that port, so the transaction
+      coordinator's `AddPartitionsToTxn` and its markers, sent inside the container to the advertised address,
+      failed, and every transactional send hung. Found by a probe on 2026-12-04, with no client change.
+    - The admin client's classic-group test no longer needs its port forward inside the container, which would now
+      collide with the broker's own port.
+61. **A send or a `beginTransaction()` not awaited before the next call gets docs, not a test** (2026-12-04). A
+    `beginTransaction()` not awaited lets a send reach the producer before the transaction has begun, and a send
+    still pending at `commitTransaction()` reaches it after the commit (Java can meet neither, as its calls block):
+    either is then a send outside a transaction, which rejects with Java's `IllegalStateError` while, as in Java, its
+    record is appended anyway and is committed with the first later transaction that writes to its partition; until
+    then a commit that doesn't write there waits for it and rejects with `TimeoutError` after `max.block.ms`, an abort
+    fails the record, and `close()` waits until it expires. The README ("Transactions") says to await both, the example
+    awaits its sends with `Promise.all`, and the broker tests pin the send outside a transaction itself.
+    - Why: a misuse without `await` is not a defect of the client and gets no test (the binding's notes, "How the
+      client is used"); a missing doc is the item.
