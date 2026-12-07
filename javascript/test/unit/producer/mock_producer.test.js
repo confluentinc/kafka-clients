@@ -2496,6 +2496,64 @@ test("a null group metadata is the FFI's IllegalArgumentError, and null offsets 
   await cleanup(producer);
 });
 
+/**
+ * Each string field of the group metadata with a value the addon refuses,
+ * and the refusal's message: a NUL, then a value that is not a string.
+ *
+ * @returns {Array<[string, unknown, string]>} the field, its value, the message
+ */
+function groupFieldRefusals() {
+  /** @type {Array<[string, unknown, string]>} */
+  const out = [];
+  for (const field of ['groupId', 'memberId', 'groupInstanceId']) {
+    out.push([field, 'a\0b', `${field} must be a string without null bytes`]);
+    for (const value of [5, Buffer.from('x'), new Uint8Array([0x78]), undefined]) out.push([field, value, `${field} must be a string`]);
+  }
+  out.push(['groupId', null, 'groupId must be a string'], ['memberId', null, 'memberId must be a string']);
+  return out;
+}
+
+// Java's String.getBytes(UTF_8) writes `?` for a lone surrogate, so a group
+// metadata holding one names the group Java names (javascript/CLAUDE.md,
+// JavaScript Binding Conventions, Types).
+test("a lone surrogate in the group metadata's strings crosses as Java's ?, a well-formed astral one as it is", async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const loneCommit = commitOf([[0, 7]]);
+  await producer.sendOffsetsToTransaction({
+    offsets: loneCommit,
+    groupMetadata: createConsumerGroupMetadata('g\uD800', -1, 'm\uDC00', 'i\uD83D'),
+  });
+  const astral = 'g\u{1F600}';
+  const astralCommit = commitOf([[1, 8]]);
+  await producer.sendOffsetsToTransaction({ offsets: astralCommit, groupMetadata: groupMetadataOf(astral) });
+  await producer.commitTransaction();
+  assert.deepEqual(producer.consumerGroupOffsetsHistory().map(plain), [
+    { 'g?': plainOffsets(loneCommit), [astral]: plainOffsets(astralCommit) },
+  ]);
+  await cleanup(producer);
+});
+
+test("sendOffsetsToTransaction() refuses a group metadata string that is not a string, or holds a NUL, with each field's TypeError", async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  for (const [field, value, message] of groupFieldRefusals()) {
+    const groupMetadata = createConsumerGroupMetadata('g', -1, '', null);
+    Object.defineProperty(groupMetadata, field, { value: () => value });
+    await assert.rejects(
+      producer.sendOffsetsToTransaction({ offsets: commitOf([[0, 1]]), groupMetadata }),
+      { constructor: TypeError, message },
+      `${field} ${String(value)}`,
+    );
+  }
+  // A null group instance id is a dynamic member.
+  await producer.sendOffsetsToTransaction({ offsets: commitOf([[0, 1]]), groupMetadata: createConsumerGroupMetadata('g', -1, '', null) });
+  assert.equal(producer.sentOffsets(), true);
+  await cleanup(producer);
+});
+
 test("the new members take Java's forms: readers no argument, setters the error on its own or by name", async () => {
   const producer = buildMockProducer(true);
   for (const reader of /** @type {const} */ ([

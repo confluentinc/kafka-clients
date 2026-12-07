@@ -607,7 +607,8 @@ rules and readings. Newest entries are at the end; dates are in IST.
       caller's own object: `createAcls([b]).values().get(b)` is `null` for a resource name `'a\uD800b'`, where
       Java's map is keyed by the caller's object. Should these strings go through `encodeLikeJava`, should the
       Results key by the caller's objects, or is this an accepted limit? The JS conventions' Q24 list would also gain the
-      SCRAM password, or a principle in its place ("wherever Java turns a `String` into bytes with
+      SCRAM password and the group metadata's group ID, member ID and group instance ID that
+      `sendOffsetsToTransaction` sends, or a principle in its place ("wherever Java turns a `String` into bytes with
       `getBytes(UTF_8)`").
     - **`ClientQuotaFilterComponent.match()`** has three states in Java (an `Optional` that is itself null for
       `ofEntityType`, empty for `ofDefaultEntity`, or a name) and two in `T | null`: both of the first two read as

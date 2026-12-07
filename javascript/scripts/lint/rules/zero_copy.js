@@ -161,11 +161,12 @@ const ALLOWED = [
   { key: 'native/record.c:js_string_dup:malloc#1', reason: 'the C string of a topic, which the C API reads as one' },
   {
     key: 'native/record.c:js_bytes_cstring:malloc#1',
-    reason: "the C string of a header key, or of a configuration key or value, from encodeLikeJava's bytes",
+    reason: "the C string of a header key, of a configuration key or value, or of a group metadata string, from encodeLikeJava's bytes",
   },
   {
     key: 'native/record.c:js_bytes_cstring:memcpy#1',
-    reason: "a header key's, or a configuration key's or value's, bytes into their C string (no key or value of a record)",
+    reason:
+      "a header key's, a configuration key's or value's, or a group metadata string's bytes into their C string (no key or value of a record)",
   },
   { key: 'native/producer.c:string_or_null:malloc#1', reason: 'the message a user callback threw or rejected with' },
   { key: 'native/producer.c:js_producer_send:calloc#1', reason: "the send's context" },

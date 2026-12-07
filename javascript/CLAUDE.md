@@ -569,7 +569,7 @@ These decide every question, in this order:
    Node-API write U+FFFD). `stringSerializer()` for keys and values, the
    headers code for header keys, and the config code once per client, for the
    config keys and values (group IDs among them), call it, and the addon reads
-   the header and config bytes into C strings (`native/record.c`
+   the header, config and group metadata bytes into C strings (`native/record.c`
    `js_bytes_cstring`); topic names skip it and cross as JS strings. A string
    key or value given without a serializer throws `TypeError` pointing to
    `stringSerializer()` (JS conventions, Class family, Q24, Q27), checked at
@@ -1580,7 +1580,8 @@ on are `DECISIONS.md` entries 56 to 61. What this binding adds:
   passes the consumer's native handle and refuses a mock consumer's. A
   `null` group is passed as NULL, which the FFI answers with Java's
   `IllegalArgumentError` "Consumer group metadata could not be null"; a NUL
-  in one of its strings is `js_string_dup`'s `TypeError` (boundary rule 1).
+  in one of its strings, which cross as `encodeLikeJava`'s bytes, is
+  `js_bytes_cstring`'s `TypeError` (boundary rule 1).
   `producerStats()`, for the memory tests, counts the copies made and freed.
 - **The TypeScript layer** (`src/internal/transaction_calls.ts`, used by
   `KafkaProducer` and `MockProducer`): the form of the arguments (the four
@@ -2461,11 +2462,14 @@ The rules, each named in its finding:
   exists yet.
 - `check-encode-callers`: only the string serializer (`src/common/serialization/`),
   the headers code (`src/common/header/`), the config code
-  (`src/internal/config.ts`) and the SCRAM upsertion
+  (`src/internal/config.ts`), the SCRAM upsertion
   (`src/admin/user_scram_credential_upsertion.ts`, Java's
-  `getBytes(UTF_8)` of its password and salt) use `encodeLikeJava` (JS
-  conventions, Types, Q24, which lists the first three: the fourth is an
-  open question for the rules' owner, `DECISIONS.md` entry 52); a string key
+  `getBytes(UTF_8)` of its password and salt) and the transaction calls
+  (`src/internal/transaction_calls.ts`, the strings of the group metadata
+  `sendOffsetsToTransaction` sends) use `encodeLikeJava` (JS conventions,
+  Types, Q24, which lists the first three: the SCRAM upsertion and the
+  transaction calls are open questions for the rules' owner, `DECISIONS.md`
+  entry 52); a string key
   or value given without a serializer is a `TypeError` (Class family, Q27),
   never encoded.
 - `check-commonjs-pin`: `package.json` has no `"type": "module"` (none, or `"commonjs"`), `tsconfig.json`'s
