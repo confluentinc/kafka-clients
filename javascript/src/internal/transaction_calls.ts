@@ -23,6 +23,7 @@
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way (the addon is loaded there alone, javascript/CLAUDE.md "Files and layout")
 import native = require('./native');
 import { JavaForms } from './args';
+import { encodeLikeJava } from './encode';
 import { offsetEntries } from './offset_entries';
 import { ConsumerGroupMetadata } from '../consumer/consumer_group_metadata';
 
@@ -106,20 +107,40 @@ export function transaction(handle: ProducerHandle, op: TransactionOp, options: 
   return completion((done) => native.producerTransaction(handle, op, done));
 }
 
+/** The group metadata as the addon takes it: its four fields, its strings as bytes. */
+type GroupFields = [Buffer | undefined, number, Buffer | undefined, Buffer | null | undefined];
+
 /**
- * The group metadata as the addon takes it: its four fields, or null.
+ * A group metadata string's bytes as Java encodes them (a lone surrogate is
+ * `?`), or undefined for any other value, which the addon refuses with the
+ * field's TypeError, as it refuses bytes.
+ *
+ * @param value - the getter's answer
+ * @returns the bytes, or undefined
+ */
+function stringBytes(value: unknown): Buffer | undefined {
+  return typeof value === 'string' ? encodeLikeJava(value) : undefined;
+}
+
+/**
+ * The group metadata as the addon takes it: its four fields, or null. A null
+ * group instance id stays null, a dynamic member.
  *
  * @param value - the group metadata given
  * @returns the fields
  */
-function groupFields(value: unknown): [string, number, string, string | null] | null {
+function groupFields(value: unknown): GroupFields | null {
   if (value === null) return null;
   if (!(value instanceof ConsumerGroupMetadata)) {
     throw new TypeError(
       `groupMetadata must be a ConsumerGroupMetadata, not ${typeof value}: take it from the consumer, with consumer.groupMetadata()`,
     );
   }
-  return [value.groupId(), value.generationId(), value.memberId(), value.groupInstanceId()];
+  const groupId = stringBytes(value.groupId());
+  const generationId = value.generationId();
+  const memberId = stringBytes(value.memberId());
+  const groupInstanceId = value.groupInstanceId();
+  return [groupId, generationId, memberId, groupInstanceId === null ? null : stringBytes(groupInstanceId)];
 }
 
 /**
@@ -136,7 +157,7 @@ function groupFields(value: unknown): [string, number, string, string | null] | 
  */
 export function sendOffsetsToTransaction(handle: ProducerHandle, options: unknown, count: number, refused: Refusal): Promise<void> {
   let entries: ReturnType<typeof offsetEntries>;
-  let group: [string, number, string, string | null] | null;
+  let group: GroupFields | null;
   try {
     SEND_OFFSETS_FORMS.match(options, count);
     entries = offsetEntries(SEND_OFFSETS_FORMS.value(options, 'offsets'));

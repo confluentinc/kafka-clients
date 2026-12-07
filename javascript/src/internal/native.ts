@@ -370,12 +370,14 @@ interface Native {
   producerTransaction(handle: ProducerHandle, op: 'init' | 'begin' | 'commit' | 'abort', onComplete: (error: unknown) => void): void;
   // Java's sendOffsetsToTransaction through its _cb twin: the offsets as
   // consumerCommitSync takes them, or null, and the group metadata's fields,
-  // registered as a C implementation of ConsumerGroupMetadata, or null; a
-  // null goes to the FFI as NULL, which refuses it.
+  // its strings encodeLikeJava's bytes (undefined for a getter's answer that
+  // is no string, refused), registered as a C implementation of
+  // ConsumerGroupMetadata, or null; a null goes to the FFI as NULL, which
+  // refuses it.
   producerSendOffsetsToTransaction(
     handle: ProducerHandle,
     offsets: Array<[[string | null, number] | null, [bigint, number, string] | null]> | null,
-    group: [string, number, string, string | null] | null,
+    group: [Uint8Array | undefined, number, Uint8Array | undefined, Uint8Array | null | undefined] | null,
     onComplete: (error: unknown) => void,
   ): void;
   // A native producer handle over the FFI's MockProducer, Java's
