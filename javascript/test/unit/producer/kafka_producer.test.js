@@ -5066,3 +5066,165 @@ test('a pending transaction call keeps the process running until its answer, aft
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.stdout.trim().split('\n').sort(), ['commit ' + CLOSED_MESSAGE, 'init The producer closed forcefully'].sort());
 });
+
+// Before initTransactions(), the transaction manager's invalid transitions;
+// sendOffsetsToTransaction() first waits for its topics' metadata (KIP-1319,
+// KafkaProducer#sendOffsetsToTransaction). With rebootstrapping on, a
+// rebootstrap during that wait ends ProducerMetadata#awaitUpdate without a
+// timeout, in Java as in the client, and the transaction manager answers; with
+// it off the wait times out.
+test("before initTransactions(), commitTransaction(), abortTransaction() and a non-empty sendOffsetsToTransaction() reject as Java's do", async () => {
+  const producer = txnProducer({ 'metadata.recovery.strategy': 'none' });
+  try {
+    await assert.rejects(producer.commitTransaction(), {
+      constructor: IllegalStateError,
+      message: 'TransactionalId unit-txn: Invalid transition attempted from state UNINITIALIZED to state COMMITTING_TRANSACTION',
+    });
+    await assert.rejects(producer.abortTransaction(), {
+      constructor: IllegalStateError,
+      message: 'TransactionalId unit-txn: Invalid transition attempted from state UNINITIALIZED to state ABORTING_TRANSACTION',
+    });
+    await assert.rejects(producer.sendOffsetsToTransaction({ offsets: someOffsets(), groupMetadata: GROUP_METADATA }), (e) => {
+      assert.ok(e instanceof errors.TimeoutError, `${e}`);
+      assert.equal(e.message, `Failed to update metadata after ${MAX_BLOCK_MS} ms.`);
+      return true;
+    });
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
+// KafkaProducer#sendOffsetsToTransaction runs throwIfInvalidGroupMetadata
+// before throwIfNoTransactionManager and throwIfProducerClosed, and before it
+// reads the offsets.
+test('a null groupMetadata is reported before null offsets, a missing transaction manager and a closed producer', async () => {
+  const transactionalProducer = txnProducer();
+  const noTransactionManager = new KafkaProducer({ configs: { ...UNREACHABLE, 'enable.idempotence': false } });
+  const closed = txnProducer();
+  await closed.close();
+  try {
+    for (const [what, producer] of /** @type {const} */ ([
+      ['transactional', transactionalProducer],
+      ['without a transaction manager', noTransactionManager],
+      ['closed', closed],
+    ])) {
+      // @ts-expect-error a null offsets and groupMetadata the types forbid: Java's null-group check comes first
+      const call = producer.sendOffsetsToTransaction({ offsets: null, groupMetadata: null });
+      await assert.rejects(call, { constructor: IllegalArgumentError, message: NO_TRANSIENT_GROUP }, what);
+    }
+  } finally {
+    await transactionalProducer.close({ timeout: 0 });
+    await noTransactionManager.close({ timeout: 0 });
+  }
+});
+
+// Both calls build the native map through src/internal/offset_entries.ts, so
+// a null entry is answered alike, with the conventions' TypeError for a null
+// Java rejects (javascript/CLAUDE.md, Transactions, the offsets).
+
+/**
+ * What `sendOffsetsToTransaction()` and `commitSync()` reject with for the
+ * same `offsets`: each its constructor and message.
+ *
+ * @param {TopicPartitionMap<OffsetAndMetadata>} offsets
+ * @returns {Promise<{ sent: unknown, committed: unknown }>}
+ */
+async function nullEntryOutcomes(offsets) {
+  const { KafkaConsumer, CloseOptions } = require('@confluentinc/kafka-javascript/consumer');
+  const producer = txnProducer();
+  const consumer = new KafkaConsumer({
+    configs: { 'bootstrap.servers': '127.0.0.1:1', 'group.protocol': 'consumer', 'group.id': 'unit-group', 'default.api.timeout.ms': 1000 },
+  });
+  /** @param {Promise<unknown>} promise */
+  const rejection = (promise) =>
+    within(
+      promise.then(
+        () => 'resolved',
+        (/** @type {Error} */ e) => [e.constructor, e.message],
+      ),
+      'the call',
+    );
+  try {
+    return {
+      sent: await rejection(producer.sendOffsetsToTransaction({ offsets, groupMetadata: GROUP_METADATA })),
+      committed: await rejection(consumer.commitSync({ offsets })),
+    };
+  } finally {
+    await producer.close({ timeout: 0 });
+    await consumer.close({ option: CloseOptions.timeout({ timeout: 0 }) });
+  }
+}
+
+// The FFI's TopicPartition constructor refuses a null topic while the addon
+// builds the map, for either call.
+test('sendOffsetsToTransaction() answers a null topic in the offsets as commitSync() does', async () => {
+  const outcomes = await nullEntryOutcomes(
+    new TopicPartitionMap([[new TopicPartition({ topic: null, partition: 0 }), new OffsetAndMetadata(1)]]),
+  );
+  assert.deepEqual(outcomes, {
+    sent: [TypeError, 'topic must not be null'],
+    committed: [TypeError, 'topic must not be null'],
+  });
+});
+
+// The core prints the group metadata it read through the four C getters in
+// KafkaProducer#throwIfInvalidGroupMetadata's text, which Java builds from
+// ConsumerGroupMetadata#toString, as JavaScript's toString() does.
+test("the group metadata reaches the core intact: a group instance id and non-ASCII strings come back in the core's text", async () => {
+  const producer = txnProducer();
+  try {
+    const groupMetadata = createConsumerGroupMetadata('グループ-ü', 2, '', 'インスタンス-é');
+    await assert.rejects(producer.sendOffsetsToTransaction({ offsets: someOffsets(), groupMetadata }), {
+      constructor: IllegalArgumentError,
+      message: `Passed in group metadata ${groupMetadata} has generationId > 0 but the member.id is unknown`,
+    });
+    assert.equal(
+      String(groupMetadata),
+      'GroupMetadata(groupId = グループ-ü, generationId = 2, memberId = , groupInstanceId = インスタンス-é)',
+    );
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
+// README, Transactions ("The callbacks"): the calls are refused in a send
+// callback that waited for its turn too.
+test("a transaction call in a send callback that waited behind another callback's Promise is refused at once", async () => {
+  const producer = txnProducer();
+  try {
+    /** @type {(value?: unknown) => void} */
+    let release = () => {};
+    const held = new Promise((resolve) => (release = resolve));
+    /** @type {(value: Promise<string>) => void} */
+    let started = () => {};
+    /** @type {Promise<string>} */
+    const second = new Promise((resolve) => (started = resolve));
+    let firstRan = false;
+    let released = false;
+    /** @type {boolean | undefined} */
+    let waited;
+    // Two records that fail together: the first callback's Promise holds the
+    // second callback, which runs once it settled, outside the core's drain.
+    const callback = () => {
+      if (!firstRan) {
+        firstRan = true;
+        return held;
+      }
+      waited = released;
+      started(outcome(producer.commitTransaction(), 'commitTransaction()'));
+      return undefined;
+    };
+    const sends = [0, 1].map(() =>
+      producer.send({ record: new ProducerRecord({ topic: 'unit-txn-wait', value: Buffer.from('v') }), callback }),
+    );
+    await Promise.all(sends);
+    setTimeout(() => {
+      released = true;
+      release();
+    }, 100);
+    assert.equal(await within(second, 'the waiting callback'), `KafkaError: ${IN_CALLBACK('commitTransaction')}`);
+    assert.equal(waited, true, "the second callback ran only once the first callback's Promise settled");
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});

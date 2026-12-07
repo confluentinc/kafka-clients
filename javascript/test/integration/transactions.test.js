@@ -24,14 +24,23 @@
 
 const assert = require('node:assert/strict');
 
-const { IllegalStateError } = require('@confluentinc/kafka-javascript');
+const { ExecutionError, IllegalStateError } = require('@confluentinc/kafka-javascript');
 const { Admin, TransactionState } = require('@confluentinc/kafka-javascript/admin');
 const { KafkaError, TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
-const { ProducerFencedError, RecordTooLargeError } = require('@confluentinc/kafka-javascript/common/errors');
+const {
+  InvalidProducerEpochError,
+  InvalidTopicError,
+  ProducerFencedError,
+  RecordTooLargeError,
+  SerializationError,
+  TimeoutError,
+  TransactionAbortableError,
+  TransactionAbortedError,
+} = require('@confluentinc/kafka-javascript/common/errors');
 const { StringDeserializer, StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { CommitFailedError, KafkaConsumer, MockConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
-const { createTopic, waitForBroker } = require('./_fetch_records');
+const { brokerContainer, createTopic, waitForBroker } = require('./_fetch_records');
 const { testBroker } = require('./_security');
 const { createConsumerGroupMetadata } = require('../_internal');
 
@@ -124,28 +133,30 @@ async function until(condition, what, ms = 60_000) {
 }
 
 /**
- * The first `n` records of partition 0 of `topic` a consumer reads under
- * `isolation`, as `[offset, value]`: a record of an aborted or open
- * transaction never comes back under read_committed.
+ * The first `n` records of `partition` of `topic` a consumer reads under
+ * `isolation` within `ms`, as `[offset, value]`: a record of an aborted or
+ * open transaction never comes back under read_committed.
  *
  * @param {string} topic
  * @param {'read_committed' | 'read_uncommitted'} isolation
  * @param {number} n
+ * @param {number} [partition]
+ * @param {number} [ms]
  * @returns {Promise<[bigint, string | null][]>}
  */
-async function read(topic, isolation, n) {
+async function read(topic, isolation, n, partition = 0, ms = 60_000) {
   const consumer = new KafkaConsumer({
     configs: { ...clientConfigs(), 'group.protocol': 'consumer', 'isolation.level': isolation },
     keyDeserializer: new StringDeserializer(),
     valueDeserializer: new StringDeserializer(),
   });
   try {
-    const tp = new TopicPartition({ topic, partition: 0 });
+    const tp = new TopicPartition({ topic, partition });
     await consumer.assign([tp]);
     await consumer.seek({ partition: tp, offset: 0 });
     /** @type {[bigint, string | null][]} */
     const out = [];
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + ms;
     while (out.length < n && Date.now() < deadline) {
       for (const r of await consumer.poll({ timeout: 500 })) out.push([r.offset, r.value]);
     }
@@ -879,6 +890,687 @@ function txnMetric(producer, name) {
     } else {
       assert.ok(committed.reason instanceof Error, String(committed.reason));
     }
+  },
+  120_000,
+);
+
+// The broker container's control: the tests that pause the broker run only
+// when the Makefile started it.
+const CONTAINER = brokerContainer();
+const SKIP_CONTAINER = SKIP_PLAINTEXT_ONLY || CONTAINER === null;
+if (!SKIP_PLAINTEXT_ONLY && CONTAINER === null)
+  console.log('skipping the transaction tests that pause the broker: KAFKA_CONTAINER is not set');
+
+/**
+ * Runs `body` with the broker container paused, unpausing it afterwards
+ * whatever happens.
+ *
+ * @template T
+ * @param {() => Promise<T>} body
+ * @returns {Promise<T>}
+ */
+async function withBrokerPaused(body) {
+  const container = /** @type {NonNullable<typeof CONTAINER>} */ (CONTAINER);
+  container.pause();
+  try {
+    return await body();
+  } finally {
+    container.unpause();
+    await waitForBroker(BOOTSTRAP);
+  }
+}
+
+/**
+ * The error a record's future failed with: its get() rejects with Java's
+ * ExecutionError, whose cause is the delivery's error.
+ *
+ * @param {import('@confluentinc/kafka-javascript/common').KafkaFuture<RecordMetadata>} future
+ * @returns {Promise<unknown>}
+ */
+async function failure(future) {
+  try {
+    await future.get();
+  } catch (e) {
+    assert.ok(e instanceof ExecutionError, String(e));
+    return e.cause;
+  }
+  assert.fail('the future succeeded');
+}
+
+/** @param {string} id */
+const FENCED_TEXT = (id) =>
+  new RegExp(
+    `^Producer with transactionalId '${id}' and \\(producerId=-?\\d+, epoch=-?\\d+\\) has been fenced by another producer with the same transactionalId$`,
+  );
+
+const ERROR_STATE = 'Cannot execute transactional method because we are in an error state';
+
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  "commitTransaction(), abortTransaction() and sendOffsetsToTransaction() with no transaction open reject with Java's IllegalStateError, and a transaction then runs",
+  async () => {
+    const [topic, tp] = await newTopic('no-open');
+    const id = fresh('id');
+    const producer = transactional({ 'transactional.id': id });
+    const consumer = new MockConsumer({ offsetResetStrategy: 'earliest' });
+    /** @type {bigint} */
+    let offset;
+    try {
+      await producer.initTransactions();
+      await assert.rejects(producer.commitTransaction(), {
+        constructor: IllegalStateError,
+        message: `TransactionalId ${id}: Invalid transition attempted from state READY to state COMMITTING_TRANSACTION`,
+      });
+      await assert.rejects(producer.abortTransaction(), {
+        constructor: IllegalStateError,
+        message: `TransactionalId ${id}: Invalid transition attempted from state READY to state ABORTING_TRANSACTION`,
+      });
+      await assert.rejects(
+        producer.sendOffsetsToTransaction({
+          offsets: new TopicPartitionMap().set(tp, new OffsetAndMetadata(1)),
+          groupMetadata: consumer.groupMetadata(),
+        }),
+        { constructor: IllegalStateError, message: 'Cannot send offsets if a transaction is not in progress (currentState= READY)' },
+      );
+      await producer.beginTransaction();
+      const future = await producer.send(record(topic, 'value'));
+      await producer.commitTransaction();
+      offset = (await future.get()).offset;
+    } finally {
+      await producer.close({ timeout: 0 });
+      await consumer.close();
+    }
+    assert.deepEqual(await read(topic, 'read_committed', 1), [[offset, 'value']]);
+  },
+  120_000,
+);
+
+// TransactionsTestHelper#testFencingOnAddPartitions: Java accepts only
+// InvalidProducerEpochException there, thrown or as the future's cause.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  "a producer fenced while no transaction is open fails its next transaction's send with InvalidProducerEpochError",
+  async () => {
+    const [topic1] = await newTopic('fence-add-1');
+    const [topic2] = await newTopic('fence-add-2');
+    const id = fresh('id');
+    const first = transactional({ 'transactional.id': id });
+    const second = transactional({ 'transactional.id': id });
+    try {
+      await first.initTransactions();
+      await first.beginTransaction();
+      await first.send(record(topic1, '1'));
+      await first.send(record(topic2, '3'));
+      await first.abortTransaction();
+
+      await second.initTransactions();
+      await second.beginTransaction();
+      await (await second.send(record(topic1, '4'))).get({ timeout: 20_000 });
+      await (await second.send(record(topic2, '4'))).get({ timeout: 20_000 });
+
+      await first.beginTransaction();
+      /** @type {unknown} */
+      let error = null;
+      try {
+        error = await failure(await first.send(record(topic1, '5')));
+      } catch (e) {
+        error = e;
+      }
+      assert.ok(error instanceof InvalidProducerEpochError, String(error));
+
+      await second.commitTransaction();
+    } finally {
+      await first.close({ timeout: 0 });
+      await second.close();
+    }
+    for (const topic of [topic1, topic2]) {
+      const committed = await read(topic, 'read_committed', 2, 0, 5000);
+      assert.deepEqual(
+        committed.map(([, value]) => value),
+        ['4'],
+        topic,
+      );
+    }
+  },
+  120_000,
+);
+
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  "after ProducerFencedError every later call fails with Java's fenced text, and close() still resolves",
+  async () => {
+    const [topic] = await newTopic('fenced-after');
+    const id = fresh('id');
+    const first = transactional({ 'transactional.id': id });
+    const second = transactional({ 'transactional.id': id });
+    try {
+      await first.initTransactions();
+      await first.beginTransaction();
+      await (await first.send(record(topic, 'fenced'))).get();
+      await second.initTransactions();
+      await assert.rejects(first.commitTransaction(), {
+        constructor: ProducerFencedError,
+        message: 'There is a newer producer with the same transactionalId which fences the current one.',
+      });
+      const fenced = { constructor: ProducerFencedError, message: FENCED_TEXT(id) };
+      await assert.rejects(first.abortTransaction(), fenced);
+      await assert.rejects(first.beginTransaction(), fenced);
+      const error = await failure(await first.send(record(topic, 'after')));
+      assert.ok(error instanceof ProducerFencedError, String(error));
+      assert.match(error.message, FENCED_TEXT(id));
+      await first.close();
+    } finally {
+      await first.close({ timeout: 0 });
+      await second.close();
+    }
+  },
+  120_000,
+);
+
+(SKIP_CONTAINER ? test.skip : test)(
+  'a timed-out commitTransaction() can only be retried: abortTransaction() is refused, and the retried commit commits',
+  async () => {
+    const [topic] = await newTopic('commit-timeout');
+    const producer = transactional({ 'max.block.ms': 3000 });
+    /** @type {bigint} */
+    let offset;
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      const future = await producer.send(record(topic, 'value'));
+      offset = (await future.get()).offset;
+      await withBrokerPaused(async () => {
+        await assert.rejects(producer.commitTransaction(), {
+          constructor: TimeoutError,
+          message:
+            'Timeout expired after 3000ms while awaiting EndTxn(true). CommitTransaction timed out - did not complete EndTxn with the transaction coordinator within max.block.ms',
+        });
+        await assert.rejects(producer.abortTransaction(), {
+          constructor: IllegalStateError,
+          message:
+            'Cannot attempt operation `abortTransaction` because the previous call to `commitTransaction` timed out and must be retried',
+        });
+      });
+      await producer.commitTransaction();
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    assert.deepEqual(await read(topic, 'read_committed', 1), [[offset, 'value']]);
+  },
+  180_000,
+);
+
+// The retry half of KafkaProducerTest#testInitTransactionTimeout, which Java
+// scripts with a MockClient.
+(SKIP_CONTAINER ? test.skip : test)(
+  'a timed-out initTransactions() succeeds when retried, and a transaction then commits',
+  async () => {
+    const [topic] = await newTopic('init-timeout');
+    const producer = transactional({ 'max.block.ms': 3000 });
+    /** @type {bigint} */
+    let offset;
+    try {
+      await withBrokerPaused(async () => {
+        await assert.rejects(producer.initTransactions(), {
+          constructor: TimeoutError,
+          message:
+            'Timeout expired after 3000ms while awaiting InitProducerId. InitTransactions timed out - did not complete coordinator discovery or receive the InitProducerId response within max.block.ms.',
+        });
+      });
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      const future = await producer.send(record(topic, 'value'));
+      await producer.commitTransaction();
+      offset = (await future.get()).offset;
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    assert.deepEqual(await read(topic, 'read_committed', 1), [[offset, 'value']]);
+  },
+  180_000,
+);
+
+// Sender#maybeSendAndPollTransactionalRequest fails the batches an abort
+// leaves undrained with TransactionAbortedException.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'abortTransaction() fails the records still lingering with TransactionAbortedError, after their callbacks ran',
+  async () => {
+    const [topic] = await newTopic('abort-lingering');
+    /** @type {Call[]} */
+    const calls = [];
+    const producer = transactional({ 'linger.ms': 60_000 });
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      const futures = [
+        await producer.send({ record: record(topic, 'a'), callback: recorder(calls, 'a') }),
+        await producer.send({ record: record(topic, 'b'), callback: recorder(calls, 'b') }),
+      ];
+      await producer.abortTransaction();
+      assert.deepEqual(
+        calls.map(([label]) => label),
+        ['a', 'b'],
+      );
+      for (const [, , , exception] of calls) {
+        assert.ok(exception instanceof TransactionAbortedError, String(exception));
+        assert.equal(exception.message, 'Failing batch since transaction was aborted');
+      }
+      for (const future of futures) {
+        const error = await failure(future);
+        assert.ok(error instanceof TransactionAbortedError, String(error));
+        assert.equal(error.message, 'Failing batch since transaction was aborted');
+      }
+      await producer.beginTransaction();
+      await producer.send(record(topic, 'kept'));
+      await producer.commitTransaction();
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    // Nothing of the aborted transaction reached the log: under transaction
+    // version 2 the partition joins the transaction only with its first
+    // produce request, so no abort marker is written there.
+    assert.deepEqual(await read(topic, 'read_uncommitted', 1), [[0n, 'kept']]);
+  },
+  120_000,
+);
+
+// RecordAccumulator#ready treats the batches of a completing transaction as
+// sendable, whatever linger.ms says.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'commitTransaction() sends the lingering records at once and commits them',
+  async () => {
+    const [topic] = await newTopic('commit-lingering');
+    const producer = transactional({ 'linger.ms': 60_000 });
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      await Promise.all(['x', 'y', 'z'].map((v) => producer.send(record(topic, v))));
+      const start = Date.now();
+      await producer.commitTransaction();
+      const elapsed = Date.now() - start;
+      assert.ok(elapsed < 20_000, `the commit took ${elapsed} ms`);
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    const out = await read(topic, 'read_committed', 3);
+    assert.deepEqual(out.map(([, value]) => value).sort(), ['x', 'y', 'z']);
+  },
+  120_000,
+);
+
+// KafkaProducer#doSend appends the record before
+// TransactionManager#maybeAddPartition throws the error state's
+// KafkaException, which send() throws; the abort fails the appended record.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  "a send after a failed send rejects with Java's error-state KafkaError, and its record is in no later transaction",
+  async () => {
+    const [topic] = await newTopic('error-state-send');
+    const producer = transactional({ 'max.request.size': 1024 });
+    /** @type {bigint} */
+    let offset;
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      const tooLarge = await failure(await producer.send(record(topic, 'x'.repeat(2048))));
+      assert.ok(tooLarge instanceof RecordTooLargeError, String(tooLarge));
+      await assert.rejects(producer.send(record(topic, 'rejected')), (/** @type {unknown} */ e) => {
+        assert.ok(e instanceof KafkaError, String(e));
+        assert.equal(e.constructor, KafkaError);
+        assert.equal(e.message, ERROR_STATE);
+        assert.ok(e.cause instanceof RecordTooLargeError, String(e.cause));
+        return true;
+      });
+      await producer.abortTransaction();
+      await producer.beginTransaction();
+      const future = await producer.send(record(topic, 'kept'));
+      await producer.commitTransaction();
+      offset = (await future.get()).offset;
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    assert.deepEqual(await read(topic, 'read_committed', 2, 0, 5000), [[offset, 'kept']]);
+  },
+  120_000,
+);
+
+// KafkaProducerTest#testCommitTransactionWithMetadataTimeoutForPartitionOutOfRange,
+// which Java scripts with a mocked ProducerMetadata, on the broker. The
+// metadata TimeoutException is retriable, so
+// TransactionManager#maybeTransitionToErrorState keeps it inside a
+// TransactionAbortableException.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'a send to a partition the topic does not have makes commitTransaction() reject, and abortTransaction() succeeds',
+  async () => {
+    const [topic] = await newTopic('out-of-range');
+    const producer = transactional({ 'max.block.ms': 1000 });
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      const error = await failure(await producer.send(new ProducerRecord({ topic, partition: 2, key: null, value: 'value' })));
+      assert.ok(error instanceof TimeoutError, String(error));
+      assert.equal(error.message, `Partition 2 of topic ${topic} with partition count 1 is not present in metadata after 1000 ms.`);
+      await assert.rejects(producer.commitTransaction(), (/** @type {unknown} */ e) => {
+        assert.ok(e instanceof KafkaError, String(e));
+        assert.equal(e.constructor, KafkaError);
+        assert.equal(e.message, ERROR_STATE);
+        assert.ok(e.cause instanceof TransactionAbortableError, String(e.cause));
+        assert.equal(e.cause.message, 'Transaction Request was aborted after exhausting retries.');
+        assert.ok(e.cause.cause instanceof TimeoutError, String(e.cause.cause));
+        return true;
+      });
+      await producer.abortTransaction();
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+  },
+  120_000,
+);
+
+// KafkaProducerTest#testCommitTransactionWithSendToInvalidTopic on the broker,
+// with Java's topic name.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'a send to an invalid topic name makes commitTransaction() reject, and abortTransaction() succeeds',
+  async () => {
+    const invalidTopicName = 'topic abc';
+    const producer = transactional({ 'max.block.ms': 15_000 });
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      const error = await failure(await producer.send(new ProducerRecord({ topic: invalidTopicName, key: null, value: 'HelloKafka' })));
+      assert.ok(error instanceof InvalidTopicError, String(error));
+      assert.equal(error.message, `Invalid topics: [${invalidTopicName}]`);
+      await assert.rejects(producer.commitTransaction(), (/** @type {unknown} */ e) => {
+        assert.ok(e instanceof KafkaError, String(e));
+        assert.equal(e.constructor, KafkaError);
+        assert.equal(e.message, ERROR_STATE);
+        assert.ok(e.cause instanceof InvalidTopicError, String(e.cause));
+        return true;
+      });
+      await producer.abortTransaction();
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+  },
+  120_000,
+);
+
+// TransactionsTestHelper#testBasicTransactions, over two topics of three
+// partitions each.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'a transaction over two topics and several partitions: the abort hides every record, the commit shows every record',
+  async () => {
+    const topics = [fresh('multi-1'), fresh('multi-2')];
+    for (const topic of topics) await createTopic(BOOTSTRAP, topic, { partitions: 3 });
+    const partitions = [0, 1, 2];
+    /** @param {string} prefix */
+    const sendAll = (prefix) =>
+      Promise.all(
+        topics.flatMap((topic) =>
+          partitions.map((partition) =>
+            producer.send(new ProducerRecord({ topic, partition, key: 'key', value: `${prefix}-${partition}` })),
+          ),
+        ),
+      );
+    const producer = transactional();
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      await sendAll('aborted');
+      await producer.flush();
+      await producer.abortTransaction();
+      await producer.beginTransaction();
+      await sendAll('committed');
+      await producer.commitTransaction();
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    // On each partition: the aborted record at 0, its marker at 1, the
+    // committed record at 2.
+    for (const topic of topics) {
+      for (const partition of partitions) {
+        assert.deepEqual(await read(topic, 'read_committed', 1, partition), [[2n, `committed-${partition}`]], `${topic}-${partition}`);
+        assert.deepEqual(
+          await read(topic, 'read_uncommitted', 2, partition),
+          [
+            [0n, `aborted-${partition}`],
+            [2n, `committed-${partition}`],
+          ],
+          `${topic}-${partition}`,
+        );
+      }
+    }
+  },
+  180_000,
+);
+
+// The KIP-447 pattern: the offsets of the records processed go with the
+// transaction from onPartitionsRevoked, which calls back into the consumer
+// for its group metadata (README, The rebalance listener: groupMetadata()
+// works while the listener's Promise is pending).
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'exactly once from onPartitionsRevoked: sendOffsetsToTransaction() and commitTransaction() in the listener settle',
+  async () => {
+    const [source, input] = await newTopic('revoke-in');
+    const [sink] = await newTopic('revoke-out');
+    const seed = new KafkaProducer({
+      configs: { ...clientConfigs(), acks: 'all' },
+      keySerializer: new StringSerializer(),
+      valueSerializer: new StringSerializer(),
+    });
+    try {
+      for (const value of ['a', 'b', 'c']) await (await seed.send(record(source, value))).get();
+    } finally {
+      await seed.close();
+    }
+    const producer = transactional();
+    /** @type {OffsetAndMetadata | null} */
+    let toCommit = null;
+    /** @type {unknown[]} */
+    const outcomes = [];
+    /** @type {KafkaConsumer<string, string>} */
+    const consumer = new KafkaConsumer({
+      configs: {
+        ...clientConfigs(),
+        'group.protocol': 'consumer',
+        'group.id': `${source}-group`,
+        'enable.auto.commit': false,
+        'isolation.level': 'read_committed',
+        'auto.offset.reset': 'earliest',
+      },
+      keyDeserializer: new StringDeserializer(),
+      valueDeserializer: new StringDeserializer(),
+    });
+    try {
+      await producer.initTransactions();
+      await consumer.subscribe({
+        topics: [source],
+        callback: {
+          onPartitionsRevoked: async ({ partitions }) => {
+            const offset = toCommit;
+            if (offset === null || !partitions.has(input)) return;
+            toCommit = null;
+            try {
+              await producer.sendOffsetsToTransaction({
+                offsets: new TopicPartitionMap().set(input, offset),
+                groupMetadata: consumer.groupMetadata(),
+              });
+              await producer.commitTransaction();
+              outcomes.push('committed');
+            } catch (e) {
+              outcomes.push(e);
+            }
+          },
+          onPartitionsAssigned() {},
+        },
+      });
+      /** @type {Record[]} */
+      const records = [];
+      await until(async () => {
+        records.push(...(await consumer.poll({ timeout: 500 })));
+        return records.length >= 3;
+      }, 'the consumer has read the three records');
+      await producer.beginTransaction();
+      await Promise.all(records.map((r) => producer.send(record(sink, String(r.value).toUpperCase()))));
+      const last = records[2];
+      toCommit = new OffsetAndMetadata({ offset: last.offset + 1n, leaderEpoch: last.leaderEpoch, metadata: 'revoked' });
+      await consumer.unsubscribe();
+      assert.deepEqual(outcomes, ['committed']);
+      /** @type {OffsetAndMetadata | null | undefined} */
+      let committed = null;
+      await until(async () => {
+        committed = (await consumer.committed([input])).get(input);
+        return committed !== null && committed !== undefined;
+      }, 'the group has the committed offsets');
+      const offset = /** @type {OffsetAndMetadata} */ (/** @type {unknown} */ (committed));
+      assert.equal(offset.offset, 3n);
+      assert.equal(offset.metadata, 'revoked');
+    } finally {
+      await producer.close({ timeout: 0 });
+      await consumer.close();
+    }
+    const out = await read(sink, 'read_committed', 3);
+    assert.deepEqual(out.map(([, value]) => value).sort(), ['A', 'B', 'C']);
+  },
+  180_000,
+);
+
+// README, Transactions: a send is part of the transaction once its send()
+// Promise has resolved, a serializer's Promise included.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'with a serializer that returns a Promise, every send awaited before commitTransaction() is in the transaction',
+  async () => {
+    const [topic] = await newTopic('async-serializer');
+    /** @type {import('@confluentinc/kafka-javascript/common/serialization').Serializer<string>} */
+    const valueSerializer = {
+      serialize: ({ data }) =>
+        new Promise((resolve) => setTimeout(() => resolve(data === null ? null : Buffer.from(data)), 20 + Math.floor(Math.random() * 30))),
+    };
+    const producer = new KafkaProducer({
+      configs: { ...clientConfigs(), 'transactional.id': fresh('id') },
+      keySerializer: new StringSerializer(),
+      valueSerializer,
+    });
+    const values = Array.from({ length: 10 }, (_, i) => `v${i}`);
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      await Promise.all(values.map((v) => producer.send(record(topic, v))));
+      await producer.commitTransaction();
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    const out = await read(topic, 'read_committed', 10);
+    assert.deepEqual(out.map(([, value]) => value).sort(), [...values].sort());
+  },
+  120_000,
+);
+
+// KafkaProducer#doSend rethrows a serializer's KafkaException without
+// TransactionManager#maybeTransitionToErrorState.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  "a serializer's SerializationError rejects send() and leaves the transaction committable",
+  async () => {
+    const [topic] = await newTopic('serializer-error');
+    const thrown = new SerializationError('bad data');
+    /** @type {import('@confluentinc/kafka-javascript/common/serialization').Serializer<string>} */
+    const valueSerializer = {
+      serialize: ({ data }) => {
+        if (data === 'bad') throw thrown;
+        return data === null ? null : Buffer.from(data);
+      },
+    };
+    const producer = new KafkaProducer({
+      configs: { ...clientConfigs(), 'transactional.id': fresh('id') },
+      keySerializer: new StringSerializer(),
+      valueSerializer,
+    });
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      await producer.send(record(topic, 'ok1'));
+      await assert.rejects(producer.send(record(topic, 'bad')), (e) => e === thrown);
+      await producer.send(record(topic, 'ok2'));
+      await producer.commitTransaction();
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    assert.deepEqual(await read(topic, 'read_committed', 2), [
+      [0n, 'ok1'],
+      [1n, 'ok2'],
+    ]);
+  },
+  120_000,
+);
+
+// Pins the deviation README, Transactions ("The callbacks") documents: once
+// the commit or abort has succeeded, the wait for the callbacks has no time
+// limit, where Java's call throws TimeoutError after max.block.ms.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'commitTransaction() and abortTransaction() wait past max.block.ms for a slow send callback, and resolve after it',
+  async () => {
+    const [topic] = await newTopic('slow-callback');
+    const producer = transactional({ 'max.block.ms': 1000 });
+    try {
+      await producer.initTransactions();
+      for (const method of /** @type {const} */ (['commitTransaction', 'abortTransaction'])) {
+        await producer.beginTransaction();
+        let finished = false;
+        await producer.send({
+          record: record(topic, method),
+          callback: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+            finished = true;
+          },
+        });
+        const start = Date.now();
+        await producer[method]();
+        const elapsed = Date.now() - start;
+        assert.equal(finished, true, `${method} resolved before the callback settled`);
+        assert.ok(elapsed > 1000, `${method} resolved after ${elapsed} ms`);
+      }
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+  },
+  120_000,
+);
+
+// README, The callbacks: a whenComplete action on a future mostly runs from
+// the code that completes it, here the producer's drain, after the send
+// callback's mark has ended; a commit started there is not one made inside
+// the callback.
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  "commitTransaction() called from a whenComplete action on a record's future settles, and commits the record",
+  async () => {
+    const [topic] = await newTopic('commit-in-action');
+    const producer = transactional({ 'linger.ms': 60_000 });
+    /** @type {Promise<string> | null} */
+    let committed = null;
+    /** @type {bigint} */
+    let offset;
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      const future = await producer.send({ record: record(topic, 'value'), callback: () => {} });
+      // Registered while the record lingers, so it runs at the delivery.
+      future.whenComplete(() => {
+        committed = producer.commitTransaction().then(
+          () => 'resolved',
+          (/** @type {Error} */ e) => `${e.name}: ${e.message}`,
+        );
+      });
+      assert.equal(future.isDone(), false);
+      await producer.flush();
+      offset = (await future.get()).offset;
+      assert.ok(committed !== null, 'the action ran');
+      /** @type {ReturnType<typeof setTimeout> | undefined} */
+      let timer;
+      const outcome = await Promise.race([
+        /** @type {Promise<string>} */ (committed),
+        new Promise((resolve) => (timer = setTimeout(() => resolve('pending after 30 s'), 30_000))),
+      ]).finally(() => clearTimeout(timer));
+      assert.equal(outcome, 'resolved');
+    } finally {
+      await producer.close({ timeout: 0 });
+    }
+    assert.deepEqual(await read(topic, 'read_committed', 1), [[offset, 'value']]);
   },
   120_000,
 );
