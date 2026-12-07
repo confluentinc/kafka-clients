@@ -91,6 +91,7 @@ const DATA_CLASSES = new Set([
   'org.apache.kafka.common.TopicPartition',
   'org.apache.kafka.common.Node',
   'org.apache.kafka.clients.consumer.OffsetAndMetadata',
+  'org.apache.kafka.clients.consumer.ConsumerRecord',
   // The admin client's descriptions (the owner's decision of 2026-11-20).
   'org.apache.kafka.clients.admin.TopicDescription',
   'org.apache.kafka.clients.admin.LogDirDescription',
@@ -128,6 +129,7 @@ const FUNCTION_TYPES = new Set([
   'org.apache.kafka.clients.producer.Callback',
   'org.apache.kafka.common.KafkaFuture$BaseFunction',
   'org.apache.kafka.common.KafkaFuture$BiConsumer',
+  'org.apache.kafka.clients.consumer.OffsetCommitCallback',
 ]);
 
 /** The members `java.lang.Enum` gives every Java enum. */

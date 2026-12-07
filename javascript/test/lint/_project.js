@@ -131,7 +131,6 @@ const plugin = require('../../scripts/lint/eslint/plugin');
  * @property {() => unknown} [loadTypescript]
  * @property {Check[]} [rules]
  * @property {Check[]} [set]
- * @property {string[]} [disable]
  * @property {boolean} [noBaseline]
  */
 
@@ -265,6 +264,8 @@ function eslintSections(root, selected, all, options, everything) {
     javaIndexPath: options.javaIndexPath,
     loadTypescript: options.loadTypescript,
     baseline: !options.noBaseline,
+    // Nothing changes while this run lints: the inputs' signature once, not per file.
+    staticRun: true,
   });
   const project = /** @type {AnalysisProject} */ (projectOf(root));
   const on = new Set(selected.map((c) => `kafka/${eslintName(c)}`));
@@ -367,6 +368,7 @@ function eslintMessages(root, options = {}) {
     headerPath: options.headerPath || path.join(root, 'confluent_kafka_bindings.h'),
     javaIndexPath: options.javaIndexPath,
     baseline: !options.noBaseline,
+    staticRun: true,
   });
   return verifyAll(root, /** @type {AnalysisProject} */ (projectOf(root)), new Set(Object.keys(KAFKA_RULES))).filter((m) => !m.suppressed);
 }
@@ -398,7 +400,7 @@ function merge(a, b) {
  * rules that read TypeScript, the runner's for the rest; a rule split by file
  * type runs in both and is reported as one): `{status, out, err, text}`,
  * `out` and `err` the lines of the runner's report format, and `text` both,
- * in order. `options.disable` names rules to turn off.
+ * in order.
  *
  * @param {string} root
  * @param {string[]} [args]
@@ -448,14 +450,12 @@ function lint(root, args = [], options = {}) {
     return { status, out, err, text: all.join('\n') };
   }
   const noBaseline = args.includes('--no-baseline');
-  // The rules turned off, as ESLint's config turns a rule off: the others run as usual.
-  const disabled = opts.disable || [];
   // ESLint's half first: a rule split by file type lists its TypeScript and
   // JavaScript findings before the runner's (src/ before native/).
   /** @type {Section[][]} */
   const bySide = [];
   if ((only === undefined && eslintChecks.length > 0) || inEslint) {
-    const selected = eslintChecks.filter((c) => (only === undefined || c.name === only) && !disabled.includes(c.name));
+    const selected = eslintChecks.filter((c) => only === undefined || c.name === only);
     bySide.push(eslintSections(root, selected, eslintChecks, { ...opts, noBaseline }, only === undefined));
   }
   if ((only === undefined && runnerChecks.length > 0) || inRunner) {
@@ -466,7 +466,7 @@ function lint(root, args = [], options = {}) {
     });
     // A usage error took the branch above: the runner has sections here.
     assert.ok(result.sections);
-    bySide.push(result.sections.filter((x) => !disabled.includes(x.name)));
+    bySide.push(result.sections);
   }
   /** @type {Section[]} */
   const sections = [];
@@ -496,14 +496,16 @@ function findings(report) {
 }
 
 /**
- * The names of the rules a report failed.
+ * The names of the sections a report failed, in its order: every `❌ <name>:`
+ * line, so a rule, either baseline (`eslint-baseline.txt`, `lint-baseline.txt`)
+ * or ESLint's own errors (`eslint`: a fatal or parse error).
  *
  * @param {Report} report
  * @returns {string[]}
  */
-function failedRules(report) {
+function failedSections(report) {
   return report.err
-    .map((l) => /^❌ (check-[\w-]+|kafka\/[\w-]+):/.exec(l))
+    .map((l) => /^❌ ([^\s:]+): /.exec(l))
     .filter((m) => m !== null)
     .map((m) => m[1]);
 }
@@ -596,6 +598,6 @@ module.exports = {
   lintRunner,
   eslintMessages,
   findings,
-  failedRules,
+  failedSections,
   baselineCurrent,
 };

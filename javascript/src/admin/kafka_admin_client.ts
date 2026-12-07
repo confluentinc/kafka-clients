@@ -22,6 +22,7 @@
 import native = require('../internal/native');
 import * as calls from '../internal/admin_calls';
 import type { AdminHandle } from '../internal/admin_result';
+import { outsideMarks } from '../internal/callback_mark';
 import { adminConfigEntries } from '../internal/config';
 import { debug } from '../internal/debug';
 import { warnPreview } from '../internal/lifecycle';
@@ -193,7 +194,9 @@ export class KafkaAdminClient implements Admin {
    * @internal
    */
   static internalCreate(configs: unknown): KafkaAdminClient {
-    const client = new KafkaAdminClient(native.adminCreate(adminConfigEntries(configs)));
+    const entries = adminConfigEntries(configs);
+    // Outside every mark: its drains run in the context it is built in.
+    const client = new KafkaAdminClient(outsideMarks(() => native.adminCreate(entries)));
     warnPreview();
     debug('KafkaAdminClient created');
     return client;

@@ -5,8 +5,11 @@
     "src/producer/producer_configs.ts:ProducerConfigs": "the type of the configuration map the constructor takes, Java's Map and Properties as one, its known keys generated from Java's ProducerConfig",
     "src/producer/kafka_producer.ts:CloseArgs": "the options object of Java's close(Duration), the timed form of the close() overload set",
     "KafkaProducer.create": "KafkaProducer.create(), JavaScript's way to build an object that must wait: it awaits the serde config functions that return a Promise, which a constructor cannot (javascript/CLAUDE.md, JavaScript Binding Conventions, Lifetime)",
+    "KafkaConsumer.create": "KafkaConsumer.create(), JavaScript's way to build an object that must wait: it awaits the serde config functions that return a Promise, which a constructor cannot (javascript/CLAUDE.md, JavaScript Binding Conventions, Lifetime)",
     "KafkaProducer.[Symbol.asyncDispose]": "[Symbol.asyncDispose] on the clients, JavaScript's form of Java's Closeable, so `await using` closes the producer",
     "MockProducer.[Symbol.asyncDispose]": "[Symbol.asyncDispose] on the clients, JavaScript's form of Java's Closeable, so `await using` closes the mock",
+    "KafkaConsumer.[Symbol.asyncDispose]": "[Symbol.asyncDispose] on the clients, JavaScript's form of Java's Closeable, so `await using` closes the consumer",
+    "MockConsumer.[Symbol.asyncDispose]": "[Symbol.asyncDispose] on the clients, JavaScript's form of Java's Closeable, so `await using` closes the mock",
     "Headers.[Symbol.iterator]": "[Symbol.iterator] where Java has Iterable, JavaScript's iteration protocol",
     "SslClientAuth.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
     "SecurityProtocol.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
@@ -20,10 +23,17 @@
     "TopicPartition.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
     "OffsetAndMetadata.toJSON": "toJSON() on value classes, JavaScript's JSON protocol: a bigint written as a decimal string",
     "TimestampType.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
-    "src/common/serialization/string_serializer.ts:stringSerializer": "the built-in serde factory of Java's StringSerializer, which a serde config key takes without () (javascript/CLAUDE.md, JavaScript Binding Conventions, Serialization)",
     "src/common/topic_partition_map.ts:TopicPartitionMap": "the map keyed by TopicPartition for Java's Map<TopicPartition, V>: JavaScript has no value equality for map keys (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family, Q25)",
     "src/common/topic_partition_set.ts:TopicPartitionSet": "the set form of TopicPartitionMap, for the Set<TopicPartition> the client returns: JavaScript has no value equality for set members (javascript/CLAUDE.md, JavaScript Binding Conventions, Types, Q25)",
     "src/common/metric_name_map.ts:MetricNameMap": "the map keyed by MetricName that metrics() returns for Java's Map<MetricName, ? extends Metric>: JavaScript has no value equality for map keys (javascript/CLAUDE.md, JavaScript Binding Conventions, Types, as TopicPartitionMap)",
+    "ConsumerRecord.toJSON": "toJSON() on value classes, JavaScript's JSON protocol: a bigint written as a decimal string",
+    "ConsumerRecords.[Symbol.iterator]": "[Symbol.iterator] where Java has Iterable, JavaScript's iteration protocol",
+    "OffsetAndTimestamp.toJSON": "toJSON() on value classes, JavaScript's JSON protocol: a bigint written as a decimal string",
+    "SubscriptionPattern.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
+    "ConsumerGroupMetadata.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
+    "GroupProtocol.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
+    "CloseOptions.GroupMembershipOperation.toJSON": "toJSON() on value classes, JavaScript's JSON protocol",
+    "src/consumer/consumer_configs.ts:ConsumerConfigs": "the type of the configuration map the consumer takes, Java's Map and Properties as one, its known keys generated from Java's ConsumerConfig",
     "src/common/uuid_map.ts:UuidMap": "the map keyed by Uuid for Java's Map<Uuid, V>: JavaScript has no value equality for map keys (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family, Q25; javascript/design/current/producer/DECISIONS.md, entry 38)",
     "src/common/uuid_set.ts:UuidSet": "the set of Uuid for Java's Set<Uuid>, the set form of UuidMap, which Uuid.RESERVED is: JavaScript has no value equality for set members (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family, Q25)",
     "src/common/config/config_resource_map.ts:ConfigResourceMap": "the map keyed by ConfigResource for Java's Map<ConfigResource, V>: JavaScript has no value equality for map keys (javascript/CLAUDE.md, JavaScript Binding Conventions, Class family, Q25; javascript/design/current/producer/DECISIONS.md, entry 38)",
@@ -123,6 +133,7 @@
     "Headers.hashCode": "org.apache.kafka.common.header.internals.RecordHeaders#hashCode"
   },
   "nativeCallers": {
+    "src/common/header/headers.ts:Headers": "a consumed record's Headers copies its headers out of the native record, once, on its first read or change (javascript/CLAUDE.md, JavaScript Binding Conventions, Implementation over the FFI and Serialization, Q31)",
     "src/common/kafka_future.ts:KafkaFutureImpl": "a future over a native handle, a record's (Java's FutureRecordMetadata, over the native future of its hand-over) or an admin RPC's: on a future over a native handle, get() calls kafka_common_KafkaFuture_get_cb and get({ timeout }) kafka_common_KafkaFuture_get_with_timeout_cb (javascript/CLAUDE.md, JavaScript Binding Conventions, Futures and waiting)",
     "src/admin/mock_admin_client.ts:Builder": "MockAdminClient's nested Builder, over the FFI's mock builder (kafka_admin_MockAdminClient_Builder_new_err, its set_<field> functions and kafka_admin_MockAdminClient_Builder_build): the mock wraps the FFI's mock (javascript/CLAUDE.md, JavaScript Binding Conventions, Implementation over the FFI: Only KafkaProducer, KafkaConsumer, the admin client and the three mocks call the addon, because the mocks wrap the FFI's mocks), its setters making the FFI's set_<field> call only for the setters that ran (Class family, the option classes)"
   }

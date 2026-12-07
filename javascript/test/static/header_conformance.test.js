@@ -86,6 +86,300 @@ test('no blocking close: every close is a _cb twin, and no finalizer closes a pr
   }
 });
 
+test('the consumer uses the functions of the plan', () => {
+  const called = new Set(sources.flatMap((s) => [...calledFunctions(path.join(NATIVE, s))]));
+  for (const name of [
+    'kafka_consumer_ConsumerConfig_new',
+    'kafka_consumer_KafkaConsumer_new',
+    'kafka_consumer_KafkaConsumer__as_Consumer_err',
+    'kafka_consumer_KafkaConsumer_destroy_err',
+    'kafka_consumer_Consumer__set_callbacks_notify_err',
+    'kafka_consumer_Consumer__execute_callbacks_err',
+    'kafka_consumer_Consumer_poll_cb',
+    'kafka_consumer_ConsumerRecords_partitions_err',
+    'kafka_consumer_ConsumerRecords_records_with_partition_err',
+    'kafka_consumer_ConsumerRecords_next_offsets_err',
+    'kafka_consumer_ConsumerRecords_destroy_err',
+    'kafka_consumer_ConsumerRecord_headers_err',
+    'kafka_consumer_Consumer_subscribe_with_topics_cb',
+    'kafka_consumer_Consumer_subscribe_with_pattern_cb',
+    'kafka_consumer_SubscriptionPattern_new_err',
+    'kafka_consumer_Consumer_assign_cb',
+    'kafka_consumer_Consumer_unsubscribe_cb',
+    'kafka_consumer_Consumer_assignment',
+    'kafka_consumer_Consumer_subscription',
+    'kafka_consumer_Consumer_paused',
+    'kafka_consumer_Consumer_pause_cb',
+    'kafka_consumer_Consumer_resume_cb',
+    'kafka_consumer_Consumer_wakeup_err',
+    'kafka_consumer_Consumer_metrics_err',
+    'kafka_consumer_Consumer_close_cb',
+    'kafka_consumer_Consumer_close_with_options_cb',
+    'kafka_consumer_CloseOptions_new_with_timeout_err',
+    'kafka_consumer_CloseOptions_with_operation_err',
+    'kafka_consumer_CloseOptions_with_group_membership_operation_err',
+  ]) {
+    assert.ok(called.has(name), `${name} is not called`);
+  }
+});
+
+test('both clients parse their configuration first and read the client.id it generated, and mark no key as used', () => {
+  // Java's order: parse, read client.id, configure the serdes, build the
+  // client from the same configuration (native/config.c). A key a serde
+  // config function reads is not marked with ignore(): the client's copy of
+  // its configuration would not keep the mark (the binding's notes).
+  const called = new Set(sources.flatMap((s) => [...calledFunctions(path.join(NATIVE, s))]));
+  for (const name of [
+    'kafka_producer_ProducerConfig_new',
+    'kafka_producer_ProducerConfig_get_string',
+    'kafka_producer_ProducerConfig_destroy_err',
+    'kafka_producer_KafkaProducer_new',
+    'kafka_consumer_ConsumerConfig_new',
+    'kafka_consumer_ConsumerConfig_get_string',
+    'kafka_consumer_ConsumerConfig_destroy_err',
+    'kafka_consumer_KafkaConsumer_new',
+  ]) {
+    assert.ok(called.has(name), `${name} is not called`);
+  }
+  for (const name of [
+    'kafka_producer_ProducerConfig_ignore',
+    'kafka_producer_ProducerConfig_ignore_err',
+    'kafka_consumer_ConsumerConfig_ignore',
+    'kafka_consumer_ConsumerConfig_ignore_err',
+  ]) {
+    assert.ok(!called.has(name), `${name} is called`);
+  }
+});
+
+test("the consumer's commits, seeks, positions, offset and metadata queries use their entry points", () => {
+  const called = new Set(sources.flatMap((s) => [...calledFunctions(path.join(NATIVE, s))]));
+  for (const name of [
+    'kafka_consumer_Consumer_commit_sync_cb',
+    'kafka_consumer_Consumer_commit_sync_with_timeout_cb',
+    'kafka_consumer_Consumer_commit_sync_with_offsets_cb',
+    'kafka_consumer_Consumer_commit_sync_with_offsets_timeout_cb',
+    'kafka_consumer_Consumer_commit_async_cb',
+    'kafka_consumer_OffsetAndMetadata_with_leader_epoch_metadata',
+    'kafka_consumer_OffsetAndMetadata_destroy_err',
+    'kafka_consumer_Consumer_seek_with_offset_cb',
+    'kafka_consumer_Consumer_seek_with_offset_and_metadata_cb',
+    'kafka_consumer_Consumer_seek_to_beginning_cb',
+    'kafka_consumer_Consumer_seek_to_end_cb',
+    'kafka_consumer_Consumer_position_cb',
+    'kafka_consumer_Consumer_position_with_timeout_cb',
+    'kafka_consumer_Consumer_committed_cb',
+    'kafka_consumer_Consumer_committed_with_timeout_cb',
+    'kafka_consumer_Consumer_current_lag_cb',
+    'kafka_consumer_Consumer_group_metadata',
+    'kafka_consumer_ConsumerGroupMetadata_group_id_err',
+    'kafka_consumer_ConsumerGroupMetadata_generation_id_err',
+    'kafka_consumer_ConsumerGroupMetadata_member_id_err',
+    'kafka_consumer_ConsumerGroupMetadata_group_instance_id_err',
+    'kafka_consumer_ConsumerGroupMetadata_destroy_err',
+    'kafka_consumer_Consumer_partitions_for_cb',
+    'kafka_consumer_Consumer_partitions_for_with_timeout_cb',
+    'kafka_consumer_Consumer_list_topics_cb',
+    'kafka_consumer_Consumer_list_topics_with_timeout_cb',
+    'kafka_consumer_Consumer_offsets_for_times_cb',
+    'kafka_consumer_Consumer_offsets_for_times_with_timeout_cb',
+    'kafka_consumer_OffsetAndTimestamp_offset_err',
+    'kafka_consumer_OffsetAndTimestamp_timestamp_err',
+    'kafka_consumer_OffsetAndTimestamp_leader_epoch_err',
+    'kafka_consumer_Consumer_beginning_offsets_cb',
+    'kafka_consumer_Consumer_beginning_offsets_with_timeout_cb',
+    'kafka_consumer_Consumer_end_offsets_cb',
+    'kafka_consumer_Consumer_end_offsets_with_timeout_cb',
+  ]) {
+    assert.ok(called.has(name), `${name} is not called`);
+  }
+});
+
+test("the mock consumer's calls use their entry points", () => {
+  const called = new Set(sources.flatMap((s) => [...calledFunctions(path.join(NATIVE, s))]));
+  for (const name of [
+    'kafka_consumer_MockConsumer_new',
+    'kafka_consumer_MockConsumer__as_Consumer_err',
+    'kafka_consumer_MockConsumer_destroy_err',
+    'kafka_consumer_MockConsumer_rebalance_cb',
+    'kafka_consumer_MockConsumer_lose_partitions_cb',
+    'kafka_consumer_MockConsumer_add_record',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_new_err',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_set_topic_err',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_set_partition_err',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_set_offset_err',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_set_key_err',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_set_value_err',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_set_leader_epoch_err',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_build',
+    'kafka_consumer_ConsumerRecordOptionsBuilder_destroy_err',
+    'kafka_consumer_ConsumerRecordOptions_destroy_err',
+    'kafka_consumer_ConsumerRecord_with_options_err',
+    'kafka_consumer_ConsumerRecord_destroy_err',
+    'kafka_consumer_ConsumerRecord_key_err',
+    'kafka_consumer_MockConsumer_set_max_poll_records',
+    'kafka_consumer_MockConsumer_set_poll_error_err',
+    'kafka_consumer_MockConsumer_set_offsets_error_err',
+    'kafka_common_Error_local_callback_err',
+    'kafka_consumer_MockConsumer_update_beginning_offsets_err',
+    'kafka_consumer_MockConsumer_update_end_offsets_err',
+    'kafka_consumer_MockConsumer_update_duration_offsets_err',
+    'kafka_consumer_MockConsumer_update_partitions',
+    'kafka_common_PartitionInfo_with_offline_replicas_err',
+    'kafka_common_PartitionInfo_destroy_err',
+    'kafka_common_Node_with_rack_is_fenced_err',
+    'kafka_common_Node_destroy_err',
+    'kafka_consumer_MockConsumer_closed_err',
+    'kafka_consumer_MockConsumer_schedule_nop_poll_task_err',
+    'kafka_consumer_MockConsumer_last_poll_timeout_err',
+  ]) {
+    assert.ok(called.has(name), `${name} is not called`);
+  }
+});
+
+test('no blocking mock consumer call, and none of the dropped enforceRebalance helpers', () => {
+  for (const name of [
+    'kafka_consumer_MockConsumer_rebalance',
+    'kafka_consumer_MockConsumer_lose_partitions',
+    // Dropped as Python drops them, with enforceRebalance.
+    'kafka_consumer_MockConsumer_should_rebalance',
+    'kafka_consumer_MockConsumer_reset_should_rebalance',
+  ]) {
+    for (const source of sources) {
+      const code = stripComments(fs.readFileSync(path.join(NATIVE, source), 'utf8'));
+      const calls = [...code.matchAll(new RegExp(`\\b${name}(_err)?\\s*\\(`, 'g'))];
+      assert.equal(calls.length, 0, `${source} calls ${name}`);
+    }
+  }
+});
+
+test('no blocking consumer call: every waiting call is a _cb twin (rule 4)', () => {
+  for (const name of [
+    'kafka_consumer_Consumer_poll',
+    'kafka_consumer_Consumer_close',
+    'kafka_consumer_Consumer_close_with_options',
+    'kafka_consumer_Consumer_subscribe_with_topics',
+    'kafka_consumer_Consumer_subscribe_with_pattern',
+    'kafka_consumer_Consumer_assign',
+    'kafka_consumer_Consumer_unsubscribe',
+    'kafka_consumer_Consumer_pause',
+    'kafka_consumer_Consumer_resume',
+    'kafka_consumer_Consumer_commit_sync',
+    'kafka_consumer_Consumer_commit_sync_with_timeout',
+    'kafka_consumer_Consumer_commit_sync_with_offsets',
+    'kafka_consumer_Consumer_commit_sync_with_offsets_timeout',
+    'kafka_consumer_Consumer_commit_async',
+    'kafka_consumer_Consumer_seek_with_offset',
+    'kafka_consumer_Consumer_seek_with_offset_and_metadata',
+    'kafka_consumer_Consumer_seek_to_beginning',
+    'kafka_consumer_Consumer_seek_to_end',
+    'kafka_consumer_Consumer_position',
+    'kafka_consumer_Consumer_position_with_timeout',
+    'kafka_consumer_Consumer_committed',
+    'kafka_consumer_Consumer_committed_with_timeout',
+    'kafka_consumer_Consumer_current_lag',
+    'kafka_consumer_Consumer_partitions_for',
+    'kafka_consumer_Consumer_partitions_for_with_timeout',
+    'kafka_consumer_Consumer_list_topics',
+    'kafka_consumer_Consumer_list_topics_with_timeout',
+    'kafka_consumer_Consumer_offsets_for_times',
+    'kafka_consumer_Consumer_offsets_for_times_with_timeout',
+    'kafka_consumer_Consumer_beginning_offsets',
+    'kafka_consumer_Consumer_beginning_offsets_with_timeout',
+    'kafka_consumer_Consumer_end_offsets',
+    'kafka_consumer_Consumer_end_offsets_with_timeout',
+    'kafka_consumer_Consumer_enforce_rebalance',
+    'kafka_consumer_Consumer_enforce_rebalance_with_reason',
+    // Dropped as Python drops them (no generated method calls them): no form
+    // of enforceRebalance is called.
+    'kafka_consumer_Consumer_enforce_rebalance_cb',
+    'kafka_consumer_Consumer_enforce_rebalance_with_reason_cb',
+  ]) {
+    for (const source of sources) {
+      const code = stripComments(fs.readFileSync(path.join(NATIVE, source), 'utf8'));
+      const calls = [...code.matchAll(new RegExp(`\\b${name}(_err)?\\s*\\(`, 'g'))];
+      assert.equal(calls.length, 0, `${source} calls ${name}, the blocking form`);
+    }
+  }
+});
+
+test("the consumer's listeners, commit callbacks, their reports and the window use their entry points", () => {
+  const called = new Set(sources.flatMap((s) => [...calledFunctions(path.join(NATIVE, s))]));
+  for (const name of [
+    'kafka_consumer_Consumer_subscribe_with_topics_listener_cb',
+    'kafka_consumer_Consumer_subscribe_with_pattern_listener_cb',
+    'kafka_consumer_ConsumerRebalanceListener_new_err',
+    'kafka_consumer_ConsumerRebalanceListener_destroy_err',
+    'kafka_consumer_Consumer__set_callback_result_err',
+    'kafka_consumer_Consumer_commit_async_with_callback_cb',
+    'kafka_consumer_Consumer_commit_async_with_offsets_callback_cb',
+    'kafka_consumer_OffsetCommitCallback_new_err',
+    'kafka_consumer_OffsetCommitCallback_destroy_err',
+    'kafka_consumer_ConsumerHandle_commit_async_with_callback_cb',
+    'kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb',
+    'kafka_consumer_Consumer_handle_err',
+    'kafka_consumer_ConsumerHandle_destroy_err',
+    'kafka_consumer_ConsumerHandle_commit_sync_cb',
+    'kafka_consumer_ConsumerHandle_commit_sync_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_commit_sync_with_offsets_cb',
+    'kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout_cb',
+    'kafka_consumer_ConsumerHandle_commit_async_cb',
+    'kafka_consumer_ConsumerHandle_seek_with_offset_cb',
+    'kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata_cb',
+    'kafka_consumer_ConsumerHandle_seek_to_beginning_cb',
+    'kafka_consumer_ConsumerHandle_seek_to_end_cb',
+    'kafka_consumer_ConsumerHandle_pause_cb',
+    'kafka_consumer_ConsumerHandle_resume_cb',
+    'kafka_consumer_ConsumerHandle_position_cb',
+    'kafka_consumer_ConsumerHandle_position_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_committed_cb',
+    'kafka_consumer_ConsumerHandle_committed_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_partitions_for_cb',
+    'kafka_consumer_ConsumerHandle_partitions_for_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_list_topics_cb',
+    'kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_offsets_for_times_cb',
+    'kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_beginning_offsets_cb',
+    'kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_end_offsets_cb',
+    'kafka_consumer_ConsumerHandle_end_offsets_with_timeout_cb',
+    'kafka_consumer_ConsumerHandle_current_lag_cb',
+    'kafka_consumer_ConsumerHandle_assignment_err',
+    'kafka_consumer_ConsumerHandle_paused_err',
+    'kafka_consumer_ConsumerHandle_group_metadata_err',
+    'kafka_consumer_ConsumerHandle_wakeup_err',
+  ]) {
+    assert.ok(called.has(name), `${name} is not called`);
+  }
+});
+
+test("no blocking listener, commit callback or handle call, and none of the C invokers of a listener's or commit callback's methods", () => {
+  // Every blocking ConsumerHandle form, read from the header: each one with a _cb twin.
+  const handleBlocking = [...stripComments(header).matchAll(/\b(kafka_consumer_ConsumerHandle_\w+)_cb\s*\(/g)].map((m) => m[1]);
+  assert.ok(handleBlocking.length > 20, handleBlocking.join(', '));
+  for (const name of [
+    'kafka_consumer_Consumer_subscribe_with_topics_listener',
+    'kafka_consumer_Consumer_subscribe_with_pattern_listener',
+    ...handleBlocking,
+    'kafka_consumer_ConsumerRebalanceListener_on_partitions_revoked',
+    'kafka_consumer_ConsumerRebalanceListener_on_partitions_assigned',
+    'kafka_consumer_ConsumerRebalanceListener_on_partitions_lost',
+    'kafka_consumer_ConsumerRebalanceListener_on_partitions_revoked_cb',
+    'kafka_consumer_ConsumerRebalanceListener_on_partitions_assigned_cb',
+    'kafka_consumer_ConsumerRebalanceListener_on_partitions_lost_cb',
+    'kafka_consumer_Consumer_commit_async_with_callback',
+    'kafka_consumer_Consumer_commit_async_with_offsets_callback',
+    'kafka_consumer_OffsetCommitCallback_on_complete',
+    'kafka_consumer_OffsetCommitCallback_on_complete_cb',
+  ]) {
+    for (const source of sources) {
+      const code = stripComments(fs.readFileSync(path.join(NATIVE, source), 'utf8'));
+      const calls = [...code.matchAll(new RegExp(`\\b${name}(_err)?\\s*\\(`, 'g'))];
+      assert.equal(calls.length, 0, `${source} calls ${name}`);
+    }
+  }
+});
+
 test("the generated FFI_NAMES table is the header's kafka_common_Error_e, both ways", () => {
   // src/internal/error_registry.ts is generated from rust/src/ffi/common.rs;
   // the addon is built against the header cbindgen generates from it. Read from the

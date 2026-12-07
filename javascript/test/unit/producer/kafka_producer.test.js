@@ -18,11 +18,12 @@
 // record fails in the core with its own error.
 //
 // PlaintextProducerSendTest.testWrongSerializer is ported here: a Buffer
-// given to the configured stringSerializer rejects send() with
+// given to the configured StringSerializer rejects send() with
 // SerializationError, as Java's KafkaProducer#doSend wraps the serializer's
-// ClassCastException (a TypeError here).
+// ClassCastException (the built-in serializer's type failure here).
 
 const assert = require('node:assert/strict');
+const { AsyncResource } = require('node:async_hooks');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 
@@ -32,9 +33,9 @@ const { ExecutionError, IllegalArgumentError, IllegalStateError } = require('@co
 const { KafkaError, KafkaFuture } = require('@confluentinc/kafka-javascript/common');
 const errors = require('@confluentinc/kafka-javascript/common/errors');
 const { RecordHeader } = require('@confluentinc/kafka-javascript/common/header');
-const { stringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { KafkaProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/kafka-javascript/producer');
-const { createFuture } = require('../../_internal');
+const { createFuture, settledAfterGc } = require('../../_internal');
 // Every probe child runs with the allocator's poisoning (freed memory filled,
 // guard pages around large blocks), so a use after free or a double free in
 // the native layer, at a collection or a destroy, fails the probe.
@@ -463,7 +464,78 @@ test('close() waits for a pending callback Promise, and [Symbol.asyncDispose] cl
   await producer[Symbol.asyncDispose]();
 });
 
-test('flush inside a callback rejects with the core error', async () => {
+// The mark of a send callback (src/internal/callback_mark.ts; JS conventions,
+// Threads and callbacks): under its own mark, before or after the
+// callback's first await, a KafkaProducer's flush() rejects with Java's
+// KafkaError, and its close() closes with a zero timeout and resolves at once,
+// after Java's warning for no timeout or a positive one.
+
+const CLOSE_OVERRIDE = (/** @type {string} */ ms) =>
+  `Overriding close timeout ${ms} ms to 0 ms in order to prevent useless blocking due to self-join. ` +
+  'This means you have incorrectly invoked close with a non-zero timeout from the producer call-back.';
+
+/**
+ * `promise`, or a rejection naming `what` once `ms` passed without it settling:
+ * a hang fails the test, never the suite's timeout.
+ *
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {string} what
+ * @param {number} [ms]
+ * @returns {Promise<T>}
+ */
+function within(promise, what, ms = 5000) {
+  /** @type {NodeJS.Timeout | undefined} */
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not settle within ${ms} ms`)), ms);
+  });
+  return /** @type {Promise<T>} */ (Promise.race([promise, timeout]).finally(() => clearTimeout(timer)));
+}
+
+/**
+ * The outcome of `promise`, bounded: 'resolved', or the rejection's name and message.
+ *
+ * @param {Promise<unknown>} promise
+ * @param {string} what
+ */
+function outcome(promise, what) {
+  return within(
+    promise.then(
+      () => 'resolved',
+      (/** @type {Error} */ e) => `${e.name}: ${e.message}`,
+    ),
+    what,
+  );
+}
+
+/**
+ * Runs `body` inside a send callback of `producer` (a record that fails at
+ * the unreachable broker) and gives back what it returned, bounded.
+ *
+ * @template T
+ * @param {KafkaProducer<Uint8Array, Uint8Array>} producer
+ * @param {() => Promise<T>} body
+ * @returns {Promise<T>}
+ */
+async function inCallback(producer, body) {
+  /** @type {(value: Promise<T>) => void} */
+  let started = () => {};
+  // Resolved with the body's Promise, which it adopts.
+  /** @type {Promise<T>} */
+  const result = new Promise((resolve) => (started = resolve));
+  await producer.send({
+    record: new ProducerRecord({ topic: 'unit-mark', value: Buffer.from('v') }),
+    callback: () => {
+      const ran = body();
+      started(ran);
+      return ran;
+    },
+  });
+  return within(result, 'the callback');
+}
+
+test("flush inside a callback, before its first await, rejects with Java's KafkaError", async () => {
   const producer = new KafkaProducer({ configs: UNREACHABLE });
   try {
     let flushed = /** @type {Promise<void> | undefined} */ (undefined);
@@ -477,11 +549,426 @@ test('flush inside a callback rejects with the core error', async () => {
     assert.ok(flushed instanceof Promise);
     await assert.rejects(flushed, (e) => {
       assert.ok(e instanceof KafkaError);
+      assert.equal(e.constructor, KafkaError);
       assert.equal(e.message, FLUSH_IN_CALLBACK);
       return true;
     });
     // Outside a callback it completes.
     await producer.flush();
+  } finally {
+    await producer.close();
+  }
+});
+
+test("flush() after the callback's first await rejects with Java's KafkaError", async () => {
+  const producer = new KafkaProducer({ configs: UNREACHABLE });
+  try {
+    const flushed = await inCallback(producer, async () => {
+      await null;
+      return outcome(producer.flush(), 'flush()');
+    });
+    assert.equal(flushed, `KafkaError: ${FLUSH_IN_CALLBACK}`);
+    // Once the callback has reported, flush() completes.
+    await within(producer.flush(), 'flush() after the callback');
+  } finally {
+    await producer.close();
+  }
+});
+
+test("flush() in a callback that waited for its turn rejects with Java's KafkaError", async () => {
+  const producer = new KafkaProducer({ configs: UNREACHABLE });
+  try {
+    /** @type {(value?: unknown) => void} */
+    let release = () => {};
+    const held = new Promise((resolve) => (release = resolve));
+    /** @type {(value: Promise<string>) => void} */
+    let started = () => {};
+    /** @type {Promise<string>} */
+    const second = new Promise((resolve) => (started = resolve));
+    let firstRan = false;
+    // Whether the first callback's Promise had settled when the second ran:
+    // the test's premise, that the second waited for its turn.
+    let released = false;
+    /** @type {boolean | undefined} */
+    let waited;
+    // Two records that fail together, whichever first: the first callback's
+    // Promise holds the second callback, which runs once it settled, after
+    // the drain.
+    const callback = () => {
+      if (!firstRan) {
+        firstRan = true;
+        return held;
+      }
+      waited = released;
+      started(outcome(producer.flush(), 'flush()'));
+      return undefined;
+    };
+    const sends = [0, 1].map(() =>
+      producer.send({ record: new ProducerRecord({ topic: 'unit-wait', value: Buffer.from('v') }), callback }),
+    );
+    await Promise.all(sends);
+    setTimeout(() => {
+      released = true;
+      release();
+    }, 100);
+    assert.equal(await within(second, 'the waiting callback'), `KafkaError: ${FLUSH_IN_CALLBACK}`);
+    assert.equal(waited, true, "the second callback ran only once the first callback's Promise settled");
+  } finally {
+    await producer.close();
+  }
+});
+
+test("close() and close({ timeout }) after the callback's first await resolve at once, with Java's warning, and close the producer", async () => {
+  for (const [args, shown] of /** @type {[unknown[], string][]} */ ([
+    [[], '9223372036854775807'],
+    [[{ timeout: 60000 }], '60000'],
+    [[60000], '60000'],
+    [[{ timeout: Infinity }], '9223372036854775807'],
+  ])) {
+    const label = JSON.stringify(args);
+    const producer = new KafkaProducer({ configs: UNREACHABLE });
+    /** @type {string[]} */
+    let took = [];
+    const warnings = await warningsOf(async () => {
+      took = await inCallback(producer, async () => {
+        await null;
+        const started = Date.now();
+        // The forms under test, as plain JavaScript passes them.
+        const closed = await outcome(/** @type {any} */ (producer).close(...args), 'close()');
+        return [closed, String(Date.now() - started < 1000)];
+      });
+    });
+    assert.deepEqual(took, ['resolved', 'true'], label);
+    assert.deepEqual(
+      warnings.filter((w) => /Overriding close timeout/.test(w.message)).map((w) => [w.name, w.message]),
+      [['Warning', CLOSE_OVERRIDE(shown)]],
+      label,
+    );
+    // The producer closes a moment later, on the core's task.
+    await within(
+      (async () => {
+        for (;;) {
+          const r = await outcome(producer.send(new ProducerRecord({ topic: 't', value: Buffer.from('v') })), 'send()');
+          if (r !== 'resolved') return assert.equal(r, `IllegalStateError: ${CLOSED_MESSAGE}`, label);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      })(),
+      'the close',
+    );
+    await within(producer.close(), 'a second close()');
+  }
+});
+
+test("close({ timeout: 0 }) after the callback's first await resolves at once with no warning", async () => {
+  const producer = new KafkaProducer({ configs: UNREACHABLE });
+  /** @type {string} */
+  let closed = '';
+  const warnings = await warningsOf(async () => {
+    closed = await inCallback(producer, async () => {
+      await null;
+      return outcome(producer.close({ timeout: 0 }), 'close({ timeout: 0 })');
+    });
+  });
+  assert.equal(closed, 'resolved');
+  assert.deepEqual(
+    warnings.filter((w) => /Overriding close timeout/.test(w.message)).map((w) => w.message),
+    [],
+  );
+  await within(producer.close(), 'a second close()');
+});
+
+test("close() in the callback's synchronous part resolves at once too, with the warning through process.emitWarning", async () => {
+  const producer = new KafkaProducer({ configs: UNREACHABLE });
+  /** @type {string} */
+  let closed = '';
+  const warnings = await warningsOf(async () => {
+    closed = await inCallback(producer, () => outcome(producer.close(), 'close()'));
+  });
+  assert.equal(closed, 'resolved');
+  assert.deepEqual(
+    warnings.filter((w) => /Overriding close timeout/.test(w.message)).map((w) => w.message),
+    [CLOSE_OVERRIDE('9223372036854775807')],
+  );
+  await within(producer.close(), 'a second close()');
+});
+
+test("a close() after the callback's first await closes the serializers once each, only once the callback has settled", async () => {
+  /** @type {string[]} */
+  const closed = [];
+  const producer = new KafkaProducer({
+    configs: UNREACHABLE,
+    keySerializer: { serialize: () => null, close: () => void closed.push('key') },
+    valueSerializer: { serialize: () => null, close: () => void closed.push('value') },
+  });
+  /** @type {string[][]} */
+  const seen = [];
+  await inCallback(producer, async () => {
+    await null;
+    await within(producer.close(), 'close()');
+    // close() resolved at once; the core's answer waits for this callback's report.
+    seen.push([...closed]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    seen.push([...closed]);
+  });
+  assert.deepEqual(seen, [[], []]);
+  await within(
+    (async () => {
+      while (closed.length < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+    })(),
+    "the serializers' close",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(closed, ['key', 'value']);
+  await within(producer.close(), 'a second close()');
+  assert.deepEqual(closed, ['key', 'value']);
+});
+
+test("a negative close timeout inside a callback still rejects with Java's error and leaves the producer open", async () => {
+  const producer = new KafkaProducer({ configs: UNREACHABLE });
+  try {
+    /** @type {string} */
+    let closed = '';
+    const warnings = await warningsOf(async () => {
+      closed = await inCallback(producer, async () => {
+        await null;
+        return outcome(producer.close({ timeout: -1 }), 'close({ timeout: -1 })');
+      });
+    });
+    assert.equal(closed, 'IllegalArgumentError: The timeout cannot be negative.');
+    assert.deepEqual(
+      warnings.filter((w) => /Overriding close timeout/.test(w.message)).map((w) => w.message),
+      [],
+    );
+    // Still open: a send reaches the producer, and its record fails at the broker.
+    const future = await within(producer.send(new ProducerRecord({ topic: 'unit-neg', value: Buffer.from('v') })), 'send()');
+    await assert.rejects(delivery(future), { name: 'TimeoutError', message: TIMEOUT_MESSAGE('unit-neg') });
+  } finally {
+    await producer.close();
+  }
+});
+
+test("a timer the callback started isn't refused once the callback reported, and is while its Promise is pending", async () => {
+  const producer = new KafkaProducer({ configs: UNREACHABLE });
+  try {
+    // A timer run after a callback that returned undefined.
+    /** @type {(value: Promise<string>) => void} */
+    let afterReport = () => {};
+    /** @type {Promise<string>} */
+    const late = new Promise((resolve) => (afterReport = resolve));
+    await producer.send({
+      record: new ProducerRecord({ topic: 'unit-timer', value: Buffer.from('v') }),
+      callback: () => {
+        setTimeout(() => afterReport(outcome(producer.flush(), 'flush()')), 50);
+      },
+    });
+    assert.equal(await within(late, 'the timer'), 'resolved');
+    // A timer run after an async callback's Promise settled: its mark ended
+    // when the Promise settled, and its rejection ends it too.
+    for (const settle of ['resolves', 'rejects']) {
+      /** @type {(value: Promise<string>) => void} */
+      let afterSettle = () => {};
+      /** @type {Promise<string>} */
+      const settled = new Promise((resolve) => (afterSettle = resolve));
+      await producer.send({
+        record: new ProducerRecord({ topic: 'unit-timer', value: Buffer.from('v') }),
+        callback: async () => {
+          setTimeout(() => afterSettle(outcome(producer.flush(), 'flush()')), 50);
+          if (settle === 'rejects') throw new Error('the callback failed');
+        },
+      });
+      assert.equal(await within(settled, 'the timer'), 'resolved', settle);
+    }
+    // A timer run while the callback's Promise is pending.
+    const pending = await inCallback(producer, () => {
+      return new Promise((resolve) => setTimeout(() => resolve(outcome(producer.flush(), 'flush()')), 50));
+    });
+    assert.equal(pending, `KafkaError: ${FLUSH_IN_CALLBACK}`);
+  } finally {
+    await producer.close();
+  }
+});
+
+test("producer A's callback calling producer B's flush() isn't refused", async () => {
+  const a = new KafkaProducer({ configs: UNREACHABLE });
+  const b = new KafkaProducer({ configs: UNREACHABLE });
+  try {
+    const flushed = await inCallback(a, async () => {
+      await null;
+      return outcome(b.flush(), "B's flush()");
+    });
+    assert.equal(flushed, 'resolved');
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+  }
+});
+
+test("marks stack: in B's callback, run from B's send() pump inside A's callback, both producers' flush() are refused", async () => {
+  const a = new KafkaProducer({ configs: UNREACHABLE });
+  const b = new KafkaProducer({ configs: UNREACHABLE });
+  try {
+    /** @type {(value: string[]) => void} */
+    let nestedDone = () => {};
+    /** @type {Promise<string[]>} */
+    const nested = new Promise((resolve) => (nestedDone = resolve));
+    let nestedRan = false;
+    await inCallback(a, async () => {
+      // B's record, whose hand-over waits for metadata: B's next send runs its
+      // queued callbacks first (its pump).
+      const first = b.send({
+        record: new ProducerRecord({ topic: 'unit-nested', value: Buffer.from('v') }),
+        callback: async () => {
+          nestedRan = true;
+          await null;
+          // After an await: neither producer's core sees a callback, so only
+          // the marks refuse, A's still pending as its callback awaits this one.
+          nestedDone([await outcome(a.flush(), "A's flush()"), await outcome(b.flush(), "B's flush()")]);
+        },
+      });
+      // Let B's record fail at the broker while this callback holds the
+      // thread, so its callback is queued but not yet run.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, MAX_BLOCK_MS * 3);
+      const second = b.send(new ProducerRecord({ topic: 'unit-nested', value: Buffer.from('v') }));
+      assert.equal(nestedRan, true, "B's pump ran B's callback inside A's");
+      await Promise.all([first, second]);
+      return within(nested, "B's callback");
+    });
+    assert.deepEqual(await nested, [`KafkaError: ${FLUSH_IN_CALLBACK}`, `KafkaError: ${FLUSH_IN_CALLBACK}`]);
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+  }
+});
+
+// A client built inside producer A's pending callback runs its callbacks
+// outside A's mark: on Node 22 the threadsafe function a client's construction
+// makes takes the async context of the code that builds it, and the client's
+// drain runs in it. So A's flush() from such a client's callback, made from
+// code outside A's callback, waits for A's callback, as it does for a client
+// built at the top level. Each case runs a callback from its client's drain:
+// a KafkaProducer's delivery callback, a MockProducer's callback of a send its
+// flush() completes (on the core's task, as Java's MockProducer#flush loops on
+// completeNext()), a MockConsumer's commit callback, and the whenComplete
+// action of an admin call's future, which a KafkaAdminClient completes when
+// the core times the call out, and a MockAdminClient, built by either
+// constructor or by its Builder, a turn after the call; so each fails without
+// outsideMarks. KafkaConsumer, built the same way through outsideMarks, runs
+// its callbacks only with a broker.
+test("a client built inside A's pending callback runs its callbacks outside A's mark", async () => {
+  const { Admin, ListTopicsOptions, MockAdminClient } = require('@confluentinc/kafka-javascript/admin');
+  const { Node, TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
+  const { MockConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
+  const { MockProducer } = require('@confluentinc/kafka-javascript/producer');
+  const tp = new TopicPartition({ topic: 'unit-built-inside', partition: 0 });
+  /**
+   * Runs `callback` as the whenComplete action of `future`, from where the
+   * future completes, and settles once it has run.
+   *
+   * @param {KafkaFuture<unknown>} future
+   * @param {() => void} callback
+   * @returns {Promise<void>}
+   */
+  const asAction = (future, callback) =>
+    new Promise((resolve) => {
+      future.whenComplete(() => {
+        callback();
+        resolve();
+      });
+    });
+  /** @type {Record<string, { make: () => { close(): Promise<void> }, deliver: (client: any, callback: () => void) => Promise<unknown> }>} */
+  const clients = {
+    KafkaProducer: {
+      make: () => new KafkaProducer({ configs: UNREACHABLE }),
+      deliver: (b, callback) => b.send({ record: new ProducerRecord({ topic: 'unit-built-inside', value: Buffer.from('v') }), callback }),
+    },
+    MockProducer: {
+      make: () => new MockProducer({ autoComplete: false, partitioner: null, keySerializer: null, valueSerializer: null }),
+      deliver: async (b, callback) => {
+        await b.send({ record: new ProducerRecord({ topic: 'unit-built-inside', value: Buffer.from('v') }), callback });
+        // flush() completes the waiting send on the core's task, so its
+        // callback reaches JavaScript through the mock's drain.
+        await b.flush();
+      },
+    },
+    MockConsumer: {
+      make: () => new MockConsumer('earliest'),
+      deliver: async (c, callback) => {
+        await c.assign([tp]);
+        await c.commitAsync({ offsets: new TopicPartitionMap([[tp, new OffsetAndMetadata(1)]]), callback });
+      },
+    },
+    KafkaAdminClient: {
+      make: () => Admin.create({ 'bootstrap.servers': UNREACHABLE['bootstrap.servers'] }),
+      deliver: (c, callback) => asAction(c.listTopics(new ListTopicsOptions({ timeoutMs: 300 })).names(), callback),
+    },
+    MockAdminClient: {
+      make: () => new MockAdminClient(),
+      deliver: (c, callback) => asAction(c.listTopics().names(), callback),
+    },
+    'MockAdminClient({ brokers, controller })': {
+      make: () => {
+        const broker = new Node({ id: 0, host: 'localhost', port: 9092 });
+        return new MockAdminClient({ brokers: [broker], controller: broker });
+      },
+      deliver: (c, callback) => asAction(c.listTopics().names(), callback),
+    },
+    'MockAdminClient.Builder': {
+      make: () => new MockAdminClient.Builder().build(),
+      deliver: (c, callback) => asAction(c.listTopics().names(), callback),
+    },
+  };
+  for (const [name, { make, deliver }] of Object.entries(clients)) {
+    const a = new KafkaProducer({ configs: UNREACHABLE });
+    /** @type {{ close(): Promise<void> } | undefined} */
+    let built;
+    /** @type {(value?: unknown) => void} */
+    let madeIt = () => {};
+    const made = new Promise((resolve) => (madeIt = resolve));
+    /** @type {(value?: unknown) => void} */
+    let endA = () => {};
+    const aHeld = new Promise((resolve) => (endA = resolve));
+    let aEnded = false;
+    try {
+      const aCallback = inCallback(a, async () => {
+        await null;
+        built = make();
+        madeIt();
+        await aHeld;
+        aEnded = true;
+      });
+      await within(made, `${name} built`);
+      /** @type {Promise<string> | undefined} */
+      let flushed;
+      // Made from code outside A's callback, while A's callback is pending.
+      await within(
+        deliver(built, () => {
+          flushed = outcome(a.flush(), "A's flush()").then((r) => `${r}, A's callback ended: ${aEnded}`);
+        }),
+        `${name}'s call`,
+      );
+      assert.ok(flushed, `${name} ran its callback`);
+      setTimeout(endA, 100);
+      assert.equal(await flushed, "resolved, A's callback ended: true", name);
+      await aCallback;
+    } finally {
+      endA();
+      await Promise.all([a.close(), built?.close()]);
+    }
+  }
+});
+
+test("the callback a serializer's ApiError runs inside send() isn't marked", async () => {
+  const error = new errors.RecordTooLargeError('too large');
+  const producer = producerFailing(failingSerializer(error, false), false);
+  try {
+    /** @type {Promise<string> | undefined} */
+    let flushed;
+    await producer.send({
+      record: new ProducerRecord({ topic: 'unit-serde-mark', key: 'k', value: 'v' }),
+      callback: () => {
+        flushed = outcome(producer.flush(), 'flush()');
+      },
+    });
+    assert.ok(flushed);
+    assert.equal(await flushed, 'resolved');
   } finally {
     await producer.close();
   }
@@ -1947,7 +2434,7 @@ test('a null serializer sends the record bytes as they are, as no serializer doe
       calls.map((c) => c.data),
       ['anything'],
     );
-    // Without a key serializer the key must be bytes; a string points to stringSerializer() (JS conventions, Types and Class family).
+    // Without a key serializer the key must be bytes; a string points to new StringSerializer() (JS conventions, Types and Class family).
     // @ts-expect-error a number key without a key serializer: the bytes check rejects with TypeError
     await assert.rejects(producer.send(new ProducerRecord({ topic: 'unit-serde-n', key: 3, value: 'v' })), {
       name: 'TypeError',
@@ -1957,16 +2444,16 @@ test('a null serializer sends the record bytes as they are, as no serializer doe
     await assert.rejects(producer.send(new ProducerRecord({ topic: 'unit-serde-n', key: 'k', value: 'v' })), {
       name: 'TypeError',
       message:
-        "key is a string, and the producer has no key serializer: give the producer keySerializer: stringSerializer() (or 'key.serializer': " +
-        'stringSerializer in its configuration), from @confluentinc/kafka-javascript/common/serialization, or send a Buffer or a Uint8Array',
+        "key is a string, and the producer has no key serializer: give the producer keySerializer: new StringSerializer() (or 'key.serializer': " +
+        '() => new StringSerializer() in its configuration), from @confluentinc/kafka-javascript/common/serialization, or send a Buffer or a Uint8Array',
     });
     const bytesOnly = new KafkaProducer({ configs: UNREACHABLE });
     // @ts-expect-error a string value without a value serializer: the bytes check rejects with TypeError
     await assert.rejects(bytesOnly.send(new ProducerRecord({ topic: 'unit-serde-n', value: 'v' })), {
       name: 'TypeError',
       message:
-        "value is a string, and the producer has no value serializer: give the producer valueSerializer: stringSerializer() (or 'value.serializer': " +
-        'stringSerializer in its configuration), from @confluentinc/kafka-javascript/common/serialization, or send a Buffer or a Uint8Array',
+        "value is a string, and the producer has no value serializer: give the producer valueSerializer: new StringSerializer() (or 'value.serializer': " +
+        '() => new StringSerializer() in its configuration), from @confluentinc/kafka-javascript/common/serialization, or send a Buffer or a Uint8Array',
     });
     await bytesOnly.close();
   } finally {
@@ -2086,8 +2573,12 @@ test('what a serializer throws, rejects with or returns that is no bytes rejects
 // goes to the callback and a FutureFailure, a ClassCastException becomes a
 // SerializationException, anything else is rethrown.
 
-test('PlaintextProducerSendTest.testWrongSerializer: a Buffer given to the configured stringSerializer rejects send() with SerializationError', async () => {
-  const producer = new KafkaProducer({ ...UNREACHABLE, 'key.serializer': stringSerializer, 'value.serializer': stringSerializer });
+test('PlaintextProducerSendTest.testWrongSerializer: a Buffer given to the configured StringSerializer rejects send() with SerializationError', async () => {
+  const producer = new KafkaProducer({
+    ...UNREACHABLE,
+    'key.serializer': () => new StringSerializer(),
+    'value.serializer': () => new StringSerializer(),
+  });
   try {
     const record = new ProducerRecord({ topic: 'topic', partition: 0, key: Buffer.from('key'), value: Buffer.from('value') });
     await assert.rejects(
@@ -2095,9 +2586,9 @@ test('PlaintextProducerSendTest.testWrongSerializer: a Buffer given to the confi
       producer.send(record),
       (e) =>
         e instanceof errors.SerializationError &&
-        e.message === "Can't convert key of class Buffer to class stringSerializer specified in key.serializer" &&
-        e.cause instanceof TypeError &&
-        e.cause.message === 'stringSerializer: data must be a string or null, not a Buffer',
+        e.message === "Can't convert key of class Buffer to class StringSerializer specified in key.serializer" &&
+        e.cause instanceof errors.SerializationError &&
+        e.cause.message === 'StringSerializer takes a string or null, not a Buffer',
     );
   } finally {
     await producer.close();
@@ -2358,12 +2849,14 @@ test("a serializer argument is a serializer object or null; a function gets Pyth
   assert.throws(() => new KafkaProducer({ configs: UNREACHABLE, keySerializer: value }), forms('configs, keySerializer'));
   // @ts-expect-error a value serializer without a key serializer: the form check throws IllegalArgumentError
   assert.throws(() => new KafkaProducer({ configs: UNREACHABLE, valueSerializer: value }), forms('configs, valueSerializer'));
-  // The built-in factory, given where its result goes.
-  // @ts-expect-error the factory for a serializer: the serde check throws IllegalArgumentError
-  assert.throws(() => new KafkaProducer({ configs: UNREACHABLE, keySerializer: stringSerializer, valueSerializer: null }), {
-    name: 'IllegalArgumentError',
-    message: "keySerializer: pass a serializer, not a function that makes one — did you forget '()'?",
-  });
+  // A class, or any function, given where an instance goes.
+  for (const fn of [StringSerializer, () => new StringSerializer(), Object.assign(() => null, { serialize: () => null })]) {
+    // @ts-expect-error a function for a serializer: the serde check throws TypeError
+    assert.throws(() => new KafkaProducer({ configs: UNREACHABLE, keySerializer: fn, valueSerializer: null }), {
+      name: 'TypeError',
+      message: 'keySerializer: pass an instance, not a function — did you forget `new`?',
+    });
+  }
   for (const bad of [{}, 'string', 1, { serialize: 'x' }]) {
     // @ts-expect-error values that are no serializer: the serde check throws TypeError
     assert.throws(() => new KafkaProducer({ configs: UNREACHABLE, keySerializer: null, valueSerializer: bad }), {
@@ -2480,10 +2973,11 @@ test('key.serializer and value.serializer take a function the producer calls onc
       made.map((m) => m.isKey),
       [true, false],
     );
-    // The whole configuration, each value as it was given, read-only.
+    // The whole configuration, each value as it was given, with the
+    // generated client.id, read-only.
     assert.equal(made[0].configs['some.key'], 5);
     assert.equal(made[0].configs['key.serializer'], configs['key.serializer']);
-    assert.deepEqual(Object.keys(made[0].configs), Object.keys(configs));
+    assert.deepEqual(Object.keys(made[0].configs), [...Object.keys(configs), 'client.id']);
     assert.ok(Object.isFrozen(made[0].configs));
     await producer.send(new ProducerRecord({ topic: 'unit-serde-c', key: 1, value: 2 }));
     assert.deepEqual(
@@ -2519,7 +3013,7 @@ test("a serializer argument wins over its config key, which is then ignored; a n
 test('a serde config key that is no synchronous function throws ConfigError, saying what to pass', async () => {
   /** @param {string} argument */
   const pass = (argument) =>
-    `pass a synchronous function ({ configs, isKey }) => serializer, such as stringSerializer, or the serializer itself as the ${argument} argument of the constructor`;
+    `pass a synchronous function ({ configs, isKey }) => serializer, such as () => new StringSerializer(), or the serializer itself as the ${argument} argument of the constructor`;
   /** A serializer class, which a serde config key refuses. */
   class StringSerializer {
     serialize() {
@@ -2539,11 +3033,22 @@ test('a serde config key that is no synchronous function throws ConfigError, say
     for (const [value, message] of [
       [
         'org.apache.kafka.common.serialization.StringSerializer',
-        `Invalid value org.apache.kafka.common.serialization.StringSerializer for configuration ${key}: a class name cannot be loaded in JavaScript; ${pass(argument)}`,
+        `Invalid value org.apache.kafka.common.serialization.StringSerializer for configuration ${key}: a class name cannot be loaded in JavaScript (did you mean \`() => new StringSerializer()\`?); ${pass(argument)}`,
       ],
+      // A class name's last segment names the class, when it is an identifier.
+      [
+        'org.example.Outer$Inner',
+        `Invalid value org.example.Outer$Inner for configuration ${key}: a class name cannot be loaded in JavaScript (did you mean \`() => new Inner()\`?); ${pass(argument)}`,
+      ],
+      ['not a class', `Invalid value not a class for configuration ${key}: a class name cannot be loaded in JavaScript; ${pass(argument)}`],
       [
         { serialize: () => null },
         `Invalid value an object for configuration ${key}: a serializer object is not a configuration value; ${pass(argument)}`,
+      ],
+      // A serializer object built by a class names it.
+      [
+        new StringSerializer(),
+        `Invalid value a StringSerializer for configuration ${key}: a serializer object is not a configuration value (did you mean \`() => new StringSerializer()\`?); ${pass(argument)}`,
       ],
       [5, `Invalid value a number for configuration ${key}: ${pass(argument)}`],
       [
@@ -2666,8 +3171,9 @@ test('a serde config function that throws is a construction failure, and the ser
       e.constructor === KafkaError && e.message === 'Failed to construct kafka producer' && e.cause === cause,
   );
   assert.deepEqual(closed, ['key argument']);
-  // One the core's configuration check refuses afterwards is closed too: only
-  // the producer holds it.
+  // The core checks the configuration first, as Java parses it first: its
+  // ConfigError comes before any function runs, so nothing is made, and the
+  // serializer given stays open, as Java's ConfigException leaves it.
   closed.length = 0;
   assert.throws(
     () =>
@@ -2682,7 +3188,7 @@ test('a serde config function that throws is a construction failure, and the ser
       }),
     { name: 'ConfigError', message: 'Invalid value sometimes for configuration acks: String must be one of: all, -1, 0, 1' },
   );
-  assert.deepEqual(closed, ['key']);
+  assert.deepEqual(closed, []);
   // close() closes a configured serializer as it closes a given one.
   closed.length = 0;
   const producer = new KafkaProducer({
@@ -2846,12 +3352,14 @@ test("create() wraps a throw or a rejection as Java's construction failure, and 
     {
       constructor: ConfigError,
       message:
-        'Invalid value x.Y for configuration value.serializer: a class name cannot be loaded in JavaScript; pass a function ({ configs, isKey }) => serializer, or one returning a Promise of it, such as stringSerializer, or the serializer itself as the valueSerializer argument',
+        'Invalid value x.Y for configuration value.serializer: a class name cannot be loaded in JavaScript (did you mean `() => new Y()`?); pass a function ({ configs, isKey }) => serializer, or one returning a Promise of it, such as () => new StringSerializer(), or the serializer itself as the valueSerializer argument',
     },
   );
-  assert.deepEqual(closed, ['key']);
-  // The core's check of the configuration fails once both were returned:
-  // both are closed, as only the producer holds them.
+  // The config keys are checked before any function runs, as Java reads its
+  // class names while it parses the configuration: nothing was made.
+  assert.deepEqual(closed, []);
+  // The core's check of the configuration comes first too, before create()
+  // awaits any function: nothing is made, and nothing closed.
   closed.length = 0;
   await assert.rejects(
     KafkaProducer.create({
@@ -2862,7 +3370,7 @@ test("create() wraps a throw or a rejection as Java's construction failure, and 
     }),
     { name: 'ConfigError', message: 'Invalid value sometimes for configuration acks: String must be one of: all, -1, 0, 1' },
   );
-  assert.deepEqual(closed, ['key', 'value']);
+  assert.deepEqual(closed, []);
 });
 
 test('the constructor refuses a Promise from a serde config function, closes what it resolves to, and leaves no rejection unhandled', () => {
@@ -2888,50 +3396,57 @@ test('the constructor refuses a Promise from a serde config function, closes wha
   assert.equal(r.stdout, `${refused}\n${refused}\nclosed\ndone\n`);
 });
 
-test('stringSerializer goes in a serde config key without (), configured by its encoding keys', async () => {
-  assert.throws(
-    () => new KafkaProducer({ ...UNREACHABLE, 'key.serializer': stringSerializer, 'key.serializer.encoding': 'UTF-32' }),
-    (/** @type {KafkaError & { cause: Error }} */ e) => {
-      assert.equal(e.constructor, KafkaError);
-      assert.equal(e.message, 'Failed to construct kafka producer');
-      assert.equal(e.cause.name, 'SerializationError');
-      assert.equal(e.cause.message, 'Unsupported encoding UTF-32');
-      return true;
-    },
-  );
-  // The key serializer reads key.serializer.encoding, the value one falls back to serializer.encoding.
-  assert.throws(
-    () =>
-      new KafkaProducer({
-        ...UNREACHABLE,
-        'key.serializer': stringSerializer,
-        'value.serializer': stringSerializer,
-        'key.serializer.encoding': 'UTF-8',
-        'serializer.encoding': 'windows-1252',
-      }),
-    (/** @type {Error & { cause: Error }} */ e) => e.cause.message === 'Unsupported encoding windows-1252',
-  );
-  const producer = new KafkaProducer({ ...UNREACHABLE, 'key.serializer': stringSerializer, 'value.serializer': stringSerializer });
-  await producer.close();
+test('a serde config function gets the configuration with the client.id the core generated, after the core checked it', () => {
+  // Java's KafkaProducerTest.configurableObjectsShouldSeeGeneratedClientId,
+  // for the serializers: Java configures them with originals() and the
+  // client.id its ProducerConfig generated ("producer-N"). The core checks
+  // the configuration first, so its ConfigError comes before any function
+  // runs.
+  /** @type {Array<Readonly<Record<string, unknown>>>} */
+  const seen = [];
+  const make = (/** @type {{ configs: Readonly<Record<string, unknown>> }} */ { configs }) => {
+    seen.push(configs);
+    return new StringSerializer();
+  };
+  const producer = new KafkaProducer({ ...UNREACHABLE, 'key.serializer': make, 'value.serializer': make });
+  assert.equal(seen.length, 2);
+  const clientId = seen[0]['client.id'];
+  assert.match(String(clientId), /^producer-\d+$/);
+  assert.equal(seen[1]['client.id'], clientId);
+  assert.equal(producer.metrics().keys().next().value?.tags().get('client-id'), clientId);
+  assert.ok(Object.isFrozen(seen[0]));
+  assert.equal(seen[0]['bootstrap.servers'], UNREACHABLE['bootstrap.servers']);
+  void producer.close();
+  // A client.id given is the one the functions see.
+  seen.length = 0;
+  const named = new KafkaProducer({ ...UNREACHABLE, 'client.id': 'mine', 'key.serializer': make });
+  assert.equal(seen[0]['client.id'], 'mine');
+  void named.close();
+  // The core's ConfigError first: no function runs.
+  seen.length = 0;
+  assert.throws(() => new KafkaProducer({ ...UNREACHABLE, 'linger.ms': 'soon', 'key.serializer': make }), { name: 'ConfigError' });
+  assert.equal(seen.length, 0);
 });
 
-test('a serde config function that reads the whole configuration leaves every key to the core', () => {
-  // The function spreads the configuration, reading every key: they all reach
-  // the core (the producer has its bootstrap servers and client id), and the
-  // core lists schema.registry.url, which it doesn't use, in its one INFO
-  // line, where Java's originals() marks it used.
+test('the keys a serde config function reads reach the core, which lists the ones it does not use; the serde keys do not', () => {
+  // The core lists the keys it does not use in one INFO line, at the RUST_LOG
+  // level read when its first client is built, so a fresh process builds it.
   const script = `
     const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
+    const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
     let seen;
     const p = new KafkaProducer({
       'bootstrap.servers': 'localhost:1',
       'client.id': 'spread-client',
-      'max.block.ms': 200,
       'schema.registry.url': 'http://sr',
-      'value.serializer': ({ configs }) => {
+      'key.deserializer': 'org.example.Deserializer',
+      'key.serializer': ({ configs }) => {
         seen = { ...configs };
         return { serialize: () => null };
       },
+      'value.serializer': () => new StringSerializer(),
+      // No charset key is read: the String serdes are UTF-8 only.
+      'value.serializer.encoding': 'UTF-8',
     });
     console.log(Object.keys(seen).sort().join(','));
     console.log(p.metrics().keys().next().value.tags().get('client-id'));
@@ -2939,45 +3454,16 @@ test('a serde config function that reads the whole configuration leaves every ke
   `;
   const r = runNode(script, 120000, [], { RUST_LOG: 'info' });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, 'bootstrap.servers,client.id,max.block.ms,schema.registry.url,value.serializer\nspread-client\nclosed\n');
-  assert.ok(r.stderr.includes("These configurations '[schema.registry.url]' were supplied but are not used yet."), r.stderr);
-});
-
-test("the keys a serde config function reads reach the core, the serde keys don't; the consumer's serde keys do", () => {
-  // The core lists the keys it does not use in one INFO line, at the RUST_LOG
-  // level read when its first client is built, so a fresh process builds it.
-  const script = `
-    const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
-    const { stringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
-    new KafkaProducer({
-      'bootstrap.servers': 'localhost:1',
-      'schema.registry.url': 'http://sr',
-      'key.deserializer': 'org.example.Deserializer',
-      'key.serializer': ({ configs }) => {
-        if (configs['schema.registry.url'] !== 'http://sr') throw new Error('not read');
-        return { serialize: () => null };
-      },
-      // The built-in factory without (), which reads its encoding keys.
-      'value.serializer': stringSerializer,
-      'value.serializer.encoding': 'UTF-8',
-      'serializer.encoding': 'utf8',
-    })
-      .close()
-      .then(() => console.log('closed'));
-  `;
-  const r = runNode(script, 120000, [], { RUST_LOG: 'info' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, 'closed\n');
-  // The keys the functions read reach the core, which doesn't use them, and
-  // so does serializer.encoding, which nothing reads: value.serializer.encoding
-  // is set, so Java's StringSerializer does not fall back to it.
-  assert.ok(
-    r.stderr.includes(
-      "These configurations '[key.deserializer, schema.registry.url, serializer.encoding, value.serializer.encoding]' " +
-        'were supplied but are not used yet.',
-    ),
-    r.stderr,
+  assert.equal(
+    r.stdout,
+    'bootstrap.servers,client.id,key.deserializer,key.serializer,schema.registry.url,value.serializer,value.serializer.encoding\nspread-client\nclosed\n',
   );
+  // The deviation: Java's originals() marks schema.registry.url used, and the
+  // core, which gets no such mark (copy_for_client), lists it.
+  // The core lists them in its own order.
+  const unused = /These configurations '\[([^\]]*)\]' were supplied but are not used yet\./.exec(r.stderr);
+  assert.ok(unused, r.stderr);
+  assert.deepEqual(unused[1].split(', ').sort(), ['key.deserializer', 'schema.registry.url', 'value.serializer.encoding']);
 });
 
 // partitionsFor (Java's partitionsFor(String topic)): a Promise through the
@@ -3086,8 +3572,8 @@ const { ConfigError } = require('@confluentinc/kafka-javascript/common/config');
 function baseProducer(configs) {
   return new KafkaProducer({
     configs: { 'bootstrap.servers': '127.0.0.1:1', ...configs },
-    keySerializer: stringSerializer(),
-    valueSerializer: stringSerializer(),
+    keySerializer: new StringSerializer(),
+    valueSerializer: new StringSerializer(),
   });
 }
 
@@ -3207,8 +3693,8 @@ test('delivery.timeout.ms below linger.ms + request.timeout.ms fails the constru
 test('an unresolvable bootstrap fails partitionsFor with BootstrapResolutionError, and every later call too', async () => {
   const producer = new KafkaProducer({
     configs: { 'bootstrap.servers': 'unresolvable.invalid:9092', 'bootstrap.resolve.timeout.ms': 3000 },
-    keySerializer: stringSerializer(),
-    valueSerializer: stringSerializer(),
+    keySerializer: new StringSerializer(),
+    valueSerializer: new StringSerializer(),
   });
   const message = 'Failed to resolve bootstrap servers after 3000ms. Please check your bootstrap.servers configuration and DNS settings.';
   /** @param {unknown} e */
@@ -3261,8 +3747,8 @@ test('with the default bootstrap.resolve.timeout.ms an unresolvable bootstrap fa
 test("a failed send's callback gets Java's null metadata: the topic, no offset or timestamp, sizes and partition -1", async () => {
   const producer = new KafkaProducer({
     configs: { 'bootstrap.servers': '127.0.0.1:1', 'max.block.ms': 1000 },
-    keySerializer: stringSerializer(),
-    valueSerializer: stringSerializer(),
+    keySerializer: new StringSerializer(),
+    valueSerializer: new StringSerializer(),
   });
   try {
     /** @type {Array<{ metadata: RecordMetadata, exception: Error | null }>} */
@@ -3845,6 +4331,32 @@ describe("a call whose answer the addon can't build", () => {
     assert.deepEqual(native.faultNext(null), []);
   }, 10000);
 
+  test("flush() rejects with the failure when its error can't be built", async () => {
+    const p = new KafkaProducer({ configs: UNREACHABLE });
+    // A flush made from a send callback's synchronous part is refused by the
+    // core with an error. The binding's mark would answer first, so the flush
+    // runs through a function bound outside any callback, which carries no
+    // mark: the core's refusal is the one error flush() can get.
+    const unmarkedFlush = AsyncResource.bind(() => p.flush());
+    /** @type {(value: { flush: Promise<void> }) => void} */
+    let started = () => {};
+    /** @type {Promise<{ flush: Promise<void> }>} */
+    const flushed = new Promise((resolve) => {
+      started = resolve;
+    });
+    const future = await p.send({
+      record: new ProducerRecord({ topic: 't', value: Buffer.from('v') }),
+      callback: () => {
+        native.faultNext('error');
+        started({ flush: unmarkedFlush() });
+      },
+    });
+    await assert.rejects((await flushed).flush, { name: 'Error', message: ERROR_FAILED });
+    assert.deepEqual(native.faultNext(null), []);
+    await assert.rejects(future.get(), ExecutionError);
+    await p.close();
+  }, 10000);
+
   // The flush whose error the addon can't build is MockProducer's: it shares
   // native.producerFlush, and a KafkaProducer's flush has no core error to
   // build outside a send callback, where the binding answers.
@@ -3908,9 +4420,46 @@ describe("a call whose answer the addon can't build", () => {
     });
   }, 10000);
 
+  test("a close() made from a callback resolves, and a failure in the core's later answer goes to process.emitWarning", async () => {
+    const p = new KafkaProducer({ configs: UNREACHABLE });
+    /** @type {Error[]} */
+    const warnings = [];
+    /** @param {Error} w */
+    const listener = (w) => void (/preview/.test(w.message) || warnings.push(w));
+    process.on('warning', listener);
+    try {
+      const closed = await inCallback(p, async () => {
+        await null;
+        native.faultNext('close');
+        return outcome(p.close({ timeout: 0 }), 'close({ timeout: 0 })');
+      });
+      assert.equal(closed, 'resolved');
+      // The core's answer comes once the callback has reported.
+      await within(
+        (async () => {
+          while (warnings.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+        })(),
+        "the core's answer",
+      );
+      assert.deepEqual(native.faultNext(null), []);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.deepEqual(
+        warnings.map((w) => [w.name, w.message]),
+        [['Error', "Node-API call failed: converting a close's answer (unknown error)"]],
+      );
+    } finally {
+      process.off('warning', listener);
+    }
+    await assert.rejects(p.send(new ProducerRecord({ topic: 't', value: Buffer.from('v') })), {
+      name: 'IllegalStateError',
+      message: CLOSED_MESSAGE,
+    });
+    await p.close();
+  }, 10000);
+
   test("send() resolves for an accepted record whose slot can't be made, its callback run once", async () => {
     const p = new KafkaProducer({ configs: UNREACHABLE });
-    const base = nativeHeld();
+    const base = await settledAfterGc(nativeHeld);
     /** @type {string[]} */
     const calls = [];
     native.faultNext('slot');
@@ -4021,3 +4570,69 @@ for (const { closed, step, call } of FAULT_AFTER_CLOSE) {
     assert.match(r.stdout, /^after the call: Error: Node-API call failed: converting (a kafka_common_Error_t|a close's answer) \(/);
   }, 40000);
 }
+
+test('a serde config function that throws or rejects with null or undefined: that value is the cause of "Failed to construct kafka producer"', async () => {
+  for (const thrown of [null, undefined]) {
+    assert.throws(
+      () =>
+        new KafkaProducer({
+          ...UNREACHABLE,
+          'key.serializer': () => {
+            throw thrown;
+          },
+        }),
+      (/** @type {KafkaError} */ e) => {
+        assert.equal(e.constructor, KafkaError);
+        assert.equal(e.message, 'Failed to construct kafka producer');
+        assert.ok(Object.hasOwn(e, 'cause'));
+        assert.equal(e.cause, thrown);
+        return true;
+      },
+    );
+    await assert.rejects(
+      KafkaProducer.create({ ...UNREACHABLE, 'value.serializer': () => Promise.reject(thrown) }),
+      (/** @type {KafkaError} */ e) => {
+        assert.equal(e.message, 'Failed to construct kafka producer');
+        assert.ok(Object.hasOwn(e, 'cause'));
+        assert.equal(e.cause, thrown);
+        return true;
+      },
+    );
+  }
+});
+
+test("a serializer's failure of null or undefined is passed on as it is, by KafkaProducer and MockProducer, sync or async, key or value", async () => {
+  const { MockProducer } = require('@confluentinc/kafka-javascript/producer');
+  for (const thrown of [null, undefined]) {
+    for (const async of [false, true]) {
+      for (const isKey of [true, false]) {
+        const failing = {
+          serialize: () => {
+            if (async) return Promise.reject(thrown);
+            throw thrown;
+          },
+        };
+        const bytes = { serialize: () => Buffer.from('b') };
+        const serializers = isKey ? { keySerializer: failing, valueSerializer: bytes } : { keySerializer: bytes, valueSerializer: failing };
+        const what = `${String(thrown)} ${async ? 'rejected' : 'thrown'} by the ${isKey ? 'key' : 'value'} serializer`;
+        /** @type {Array<{ send(o: object): Promise<unknown>, close(): Promise<void> }>} */
+        const producers = [
+          new KafkaProducer({ configs: UNREACHABLE, ...serializers }),
+          new MockProducer({ autoComplete: true, partitioner: null, ...serializers }),
+        ];
+        for (const producer of producers) {
+          let called = 0;
+          await assert.rejects(
+            producer.send({ record: new ProducerRecord({ topic: 't', key: 'k', value: 'v' }), callback: () => void called++ }),
+            (/** @type {unknown} */ e) => {
+              assert.equal(e, thrown, what);
+              return true;
+            },
+          );
+          assert.equal(called, 0, what);
+          await producer.close();
+        }
+      }
+    }
+  }
+});

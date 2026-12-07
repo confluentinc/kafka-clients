@@ -25,7 +25,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const { parseProperties, printJson } = require('../_common');
+const { ArgumentParser, ArgumentParserError, parseProperties, printJson } = require('../_common');
 
 const TOOLS_DIR = path.join(__dirname, '..');
 
@@ -109,6 +109,20 @@ test('parseProperties joins surrogate pairs', () => {
 
 test('parseProperties keeps a lone surrogate', () => {
   assert.deepEqual(parseProperties('a=x\\uD83Dy\n'), { a: 'x\uD83Dy' });
+});
+
+test("a flag option takes no value, as argparse4j's storeTrue()", () => {
+  const parser = new ArgumentParser('p', 'd');
+  parser.addArgument('--verbose', { type: 'flag', dest: 'verbose', help: 'Verbose' });
+  parser.addArgument('--topic', { dest: 'topic', metavar: 'TOPIC', help: 'Topic' });
+  assert.deepEqual(parser.parseArgs([]), { verbose: false, topic: null });
+  assert.deepEqual(parser.parseArgs(['--verbose', '--topic', 't']), { verbose: true, topic: 't' });
+  assert.throws(
+    () => parser.parseArgs(['--verbose=yes']),
+    (e) => e instanceof ArgumentParserError && e.message === "argument --verbose: ignored explicit argument 'yes'",
+  );
+  assert.equal(parser.formatUsage(), 'usage: p [-h] [--verbose] [--topic TOPIC]\n');
+  assert.ok(parser.formatHelp().includes('  --verbose\n                        Verbose (default: False)'));
 });
 
 test('printJson writes one compact line', () => {

@@ -39,6 +39,8 @@ const project = (displayName, testMatch) => ({
 });
 
 module.exports = {
+  // Jest's order, with the rule linter's mutation files first (test/lint/_sequencer.js).
+  testSequencer: '<rootDir>/test/lint/_sequencer.js',
   projects: [
     project('static', ['<rootDir>/test/static/*.test.js']),
     project('lint', ['<rootDir>/test/lint/*.test.js']),
@@ -46,8 +48,9 @@ module.exports = {
     project('typing', ['<rootDir>/test/typing/*.test.js']),
     project('verifiable-clients', ['<rootDir>/verifiable_clients/test/*.test.js']),
     project('integration', ['<rootDir>/test/integration/*.test.js']),
-    // A short stress of the producer against a broker (test/stress/), run in
-    // band as the integration tests are: `make test-stress`.
+    // A short stress of the producer and of the consumer against a broker
+    // (test/stress/), run in band as the integration tests are: `make
+    // test-stress`.
     project('stress', ['<rootDir>/test/stress/*.test.js']),
     // The native layer's memory probes (test/memory/_probe.js), and the
     // mutants of the addon that prove each probe fails when broken.

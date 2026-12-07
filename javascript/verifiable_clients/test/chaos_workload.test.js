@@ -18,15 +18,28 @@
 // tests of its own; these cover the record encoding against the Rust
 // harness's build_value (rust/tests/chaos/workload.rs), the settle-once rule,
 // the event stream's batching, flow control and end, the RPC handlers over a
-// stand-in for grpc-js's call objects, and a whole producer workload against
-// an unreachable broker. Needs the compiled library (dist/).
+// stand-in for grpc-js's call objects, a whole producer workload against
+// an unreachable broker, and the consumer workload: the record check against
+// the Rust harness's check_record, its listener over a stand-in consumer, and
+// a whole consumer workload against an unreachable broker. Needs the compiled
+// library (dist/).
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 
-const { KafkaError } = require('@confluentinc/kafka-javascript/common');
+const { KafkaError, TopicPartition, TopicPartitionMap } = require('@confluentinc/kafka-javascript/common');
+const { ConsumerRecord, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
 
-const { ChaosWorkloadService, EventStream, RecordOutcomes, keyOf, valueOf } = require('../chaos_workload');
+const {
+  ChaosRebalanceListener,
+  ChaosWorkloadService,
+  EventStream,
+  RecordOutcomes,
+  checkRecord,
+  consumedEvents,
+  keyOf,
+  valueOf,
+} = require('../chaos_workload');
 
 /**
  * The translation grpc_translate.js makes, reduced to what these tests read.
@@ -235,9 +248,149 @@ test('MarkWorkload of an unknown workload is not found', async () => {
   assert.deepEqual(await unary(handlers.MarkWorkload, { workload_id: 'nobody', marker: '1' }), { found: false });
 });
 
-test('the service has no RunConsumer: the binding has no consumer', () => {
+test('the service has RunProducer, RunConsumer, StopWorkload and MarkWorkload', () => {
   const handlers = new ChaosWorkloadService({ errorToProto }).handlers();
-  assert.deepEqual(Object.keys(handlers).sort(), ['MarkWorkload', 'RunProducer', 'StopWorkload']);
+  assert.deepEqual(Object.keys(handlers).sort(), ['MarkWorkload', 'RunConsumer', 'RunProducer', 'StopWorkload']);
+});
+
+// ---- the consumer workload ---------------------------------------------------
+
+test('checkRecord takes a producer record and names what is wrong with any other', () => {
+  // rust/tests/chaos/workload.rs check_record, messages included.
+  assert.equal(checkRecord(keyOf(5), valueOf(5, 16), 16), 5n);
+  assert.equal(checkRecord(keyOf(5), valueOf(5, 4), 4), 5n);
+  assert.equal(checkRecord(keyOf(5), null, 0), 5n);
+  assert.throws(() => checkRecord(null, valueOf(5, 16), 16), { message: 'key is missing (expected the 8-byte index)' });
+  assert.throws(() => checkRecord(Buffer.alloc(3), valueOf(5, 16), 16), { message: 'key is 3 byte(s), expected the 8-byte index' });
+  assert.throws(() => checkRecord(keyOf(5), null, 16), { message: 'value is missing (expected 16 byte(s) encoding index 5)' });
+  assert.throws(() => checkRecord(keyOf(5), valueOf(6, 16), 16), {
+    message: "value of 16 byte(s) does not match the producer's encoding of index 5 (16 byte(s))",
+  });
+});
+
+test('a poll reports each record as Consumed, or Corrupted with what was wrong', () => {
+  const records = [
+    new ConsumerRecord({ topic: 't', partition: 1, offset: 7n, key: keyOf(3), value: valueOf(3, 8) }),
+    new ConsumerRecord({ topic: 't', partition: 1, offset: 8n, key: Buffer.alloc(2), value: valueOf(3, 8) }),
+  ];
+  assert.deepEqual(consumedEvents(records, 8), [
+    { consumed: { index: '3', topic: 't', partition: 1, offset: '7' } },
+    { corrupted: { topic: 't', partition: 1, offset: '8', detail: 'key is 2 byte(s), expected the 8-byte index' } },
+  ]);
+});
+
+/** A consumer for the listener: commitSync and committed only. */
+class ListenerConsumer {
+  /** @param {{ commitError?: unknown, committedError?: unknown }} [options] */
+  constructor({ commitError = null, committedError = null } = {}) {
+    this.commitError = commitError;
+    this.committedError = committedError;
+    /** @type {string[]} */
+    this.calls = [];
+  }
+
+  async commitSync() {
+    this.calls.push('commitSync');
+    if (this.commitError !== null) throw this.commitError;
+  }
+
+  /** @param {{ partitions: Iterable<TopicPartition> }} options */
+  async committed({ partitions }) {
+    this.calls.push('committed');
+    if (this.committedError !== null) throw this.committedError;
+    const out = new TopicPartitionMap();
+    let first = true;
+    for (const tp of partitions) {
+      // The first partition has a committed offset, the others none.
+      out.set(tp, first ? new OffsetAndMetadata(42n) : null);
+      first = false;
+    }
+    return out;
+  }
+}
+
+const P1 = new TopicPartition({ topic: 't', partition: 1 });
+const P0 = new TopicPartition({ topic: 't', partition: 0 });
+
+/**
+ * The listener's events, without the time each callback started.
+ *
+ * @param {any[]} events
+ */
+function untimed(events) {
+  return events.map((event) => {
+    if (!event.rebalance) return event;
+    assert.ok(BigInt(event.rebalance.observed_at_unix_nanos) > 0n);
+    const { observed_at_unix_nanos: _, ...rebalance } = event.rebalance;
+    return { rebalance };
+  });
+}
+
+test('the listener reports each callback, sorted, and commits then reads back on a revoke', async () => {
+  /** @type {any[]} */
+  const events = [];
+  const consumer = new ListenerConsumer();
+  const listener = new ChaosRebalanceListener((/** @type {any} */ e) => events.push(e), consumer, true, errorToProto);
+  listener.onPartitionsAssigned({ partitions: [P1, P0] });
+  await listener.onPartitionsRevoked({ partitions: [P0, P1] });
+  listener.onPartitionsLost({ partitions: [P1] });
+  assert.deepEqual(consumer.calls, ['commitSync', 'committed']);
+  assert.deepEqual(untimed(events), [
+    {
+      rebalance: {
+        kind: 0,
+        partitions: [
+          { topic: 't', partition: 0 },
+          { topic: 't', partition: 1 },
+        ],
+      },
+    },
+    {
+      rebalance: {
+        kind: 1,
+        partitions: [
+          { topic: 't', partition: 0 },
+          { topic: 't', partition: 1 },
+        ],
+      },
+    },
+    { committed: { topic: 't', partition: 0, offset: '42' } },
+    { rebalance: { kind: 2, partitions: [{ topic: 't', partition: 1 }] } },
+  ]);
+});
+
+test('the listener reports a failed revoke commit and reads nothing back', async () => {
+  /** @type {any[]} */
+  const events = [];
+  const consumer = new ListenerConsumer({ commitError: new KafkaError('commit failed') });
+  const listener = new ChaosRebalanceListener((/** @type {any} */ e) => events.push(e), consumer, true, errorToProto);
+  await listener.onPartitionsRevoked({ partitions: [P0] });
+  assert.deepEqual(consumer.calls, ['commitSync']);
+  assert.deepEqual(untimed(events).slice(1), [{ consumer_error: { op: 2, error: { code: -1, message: 'commit failed' } } }]);
+});
+
+test('the listener reports a failed read-back, and reads nothing back while closing or without checks', async () => {
+  /** @type {any[]} */
+  const events = [];
+  const failing = new ChaosRebalanceListener(
+    (/** @type {any} */ e) => events.push(e),
+    new ListenerConsumer({ committedError: new KafkaError('fetch failed') }),
+    true,
+    errorToProto,
+  );
+  await failing.onPartitionsRevoked({ partitions: [P0] });
+  assert.deepEqual(untimed(events).slice(1), [{ consumer_error: { op: 3, error: { code: -1, message: 'fetch failed' } } }]);
+
+  for (const [checkCommits, closing] of [
+    [true, true],
+    [false, false],
+  ]) {
+    const consumer = new ListenerConsumer();
+    const listener = new ChaosRebalanceListener(() => {}, consumer, checkCommits, errorToProto);
+    listener.closing = closing;
+    await listener.onPartitionsRevoked({ partitions: [P0] });
+    assert.deepEqual(consumer.calls, ['commitSync']);
+  }
 });
 
 test('the service needs the error translation', () => {
@@ -319,6 +472,49 @@ test('a producer that cannot be built fails its workload', async () => {
   const handlers = new ChaosWorkloadService({ errorToProto }).handlers();
   const call = new FakeCall({ workload_id: 'bad', config: { acks: 'not-a-number' }, topic: 't' });
   handlers.RunProducer(call);
+  await ended(call, 30_000);
+  const events = call.events();
+  assert.equal(events.length, 1);
+  assert.ok(events[0].failed, JSON.stringify(events));
+});
+
+test('a consumer workload against no broker polls until stopped, then commits, closes and finishes', async () => {
+  const handlers = new ChaosWorkloadService({ errorToProto }).handlers();
+  const call = new FakeCall({
+    workload_id: 'c1',
+    config: {
+      'bootstrap.servers': '127.0.0.1:1',
+      'group.id': 'chaos-g',
+      'group.protocol': 'consumer',
+      'default.api.timeout.ms': '500',
+      'request.timeout.ms': '500',
+    },
+    topics: ['chaos-t'],
+    poll_timeout_ms: 50,
+    commit_check_interval_ms: 0,
+    msg_size: 8,
+  });
+  handlers.RunConsumer(call);
+  assert.equal(call.metadataSent, true);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(await unary(handlers.MarkWorkload, { workload_id: 'c1', marker: '3' }), { found: true });
+  assert.deepEqual(await unary(handlers.StopWorkload, { workload_id: 'c1' }), {});
+  await ended(call, 60_000);
+  const kinds = call.events().map((event) => Object.keys(event)[0]);
+  assert.ok(kinds.includes('marker'), kinds.join(','));
+  assert.deepEqual(kinds.slice(-3), ['consumer_closing', 'consumer_closed', 'finished'], kinds.join(','));
+  // Nothing was assigned, so nothing was consumed.
+  assert.equal(kinds.includes('consumed'), false);
+});
+
+test('a consumer that cannot be built fails its workload', async () => {
+  const handlers = new ChaosWorkloadService({ errorToProto }).handlers();
+  const call = new FakeCall({
+    workload_id: 'badc',
+    config: { 'bootstrap.servers': '127.0.0.1:1', 'group.protocol': 'classic' },
+    topics: ['t'],
+  });
+  handlers.RunConsumer(call);
   await ended(call, 30_000);
   const events = call.events();
   assert.equal(events.length, 1);
