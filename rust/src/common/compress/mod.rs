@@ -151,27 +151,46 @@ pub struct XerialSnappyReader<R: Read> {
     inner: R,
     decompressed: Cursor<Vec<u8>>,
     header_read: bool,
+    raw: bool,
 }
 
 #[cfg(feature = "snappy")]
 impl<R: Read> XerialSnappyReader<R> {
     fn new(inner: R) -> Self {
-        Self { inner, decompressed: Cursor::new(Vec::new()), header_read: false }
+        Self { inner, decompressed: Cursor::new(Vec::new()), header_read: false, raw: false }
     }
 
+    /// Like snappy-java's `SnappyInputStream.readHeader`: input without the
+    /// xerial magic, or shorter than its header, is one raw snappy block
+    /// (`readFully`). librdkafka writes snappy batches this way.
     fn ensure_header(&mut self) -> io::Result<()> {
-        if !self.header_read {
-            let mut header = [0u8; 16];
-            self.inner.read_exact(&mut header)?;
-            if header[..8] != XERIAL_HEADER[..8] {
-                return Err(io::Error::other("Invalid xerial snappy header"));
-            }
-            self.header_read = true;
+        if self.header_read {
+            return Ok(());
         }
+        let mut header = Vec::with_capacity(XERIAL_HEADER.len());
+        (&mut self.inner).take(XERIAL_HEADER.len() as u64).read_to_end(&mut header)?;
+        if header.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "[EMPTY_INPUT] Cannot decompress empty stream",
+            ));
+        }
+        if header.len() < XERIAL_HEADER.len() || header[..8] != XERIAL_HEADER[..8] {
+            self.inner.read_to_end(&mut header)?;
+            let decompressed = snap::raw::Decoder::new()
+                .decompress_vec(&header)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.decompressed = Cursor::new(decompressed);
+            self.raw = true;
+        }
+        self.header_read = true;
         Ok(())
     }
 
     fn read_next_block(&mut self) -> io::Result<bool> {
+        if self.raw {
+            return Ok(false);
+        }
         let mut len_buf = [0u8; 4];
         match self.inner.read_exact(&mut len_buf) {
             Ok(()) => {},
@@ -431,6 +450,52 @@ mod tests {
         let data = b"Hello, Kafka! This is a test of snappy compression.";
         let result = round_trip(&Compression::snappy().build(), data);
         assert_eq!(result, data);
+    }
+
+    #[cfg(feature = "snappy")]
+    fn snappy_read(stream: &[u8]) -> Vec<u8> {
+        let mut decompressed = Vec::new();
+        Compression::snappy()
+            .build()
+            .wrap_for_input(stream, TEST_MESSAGE_VERSION)
+            .unwrap()
+            .read_to_end(&mut decompressed)
+            .unwrap();
+        decompressed
+    }
+
+    /// librdkafka writes a snappy batch as one raw block without the xerial
+    /// framing; snappy-java reads it as such (`SnappyInputStream.readFully`).
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_raw_block_without_xerial_header() {
+        let data = b"Hello, Kafka! A batch written by librdkafka, repeated: Hello, Kafka!".repeat(20);
+        let raw = snap::raw::Encoder::new().compress_vec(&data).unwrap();
+        assert!(raw.len() > XERIAL_HEADER.len());
+        assert_eq!(data, snappy_read(&raw));
+    }
+
+    /// A raw block shorter than the xerial header is still one raw block.
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_raw_block_shorter_than_xerial_header() {
+        let data = b"Hi";
+        let raw = snap::raw::Encoder::new().compress_vec(data).unwrap();
+        assert!(raw.len() < XERIAL_HEADER.len());
+        assert_eq!(data.to_vec(), snappy_read(&raw));
+    }
+
+    /// snappy-java refuses an empty stream (`SnappyInputStream.readHeader`).
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_empty_input_is_refused() {
+        let mut reader = Compression::snappy()
+            .build()
+            .wrap_for_input(&[][..], TEST_MESSAGE_VERSION)
+            .unwrap();
+        let err = reader.read_to_end(&mut Vec::new()).expect_err("an empty stream is refused");
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert_eq!("[EMPTY_INPUT] Cannot decompress empty stream", err.to_string());
     }
 
     /// A xerial stream holding one block whose length field is `chunk_size`,
