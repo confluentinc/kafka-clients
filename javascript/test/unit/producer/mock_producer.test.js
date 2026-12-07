@@ -2786,3 +2786,329 @@ for (const method of /** @type {const} */ (['commitTransaction', 'abortTransacti
     await cleanup(producer);
   });
 }
+
+// Java's MockProducer runs verifyNotClosed, verifyNotFenced,
+// verifyTransactionsInitialized and verifyTransactionInFlight, each where the
+// call has it, before it throws its injected error.
+
+/**
+ * Arms the five transaction error setters with errors of their own.
+ *
+ * @param {MockProducer<unknown, unknown>} producer
+ */
+function armTransactionErrors(producer) {
+  producer.setInitTransactionException(new KafkaError('injected init'));
+  producer.setBeginTransactionException(new KafkaError('injected begin'));
+  producer.setSendOffsetsToTransactionException(new KafkaError('injected sendOffsets'));
+  producer.setCommitTransactionException(new KafkaError('injected commit'));
+  producer.setAbortTransactionException(new KafkaError('injected abort'));
+}
+
+/**
+ * The five transaction calls, each with Java's arguments.
+ *
+ * @param {MockProducer<unknown, unknown>} producer
+ * @returns {Array<[string, () => Promise<void>]>}
+ */
+const transactionCalls = (producer) => [
+  ['initTransactions', () => producer.initTransactions()],
+  ['beginTransaction', () => producer.beginTransaction()],
+  [
+    'sendOffsetsToTransaction',
+    () => producer.sendOffsetsToTransaction({ offsets: commitOf([[0, 1]]), groupMetadata: groupMetadataOf(groupId) }),
+  ],
+  ['commitTransaction', () => producer.commitTransaction()],
+  ['abortTransaction', () => producer.abortTransaction()],
+];
+
+test("the state checks come before every injected transaction error, in Java's order", async () => {
+  // Closed before fenced: a fenced mock closed.
+  const closed = buildMockProducer(true);
+  await closed.initTransactions();
+  closed.fenceProducer();
+  armTransactionErrors(closed);
+  await closed.close();
+  for (const [method, call] of transactionCalls(closed)) {
+    await assert.rejects(call(), { constructor: IllegalStateError, message: CLOSED }, method);
+  }
+
+  // Fenced before initialized and in flight, initTransactions' "already
+  // initialized" included.
+  const fenced = buildMockProducer(true);
+  await fenced.initTransactions();
+  fenced.fenceProducer();
+  armTransactionErrors(fenced);
+  for (const [method, call] of transactionCalls(fenced)) {
+    await assert.rejects(call(), { constructor: ProducerFencedError, message: FENCED }, method);
+  }
+  await cleanup(fenced);
+
+  // Initialized before in flight; initTransactions has no such check.
+  const uninitialized = buildMockProducer(true);
+  armTransactionErrors(uninitialized);
+  for (const [method, call] of transactionCalls(uninitialized).slice(1)) {
+    await assert.rejects(call(), { constructor: IllegalStateError, message: NOT_INITIALIZED }, method);
+  }
+  await cleanup(uninitialized);
+
+  // In flight: sendOffsetsToTransaction, commitTransaction and abortTransaction.
+  const noTransaction = buildMockProducer(true);
+  await noTransaction.initTransactions();
+  armTransactionErrors(noTransaction);
+  for (const [method, call] of transactionCalls(noTransaction).slice(2)) {
+    await assert.rejects(call(), { constructor: IllegalStateError, message: NO_TRANSACTION }, method);
+  }
+  await cleanup(noTransaction);
+});
+
+test('an injected beginTransaction error comes before the "Transaction already started" check', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const injected = new KafkaError('injected begin');
+  producer.setBeginTransactionException(injected);
+  await assert.rejects(producer.beginTransaction(), (e) => e === injected);
+  assert.equal(producer.transactionInFlight(), true);
+  await cleanup(producer);
+});
+
+test('an injected initTransactions error comes after the "already been initialized" check, and a failed init leaves the mock uninitialized', async () => {
+  const producer = buildMockProducer(true);
+  const injected = new KafkaError('injected init');
+  producer.setInitTransactionException(injected);
+  await assert.rejects(producer.initTransactions(), (e) => e === injected);
+  assert.equal(producer.transactionInitialized(), false);
+  await assert.rejects(producer.beginTransaction(), { constructor: IllegalStateError, message: NOT_INITIALIZED });
+  producer.setInitTransactionException(null);
+  await producer.initTransactions();
+  assert.equal(producer.transactionInitialized(), true);
+  producer.setInitTransactionException(injected);
+  await assert.rejects(producer.initTransactions(), {
+    constructor: IllegalStateError,
+    message: 'MockProducer has already been initialized for transactions.',
+  });
+  await cleanup(producer);
+});
+
+// Java throws sendOffsetsToTransactionException before its early return for
+// empty offsets.
+test('an injected sendOffsetsToTransaction error is thrown for empty offsets too', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const injected = new KafkaError('injected sendOffsets');
+  producer.setSendOffsetsToTransactionException(injected);
+  await assert.rejects(
+    producer.sendOffsetsToTransaction({ offsets: EMPTY(), groupMetadata: groupMetadataOf(groupId) }),
+    (e) => e === injected,
+  );
+  assert.equal(producer.sentOffsets(), false);
+  await cleanup(producer);
+});
+
+// Java throws commitTransactionException and abortTransactionException
+// before its flush() and before it changes anything.
+test('an injected commit or abort error changes nothing: the transaction, its records and offsets stay, and the sends are not completed', async () => {
+  for (const method of /** @type {const} */ (['commitTransaction', 'abortTransaction'])) {
+    const producer = buildMockProducer(false);
+    await producer.initTransactions();
+    await producer.beginTransaction();
+    const future = await producer.send(record1);
+    const offsets = commitOf([[0, 42]]);
+    await producer.sendOffsetsToTransaction({ offsets, groupMetadata: groupMetadataOf(groupId) });
+    const injected = new KafkaError(`injected ${method}`);
+    if (method === 'commitTransaction') producer.setCommitTransactionException(injected);
+    else producer.setAbortTransactionException(injected);
+    await assert.rejects(producer[method](), (e) => e === injected, method);
+    assert.equal(producer.transactionInFlight(), true, method);
+    assert.equal(producer.transactionCommitted(), false, method);
+    assert.equal(producer.transactionAborted(), false, method);
+    assert.equal(producer.commitCount(), 0n, method);
+    assert.deepEqual(producer.uncommittedRecords(), [record1], method);
+    assert.deepEqual(plain(producer.uncommittedOffsets()), { [groupId]: plainOffsets(offsets) }, method);
+    assert.deepEqual(producer.history(), [], method);
+    assert.deepEqual(producer.consumerGroupOffsetsHistory(), [], method);
+    assert.equal(future.isDone(), false, method);
+    await cleanup(producer);
+  }
+});
+
+// Java's commitTransaction() and abortTransaction() call flush() after their
+// own injected error, and flush() throws flushException before it completes
+// anything.
+test('setFlushException makes commitTransaction() and abortTransaction() reject with that same error, after the injected-error checks, the transaction left open', async () => {
+  for (const method of /** @type {const} */ (['commitTransaction', 'abortTransaction'])) {
+    const producer = buildMockProducer(false);
+    await producer.initTransactions();
+    await producer.beginTransaction();
+    const future = await producer.send(record1);
+    const flushError = new KafkaError('injected flush');
+    const injected = new KafkaError(`injected ${method}`);
+    producer.setFlushException(flushError);
+    const setInjected = (/** @type {Error | null} */ e) =>
+      method === 'commitTransaction' ? producer.setCommitTransactionException(e) : producer.setAbortTransactionException(e);
+    setInjected(injected);
+    await assert.rejects(producer[method](), (e) => e === injected, method);
+    setInjected(null);
+    await assert.rejects(producer[method](), (e) => e === flushError, method);
+    assert.equal(producer.transactionInFlight(), true, method);
+    assert.equal(producer.transactionCommitted(), false, method);
+    assert.equal(producer.transactionAborted(), false, method);
+    assert.deepEqual(producer.uncommittedRecords(), [record1], method);
+    assert.deepEqual(producer.history(), [], method);
+    assert.equal(future.isDone(), false, method);
+    producer.setFlushException(null);
+    await producer[method]();
+    assert.equal(producer.transactionInFlight(), false, method);
+    await cleanup(producer);
+  }
+});
+
+// Java's send() adds a record to sent when no transaction is in flight, and
+// abortTransaction() clears only uncommittedSends.
+test('a send outside a transaction goes straight to history(), and a later abort does not drop it', async () => {
+  const producer = buildMockProducer(true);
+  const record3 = new ProducerRecord({ topic, key: 'key3', value: 'value3' });
+  await producer.send(record1);
+  await producer.initTransactions();
+  await producer.send(record2);
+  assert.deepEqual(producer.history(), [record1, record2]);
+  assert.deepEqual(producer.uncommittedRecords(), []);
+  await producer.beginTransaction();
+  await producer.send(record3);
+  await producer.abortTransaction();
+  assert.deepEqual(producer.history(), [record1, record2]);
+  assert.deepEqual(producer.uncommittedRecords(), []);
+  await cleanup(producer);
+});
+
+// Java's send() adds the record to uncommittedSends whatever its completion,
+// and commitTransaction() moves them all to sent.
+test('a record failed with errorNext() inside a transaction is still committed to history()', async () => {
+  const producer = buildMockProducer(false);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const failed = await producer.send(record1);
+  const delivered = await producer.send(record2);
+  const boom = new KafkaError('boom');
+  assert.equal(producer.errorNext(boom), true);
+  assert.equal(failed.isCompletedExceptionally(), true);
+  await producer.commitTransaction();
+  assert.equal(delivered.isDone(), true);
+  assert.equal(delivered.isCompletedExceptionally(), false);
+  assert.deepEqual(producer.history(), [record1, record2]);
+  assert.equal(producer.commitCount(), 1n);
+  await cleanup(producer);
+});
+
+// Java's clear() empties sent, uncommittedSends, the completions and both
+// offset maps and resets sentOffsets, leaving transactionInFlight as it was.
+test('clear() inside a transaction empties its records and offsets and resets sentOffsets(), the transaction left open; the commit then adds nothing', async () => {
+  for (const autoComplete of [true, false]) {
+    const producer = buildMockProducer(autoComplete);
+    await producer.initTransactions();
+    await producer.beginTransaction();
+    /** @type {string[]} */
+    const ran = [];
+    await producer.send({ record: record1, callback: () => void ran.push('callback') });
+    await producer.sendOffsetsToTransaction({ offsets: commitOf([[0, 42]]), groupMetadata: groupMetadataOf(groupId) });
+    assert.equal(producer.sentOffsets(), true);
+    producer.clear();
+    assert.equal(producer.transactionInFlight(), true, `autoComplete ${autoComplete}`);
+    assert.deepEqual(producer.uncommittedRecords(), []);
+    assert.equal(producer.uncommittedOffsets().size, 0);
+    assert.equal(producer.sentOffsets(), false);
+    /** @type {NodeJS.Timeout | undefined} */
+    let timer;
+    const settled = await Promise.race([
+      producer.commitTransaction().then(
+        () => 'resolved',
+        (/** @type {Error} */ e) => `${e.name}: ${e.message}`,
+      ),
+      new Promise((resolve) => (timer = setTimeout(() => resolve('pending after 5000 ms'), 5000))),
+    ]).finally(() => clearTimeout(timer));
+    assert.equal(settled, 'resolved', `autoComplete ${autoComplete}`);
+    assert.equal(producer.transactionCommitted(), true);
+    assert.deepEqual(producer.history(), []);
+    assert.deepEqual(producer.consumerGroupOffsetsHistory(), []);
+    // With autoComplete the callback ran inside send(); otherwise the cleared
+    // send's completion is gone and its callback never runs.
+    assert.deepEqual(ran, autoComplete ? ['callback'] : [], `autoComplete ${autoComplete}`);
+    await cleanup(producer);
+  }
+});
+
+test('fenceProducer() twice throws ProducerFencedError at once; close() works on a fenced mock, and the transaction calls then report it closed', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  producer.fenceProducer();
+  assert.throws(() => producer.fenceProducer(), { constructor: ProducerFencedError, message: FENCED });
+  await producer.close();
+  assert.equal(producer.closed(), true);
+  for (const [method, call] of transactionCalls(producer)) {
+    await assert.rejects(call(), { constructor: IllegalStateError, message: CLOSED }, method);
+  }
+  assert.throws(() => producer.fenceProducer(), { constructor: IllegalStateError, message: CLOSED });
+});
+
+// The documented exception in commitTransaction()'s TSDoc: awaited from one of
+// the mock's own callbacks it never settles "unless it fails first, as with
+// setCommitTransactionException".
+test("an awaited commitTransaction() in the mock's own send callback rejects at once when setCommitTransactionException is armed, and flush() then resolves", async () => {
+  const producer = buildMockProducer(false);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const injected = new KafkaError('injected commit');
+  producer.setCommitTransactionException(injected);
+  /** @type {(value: unknown) => void} */
+  let report = () => {};
+  /** @type {Promise<unknown>} */
+  const inCallback = new Promise((resolve) => (report = resolve));
+  await producer.send({
+    record: record1,
+    callback: async () => {
+      try {
+        await producer.commitTransaction();
+        report('resolved');
+      } catch (e) {
+        report(e);
+      }
+    },
+  });
+  assert.equal(producer.completeNext(), true);
+  /** @type {NodeJS.Timeout | undefined} */
+  let timer;
+  const bounded = (/** @type {Promise<unknown>} */ promise, /** @type {string} */ what) =>
+    Promise.race([promise, new Promise((resolve) => (timer = setTimeout(() => resolve(`${what} pending after 5000 ms`), 5000)))]).finally(
+      () => clearTimeout(timer),
+    );
+  assert.equal(await bounded(inCallback, 'the commit'), injected);
+  assert.equal(
+    await bounded(
+      producer.flush().then(() => 'resolved'),
+      'flush()',
+    ),
+    'resolved',
+  );
+  assert.equal(producer.transactionInFlight(), true);
+  producer.setCommitTransactionException(null);
+  await cleanup(producer);
+});
+
+test('an offset above 2^53 crosses the mock and comes back exactly', async () => {
+  const producer = buildMockProducer(true);
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  const tp = new TopicPartition({ topic, partition: 0 });
+  const offset = 2n ** 62n;
+  await producer.sendOffsetsToTransaction({
+    offsets: new TopicPartitionMap([[tp, new OffsetAndMetadata({ offset, leaderEpoch: null, metadata: '' })]]),
+    groupMetadata: groupMetadataOf(groupId),
+  });
+  assert.equal(/** @type {TopicPartitionMap<OffsetAndMetadata>} */ (producer.uncommittedOffsets().get(groupId)).get(tp)?.offset, offset);
+  await producer.commitTransaction();
+  const history = producer.consumerGroupOffsetsHistory();
+  assert.equal(history.length, 1);
+  assert.equal(/** @type {TopicPartitionMap<OffsetAndMetadata>} */ (history[0].get(groupId)).get(tp)?.offset, offset);
+  await cleanup(producer);
+});
