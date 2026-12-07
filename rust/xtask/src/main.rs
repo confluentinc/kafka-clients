@@ -1197,7 +1197,7 @@ only once (except --workload).
   --unclean              SIGKILL instead of SIGTERM for broker roll
   --workload role:backend  repeatable; role=producer|consumer,
                            backend=rust|python|python-async|c|dotnet|dotnet-async|
-                           javascript (producer only)
+                           javascript
                            (default: producer:rust,consumer:rust)
   --consumers N          shorthand for 1 rust producer + N rust consumers
                          (librdkafka's --consumers; not usable with --workload)

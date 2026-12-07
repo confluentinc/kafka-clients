@@ -16,8 +16,8 @@
 
 // Proto <-> JavaScript translation helpers for grpc_server.js, the JavaScript
 // twin of python/grpc_translate.py: the producer's and the errors shared by
-// every service (the JavaScript binding has no consumer yet). The admin
-// client's are in grpc_admin_translate.js, which builds on these.
+// every service. The consumer's are in grpc_consumer_translate.js and the
+// admin client's in grpc_admin_translate.js, which build on these.
 //
 // Messages are the plain objects @grpc/proto-loader hands out with the options
 // grpc_server.js loads the protos with (keepCase, longs: String,
@@ -33,6 +33,7 @@ const { UNKNOWN_SERVER_ERROR, errorFfiId } = require('../dist/internal/errors');
 const { ExecutionError } = require('../dist');
 const { KafkaError } = require('../dist/common');
 const { ApiError, GroupAuthorizationError, InvalidTopicError, TopicAuthorizationError } = require('../dist/common/errors');
+const { NoOffsetForPartitionError, OffsetOutOfRangeError } = require('../dist/consumer');
 const { ProducerRecord } = require('../dist/producer');
 
 // The FFI error codes (kafka_common_Error_e in confluent_kafka_bindings.h,
@@ -87,7 +88,9 @@ function kafkaErrorToProto(err) {
  * The fields a proto KafkaError carries beside its code and message
  * (python/grpc_translate.py's `_fill_error_payload`), each only when the error
  * has it: the class-specific payload, read through the error's own getters
- * (the consumer's payloads have no class here: the binding has no consumer);
+ * (the consumer's partitions of NoOffsetForPartitionError and offsets of its
+ * OffsetOutOfRangeError included, sorted, so the encoding is the same on
+ * every run);
  * `bare_kafka_error`, true for a bare KafkaError (Java's KafkaException),
  * which shares -1 with UnknownServerError, an ApiError; and the cause, one
  * level deep (Java's getCause()), when it is a client error.
@@ -104,6 +107,20 @@ function errorDetails(code, err) {
   const invalidTopics = err instanceof InvalidTopicError ? sortedStrings(err.invalidTopics()) : [];
   if (invalidTopics.length > 0) out.invalid_topics = invalidTopics;
   if (err instanceof GroupAuthorizationError && err.groupId() !== null) out.group_id = err.groupId();
+  if (err instanceof NoOffsetForPartitionError) {
+    const partitions = sortedPartitions([...err.partitions()]);
+    if (partitions.length > 0) out.partitions = partitions.map((p) => ({ topic: p.topic, partition: p.partition }));
+  }
+  if (err instanceof OffsetOutOfRangeError) {
+    const offsets = err.offsetOutOfRangePartitions();
+    const partitions = sortedPartitions([...offsets.keys()]);
+    if (partitions.length > 0) {
+      out.offset_out_of_range_partitions = partitions.map((p) => ({
+        partition: { topic: p.topic, partition: p.partition },
+        offset: /** @type {bigint} */ (offsets.get(p)).toString(),
+      }));
+    }
+  }
   if (isBareKafkaError(code, err)) out.bare_kafka_error = true;
   const causeCode = errorFfiId(err.cause);
   if (causeCode !== undefined) {
@@ -138,6 +155,16 @@ function isBareKafkaError(code, err) {
  */
 function sortedStrings(set) {
   return set === null || set === undefined ? [] : [...set].sort();
+}
+
+/**
+ * Topic partitions in (topic, partition) order.
+ *
+ * @param {Array<{topic: string, partition: number}>} partitions the partitions
+ * @returns {Array<{topic: string, partition: number}>} the same, sorted
+ */
+function sortedPartitions(partitions) {
+  return partitions.sort((a, b) => (a.topic === b.topic ? a.partition - b.partition : a.topic < b.topic ? -1 : 1));
 }
 
 /**
@@ -283,8 +310,11 @@ class CallbackLog {
    * @param {Array<{topic: string, partition: number}>} partitions
    * @param {Record<string, string>} offsets `{"<topic>-<partition>": offset}`, each a decimal int64
    * @param {unknown} error the error the callback saw, or null / undefined when it saw none
+   * @param {{method?: string, step?: string, resultPartitions?: Array<{topic: string, partition: number}>}} [action]
+   *   a `listener_action` entry's own fields: the listener method, the step's
+   *   name and the partitions an ASSIGNMENT step read
    */
-  append(clientId, kind, partitions, offsets, error) {
+  append(clientId, kind, partitions, offsets, error, action = {}) {
     let entries = this.#entries.get(clientId);
     if (entries === undefined) {
       entries = [];
@@ -292,6 +322,9 @@ class CallbackLog {
     }
     /** @type {Record<string, unknown>} */
     const entry = { kind, partitions, offsets, error: '' };
+    if (action.method !== undefined) entry.method = action.method;
+    if (action.step !== undefined) entry.step = action.step;
+    if (action.resultPartitions !== undefined && action.resultPartitions.length > 0) entry.result_partitions = action.resultPartitions;
     if (error !== null && error !== undefined) {
       const detail = kafkaErrorToProto(error);
       entry.error = error instanceof Error ? error.message : String(error);

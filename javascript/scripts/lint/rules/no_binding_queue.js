@@ -92,6 +92,10 @@ const ALLOWED = [
     key: 'src/internal/java_number.ts:INT64_MAX',
     reason: 'the largest Java long: a range check of one argument, not a cap of records',
   },
+  {
+    key: 'src/consumer/mock_consumer.ts:SET_MAX_POLL_RECORDS_FORMS',
+    reason: "the forms of Java's MockConsumer#setMaxPollRecords, whose cap the core's mock keeps: not a cap of records in the binding",
+  },
   { key: 'MetricName.#tags', reason: "one metric name's tags, Java's Map<String, String> field, not a store of records" },
   { key: 'Headers.#headers', reason: "one record's headers, Java's List<Header> field of RecordHeaders, not a store of records" },
   {
@@ -120,6 +124,10 @@ const ALLOWED = [
   {
     key: 'src/internal/throwable.ts:fieldsOf',
     reason: "each error's payload fields, between its root's constructor and its own class's (Q39), not a store of records",
+  },
+  {
+    key: 'src/internal/errors.ts:carriedCauses',
+    reason: "the LocalCallbackError message of an error the core built around a callback's value, keyed weakly by the error",
   },
   { key: 'src/internal/errors.ts:classes', reason: 'the generated error classes, loaded once: a table of classes, not records' },
   { key: 'src/internal/errors.ts:byId', reason: 'the error classes by FFI id, built once from the generated registry' },

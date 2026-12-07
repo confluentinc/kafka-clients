@@ -137,6 +137,10 @@ int cbq_attach(napi_env env, CallbackQueue* q, napi_value handle) {
     return 0;
 }
 
+void cbq_noop_notify(void* opaque) {
+    (void)opaque;
+}
+
 void cbq_notify(void* opaque) {
     CallbackQueue* q = (CallbackQueue*)opaque;
     pthread_mutex_lock(&q->notify_mtx);

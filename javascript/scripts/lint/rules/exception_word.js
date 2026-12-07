@@ -53,6 +53,17 @@ function isPropertyName(ts, node) {
 }
 
 /**
+ * Whether identifier `node` names a parameter of a method signature or
+ * declaration whose name is one of `methods`.
+ */
+function isSetterParameter(ts, node, methods) {
+  const parent = node.parent;
+  if (parent === undefined || !ts.isParameter(parent) || parent.name !== node) return false;
+  const fn = parent.parent;
+  return fn !== undefined && ts.isMethodDeclaration(fn) && fn.name !== undefined && methods.includes(fn.name.getText());
+}
+
+/**
  * Whether `node` names the method `exception()` declared by the class
  * `FilterResult`, Java's DeleteAclsResult.FilterResult#exception().
  */
@@ -151,15 +162,32 @@ const JAVA_NAMES = new Map([
     },
   ],
   [
+    'setPollException',
+    {
+      reason: "Java's MockConsumer#setPollException(KafkaException), as Python's set_poll_exception",
+    },
+  ],
+  [
+    'setOffsetsException',
+    {
+      reason: "Java's MockConsumer#setOffsetsException(KafkaException), as Python's set_offsets_exception",
+    },
+  ],
+  [
     'exception',
     {
       reason:
         "the parameter of Java's Callback#onCompletion, a named parameter of the send callback's one object, and of " +
-        "Java's CreateTopicsResult.TopicMetadataAndConfig constructor, a key of its options object " +
+        "MockConsumer#setPollException and #setOffsetsException and Java's CreateTopicsResult.TopicMetadataAndConfig " +
+        'constructor, an option key ' +
         '(javascript/CLAUDE.md "Java shape, JS idiom": parameters are named as Java names them, as the Python client\'s are), ' +
-        "as a property name, and that constructor's bare value, as the name of its parameter; and Java's getter " +
-        'DeleteAclsResult.FilterResult#exception(), as the name of that method',
-      where: (ts, node) => isPropertyName(ts, node) || isTopicMetadataAndConfigParameter(ts, node) || isFilterResultGetter(ts, node),
+        "as a property name, as the parameter of those two setters' signatures, and as that constructor's bare value, " +
+        "the name of its parameter; and Java's getter DeleteAclsResult.FilterResult#exception(), as the name of that method",
+      where: (ts, node) =>
+        isPropertyName(ts, node) ||
+        isSetterParameter(ts, node, ['setPollException', 'setOffsetsException']) ||
+        isTopicMetadataAndConfigParameter(ts, node) ||
+        isFilterResultGetter(ts, node),
     },
   ],
 ]);

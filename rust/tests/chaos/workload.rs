@@ -70,10 +70,9 @@ pub enum Backend {
     /// the .NET gRPC server with `CONSUMER_FLAVOR=async` — the async
     /// client-flavor variant.
     DotnetAsync,
-    /// The JavaScript (Node.js) producer, run inside the JavaScript gRPC
-    /// server (`javascript/verifiable_clients/chaos_workload.js`). Producer
-    /// only: the binding has no consumer yet (`multilanguage-tests` feature
-    /// required).
+    /// The JavaScript (Node.js) producer or consumer, run inside the
+    /// JavaScript gRPC server (`javascript/verifiable_clients/chaos_workload.js`)
+    /// (`multilanguage-tests` feature required).
     Js,
 }
 
