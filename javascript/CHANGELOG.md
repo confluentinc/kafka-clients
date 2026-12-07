@@ -150,8 +150,7 @@ newer.
   included, and a refused record or an error given to the mock is released
   as soon as the core is done with it. `partitionsFor(null)` rejects with the
   C API's `TypeError`, where Java's mock answers `[]`. Its `Cluster`
-  constructor, transactions, `setMockMetrics` and the telemetry calls are
-  left out.
+  constructor and the telemetry calls are left out.
 - Java's `Producer` interface, a TypeScript interface that `KafkaProducer`
   implements. `KafkaFuture` is an abstract class, as Java's is: constructing
   it throws `TypeError`, and a subclass may be built. `DisconnectError` and
@@ -329,6 +328,62 @@ newer.
   Their constructors, `get`, `has`, `add` and `delete` take the value on its
   own or by name (`has({ key })`), as `MetricNameMap`'s do, and their types
   declare both.
+
+- Transactions, with Java's five calls on `KafkaProducer` and `Producer`:
+  `initTransactions()`, `beginTransaction()`,
+  `sendOffsetsToTransaction({ offsets, groupMetadata })`,
+  `commitTransaction()` and `abortTransaction()`, each returning a Promise,
+  `beginTransaction()` included *(deviation, as in Python: Java's returns at
+  once)*, and none taking a timeout, as in Java: `max.block.ms` bounds each
+  call's work with the broker. Once a commit or abort has succeeded, it
+  waits with no time limit for the callbacks of the records it covers, so a
+  callback Promise that never settles keeps it pending *(deviation: Java's
+  times out after `max.block.ms`. Why: the core waits for every earlier send
+  callback's report with no time limit. Goes when: the core bounds that wait
+  by `max.block.ms`)*.
+  A send is part of the transaction once its `send()` Promise has resolved.
+  `commitTransaction()` waits for its delivery, so there's no need to await
+  `future.get()` first. A send whose Promise hasn't resolved yet may be left
+  out. `offsets` is a `TopicPartitionMap` of `OffsetAndMetadata`, and
+  `groupMetadata` a `ConsumerGroupMetadata`, any consumer's, a
+  `MockConsumer`'s too, as in Java. A send outside a transaction rejects
+  with Java's `IllegalStateError`, and, as in Java, its record is appended
+  anyway and is committed with the first later transaction that writes to
+  its partition; until then a commit that doesn't write there waits for it
+  and rejects with `TimeoutError` after `max.block.ms`, an abort fails the
+  record, and `close()` waits until it expires. A transaction call made while
+  another is pending rejects with `ConcurrentModificationError`
+  "Transactional methods of KafkaProducer are not safe for concurrent
+  access.", the core's answer, where Java's second `initTransactions()`,
+  `commitTransaction()` or `abortTransaction()` shares the pending result;
+  a call made while a commit or abort waits for its callbacks is not
+  refused.
+  Inside one of a `KafkaProducer`'s send callbacks, before or after its
+  first `await`, each of the five rejects at once with a `KafkaError` naming
+  the call ("KafkaProducer.commitTransaction() invocation inside a callback
+  is not permitted because it may lead to deadlock."), nothing sent, where
+  four of Java's would wait on its I/O thread until `max.block.ms`: a commit or
+  abort awaited there would end the transaction and never settle.
+  `examples/transactional_producer.js` and `examples/exactly_once.js` show
+  them, and the gRPC server serves the five RPCs, so the Rust harness runs
+  every transaction case on the JavaScript arm.
+- `MockProducer`'s transactions, Java's mock's over the core's: the five
+  calls, `fenceProducer()`, `transactionInitialized()`,
+  `transactionInFlight()`, `transactionCommitted()`, `transactionAborted()`,
+  `sentOffsets()`, `commitCount()` (a `bigint`), `uncommittedRecords()` (the
+  app's own records), `consumerGroupOffsetsHistory()` and
+  `uncommittedOffsets()`, and Java's five error fields as setters
+  (`setInitTransactionException` to `setAbortTransactionException`), each
+  error thrown again as the same object. `commitTransaction()` and
+  `abortTransaction()` flush first, as Java's do, and a callback that throws
+  or rejects rejects them, the transaction committed or aborted all the same,
+  where Java's mock stops at the throw; awaited from one of the mock's own
+  callbacks, a commit or abort that doesn't fail first never settles, where
+  Java's mock commits; a `null` group metadata rejects with
+  `IllegalArgumentError`, where Java's mock throws `NullPointerException`;
+  a transaction call made while another is pending rejects with
+  `ConcurrentModificationError`, as the producer's does, where Java's mock
+  answers each call from its state.
 
 ### Consumer
 

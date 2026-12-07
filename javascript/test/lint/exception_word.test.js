@@ -31,6 +31,11 @@ const KEPT =
   '  setFlushException(flushException: unknown): void { void flushException; }\n' +
   '  setPartitionsForException(partitionsForException: unknown): void { void partitionsForException; }\n' +
   '  setCloseException(closeException: unknown): void { void closeException; }\n' +
+  '  setInitTransactionException(initTransactionException: unknown): void { void initTransactionException; }\n' +
+  '  setBeginTransactionException(beginTransactionException: unknown): void { void beginTransactionException; }\n' +
+  '  setSendOffsetsToTransactionException(sendOffsetsToTransactionException: unknown): void { void sendOffsetsToTransactionException; }\n' +
+  '  setCommitTransactionException(commitTransactionException: unknown): void { void commitTransactionException; }\n' +
+  '  setAbortTransactionException(abortTransactionException: unknown): void { void abortTransactionException; }\n' +
   '}\n' +
   'export class N {\n' +
   '  setPollException(options: { exception: unknown }): void;\n' +
@@ -48,11 +53,11 @@ test('identifiers without the word pass; comments and strings may name Java clas
   });
   const r = lint(root, [RULE]);
   assert.equal(r.status, 0, r.text);
-  // src: msg, t, msg, F, isCompletedExceptionally, DeserializationExceptionOrigin, C, options, exception, M and its 4 setters, their
-  // parameters and their 4 uses (Java's MockProducer error fields), N and its 5 signatures of setPollException and
+  // src: msg, t, msg, F, isCompletedExceptionally, DeserializationExceptionOrigin, C, options, exception, M and its 9 setters, their
+  // parameters and their 9 uses (Java's MockProducer error fields), N and its 5 signatures of setPollException and
   // setOffsetsException, their 5 parameters, its option key exception and the 2 uses (Java's MockConsumer setters);
   // native (every word token): const, char, s, int, f, void, return, and the two Node-API calls.
-  assert.ok(r.out.includes('✅ check-exception-word: 45 item(s) checked'), r.text);
+  assert.ok(r.out.includes('✅ check-exception-word: 60 item(s) checked'), r.text);
 });
 
 test('an identifier with the word, in any case, is a finding: TypeScript and C', () => {
@@ -142,6 +147,16 @@ test('an exemption no identifier uses is a finding', () => {
     "setPartitionsForException: exempt as the setter of Java's public field MockProducer#partitionsForException (plan §5 item 2: a Java public mutable field is a setter only), but no src/ identifier is named so: delete the exemption",
     "closeException: exempt as Java's public field MockProducer#closeException, the parameter of its setter (plan §5 item 2; Python's set_close_exception), but no src/ identifier is named so: delete the exemption",
     "setCloseException: exempt as the setter of Java's public field MockProducer#closeException (plan §5 item 2: a Java public mutable field is a setter only), but no src/ identifier is named so: delete the exemption",
+    "initTransactionException: exempt as Java's public field MockProducer#initTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_init_transaction_exception), but no src/ identifier is named so: delete the exemption",
+    "setInitTransactionException: exempt as the setter of Java's public field MockProducer#initTransactionException (a Java public mutable field is a setter only), but no src/ identifier is named so: delete the exemption",
+    "beginTransactionException: exempt as Java's public field MockProducer#beginTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_begin_transaction_exception), but no src/ identifier is named so: delete the exemption",
+    "setBeginTransactionException: exempt as the setter of Java's public field MockProducer#beginTransactionException (a Java public mutable field is a setter only), but no src/ identifier is named so: delete the exemption",
+    "sendOffsetsToTransactionException: exempt as Java's public field MockProducer#sendOffsetsToTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_send_offsets_to_transaction_exception), but no src/ identifier is named so: delete the exemption",
+    "setSendOffsetsToTransactionException: exempt as the setter of Java's public field MockProducer#sendOffsetsToTransactionException (a Java public mutable field is a setter only), but no src/ identifier is named so: delete the exemption",
+    "commitTransactionException: exempt as Java's public field MockProducer#commitTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_commit_transaction_exception), but no src/ identifier is named so: delete the exemption",
+    "setCommitTransactionException: exempt as the setter of Java's public field MockProducer#commitTransactionException (a Java public mutable field is a setter only), but no src/ identifier is named so: delete the exemption",
+    "abortTransactionException: exempt as Java's public field MockProducer#abortTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_abort_transaction_exception), but no src/ identifier is named so: delete the exemption",
+    "setAbortTransactionException: exempt as the setter of Java's public field MockProducer#abortTransactionException (a Java public mutable field is a setter only), but no src/ identifier is named so: delete the exemption",
     "DeserializationExceptionOrigin: exempt as Java's nested enum RecordDeserializationException.DeserializationExceptionOrigin: only a class name's Exception suffix becomes Error (javascript/CLAUDE.md, JavaScript Binding Conventions, Names), as the Python client keeps the name, but no src/ identifier is named so: delete the exemption",
     "setPollException: exempt as Java's MockConsumer#setPollException(KafkaException), as Python's set_poll_exception, but no src/ identifier is named so: delete the exemption",
     "setOffsetsException: exempt as Java's MockConsumer#setOffsetsException(KafkaException), as Python's set_offsets_exception, but no src/ identifier is named so: delete the exemption",
@@ -180,7 +195,7 @@ test('sources without identifiers fail: 0 items checked', () => {
       'src/a.ts': '// nothing\n',
       'native/a.c': '/* nothing */\n',
       // The unused exemption is waived, so only the count is left.
-      'eslint-baseline.txt': `unused-exemption isCompletedExceptionally\nunused-exemption exception\nunused-exemption sendException\nunused-exemption setSendException\nunused-exemption flushException\nunused-exemption setFlushException\nunused-exemption partitionsForException\nunused-exemption setPartitionsForException\nunused-exemption closeException\nunused-exemption setCloseException\nunused-exemption DeserializationExceptionOrigin\nunused-exemption setPollException\nunused-exemption setOffsetsException\n`,
+      'eslint-baseline.txt': `unused-exemption isCompletedExceptionally\nunused-exemption exception\nunused-exemption sendException\nunused-exemption setSendException\nunused-exemption flushException\nunused-exemption setFlushException\nunused-exemption partitionsForException\nunused-exemption setPartitionsForException\nunused-exemption closeException\nunused-exemption setCloseException\nunused-exemption initTransactionException\nunused-exemption setInitTransactionException\nunused-exemption beginTransactionException\nunused-exemption setBeginTransactionException\nunused-exemption sendOffsetsToTransactionException\nunused-exemption setSendOffsetsToTransactionException\nunused-exemption commitTransactionException\nunused-exemption setCommitTransactionException\nunused-exemption abortTransactionException\nunused-exemption setAbortTransactionException\nunused-exemption DeserializationExceptionOrigin\nunused-exemption setPollException\nunused-exemption setOffsetsException\n`,
     }),
     [RULE],
   );
