@@ -251,6 +251,7 @@ impl AbstractFetch {
             fetch_target.id()
         );
         self.nodes_with_pending_fetch_requests.remove(&fetch_target.id());
+        self.fetch_buffer.clear_in_flight_partitions(fetch_target.id());
 
         // Wake the buffer whenever a node stops having a request in flight, whatever the outcome was: data, an
         // empty response, a fetch session error, or a failure. This ensures the caller is not left waiting on a
@@ -338,6 +339,8 @@ impl AbstractFetch {
         debug!("Sending fetch request to broker {}", fetch_target.id());
         debug!("Adding pending request for node {}", fetch_target.id());
         self.nodes_with_pending_fetch_requests.insert(fetch_target.id());
+        self.fetch_buffer
+            .set_in_flight_partitions(fetch_target.id(), request_data.session_partitions.keys().cloned().collect());
         // DIAGNOSTIC: stamp the send time so handle_fetch_success can log RTT.
         if log::log_enabled!(target: "fetch_diag", log::Level::Info) {
             self.fetch_sent_at.insert(fetch_target.id(), std::time::Instant::now());
@@ -1238,6 +1241,27 @@ mod tests {
         assert_eq!(500, req.max_wait());
         assert_eq!(1, req.min_bytes());
         assert!(af.pending_fetch_node_ids().contains(&1));
+    }
+
+    #[test]
+    fn test_pending_fetch_request_publishes_its_partitions() {
+        let mut af = make_abstract_fetch();
+        let fetch_target = Node::new(1, "host".to_string(), 9092);
+        let tp = TopicPartition::new("topic", 0);
+        let handler = af.session_handler_or_create(1);
+        let mut builder = handler.new_builder();
+        builder.add(
+            tp.clone(),
+            PartitionData::new(crate::common::Uuid::ZERO_UUID, 0, -1, 1024, None),
+        );
+        let request_data = handler.build_request(builder);
+        assert!(af.fetch_buffer.in_flight_partitions().is_empty());
+
+        let _ = af.create_fetch_request(&fetch_target, &request_data);
+        assert_eq!(HashSet::from([tp]), af.fetch_buffer.in_flight_partitions());
+
+        af.remove_pending_fetch_request(&fetch_target, 0);
+        assert!(af.fetch_buffer.in_flight_partitions().is_empty());
     }
 
     #[test]
