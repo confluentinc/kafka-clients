@@ -25,17 +25,11 @@ import { JavaForms } from './args';
 import { ConsumerRebalanceListenerDefaults } from './consumer_rebalance_listener_defaults';
 import { debug } from './debug';
 import { durationToMillis, isDurationOrNull } from './duration';
+import { offsetAndMetadataOf, offsetEntries, offsetFields, offsetMapOf, type NativeOffsetEntry } from './offset_entries';
 import { CARRIED_NULL, carriedCause } from './errors';
 import { liveMetrics } from './live_metrics';
 import { partitionInfoOf } from './metadata';
-import {
-  long,
-  stringSet,
-  topicPartition as topicPartitionKind,
-  topicPartitionList,
-  topicPartitionLongMap,
-  topicPartitionOffsetMap,
-} from './payload';
+import { long, stringSet, topicPartition as topicPartitionKind, topicPartitionList, topicPartitionLongMap } from './payload';
 import { deserializeBatch, type Deserialized, type PartitionRecords, recordsOf } from './deserialize_batch';
 import { create } from './throwable';
 import { KafkaError } from '../common/kafka_error';
@@ -59,9 +53,6 @@ import type { Deserializer } from '../common/serialization/deserializer';
 
 /** The native consumer handle (`internal/native.ts`). */
 export type ConsumerHandle = ReturnType<typeof native.consumerCreate>;
-
-/** A committed offset as the addon reads it: topic, partition, then offset, leader epoch and metadata, or null for none. */
-type NativeOffsetEntry = [string, number, bigint | null, number?, string?];
 
 /** A partition's fields, as the addon reads them (`internal/native.ts`). */
 type NativePartitionInfo = Parameters<typeof partitionInfoOf>[0];
@@ -239,32 +230,6 @@ function commitRun(callback: OffsetCommitCallback, mock: boolean, emptyCommitted
 }
 
 /**
- * The offsets a commit callback gets, as a `TopicPartitionMap`.
- *
- * @param entries - the addon's entries
- * @returns the map
- */
-function offsetMapOf(entries: NativeOffsetEntry[]): TopicPartitionMap<OffsetAndMetadata> {
-  const map = new TopicPartitionMap<OffsetAndMetadata>();
-  for (const [topic, partition, offset, leaderEpoch = -1, metadata = ''] of entries) {
-    if (offset !== null) map.set(new TopicPartition({ topic, partition }), offsetAndMetadataOf(offset, leaderEpoch, metadata));
-  }
-  return map;
-}
-
-/**
- * An `OffsetAndMetadata` of the addon's fields.
- *
- * @param offset - the offset
- * @param leaderEpoch - the leader epoch, -1 for none
- * @param metadata - the metadata
- * @returns the offset and its metadata
- */
-function offsetAndMetadataOf(offset: bigint, leaderEpoch: number, metadata: string): OffsetAndMetadata {
-  return new OffsetAndMetadata({ offset, leaderEpoch: leaderEpoch < 0 ? null : leaderEpoch, metadata });
-}
-
-/**
  * Java's `toString()` of a value a callback threw or rejected with: its
  * `String()`, or `''` when that throws.
  *
@@ -395,17 +360,6 @@ export function partitionPairs(value: unknown, blankNull: boolean): Array<[strin
 function partitionPair(value: unknown, name: string): [string | null, number] | null {
   const tp = topicPartitionKind.take(value, name) as TopicPartition | null;
   return tp === null ? null : [tp.topic, tp.partition];
-}
-
-/**
- * An `OffsetAndMetadata` as the addon takes it: `[offset, leaderEpoch (-1 for
- * none), metadata]`.
- *
- * @param om - the offset and its metadata
- * @returns the fields
- */
-function offsetFields(om: OffsetAndMetadata): [bigint, number, string] {
-  return [om.offset, om.leaderEpoch ?? -1, om.metadata];
 }
 
 /**
@@ -602,22 +556,6 @@ async function rewind(handle: ConsumerHandle, positions: ReadonlyArray<readonly 
       process.emitWarning(`Could not seek ${String(tp)} back to offset ${offset}: ${String(error)}`);
     }
   }
-}
-
-/** The offsets of a commit as the addon takes them: `[[topic, partition], [offset, leaderEpoch, metadata]]` entries. */
-type OffsetEntries = Array<[[string | null, number] | null, [bigint, number, string] | null]>;
-
-/**
- * The offsets of a commit as the addon takes them, or null for a null map. A
- * null map, key or value goes to the FFI as NULL, which refuses it.
- *
- * @param value - the offsets given
- * @returns the entries
- */
-function offsetEntries(value: unknown): OffsetEntries | null {
-  const offsets = topicPartitionOffsetMap.take(value, 'offsets') as TopicPartitionMap<OffsetAndMetadata | null> | null;
-  if (offsets === null) return null;
-  return [...offsets.entries()].map(([tp, om]) => [tp === null ? null : [tp.topic, tp.partition], om === null ? null : offsetFields(om)]);
 }
 
 /**
