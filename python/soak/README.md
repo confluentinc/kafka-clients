@@ -61,6 +61,12 @@ records perform sensibly is appended to a copy of your config —
 `producer.compression.type=lz4`. Without those the consumer fetches a handful of
 records per poll and the producer sends a batch per record.
 
+Every soak, `HI=true` or not, starts the client with that copy. run.sh keeps it
+beside your config as `.<TESTID>-<SOAK_VARIANT>.config`, readable by you only,
+and deletes it when it exits. Keep your config in a directory you can write to,
+and out of `/tmp`: every restart of the client reads the copy, and a box empties
+`/tmp` of files nobody has read for some days.
+
 **There is no rolling switch.** Rolling is a property of the *cluster* — an
 external CronJob restarts its brokers — and the client does nothing differently
 for it. A rolling soak is this same command with `bootstrap.servers` pointed at

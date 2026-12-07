@@ -271,8 +271,11 @@ if [[ "$GIT_SHA" == "unknown" ]]; then
 WARNEOF
 fi
 
-RUSTC_VERSION="$(rustc --version 2>/dev/null || echo unknown)"
-CARGO_VERSION="$(cargo --version 2>/dev/null || echo unknown)"
+# Asked in rust/, where cargo ran, so that rustup picks the toolchain that built
+# the library: the one rust/rust-toolchain.toml pins. Asked anywhere else, they
+# name rustup's default toolchain, which need not be that one.
+RUSTC_VERSION="$(cd "$ROOT/rust" && rustc --version 2>/dev/null || echo unknown)"
+CARGO_VERSION="$(cd "$ROOT/rust" && cargo --version 2>/dev/null || echo unknown)"
 DOTNET_VERSION="$("$DOTNET" --version 2>/dev/null || echo unknown)"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BUILD_HOST="$(hostname)"

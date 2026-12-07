@@ -63,6 +63,12 @@ SOAK_RATE=200 SOAK_VARIANT=848-rolling TESTID=soak3 ./run.sh ccloud.config
 
 `./run.sh --help` documents every environment variable.
 
+run.sh starts the client with a copy of `ccloud.config` (plus the `HI=true`
+tuning), kept beside it as `.<TESTID>-<SOAK_VARIANT>.config`, readable by you
+only, and deleted when run.sh exits. Keep `ccloud.config` in a directory you can
+write to, and out of `/tmp`: every restart of the client reads the copy, and a
+box empties `/tmp` of files nobody has read for some days.
+
 ---
 
 ## The variants

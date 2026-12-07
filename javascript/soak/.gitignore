@@ -1,0 +1,20 @@
+# Soak-run artifacts. These are produced ON the soak box and are never committed.
+
+# Written by build.sh; read by the client at startup (run.sh points at it).
+build-manifest.json
+
+# build.sh --ref's clone, when it is run from this directory (--workdir's default).
+soak-build/
+
+# The operator's filled-in client config (ccloud.config.example is the template).
+# It carries an API key and secret. The committed *.example templates are kept.
+ccloud.config
+*.config
+!*.config.example
+
+# Supervisor + client output: the live logs, their rotated parts
+# (<name>.log.<UTC timestamp>, then .bz2), the metrics and the give-up markers.
+*.log
+*.log.*
+*.jsonl
+*.FAILED

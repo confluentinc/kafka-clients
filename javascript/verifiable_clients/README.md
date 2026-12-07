@@ -150,11 +150,26 @@ flags, configuration file and JSONL metrics schema (prefix
         --variant 848-normal --payload-size 50
 
 Its producer and its consumer run side by side on the same topic. The
-configuration file routes a `producer.` or `consumer.` key to that client,
-prefix stripped, and an unprefixed key that only one client takes to that
-client alone, as the Python soak routes them; the consumer's
-`group.protocol` is `consumer` unless the file names one (the Python soak
-takes it from its configuration file alone). As the Python soak's, the
+configuration file routes a `producer.`, `consumer.` or `admin.` key to that
+client, prefix stripped, and an unprefixed key that only the producer or the
+consumer takes to that client alone, as the Python soak routes them (the
+admin client takes every unprefixed key); the consumer's `group.protocol` is
+`consumer` unless the file names one (the Python soak takes it from its
+configuration file alone).
+
+Before the run, once the producer and the consumer are built (so a key they
+reject leaves no topic behind), it creates its topic through the admin
+client unless the topic exists, as the Python soak does, with
+`--partitions` (2 by default) and `--replication-factor` (-1 by default, the
+broker's). A topic that exists is good, and a restart never deletes it. An
+authentication or authorization failure exits 2, since a restart cannot fix
+it; any other failure (an unreachable broker, a timeout) exits 3, which the
+supervisor retries:
+
+    soakclient: fatal startup error: authentication/authorization failed creating topic 'my-soak-topic': ...
+    soakclient: transient startup error: could not create or verify topic 'my-soak-topic': ... If the cluster is reachable this may clear on retry.
+
+As the Python soak's, the
 consumer judges loss: each record's offset against its partition's high-water
 mark counts duplicates (reported) and missed records (a failure), and each
 record's `SoakRecord` payload gives its end-to-end latency
@@ -169,15 +184,61 @@ run), and `close()` succeeds. A partition's delivered offsets that go
 backwards are counted (`producer.offset_regression`) but do not fail it, since
 a retry without idempotence may reorder batches. Its exit codes are the
 Python soak's (0 PASS, 1 a missed record or a delivery-report failure, 2 a
-configuration the client rejects, 4 a consumer that gave up or a shutdown that
-wedged past `--shutdown-timeout`), so `python/soak/run.sh`'s restart policy
-applies to it.
+configuration a client rejects or an authentication or authorization failure,
+3 a topic that could not be created or verified, 4 a consumer that gave up or
+a shutdown that wedged past `--shutdown-timeout`), so the Python soak's
+supervisor and its restart policy apply to it: on the box, `../soak/run.sh`
+(`python/soak/run.sh`, ported; see [`../soak/README.md`](../soak/README.md))
+keeps it running.
 
-Not ported from the Python soak: topic creation (the soak was written before
-the binding had an admin client, and creating its topic through `Admin` is not
-ported yet), the OpenTelemetry pipeline (the
-package has no OpenTelemetry dependency; the JSONL file is written always),
-and the EC2, bootstrap, build and supervisor scripts.
+At startup it logs the build manifest `../soak/build.sh` writes
+(`SOAK_BUILD_MANIFEST`, else `../soak/build-manifest.json`), as the Python
+soak does, so a run is traceable to a commit, and warns when there is none or
+it names no commit:
+
+    build manifest: {"addon":"...","build_label":"js-soak1","git_sha":"...",...}
+    no build manifest at <path> (<reason>); this build is not traceable to a commit
+
+The JSONL file is written always. As the Python soak's, the counters and
+gauges are also exported over OTLP when `OTEL_METRICS_EXPORTER` asks for it
+(`otlp`, `console`, `none`, or a comma-separated list):
+
+    OTEL_METRICS_EXPORTER=otlp OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 \
+    OTEL_SERVICE_NAME=njc-rust-soak-tests \
+        node soak/soakclient.js -i soak1 -t my-soak-topic -f ccloud.config
+
+The instrument names, attributes (`host`, `testid`, `variant`), scope
+(`confluent.kafka.soak.rust`) and resource are the Python soak's, so the
+series reach Prometheus as `kafka_client_soak_rust_javascript_*` and its
+dashboards and alerts read them; `producer.latency` and `consumer.e2e_latency`
+are exported in seconds, as there, and kept in milliseconds in the file. The
+protocol is gRPC unless `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or
+`OTEL_EXPORTER_OTLP_PROTOCOL` names `http/protobuf` or `http/json`; the
+exporter reads the rest of `OTEL_EXPORTER_OTLP_*` itself, and
+`OTEL_METRIC_EXPORT_INTERVAL` (60000 ms by default), `OTEL_SERVICE_NAME` and
+`OTEL_RESOURCE_ATTRIBUTES` apply. `service.name` defaults to
+`kafka-client-soak-rust`, and each process is a new `service.instance.id`, so
+a restart starts new series. The OpenTelemetry packages are the client's
+development dependencies, loaded only when an export is asked for. The log
+states the outcome, the first line at `VERIFIABLE_CLIENT_LOG_LEVEL=INFO`:
+
+    telemetry: OTLP pipeline installed (exporters=otlp, interval=60000ms, endpoint=..., scope=confluent.kafka.soak.rust)
+    telemetry: OTEL_METRICS_EXPORTER is unset or 'none'; metrics go to the JSONL file only
+    telemetry: DISABLED — could not build the otlp exporter pipeline: <reason>. Metrics go to the JSONL file only.
+
+A failed export is logged as a `telemetry:` warning. The final export at
+shutdown waits at most 5 s; a request to a collector that does not answer
+still holds the exit until the exporter's own timeout
+(`OTEL_EXPORTER_OTLP_TIMEOUT`, 10 s by default), and the run keeps its exit
+code if `--shutdown-timeout` expires meanwhile.
+
+Not ported from the Python soak: `--recreate-topic` (which deletes the topic
+first), the SASL configuration check before the topic is created (python's
+`check_admin_credentials`: SASL keys under a `security.protocol` that is not
+SASL, or a `sasl.jaas.config` without a username and password; a wrong
+credential still exits 2, from the topic creation), and the EC2 provisioning
+script (`create-ec2.sh`, which is language-agnostic). The box's scripts,
+`run.sh`, `build.sh` and `bootstrap.sh`, are in [`../soak/`](../soak/README.md).
 
 ## Tests
 
@@ -188,5 +249,13 @@ producer logic runs over a stand-in for Java's `MockProducer`
 (`test/_mock_producer.js`), whose pending completions the tests reach into,
 which the client's `MockProducer` does not expose; the consumer logic runs
 over a stand-in for Java's `MockConsumer` (`test/_mock_consumer.js`), whose
-`schedulePollTask` the client's `MockConsumer` does not have; and the scripts
-run end to end against an unreachable broker.
+`schedulePollTask` the client's `MockConsumer` does not have; the soak's
+topic creation runs over the client's `MockAdminClient`, and over a stand-in
+for the failures that one does not give (an authorization failure); and the
+scripts run end to end against an unreachable broker, the soak exporting to
+OTLP collectors the tests run (HTTP/JSON, gRPC, and one that never answers)
+with its topic created on a `MockAdminClient` (`test/_preload_mock_admin.js`,
+preloaded with `node --require`). The box's scripts run over stand-ins:
+`../soak/run.sh` over a stand-in node, and once over the soak client itself
+(`test/soak_run_sh.test.js`), and `../soak/bootstrap.sh` over stand-ins for
+every command that would change the machine (`test/soak_bootstrap_sh.test.js`).
