@@ -475,7 +475,6 @@ mod tests {
         assert_eq!(data, snappy_read(&raw));
     }
 
-    /// A raw block shorter than the xerial header is still one raw block.
     #[cfg(feature = "snappy")]
     #[test]
     fn test_snappy_raw_block_shorter_than_xerial_header() {
