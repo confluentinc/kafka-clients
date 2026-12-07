@@ -4797,6 +4797,41 @@ test('sendOffsetsToTransaction() refuses a null group metadata, and one of gener
   }
 });
 
+/**
+ * Each string field of the group metadata with a value the addon refuses,
+ * and the refusal's message: a NUL, then a value that is not a string.
+ *
+ * @returns {Array<[string, unknown, string]>} the field, its value, the message
+ */
+function groupFieldRefusals() {
+  /** @type {Array<[string, unknown, string]>} */
+  const out = [];
+  for (const field of ['groupId', 'memberId', 'groupInstanceId']) {
+    out.push([field, 'a\0b', `${field} must be a string without null bytes`]);
+    for (const value of [5, Buffer.from('x'), new Uint8Array([0x78]), undefined]) out.push([field, value, `${field} must be a string`]);
+  }
+  out.push(['groupId', null, 'groupId must be a string'], ['memberId', null, 'memberId must be a string']);
+  return out;
+}
+// The addon copies the group metadata's strings before the call reaches the
+// core, so a producer with no transaction refuses them the same.
+test("sendOffsetsToTransaction() refuses a group metadata string that is not a string, or holds a NUL, with each field's TypeError", async () => {
+  const producer = txnProducer({ 'max.block.ms': 10000 });
+  try {
+    for (const [field, value, message] of groupFieldRefusals()) {
+      const groupMetadata = createConsumerGroupMetadata('g', -1, '', null);
+      Object.defineProperty(groupMetadata, field, { value: () => value });
+      await assert.rejects(
+        producer.sendOffsetsToTransaction({ offsets: new TopicPartitionMap(), groupMetadata }),
+        { constructor: TypeError, message },
+        `${field} ${String(value)}`,
+      );
+    }
+  } finally {
+    await producer.close({ timeout: 0 });
+  }
+});
+
 // KafkaProducerTest.testProducerSendOffsetsToTransactionBootstrapResolutionExceptionPropagated:
 // sendOffsetsToTransaction waits for its topics' metadata (KIP-1319), so it
 // can fail on the bootstrap, and every later call too.

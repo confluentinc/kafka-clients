@@ -33,6 +33,7 @@ const { CommitFailedError, KafkaConsumer, MockConsumer, OffsetAndMetadata } = re
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
 const { createTopic, waitForBroker } = require('./_fetch_records');
 const { testBroker } = require('./_security');
+const { createConsumerGroupMetadata } = require('../_internal');
 
 /** @typedef {import('@confluentinc/kafka-javascript/producer').RecordMetadata} RecordMetadata */
 /** @typedef {import('@confluentinc/kafka-javascript/producer').ProducerConfigs} ProducerConfigs */
@@ -562,6 +563,37 @@ function txnMetric(producer, name) {
       await producer.close();
       await consumer.close();
     }
+  },
+  120_000,
+);
+
+(SKIP_PLAINTEXT_ONLY ? test.skip : test)(
+  'a lone surrogate in the group id commits the offsets for the group Java names, with `?` in its place',
+  async () => {
+    const [topic, tp] = await newTopic('lone-surrogate-group');
+    const prefix = `${topic}-group`;
+    const producer = transactional();
+    try {
+      await producer.initTransactions();
+      await producer.beginTransaction();
+      // An unjoined consumer's metadata, as Java's new ConsumerGroupMetadata(groupId) builds it.
+      const groupMetadata = createConsumerGroupMetadata(`${prefix}\uD800`, -1, '', null);
+      await producer.sendOffsetsToTransaction({ offsets: new TopicPartitionMap().set(tp, new OffsetAndMetadata(7)), groupMetadata });
+      await producer.commitTransaction();
+    } finally {
+      await producer.close();
+    }
+    /** @param {string} group */
+    const committed = async (group) => {
+      const consumer = new KafkaConsumer({ configs: { ...clientConfigs(), 'group.protocol': 'consumer', 'group.id': group } });
+      try {
+        return (await consumer.committed([tp])).get(tp);
+      } finally {
+        await consumer.close();
+      }
+    };
+    assert.equal((await committed(`${prefix}?`))?.offset, 7n);
+    assert.equal(await committed(`${prefix}�`), null);
   },
   120_000,
 );

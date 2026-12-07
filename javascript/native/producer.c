@@ -1192,8 +1192,9 @@ static void group_metadata_free(GroupMetadataImpl* g) {
 }
 
 // The group metadata of [groupId, generationId, memberId, groupInstanceId |
-// null], copied; NULL with a JS exception pending (a NUL in a string is
-// js_string_dup's TypeError).
+// null], each string the Uint8Array of its encodeLikeJava bytes, copied; NULL
+// with a JS exception pending (a value that is no Uint8Array, or bytes holding
+// a NUL, is js_bytes_cstring's TypeError).
 static GroupMetadataImpl* group_metadata_from_js(napi_env env, napi_value fields) {
     napi_value v[4];
     for (uint32_t i = 0; i < 4; i++) {
@@ -1210,11 +1211,11 @@ static GroupMetadataImpl* group_metadata_from_js(napi_env env, napi_value fields
     atomic_fetch_add(&stat_group_metadata_made, 1);
     g->owners = 1;
     napi_valuetype type;
-    if ((g->group_id = js_string_dup(env, v[0], "groupId must be a string")) == NULL
+    if ((g->group_id = js_bytes_cstring(env, v[0], "groupId must be a string")) == NULL
         || napi_get_value_int32(env, v[1], &g->generation_id) != napi_ok
-        || (g->member_id = js_string_dup(env, v[2], "memberId must be a string")) == NULL
+        || (g->member_id = js_bytes_cstring(env, v[2], "memberId must be a string")) == NULL
         || napi_typeof(env, v[3], &type) != napi_ok
-        || (type != napi_null && (g->group_instance_id = js_string_dup(env, v[3], "groupInstanceId must be a string")) == NULL)) {
+        || (type != napi_null && (g->group_instance_id = js_bytes_cstring(env, v[3], "groupInstanceId must be a string")) == NULL)) {
         bool pending = false;
         if (napi_is_exception_pending(env, &pending) != napi_ok || !pending)
             napi_throw_type_error(env, NULL, "the group metadata must be [groupId, generationId, memberId, groupInstanceId]");
@@ -1307,8 +1308,9 @@ napi_value js_producer_transaction(napi_env env, napi_callback_info info) {
 // `offsets` is an array of [[topic, partition], [offset, leaderEpoch (-1 for
 // none), metadata] | null] entries, or null, as commitSync's (offset_map_from_js:
 // the FFI copies the map during the call, so it is freed right after);
-// `group` is [groupId, generationId, memberId, groupInstanceId | null], or
-// null, passed as NULL, which the FFI refuses. The group metadata is
+// `group` is [groupId, generationId, memberId, groupInstanceId | null], each
+// string its encodeLikeJava bytes, or null, passed as NULL, which the FFI
+// refuses. The group metadata is
 // registered as a C implementation (kafka_consumer_ConsumerGroupMetadata_new_err)
 // over a copy of its fields: the registration's handle is destroyed after the
 // call, the core keeping its own reference, and the copy in the completion.
