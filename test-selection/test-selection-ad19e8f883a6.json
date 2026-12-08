@@ -1,0 +1,77 @@
+{
+  "base": "origin/master",
+  "c": {
+    "integration": [],
+    "unit": []
+  },
+  "changed_files": [
+    "M rust/Cargo.lock"
+  ],
+  "created": 1796038905,
+  "dotnet": {
+    "examples": [],
+    "grpc": [],
+    "performance": [],
+    "soak": [],
+    "solution": []
+  },
+  "head": "ad19e8f883a62cba1290b327552ff0f3a4088569",
+  "merge_base": "6e845b808b9ec39ec8e62c3345eb67e0e10c8656",
+  "python": {
+    "grpc": [],
+    "integration": [],
+    "performance": [],
+    "soak": [],
+    "unit": [],
+    "verifiable_clients": []
+  },
+  "reasons": {
+    "c.integration": "The gRPC C arm compiles the Rust integration harness, which uses testcontainers and the bumped serde_with.",
+    "c.unit": "The C tests load the Rust FFI library, whose env_logger/jiff build can change with the lockfile, including the test-profile build that also builds dev-dependencies.",
+    "dotnet.examples": "The admin examples test runs in the Rust integration harness, which uses testcontainers and the bumped serde_with, against the .NET binding over the FFI.",
+    "dotnet.grpc": "The gRPC .NET arm compiles the Rust integration harness, which uses testcontainers and the bumped serde_with.",
+    "dotnet.performance": "The .NET performance tests run on the Rust FFI library, whose build can change with the lockfile.",
+    "dotnet.soak": "The .NET soak client runs on the Rust FFI library, whose build can change with the lockfile.",
+    "dotnet.solution": "The .NET tests P/Invoke the Rust FFI library, whose dependency build can change with the lockfile.",
+    "python.grpc": "The gRPC Python arm compiles the Rust integration harness, which uses testcontainers and the bumped serde_with.",
+    "python.integration": "The Python binding loads the Rust FFI library, whose dependency build can change with the lockfile.",
+    "python.performance": "The performance tests run on the Python binding over the Rust FFI library, whose build can change with the lockfile.",
+    "python.soak": "The soak client runs on the Python binding over the Rust FFI library, whose build can change with the lockfile.",
+    "python.unit": "The Python binding loads the Rust FFI library, whose dependency build can change with the lockfile.",
+    "python.verifiable_clients": "The verifiable clients run on the Python binding over the Rust FFI library, whose build can change with the lockfile.",
+    "rust.admin": "Cargo.lock bumps serde_with (via the testcontainers dev-dependency) and changes jiff/chrono dependencies compiled into every Rust test target.",
+    "rust.chaos": "Cargo.lock changes the dependency graph this test target compiles against.",
+    "rust.consumer": "Cargo.lock changes the dependency graph this test target compiles against.",
+    "rust.consumer-perf": "consumer-perf depends on confluent-kafka and env_logger, whose jiff dependency changed in Cargo.lock.",
+    "rust.doc": "Doctests build against the confluent-kafka dev-dependency graph changed by Cargo.lock.",
+    "rust.ffi-macros": "A Cargo.lock change is a workspace build-file change that reaches every package.",
+    "rust.generator": "A Cargo.lock change is a workspace build-file change that reaches every package.",
+    "rust.integration": "The integration harness uses testcontainers, which pulls in the bumped serde_with.",
+    "rust.integrity": "Cargo.lock changes the dependency graph this test target compiles against.",
+    "rust.lib": "Unit tests build with dev-dependencies including testcontainers/serde_with and env_logger/jiff changed in Cargo.lock.",
+    "rust.multilanguage-test-server": "A Cargo.lock change is a workspace build-file change that reaches every package.",
+    "rust.performance": "Cargo.lock changes the dependency graph this test target compiles against.",
+    "rust.producer": "Cargo.lock changes the dependency graph this test target compiles against.",
+    "rust.verifiable-clients": "verifiable-clients depends on confluent-kafka and env_logger, whose jiff dependency changed in Cargo.lock.",
+    "rust.xtask": "A Cargo.lock change is a workspace build-file change that reaches every package."
+  },
+  "rust": {
+    "admin": [],
+    "chaos": [],
+    "consumer": [],
+    "consumer-perf": [],
+    "doc": [],
+    "ffi-macros": [],
+    "generator": [],
+    "integration": [],
+    "integrity": [],
+    "lib": [],
+    "multilanguage-test-server": [],
+    "performance": [],
+    "producer": [],
+    "verifiable-clients": [],
+    "xtask": []
+  },
+  "tree": "17dbc5f2d3ed68105bf3a61839270ab5a8d13847",
+  "version": 2
+}
