@@ -4,17 +4,17 @@ RUST_PROJECT_ROOT ?= $(REPO_ROOT)/rust
 # $(RUST_PROJECT_ROOT)/target/$(RUST_PROFILE). The tests use the debug
 # all-features build; the root's `build` passes release-cdylib, the library as
 # it ships (rust/Makefile `build-cdylib`: the platform verifier, no Mozilla
-# bundle), and producer-perf-test always links it.
+# bundle), and the performance tests always link it, from a build directory
+# of their own (PERF_BUILD_DIR).
 RUST_PROFILE ?= debug
 # The rust/Makefile target that builds that library: the shipped build
 # (release-cdylib), the release all-features build (release) or the debug
 # all-features build.
 RUST_BUILD_TARGET = $(if $(filter release-cdylib,$(RUST_PROFILE)),build-cdylib,$(if $(filter release,$(RUST_PROFILE)),build-all-features,devel-build-all-features))
 BUILD_DIR = build
-# The job count of every `cmake --build`. Bounded: the unit tests and
-# producer_perf_test each link the static debug library, about 0.9 GB of linker
-# memory apiece, so an unbounded `--parallel` runs out of memory on an 8 GB
-# machine.
+# The job count of every `cmake --build`. Bounded: the unit tests each link the
+# static debug library, about 0.9 GB of linker memory apiece, so an unbounded
+# `--parallel` runs out of memory on an 8 GB machine.
 BUILD_JOBS ?= 4
 # The tag of the gRPC image; rust/tests/common/backend_pool.rs reads the same
 # variable. Override it per worktree so concurrent sessions do not share images.
@@ -94,7 +94,8 @@ SCHEMAREGISTRY_PREFIX_PATH = $(SCHEMAREGISTRY_PREFIX);$(SCHEMAREGISTRY_VCPKG_INS
 # Every target builds what it needs first: the Rust library of $(RUST_PROFILE)
 # (rust-lib) and, for the host build, the Unity submodule the unit tests use.
 .PHONY: rust-lib build devel-build test test-unit test-integration test-integration-ssl \
-	test-integration-sasl-ssl test-integration-native verify verify-except-grpc-arm verify-macos producer-perf-test \
+	test-integration-sasl-ssl test-integration-native verify verify-except-grpc-arm verify-macos \
+	perf-build perf-broker-up perf-broker-down perf-smoke test-performance producer-perf-test consumer-perf-test \
 	grpc-image grpc-native docs docs-check clean examples test-examples-integration-c \
 	schemaregistry-deps schemaregistry-key
 
@@ -119,19 +120,23 @@ devel-build: build
 # integration suite.
 test: test-unit test-integration
 
-# The C gate: the unit tests, the gRPC multilanguage arm, then the admin
-# examples against a broker. Recipe lines rather than prerequisites so each
-# stage runs after the one before. CI runs the admin examples in "verify-c
-# (Linux amd64) — admin examples".
+# The C gate: the unit tests, the gRPC multilanguage arm, the admin examples
+# against a broker, then the smoke runs of the performance tests against a
+# compose broker. Recipe lines rather than prerequisites so each stage runs
+# after the one before. CI runs the admin examples in "verify-c (Linux amd64) —
+# admin examples".
 verify: test
 	$(MAKE) test-examples-integration-c
+	$(MAKE) test-performance
 
-# `verify` without the gRPC multilanguage arm and the admin examples: the CI
-# job "verify-c (Linux amd64) — plaintext". CI runs the arm in "verify-c (Linux
-# amd64) — plaintext gRPC arm" (`test-integration`), as it runs the ssl /
-# sasl_ssl arms in jobs of their own, and the admin examples in "verify-c
+# `verify` without the gRPC multilanguage arm and the admin examples: the unit
+# tests, then the performance smoke runs, as python/ and dotnet/ chain theirs.
+# The CI job "verify-c (Linux amd64) — plaintext". CI runs the arm in "verify-c
+# (Linux amd64) — plaintext gRPC arm" (`test-integration`), as it runs the ssl
+# / sasl_ssl arms in jobs of their own, and the admin examples in "verify-c
 # (Linux amd64) — admin examples".
 verify-except-grpc-arm: test-unit
+	$(MAKE) test-performance
 
 # The macOS gate: the unit tests, then the gRPC multilanguage arm with the gRPC
 # server as a native host process, since the Linux container arm cannot run on
@@ -192,14 +197,122 @@ test-integration-sasl-ssl:
 test-integration-native: grpc-native
 	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-c-native
 
-# C producer performance benchmark (opt-in; needs a reachable broker). Same
-# env-var contract as the Rust `producer-perf-test`; select the backend with
-# CLIENT_VERSION (3 = Rust client C bindings, default; 2 = librdkafka
-# baseline). Built by `build` but intentionally not run under `test`. It links
-# the library as it ships (release-cdylib), as a benchmark should.
-producer-perf-test: RUST_PROFILE = release-cdylib
-producer-perf-test: build
-	./$(BUILD_DIR)/producer_perf_test
+# ---------------------------------------------------------------------------
+# The performance tests, tests/producer_perf_test.c and
+# tests/consumer_perf_test.c: the C forms of the Rust producer test
+# (rust/tests/performance/producer_perf_test.rs, the same environment) and of
+# rust/consumer-perf (the same flags). CLIENT_VERSION selects the backend: 3,
+# the Rust client's C bindings (default), or 2, librdkafka, compiled in when
+# CMake finds it. They link the library as it ships (release-cdylib), as a
+# benchmark should, from a build directory of their own, so the unit tests'
+# build keeps its debug library.
+#
+# Given no broker, a test runs as the latency smoke run against the
+# single-node broker of tests/performance/docker-compose.yml, which the targets
+# below start before it and always remove after it (`down -v`), a failed run
+# included; PERF_KAFKA_PORT is its host port. A broker that perf-broker-up
+# started for this checkout and port is used instead, and left up.
+# ---------------------------------------------------------------------------
+PERF_BUILD_DIR = build-perf
+PERF_KAFKA_PORT ?= 19092
+export PERF_KAFKA_PORT
+# The project of perf-broker-up's broker: per user, port and checkout (a hash
+# of its path), so two checkouts or two ports never share or recreate one.
+PERF_COMPOSE_PROJECT ?= c-perf-$(shell id -u)-$(PERF_KAFKA_PORT)-$(shell printf '%s' '$(CURDIR)' | cksum | cut -d' ' -f1)
+PERF_COMPOSE_FILE = $(CURDIR)/tests/performance/docker-compose.yml
+PERF_COMPOSE = docker compose -p $(PERF_COMPOSE_PROJECT) -f $(PERF_COMPOSE_FILE)
+# `$(call with_perf_broker,<command>)`: the command with a compose broker up.
+# While perf-broker-up's broker runs, the command uses it and leaves it up.
+# Otherwise the broker is the run's own, its project suffixed with the shell's
+# pid, so a second run on the same port fails at once ("port is already
+# allocated") instead of sharing it; it is removed with its volumes when the
+# shell exits, whatever the command's status. The signals that end a run (INT,
+# TERM, HUP from a closed terminal, QUIT) are trapped, since dash runs the EXIT
+# trap only on `exit` or a trapped signal; a SIGKILL leaves the broker up, and
+# perf-broker-down removes it.
+with_perf_broker = if [ -n "$$($(PERF_COMPOSE) ps -q --status running 2>/dev/null)" ]; then \
+		echo ">>> Using the running broker of perf-broker-up ($(PERF_COMPOSE_PROJECT))"; $(1); \
+	else \
+		run_compose="docker compose -p $(PERF_COMPOSE_PROJECT)-$$$$ -f $(PERF_COMPOSE_FILE)"; \
+		trap '$$run_compose down -v' EXIT; \
+		trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 131' QUIT; trap 'exit 143' TERM; \
+		$$run_compose up -d --wait && $(1); \
+	fi
+
+perf-build:
+	$(MAKE) rust-lib RUST_PROFILE=release-cdylib
+	git -C $(REPO_ROOT) submodule update --init c/tests/unity
+	cmake -S . -B $(PERF_BUILD_DIR) \
+		-DRUST_PROJECT_ROOT=$(RUST_PROJECT_ROOT) \
+		-DRUST_PROFILE=release-cdylib \
+		-DCMAKE_C_FLAGS="$(CFLAGS_EXTRA)"
+	cmake --build $(PERF_BUILD_DIR) --parallel $(BUILD_JOBS) --target producer_perf_test consumer_perf_test
+
+# The compose broker on 127.0.0.1:$(PERF_KAFKA_PORT), up once it serves, kept
+# between runs: the targets above use it, and leave it up, while it runs.
+# perf-broker-down removes it with its volumes, and also the brokers that runs
+# of this checkout on this port left behind (a run killed with SIGKILL): the
+# projects $(PERF_COMPOSE_PROJECT)-<pid>. Another checkout's or port's projects
+# have another name and are left alone; a run of this checkout on this port
+# that is still going loses its broker.
+perf-broker-up:
+	$(PERF_COMPOSE) up -d --wait
+
+perf-broker-down:
+	$(PERF_COMPOSE) down -v
+	@for project in $$(docker compose ls -a -q | grep -E '^$(PERF_COMPOSE_PROJECT)-[0-9]+$$'); do \
+		echo ">>> Removing the broker a run left behind ($$project)"; \
+		docker compose -p $$project -f $(PERF_COMPOSE_FILE) down -v || exit 1; \
+	done
+
+# The smoke runs of $(PERF_SMOKE_TESTS) (producer_perf_test,
+# consumer_perf_test) against the compose broker: the producer at 100 records/s
+# for 10 s and the consumer at 100 records/s for 10 s, each with a 70 ms p99
+# budget, in $(PERF_BUILD_DIR). A broker given in the environment is not used.
+# (The case patterns open with `(`, so make's `$(call)` sees balanced parentheses.)
+PERF_SMOKE_TESTS ?= producer_perf_test consumer_perf_test
+perf-smoke:
+	@$(call with_perf_broker,cd $(PERF_BUILD_DIR) && \
+	for test in $(PERF_SMOKE_TESTS); do \
+		echo ">>> $$test: smoke run against the compose broker"; \
+		case $$test in \
+		(producer_perf_test) env -u BOOTSTRAP_SERVERS ./producer_perf_test ;; \
+		(consumer_perf_test) ./consumer_perf_test --results-file consumer_results.json ;; \
+		(*) echo "unknown performance test $$test" >&2; false ;; \
+		esac || exit 1; \
+	done)
+
+# The smoke runs, as the c.performance section of the test selection selects
+# them (both when it selects the whole section, or when there is none). The
+# build runs inside the selected command, so a selection without the section
+# builds nothing.
+test-performance:
+	$(call selected_run,--section c.performance --default producer_perf_test --default consumer_perf_test -- \
+		sh -c '$(MAKE) -C "$(CURDIR)" perf-build && $(MAKE) -C "$(CURDIR)" perf-smoke PERF_SMOKE_TESTS="$$*"' \
+		perf-smoke {})
+
+# The producer benchmark, with the Rust producer test's environment variables:
+# against BOOTSTRAP_SERVERS when it is set, else the smoke run with the compose
+# broker up around it. Run in this directory, where it writes metrics.jsonl and
+# results.json.
+producer-perf-test: perf-build
+	@if [ -n "$$BOOTSTRAP_SERVERS" ]; then \
+		./$(PERF_BUILD_DIR)/producer_perf_test; \
+	else \
+		$(call with_perf_broker,./$(PERF_BUILD_DIR)/producer_perf_test); \
+	fi
+
+# The consumer benchmark, with rust/consumer-perf's flags in ARGS: against the
+# broker ARGS gives with --bootstrap / -b, else the smoke run with the compose
+# broker up around it. Run in this directory, where it writes under
+# consumer-perf/results unless ARGS gives --results-dir.
+ARGS ?=
+consumer-perf-test: perf-build
+ifneq ($(filter --bootstrap -b,$(ARGS)),)
+	./$(PERF_BUILD_DIR)/consumer_perf_test $(ARGS)
+else
+	@$(call with_perf_broker,./$(PERF_BUILD_DIR)/consumer_perf_test $(ARGS))
+endif
 
 # C++ gRPC server image for the multilang test harness. Context is the repo
 # root; it copies libconfluent_kafka.a from rust/target/$(RUST_PROFILE)/.
@@ -290,4 +403,4 @@ test-examples-integration-c: examples
 		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-admin-examples-c
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(PERF_BUILD_DIR)

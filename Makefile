@@ -109,11 +109,13 @@ test: submodules
 	$(MAKE) -C python test
 	$(MAKE) test-javascript-unit
 
-# The Rust, Python and .NET performance suites, one after the other: they
+# The Rust, C, Python and .NET performance suites, one after the other: they
 # assert latency budgets, so each needs the machine to itself. The .NET arm is
-# the Docker-gated v3 smoke (it skips cleanly without Docker).
+# the Docker-gated v3 smoke (it skips cleanly without Docker); the C one is the
+# smoke run of its two tests against a docker compose broker.
 test-integration-perf:
 	$(MAKE) -C rust test-integration-perf
+	$(MAKE) -C c test-performance
 	$(MAKE) -C python test-performance
 	$(MAKE) -C dotnet test-integration-perf-dotnet
 

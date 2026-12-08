@@ -34,6 +34,10 @@
 //! - `dotnet`: the .NET clients on the Rust core (this repository's binding)
 //!   and on librdkafka (Confluent.Kafka 2.x from NuGet), sync and async,
 //!   compared as the Python clients are.
+//! - `c`: the C performance tests (c/tests/producer_perf_test.c and
+//!   consumer_perf_test.c) on the Rust client's C bindings and on librdkafka,
+//!   the same harnesses with `CLIENT_VERSION` 3 or 2. The C binding is
+//!   compared with librdkafka. Producer and consumer tests only.
 //!
 //! A test's `WORKLOAD` is `producer` (the producer harnesses, the default),
 //! `transactional` (the transactional producer harnesses, in `TXN_MODE`
@@ -167,6 +171,11 @@ const SEED_MB_S: f64 = 50.0;
 /// allows.
 const IDEMPOTENT_MAX_IN_FLIGHT: u64 = 5;
 
+/// The plan's max.in.flight for the librdkafka (C) clients' producers
+/// (`tools/perf-cloud/tests.txt`), where the C harness, as the Rust test,
+/// leaves the client's own (1,000,000).
+const PLAN_LIBRDKAFKA_MAX_IN_FLIGHT: u64 = 1000;
+
 /// The plan's buffer.memory for every producing client, in MiB: the Rust and
 /// Java default, where librdkafka's queue defaults to 1 GiB.
 const PLAN_BUFFER_MEMORY_MIB: u64 = 32;
@@ -219,6 +228,8 @@ const HARNESS_VARS: &[&str] = &[
     "PARTITIONS",
     "PERF_DEBUG_TIMING",
     "PERF_LRK_STATS",
+    // The C harnesses' compose broker port, read when no broker is given.
+    "PERF_KAFKA_PORT",
     "PERF_SETUP_ATTEMPTS",
     "POLL_SINGLE",
     "POLL_TIMEOUT_MS",
@@ -237,6 +248,8 @@ const HARNESS_VARS: &[&str] = &[
     "SEED_THROUGHPUT",
     "SETTLE_TIMEOUT_SECONDS",
     "SKIP_PARTITIONER_OVERRIDE",
+    // The C harnesses' socket send / receive buffer size, every client.
+    "SOCKET_BUFFER_BYTES",
     "SOURCE_TOPIC",
     "SSL_CA_LOCATION",
     "STICKY_LINGER_MS",
@@ -362,12 +375,13 @@ const USAGES: &[(&str, &str)] = &[
 ];
 
 const HELP_NOTES: &str = "  G is `rust` (Rust, librdkafka, Java), `python` (Rust- and librdkafka-backed
-  Python clients, sync and async) or `dotnet` (.NET clients on the Rust core and
-  on librdkafka, sync and async). C is `all` (the default) or the group's
-  clients to run: rust, librdkafka, java / python-sync-rust,
+  Python clients, sync and async), `dotnet` (.NET clients on the Rust core and
+  on librdkafka, sync and async) or `c` (the C harnesses on the Rust client's C
+  bindings and on librdkafka; no transactional tests). C is `all` (the default)
+  or the group's clients to run: rust, librdkafka, java / python-sync-rust,
   python-sync-librdkafka, python-async-rust, python-async-librdkafka /
   dotnet-sync-rust, dotnet-sync-librdkafka, dotnet-async-rust,
-  dotnet-async-librdkafka.
+  dotnet-async-librdkafka / c-binding, c-librdkafka.
   B is a batch of the group's tests, run one after another on the same cluster,
   e.g. producer-basic-perf-python.
   S is one test given by its settings, as in the tests file, e.g.
@@ -385,6 +399,7 @@ pub(crate) enum Group {
     Rust,
     Python,
     Dotnet,
+    C,
 }
 
 impl Group {
@@ -393,7 +408,8 @@ impl Group {
             "rust" => Ok(Group::Rust),
             "python" => Ok(Group::Python),
             "dotnet" => Ok(Group::Dotnet),
-            other => bail!("unknown client group `{other}` (expected `rust`, `python` or `dotnet`)"),
+            "c" => Ok(Group::C),
+            other => bail!("unknown client group `{other}` (expected `rust`, `python`, `dotnet` or `c`)"),
         }
     }
 
@@ -402,6 +418,7 @@ impl Group {
             Group::Rust => "rust",
             Group::Python => "python",
             Group::Dotnet => "dotnet",
+            Group::C => "c",
         }
     }
 
@@ -421,6 +438,7 @@ impl Group {
                 Arm::DotnetAsyncRust,
                 Arm::DotnetAsyncLibrdkafka,
             ],
+            Group::C => &[Arm::CBinding, Arm::CLibrdkafka],
         }
     }
 
@@ -497,6 +515,13 @@ pub(crate) enum Arm {
     DotnetSyncLibrdkafka,
     DotnetAsyncRust,
     DotnetAsyncLibrdkafka,
+    /// The C performance tests (c/tests/producer_perf_test.c and
+    /// consumer_perf_test.c) on the Rust client's C bindings
+    /// (`CLIENT_VERSION=3`).
+    CBinding,
+    /// The same C tests on librdkafka (`CLIENT_VERSION=2`), so both C arms
+    /// share one harness.
+    CLibrdkafka,
 }
 
 impl Arm {
@@ -514,6 +539,8 @@ impl Arm {
             Arm::DotnetSyncLibrdkafka => "dotnet-sync-librdkafka",
             Arm::DotnetAsyncRust => "dotnet-async-rust",
             Arm::DotnetAsyncLibrdkafka => "dotnet-async-librdkafka",
+            Arm::CBinding => "c-binding",
+            Arm::CLibrdkafka => "c-librdkafka",
         }
     }
 
@@ -532,6 +559,8 @@ impl Arm {
             Arm::DotnetSyncLibrdkafka => ".NET sync (librdkafka)",
             Arm::DotnetAsyncRust => ".NET async (Rust)",
             Arm::DotnetAsyncLibrdkafka => ".NET async (librdkafka)",
+            Arm::CBinding => "C binding",
+            Arm::CLibrdkafka => "C librdkafka",
         }
     }
 
@@ -552,6 +581,8 @@ impl Arm {
             (Workload::Producer, Arm::DotnetSyncLibrdkafka) => "dotnet-librdkafka",
             (Workload::Producer, Arm::DotnetAsyncRust) => "dotnet-rust-async",
             (Workload::Producer, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async",
+            (Workload::Producer, Arm::CBinding) => "rust-c-ffi",
+            (Workload::Producer, Arm::CLibrdkafka) => "librdkafka",
             (Workload::Transactional, Arm::Rust) => "rust-txn",
             (Workload::Transactional, Arm::Librdkafka) => "librdkafka-txn",
             (Workload::Transactional, Arm::Java) => "java-txn",
@@ -563,6 +594,9 @@ impl Arm {
             (Workload::Transactional, Arm::DotnetSyncLibrdkafka) => "dotnet-librdkafka-txn",
             (Workload::Transactional, Arm::DotnetAsyncRust) => "dotnet-rust-async-txn",
             (Workload::Transactional, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async-txn",
+            // The c group has no transactional harness (`PerfTest::check_arms`).
+            (Workload::Transactional, Arm::CBinding) => "rust-c-ffi-txn",
+            (Workload::Transactional, Arm::CLibrdkafka) => "librdkafka-txn",
             (Workload::Consumer, Arm::Rust) => "rust-consumer",
             (Workload::Consumer, Arm::Librdkafka) => "librdkafka-consumer",
             (Workload::Consumer, Arm::Java) => "java-consumer",
@@ -574,6 +608,8 @@ impl Arm {
             (Workload::Consumer, Arm::DotnetSyncLibrdkafka) => "dotnet-librdkafka-consumer",
             (Workload::Consumer, Arm::DotnetAsyncRust) => "dotnet-rust-async-consumer",
             (Workload::Consumer, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async-consumer",
+            (Workload::Consumer, Arm::CBinding) => "rust-c-ffi-consumer",
+            (Workload::Consumer, Arm::CLibrdkafka) => "librdkafka-consumer",
         }
     }
 
@@ -630,6 +666,8 @@ impl Arm {
                 c.arg(dotnet_harness(repo, self.dotnet_harness_name().unwrap_or_default()));
                 c
             },
+            // `CLIENT_VERSION` picks the backend ([`Arm::own_env`]).
+            Arm::CBinding | Arm::CLibrdkafka => Command::new(c_perf_harness(repo, workload)),
         }
     }
 
@@ -674,19 +712,20 @@ impl Arm {
                 let is_async = matches!(self, Arm::DotnetAsyncRust | Arm::DotnetAsyncLibrdkafka);
                 set("ASYNC", if is_async { "True" } else { "False" });
             },
+            Arm::CBinding => set("CLIENT_VERSION", "3"),
+            Arm::CLibrdkafka => set("CLIENT_VERSION", "2"),
         }
         env
     }
 
-    /// `ENABLE_IDEMPOTENCE` as this harness reads it: the C harness turns it
-    /// on only for exactly `True`; the others pass the value to the client
-    /// configuration, which takes `true` / `false`.
+    /// `ENABLE_IDEMPOTENCE` as this harness reads it: every harness, the C
+    /// one included, passes the value to the client configuration, which
+    /// takes `true` / `false`.
     fn idempotence_value(self, enabled: bool) -> &'static str {
-        match (self, enabled) {
-            (Arm::Librdkafka, true) => "True",
-            (Arm::Librdkafka, false) => "False",
-            (_, true) => "true",
-            (_, false) => "false",
+        if enabled {
+            "true"
+        } else {
+            "false"
         }
     }
 
@@ -711,6 +750,7 @@ impl Arm {
             Arm::DotnetSyncLibrdkafka | Arm::DotnetAsyncLibrdkafka => {
                 vec![dotnet_harness(repo, DOTNET_LIBRDKAFKA_HARNESS)]
             },
+            Arm::CBinding | Arm::CLibrdkafka => vec![c_perf_harness(repo, workload)],
         }
     }
 }
@@ -725,6 +765,24 @@ fn c_harness(repo: &Path, workload: Workload) -> PathBuf {
         Workload::Transactional => repo.join("c/build/transactional_producer_perf_test"),
         // Where `deploy_and_run_perf.py` builds it too.
         Workload::Consumer => consumer_compare_dir(repo).join("build/librdkafka_e2e"),
+    }
+}
+
+/// Where the c group's harnesses are built, as c/Makefile's `perf-build`
+/// builds them.
+const C_PERF_BUILD_DIR: &str = "c/build-perf";
+
+/// The cargo profile of the C library the c group's harnesses link: the
+/// library as it ships, as c/Makefile's `perf-build` links it.
+const C_CARGO_PROFILE: &str = "release-cdylib";
+
+/// The c group's harness for `workload`, on either backend (the c group runs
+/// no transactional test).
+fn c_perf_harness(repo: &Path, workload: Workload) -> PathBuf {
+    let dir = repo.join(C_PERF_BUILD_DIR);
+    match workload {
+        Workload::Consumer => dir.join("consumer_perf_test"),
+        Workload::Producer | Workload::Transactional => dir.join("producer_perf_test"),
     }
 }
 
@@ -878,14 +936,16 @@ const PRODUCING: &[Workload] = &[Workload::Producer, Workload::Transactional];
 /// all of that workload's settings, in the same units, except that the C
 /// harnesses raise a `BATCH_SIZE` below 1024 KiB to 1 MiB for librdkafka (see
 /// [`MIN_LIBRDKAFKA_BATCH_KIB`]). A setting a test leaves out takes each
-/// harness's own default, and those differ (`MAX_IN_FLIGHT`: 1000 in the C
-/// producer harness, the client default of 5 in Rust and Java), as in the EC2
-/// runs; set it in the test to pin it. The exceptions are the settings the
-/// driver derives ([`PerfTest::env_for`]): every producing client gets
-/// `BUFFER_MEMORY` [`PLAN_BUFFER_MEMORY_MIB`] (the harnesses leave
-/// `buffer.memory` at the client default, 1 GiB of queue for librdkafka), an
-/// idempotent C producer `MAX_IN_FLIGHT` 5, and an `ACKS=0` test no delivery
-/// check. Units: `BATCH_SIZE` / `MAX_REQUEST_SIZE` in KiB, `BUFFER_MEMORY` in
+/// harness's own default, and those may differ (`MAX_IN_FLIGHT`: the client
+/// default of 5 in Rust and Java), as in the EC2 runs; set it in the test to
+/// pin it. The exceptions are the settings the driver derives
+/// ([`PerfTest::env_for`]): every producing client gets `BUFFER_MEMORY`
+/// [`PLAN_BUFFER_MEMORY_MIB`] (the harnesses leave `buffer.memory` at the
+/// client default, 1 GiB of queue for librdkafka), a non-idempotent producer
+/// of the librdkafka (C) clients `MAX_IN_FLIGHT`
+/// [`PLAN_LIBRDKAFKA_MAX_IN_FLIGHT`] (the C harness leaves it at librdkafka's
+/// 1,000,000; an idempotent one keeps librdkafka's 5), and an `ACKS=0` test
+/// no delivery check. Units: `BATCH_SIZE` / `MAX_REQUEST_SIZE` in KiB, `BUFFER_MEMORY` in
 /// MiB. The transactional harnesses always use idempotence and `acks=all`.
 ///
 /// Each number has a maximum: the harnesses read most of them as 32-bit
@@ -1075,8 +1135,21 @@ impl PerfTest {
 
     /// Whether the test can compare `arms`.
     fn check_arms(&self, arms: &[Arm]) -> anyhow::Result<()> {
+        // The C harnesses have no transactional producer on the C binding.
+        let c_arm = arms.iter().find(|a| matches!(a, Arm::CBinding | Arm::CLibrdkafka));
+        if let (Workload::Transactional, Some(arm)) = (self.workload, c_arm) {
+            bail!(
+                "test `{}`: the c group has no transactional harness, and the {} client runs none; run a producer or \
+                 a consumer test",
+                self.id,
+                arm.id()
+            );
+        }
         let batch_kib = self.setting("BATCH_SIZE").and_then(|v| v.parse::<u64>().ok());
-        if arms.contains(&Arm::Librdkafka) && batch_kib.is_some_and(|kib| kib < MIN_LIBRDKAFKA_BATCH_KIB) {
+        // Both the rust group's and the c group's librdkafka client run a C harness.
+        if arms.iter().any(|a| matches!(a, Arm::Librdkafka | Arm::CLibrdkafka))
+            && batch_kib.is_some_and(|kib| kib < MIN_LIBRDKAFKA_BATCH_KIB)
+        {
             bail!(
                 "test `{}`: BATCH_SIZE below {MIN_LIBRDKAFKA_BATCH_KIB} KiB is not comparable with the librdkafka (C) \
                  client (its harness runs librdkafka with 1 MiB batches below it); leave that client out",
@@ -1094,14 +1167,16 @@ impl PerfTest {
                         | Arm::PythonAsyncRust
                         | Arm::DotnetSyncRust
                         | Arm::DotnetAsyncRust
+                        | Arm::CBinding
                 )
             };
             if let Some(arm) = arms.iter().find(|a| !reads(a)) {
                 bail!(
-                    "test `{}`: only the Rust, Java and Rust-core Python and .NET clients read \
+                    "test `{}`: only the Rust, Java and Rust-core Python, .NET and C clients read \
                      BUFFER_MEMORY_ALLOCATION_STRATEGY, and the {} client does not; run the rust group with \
-                     --clients rust,java, the python group with --clients python-sync-rust,python-async-rust or the \
-                     dotnet group with --clients dotnet-sync-rust,dotnet-async-rust",
+                     --clients rust,java, the python group with --clients python-sync-rust,python-async-rust, the \
+                     dotnet group with --clients dotnet-sync-rust,dotnet-async-rust or the c group with --clients \
+                     c-binding",
                     self.id,
                     arm.id()
                 );
@@ -1110,7 +1185,10 @@ impl PerfTest {
         // Their harnesses count the warmup in records, LIMIT_RPS × the warmup
         // seconds (`consumer_args`), which an unbounded load does not give.
         if self.workload == Workload::Consumer && self.number("LIMIT_RPS") == 0 {
-            if let Some(arm) = arms.iter().find(|a| matches!(a, Arm::Rust | Arm::Java | Arm::Librdkafka)) {
+            if let Some(arm) = arms
+                .iter()
+                .find(|a| matches!(a, Arm::Rust | Arm::Java | Arm::Librdkafka | Arm::CBinding | Arm::CLibrdkafka))
+            {
                 bail!(
                     "test `{}`: a consumer test with an unbounded load (LIMIT_RPS=0) runs only the Python and .NET clients, \
                      whose warmup is timed; the {} client counts its warmup in records at LIMIT_RPS",
@@ -1144,15 +1222,15 @@ impl PerfTest {
         if self.setting("ACKS") == Some("0") {
             env.push(("DO_VERIFY".to_string(), "False".to_string()));
         }
-        // The C producer harness sets MAX_IN_FLIGHT to 1000 unless told
-        // otherwise, which librdkafka refuses with idempotence; left unset,
-        // librdkafka would use 5 itself.
-        if arm == Arm::Librdkafka
+        // The plan's in-flight limit for the librdkafka (C) clients, which the C
+        // harness leaves to librdkafka (1,000,000) unless told; librdkafka
+        // lowers it to 5 itself for an idempotent producer.
+        if matches!(arm, Arm::Librdkafka | Arm::CLibrdkafka)
             && self.workload == Workload::Producer
-            && self.setting("ENABLE_IDEMPOTENCE") == Some("true")
             && self.setting("MAX_IN_FLIGHT").is_none()
+            && self.setting("ENABLE_IDEMPOTENCE") != Some("true")
         {
-            env.push(("MAX_IN_FLIGHT".to_string(), IDEMPOTENT_MAX_IN_FLIGHT.to_string()));
+            env.push(("MAX_IN_FLIGHT".to_string(), PLAN_LIBRDKAFKA_MAX_IN_FLIGHT.to_string()));
         }
         // Every producing client queues at most the plan's buffer.memory unless
         // the test says otherwise; the harnesses leave it unset by default.
@@ -1983,7 +2061,8 @@ fn check(options: &RunOptions) -> anyhow::Result<()> {
 /// (pkg-config `rdkafka`), cmake, a C compiler (`cc`), a JDK 17+ and Gradle
 /// (`$GRADLE` or `gradle`); for `python` python3-venv and python3-dev
 /// (`$PERF_PYTHON` or `python3`); for `dotnet` a .NET 10 SDK (`$DOTNET` or
-/// `dotnet`).
+/// `dotnet`); for `c` librdkafka-dev (pkg-config `rdkafka`, for its librdkafka
+/// arm), cmake and a C compiler.
 fn build(group: Group) -> anyhow::Result<()> {
     let repo = repo_root();
     let rust = repo.join("rust");
@@ -1991,6 +2070,54 @@ fn build(group: Group) -> anyhow::Result<()> {
     // the builds below then find them in cargo's cache.
     fetch_step("Rust crates", Command::new(cargo()).arg("fetch").current_dir(&rust))?;
     match group {
+        Group::C => {
+            // Both arms run the same two C harnesses, so they must have the
+            // librdkafka backend, which CMake compiles in only when it finds
+            // librdkafka.
+            let rdkafka = Command::new("pkg-config").args(["--exists", "rdkafka"]).status();
+            if !rdkafka.is_ok_and(|s| s.success()) {
+                bail!("pkg-config finds no librdkafka (`pkg-config --exists rdkafka`); install librdkafka-dev");
+            }
+            // The library as it ships (rust/Makefile's `build-cdylib`), which
+            // c/Makefile's perf-build links too.
+            let makefile_path = rust.join("Makefile");
+            let makefile =
+                fs::read_to_string(&makefile_path).with_context(|| format!("reading {}", makefile_path.display()))?;
+            step(
+                "Rust client C library (FFI)",
+                Command::new(cargo())
+                    .args([
+                        "build",
+                        "--profile",
+                        C_CARGO_PROFILE,
+                        "--no-default-features",
+                        "--features",
+                    ])
+                    .arg(cdylib_features(&makefile)?)
+                    .current_dir(&rust),
+            )?;
+            let build_dir = repo.join(C_PERF_BUILD_DIR);
+            step(
+                "C performance harnesses: configure",
+                Command::new("cmake")
+                    .arg("-S")
+                    .arg(repo.join("c"))
+                    .arg("-B")
+                    .arg(&build_dir)
+                    .arg(format!("-DRUST_PROJECT_ROOT={}", rust.display()))
+                    .arg(format!("-DRUST_PROFILE={C_CARGO_PROFILE}"))
+                    // A generic CPU, as librdkafka's package is built for.
+                    .arg("-DCMAKE_C_FLAGS=-O2"),
+            )?;
+            step(
+                "C performance harnesses: build",
+                Command::new("cmake").arg("--build").arg(&build_dir).args([
+                    "--target",
+                    "producer_perf_test",
+                    "consumer_perf_test",
+                ]),
+            )?;
+        },
         Group::Rust => {
             // The C harness links the Rust client's C library statically and
             // needs its header, so the FFI build comes first. Only its
@@ -2757,7 +2884,7 @@ fn run_info(options: &RunOptions) -> RunInfo {
     // The baseline clients come from package repositories at their latest
     // version, so a report records which one it measured.
     let uses = |arms: &[Arm]| options.arms.iter().any(|a| arms.contains(a));
-    let librdkafka = if uses(&[Arm::Librdkafka]) {
+    let librdkafka = if uses(&[Arm::Librdkafka, Arm::CLibrdkafka]) {
         stdout_of(Command::new("pkg-config").args(["--modversion", "rdkafka"]))
     } else {
         None
@@ -3436,7 +3563,8 @@ fn consumer_args(ctx: &ArmContext<'_>) -> Vec<String> {
     let options = ctx.options;
     let test = ctx.test;
     let (warmup_flag, settings) = match ctx.arm {
-        Arm::Rust => ("--warmup-messages", CONSUMER_FLAGS),
+        // The C harness takes the Rust harness's options, on both backends.
+        Arm::Rust | Arm::CBinding | Arm::CLibrdkafka => ("--warmup-messages", CONSUMER_FLAGS),
         Arm::Java => ("--warmup", CONSUMER_FLAGS),
         Arm::Librdkafka => ("--warmup", LIBRDKAFKA_CONSUMER_FLAGS),
         Arm::PythonSyncRust
@@ -3463,7 +3591,7 @@ fn consumer_args(ctx: &ArmContext<'_>) -> Vec<String> {
         (warmup_flag, warmup_records.to_string()),
         ("--results-file", ctx.dir.join("results.json").display().to_string()),
     ];
-    let librdkafka_read = if ctx.arm == Arm::Librdkafka {
+    let librdkafka_read = if matches!(ctx.arm, Arm::Librdkafka | Arm::CLibrdkafka) {
         LibrdkafkaRead::of(test)
     } else {
         None
@@ -3477,11 +3605,17 @@ fn consumer_args(ctx: &ArmContext<'_>) -> Vec<String> {
             pairs.push((flag, value.to_string()));
         }
     }
-    if let Some(LibrdkafkaRead::Batch(n)) = librdkafka_read {
-        pairs.push(("--max-poll-records", n.to_string()));
+    match librdkafka_read {
+        Some(LibrdkafkaRead::Batch(n)) => pairs.push(("--max-poll-records", n.to_string())),
+        // The C harness's librdkafka backend drains at most --max-poll-records
+        // per poll: one is a poll of one record.
+        Some(LibrdkafkaRead::Poll) if ctx.arm == Arm::CLibrdkafka => {
+            pairs.push(("--max-poll-records", "1".to_string()))
+        },
+        _ => {},
     }
     match ctx.arm {
-        Arm::Rust | Arm::Librdkafka => {
+        Arm::Rust | Arm::Librdkafka | Arm::CBinding | Arm::CLibrdkafka => {
             // Its MiB/s are records × this size; the rate is for its banner.
             pairs.push(("--message-size", test.number("VALUE_SIZE").to_string()));
             pairs.push(("--throughput", rate.to_string()));
@@ -3489,7 +3623,8 @@ fn consumer_args(ctx: &ArmContext<'_>) -> Vec<String> {
         },
         _ => {},
     }
-    // The C harness reads SASL from the environment instead.
+    // The C harnesses read SASL from the environment instead (librdkafka
+    // cannot read the Java-form file).
     if matches!(ctx.arm, Arm::Rust | Arm::Java) {
         pairs.push(("--client-config", ctx.client_properties.display().to_string()));
     }
@@ -3498,11 +3633,13 @@ fn consumer_args(ctx: &ArmContext<'_>) -> Vec<String> {
         args.push(value);
     }
     match ctx.arm {
-        Arm::Rust => args.extend(["--no-produce".to_string(), "--no-create-topic".to_string()]),
+        Arm::Rust | Arm::CBinding | Arm::CLibrdkafka => {
+            args.extend(["--no-produce".to_string(), "--no-create-topic".to_string()])
+        },
         Arm::Librdkafka => args.push("--no-produce".to_string()),
         _ => {},
     }
-    if librdkafka_read == Some(LibrdkafkaRead::Poll) {
+    if librdkafka_read == Some(LibrdkafkaRead::Poll) && ctx.arm == Arm::Librdkafka {
         args.push("--single-poll".to_string());
     }
     args
@@ -3967,7 +4104,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
     #[test]
     fn the_checked_in_tests_file_is_valid() {
         let tests = load_tests().unwrap();
-        for group in [Group::Rust, Group::Python, Group::Dotnet] {
+        for group in [Group::Rust, Group::Python, Group::Dotnet, Group::C] {
             assert!(tests.iter().any(|t| t.applies_to(group)), "no test for {}", group.name());
         }
     }
@@ -4636,6 +4773,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             test.check_arms(&[Arm::Java]).unwrap();
             test.check_arms(&[Arm::DotnetSyncRust, Arm::DotnetAsyncRust]).unwrap();
             test.check_arms(&[Arm::PythonSyncRust, Arm::PythonAsyncRust]).unwrap();
+            test.check_arms(&[Arm::CBinding]).unwrap();
             for (arms, arm) in [
                 (Group::Rust.arms(), "librdkafka"),
                 (Group::Python.arms(), "python-sync-librdkafka"),
@@ -4645,14 +4783,16 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                     &[Arm::DotnetAsyncRust, Arm::DotnetAsyncLibrdkafka][..],
                     "dotnet-async-librdkafka",
                 ),
+                (Group::C.arms(), "c-librdkafka"),
             ] {
                 assert_eq!(
                     test.check_arms(arms).unwrap_err().to_string(),
                     format!(
-                        "test `{}`: only the Rust, Java and Rust-core Python and .NET clients read \
+                        "test `{}`: only the Rust, Java and Rust-core Python, .NET and C clients read \
                          BUFFER_MEMORY_ALLOCATION_STRATEGY, and the {arm} client does not; run the rust group with \
-                         --clients rust,java, the python group with --clients python-sync-rust,python-async-rust or \
-                         the dotnet group with --clients dotnet-sync-rust,dotnet-async-rust",
+                         --clients rust,java, the python group with --clients python-sync-rust,python-async-rust, \
+                         the dotnet group with --clients dotnet-sync-rust,dotnet-async-rust or the c group with \
+                         --clients c-binding",
                         test.id
                     )
                 );
@@ -4710,6 +4850,50 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
     }
 
     #[test]
+    fn librdkafka_c_producers_get_the_plan_in_flight_limit() {
+        // The plan's max.in.flight for the librdkafka (C) clients, which the C
+        // harness leaves to librdkafka (1,000,000), when the test leaves it
+        // unset and idempotence is off; an idempotent producer keeps
+        // librdkafka's own 5, and every other client its default.
+        let env = |text: &str, arm: Arm| -> BTreeMap<String, String> {
+            parse_scenario(text, Group::Rust).unwrap().env_for(arm).into_iter().collect()
+        };
+        for plain in [
+            "PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0",
+            "PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 ENABLE_IDEMPOTENCE=false",
+            "PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 ACKS=1",
+        ] {
+            for arm in [Arm::Librdkafka, Arm::CLibrdkafka] {
+                assert_eq!(
+                    env(plain, arm).get("MAX_IN_FLIGHT").map(String::as_str),
+                    Some("1000"),
+                    "{plain} {arm:?}"
+                );
+            }
+            for arm in [
+                Arm::Rust,
+                Arm::Java,
+                Arm::CBinding,
+                Arm::PythonSyncLibrdkafka,
+                Arm::DotnetSyncLibrdkafka,
+            ] {
+                assert!(!env(plain, arm).contains_key("MAX_IN_FLIGHT"), "{plain} {arm:?}");
+            }
+        }
+        assert_eq!(
+            env("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 MAX_IN_FLIGHT=7", Arm::CLibrdkafka)
+                .get("MAX_IN_FLIGHT")
+                .map(String::as_str),
+            Some("7")
+        );
+        // A consumer test produces nothing.
+        assert!(
+            !env("WORKLOAD=consumer PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=1000", Arm::CLibrdkafka)
+                .contains_key("MAX_IN_FLIGHT")
+        );
+    }
+
+    #[test]
     fn derives_settings_for_each_client() {
         let env = |text: &str, arm: Arm| -> BTreeMap<String, String> {
             parse_scenario(text, Group::Rust).unwrap().env_for(arm).into_iter().collect()
@@ -4719,13 +4903,12 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         assert_eq!(acks0.get("DO_VERIFY").map(String::as_str), Some("False"));
         assert_eq!(acks0.get("ACKS").map(String::as_str), Some("0"));
         assert!(!env("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 ACKS=1", Arm::Java).contains_key("DO_VERIFY"));
-        // An idempotent librdkafka producer gets at most 5 in flight unless
-        // the test sets it.
+        // The in-flight limit is the client default unless the test sets it,
+        // except that a non-idempotent librdkafka (C) producer gets the plan's
+        // 1000, the C harness leaving it to librdkafka (1,000,000).
         let idempotent = "PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 ENABLE_IDEMPOTENCE=true";
-        assert_eq!(
-            env(idempotent, Arm::Librdkafka).get("MAX_IN_FLIGHT").map(String::as_str),
-            Some("5")
-        );
+        assert!(!env(idempotent, Arm::Librdkafka).contains_key("MAX_IN_FLIGHT"));
+        assert!(!env(idempotent, Arm::CLibrdkafka).contains_key("MAX_IN_FLIGHT"));
         assert!(!env(idempotent, Arm::Rust).contains_key("MAX_IN_FLIGHT"));
         assert_eq!(
             env(&format!("{idempotent} MAX_IN_FLIGHT=2"), Arm::Librdkafka)
@@ -4733,7 +4916,6 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 .map(String::as_str),
             Some("2")
         );
-        assert!(!env("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0", Arm::Librdkafka).contains_key("MAX_IN_FLIGHT"));
         // `WORKLOAD` picks the harness; it is not one of their settings.
         let txn = env("WORKLOAD=transactional PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0", Arm::Librdkafka);
         assert!(!txn.contains_key("WORKLOAD") && !txn.contains_key("MAX_IN_FLIGHT"), "{txn:?}");
@@ -4821,11 +5003,11 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 .find(|(k, _)| k == "ENABLE_IDEMPOTENCE")
                 .map(|(_, v)| v)
         };
-        assert_eq!(idempotence(Arm::Librdkafka).as_deref(), Some("True"));
+        assert_eq!(idempotence(Arm::Librdkafka).as_deref(), Some("true"));
         assert_eq!(idempotence(Arm::Rust).as_deref(), Some("true"));
         assert_eq!(idempotence(Arm::Java).as_deref(), Some("true"));
         assert_eq!(idempotence(Arm::PythonSyncLibrdkafka).as_deref(), Some("true"));
-        assert_eq!(Arm::Librdkafka.idempotence_value(false), "False");
+        assert_eq!(Arm::Librdkafka.idempotence_value(false), "false");
     }
 
     #[test]
@@ -5039,6 +5221,84 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             Arm::PythonAsyncLibrdkafka.expected_client(Workload::Consumer),
             "python-librdkafka-async-consumer"
         );
+    }
+
+    #[test]
+    fn the_c_group_runs_the_c_harnesses_on_both_backends() {
+        let repo = Path::new("/repo");
+        for (arm, version) in [(Arm::CBinding, "3"), (Arm::CLibrdkafka, "2")] {
+            for (workload, harness) in [
+                (Workload::Producer, "/repo/c/build-perf/producer_perf_test"),
+                (Workload::Consumer, "/repo/c/build-perf/consumer_perf_test"),
+            ] {
+                let command = arm.command(repo, workload);
+                assert_eq!(command.get_program(), harness, "{arm:?}");
+                assert_eq!(command.get_args().count(), 0, "{arm:?}");
+                assert_eq!(arm.prerequisites(repo, workload), [PathBuf::from(harness)], "{arm:?}");
+                let env: BTreeMap<String, String> = arm.own_env(repo, workload).into_iter().collect();
+                assert_eq!(env, BTreeMap::from([("CLIENT_VERSION".to_string(), version.to_string())]));
+            }
+        }
+        assert_eq!(Arm::CBinding.expected_client(Workload::Producer), "rust-c-ffi");
+        assert_eq!(Arm::CBinding.expected_client(Workload::Consumer), "rust-c-ffi-consumer");
+        assert_eq!(Arm::CLibrdkafka.expected_client(Workload::Producer), "librdkafka");
+        assert_eq!(Arm::CLibrdkafka.expected_client(Workload::Consumer), "librdkafka-consumer");
+        assert_eq!((Arm::CBinding.id(), Arm::CBinding.label()), ("c-binding", "C binding"));
+        assert_eq!(
+            (Arm::CLibrdkafka.id(), Arm::CLibrdkafka.label()),
+            ("c-librdkafka", "C librdkafka")
+        );
+    }
+
+    #[test]
+    fn the_c_group_checks_what_its_harnesses_run() {
+        let check = |scenario: &str, arms: &[Arm]| {
+            parse_scenario(scenario, Group::C)
+                .and_then(|t| t.check_arms(arms))
+                .map_err(|e| e.to_string())
+        };
+        let both = Group::C.arms();
+        assert!(check("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0", both).is_ok());
+        assert!(check("WORKLOAD=consumer PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=1", both).is_ok());
+        let txn = check("WORKLOAD=transactional PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0", both).unwrap_err();
+        assert!(txn.contains("the c group has no transactional harness"), "{txn}");
+        let batch = check("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 BATCH_SIZE=512", both).unwrap_err();
+        assert!(batch.contains("BATCH_SIZE below 1024 KiB"), "{batch}");
+        assert!(check("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 BATCH_SIZE=512", &[Arm::CBinding]).is_ok());
+        let strategy = "PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 BUFFER_MEMORY_ALLOCATION_STRATEGY=full";
+        assert!(check(strategy, &[Arm::CBinding]).is_ok());
+        assert!(check(strategy, both).unwrap_err().contains("the c-librdkafka client does not"));
+        let unbounded = check("WORKLOAD=consumer PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0", &[Arm::CBinding]).unwrap_err();
+        assert!(
+            unbounded.contains("the c-binding client counts its warmup in records"),
+            "{unbounded}"
+        );
+    }
+
+    #[test]
+    fn passes_a_consumer_test_to_the_c_harness() {
+        let scenario = "WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=10000 FETCH_MAX_WAIT_MS=100 \
+                        MAX_POLL_RECORDS=4000";
+        let args = |scenario: &str, arm: Arm| consumer_args_for(scenario, arm).join(" ");
+        // rust/consumer-perf's options, on both backends; the SASL settings come
+        // from the environment, which librdkafka can read.
+        let expected = "--bootstrap broker:9092 --topic perf-t --group-id perf-t --duration 1800 \
+                        --warmup-messages 3000000 --results-file /results/t/rust/results.json --fetch-max-wait-ms 100 \
+                        --max-poll-records 4000 --message-size 1024 --throughput 10000 --results-dir /results/t/rust \
+                        --no-produce --no-create-topic";
+        assert_eq!(args(scenario, Arm::CBinding), expected);
+        assert_eq!(args(scenario, Arm::CLibrdkafka), expected);
+        // LIBRDKAFKA_BATCH sizes the librdkafka backend's batch alone: 0 is
+        // one record per poll.
+        let poll = format!("{scenario} LIBRDKAFKA_BATCH=0");
+        let batch = format!("{scenario} LIBRDKAFKA_BATCH=300");
+        assert!(args(&poll, Arm::CLibrdkafka).contains("--max-poll-records 1 "));
+        assert!(args(&batch, Arm::CLibrdkafka).contains("--max-poll-records 300 "));
+        for scenario in [&poll, &batch] {
+            let a = args(scenario, Arm::CBinding);
+            assert!(a.contains("--max-poll-records 4000 ") && !a.contains("--single-poll"), "{a}");
+            assert!(!args(scenario, Arm::CLibrdkafka).contains("--single-poll"));
+        }
     }
 
     /// The options `consumer_args` gives `arm` for a consumer `scenario`.
@@ -5419,6 +5679,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             "env_or(",
             "env_opt(",
             "env_parse(",
+            "env_long(",
             "env::var(",
             "envOr(",
             "envInt(",
@@ -5489,6 +5750,9 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             "rust/tests/performance/transactional_producer_perf_test.rs",
             "c/tests/producer_perf_test.c",
             "c/tests/transactional_producer_perf_test.c",
+            "c/tests/perf_common.c",
+            // It takes options, plus CLIENT_VERSION and the SASL settings.
+            "c/tests/consumer_perf_test.c",
             "python/test/performance/producer_performance_test.py",
             "python/test/performance/transactional_producer_performance_test.py",
             // The other consumer harnesses take options, not variables (the C
@@ -5545,8 +5809,12 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         assert_eq!(Group::Dotnet.name(), "dotnet");
         assert_eq!(
             Group::parse("java").unwrap_err().to_string(),
-            "unknown client group `java` (expected `rust`, `python` or `dotnet`)"
+            "unknown client group `java` (expected `rust`, `python`, `dotnet` or `c`)"
         );
+        assert_eq!(Group::C.arms(), &[Arm::CBinding, Arm::CLibrdkafka]);
+        assert_eq!(Group::parse("c").unwrap(), Group::C);
+        assert_eq!(Group::C.name(), "c");
+        assert_eq!(Group::C.select_arms("c-librdkafka").unwrap(), [Arm::CLibrdkafka]);
     }
 
     #[test]

@@ -7,23 +7,43 @@ process's **CPU and RSS** at a regular interval.
 
 ## What it does
 
-1. Subscribes with `auto.offset.reset=latest` (KIP-848 `group.protocol=consumer`),
+1. Creates the topic with the admin client (`--partitions`, `retention.ms`,
+   `segment.bytes`), unless `--no-create-topic`; an existing topic is kept.
+2. Subscribes with `auto.offset.reset=latest` (KIP-848 `group.protocol=consumer`),
    so it only sees **new** records — the e2e latency reflects produce→consume
    delay, not the age of a disk backlog.
-2. Waits until partitions are **assigned** (KIP-848 cold-join can take tens of
+3. Waits until partitions are **assigned** (KIP-848 cold-join can take tens of
    seconds) before doing anything else.
-3. **Then** launches `kafka-producer-perf-test.sh` at the requested fixed
-   throughput. Consumer-first ordering is guaranteed because the producer is a
-   child process spawned only after assignment.
-4. Polls in a tight loop, recording each record's latency into a fixed-bucket
+4. **Then** starts the load: a child process, the benchmark run again with the
+   hidden `--load-only` flag, producing with the Rust client's
+   `KafkaProducer` (`acks=1`, `--compression-type`, `--message-size` values)
+   at the requested fixed throughput. Consumer-first ordering is guaranteed
+   because the load starts only after assignment. The load runs outside the
+   measured process, so the CPU and RSS samples, and `--peak`, are the
+   consumer's alone. The benchmark stops the child when it has measured
+   (SIGTERM, then SIGKILL after 5 s), on an error too; the child also exits
+   when the benchmark dies, at the end of its stdin, a pipe from the
+   benchmark.
+5. Polls in a tight loop, recording each record's latency into a fixed-bucket
    **streaming histogram** (1 ms buckets, 0–600 s; allocated once, zeroed, so
    only the buckets written are ever resident; **no per-record allocation**).
-   Key/value bytes are never copied — the deserializer returns the byte
-   *length*.
-5. Every `--interval` seconds: samples CPU% + RSS, prints a line, and appends a
+   Key/value bytes are never copied: the client's `BytesDeserializer` hands
+   the application each key and value as a `Bytes` slice of the fetch buffer.
+   With `DO_VERIFY=True` (the default) the per-record loop also reads them,
+   inside the timed loop: it counts the bits set in every byte of the key and
+   value (a missing key or value counts as no bytes) and checks the partition
+   is not negative, for every polled record, warmup included — the same work
+   the .NET harness's `PolledRecordVerifier` and
+   `compare/librdkafka_e2e.c` do. The summary then prints
+   `Verified records:  <n> polled  (bits set: <ones>, failed: <failed>)`, the
+   `--results-file` JSON gains a `verify` object (`records`, `ones`,
+   `failed`), and a negative partition prints a `FAIL:` line and exits
+   non-zero.
+6. Every `--interval` seconds: samples CPU% + RSS, prints a line, and appends a
    JSONL metric record; resets the per-interval histogram in place, clearing
    only the buckets it wrote.
-6. After `--duration` seconds of measurement, stops the producer, writes the
+7. After `--duration` seconds of measurement, stops the load process
+   (dropping the records it still holds), writes the
    final summary and results, and only then closes the consumer: a close
    error is printed as a warning and changes neither the results nor the exit
    status.
@@ -33,9 +53,8 @@ cache warm-up).
 
 ## Prerequisites
 
-- A Kafka broker on `localhost:9092` (override with `--bootstrap`).
-- Apache Kafka CLI scripts (`kafka-producer-perf-test.sh`, `kafka-topics.sh`).
-  Default location `~/dev/opensource/kafka/bin`; override with `--kafka-bin`.
+- A Kafka broker on `localhost:9092` (override with `--bootstrap`). Nothing
+  else: the topic and the load come from the Rust client itself.
 
 ## Usage
 
@@ -74,7 +93,8 @@ python3 tools/deploy_and_run_perf/deploy_and_run_perf.py user@host \
 # Same .env, other clients: --test librdkafka-consumer / java-consumer /
 # python-consumer. Configure BOOTSTRAP_SERVERS, TOPIC_NAME, THROUGHPUT,
 # TEST_DURATION_SECONDS, VALUE_SIZE, PARTITIONS, WARMUP_MESSAGES,
-# INTERVAL_SECONDS, COMPRESSION_TYPE (optional) in the .env; EXTRA_CONSUMER_ARGS
+# INTERVAL_SECONDS, COMPRESSION_TYPE (optional), DO_VERIFY (optional, default
+# True) in the .env; EXTRA_CONSUMER_ARGS
 # passes harness-specific flags (e.g. --peak, fetch tuning, --client-config)
 # through verbatim.
 ```
@@ -95,22 +115,28 @@ python3 tools/deploy_and_run_perf/deploy_and_run_perf.py user@host \
 | `--poll-timeout-ms` | `500` | `poll()` timeout |
 | `--join-timeout` | `120` | max wait (s) for partition assignment |
 | `--offset-reset` | `latest` | `latest` (live) or `earliest` (drains backlog) |
-| `--kafka-bin` | `~/dev/opensource/kafka/bin` | Kafka CLI scripts dir |
 | `--results-dir` | `consumer-perf/results` | output directory |
 | `--results-file` | (none) | also write the summary there in the `cargo xtask perf-cloud` `results.json` format, when records were measured |
 | `--no-produce` | (off) | don't launch a producer |
 | `--no-create-topic` | (off) | don't create/verify the topic |
-| `--peak` | (off) | run the producer unbounded (`--throughput -1`); saturates the consumer, so latency becomes backlog age |
+| `--peak` | (off) | run the producer unbounded; saturates the consumer, so latency becomes backlog age |
 | `--retention-ms` | `3600000` | topic `retention.ms` at create time (bounds disk under `--peak`) |
-| `--num-records` | throughput × (duration + 30) + warmup | producer `--num-records` |
+| `--num-records` | throughput × (duration + 30) + warmup | records the load produces at most |
 | `--fetch-min-bytes` | (client default, 1) | consumer `fetch.min.bytes` |
 | `--fetch-max-wait-ms` | (client default, 500) | consumer `fetch.max.wait.ms` |
 | `--max-partition-fetch-bytes` | (client default, 1 MiB) | consumer `max.partition.fetch.bytes` |
 | `--fetch-max-bytes` | (client default, 50 MiB) | consumer `fetch.max.bytes` |
 | `--max-poll-records` | (client default, 500) | consumer `max.poll.records` |
 | `--compression-type` | (producer default) | producer `compression.type`: `none` / `gzip` / `snappy` / `lz4` / `zstd` |
-| `--client-config` | (none) | Kafka client properties file (e.g. SASL_SSL credentials): merged into the consumer config, and given to the producer (`--producer.config`) and `kafka-topics.sh` (`--command-config`) |
+| `--client-config` | (none) | Kafka client properties file (e.g. SASL_SSL credentials): merged into the consumer, admin client and load producer configs |
+| `--p99-limit-ms` | `0` (off) | fail the run (exit 1) when the measured p99 latency exceeds it |
 | `-v, --verbose` | (off) | log every poll (record counts / heartbeats) |
+
+Environment:
+
+| variable | default | meaning |
+|---|---|---|
+| `DO_VERIFY` | `True` | read every polled key and value (bits set) and check its partition; on only for exactly `True` (also read by `compare/librdkafka_e2e.c`) |
 
 `--selftest-cpu` runs a standalone CPU/RSS sampler check (burns CPU, prints
 readings) and exits — useful to confirm the `sysinfo` sampler works on your

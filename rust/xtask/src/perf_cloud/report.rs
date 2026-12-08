@@ -23,8 +23,9 @@
 //! the clients, a Δ
 //! column per comparison giving a client's change against its librdkafka
 //! baseline: in the `rust` group Rust and Java each against librdkafka, in
-//! the `python` group each Rust-based client against the librdkafka-based one
-//! of its mode. Never Rust against Java. Every change is colored by the
+//! the `python` and `dotnet` groups each Rust-based client against the
+//! librdkafka-based one of its mode, in the `c` group the C binding against
+//! the same C harness on librdkafka. Never Rust against Java. Every change is colored by the
 //! metric's direction, with no legend and no tolerance:
 //!
 //! - 🟢 better: higher throughput or transactions/s, lower latency, CPU or
@@ -124,10 +125,12 @@ pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
         c(Arm::DotnetSyncRust, Arm::DotnetSyncLibrdkafka, "Δ sync (Rust vs librdkafka)"),
         c(Arm::DotnetAsyncRust, Arm::DotnetAsyncLibrdkafka, "Δ async (Rust vs librdkafka)"),
     ];
+    const C: &[Comparison] = &[c(Arm::CBinding, Arm::CLibrdkafka, "Δ C binding vs librdkafka")];
     match group {
         Group::Rust => RUST,
         Group::Python => PYTHON,
         Group::Dotnet => DOTNET,
+        Group::C => C,
     }
 }
 
@@ -137,6 +140,7 @@ fn title(group: Group) -> &'static str {
         Group::Rust => "Rust client performance results",
         Group::Python => "Python client performance results",
         Group::Dotnet => ".NET client performance results",
+        Group::C => "C client performance results",
     }
 }
 
@@ -1356,6 +1360,28 @@ mod tests {
         assert_eq!(
             line_starting(&md, "| Throughput (msg/s) |"),
             "| Throughput (msg/s) | 1,000 | 600 | 🔴 -40.0% |"
+        );
+        assert_rectangular(&md);
+    }
+
+    #[test]
+    fn markdown_compares_the_c_binding_with_librdkafka() {
+        let results = vec![TestResult {
+            test: test("t c PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=0"),
+            arms: vec![
+                arm(Arm::CBinding, Outcome::Passed, Some(metrics("rust-c-ffi", 1200.0, 9.0))),
+                arm(Arm::CLibrdkafka, Outcome::Passed, Some(metrics("librdkafka", 1000.0, 10.0))),
+            ],
+        }];
+        let md = render(Group::C, Group::C.arms(), None, &results);
+        assert!(md.starts_with("# C client performance results\n"), "{md}");
+        assert_eq!(
+            line_starting(&md, "| Metric |"),
+            "| Metric | C binding | C librdkafka | Δ C binding vs librdkafka |"
+        );
+        assert_eq!(
+            line_starting(&md, "| Throughput (msg/s) |"),
+            "| Throughput (msg/s) | 1,200 | 1,000 | 🟢 +20.0% |"
         );
         assert_rectangular(&md);
     }

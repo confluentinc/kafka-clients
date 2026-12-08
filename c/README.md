@@ -135,7 +135,9 @@ tests/
 ├── test_mock_{producer,consumer,admin}.c    # Unity tests of the mocks
 ├── test_consumer_callbacks.c
 ├── test_support.h
-├── producer_perf_test.c   # Benchmark, not registered with CTest
+├── producer_perf_test.c, consumer_perf_test.c   # Benchmarks, not registered with CTest
+├── perf_common.{h,c}   # What the two share
+├── performance/docker-compose.yml   # Their broker when none is given
 └── unity/              # Unity test framework (git submodule)
 grpc_server/            # C++ gRPC server for the multilanguage tests
 Dockerfile.grpc         # Its image
@@ -177,9 +179,10 @@ cmake --build build
   libschemaregistry (`make schemaregistry-deps` builds it; see
   [examples/README.md](examples/README.md));
   `-DREQUIRE_SCHEMAREGISTRY=ON` makes its absence an error.
-- `producer_perf_test` is built only when librdkafka is found through
-  pkg-config: it compares the Rust client (`CLIENT_VERSION=3`, default) with
-  librdkafka (`CLIENT_VERSION=2`).
+- `producer_perf_test` and `consumer_perf_test` compare the Rust client
+  (`CLIENT_VERSION=3`, default) with librdkafka (`CLIENT_VERSION=2`); the
+  librdkafka backend is compiled in only when pkg-config finds librdkafka, and
+  `CLIENT_VERSION=2` fails without it. See [Performance tests](#performance-tests).
 
 ## Running Tests
 
@@ -208,11 +211,85 @@ make examples             # the build above, which builds the examples into buil
 make test-examples-integration-c  # the admin examples against brokers (Docker)
 make schemaregistry-deps  # vcpkg + libschemaregistry, for the Schema Registry examples
 make verify               # what CI runs on Linux; verify-macos on macOS
-make producer-perf-test   # env-driven benchmark on the release library (needs a broker)
+make test-performance    # the smoke runs of both performance tests (Docker)
+make producer-perf-test   # the producer benchmark (BOOTSTRAP_SERVERS, or a compose broker)
+make consumer-perf-test   # the consumer benchmark (ARGS="--bootstrap …", or a compose broker)
+make perf-broker-up       # the compose broker of the performance tests, kept up between runs
+make perf-broker-down
 make grpc-image
 make docs                 # Doxygen HTML of both headers (needs doxygen)
 make docs-check           # the same, failing on any Doxygen warning (CI: c-doc-check)
 make clean
+```
+
+## Performance tests
+
+`tests/producer_perf_test.c` is the C form of the Rust producer performance
+test (`rust/tests/performance/producer_perf_test.rs`) and takes the same
+environment variables with the same defaults (`BOOTSTRAP_SERVERS`,
+`TOPIC_NAME`, `NUM_MESSAGES`, `LIMIT_RPS`, `KEY_SIZE`, `VALUE_SIZE`,
+`BATCH_SIZE`, `MAX_REQUEST_SIZE`, `BUFFER_MEMORY`,
+`BUFFER_MEMORY_ALLOCATION_STRATEGY`, `LINGER_MS`, `MAX_IN_FLIGHT`,
+`COMPRESSION_TYPE`, `ENABLE_IDEMPOTENCE`, `ACKS`, `USE_DEFAULTS`,
+`WARMUP_SECONDS`, `TEST_DURATION_SECONDS`, `DO_VERIFY`, `P99_LIMIT_MS`, the
+`SECURITY_PROTOCOL` / `SASL_*` settings, `METRICS_FILE`, `RESULTS_FILE`),
+plus its own: `CLIENT_VERSION`, `CREATE_TOPIC` (delete and re-create the
+topic first, the default), `PARTITIONS` and `SSL_CA_LOCATION`.
+
+`tests/consumer_perf_test.c` is the C form of `rust/consumer-perf`: the same
+flags (`consumer_perf_test --help`), steps and output (the `[interval …]` lines,
+the summary, and `metrics.jsonl`, `summary.md`, `config.json` under
+`<--results-dir>/<--group-id>/`, plus `--results-file`). It creates the topic
+with the C admin client and produces its own load in a child process, the test
+run again with the hidden `--load-only` flag, always with the C binding's (v3)
+producer, so the v2 and v3 consumers get the same load and the CPU and RSS
+samples, and `--peak`, are the consumer's alone. The test stops the child when
+it has measured (SIGTERM, then SIGKILL after 5 s), on an error too; the child
+also exits when the test dies, at the end of its stdin, a pipe from the test.
+`--p99-limit-ms` fails the run on a p99 latency above it. Both tests select
+their client with `CLIENT_VERSION`, take `SOCKET_BUFFER_BYTES` (the socket send
+and receive buffer size of every client they create, the load producer
+included; `-1` is the operating system's default, passed to librdkafka as
+`0`) and link the library as it ships (`release-cdylib`), from `build-perf/`.
+
+Each runs in one of two modes:
+
+- **Benchmark**, against a broker you give (`BOOTSTRAP_SERVERS` for the
+  producer, `--bootstrap` for the consumer), with the Rust tests' full
+  defaults.
+- **Smoke run**, given no broker: against the single-node broker of
+  `tests/performance/docker-compose.yml` on `127.0.0.1:$PERF_KAFKA_PORT` (19092
+  by default), at 100 records/s for 10 s, with no warmup and a 70 ms p99
+  budget, each unless set. `make test-performance` brings that broker up, runs
+  both smoke runs, and always brings it down (`docker compose down -v`), also
+  when a run fails; CI runs it in the "verify-c (Linux amd64) — plaintext" job.
+
+```bash
+make test-performance
+make producer-perf-test                                    # smoke run, compose broker
+BOOTSTRAP_SERVERS=localhost:9092 LIMIT_RPS=50000 make producer-perf-test
+make consumer-perf-test ARGS="-d 30"                       # smoke run, compose broker
+make consumer-perf-test ARGS="--bootstrap localhost:9092 -r 50000 -d 120"
+CLIENT_VERSION=2 make consumer-perf-test                   # librdkafka
+```
+
+`producer-perf-test`, `consumer-perf-test` and `test-performance` bring a
+compose broker up and down around a run that has no broker of its own, in a
+compose project of the run's own, so two runs never share a broker. While
+`make perf-broker-up` keeps one up, for this checkout and `PERF_KAFKA_PORT`,
+they use it and leave it up (`make perf-broker-down` removes it). A run removes
+its own broker when it ends, interrupted (Ctrl+C, a closed terminal) or not.
+Only a killed run (`kill -9`) leaves its broker up, holding the port;
+`make perf-broker-down`, with that run's `PERF_KAFKA_PORT`, removes it as well,
+and never removes another checkout's. `cargo xtask perf-cloud`
+runs the two tests against a remote cluster as its `c` group, with the C
+binding (`c-binding`) compared with librdkafka (`c-librdkafka`); it runs
+producer and consumer tests, no transactional one:
+
+```bash
+cd ../rust
+cargo xtask perf-cloud build --group c          # needs librdkafka-dev, cmake and a C compiler
+cargo xtask perf-cloud check --group c --batch c-producer-1
 ```
 
 ## API documentation

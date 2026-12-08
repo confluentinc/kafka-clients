@@ -275,8 +275,10 @@ blocks:
     # Each binding runs across the same three protocols. Its jobs build the
     # Rust library themselves, the debug all-features build the Rust tests use
     # (rust/Makefile's devel-build-all-features), which the Python and .NET
-    # perf stages of the plaintext jobs reuse: like the Rust perf tests, they
-    # are latency smoke runs at 100 records/s with a p99 budget. The JavaScript jobs build the release all-features library instead, which javascript/Makefile links. Sharing one build via a workflow artifact was tried and
+    # perf stages of the plaintext jobs reuse (the C one builds the shipped
+    # release-cdylib library as well, as its benchmarks link it): like the
+    # Rust perf tests, they are latency smoke runs at 100 records/s with a p99
+    # budget. The JavaScript jobs build the release all-features library instead, which javascript/Makefile links. Sharing one build via a workflow artifact was tried and
     # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
     # target/release, and ~48% of it is rustc incremental caches that CI never
     # reuses), so pushing it once and pulling it twice cost more than the
@@ -288,8 +290,10 @@ blocks:
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
     #     the gRPC arm (ctest; the pytest unit and broker-backed binding tests,
     #     the soak and verifiable-clients tests; the dotnet test unit and
-    #     integration tests and the soak tests), and the Python and .NET perf
-    #     suites. Each folder's `verify` is that plus the arm (and, for C and
+    #     integration tests and the soak tests), and the C, Python and .NET perf
+    #     suites (C's: the smoke runs of its producer and consumer perf tests,
+    #     on the release-cdylib library, against a `docker compose` broker that
+    #     `make -C c test-performance` brings up and down). Each folder's `verify` is that plus the arm (and, for C and
     #     .NET, the admin examples). The Python and
     #     .NET checks that are not tests (mypy, the static checks, dotnet
     #     format, the examples' build) run in "Python additional checks" and
@@ -351,10 +355,13 @@ blocks:
     # plaintext job was 26 minutes on 2026-09-30 and 20 on 2026-10-01, against
     # about 11 for verify-c and verify-python, and reached 30 minutes in
     # November 2026, while it still ran the .NET gRPC arm; that arm now runs in
-    # its own job, as C's and Python's do. verify-javascript's plaintext job
-    # also passed 30 minutes in November 2026, while it ran the rule linter and
-    # the JavaScript gRPC arm too; both now run in jobs of their own. If a job
-    # starts timing out, raise its own limit, up to the block's.
+    # its own job, as C's and Python's do. verify-c's plaintext job also builds
+    # the release-cdylib library for its perf smoke runs (4 minutes on a
+    # 16-core machine) and runs them (under a minute, the broker included), so
+    # it should take about 20 of its 30 minutes. verify-javascript's plaintext
+    # job also passed 30 minutes in November 2026, while it ran the rule linter
+    # and the JavaScript gRPC arm too; both now run in jobs of their own. If a
+    # job starts timing out, raise its own limit, up to the block's.
     dependencies: []
     execution_time_limit:
       minutes: 45

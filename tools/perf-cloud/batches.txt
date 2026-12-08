@@ -5,7 +5,7 @@
 # One batch per line: <name> <group> <test-id> ...
 #
 #   name     lowercase letters, digits and `-`, at most 60 characters
-#   group    the client group it runs: rust, python or dotnet
+#   group    the client group it runs: rust, python, dotnet or c
 #   test-id  tests of tests.txt for that group, in the order they run
 #
 # `cargo xtask perf-cloud check --group G --batch NAME` validates a batch and
@@ -52,3 +52,11 @@ dotnet-producer-1  dotnet  producer-max-1kb-200p producer-max-100b-200p producer
 dotnet-producer-2  dotnet  producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-acks0 producer-max-1kb-200p-key100b producer-max-1kb-36p-lz4 txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50
 dotnet-consumer-1  dotnet  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-36p-librdkafka-poll consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-100b-36p consumer-max-1kb-200p
 dotnet-consumer-2  dotnet  consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy consumer-fixed-350k-1kb-200p consumer-fixed-600-500kb-200p
+
+# The C harnesses on the Rust client's C bindings and on librdkafka (the c
+# group), on Rust GA tests: the producer at a high fixed rate, at peak, with
+# lz4 and with keyed records, 4 tests; the consumer at 300k msg/s on 36 and
+# 200 partitions, at 5k msg/s and with 10 KiB lz4 records, 4 tests. ~4 h 56
+# min each at 5 + 30 min per client.
+c-producer-1  c  producer-fixed-100k-1kb-200p producer-max-1kb-200p producer-max-1kb-36p-lz4 producer-max-1kb-200p-key100b
+c-consumer-1  c  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-30k-10kb-36p-lz4

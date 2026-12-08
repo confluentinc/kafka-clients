@@ -151,35 +151,48 @@ add_test(NAME abort_on_null COMMAND test_abort_on_null)
 add_test(NAME debug_string COMMAND test_debug_string)
 
 # ---------------------------------------------------------------------------
-# Producer performance test (opt-in; intentionally NOT registered with CTest).
+# Performance tests (opt-in; intentionally NOT registered with CTest).
 #
-# Mirrors tests/integration/producer_perf_test.rs. Drives two backends selected
-# by the CLIENT_VERSION env var: the Rust client C bindings (v3, default) and
-# librdkafka (v2, reference baseline). It needs a reachable broker and runs
-# long, so it builds but is launched manually, not under `ctest`/`make -C c test`.
+# producer_perf_test mirrors rust/tests/performance/producer_perf_test.rs and
+# consumer_perf_test rust/consumer-perf. Both drive two backends selected by the
+# CLIENT_VERSION env var: the Rust client C bindings (v3, default) and
+# librdkafka (v2, reference baseline). They need a broker (c/Makefile's
+# test-performance, producer-perf-test and consumer-perf-test start one with
+# docker compose when none is given), so they are launched manually or by
+# those targets, not under `ctest`/`make -C c test`. They are not in the default
+# build (EXCLUDE_FROM_ALL): those targets, `cargo xtask perf-cloud build` and
+# deploy_and_run_perf.py build them with an explicit `--target`.
 #
-# librdkafka is an optional dependency: if it is not found the target is
-# skipped so the default `make -C c build` still succeeds on hosts without it.
+# librdkafka is an optional dependency: the v3 backend always builds, the v2
+# one only when pkg-config finds librdkafka (HAVE_RDKAFKA); without it
+# CLIENT_VERSION=2 fails with a message. The transactional producer test is
+# librdkafka only, so it is skipped without it.
 # ---------------------------------------------------------------------------
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(RDKAFKA QUIET rdkafka)
 endif()
 
-if(RDKAFKA_FOUND)
-    add_executable(producer_perf_test tests/producer_perf_test.c)
-    target_include_directories(producer_perf_test
-        PRIVATE ${RUST_INCLUDE_DIR} ${RDKAFKA_INCLUDE_DIRS})
-    target_link_directories(producer_perf_test PRIVATE ${RDKAFKA_LIBRARY_DIRS})
-    # pthread/m are needed by this test's own code (threads, isinf) regardless
+foreach(perf_test producer_perf_test consumer_perf_test)
+    add_executable(${perf_test} EXCLUDE_FROM_ALL tests/${perf_test}.c tests/perf_common.c)
+    target_include_directories(${perf_test} PRIVATE ${RUST_INCLUDE_DIR})
+    # pthread/m are needed by the test's own code (threads, isinf) regardless
     # of LINK_TYPE, so link them explicitly in addition to ${SYSTEM_LIBS}.
-    target_link_libraries(producer_perf_test
-        ${CONFLUENT_KAFKA_RUST} ${RDKAFKA_LIBRARIES} ${SYSTEM_LIBS} pthread m)
-    message(STATUS "producer_perf_test enabled (librdkafka ${RDKAFKA_VERSION})")
+    target_link_libraries(${perf_test} ${CONFLUENT_KAFKA_RUST} ${SYSTEM_LIBS} pthread m)
+    if(RDKAFKA_FOUND)
+        target_compile_definitions(${perf_test} PRIVATE HAVE_RDKAFKA)
+        target_include_directories(${perf_test} PRIVATE ${RDKAFKA_INCLUDE_DIRS})
+        target_link_directories(${perf_test} PRIVATE ${RDKAFKA_LIBRARY_DIRS})
+        target_link_libraries(${perf_test} ${RDKAFKA_LIBRARIES})
+    endif()
+endforeach()
+
+if(RDKAFKA_FOUND)
+    message(STATUS "producer_perf_test, consumer_perf_test: v3 and v2 (librdkafka ${RDKAFKA_VERSION}) backends")
 
     # Transactional producer performance test (librdkafka backend only; see the
-    # file header). Same
-    # opt-in convention as producer_perf_test (not registered with CTest).
+    # file header). Same opt-in convention as producer_perf_test (not
+    # registered with CTest).
     add_executable(transactional_producer_perf_test tests/transactional_producer_perf_test.c)
     target_include_directories(transactional_producer_perf_test
         PRIVATE ${RUST_INCLUDE_DIR} ${RDKAFKA_INCLUDE_DIRS})
@@ -188,6 +201,6 @@ if(RDKAFKA_FOUND)
         ${CONFLUENT_KAFKA_RUST} ${RDKAFKA_LIBRARIES} ${SYSTEM_LIBS} pthread m)
     message(STATUS "transactional_producer_perf_test enabled (librdkafka ${RDKAFKA_VERSION})")
 else()
-    message(STATUS "producer_perf_test skipped: librdkafka not found")
+    message(STATUS "producer_perf_test, consumer_perf_test: v3 backend only (librdkafka not found)")
     message(STATUS "transactional_producer_perf_test skipped: librdkafka not found")
 endif()
