@@ -249,8 +249,7 @@ typedef enum {
 // not be created.
 kafka_admin_Admin_t *perf_admin_new(const kafka_Map_t *props);
 
-// Closes the admin client, runs the callbacks the close left queued until
-// `__pending_callbacks` reads 0, then destroys it.
+// Closes the admin client, then destroys it.
 void perf_admin_close(kafka_admin_Admin_t *admin);
 
 // Deletes `topic`; on PERF_TOPIC_FAILED `message` holds the error.

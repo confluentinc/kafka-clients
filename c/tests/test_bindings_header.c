@@ -395,11 +395,10 @@ typedef struct {
 } destroying_delivery_t;
 
 static void destroying_delivery(void *self_, const kafka_producer_RecordMetadata_t *metadata,
-                                const kafka_common_Error_t *error, const kafka_CancellationToken_t *cancellation_token,
+                                const kafka_common_Error_t *error,
                                 int64_t callback_id) {
     (void)metadata;
     (void)error;
-    (void)cancellation_token;
     destroying_delivery_t *state = (destroying_delivery_t *)self_;
     kafka_producer_MockProducer_destroy_err(state->mock, &state->refusal);
     atomic_fetch_add(&state->fired, 1);
@@ -423,7 +422,7 @@ static void test_destroy_inside_a_callback_of_a_future_get_is_refused(void) {
     kafka_Bytes_t value = {(const uint8_t *)"v", 1};
     kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new_err("t", &value, &err);
     assert_ok(err);
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_err(&state, destroying_delivery, &err);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async_err(&state, destroying_delivery, &err);
     assert_ok(err);
     kafka_common_KafkaFuture_t *future =
         kafka_producer_Producer_send_with_callback(state.view, record, callback, NULL, &err);

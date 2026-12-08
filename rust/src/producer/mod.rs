@@ -39,9 +39,9 @@ pub use dyn_producer::DynProducer;
 // non-blocking send entry point; without the `ffi` feature nothing else names
 // them, and an unused `pub(crate)` re-export is a warning.
 #[cfg(feature = "ffi")]
-pub(crate) use dyn_producer::DynTrySend;
-#[cfg(feature = "ffi")]
 pub(crate) use dyn_producer::EndTransaction;
+#[cfg(feature = "ffi")]
+pub(crate) use dyn_producer::{DynTrySend, PinnedSend};
 #[cfg(feature = "ffi")]
 pub(crate) use kafka_producer::EndTransactionWait;
 pub use kafka_producer::KafkaProducer;

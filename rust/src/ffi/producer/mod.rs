@@ -40,25 +40,64 @@
 //! `kafka_producer_Producer__execute_callbacks` runs the queued callbacks
 //! serially on the calling thread and
 //! `kafka_producer_Producer__set_callbacks_notify` installs the hook fired
-//! once each time the vector goes from empty to non-empty. Delivery
-//! callbacks (`kafka_producer_Callback_t`) are fired by the producer's
-//! background task and are therefore always queued, whichever `send` form
-//! registered them. A blocking entry point invokes interface methods
+//! once each time the vector goes from empty to non-empty. An asynchronous
+//! delivery callback (`kafka_producer_Callback_new_async`) is fired by the
+//! producer's background task and is therefore always queued, whichever
+//! `send` form registered it; a synchronous one
+//! (`kafka_producer_Callback_new`) is called by the producer itself, where
+//! the record completes (see "Synchronous delivery callbacks"). A blocking
+//! entry point invokes interface methods
 //! (serializers, partitioner) directly on the calling thread; a `_cb` entry
 //! point invokes C serializers on the runtime, never on the calling thread
 //! (see "`send_cb` tries the producer first" for the partitioner and the
 //! built-in serializers), so C implementations must be thread-safe.
 //!
 //! The blocking forms drive the runtime from the calling thread with
-//! `block_on`; a C interface method (a serializer, the partitioner) that is
-//! itself running on a runtime worker must not call a blocking entry point
-//! of the same producer, as a nested `block_on` on a worker is a programming
-//! error (it panics in Tokio). The `_cb` forms are always safe to call from
-//! there. A delivery callback runs on the thread pumping the queue, never on
-//! a worker, so it may call either form, within what Java allows from a
-//! callback (below).
+//! `block_on`. Called on a thread that is already inside the runtime (a C
+//! interface method running on a worker, a synchronous delivery callback),
+//! a blocking form leaves the runtime for its wait (`ffi::kafka_future`'s
+//! `block_on`), so the thread blocks as Java's would and the other tasks go
+//! on; the `_cb` forms never block. The exception is the submission task of
+//! `send_cb` (below), which runs the C serializers and partitioner of a
+//! queued record, and the synchronous delivery callback of one that fails
+//! inside its send: a blocking `flush` or transaction call made there would
+//! wait for that very task to hand over the records queued behind it, so it
+//! fails at once with a `LocalIllegalState` error, and a blocking `close` goes
+//! on without handing them over (they are refused by the closed producer);
+//! the `_cb` forms work there. That synchronous callback, on the submission
+//! task or on the task a waiting record got, is moreover taken for one the
+//! I/O task called, as it runs inside no call of the caller's: on a
+//! `KafkaProducer` both forms of `flush` fail there as inside any delivery
+//! callback, before the check above, a `close` closes with a zero timeout
+//! and a blocking commit or abort does not wait for the reports of the
+//! transaction's asynchronous callbacks, where Java, running it inside `send` on the
+//! caller's thread,
+//! flushes and keeps the timeout. An asynchronous delivery callback runs on
+//! the thread pumping the queue, never on a worker. Either kind of callback
+//! may call both forms, within what Java allows from a callback (below).
 //!
-//! # Delivery callbacks report (`ffi::producer::callback`)
+//! # Synchronous delivery callbacks (`ffi::producer::callback`)
+//!
+//! A callback registered with `kafka_producer_Callback_new` is Java's
+//! `onCompletion`: the producer calls it where the record completes, on its
+//! I/O task, before the record's future completes, and it is complete when it
+//! returns. It is neither queued nor reported, so everything the next section
+//! says about reports concerns the asynchronous form only: `flush`, the
+//! transaction commit and abort and `close` return after the synchronous
+//! callbacks of their records because the producer completes a batch only
+//! after calling them, as in Java. A record that fails inside `send` has it
+//! called inside that `send`, on the thread running it; a `MockProducer`
+//! calls it inside the call that completes the record. The call is made
+//! inside the producer's gate ([`ClientGate`]): a `_destroy` from inside it,
+//! or while it runs on a producer thread, fails, and no call is made once
+//! the producer is destroyed.
+//!
+//! On the I/O task the calling thread is the producer's own, which the
+//! producer treats as Java treats its I/O thread ([`Client::in_callback`]):
+//! `flush` fails, `close` closes as for a zero timeout, and a blocking call
+//! that needs the I/O task waits out its bound.
+//!
+//! # Asynchronous delivery callbacks report (`ffi::producer::callback`)
 //!
 //! Java runs `Callback.onCompletion` on the producer's I/O thread before the
 //! record's future completes, so `flush()`, `commitTransaction()`,
@@ -254,16 +293,18 @@ use crate::ffi::precondition::{Required, fail, require_fn, require_map, require_
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::common::errors::InterruptError;
-use crate::common::internals::KafkaFutureImpl;
+use crate::common::internals::{KafkaFutureImpl, first_poll};
 use crate::common::{Error, TopicPartition};
 use crate::consumer::OffsetAndMetadata;
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr, Ticket};
@@ -277,7 +318,7 @@ use crate::ffi::common::partition_info::{box_partition_info, kafka_common_Partit
 use crate::ffi::common::store_error;
 use crate::ffi::common::topic_partition::topic_partition_ref;
 use crate::ffi::common::{
-    ClientRuntime, box_error, catch_task_panic, deliver_panic, deliver_panic_value, init_default_logger,
+    CallbackThrow, ClientRuntime, box_error, catch_task_panic, deliver_panic, deliver_panic_value, init_default_logger,
     kafka_common_Error_t, spawn_callback_task, take_error,
 };
 use crate::ffi::consumer::{
@@ -285,13 +326,21 @@ use crate::ffi::consumer::{
     offset_and_metadata_ref,
 };
 use crate::ffi::ffi_guard;
-use crate::ffi::kafka_future::{block_on, box_send_future, kafka_common_KafkaFuture_t, map_future_handle};
-use crate::ffi::producer::callback::{in_send, kafka_producer_Callback_t, take_callback};
-use crate::ffi::producer::producer_record::{GenericRecord, kafka_producer_ProducerRecord_t, producer_record_ref};
-use crate::ffi::producer::record_metadata::{box_record_metadata, kafka_producer_RecordMetadata_destroy};
+use crate::ffi::kafka_future::{
+    FfiValue, FutureOwner, block_on, box_record_send_future, box_send_future, kafka_common_KafkaFuture_t,
+};
+use crate::ffi::producer::callback::{
+    SyncDeliveryTarget, in_send, kafka_producer_Callback_t, on_io_task_callback, sync_callback_data,
+    take_delivery_callback,
+};
+use crate::ffi::producer::kafka_producer::passthrough_bytes;
+use crate::ffi::producer::producer_record::{
+    GenericRecord, kafka_producer_ProducerRecord_t, producer_record_with_opaque,
+};
 use crate::ffi::util::{GenericValue, box_list, kafka_List_t, kafka_Map_t};
+use crate::producer::callback::{InlineCallback, InlineCallbackTarget, RecordCallback};
 use crate::producer::{
-    Callback, DynTrySend, EndTransaction, EndTransactionWait, RecordMetadata, TrySendOutcome,
+    Callback, DynTrySend, EndTransaction, EndTransactionWait, PinnedSend, RecordMetadata, TrySendOutcome,
     with_invoked_from_callback,
 };
 
@@ -320,11 +369,13 @@ enum SubmitRequest {
         record: GenericRecord,
         callback: Option<Box<dyn Callback>>,
         /// The future `callback`'s report completes (see [`delivery_callback`]).
-        completion: Option<KafkaFutureImpl<RecordMetadata>>,
+        completion: Option<DeliveryCompletion>,
         /// The wait of the `send_cb` that queued it.
         cancellation: Cancellation,
         cb: Required<kafka_producer_Producer_send_cb_t>,
         opaque: SendPtr,
+        /// The record's own opaque, for the metadata of its future.
+        record_opaque: usize,
         /// `cb`'s completion is owed from the queueing on (`__pending_callbacks`).
         ticket: Ticket,
     },
@@ -353,11 +404,22 @@ pub(crate) struct Client {
     /// The runtime, kept running by this state and by the producer's futures.
     runtime: Arc<ClientRuntime>,
     queue: Arc<CallbackQueue>,
+    /// `runtime` and `queue` behind one reference, which the future of each
+    /// record sent holds (see [`box_record_future`]).
+    future_owner: Arc<FutureOwner>,
     /// The delivery callbacks awaiting their `__set_callback_result` report
     /// (see `ffi::producer::callback`).
     results: Arc<CallbackResults>,
+    /// What calls the synchronous delivery callback of the records sent
+    /// with one, where they complete (see `ffi::producer::callback`): one for
+    /// every record, so such a send allocates no callback.
+    sync_target: Arc<dyn InlineCallbackTarget>,
     /// `None` once `destroy` has asked the submission task to stop.
     submit_tx: Mutex<Option<UnboundedSender<SubmitRequest>>>,
+    /// The id of the submission task, set once it is spawned, so that a
+    /// drain called on it fails instead of waiting for itself (see
+    /// [`Client::drain_submitted_sends`]).
+    submission_task: OnceLock<tokio::task::Id>,
     /// Test-only: a test holding this lock parks the submission task before
     /// each handover, with the request dequeued, to observe what happens
     /// while a send is queued (see
@@ -388,6 +450,11 @@ pub(crate) struct Client {
     /// calling thread (see the module docs, "`send_cb` tries the producer
     /// first"). Fixed when the producer is built, so no record pays the check.
     tries_send_inline: bool,
+    /// Whether both serializers are the `NULL` pass-through, so a blocking
+    /// send hands the producer the bytes and runs no serializer
+    /// ([`DynTrySend::drive_send_serialized_with_callback`]). Fixed when the
+    /// producer is built.
+    sends_serialized: bool,
 }
 
 impl Client {
@@ -421,12 +488,34 @@ impl Client {
             .ok_or_else(|| Error::local_illegal_state("Cannot perform operation after producer has been destroyed"))
     }
 
+    /// [`Self::producer`] for a blocking export, borrowed for its call: no
+    /// reference is counted, which a send would otherwise do twice per record.
+    ///
+    /// # Safety
+    ///
+    /// The caller is inside an export called on the producer's live class
+    /// handle and does not keep the reference past that call: the handle holds
+    /// the producer's one strong reference until `_destroy`, which no other
+    /// thread calls during the call (its `# Safety`) and which fails on this
+    /// thread inside it.
+    unsafe fn producer_in_call(&self) -> Result<&DynProducerGv, Error> {
+        if self.producer.strong_count() == 0 {
+            return Err(Error::local_illegal_state(
+                "Cannot perform operation after producer has been destroyed",
+            ));
+        }
+        // SAFETY: Per this function's `# Safety`, the class handle's strong reference keeps the
+        // producer alive for the call the returned reference is used in.
+        Ok(unsafe { &*self.producer.as_ptr() })
+    }
+
     /// Whether the calling thread is running one of this producer's queued
-    /// callbacks: Java's `Thread.currentThread() == this.ioThread`, the
+    /// callbacks, or a synchronous delivery callback the producer called from
+    /// its I/O task: Java's `Thread.currentThread() == this.ioThread`, the
     /// thread Java's delivery callbacks run on (`KafkaProducer#flush`,
     /// `KafkaProducer#close(Duration)`).
     fn in_callback(&self) -> bool {
-        self.queue.is_executing_on_current_thread()
+        self.queue.is_executing_on_current_thread() || on_io_task_callback(self.queue.gate())
     }
 
     /// Fails as `KafkaProducer.flush()` does when called from a delivery
@@ -696,7 +785,15 @@ impl Client {
     /// Waits until every `send_cb` that had returned before this call was
     /// handed to the producer: registered, refused, or waiting inside it on a
     /// task of its own, which this does not wait for (see the module docs).
+    ///
+    /// Fails at once on the submission task itself (a C serializer,
+    /// partitioner or synchronous delivery callback that a queued `send_cb`
+    /// record runs there and that calls a blocking form): the task would have
+    /// to read the barrier this pushes while it waits for it.
     async fn drain_submitted_sends(&self) -> Result<(), Error> {
+        if self.on_submission_task() {
+            return Err(Error::local_illegal_state(SUBMISSION_TASK_DRAIN));
+        }
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         // A poisoned lock still holds a valid sender: its holders only read
         // or take it.
@@ -719,6 +816,13 @@ impl Client {
                  may not have been produced",
             )
         })
+    }
+
+    /// Whether the caller runs on the submission task, which hands the
+    /// `send_cb` records to the producer. A blocking form keeps the task id of
+    /// the thread it blocks, so this holds inside its wait too.
+    fn on_submission_task(&self) -> bool {
+        tokio::task::try_id().is_some_and(|current| self.submission_task.get() == Some(&current))
     }
 
     /// Takes the transaction-control flag, or fails as Java does when two
@@ -754,6 +858,13 @@ impl Client {
         }));
     }
 }
+
+/// The error of a blocking `flush` or transaction call made on the
+/// submission task (see [`Client::drain_submitted_sends`]).
+const SUBMISSION_TASK_DRAIN: &str = "A blocking flush or transaction call of a producer is not permitted from a C \
+                                     serializer, partitioner or delivery callback that a record sent with send_cb \
+                                     runs on the producer's send-submission task, because it would wait for that \
+                                     task; use its _cb form there.";
 
 /// Whether an operation, once done, waits for the reports of the delivery
 /// callbacks queued before it ended (see `ffi::producer::callback`): Java runs
@@ -803,9 +914,9 @@ impl Drop for TxnControlGuard {
 /// destroyed and drops the sender.
 async fn submission_loop(client: Arc<Client>, mut rx: UnboundedReceiver<SubmitRequest>) {
     while let Some(request) = rx.recv().await {
-        let (record, callback, completion, cancellation, cb, opaque, ticket) = match request {
-            SubmitRequest::Send { record, callback, completion, cancellation, cb, opaque, ticket } => {
-                (record, callback, completion, cancellation, cb, opaque, ticket)
+        let (record, callback, completion, cancellation, cb, opaque, record_opaque, ticket) = match request {
+            SubmitRequest::Send { record, callback, completion, cancellation, cb, opaque, record_opaque, ticket } => {
+                (record, callback, completion, cancellation, cb, opaque, record_opaque, ticket)
             },
             SubmitRequest::Barrier { ack } => {
                 let _ = ack.send(());
@@ -829,15 +940,18 @@ async fn submission_loop(client: Arc<Client>, mut rx: UnboundedReceiver<SubmitRe
         )
         .await;
         match outcome {
-            Ok(TrySendOutcome::Accepted(future)) => deliver_send(&client, cb, opaque, Ok((future, completion))),
+            Ok(TrySendOutcome::Accepted(future)) => {
+                deliver_send(&client, cb, opaque, Ok((future, completion, record_opaque)))
+            },
             Ok(TrySendOutcome::WouldBlock(callback)) => client.spawn(send_waiter(
                 Arc::clone(&client),
                 waiting,
-                callback,
+                callback.map(RecordCallback::into_boxed),
                 completion,
                 cancellation,
                 cb,
                 opaque,
+                record_opaque,
             )),
             Err(error) => deliver_send(&client, cb, opaque, Err(error)),
         }
@@ -857,25 +971,33 @@ async fn submission_loop(client: Arc<Client>, mut rx: UnboundedReceiver<SubmitRe
 /// once.
 ///
 /// `callback` is the one `try_send` handed back un-invoked.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fields of the `SubmitRequest::Send` it continues"
+)]
 async fn send_waiter(
     client: Arc<Client>,
     record: GenericRecord,
     callback: Option<Box<dyn Callback>>,
-    completion: Option<KafkaFutureImpl<RecordMetadata>>,
+    completion: Option<DeliveryCompletion>,
     cancellation: Cancellation,
     cb: Required<kafka_producer_Producer_send_cb_t>,
     opaque: SendPtr,
+    record_opaque: usize,
 ) {
     let result = catch_task_panic(
         "kafka_producer_Producer_send_with_callback_cb",
         cancellation.run(async { in_send(client.producer()?.send_with_callback(record, callback)).await }),
     )
     .await;
-    deliver_send(&client, cb, opaque, result.map(|future| (future, completion)));
+    deliver_send(&client, cb, opaque, result.map(|future| (future, completion, record_opaque)));
 }
 
 /// The record's future type the Rust producer returns.
 type RecordFuture = crate::common::KafkaFuture<RecordMetadata>;
+/// Completes the C future of a record sent with a delivery callback, once the
+/// callback has run, with the record's metadata handle.
+type DeliveryCompletion = KafkaFutureImpl<Arc<FfiValue>>;
 
 /// Queues the completion of a `send`: the future handle on success, the
 /// error otherwise. On `Err` the Rust producer owns the delivery-callback
@@ -885,14 +1007,17 @@ fn deliver_send(
     client: &Arc<Client>,
     cb: Required<kafka_producer_Producer_send_cb_t>,
     opaque: SendPtr,
-    result: Result<(RecordFuture, Option<KafkaFutureImpl<RecordMetadata>>), Error>,
+    result: Result<(RecordFuture, Option<DeliveryCompletion>, usize), Error>,
 ) {
     // The handles are made inside the job, so a job a released queue drops
     // frees the future and the error with it.
-    let (runtime, queue) = (Arc::clone(&client.runtime), Arc::clone(&client.queue));
+    let owner = Arc::clone(&client.future_owner);
     client.queue.push(Box::new(move || {
         let (value, error) = match result {
-            Ok((future, completion)) => (box_record_future(runtime, queue, &future, completion), std::ptr::null_mut()),
+            Ok((future, completion, record_opaque)) => (
+                box_record_future(owner, future, completion, record_opaque),
+                std::ptr::null_mut(),
+            ),
             Err(error) => (std::ptr::null_mut(), box_error(error)),
         };
         // SAFETY: `cb` and `opaque` are the pair the C caller passed to
@@ -913,57 +1038,34 @@ impl Client {
     /// The C future a `send` hands out (see [`box_record_future`]).
     fn box_send_future(
         &self,
-        future: &RecordFuture,
-        completion: Option<KafkaFutureImpl<RecordMetadata>>,
+        future: RecordFuture,
+        completion: Option<DeliveryCompletion>,
+        opaque: usize,
     ) -> *mut kafka_common_KafkaFuture_t {
-        box_record_future(Arc::clone(&self.runtime), Arc::clone(&self.queue), future, completion)
+        box_record_future(Arc::clone(&self.future_owner), future, completion, opaque)
     }
 }
 
 /// The C future a `send` hands out: the producer's own future for a record
-/// sent without a delivery callback, or, with one, the future its report
-/// completes (`completion`, see [`delivery_callback`]), whose blocking `get`
-/// runs the queued callbacks while it waits; either checks a cancel first, as
-/// `FutureRecordMetadata#get` does. It keeps `runtime` running while it is
-/// held.
+/// sent without a delivery callback or with a synchronous one, its metadata
+/// handle carrying the record's `opaque`; or, with an asynchronous callback,
+/// the future its report completes (`completion`, see [`delivery_callback`]),
+/// whose blocking `get` runs the queued callbacks while it waits. Either
+/// checks a cancel first, as `FutureRecordMetadata#get` does. It keeps the
+/// runtime of `owner` running while it is held.
 fn box_record_future(
-    runtime: Arc<ClientRuntime>,
-    queue: Arc<CallbackQueue>,
-    future: &RecordFuture,
-    completion: Option<KafkaFutureImpl<RecordMetadata>>,
+    owner: Arc<FutureOwner>,
+    future: RecordFuture,
+    completion: Option<DeliveryCompletion>,
+    opaque: usize,
 ) -> *mut kafka_common_KafkaFuture_t {
     match completion {
-        None => box_send_future(metadata_future(future), runtime, queue, false),
-        Some(completion) => box_send_future(metadata_future(&completion.future()), runtime, queue, true),
+        None => box_record_send_future(future, opaque, owner),
+        // The report completes it with the very metadata value the callback received.
+        Some(completion) => {
+            box_send_future(completion.future(), Arc::clone(&owner.runtime), Arc::clone(&owner.queue), true)
+        },
     }
-}
-
-/// The C view of a `KafkaFuture<RecordMetadata>`: resolves to a
-/// `kafka_producer_RecordMetadata_t *` the future owns.
-fn metadata_future(future: &RecordFuture) -> crate::ffi::kafka_future::FfiFuture {
-    // SAFETY: `box_record_metadata` returns an owned record-metadata handle that
-    // `destroy_record_metadata` frees exactly, and nothing else frees it. The handle is an
-    // immutable Rust value behind a `Box` (`Send + Sync`), so it may be freed from any thread and
-    // read through its accessors from several at once.
-    unsafe {
-        map_future_handle(
-            future,
-            |metadata| box_record_metadata(metadata) as *mut c_void,
-            destroy_record_metadata,
-        )
-    }
-}
-
-/// Frees a record-metadata handle held as a future's value (see
-/// [`map_future_handle`]).
-///
-/// # Safety
-///
-/// `element` must be an owned record-metadata handle not yet destroyed.
-unsafe fn destroy_record_metadata(element: *mut c_void) {
-    // SAFETY: Per this function's `# Safety`, `element` is an owned record-metadata handle not yet
-    // destroyed, which is what `kafka_producer_RecordMetadata_destroy` requires.
-    unsafe { kafka_producer_RecordMetadata_destroy(element as *mut _) }
 }
 
 /// The class handle behind `kafka_producer_KafkaProducer_t` and
@@ -995,7 +1097,9 @@ where
     /// [`Client::follows_kafka_producer_close`]).
     ///
     /// `tries_send_inline` is false when a serializer of the producer is a C
-    /// implementation (see [`Client::tries_send_inline`]).
+    /// implementation (see [`Client::tries_send_inline`]); `sends_serialized`
+    /// is true when both are the `NULL` pass-through (see
+    /// [`Client::sends_serialized`]).
     ///
     /// `gate` is the producer's gate ([`ClientGate`]), which its notify hook
     /// and its C interfaces (its C serializers' and C partitioner's adapters)
@@ -1004,6 +1108,7 @@ where
         make: impl FnOnce() -> Result<P, Error>,
         follows_kafka_producer_close: bool,
         tries_send_inline: bool,
+        sends_serialized: bool,
         gate: Arc<ClientGate>,
     ) -> Result<Box<Self>, Error> {
         init_default_logger();
@@ -1014,12 +1119,17 @@ where
         };
         let (submit_tx, submit_rx) = tokio::sync::mpsc::unbounded_channel();
         let dyn_producer: Arc<DynProducerGv> = Arc::clone(&producer) as Arc<DynProducerGv>;
+        let queue = Arc::new(CallbackQueue::with_gate(gate));
+        let results = Arc::new(CallbackResults::new());
         let client = Arc::new(Client {
             producer: Arc::downgrade(&dyn_producer),
+            future_owner: Arc::new(FutureOwner { runtime: Arc::clone(&runtime), queue: Arc::clone(&queue) }),
             runtime,
-            queue: Arc::new(CallbackQueue::with_gate(gate)),
-            results: Arc::new(CallbackResults::new()),
+            sync_target: Arc::new(SyncDeliveryTarget::new(Arc::clone(queue.gate()))),
+            queue,
+            results,
             submit_tx: Mutex::new(Some(submit_tx)),
+            submission_task: OnceLock::new(),
             #[cfg(test)]
             submission_gate: tokio::sync::Mutex::new(()),
             txn_control_busy: AtomicBool::new(false),
@@ -1027,8 +1137,11 @@ where
             tasks: Mutex::new(Vec::new()),
             follows_kafka_producer_close,
             tries_send_inline,
+            sends_serialized,
         });
         let submission = spawn_callback_task(&client.runtime, submission_loop(Arc::clone(&client), submit_rx));
+        // Set before any request can reach the task, since none is queued before `new` returns.
+        let _ = client.submission_task.set(submission.id());
         Ok(Box::new(Self { producer, client, submission }))
     }
 
@@ -1392,12 +1505,19 @@ where
     F: FnOnce(Arc<DynProducerGv>, Duration) -> Fut + Send + 'static,
     Fut: Future<Output = Result<(), Error>> + Send + 'static,
 {
+    // On the submission task the drain could only end after this call returned: a close goes on
+    // without it, as one whose bounded drain ran out of time, while a flush fails in the drain.
+    let skips_drain = matches!(on_cancel, OnCancel::Close) && client.on_submission_task();
     let result = client.producer().and_then(|producer| {
         let task_client = Arc::clone(client);
         // The drain hands over the `send_cb` records, which Java's sends did before the call:
         // no interrupt point.
         let drained = async move {
-            let left = task_client.drain_within(bound).await?;
+            let left = match (skips_drain, bound) {
+                (true, DrainBound::Unbounded) => Duration::MAX,
+                (true, DrainBound::Within(timeout)) => timeout,
+                (false, bound) => task_client.drain_within(bound).await?,
+            };
             // From a delivery callback a `KafkaProducer`'s close does not join its I/O task, as
             // Java's does not from the I/O thread.
             with_invoked_from_callback(in_callback, op(producer, left)).await
@@ -1776,7 +1896,8 @@ pub unsafe extern "C" fn kafka_producer_Producer_init_transactions_cb(
 }
 
 /// `Producer.beginTransaction()`: synchronous in Java and Rust, still
-/// ordered after the queued `send_cb`s like every control operation.
+/// ordered after the sends that returned before it, like every control
+/// operation.
 ///
 /// # Errors
 ///
@@ -2063,13 +2184,11 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_offsets_to_transaction_cb(
 
 /// `Producer.commitTransaction()`, blocking.
 ///
-/// Before it acknowledges its result it waits for the delivery callbacks of
-/// the transaction's records to report through
-/// [`kafka_producer_Producer__set_callback_result`], running the queued
-/// callbacks on the calling thread meanwhile, as Java's `commitTransaction` returns
+/// Before it acknowledges its result it waits until the delivery callbacks of
+/// the transaction's records finished, as Java's `commitTransaction` returns
 /// after the callbacks of the records it flushes; called from inside a
 /// delivery callback it does not wait for them, since that callback cannot
-/// report before it returns. A cancel there returns the interrupt and a
+/// finish before it returns. A cancel there returns the interrupt and a
 /// retry picks the result up.
 ///
 /// # Errors
@@ -2176,13 +2295,11 @@ pub unsafe extern "C" fn kafka_producer_Producer_commit_transaction_cb(
 
 /// `Producer.abortTransaction()`, blocking.
 ///
-/// Before it acknowledges its result it waits for the delivery callbacks of
-/// the transaction's records to report through
-/// [`kafka_producer_Producer__set_callback_result`], running the queued
-/// callbacks on the calling thread meanwhile, as Java's `abortTransaction` returns
+/// Before it acknowledges its result it waits until the delivery callbacks of
+/// the transaction's records finished, as Java's `abortTransaction` returns
 /// after the callbacks of the records it aborts; called from inside a
 /// delivery callback it does not wait for them, since that callback cannot
-/// report before it returns. A cancel there returns the interrupt and a
+/// finish before it returns. A cancel there returns the interrupt and a
 /// retry picks the result up.
 ///
 /// # Errors
@@ -2374,6 +2491,18 @@ pub unsafe extern "C" fn kafka_producer_Producer_send(
 /// - `kafka_common_Error_is_kafka_error` If a Kafka related error occurs that does not belong to
 ///   the public API errors.
 ///
+/// # Translation notes
+///
+/// WARNING: a queued record runs its C serializers and its C partitioner on a
+/// task of the producer's, where Java's `send` runs them on the caller's
+/// thread. When that is the submission task (not the record's own, which it
+/// gets once it waits for metadata or memory), a blocking `flush` or
+/// transaction call made from them fails with a
+/// `kafka_common_Error_is_local_illegal_state_error` error, as it would wait
+/// for that task, and a blocking `close` closes without the records queued
+/// behind it, which the closed producer refuses; Java's calls complete, its
+/// `close` after the earlier sends. The `_cb` forms work there.
+///
 /// # Safety
 ///
 /// `self_` and `record` must be live handles.
@@ -2410,22 +2539,24 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_cb(
 
 /// `Producer.send(ProducerRecord, Callback)`, blocking as
 /// [`kafka_producer_Producer_send`]; `callback` (`NULL` for none) is a
-/// `kafka_producer_Callback_t` whose `on_completion` is queued on the
-/// callback vector when the record is acknowledged or fails, exactly once,
-/// with a `callback_id` it reports through
-/// [`kafka_producer_Producer__set_callback_result`] once it finished. The
-/// callback's `self` must stay alive until then. The registration handle
-/// `callback` is consumed by the call, whatever its outcome (an error in
-/// `*out_err` included): the caller must not use it or pass it to
-/// `kafka_producer_Callback_destroy` afterwards.
+/// `kafka_producer_Callback_t` whose `on_completion` is called when the
+/// record is acknowledged or fails, exactly once, where the callback's
+/// constructor says. The callback's `self` must stay alive until then. A
+/// synchronous `callback` (`kafka_producer_Callback_new`) stays the caller's
+/// and serves every send it is passed to; any other one is consumed by the
+/// call, whatever its outcome (an error in `*out_err` included): the caller
+/// must not use it or pass it to `kafka_producer_Callback_destroy`
+/// afterwards.
 ///
 /// With a callback, the delivered future completes with the record's
-/// outcome only once the callback reported, as Java completes the future
-/// after `onCompletion` returned; an error the callback reports is logged
-/// and leaves that outcome unchanged. A `kafka_common_KafkaFuture_get` on it
-/// runs the queued callbacks on the calling thread while it waits; from
-/// inside the record's own callback it waits forever, as Java's `get` does
-/// on the I/O thread.
+/// outcome only once the callback finished, as Java completes the future
+/// after `onCompletion` returned; an error the callback reports on the I/O
+/// task is logged and leaves that outcome unchanged. An error a synchronous
+/// `callback` stores while this call runs it (for a record that fails inside
+/// the send, or that a `MockProducer` completes inside it) is stored in
+/// `*out_err`, as Java's `send` throws what the callback throws. From
+/// inside the record's own callback a `kafka_common_KafkaFuture_get` on it
+/// waits forever, as Java's `get` does on the I/O thread.
 ///
 /// When this call stores an error in `*out_err`, the callback may still fire
 /// later, exactly once, if the record had reached the accumulator: as in Java's
@@ -2460,8 +2591,11 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_cb(
 ///
 /// # Safety
 ///
-/// `self_` and `record` must be live handles, `callback` null or a live handle
-/// (consumed), `out_err` a valid slot pointing at null.
+/// `self_` and `record` must be live handles, `callback` null or a live
+/// handle, `out_err` a valid slot pointing at null. A `callback` from
+/// `kafka_producer_Callback_new` stays the caller's, reusable and freed with
+/// `kafka_producer_Callback_destroy`; an asynchronous one, which only the
+/// bindings header declares, is consumed by the call.
 ///
 /// The returned future is owned by the caller, freed with `kafka_common_KafkaFuture_destroy`; the
 /// `kafka_producer_RecordMetadata_t *` it resolves to is borrowed from the future, valid until the
@@ -2481,23 +2615,70 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback(
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
     // `client` is used only during the call.
     let client = unsafe { client_ref(self_, "self_") };
-    // SAFETY: Per this function's `# Safety`, `record` is a live handle, as `producer_record_ref`
-    // requires; the reference is only cloned, within this statement.
-    let record = unsafe { producer_record_ref(record, "record") }.clone();
+    // SAFETY: Per this function's `# Safety`, `record` is a live handle, as
+    // `producer_record_with_opaque` requires; the reference is used only during this call, which
+    // sends the record as it is, cloning it only for a producer that takes it by value.
+    let (record, opaque) = unsafe { producer_record_with_opaque(record, "record") };
     // SAFETY: Per this function's `# Safety`, `callback` is null or a live handle, as
     // `delivery_callback` requires.
-    let (callback, completion) = unsafe { delivery_callback(client, callback) }.unzip();
-    let sent = client.producer().and_then(|producer| {
-        block_on(
-            &client.runtime,
+    let (callback, completion) = unsafe { delivery_callback(client, callback, opaque) };
+    // SAFETY: Per this function's `# Safety`, `self_` is a live view, so this export runs on the
+    // producer's live class handle, and `producer` is used only within this call, as
+    // `producer_in_call` requires.
+    let sent = unsafe { client.producer_in_call() }.and_then(|producer| {
+        // Whether the send may be polled first outside the runtime and the scopes below: it
+        // calls no interface method (no serializer, no partitioner), it has no token whose
+        // cancel could reach it, and a callback it fires within the call is not one whose report
+        // `in_send` marks (an asynchronous one).
+        let first_outside = client.sends_serialized
+            && !cancellation.is_registered()
+            && !matches!(callback, Some(RecordCallback::Boxed(_)))
+            && producer.sends_serialized_directly();
+        // The producer's own future, pinned in place rather than boxed: one allocation fewer per
+        // record on the C binding's send path (CLAUDE.md §13).
+        let mut drive = |mut send: PinnedSend<'_>| {
+            // A send that waits for nothing, the usual one, completes here without entering the
+            // runtime or a scope; one that has to wait stops before its wait and goes on below.
+            // So does a send made from a delivery callback on the I/O task, which is inside the
+            // runtime: polled here it needs nothing of it.
+            if first_outside && let Poll::Ready(sent) = first_poll::poll_once(send.as_mut()) {
+                return sent;
+            }
             // A cancellation stops the send at its interrupt points, its wait for metadata or
             // buffer memory, with an `InterruptError` returned as itself: the record is not sent,
             // as after Java's `InterruptException`.
-            cancellation.run(async move { in_send(producer.send_with_callback(record, callback)).await }),
-        )
+            let mut op = pin!(cancellation.run(async move { in_send(send).await }));
+            // A send that waits for nothing is done at its first poll: poll it once here, inside
+            // the runtime's context (its timers, `Handle::current`), and enter `block_on` only
+            // when it has to wait, resuming the same future. A caller inside a runtime goes
+            // straight to `block_on`, which leaves the runtime for the wait.
+            if tokio::runtime::Handle::try_current().is_err() {
+                let first = {
+                    let _enter = client.runtime.enter();
+                    op.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+                };
+                if let Poll::Ready(sent) = first {
+                    return sent;
+                }
+            }
+            block_on(&client.runtime, op)
+        };
+        if client.sends_serialized {
+            // Both serializers pass the bytes through: hand the producer the bytes, so no
+            // serializer runs.
+            producer.drive_send_serialized_with_callback(
+                record,
+                passthrough_bytes,
+                passthrough_bytes,
+                callback,
+                &mut drive,
+            )
+        } else {
+            producer.drive_send_with_callback(record.clone(), callback.map(RecordCallback::into_boxed), &mut drive)
+        }
     });
     match sent {
-        Ok(future) => client.box_send_future(&future, completion),
+        Ok(future) => client.box_send_future(future, completion, opaque),
         // SAFETY: Per this function's `# Safety`, `out_err` is as `fail_with` requires.
         Err(error) => unsafe { fail_with(out_err, error) },
     }
@@ -2522,11 +2703,16 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback(
 /// would have had to wait for is queued with its callback un-invoked: the
 /// callback fires, once, when the queued send resolves the record. With a
 /// callback, the future `cb` receives completes once the callback reported,
-/// as for [`kafka_producer_Producer_send_with_callback`].
+/// as for [`kafka_producer_Producer_send_with_callback`], and `cb` receives
+/// the error a synchronous `callback` stores for a record that fails inside
+/// its send, or that a `MockProducer` completes inside it: inside this call
+/// when the record was tried on the calling thread, later for a queued one.
 ///
-/// As there, the registration handle `callback` is consumed by the call,
-/// whatever its outcome (an error delivered to `cb` included): the caller must
-/// not use it or pass it to `kafka_producer_Callback_destroy` afterwards.
+/// As there, a synchronous `callback` (`kafka_producer_Callback_new`) stays
+/// the caller's and serves every send it is passed to; an asynchronous one is
+/// consumed by the call, whatever its outcome (an error delivered to `cb`
+/// included): the caller must not use it or pass it to
+/// `kafka_producer_Callback_destroy` afterwards.
 ///
 /// # Parameters
 ///
@@ -2549,10 +2735,34 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback(
 /// - `kafka_common_Error_is_kafka_error` If a Kafka related error occurs that does not belong to
 ///   the public API errors.
 ///
+/// # Translation notes
+///
+/// WARNING: a queued record runs its C serializers, its C partitioner and,
+/// when it fails inside its send, a synchronous `callback` on a task of the
+/// producer's, where Java's `send` runs them on the caller's thread. When
+/// that is the submission task (not the record's own, which it gets once it
+/// waits for metadata or memory), a blocking transaction call made from
+/// them, or a blocking `flush` made from the serializers or the partitioner
+/// (from the callback too on a `MockProducer`), fails with a
+/// `kafka_common_Error_is_local_illegal_state_error` error, as it would wait
+/// for that task, and a blocking `close` closes without the records queued
+/// behind it, which the closed producer refuses; Java's calls complete, its
+/// `close` after the earlier sends. The `_cb` forms work there.
+///
+/// WARNING: that synchronous `callback` counts, on either task, as one called
+/// on the I/O thread. On a `KafkaProducer`, both forms of `flush` fail there
+/// with `kafka_common_Error_is_kafka_error`, as inside any delivery callback,
+/// a `close` closes with a zero timeout, aborting the records still buffered,
+/// and a blocking commit or abort returns without waiting for the
+/// transaction's asynchronous callbacks; Java flushes, keeps the timeout and returns after
+/// the callbacks.
+///
 /// # Safety
 ///
 /// `self_` and `record` must be live handles, `callback` null or a live
-/// handle (consumed).
+/// handle. A `callback` from `kafka_producer_Callback_new` stays the caller's,
+/// reusable and freed with `kafka_producer_Callback_destroy`; one from
+/// `kafka_producer_Callback_new_async` is consumed by the call.
 #[ffi_guard(on_panic = |err| {
     // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `completion_sink`
     // requires. The guard runs this only when the body did not return. Every path through the
@@ -2580,12 +2790,14 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback_cb(
     let client = unsafe { client_ref(self_, "self_") };
     #[cfg(test)]
     crate::ffi::common::fail_point::hit();
-    // SAFETY: Per this function's `# Safety`, `record` is a live handle, as `producer_record_ref`
-    // requires; the reference is only cloned, within this call.
-    let record = unsafe { producer_record_ref(record, "record") };
+    // SAFETY: Per this function's `# Safety`, `record` is a live handle, as
+    // `producer_record_with_opaque` requires; the reference is only cloned, within this call.
+    let (record, record_opaque) = unsafe { producer_record_with_opaque(record, "record") };
     // SAFETY: Per this function's `# Safety`, `callback` is null or a live handle, as
     // `delivery_callback` requires.
-    let (callback, completion) = unsafe { delivery_callback(client, callback) }.unzip();
+    let (callback, completion) = unsafe { delivery_callback(client, callback, record_opaque) };
+    // This path keeps a boxed callback: the record may wait on the submission task.
+    let callback = callback.map(RecordCallback::into_boxed);
     let producer = match client.producer() {
         Ok(producer) => producer,
         // SAFETY: `cb` and `opaque` are the pair the C caller passed, neither fired nor handed
@@ -2596,44 +2808,81 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback_cb(
         // A C serializer is waited for on the runtime, by the submission task,
         // never on this thread (see the module docs, "`send_cb` tries the
         // producer first").
-        return queue_send(client, record.clone(), callback, completion, cancellation, cb, opaque);
+        return queue_send(
+            client,
+            record.clone(),
+            callback,
+            completion,
+            cancellation,
+            cb,
+            opaque,
+            record_opaque,
+        );
     }
     // Tried first whatever the queue holds: a queued record does not hold this
     // one back (see the module docs, "`send_cb` tries the producer first").
     let taken = record.clone();
-    let outcome = block_on(
-        &client.runtime,
-        cancellation.run(async move { in_send(producer.try_send(taken, callback)).await }),
-    );
+    let tried = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        block_on(
+            &client.runtime,
+            cancellation.run(async move { in_send(producer.try_send(taken, callback)).await }),
+        )
+    }));
+    let outcome = match tried {
+        Ok(outcome) => outcome,
+        // What a synchronous callback stored for a record that failed, or that a `MockProducer`
+        // completed, inside this try, as Java's `send` throws what the callback throws: this
+        // send's error, delivered inside the call like any other refusal. The guard's `on_panic`
+        // would queue `cb` instead.
+        Err(payload) => match payload.downcast::<CallbackThrow>() {
+            Ok(thrown) => Err(thrown.0),
+            Err(payload) => std::panic::resume_unwind(payload),
+        },
+    };
     let callback = match outcome {
         Ok(TrySendOutcome::Accepted(future)) => {
-            let future = client.box_send_future(&future, completion);
+            let future = client.box_send_future(future, completion, record_opaque);
             // SAFETY: as above: `cb` and `opaque` are the caller's pair, neither fired nor handed
             // over yet.
             return unsafe { complete_send_now(cb, opaque, Ok(future)) };
         },
-        Ok(TrySendOutcome::WouldBlock(callback)) => callback,
+        Ok(TrySendOutcome::WouldBlock(callback)) => callback.map(RecordCallback::into_boxed),
         // SAFETY: as above.
         Err(error) => return unsafe { complete_send_now(cb, opaque, Err(error)) },
     };
     // The producer would have waited: the record goes to the submission task,
     // which tries it again and otherwise waits for it on a task of its own,
     // and `cb` fires once the record was handed over or refused.
-    queue_send(client, record.clone(), callback, completion, cancellation, cb, opaque);
+    queue_send(
+        client,
+        record.clone(),
+        callback,
+        completion,
+        cancellation,
+        cb,
+        opaque,
+        record_opaque,
+    );
 }
 
 /// Queues a record the producer would have had to wait for, for the
 /// submission task, which tries it again on the producer and delivers `cb`
 /// (see [`submission_loop`]); when the task is gone, the producer having been
-/// destroyed, delivers `cb` the error itself, during the call.
+/// destroyed, delivers `cb` the error itself, during the call. `record_opaque`
+/// is the record's opaque, which the metadata of its future carries.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fields of the `SubmitRequest::Send` it builds"
+)]
 fn queue_send(
     client: &Arc<Client>,
     record: GenericRecord,
     callback: Option<Box<dyn Callback>>,
-    completion: Option<KafkaFutureImpl<RecordMetadata>>,
+    completion: Option<DeliveryCompletion>,
     cancellation: Cancellation,
     cb: Required<kafka_producer_Producer_send_cb_t>,
     opaque: *mut c_void,
+    record_opaque: usize,
 ) {
     let opaque = SendPtr(opaque);
     // A poisoned lock still holds a valid sender (see `drain_submitted_sends`).
@@ -2646,6 +2895,7 @@ fn queue_send(
                 cancellation,
                 cb,
                 opaque,
+                record_opaque,
                 ticket: client.queue.ticket(),
             })
             .is_ok(),
@@ -2689,44 +2939,56 @@ unsafe fn complete_send_now(
     unsafe { cb(value, error, opaque) };
 }
 
-/// The Rust delivery callback queuing a C `on_completion`, with the
-/// completion its report resolves, which backs the record's C future (see
-/// `ffi::producer::callback`); `None` without a callback.
+/// The Rust delivery callback queuing a C `on_completion` for a record sent
+/// with `opaque` (see `ffi::producer::callback`); nothing without a callback.
+/// A synchronous handle is only read and gives the inline form, which
+/// allocates nothing; an asynchronous one is consumed into a boxed callback,
+/// with the completion its report resolves, which backs the record's C
+/// future.
 ///
 /// # Safety
 ///
-/// `callback` must be null or a live handle, consumed here.
+/// `callback` must be null or a live handle; an asynchronous one is consumed
+/// here.
 unsafe fn delivery_callback(
     client: &Arc<Client>,
     callback: *mut kafka_producer_Callback_t,
-) -> Option<(Box<dyn Callback>, KafkaFutureImpl<RecordMetadata>)> {
+    opaque: usize,
+) -> (Option<RecordCallback>, Option<DeliveryCompletion>) {
     if callback.is_null() {
-        return None;
+        return (None, None);
+    }
+    // SAFETY: Per this function's `# Safety`, `callback` is a live handle, since it is not null,
+    // as `sync_callback_data` requires.
+    if let Some(data) = unsafe { sync_callback_data(callback, opaque) } {
+        let target = Arc::clone(&client.sync_target);
+        return (Some(RecordCallback::Inline(InlineCallback { target, data })), None);
     }
     let completion = KafkaFutureImpl::new();
     // SAFETY: Per this function's `# Safety`, `callback` is a live handle, since it is not null, which
-    // the caller does not use again, as `take_callback` requires.
-    let callback = unsafe { take_callback(callback) }.into_callback(
-        Arc::clone(&client.queue),
-        Arc::clone(&client.results),
-        completion.clone(),
-    );
-    Some((callback, completion))
+    // the caller does not use again, as `take_delivery_callback` requires.
+    let callback = unsafe {
+        take_delivery_callback(
+            callback,
+            Arc::clone(&client.queue),
+            Arc::clone(&client.results),
+            completion.clone(),
+            opaque,
+        )
+    };
+    (Some(RecordCallback::Boxed(callback)), Some(completion))
 }
 
 // ---------------------------------------------------------------------------
 // Flush, partitions, metrics, close
 // ---------------------------------------------------------------------------
 
-/// `Producer.flush()`, blocking; ordered after the queued `send_cb`s.
+/// `Producer.flush()`, blocking; ordered after the sends that returned before
+/// it.
 ///
 /// Returns once every record sent before it completed and every delivery
-/// callback of those records reported through
-/// [`kafka_producer_Producer__set_callback_result`], as Java's `flush()`
-/// returns after the callbacks ran on the I/O thread. While it waits it runs
-/// the queued callbacks on the calling thread, as
-/// [`kafka_producer_Producer__execute_callbacks`] does, so a caller pumping
-/// the callbacks on this one thread is not left waiting for itself.
+/// callback of those records finished, as Java's `flush()` returns after the
+/// callbacks ran on the I/O thread.
 ///
 /// From inside a delivery callback of a `KafkaProducer` it fails with
 /// `kafka_common_Error_KAFKA` ("KafkaProducer.flush() invocation inside a
@@ -2736,9 +2998,8 @@ unsafe fn delivery_callback(
 ///
 /// A cancelled `cancellation_token` fails it at once with "Flush
 /// interrupted." while a record is in flight or its delivery callback has not
-/// reported (once the callback running on the calling thread returned); that
-/// callback still fires later, through
-/// [`kafka_producer_Producer__execute_callbacks`]. The reports
+/// finished (once a callback running on the calling thread returned); that
+/// callback still fires later. The callbacks
 /// of records that failed inside `send` are no interrupt point. A
 /// `MockProducer`'s flush has none.
 ///
@@ -3040,25 +3301,23 @@ pub unsafe extern "C" fn kafka_producer_Producer_metrics(
 }
 
 /// `Producer.close()`, blocking: `close(Duration.ofMillis(Long.MAX_VALUE))`,
-/// ordered after the queued `send_cb`s. The handle stays valid, to be
-/// destroyed afterwards.
+/// ordered after the sends that returned before it. The handle stays valid,
+/// to be destroyed afterwards.
 ///
 /// Once the producer is closed it waits, without a bound, until every
-/// delivery callback queued by then reported through
-/// [`kafka_producer_Producer__set_callback_result`], as Java's `close`
-/// joins the I/O thread its callbacks run on, running the queued callbacks
-/// on the calling thread meanwhile, as [`kafka_producer_Producer_flush`]
-/// does. From inside a delivery callback it does not wait, and a
+/// delivery callback of the records sent by then finished, as Java's `close`
+/// joins the I/O thread its callbacks run on. From inside a delivery
+/// callback it does not wait, and a
 /// `KafkaProducer` closes as for a zero timeout, as Java does there (see
 /// [`kafka_producer_Producer_close_with_timeout`]).
 ///
 /// A cancelled `cancellation_token` stops the close's join of the I/O task or
-/// its wait for the delivery reports at once (once the callback running on
+/// its wait for the delivery callbacks at once (once a callback running on
 /// the calling thread returned), also when it came before that wait while a
-/// report was pending; the close goes on and reports a
+/// callback was pending; the close goes on and reports a
 /// `kafka_common_Error_is_interrupt_error` error, which Java records before
-/// its close's other errors. The callbacks not reported yet fire later, through
-/// `kafka_producer_Producer__execute_callbacks`; a second, ordinary close
+/// its close's other errors. The callbacks that have not finished still fire
+/// later; a second, ordinary close
 /// joins the I/O task. A `MockProducer`'s close has no interrupt point.
 ///
 /// # Errors
@@ -3216,10 +3475,10 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_cb(
 ///
 /// # Translation notes
 ///
-/// The queued `send_cb`s drain within `timeout`, the close takes the time left, then the queued
-/// delivery callbacks report, run here outside one. A `MockProducer` reads a negative `timeout` as
-/// zero, with no interrupt point. A cancel stops the join and the wait for the reports at once;
-/// the close goes on, and the pending callbacks fire later, through `__execute_callbacks`; a
+/// The sends still queued drain within `timeout`, the close takes the time left, then the
+/// delivery callbacks finish, waited for here outside one. A `MockProducer` reads a negative
+/// `timeout` as zero, with no interrupt point. A cancel stops the join and the wait for the
+/// callbacks at once; the close goes on, and the pending callbacks fire later; a
 /// second, ordinary close joins the I/O task.
 ///
 /// # Safety
@@ -3452,7 +3711,7 @@ pub unsafe extern "C" fn kafka_producer_Producer__set_callbacks_notify(
 }
 
 /// Reports the result of a delivery callback invoked with `callback_id`:
-/// the `kafka_producer_Callback_on_completion_fn_t` of a
+/// the `kafka_producer_Callback_on_completion_async_fn_t` of a
 /// `send_with_callback` / `send_with_callback_cb`. The double underscore
 /// marks a function derived by convention, with no Java counterpart.
 ///
@@ -3461,7 +3720,9 @@ pub unsafe extern "C" fn kafka_producer_Producer__set_callbacks_notify(
 /// callback raised, Java's `onCompletion` throwing, which is logged
 /// ("Error executing user-provided callback on message for topic-partition
 /// '<topic>-<partition>'") and freed, and fails nothing, as in Java's
-/// `ProducerBatch.completeFutureAndFireCallbacks`. `Callback.onCompletion`
+/// `ProducerBatch.completeFutureAndFireCallbacks`, for every record (see
+/// `kafka_producer_Callback_new_async` for the two cases where Java's throw
+/// leaves the call instead). `Callback.onCompletion`
 /// is `void`, so `result` is ignored: pass `NULL`.
 ///
 /// The report completes the record's C future (with the record's own
@@ -3509,8 +3770,15 @@ pub unsafe extern "C" fn kafka_producer_Producer__set_callback_result(
         // SAFETY: Per this function's `# Safety`, `self_` is a live view of the producer that
         // issued the untagged `callback_id`, as `client_ref` requires: a report is never made once
         // the destroy was called, which frees the view at once (`ProducerHandle::destroy`). The
-        // reference is used only to clone the registry's `Arc`, before the report is delivered.
-        let results = Arc::clone(&unsafe { client_ref(self_, "self_") }.results);
+        // reference is used only to read the registry's address and clone its `Arc`, before the
+        // report is delivered.
+        let client = unsafe { client_ref(self_, "self_") };
+        // The delivery whose callback is running on this thread takes the report without the
+        // registry's lock.
+        let Err(error) = callback::report_in_call(Arc::as_ptr(&client.results), callback_id, error) else {
+            return;
+        };
+        let results = Arc::clone(&client.results);
         results.complete(callback_id, result, error);
     }
 }
@@ -3533,12 +3801,13 @@ mod tests {
         kafka_common_KafkaFuture_destroy, kafka_common_KafkaFuture_get, kafka_common_KafkaFuture_get_cb,
         kafka_common_KafkaFuture_get_with_timeout, kafka_common_KafkaFuture_t,
     };
-    use crate::ffi::producer::callback::kafka_producer_Callback_new;
+    use crate::ffi::producer::callback::kafka_producer_Callback_new_async;
     use crate::ffi::producer::mock_producer::{
         kafka_producer_MockProducer__as_Producer, kafka_producer_MockProducer_closed,
         kafka_producer_MockProducer_destroy, kafka_producer_MockProducer_history,
         kafka_producer_MockProducer_with_auto_complete,
     };
+    use crate::ffi::producer::producer_record::producer_record_ref;
     use crate::ffi::producer::producer_record::{
         kafka_producer_ProducerRecord_destroy, kafka_producer_ProducerRecord_new, kafka_producer_ProducerRecord_value,
     };
@@ -3668,6 +3937,7 @@ mod tests {
                 Cancellation::none(),
                 count_send,
                 &sends as *const AtomicI32 as *mut c_void,
+                0,
             );
 
             let client = Arc::clone(client_ref(view, "view"));
@@ -3774,6 +4044,7 @@ mod tests {
                 Cancellation::none(),
                 count_send,
                 &sends as *const AtomicI32 as *mut c_void,
+                0,
             );
             let mut err = std::ptr::null_mut();
             kafka_producer_Producer_flush(view, std::ptr::null(), &raw mut err);
@@ -3844,7 +4115,6 @@ mod tests {
         _self: *mut c_void,
         _metadata: *const kafka_producer_RecordMetadata_t,
         _error: *const kafka_common_Error_t,
-        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         _callback_id: i64,
     ) {
     }
@@ -3867,7 +4137,7 @@ mod tests {
             let mut err = std::ptr::null_mut();
             let future = Future(match with_callback {
                 true => {
-                    let callback = kafka_producer_Callback_new(std::ptr::null_mut(), Some(unreported));
+                    let callback = kafka_producer_Callback_new_async(std::ptr::null_mut(), Some(unreported));
                     kafka_producer_Producer_send_with_callback(view, record, callback, std::ptr::null(), &mut err)
                 },
                 false => kafka_producer_Producer_send(view, record, std::ptr::null(), &mut err),
@@ -4063,6 +4333,7 @@ mod tests {
                 Cancellation::none(),
                 record_send_offset,
                 seen_ptr,
+                0,
             );
 
             // The mock takes the second record at once, although one is queued before it.

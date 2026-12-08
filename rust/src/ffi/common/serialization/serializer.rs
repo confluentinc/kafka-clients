@@ -597,10 +597,8 @@ impl Serializer<GenericValue> for CSerializer {
 /// call that never reports then leaks the handle. The caller owns `self_` and keeps it alive until every
 /// call made through the handle has reported. The functions may be called
 /// from any thread, concurrently, so the C caller is responsible for their
-/// thread-safety on `self_`. A producer's `send_cb` never calls them, or
-/// waits for their report, on the thread calling `send_cb`, so they may
-/// report from that thread once it returned (a single-threaded event loop);
-/// a blocking `send` waits for the report on its calling thread.
+/// thread-safety on `self_`. A blocking `send` waits for the report on its
+/// calling thread.
 ///
 /// # Parameters
 ///

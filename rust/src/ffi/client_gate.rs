@@ -14,8 +14,9 @@
 
 //! The gate between a client's `_destroy` and what runs inside the client:
 //! the C functions of the caller's that the client calls by itself (the notify
-//! hook, a C partitioner, a C serializer or deserializer), and the calls of
-//! the caller's into the C API on the client's handle.
+//! hook, a C partitioner, a C serializer or deserializer, a synchronous
+//! delivery callback), and the calls of the caller's into the C API on the
+//! client's handle.
 //!
 //! A C function enters the gate only while the client is not released,
 //! counting itself as in flight in the same atomic step, and leaves it when it
@@ -62,20 +63,30 @@ pub(crate) enum CFunction {
     Serializer = 2,
     /// A C `Deserializer`.
     Deserializer = 3,
+    /// A synchronous C delivery `Callback`, which the producer calls where
+    /// the record completes (`ffi::producer::callback`).
+    DeliveryCallback = 4,
+    /// A synchronous C `KafkaFuture.BaseFunction`, which runs on the thread
+    /// that completes its future (`ffi::kafka_future`).
+    FutureFunction = 5,
 }
 
 /// Bits of [`ClientGate::state`] per kind: each kind counts its calls in
 /// flight in its own field, so a failed destroy can name them.
-const FIELD_BITS: u32 = 15;
+const FIELD_BITS: u32 = 10;
 const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
 /// Set once the client is released.
 const RELEASED: u64 = 1 << 63;
-const KINDS: [CFunction; 4] = [
+const KINDS: [CFunction; 6] = [
     CFunction::NotifyHook,
     CFunction::Partitioner,
     CFunction::Serializer,
     CFunction::Deserializer,
+    CFunction::DeliveryCallback,
+    CFunction::FutureFunction,
 ];
+// Every kind's count fits below the `RELEASED` bit.
+const _: () = assert!(KINDS.len() as u32 * FIELD_BITS < 63);
 
 impl CFunction {
     fn unit(self) -> u64 {
@@ -88,6 +99,8 @@ impl CFunction {
             Self::Partitioner => "partitioner",
             Self::Serializer => "serializer",
             Self::Deserializer => "deserializer",
+            Self::DeliveryCallback => "delivery callback",
+            Self::FutureFunction => "future function",
         }
     }
 }
@@ -141,6 +154,12 @@ pub(crate) fn in_call<R>(name: &'static str, handle: usize, body: impl FnOnce() 
     CALLS.with(|calls| calls.set(&frame));
     let _restore = Restore(frame.outer);
     body()
+}
+
+/// Whether the current thread is inside a call into the C API ([`in_call`]),
+/// on any handle: a thread of the caller's, not one of a client's own.
+pub(crate) fn is_in_call() -> bool {
+    !CALLS.with(Cell::get).is_null()
 }
 
 /// Records that the innermost call on the current thread works on the client

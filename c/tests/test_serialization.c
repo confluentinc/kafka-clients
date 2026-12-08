@@ -30,6 +30,11 @@
 // deserializers.
 
 #include <confluent_kafka.h>
+/* The callback queue, the `_cb` functions and the asynchronous callbacks,
+ * which confluent_kafka.h leaves to the header for language bindings: this
+ * file tests them next to the C API. A C program includes
+ * confluent_kafka.h alone. */
+#include <confluent_kafka_bindings_only.h>
 #include <ctype.h>
 #include <pthread.h>
 #include <sched.h>

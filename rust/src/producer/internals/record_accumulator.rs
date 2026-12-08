@@ -31,6 +31,8 @@ use bytes::BytesMut;
 use crate::{kafka_debug, kafka_trace, kafka_warn};
 use dashmap::DashMap;
 
+use crate::common::utils::internals::CopyOnWriteMap;
+
 use crate::MetadataSnapshot;
 use crate::common::Cluster;
 use crate::common::Error;
@@ -47,7 +49,9 @@ use crate::common::record::internal::RecordBatch;
 use crate::common::utils::Time;
 use crate::common::utils::internals::ExponentialBackoff;
 use crate::common::utils::internals::LogContext;
+#[cfg(test)]
 use crate::producer::Callback;
+use crate::producer::callback::RecordCallback;
 use crate::producer::internals::BufferPool;
 use crate::producer::internals::BuiltInPartitioner;
 use crate::producer::internals::FutureRecordMetadata;
@@ -143,7 +147,7 @@ pub struct AppendFailure {
     pub error: Error,
     /// The callback, when this append did not consume it. `None` when the caller
     /// passed no callback, or when the callback was already handed to a batch.
-    pub callback: Option<Box<dyn Callback>>,
+    pub callback: Option<RecordCallback>,
     /// The partition the record was being appended to when the append failed.
     ///
     /// Java's `append` tells the caller the partition as soon as it is chosen
@@ -158,14 +162,14 @@ pub struct AppendFailure {
 impl AppendFailure {
     /// An append that failed without ever taking the callback, boxed for the
     /// `Result` position (see the type-level note).
-    pub(crate) fn boxed(error: Error, callback: Option<Box<dyn Callback>>, partition: i32) -> Box<Self> {
+    pub(crate) fn boxed(error: Error, callback: Option<RecordCallback>, partition: i32) -> Box<Self> {
         Box::new(Self { error, callback, partition })
     }
 }
 
 /// The outcome of a `try_append`: the append result plus the callback when the
 /// append did not hand it to a batch, or the failure carrying it back.
-pub(crate) type TryAppendResult = Result<(RecordAppendResult, Option<Box<dyn Callback>>), Box<AppendFailure>>;
+pub(crate) type TryAppendResult = Result<(RecordAppendResult, Option<RecordCallback>), Box<AppendFailure>>;
 
 // A `Box<dyn Callback>` cannot derive `Debug`, but `Debug` is
 // what `Result::unwrap`/`expect` need, so report whether one came back instead.
@@ -211,7 +215,7 @@ pub struct RecordAppendResult {
     outcome: Outcome,
     /// The future for the record metadata. `None` exactly when the record was not appended
     /// (Java's `null`).
-    pub future: Option<Arc<FutureRecordMetadata>>,
+    pub future: Option<FutureRecordMetadata>,
     /// Whether the batch is full.
     pub batch_is_full: bool,
     /// Whether a new batch was created for this append.
@@ -219,7 +223,8 @@ pub struct RecordAppendResult {
     /// The number of bytes appended. For a [`needs_buffer_extension`](Self::needs_buffer_extension)
     /// result, which appended nothing, the slot holds Java's `extensionBytesNeeded` instead, read
     /// through [`extension_bytes_needed`](Self::extension_bytes_needed): sharing it keeps the
-    /// result at its pre-KIP-1332 40 bytes, which every full-strategy append returns.
+    /// result at the 48 bytes it has without that outcome, which every full-strategy append
+    /// returns.
     pub appended_bytes: i32,
     /// The topic-partition the record was actually appended to; `None` exactly when `future` is.
     ///
@@ -270,7 +275,7 @@ impl RecordAppendResult {
     /// cap that would not need an options type for a crate-private signal.
     #[inline]
     pub fn appended_result(
-        future: Arc<FutureRecordMetadata>,
+        future: FutureRecordMetadata,
         batch_is_full: bool,
         new_batch_created: bool,
         appended_bytes: i32,
@@ -381,13 +386,13 @@ impl NodeLatencyStats {
     }
 }
 
-/// A borrowed handle on one partition's batch deque, as
-/// [`TopicInfo::batches`] hands it out.
+/// A shared handle on one partition's batch deque, as [`TopicInfo::batches`]
+/// hands it out.
 ///
 /// A named alias only because the tuple it appears in inside
 /// [`RecordAccumulator::with_in_flight_batch_pool`] is otherwise too complex for
 /// `clippy::type_complexity`.
-type PartitionDequeRef<'a> = dashmap::mapref::one::Ref<'a, i32, Mutex<VecDeque<ProducerBatch>>>;
+type PartitionDequeRef = Arc<Mutex<VecDeque<ProducerBatch>>>;
 
 /// RAII restorer for the Sender-side in-flight batches that
 /// [`RecordAccumulator::with_in_flight_batch_pool`] temporarily removes from
@@ -438,7 +443,7 @@ impl Drop for SenderInFlightRestore<'_> {
 #[doc(alias = "org.apache.kafka.clients.producer.internals.RecordAccumulator$TopicInfo")]
 pub(crate) struct TopicInfo {
     /// Map from partition id to the per-partition batch deque.
-    pub(crate) batches: DashMap<i32, Mutex<VecDeque<ProducerBatch>>>,
+    pub(crate) batches: CopyOnWriteMap<i32, PartitionDequeRef>,
     /// The built-in partitioner for this topic.
     pub(crate) built_in_partitioner: Mutex<BuiltInPartitioner>,
 }
@@ -446,7 +451,10 @@ pub(crate) struct TopicInfo {
 impl TopicInfo {
     #[doc(alias = "org.apache.kafka.clients.producer.internals.RecordAccumulator$TopicInfo#TopicInfo")]
     fn new(built_in_partitioner: BuiltInPartitioner) -> Self {
-        Self { batches: DashMap::new(), built_in_partitioner: Mutex::new(built_in_partitioner) }
+        Self {
+            batches: CopyOnWriteMap::new(),
+            built_in_partitioner: Mutex::new(built_in_partitioner),
+        }
     }
 }
 
@@ -516,7 +524,7 @@ pub struct RecordAccumulator {
     free: Arc<BufferPool>,
     /// Java's `time`.
     pub(crate) time: Arc<dyn Time>,
-    topic_info_map: DashMap<Arc<str>, Arc<TopicInfo>>,
+    topic_info_map: CopyOnWriteMap<Arc<str>, Arc<TopicInfo>>,
     node_stats: DashMap<i32, NodeLatencyStats>,
     incomplete: IncompleteBatches,
     /// The shared transaction state object which tracks producer IDs, epochs, and
@@ -708,7 +716,7 @@ impl RecordAccumulator {
             rack: partitioner_config.rack,
             free: buffer_pool,
             time,
-            topic_info_map: DashMap::new(),
+            topic_info_map: CopyOnWriteMap::new(),
             node_stats: DashMap::new(),
             incomplete: IncompleteBatches::new(),
             transaction_manager,
@@ -805,7 +813,7 @@ impl RecordAccumulator {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         max_time_to_block: i64,
         now_ms: i64,
         cluster: &Cluster,
@@ -864,7 +872,7 @@ impl RecordAccumulator {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         max_time_to_block: i64,
         mut now_ms: i64,
         cluster: &Cluster,
@@ -895,25 +903,15 @@ impl RecordAccumulator {
 
             // check if we have an in-progress batch
             {
-                // Java's `topicInfo.batches.computeIfAbsent(effectivePartition, ..)`. The deque
-                // almost always exists, so take the shard's read lock first and fall back to the
-                // write-locking `entry` only on a miss (Critic 98 P1: the per-append `entry` was
-                // the largest single cost on the send path). Written out here rather than through
-                // `deque_for`, which the chunked path also calls: a shared helper is not inlined
-                // into this path in a fat-LTO build, and that call is measurable per record. The
-                // DashMap guard is dropped at the end of this block, before any potential .await,
-                // so the shard lock is never held across an await point (which would block
-                // ready()/drain() from iterating).
-                let dq_ref = match topic_info.batches.get(&effective_partition) {
-                    Some(deque) => deque,
-                    None => {
-                        topic_info
-                            .batches
-                            .entry(effective_partition)
-                            .or_insert_with(|| Mutex::new(VecDeque::new()));
-                        topic_info.batches.get(&effective_partition).unwrap()
-                    },
-                };
+                // Java's `topicInfo.batches.computeIfAbsent(effectivePartition, ..)`, which reads
+                // first and copies the map only on a miss, the first append to the partition.
+                // Written out here rather than through `deque_for`, which the chunked path also
+                // calls: a shared helper is not inlined into this path in a fat-LTO build, and
+                // that call is measurable per record. The deque lock is released at the end of
+                // this block, before any potential .await.
+                let dq_ref = topic_info
+                    .batches
+                    .compute_if_absent(effective_partition, |_| Arc::new(Mutex::new(VecDeque::new())));
                 let mut deque = dq_ref.lock().unwrap();
 
                 // After taking the lock, validate that the partition hasn't changed and retry.
@@ -943,7 +941,7 @@ impl RecordAccumulator {
                 }
                 callback = returned_callback;
             }
-            // DashMap guard dropped here — safe to .await below.
+            // Deque lock released here — safe to .await below.
 
             // Need a new batch. Allocate a buffer (only once). It lives on the
             // `finally` guard — Java's `ByteBuffer buffer = null` local — not in a
@@ -1051,23 +1049,14 @@ impl RecordAccumulator {
     }
 
     /// The deque of `partition` in `topic_info`, creating it on first use (Java's
-    /// `batches.computeIfAbsent(partition, k -> new ArrayDeque<>())`). Looks it up under the
-    /// shard's read lock first and takes the write lock (`entry`) only when it is missing, which
-    /// is the first append to the partition: `or_insert_with` inserts only when absent, so the
-    /// outcome is the same as an unconditional `entry`. Used by the incremental path; the full
-    /// path writes the same lookup out in place (see `append_inner`).
-    pub(crate) fn deque_for(topic_info: &TopicInfo, partition: i32) -> PartitionDequeRef<'_> {
-        if let Some(deque) = topic_info.batches.get(&partition) {
-            return deque;
-        }
+    /// `batches.computeIfAbsent(partition, k -> new ArrayDeque<>())`), which copies the map
+    /// only when the deque is missing, on the first append to the partition. Used by the
+    /// incremental path; the full path writes the same lookup out in place (see
+    /// `append_inner`).
+    pub(crate) fn deque_for(topic_info: &TopicInfo, partition: i32) -> PartitionDequeRef {
         topic_info
             .batches
-            .entry(partition)
-            .or_insert_with(|| Mutex::new(VecDeque::new()));
-        topic_info
-            .batches
-            .get(&partition)
-            .expect("the deque was inserted just above and is never removed")
+            .compute_if_absent(partition, |_| Arc::new(Mutex::new(VecDeque::new())))
     }
 
     /// The [`TopicInfo`] for the given topic, creating it (with its built-in partitioner) on
@@ -1077,20 +1066,27 @@ impl RecordAccumulator {
     // `inline(always)`: see `update_partition_info_on_append`.
     #[inline(always)]
     pub(crate) fn topic_info_for(&self, topic: &str) -> (Arc<str>, Arc<TopicInfo>) {
-        if let Some(entry) = self.topic_info_map.get(topic) {
-            return (entry.key().clone(), Arc::clone(entry.value()));
+        if let Some((key, topic_info)) = self.topic_info_map.entry_set().get_key_value(topic) {
+            return (Arc::clone(key), Arc::clone(topic_info));
         }
         let topic_arc: Arc<str> = Arc::from(topic);
-        let entry = self.topic_info_map.entry(Arc::clone(&topic_arc)).or_insert_with(|| {
+        let topic_info = self.topic_info_map.compute_if_absent(Arc::clone(&topic_arc), |topic_arc| {
             Arc::new(TopicInfo::new(self.create_built_in_partitioner(
                 &self.log_context,
-                &topic_arc,
+                topic_arc,
                 self.batch_size,
                 self.partitioner_rack_aware,
                 &self.rack,
             )))
         });
-        (entry.key().clone(), Arc::clone(entry.value()))
+        // The map's own key, so every batch of the topic shares one name even when
+        // another task inserted the topic first.
+        let key = self
+            .topic_info_map
+            .entry_set()
+            .get_key_value(topic)
+            .map_or(topic_arc, |(key, _)| Arc::clone(key));
+        (key, topic_info)
     }
 
     /// Update the built-in partitioner for a successful append and return the result. Shared by
@@ -1248,8 +1244,8 @@ impl RecordAccumulator {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
-        try_append: impl FnOnce(&mut VecDeque<ProducerBatch>, Option<Box<dyn Callback>>) -> TryAppendResult,
+        callback: Option<RecordCallback>,
+        try_append: impl FnOnce(&mut VecDeque<ProducerBatch>, Option<RecordCallback>) -> TryAppendResult,
         records_builder_supplier: impl FnOnce() -> Result<MemoryRecordsBuilder, Error>,
         create_producer_batch: impl FnOnce(TopicPartition, MemoryRecordsBuilder, i64) -> Result<ProducerBatch, Error>,
         now_ms: i64,
@@ -1407,7 +1403,7 @@ impl RecordAccumulator {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         deque: &mut VecDeque<ProducerBatch>,
         topic: &Arc<str>,
         partition: i32,
@@ -1467,7 +1463,7 @@ impl RecordAccumulator {
     /// `Box<dyn Callback>` is not `Clone` and fires once, so handing it back is
     /// the only way.
     pub(crate) fn closed_while_send_in_progress(
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         partition: i32,
     ) -> Box<AppendFailure> {
         AppendFailure::boxed(
@@ -1510,11 +1506,9 @@ impl RecordAccumulator {
     #[doc(alias = "org.apache.kafka.clients.producer.internals.RecordAccumulator#expiredBatches")]
     pub fn expired_batches(&self, now: i64) -> Vec<ProducerBatch> {
         let mut expired = Vec::new();
-        for topic_info_ref in self.topic_info_map.iter() {
-            let topic_info = topic_info_ref.value();
-            for deque_ref in topic_info.batches.iter() {
-                let deque_mutex = deque_ref.value();
-                let mut deque = deque_mutex.lock().unwrap();
+        for topic_info in self.topic_info_map.entry_set().values() {
+            for deque_ref in topic_info.batches.entry_set().values() {
+                let mut deque = deque_ref.lock().unwrap();
                 while let Some(batch) = deque.front() {
                     if batch.has_reached_delivery_timeout(self.delivery_timeout_ms as i64, now) {
                         let mut batch = deque.pop_front().unwrap();
@@ -1555,11 +1549,8 @@ impl RecordAccumulator {
         batch.reenqueued(now);
         let tp = batch.topic_partition.clone();
         let (_topic_arc, topic_info) = self.topic_info_for(tp.topic());
-        let dq_entry = topic_info
-            .batches
-            .entry(tp.partition())
-            .or_insert_with(|| Mutex::new(VecDeque::new()));
-        let mut deque = dq_entry.value().lock().unwrap();
+        let dq_entry = Self::deque_for(&topic_info, tp.partition());
+        let mut deque = dq_entry.lock().unwrap();
         if self.transaction_manager.is_some() {
             self.insert_in_sequence_order(&mut deque, batch)
         } else {
@@ -1746,8 +1737,10 @@ impl RecordAccumulator {
         // Borrowed from the snapshot's leader nodes: no rack string is copied.
         let mut partition_leader_racks: Option<Vec<Option<&str>>> = None;
 
-        if self.enable_adaptive_partitioning && topic_info.batches.len() >= cluster.partitions_for_topic(topic).len() {
-            let len = topic_info.batches.len();
+        // One read of the copy-on-write map, so the sizes below match the entries walked.
+        let batches = topic_info.batches.entry_set();
+        if self.enable_adaptive_partitioning && batches.len() >= cluster.partitions_for_topic(topic).len() {
+            let len = batches.len();
             queue_sizes = Some(vec![0; len]);
             partition_ids = Some(vec![0; len]);
             partition_leader_racks = Some(vec![None; len]);
@@ -1756,9 +1749,7 @@ impl RecordAccumulator {
         let mut queue_sizes_index: i32 = -1;
         let exhausted = self.free.queued() > 0;
 
-        for entry in topic_info.batches.iter() {
-            let partition = *entry.key();
-            let deque_mutex = entry.value();
+        for (&partition, deque_mutex) in batches.iter() {
             let part = TopicPartition::new(Arc::clone(topic), partition);
 
             let leader = cluster.leader_for(&part);
@@ -1857,9 +1848,7 @@ impl RecordAccumulator {
             .as_ref()
             .is_some_and(|transaction_manager| transaction_manager.lock().unwrap().is_completing());
 
-        for entry in self.topic_info_map.iter() {
-            let topic = entry.key();
-            let topic_info = entry.value();
+        for (topic, topic_info) in self.topic_info_map.entry_set().iter() {
             next_ready_check_delay_ms = self.partition_ready(
                 metadata_snapshot,
                 now_ms,
@@ -1878,10 +1867,9 @@ impl RecordAccumulator {
     /// Check whether there are any batches which haven't been drained.
     #[doc(alias = "org.apache.kafka.clients.producer.internals.RecordAccumulator#hasUndrained")]
     pub fn has_undrained(&self) -> bool {
-        for topic_info_ref in self.topic_info_map.iter() {
-            let topic_info = topic_info_ref.value();
-            for deque_ref in topic_info.batches.iter() {
-                let deque = deque_ref.value().lock().unwrap();
+        for topic_info in self.topic_info_map.entry_set().values() {
+            for deque_ref in topic_info.batches.entry_set().values() {
+                let deque = deque_ref.lock().unwrap();
                 if !deque.is_empty() {
                     return true;
                 }
@@ -2087,7 +2075,7 @@ impl RecordAccumulator {
             }
 
             let topic_info = match self.topic_info_map.get(tp.topic()) {
-                Some(ti) => Arc::clone(ti.value()),
+                Some(ti) => ti,
                 None => {
                     if start == drain_index {
                         break;
@@ -2229,7 +2217,7 @@ impl RecordAccumulator {
     /// Get the deque size for the given topic-partition.
     pub fn deque_size(&self, tp: &TopicPartition) -> usize {
         let topic_info = match self.topic_info_map.get(tp.topic()) {
-            Some(ti) => Arc::clone(ti.value()),
+            Some(ti) => ti,
             None => return 0,
         };
         match topic_info.batches.get(&tp.partition()) {
@@ -2387,9 +2375,8 @@ impl RecordAccumulator {
     /// forever and `Sender.maybeAbortBatches` would re-abort on every `runOnce`.
     #[doc(alias = "org.apache.kafka.clients.producer.internals.RecordAccumulator#abortBatches")]
     pub(crate) fn abort_batches(&self, reason: Error) {
-        for topic_info_ref in self.topic_info_map.iter() {
-            let topic_info = topic_info_ref.value();
-            for deque_ref in topic_info.batches.iter() {
+        for topic_info in self.topic_info_map.entry_set().values() {
+            for deque_ref in topic_info.batches.entry_set().values() {
                 loop {
                     // Java holds `synchronized (dq)` only for `abortRecordAppends()`
                     // and the removal, then calls `batch.abort(reason)` *outside* it
@@ -2402,7 +2389,7 @@ impl RecordAccumulator {
                     // panics again and the Sender's `catch_unwind` recovers into an
                     // unbounded re-panic loop.
                     let mut batch = {
-                        let mut deque = deque_ref.value().lock().unwrap();
+                        let mut deque = deque_ref.lock().unwrap();
                         match deque.pop_front() {
                             Some(mut batch) => {
                                 batch.abort_record_appends();
@@ -2460,11 +2447,11 @@ impl RecordAccumulator {
     /// Test-only. Java's `SenderTest` reaches these through
     /// `accumulator.getDeque(tp)` (package-private) and asserts on
     /// `peekFirst().baseSequence()` / `peekLast().baseSequence()`; the Rust deques are
-    /// behind a `DashMap` of `Mutex`es, so the sequences are collected here instead of
+    /// behind a `CopyOnWriteMap` of `Mutex`es, so the sequences are collected here instead of
     /// handing out a guard.
     #[cfg(test)]
     pub(crate) fn base_sequences_for_test(&self, tp: &TopicPartition) -> Vec<i32> {
-        let Some(topic_info) = self.topic_info_map.get(tp.topic()).map(|ti| Arc::clone(ti.value())) else {
+        let Some(topic_info) = self.topic_info_map.get(tp.topic()) else {
             return Vec::new();
         };
         match topic_info.batches.get(&tp.partition()) {
@@ -2483,10 +2470,7 @@ impl RecordAccumulator {
         f: impl FnOnce(&mut VecDeque<ProducerBatch>) -> R,
     ) -> R {
         let (_, topic_info) = self.topic_info_for(tp.topic());
-        let deque_ref = topic_info
-            .batches
-            .entry(tp.partition())
-            .or_insert_with(|| Mutex::new(VecDeque::new()));
+        let deque_ref = Self::deque_for(&topic_info, tp.partition());
         let mut deque = deque_ref.lock().unwrap();
         f(&mut deque)
     }
@@ -2509,7 +2493,7 @@ impl RecordAccumulator {
         use crate::common::header::Header;
         use crate::common::record::internal::Record;
 
-        let Some(topic_info) = self.topic_info_map.get(tp.topic()).map(|ti| Arc::clone(ti.value())) else {
+        let Some(topic_info) = self.topic_info_map.get(tp.topic()) else {
             return Vec::new();
         };
         let Some(deque) = topic_info.batches.get(&tp.partition()) else {
@@ -2571,7 +2555,7 @@ impl RecordAccumulator {
         topic: &str,
         f: impl FnOnce(&BuiltInPartitioner) -> R,
     ) -> R {
-        let topic_info = Arc::clone(self.topic_info_map.get(topic).expect("topic must be known").value());
+        let topic_info = self.topic_info_map.get(topic).expect("topic must be known");
         let partitioner = topic_info.built_in_partitioner.lock().unwrap();
         f(&partitioner)
     }
@@ -2675,9 +2659,8 @@ impl RecordAccumulator {
     #[doc(alias = "org.apache.kafka.clients.producer.internals.RecordAccumulator#abortUndrainedBatches")]
     pub fn abort_undrained_batches(&self, reason: Error) {
         let has_transaction_manager = self.transaction_manager.is_some();
-        for topic_info_ref in self.topic_info_map.iter() {
-            let topic_info = topic_info_ref.value();
-            for deque_ref in topic_info.batches.iter() {
+        for topic_info in self.topic_info_map.entry_set().values() {
+            for deque_ref in topic_info.batches.entry_set().values() {
                 // As in `abort_batches`, Java releases `synchronized (dq)` before
                 // `batch.abort(reason)`
                 // (`org.apache.kafka.clients.producer.internals.RecordAccumulator#abortUndrainedBatches`), so the
@@ -2687,7 +2670,7 @@ impl RecordAccumulator {
                 let mut i = 0;
                 loop {
                     let mut batch = {
-                        let mut deque = deque_ref.value().lock().unwrap();
+                        let mut deque = deque_ref.lock().unwrap();
                         if i >= deque.len() {
                             break;
                         }
@@ -2775,27 +2758,22 @@ impl RecordAccumulator {
         extra_batch: Option<(TopicPartition, &mut ProducerBatch)>,
         f: impl FnOnce(&mut InFlightBatchPool<'_>) -> R,
     ) -> R {
-        // Pass 1: own an `Arc<TopicInfo>` per requested partition, which releases
-        // the outer `DashMap` shard guard immediately.
+        // Pass 1: own an `Arc<TopicInfo>` per requested partition.
         let topics: Vec<(&TopicPartition, Arc<TopicInfo>)> = partitions
             .iter()
-            .filter_map(|tp| {
-                self.topic_info_map
-                    .get(tp.topic())
-                    .map(|topic_info| (tp, Arc::clone(topic_info.value())))
-            })
+            .filter_map(|tp| self.topic_info_map.get(tp.topic()).map(|topic_info| (tp, topic_info)))
             .collect();
         // Pass 2: borrow the per-partition deque mutexes out of the (now immutable)
         // `topics`. The `Ref` guards must outlive the `MutexGuard`s below, so they
         // need their own binding.
-        let deques: Vec<(&TopicPartition, PartitionDequeRef<'_>)> = topics
+        let deques: Vec<(&TopicPartition, PartitionDequeRef)> = topics
             .iter()
             .filter_map(|(tp, topic_info)| topic_info.batches.get(&tp.partition()).map(|deque| (*tp, deque)))
             .collect();
         // Pass 3: lock every deque (rules §3: before the manager lock, which `f`
         // takes).
         let mut guards: Vec<(&TopicPartition, std::sync::MutexGuard<'_, VecDeque<ProducerBatch>>)> =
-            deques.iter().map(|(tp, deque)| (*tp, deque.value().lock().unwrap())).collect();
+            deques.iter().map(|(tp, deque)| (*tp, deque.lock().unwrap())).collect();
         // Remove each requested partition's Sender-side batches into an RAII guard
         // that re-inserts them on drop (see [`SenderInFlightRestore`]). Declared
         // BEFORE `pool` so it drops *after* it — locals drop in reverse declaration
@@ -2877,10 +2855,7 @@ impl RecordAccumulator {
         let tp = big_batch.topic_partition.clone();
 
         let (_topic_arc, topic_info) = self.topic_info_for(tp.topic());
-        let dq_entry = topic_info
-            .batches
-            .entry(tp.partition())
-            .or_insert_with(|| Mutex::new(VecDeque::new()));
+        let dq_entry = Self::deque_for(&topic_info, tp.partition());
 
         // Java's caller does `accumulator.splitAndReenqueue(batch)` and then
         // `maybeRemoveAndDeallocateBatch(batch)` (the five-argument `completeBatch` of
@@ -2899,7 +2874,7 @@ impl RecordAccumulator {
         // partition's deque is locked (a callback could re-enter the send path).
         let mut failed: Vec<(ProducerBatch, Error)> = Vec::new();
         {
-            let mut deque = dq_entry.value().lock().unwrap();
+            let mut deque = dq_entry.lock().unwrap();
             while let Some(batch) = sub_batches.pop_back() {
                 self.incomplete.add(Arc::clone(&batch.produce_future));
                 // We treat the newly split batches as if they are not even tried.
@@ -3316,11 +3291,13 @@ mod tests {
     }
 
     /// Rust-only (DoD #10, Critic 98 F1): every full-strategy append returns a
-    /// `RecordAppendResult`, so the KIP-1332 outcome must not widen it past its pre-KIP-1332
-    /// 40 bytes (the extension size shares `appended_bytes`).
+    /// `RecordAppendResult`, so the KIP-1332 outcome must not widen it (the
+    /// extension size shares `appended_bytes`). It is 48 bytes: 40 before KIP-1332, plus 8 since it
+    /// holds the record's future itself (the batch's result and the record's index) and no longer
+    /// a pointer to one allocated per record.
     #[test]
-    fn test_record_append_result_stays_forty_bytes() {
-        assert_eq!(40, std::mem::size_of::<RecordAppendResult>());
+    fn test_record_append_result_stays_forty_eight_bytes() {
+        assert_eq!(48, std::mem::size_of::<RecordAppendResult>());
         let extension = RecordAppendResult::needs_extension(4096);
         assert!(extension.needs_buffer_extension());
         assert_eq!(4096, extension.extension_bytes_needed());
@@ -4700,7 +4677,7 @@ mod tests {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             });
             accum
-                .append(TOPIC, i % 3, 0, Some(&k), Some(&v), &[], Some(cb), 0, now, &cluster)
+                .append(TOPIC, i % 3, 0, Some(&k), Some(&v), &[], Some(cb.into()), 0, now, &cluster)
                 .await
                 .unwrap();
         }
@@ -4770,7 +4747,7 @@ mod tests {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             });
             accum
-                .append(TOPIC, i % 3, 0, Some(&k), Some(&v), &[], Some(cb), 0, now, &cluster)
+                .append(TOPIC, i % 3, 0, Some(&k), Some(&v), &[], Some(cb.into()), 0, now, &cluster)
                 .await
                 .unwrap();
         }
@@ -4833,14 +4810,14 @@ mod tests {
         let cb1: Box<dyn Callback> = Box::new(move |_meta: Option<&RecordMetadata>, _err: Option<&Error>| {
             acked1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
-        let future1 = batch.try_append(now, None, Some(&v), &[], Some(cb1), now);
+        let future1 = batch.try_append(now, None, Some(&v), &[], Some(cb1.into()), now);
         assert!(future1.is_ok());
 
         let acked2 = Arc::clone(&acked);
         let cb2: Box<dyn Callback> = Box::new(move |_meta: Option<&RecordMetadata>, _err: Option<&Error>| {
             acked2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
-        let future2 = batch.try_append(now, None, Some(&v), &[], Some(cb2), now);
+        let future2 = batch.try_append(now, None, Some(&v), &[], Some(cb2.into()), now);
         assert!(future2.is_ok());
         batch.close();
 
@@ -5393,7 +5370,7 @@ mod tests {
     /// (rack0) holds 2 batches and p2 (rack1) 1, so the in-rack table holds p0 at 0 and
     /// p1 at 2: `max + 1 = 3`, frequencies 3 + 1, range end 4. Were the rack written
     /// only for a non-empty deque, p0 would drop out of the table (range end 1). This
-    /// does not depend on the `DashMap` iteration order.
+    /// does not depend on the map's iteration order.
     #[tokio::test]
     async fn test_rack_slot_kept_for_drained_in_rack_partition() {
         let config = PartitionerConfig::new(true, 0, true, "rack0").unwrap();
@@ -5755,9 +5732,8 @@ mod tests {
         append_one(&accum, metadata.cluster(), now).await;
         let mut deque_batch = {
             let topic_info = accum.topic_info_map.get(TOPIC).expect("topic present");
-            let topic_info = Arc::clone(topic_info.value());
             let deque = topic_info.batches.get(&0).expect("deque present");
-            deque.value().lock().unwrap().pop_front().expect("one batch")
+            deque.lock().unwrap().pop_front().expect("one batch")
         };
         deque_batch.close();
         // The batch is handed back in the `Err` payload (not dropped), so the caller
@@ -5830,9 +5806,8 @@ mod tests {
         accum.reenqueue(batch0, now).expect("tracked");
 
         let topic_info = accum.topic_info_map.get(TOPIC).expect("topic present");
-        let topic_info = Arc::clone(topic_info.value());
         let deque = topic_info.batches.get(&0).expect("deque present");
-        let deque = deque.value().lock().unwrap();
+        let deque = deque.lock().unwrap();
         assert_eq!(
             deque.iter().map(|b| b.base_sequence()).collect::<Vec<_>>(),
             vec![0, 1, 2],
@@ -5903,9 +5878,8 @@ mod tests {
         assert!(num_split > 1, "expected more than one sub-batch, got {num_split}");
 
         let topic_info = accum.topic_info_map.get(TOPIC).expect("topic present");
-        let topic_info = Arc::clone(topic_info.value());
         let deque = topic_info.batches.get(&0).expect("deque present");
-        let deque = deque.value().lock().unwrap();
+        let deque = deque.lock().unwrap();
         assert_eq!(deque.len(), num_split);
         let sequences: Vec<i32> = deque.iter().map(|b| b.base_sequence()).collect();
         assert!(
@@ -6003,10 +5977,9 @@ mod tests {
 
         // No sub-batch may be left enqueued when all of them failed to re-track.
         let topic_info = accum.topic_info_map.get(TOPIC).expect("topic present");
-        let topic_info = Arc::clone(topic_info.value());
         if let Some(deque) = topic_info.batches.get(&0) {
             assert!(
-                deque.value().lock().unwrap().is_empty(),
+                deque.lock().unwrap().is_empty(),
                 "a sub-batch that failed to re-track must not stay in the deque"
             );
         }
@@ -6387,7 +6360,7 @@ mod tests {
         });
         // `RecordAppendResult` is not `Debug`, so unwrap the error by hand.
         let err = match accum
-            .append(TOPIC, 1, 0, Some(&k), Some(&v), &[], Some(callback), 0, now, &cluster)
+            .append(TOPIC, 1, 0, Some(&k), Some(&v), &[], Some(callback.into()), 0, now, &cluster)
             .await
         {
             Ok(_) => panic!("the allocation should fail"),
@@ -6424,7 +6397,18 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         let err = match accum
-            .append(TOPIC, 0, 0, Some(&key()), Some(&value()), &[], Some(callback), 0, now, &cluster)
+            .append(
+                TOPIC,
+                0,
+                0,
+                Some(&key()),
+                Some(&value()),
+                &[],
+                Some(callback.into()),
+                0,
+                now,
+                &cluster,
+            )
             .await
         {
             Ok(_) => panic!("appending to a closed accumulator should fail"),
@@ -6966,5 +6950,83 @@ mod tests {
 
         let after = sender_map_addrs(&sender_batches);
         assert_eq!(before, after, "every removed batch is restored to the Sender map on unwind");
+    }
+
+    /// Appends `num_records` records over three partitions, each with the
+    /// inline callback of `target` whose id is its index, and drains what is
+    /// ready.
+    async fn append_inline_and_drain(
+        target: &Arc<crate::producer::callback::RecordingInlineTarget>,
+        num_records: i32,
+    ) -> (RecordAccumulator, HashMap<i32, Vec<ProducerBatch>>, i32) {
+        use crate::producer::callback::RecordingInlineTarget;
+        let n1 = node1();
+        let accum = create_test_accumulator(
+            128 + RecordBatch::RECORD_BATCH_OVERHEAD as i32,
+            64 * 1024,
+            Compression::none().build(),
+            i32::MAX,
+        );
+        let metadata =
+            make_metadata_snapshot(std::slice::from_ref(&n1), TOPIC, &[(0, Some(0)), (1, Some(0)), (2, Some(1))]);
+        let cluster = metadata.cluster().clone();
+        let (k, v) = (key(), value());
+        for i in 0..num_records {
+            let callback = RecordingInlineTarget::callback(target, i as usize);
+            accum
+                .append(TOPIC, i % 3, 0, Some(&k), Some(&v), &[], Some(callback), 0, 0, &cluster)
+                .await
+                .unwrap();
+        }
+        let result = accum.ready(&metadata, 0);
+        let drained = accum.drain(&metadata, &result.ready_nodes, i32::MAX, 0).expect("drain");
+        let num_drained = drained.values().flatten().map(|batch| batch.record_count).sum();
+        assert!(num_drained > 0 && num_drained < num_records);
+        (accum, drained, num_drained)
+    }
+
+    /// Close's `abort_undrained_batches` and `abort_incomplete_batches` call
+    /// the inline callback of every record they abort once, with the sentinel
+    /// metadata and the abort's error.
+    #[tokio::test]
+    async fn inline_callbacks_fire_once_when_close_aborts_the_batches() {
+        use crate::producer::callback::RecordingInlineTarget;
+        let num_records = 30;
+        let failed = |calls: &[crate::producer::callback::RecordedCall], message: &str| {
+            for (id, metadata, error) in calls {
+                let metadata = metadata.as_ref().expect("the sentinel metadata");
+                assert_eq!(RecordMetadata::INVALID_OFFSET, metadata.offset(), "record {id}");
+                assert_eq!(Some(message), error.as_deref(), "record {id}");
+            }
+        };
+
+        // Undrained batches, aborted without waiting.
+        let target = Arc::new(RecordingInlineTarget::default());
+        let (accum, _drained, num_drained) = append_inline_and_drain(&target, num_records).await;
+        accum.abort_undrained_batches(Error::with_message(Errors::UnknownServerError, "test cause"));
+        let calls = target.sorted_calls();
+        assert_eq!(
+            (num_records - num_drained) as usize,
+            calls.len(),
+            "one call per undrained record"
+        );
+        let ids: HashSet<usize> = calls.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(calls.len(), ids.len(), "no record called twice");
+        failed(&calls, "test cause");
+
+        // Every incomplete batch, the drained ones aborted by the Sender first.
+        let target = Arc::new(RecordingInlineTarget::default());
+        let (accum, drained, _) = append_inline_and_drain(&target, num_records).await;
+        for batch in drained.values().flatten() {
+            batch.abort(Error::kafka_message("Producer is closed forcefully."));
+        }
+        accum.abort_incomplete_batches().await;
+        let calls = target.sorted_calls();
+        assert_eq!(
+            (0..num_records as usize).collect::<Vec<_>>(),
+            calls.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            "one call per record"
+        );
+        failed(&calls, "Producer is closed forcefully.");
     }
 }

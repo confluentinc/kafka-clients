@@ -64,8 +64,9 @@
 //! call, `f_cb` until its completion is queued. The invokers of an interface a
 //! caller implements take no token; the methods a caller implements receive,
 //! before `callback_id`, the token of the client call that runs them, `NULL`
-//! when it has none (always for a `Callback`, for `configure` and through an
-//! invoker), valid until they report; one that sees the cancel stops itself by
+//! when it has none (for `configure` and through an invoker), valid until
+//! they report, except a delivery callback and the function of a future,
+//! which no call runs and which take no token; one that sees the cancel stops itself by
 //! reporting `kafka_common_Error_interrupt`, and the call fails with its first
 //! error. `kafka_CancellationToken_on_cancel` registers a hook that `cancel`
 //! runs once, on its thread, in order (at once on a cancelled token), removed
@@ -145,7 +146,7 @@
 //! and none starts, so their opaques can be freed. Anything called on the
 //! handle afterwards, a late `__set_callback_result` included, is the
 //! caller's error, which cannot be detected. The client's event loop then finishes by
-//! itself on the client's runtime ([`common::ClientRuntime`]), as Java's I/O
+//! itself on the client's runtime (`common::ClientRuntime`), as Java's I/O
 //! thread outlives a collected client, and the runtime stops once that work
 //! and every future of the client are gone. Each module's "Destroy" section
 //! says what that work is.
@@ -162,15 +163,20 @@
 //! headers over the same library:
 //!
 //! - `confluent_kafka.h`, for C users: the functions above, where only those
-//!   that are fallible in Rust take `out_err`;
+//!   that are fallible in Rust take `out_err`, without the client's callback
+//!   queue and what feeds it (the `_cb` functions, the asynchronous delivery
+//!   callback and future function), which a C program, calling the blocking
+//!   functions with synchronous callbacks, never uses
+//!   (`build_support/c_header.rs`, `cargo xtask lint-custom`
+//!   `check-c-header-callback-queue`);
 //! - `confluent_kafka_bindings.h`, for language bindings: the same types, and
 //!   a form of every function that reports every failure, a caught panic
 //!   included, through a trailing `kafka_common_Error_t **out_err`.
 //!
-//! | `f` in `confluent_kafka.h` | in `confluent_kafka_bindings.h` |
+//! | `f` | in `confluent_kafka_bindings.h` |
 //! |---|---|
 //! | fallible: `T f(args, kafka_common_Error_t **out_err)` | `f` itself |
-//! | a `_cb` function | `f_cb` itself: its completion reports every outcome, a caught panic included |
+//! | a `_cb` function, which `confluent_kafka.h` leaves out | `f_cb` itself: its completion reports every outcome, a caught panic included |
 //! | any other `T f(args)`, `void` included | only `T f_err(args, kafka_common_Error_t **out_err)`, which [`ffi_guard`] emits beside `f`: on a caught panic it stores the error in `*out_err` and returns the failure value of its return type where `f` aborts, otherwise it returns what `f` returns |
 //!
 //! A twin has the documentation and the preconditions of `f`, and a caught
@@ -178,9 +184,13 @@
 //! same contract everywhere: not null (the process aborts on an error to
 //! store otherwise), `*out_err` null on entry, written only on failure. A program includes one of the two headers, never both, since
 //! they declare the same types. The function-pointer typedefs (interface
-//! methods, `_cb_t` completions, the `__set_callbacks_notify` hook) are the
-//! same in both: they are implemented by the caller, not exported.
-//! `ffi::tests` pins both headers against the exports.
+//! methods) are the same in both: they are implemented by the caller, not
+//! exported; those only a function left out of `confluent_kafka.h` uses
+//! (`_cb_t` completions, the `__set_callbacks_notify` hook, an asynchronous
+//! method) are left out with it. `build.rs` also writes
+//! `confluent_kafka_bindings_only.h`, what `confluent_kafka.h` leaves out
+//! under the exported names, for the C tests of this repository alone.
+//! `ffi::tests` pins the headers against the exports.
 //!
 //! # Feature Gate
 //!
@@ -203,9 +213,19 @@ pub(crate) mod util;
 /// caller; see the module docs and the `ffi-macros` crate.
 pub(crate) use ffi_macros::ffi_guard;
 
+// The rule `build.rs` applies to leave the callback queue out of
+// `confluent_kafka.h`, compiled here for `tests` to pin the generated headers
+// against it.
+#[cfg(test)]
+#[path = "../../build_support/c_header.rs"]
+mod c_header;
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
+
+    use super::c_header;
 
     /// Every Rust file under `src/ffi`, with its path relative to the crate root
     /// and its source text, in a stable order.
@@ -362,10 +382,12 @@ mod tests {
         names
     }
 
-    /// `confluent_kafka.h` declares the exports, and `confluent_kafka_bindings.h`
+    /// `confluent_kafka.h` declares the exports a C program uses (all but the
+    /// callback queue and what feeds it, which `confluent_kafka_bindings_only.h`
+    /// declares), and `confluent_kafka_bindings.h`
     /// (written by `build.rs`) the fallible ones and the `_cb` ones under their
     /// own names and every other one as its `_err` twin, which `#[ffi_guard]`
-    /// emits: both are pinned against the source, so a header that lost or
+    /// emits: all are pinned against the source, so a header that lost or
     /// gained a function, or a twin that `build.rs` and the macro name or
     /// select differently, fails here. A fallible export is one whose last
     /// parameter is `out_err`; no other parameter is named so. No export of its
@@ -389,7 +411,15 @@ mod tests {
         names.sort();
         let hand_written: Vec<&String> = names.iter().filter(|name| name.ends_with("_err")).collect();
         assert!(hand_written.is_empty(), "exports named like an `_err` twin: {hand_written:?}");
-        assert_eq!(declared_functions("confluent_kafka.h"), names);
+        let (bindings_only, c_program): (Vec<String>, Vec<String>) =
+            names.iter().cloned().partition(|name| c_header::is_bindings_only(name));
+        assert_eq!(declared_functions("confluent_kafka.h"), c_program);
+        assert_eq!(declared_functions("confluent_kafka_bindings_only.h"), bindings_only);
+        assert!(
+            bindings_only.len() >= 117,
+            "only {} bindings-only exports found",
+            bindings_only.len()
+        );
         let mut bindings: Vec<String> = exports
             .iter()
             .map(|(name, _, signature)| {
@@ -408,6 +438,33 @@ mod tests {
             .count();
         assert!(names.len() >= 2315, "only {} exported functions found", names.len());
         assert!(plain >= 261, "only {plain} fallible or `_cb` exports found");
+    }
+
+    /// `confluent_kafka.h`, the header for C programs, holds nothing of a
+    /// client's callback queue: it neither declares nor mentions, in a doc or
+    /// in its preamble, a function or a typedef that only
+    /// `confluent_kafka_bindings.h` declares (`build_support/c_header.rs`;
+    /// `cargo xtask lint-custom check-c-header-callback-queue` reports the doc
+    /// at its source).
+    #[test]
+    fn test_c_header_holds_nothing_of_the_callback_queue() {
+        let read = |header: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/include").join(header);
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        };
+        // A function-pointer typedef is `typedef <ret> (*<name>)(<args>);`.
+        let typedefs: BTreeSet<String> = read("confluent_kafka_bindings_only.h")
+            .lines()
+            .filter(|line| line.starts_with("typedef"))
+            .filter_map(|line| line.split_once("(*")?.1.split_once(')').map(|(name, _)| name.to_owned()))
+            .collect();
+        assert!(typedefs.len() >= 109, "only {} bindings-only typedefs found", typedefs.len());
+        let lines: Vec<String> = read("confluent_kafka.h").lines().map(str::to_owned).collect();
+        let mentions = c_header::bindings_only_mentions(&lines, &typedefs);
+        assert!(
+            mentions.is_empty(),
+            "confluent_kafka.h names what only confluent_kafka_bindings.h declares: {mentions:?}"
+        );
     }
 
     /// Whether `text` names the identifier `out_err`, not merely contains it

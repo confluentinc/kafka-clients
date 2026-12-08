@@ -66,6 +66,7 @@ use crate::producer::Producer;
 use crate::producer::ProducerConfig;
 use crate::producer::ProducerRecord;
 use crate::producer::RecordMetadata;
+use crate::producer::callback::{PropagatingCallback, RecordCallback};
 use crate::producer::internals::BufferPool;
 use crate::producer::internals::Caller;
 use crate::producer::internals::ChunkedRecordAccumulator;
@@ -81,6 +82,7 @@ use crate::producer::internals::TransactionManager;
 use crate::producer::internals::TransactionalRequestResult;
 use crate::producer::internals::buffer_pool::AllocationMode;
 use crate::producer::internals::{BuiltInPartitioner, KeyHasher, PartitionerConfig, RecordAccumulator};
+use crate::producer::producer_record::RecordTopic;
 use crate::{ApiVersions, DefaultHostResolver};
 use crate::{kafka_debug, kafka_error, kafka_info, kafka_trace, kafka_warn};
 use futures_util::FutureExt;
@@ -182,7 +184,7 @@ pub(crate) enum TrySendOutcome {
     /// created and the callback was **not** invoked. The callback is handed back
     /// so the caller can retry the record with `send` once it can afford to
     /// wait.
-    WouldBlock(Option<Box<dyn Callback>>),
+    WouldBlock(Option<RecordCallback>),
 }
 
 impl TrySendOutcome {
@@ -2203,7 +2205,7 @@ impl<K, V> KafkaProducer<K, V> {
     async fn do_send(
         &self,
         record: ProducerRecord<K, V>,
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         wait: SendWait,
     ) -> Result<TrySendOutcome, Error> {
         self.ensure_not_closed()?;
@@ -2386,7 +2388,7 @@ impl<K, V> KafkaProducer<K, V> {
     pub(crate) async fn try_send(
         &self,
         record: ProducerRecord<K, V>,
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
     ) -> Result<TrySendOutcome, Error> {
         self.do_send(record, callback, SendWait::Never).await
     }
@@ -2413,7 +2415,7 @@ impl<K, V> KafkaProducer<K, V> {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         now_ms: i64,
         remaining_wait_ms: i64,
         cluster: &Cluster,
@@ -2574,7 +2576,7 @@ impl<K, V> KafkaProducer<K, V> {
                     );
                     self.wakeup.notify_one();
                 }
-                Ok(TrySendOutcome::Accepted(KafkaFuture::new(future)))
+                Ok(TrySendOutcome::Accepted(future.into_kafka_future()))
             },
             // The non-blocking path's second would-block point. `remaining_wait_ms`
             // is zero here, so the pool gave up at once with `BufferExhaustedException`
@@ -2675,17 +2677,21 @@ impl<K, V> KafkaProducer<K, V> {
         error: Error,
         topic: &str,
         partition: i32,
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
     ) -> Result<KafkaFuture<RecordMetadata>, Error> {
         kafka_debug!(self.log_context, "Error occurred during message send: {}", error);
-        self.maybe_transition_to_error_state(&error);
         if let Some(cb) = callback {
             let tp = TopicPartition::new(topic.to_string(), partition);
             let null_metadata = RecordMetadata::new(tp, -1, -1, RecordBatch::NO_TIMESTAMP, -1, -1);
+            // Java calls it here with no `try`: what it throws leaves `send`, before the
+            // transition below.
+            let _propagating = PropagatingCallback::enter();
             cb.on_completion(Some(&null_metadata), Some(&error));
         }
+        // After the callback, as in Java's block: the callback sees the state before it.
+        self.maybe_transition_to_error_state(&error);
         let tp = TopicPartition::new(topic.to_string(), partition);
-        Ok(KafkaFuture::new(Arc::new(FutureRecordMetadata::failed(tp, error))))
+        Ok(FutureRecordMetadata::failed(tp, error).into_kafka_future())
     }
 
     /// Wait for cluster metadata including partitions for the given topic to be available.
@@ -2737,6 +2743,9 @@ impl<K, V> KafkaProducer<K, V> {
         {
             return Ok(ClusterAndWaitTime { cluster, waited_on_metadata_ms: 0 });
         }
+
+        // The metadata is not cached: the send waits from here on.
+        crate::common::internals::first_poll::before_wait().await;
 
         let mut remaining_wait_ms = max_wait_ms;
         let mut elapsed: i64 = 0;
@@ -3115,54 +3124,145 @@ impl KafkaProducer<Vec<u8>, Vec<u8>> {
         record: ProducerRecord<&[u8], &[u8]>,
         callback: Option<Box<dyn Callback>>,
     ) -> impl Future<Output = Result<KafkaFuture<RecordMetadata>, Error>> + Send {
-        async move {
-            self.ensure_not_closed()?;
+        let (topic, partition, timestamp, headers, key, value) = record.into_parts();
+        self.send_serialized(
+            topic,
+            partition,
+            timestamp,
+            headers,
+            key,
+            value,
+            |key| Some(key),
+            |value| Some(value),
+            callback.map(RecordCallback::Boxed),
+        )
+    }
+}
 
-            let now_ms = self.now_ms();
-            let cluster_and_wait_time = match self
-                .wait_on_metadata(record.topic(), record.partition(), now_ms, self.max_block_ms)
-                .await
-            {
-                Ok(cwt) => cwt,
-                Err(e) => {
-                    // `KafkaProducer#doSend`'s relabel, as in `do_send`.
-                    let e = self.relabel_if_closed_while_sending(e);
-                    if e.is_api_error() {
-                        // Java's `AppendCallbacks.topicPartition()` (`KafkaProducer`):
-                        // no partition is computed yet, so the record's own, if it names one.
-                        let partition = record.partition().unwrap_or(RecordMetadata::UNKNOWN_PARTITION);
-                        return self.handle_api_error(e, record.topic(), partition, callback);
-                    }
-                    return Err(e);
-                },
-            };
-            let now_ms = now_ms + cluster_and_wait_time.waited_on_metadata_ms;
-            let remaining_wait_ms = 0i64.max(self.max_block_ms - cluster_and_wait_time.waited_on_metadata_ms);
-            let cluster = cluster_and_wait_time.cluster;
+impl<K, V> KafkaProducer<K, V> {
+    /// The body of the byte-slice [`send`](KafkaProducer::<Vec<u8>, Vec<u8>>::send),
+    /// for a record already split into its parts and whatever `K` / `V` the
+    /// producer has: `key_bytes` and `value_bytes` read the key and the value
+    /// as their serialized bytes, so no serializer runs. They are read where
+    /// `do_send` serializes, after the wait for metadata.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn send_serialized<KB, VB>(
+        &self,
+        topic: RecordTopic,
+        partition: Option<i32>,
+        timestamp: Option<i64>,
+        mut headers: RecordHeaders,
+        key: Option<KB>,
+        value: Option<VB>,
+        key_bytes: impl for<'x> Fn(&'x KB) -> Option<&'x [u8]>,
+        value_bytes: impl for<'x> Fn(&'x VB) -> Option<&'x [u8]>,
+        callback: Option<RecordCallback>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error> {
+        // Java's `doSend` makes the headers read-only (`KafkaProducer#doSend`). The record was
+        // moved in, so nothing reads them between here and the append.
+        Self::set_read_only(&mut headers);
+        self.send_serialized_parts(
+            &topic,
+            partition,
+            timestamp,
+            headers.to_array(),
+            key.as_ref(),
+            value.as_ref(),
+            key_bytes,
+            value_bytes,
+            callback,
+        )
+        .await
+    }
 
-            let (record_topic, partition, timestamp, mut record_headers, key, value) = record.into_parts();
+    /// [`Self::send_serialized`] for a record the caller keeps: its parts are
+    /// only read, so nothing of it is cloned. Its headers stay as they are:
+    /// the C binding, which sends this way when both of its serializers are
+    /// the `NULL` pass-through and no partitioner is set, keeps the record of
+    /// a C handle writable after a send.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn send_serialized_record<'r, KB, VB>(
+        &'r self,
+        record: &'r ProducerRecord<KB, VB>,
+        key_bytes: impl for<'x> Fn(&'x KB) -> Option<&'x [u8]> + 'r,
+        value_bytes: impl for<'x> Fn(&'x VB) -> Option<&'x [u8]> + 'r,
+        callback: Option<RecordCallback>,
+    ) -> impl Future<Output = Result<KafkaFuture<RecordMetadata>, Error>> + 'r {
+        self.send_serialized_parts(
+            record.topic(),
+            record.partition(),
+            record.timestamp(),
+            record.headers().to_array(),
+            record.key(),
+            record.value(),
+            key_bytes,
+            value_bytes,
+            callback,
+        )
+    }
 
-            // Java's `doSend` makes the headers read-only and appends
-            // `record.headers().toArray()` (`KafkaProducer#doSend`,
-            // `KafkaProducer#doSend`); the header bytes are written straight into the
-            // batch buffer, as on the typed path.
-            Self::set_read_only(&mut record_headers);
-            self.do_send_bytes(
-                &record_topic,
-                partition,
-                timestamp,
-                key,
-                value,
-                record_headers.to_array(),
-                callback,
-                now_ms,
-                remaining_wait_ms,
-                &cluster,
-                SendWait::MaxBlock,
-            )
-            .await?
-            .into_accepted_future()
-        }
+    /// The send of a record whose key and value are read as their serialized
+    /// bytes, over borrowed parts: `do_send` without its serializers.
+    #[expect(clippy::too_many_arguments)]
+    async fn send_serialized_parts<KB, VB>(
+        &self,
+        topic: &str,
+        partition: Option<i32>,
+        timestamp: Option<i64>,
+        headers: &[RecordHeader],
+        key: Option<&KB>,
+        value: Option<&VB>,
+        key_bytes: impl for<'x> Fn(&'x KB) -> Option<&'x [u8]>,
+        value_bytes: impl for<'x> Fn(&'x VB) -> Option<&'x [u8]>,
+        callback: Option<RecordCallback>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error> {
+        self.ensure_not_closed()?;
+
+        let now_ms = self.now_ms();
+        let cluster_and_wait_time = match self.wait_on_metadata(topic, partition, now_ms, self.max_block_ms).await {
+            Ok(cwt) => cwt,
+            Err(e) => {
+                // `KafkaProducer#doSend`'s relabel, as in `do_send`.
+                let e = self.relabel_if_closed_while_sending(e);
+                if e.is_api_error() {
+                    // Java's `AppendCallbacks.topicPartition()` (`KafkaProducer`):
+                    // no partition is computed yet, so the record's own, if it names one.
+                    let partition = partition.unwrap_or(RecordMetadata::UNKNOWN_PARTITION);
+                    return self.handle_api_error(e, topic, partition, callback);
+                }
+                return Err(e);
+            },
+        };
+        let now_ms = now_ms + cluster_and_wait_time.waited_on_metadata_ms;
+        let remaining_wait_ms = 0i64.max(self.max_block_ms - cluster_and_wait_time.waited_on_metadata_ms);
+        let cluster = cluster_and_wait_time.cluster;
+
+        // Java's `doSend` appends `record.headers().toArray()` (`KafkaProducer#doSend`); the
+        // header bytes are written straight into the batch buffer, as on the typed path.
+        let key = key.and_then(key_bytes);
+        let value = value.and_then(value_bytes);
+        self.do_send_bytes(
+            topic,
+            partition,
+            timestamp,
+            key,
+            value,
+            headers,
+            callback,
+            now_ms,
+            remaining_wait_ms,
+            &cluster,
+            SendWait::MaxBlock,
+        )
+        .await?
+        .into_accepted_future()
+    }
+
+    /// Whether a custom partitioner is set: it takes the typed key and value,
+    /// so [`Self::send_serialized`] cannot stand in for the typed send.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn has_partitioner(&self) -> bool {
+        self.partitioner.is_some()
     }
 }
 
@@ -3216,7 +3316,9 @@ where
         record: ProducerRecord<K, V>,
         callback: Option<Box<dyn Callback>>,
     ) -> Result<KafkaFuture<RecordMetadata>, Error> {
-        self.do_send(record, callback, SendWait::MaxBlock).await?.into_accepted_future()
+        self.do_send(record, callback.map(RecordCallback::Boxed), SendWait::MaxBlock)
+            .await?
+            .into_accepted_future()
     }
 
     // Invoking this method makes all buffered records immediately available to
@@ -4413,7 +4515,7 @@ mod tests {
         let (callback, invocations) = recording_callback();
 
         let outcome = producer
-            .try_send(string_record(Some(0), "first"), Some(callback))
+            .try_send(string_record(Some(0), "first"), Some(callback.into()))
             .await
             .expect("a ready producer accepts the record");
 
@@ -4444,7 +4546,7 @@ mod tests {
         // The second record targets partition 1, so its append has to allocate.
         let (callback, invocations) = recording_callback();
         let outcome = producer
-            .try_send(string_record(Some(1), "second"), Some(callback))
+            .try_send(string_record(Some(1), "second"), Some(callback.into()))
             .await
             .expect("would-block is an outcome, not an error");
 
@@ -4513,7 +4615,7 @@ mod tests {
         let record =
             ProducerRecord::with_partition_key(UNKNOWN_TOPIC.to_string(), None, None, Some("v".to_string())).unwrap();
         let outcome = producer
-            .try_send(record, Some(callback))
+            .try_send(record, Some(callback.into()))
             .await
             .expect("would-block is an outcome");
 
@@ -4542,7 +4644,7 @@ mod tests {
 
         let (callback, invocations) = recording_callback();
         let outcome = producer
-            .try_send(string_record(Some(0), &"x".repeat(1024)), Some(callback))
+            .try_send(string_record(Some(0), &"x".repeat(1024)), Some(callback.into()))
             .await
             .expect("an ApiException becomes a failed future, not an Err");
 
@@ -4572,7 +4674,7 @@ mod tests {
 
         let (callback, invocations) = recording_callback();
         let error = producer
-            .try_send(string_record(Some(0), "v"), Some(callback))
+            .try_send(string_record(Some(0), "v"), Some(callback.into()))
             .await
             .expect_err("a closed producer rejects the send");
 
@@ -6618,8 +6720,10 @@ mod tests {
             );
             let cluster = metadata.fetch();
 
-            // Warm up: create the topic info, the deque and the batch.
-            for _ in 0..4 {
+            // Warm up: create the topic info, the deque and the batch. Ten records, so the
+            // measured one (the 11th) does not land on a doubling of the batch's per-record
+            // vectors.
+            for _ in 0..10 {
                 producer
                     .do_send_bytes(
                         TOPIC,
@@ -6657,14 +6761,18 @@ mod tests {
                     )
                     .await
                     .expect("append should succeed");
-                let count = crate::AllocTrackingGuard::count();
-                assert!(count > 0, "the tracker must actually be measuring");
-                count
+                crate::AllocTrackingGuard::count()
             }
         }
 
         let without = steady_state_send_allocations(false).await;
         let with = steady_state_send_allocations(true).await;
+        // A steady-state append may allocate nothing, so the proof that the tracker is on is an
+        // allocation of its own.
+        assert!(
+            crate::AllocTrackingGuard::is_measuring(),
+            "the tracker must actually be measuring"
+        );
         assert_eq!(
             without, with,
             "enabling idempotence must add no per-record allocation to the send path; \
@@ -6726,8 +6834,10 @@ mod tests {
             let cluster = metadata.fetch();
 
             // Warm up: create the topic info, the deque and the batch, and (for the
-            // partitioner case) the RoundRobinPartitioner's per-topic counter entry.
-            for _ in 0..4 {
+            // partitioner case) the RoundRobinPartitioner's per-topic counter entry. Ten records,
+            // so the measured one (the 11th) does not land on a doubling of the batch's
+            // per-record vectors.
+            for _ in 0..10 {
                 producer
                     .do_send_bytes(
                         TOPIC,
@@ -6765,14 +6875,18 @@ mod tests {
                     )
                     .await
                     .expect("append should succeed");
-                let count = crate::AllocTrackingGuard::count();
-                assert!(count > 0, "the tracker must actually be measuring");
-                count
+                crate::AllocTrackingGuard::count()
             }
         }
 
         let without = steady_state_send_allocations(false).await;
         let with = steady_state_send_allocations(true).await;
+        // A steady-state append may allocate nothing, so the proof that the tracker is on is an
+        // allocation of its own.
+        assert!(
+            crate::AllocTrackingGuard::is_measuring(),
+            "the tracker must actually be measuring"
+        );
         assert_eq!(
             without, with,
             "dispatching through a custom Partitioner must add no per-record allocation \
@@ -6877,7 +6991,12 @@ mod tests {
                 .expect("the metadata is cached");
             crate::AllocTrackingGuard::count()
         };
-        assert!(bytes_only > 0, "the tracker must actually be measuring");
+        // Appending the bytes may allocate nothing, so the proof that the
+        // tracker is on is an allocation of its own.
+        assert!(
+            crate::AllocTrackingGuard::is_measuring(),
+            "the tracker must actually be measuring"
+        );
         assert_eq!(
             bytes_only + metadata_wait,
             through_serializers,
@@ -7921,6 +8040,71 @@ mod tests {
             "the API-error block runs maybeTransitionToErrorState, which moves a fenced \
              producer from ABORTABLE_ERROR to FATAL_ERROR; the rethrow path would not"
         );
+    }
+
+    /// `KafkaProducer#doSend`'s `catch (ApiException e)` calls the callback first,
+    /// with no `try`, and only then runs `maybeTransitionToErrorState(e)`: the
+    /// callback of a record that fails inside `send` sees the transaction
+    /// manager before the transition and runs marked as one whose failure leaves
+    /// the `send` ([`PropagatingCallback`]), and a callback that panics, Java's
+    /// throwing one, leaves the `send` before the transition.
+    #[test]
+    fn test_send_failure_callback_runs_before_the_error_state_transition() {
+        use crate::producer::callback::callback_failure_propagates;
+
+        /// A record over the default `max.request.size`: a `RecordTooLargeException`,
+        /// which is an `ApiException`.
+        fn too_large_record() -> ProducerRecord<String, String> {
+            ProducerRecord::with_key(TOPIC.to_string(), Some("key".to_string()), Some("v".repeat(1024 * 1024 + 1)))
+        }
+
+        let (seen, error_after, unwound, error_after_panic) =
+            bounded_block_on("send failing with a callback", || async {
+                let mut ctx = TxnProducerContext::transactional();
+                init_transactions(&mut ctx).await;
+                ctx.producer.begin_transaction().expect("beginTransaction");
+
+                let seen: Arc<Mutex<Vec<(bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+                let sink = Arc::clone(&seen);
+                let manager = Arc::clone(&ctx.transaction_manager);
+                let callback: Box<dyn Callback> = Box::new(crate::producer::callback::new(move |_metadata, error| {
+                    assert!(error.is_some_and(Error::is_record_too_large_error), "{error:?}");
+                    sink.lock()
+                        .unwrap()
+                        .push((manager.lock().unwrap().has_error(), callback_failure_propagates()));
+                }));
+                let future = ctx
+                    .producer
+                    .send_with_callback(too_large_record(), Some(callback))
+                    .await
+                    .expect("an API error is reported through the future, not the call");
+                future.get().await.expect_err("the record is too large");
+                let error_after = ctx.transaction_manager.lock().unwrap().has_error();
+
+                // A second producer, so the state starts clean again.
+                let mut ctx = TxnProducerContext::transactional();
+                init_transactions(&mut ctx).await;
+                ctx.producer.begin_transaction().expect("beginTransaction");
+                let panicking: Box<dyn Callback> = Box::new(crate::producer::callback::new(|_metadata, _error| {
+                    std::panic::resume_unwind(Box::new("the callback failed"));
+                }));
+                let send =
+                    std::panic::AssertUnwindSafe(ctx.producer.send_with_callback(too_large_record(), Some(panicking)));
+                let unwound = futures_util::FutureExt::catch_unwind(send).await.is_err();
+                let error_after_panic = ctx.transaction_manager.lock().unwrap().has_error();
+                let seen = seen.lock().unwrap().clone();
+                (seen, error_after, unwound, error_after_panic)
+            });
+
+        assert_eq!(
+            seen,
+            vec![(false, true)],
+            "called once, before the transition, marked as propagating"
+        );
+        assert!(error_after, "the transition runs after the callback returned");
+        assert!(unwound, "what the callback throws leaves `send`");
+        assert!(!error_after_panic, "and skips the transition, as Java's throw does");
+        assert!(!callback_failure_propagates());
     }
 
     /// The `maybeAddPartition` `ApiException` arm of `do_send_bytes` passes `None`

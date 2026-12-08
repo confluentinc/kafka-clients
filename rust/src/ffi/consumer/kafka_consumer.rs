@@ -303,10 +303,9 @@ pub unsafe extern "C" fn kafka_consumer_KafkaConsumer__as_Consumer(
 
 /// Frees a handle returned by [`kafka_consumer_KafkaConsumer_new`]; null is a no-op. Never called on the `__as_Consumer` view.
 ///
-/// It never blocks and never runs a callback: the listener and
-/// commit-callback invocations and the `_cb` completions still queued are
-/// dropped without being invoked, so a caller that wants them closes the
-/// consumer and pumps `kafka_consumer_Consumer__execute_callbacks` first.
+/// It never blocks and never runs a callback: a listener or commit callback
+/// the consumer has not called yet never fires (the header preamble, on
+/// `_destroy`), so a caller that wants them closes the consumer first.
 /// Nothing may be called on the handle afterwards, a late
 /// `kafka_consumer_Consumer__set_callback_result` included. The consumer
 /// then finishes by itself (see the module docs, "Destroy"): an operation in
@@ -317,9 +316,9 @@ pub unsafe extern "C" fn kafka_consumer_KafkaConsumer__as_Consumer(
 /// # Panics
 ///
 /// - `LocalIllegalStateError` if the calling thread is inside a call on the same consumer: a
-///   callback that a blocking call, `__execute_callbacks` or a get of one of its futures runs, its
-///   notify hook, a C deserializer, or any other function called on its handle; or if one of the
-///   caller's functions (its notify hook, a C deserializer) runs on one of the consumer's threads.
+///   callback or another function of the caller that the consumer runs on that thread (a C
+///   deserializer), or any other function called on its handle; or if one of the caller's
+///   functions (a C deserializer) runs on one of the consumer's threads (the header preamble).
 ///   `_destroy` does not wait, and the handle stays valid, to be destroyed once that call or
 ///   function returned. Once `_destroy` returned, none of the caller's functions runs on a consumer
 ///   thread and none starts.

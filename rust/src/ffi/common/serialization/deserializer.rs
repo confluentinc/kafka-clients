@@ -636,7 +636,8 @@ impl Deserializer<GenericValue> for CDeserializer {
 /// leaks the handle. The caller owns `self_` and keeps it alive until every call
 /// made through the handle has reported. A consumer makes one call at a time,
 /// under the handle's lock, and awaits the report without holding a thread;
-/// the `_cb` twins do not take part in that lock, so the C caller is
+/// a call made through the handle's own invokers need not take part in that
+/// lock, so the C caller is
 /// responsible for `self_` being usable from any thread, concurrently.
 ///
 /// # Parameters

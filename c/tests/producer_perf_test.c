@@ -146,9 +146,11 @@ static long total_latency = 0;
 static long max_latency = 0;
 static long min_latency = LONG_MAX;
 static long latency_samples = 0;
-static long completed_messages = 0;
+// Written by the delivery callbacks, read by the main thread (stop condition,
+// summary) and the metrics thread.
+static atomic_long completed_messages = 0;
 static long first_message_time = 0;
-static long verified = 0;
+static atomic_long verified = 0;
 // Per-message p99 latency budget (ms). 0 disables the assertion.
 static long P99_LIMIT_MS = 0;
 // Machine-readable summary file, matching the other producer perf tests.
@@ -183,13 +185,18 @@ static bool run_capped = false;
 static long send_rejections = 0;
 static long last_rejection_log_ns = 0;
 // Latency histogram (ms resolution) for the p99 computation, mirroring the Rust
-// test. Written only by the single record-completed task and read after that
-// task is joined, so no locking is needed.
+// test. Written only by the delivery callbacks of delivered records, which run
+// one at a time (v2: on the rd_kafka_poll thread, v3: on the producer's I/O
+// task), and read once every record completed, so no locking is needed. The
+// same holds for the latency statistics above. A v3 record that fails inside
+// its send has its callback run there, on the sending thread, possibly while
+// the I/O task runs another: a failed record only touches the atomics.
 static long latency_hist[PERF_MAX_LATENCY_MS + 2];
 typedef void * test_Producer_t;
 typedef void * test_Future_t;
-static pthread_t record_thread;
-static bool record_running = false;
+// Measured records sent and not completed yet, sampled by the metrics thread
+// as the in-flight depth, as the Rust test's `in_flight`.
+static atomic_long in_flight = 0;
 #ifdef HAVE_RDKAFKA
 static pthread_t poll_thread;
 static bool poll_running = false;
@@ -201,56 +208,90 @@ typedef struct {
     uint8_t* value;
 } Message;
 
-#ifdef HAVE_RDKAFKA
-// v2 per-message future: one struct that is both the producev() opaque and
-// the completion handle. The delivery-report callback fills the metadata,
-// stamps `done_ns`, and release-stores `done`; the completion thread
-// acquire-loads `done` and then reads the fields. `topic` borrows the
-// rd_kafka_topic_name() pointer (valid until rd_kafka_destroy, which runs
-// only after the completion drain has joined), so the only per-message
-// allocation is this struct. Keeping it to one
-// allocation lets the completion thread keep pace with the producer at max
-// rate, so its backlog cannot turn into reported latency.
-typedef struct {
-    int64_t offset;
-    int32_t partition;
-    const char* topic;
-    int64_t timestamp;
-    rd_kafka_resp_err_t err;
-    // Delivery-report timestamp (CLOCK_MONOTONIC ns). Latency is computed as
-    // done_ns - start_time, so completion-thread lag can never inflate it.
-    long done_ns;
-    atomic_bool done;
-} V2Future;
-#endif
-
-typedef struct {
-    test_Future_t future;
+// Per-message state of both backends, the record's opaque (v2: producev()'s,
+// v3: the record's) and the test's only per-message allocation. The delivery
+// callback checks the record and, for a measured record, accounts it and
+// hands this struct back to the sending thread, which frees it
+// (done_records); for a warmup record it stores the outcome and
+// release-stores `done` for the warmup loop, which frees it.
+typedef struct SentRecord {
+    // Send time (CLOCK_MONOTONIC ns).
     long start_time;
-} ProducedMessage;
+    // Measured records only: the next struct of the done_records list.
+    struct SentRecord *next;
+    // False for a warmup record.
+    bool measured;
+    // Warmup records only: the outcome, valid once `done` is set.
+    bool ok;
+    atomic_bool done;
+} SentRecord;
 
-typedef struct {
-    void** items;
-    size_t head;
-    size_t tail;
-    size_t capacity;
-    size_t cnt;
-    pthread_mutex_t mutex;
-    pthread_cond_t not_empty;
-    pthread_cond_t not_full;
-    bool closed;
-} Queue;
+// The structs of the measured records whose delivery callback ran, for the
+// sending thread to free: the thread that allocated them frees them, so the
+// allocator takes no lock shared with the thread the callback runs on (v2:
+// the rd_kafka_poll thread, v3: the producer's I/O task). A stack the
+// callbacks push to one struct at a time and the sending thread takes whole,
+// so it needs no lock and has no ABA case.
+static _Atomic(SentRecord *) done_records = NULL;
+
+// Sends between two frees of the done_records list. The callbacks write its
+// head, so reading it on every send would move its cache line between the
+// sending thread and the callbacks' thread once per record.
+#define DONE_RECORDS_FREE_INTERVAL 64
+
+// Pushes a measured record's struct to done_records; run by the delivery
+// callbacks.
+static void done_records_push(SentRecord *record) {
+    SentRecord *head = atomic_load_explicit(&done_records, memory_order_relaxed);
+    do {
+        record->next = head;
+    } while (!atomic_compare_exchange_weak_explicit(&done_records, &head, record,
+                                                    memory_order_release, memory_order_relaxed));
+}
+
+// Frees the structs in done_records; run by the sending thread.
+static void done_records_free(void) {
+    SentRecord *record = atomic_exchange_explicit(&done_records, NULL, memory_order_acquire);
+    while (record) {
+        SentRecord *next = record->next;
+        free(record);
+        record = next;
+    }
+}
+
+// A zeroed struct for the record the sending thread is about to send, after
+// freeing the done ones once every DONE_RECORDS_FREE_INTERVAL sends.
+static SentRecord *sent_record_new(long start_time, bool measured) {
+    static int sends_since_free = 0;
+    if (++sends_since_free >= DONE_RECORDS_FREE_INTERVAL) {
+        sends_since_free = 0;
+        done_records_free();
+    }
+    SentRecord *record = calloc(1, sizeof(SentRecord));
+    record->start_time = start_time;
+    record->measured = measured;
+    atomic_init(&record->done, false);
+    return record;
+}
+
+#ifdef HAVE_RDKAFKA
+typedef SentRecord V2Future;
+#endif
 
 static perf_Metrics metrics;
 
+// Sends one record, stamped `start_time`. Returns NULL when the client
+// rejected it synchronously (no completion follows). Otherwise the record's
+// delivery callback completes it: a measured record is accounted and freed by
+// the callback, so the returned pointer must not be used; a warmup record is
+// waited for with test_wait_warmup.
 static test_Future_t (*test_send) (test_Producer_t producer,
-    Message *message);
-// Blocks until the future completes, verifies it, and reports the completion
-// timestamp (CLOCK_MONOTONIC ns) through done_ns_out so latency is measured
-// send -> completion, independent of how far behind the completion thread is.
-// Both backends report the timestamp taken in their delivery callback (v2: the
-// librdkafka delivery report; v3: the send_with_callback callback).
-static bool (*test_verify_future) (test_Future_t future, long *done_ns_out);
+    Message *message, long start_time, bool measured);
+// Waits for a warmup record's delivery callback, frees the record's state and
+// returns whether it succeeded and passed the checks.
+static bool (*test_wait_warmup) (test_Future_t future);
+// Accounts one completed measured record; run by the delivery callbacks.
+static void record_completion(bool ok, long start_time, long done_ns);
 
 
 #ifdef HAVE_RDKAFKA
@@ -280,9 +321,10 @@ static void log_send_rejection(const char *reason) {
     }
 }
 
-static bool verify_record_metadata(const kafka_producer_RecordMetadata_t* metadata) {
+// Checks a record's metadata, borrowed for the delivery callback that runs it;
+// the caller counts the verified records.
+static bool check_record_metadata(const kafka_producer_RecordMetadata_t* metadata) {
     if (!DO_VERIFY) {
-        verified++;
         return true;
     }
 
@@ -317,15 +359,14 @@ static bool verify_record_metadata(const kafka_producer_RecordMetadata_t* metada
         return false;
     }
 
-    verified++;
     return true;
 }
 
 // Rust client C bindings backend (v3): KafkaProducer over confluent_kafka.h.
 // The producer owns an internal async runtime, so no polling thread is needed.
-// Each send carries a delivery callback that stamps the ack time, so latency
-// does not depend on when the completion thread reaches the record's future
-// (head-of-line blocking on an earlier future would otherwise inflate it).
+// Each send carries a delivery callback that stamps the ack time and accounts
+// the record (record_completion), so there is no completion thread; the C
+// future the send returns is destroyed at once.
 //
 // `test_Producer_t` is the `kafka_producer_KafkaProducer_t` class handle; the
 // sends go through its `Producer` interface view, a borrowed pointer valid
@@ -333,98 +374,54 @@ static bool verify_record_metadata(const kafka_producer_RecordMetadata_t* metada
 // does not re-derive it.
 static const kafka_producer_Producer_t *v3_producer_view = NULL;
 
-typedef struct {
-    kafka_common_KafkaFuture_t *future;
-    // Ack timestamp (CLOCK_MONOTONIC ns), release-stored by test_v3_dr; 0 until
-    // the callback has fired.
-    atomic_long done_ns;
-} V3Future;
+// v3 per-message state, the record's opaque (SentRecord). The record's C
+// future is destroyed as soon as the send returns it, so each record has one
+// completion path, the callback, and no `KafkaFuture_get`.
+typedef SentRecord V3Future;
 
-// The delivery callbacks are queued on the producer's callback vector, so a
-// dedicated pump thread drains it whenever the notify hook reports it went
-// non-empty: the ack is stamped when the record completes, not when the
-// completion thread's `KafkaFuture_get` reaches it. The pump state is static,
-// so a hook firing after the pump stopped only signals an unused condvar.
-static pthread_t v3_pump_thread;
-static pthread_mutex_t v3_pump_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t v3_pump_cond = PTHREAD_COND_INITIALIZER;
-static bool v3_pump_pending = false;
-static bool v3_pump_stop = false;
-static bool v3_pump_running = false;
+// Delivery callback, called once per record by the producer itself, where the
+// record completes: on its I/O task, as Java's `onCompletion` runs on the I/O
+// thread, so no thread of this test pumps anything (a record that fails inside
+// its send has it called there, on the sending thread). The metadata and error
+// are borrowed for the call, so the checks run here. A measured record's `f`
+// goes to done_records, for the sending thread to free. A warmup record's `f` may
+// be freed by the warmup loop as soon as `done` is stored, so it is not
+// touched after.
+// One synchronous callback serves every record: it is complete when it
+// returns, and each record's context is its opaque, read from the metadata.
+static kafka_producer_Callback_t *v3_callback = NULL;
 
-static void v3_pump_notify(void *opaque) {
-    (void)opaque;
-    pthread_mutex_lock(&v3_pump_mutex);
-    v3_pump_pending = true;
-    pthread_cond_signal(&v3_pump_cond);
-    pthread_mutex_unlock(&v3_pump_mutex);
-}
-
-static void *v3_pump_loop(void *arg) {
-    const kafka_producer_Producer_t *view = (const kafka_producer_Producer_t *)arg;
-    for (;;) {
-        pthread_mutex_lock(&v3_pump_mutex);
-        while (!v3_pump_pending && !v3_pump_stop) {
-            pthread_cond_wait(&v3_pump_cond, &v3_pump_mutex);
-        }
-        bool stop = v3_pump_stop;
-        v3_pump_pending = false;
-        pthread_mutex_unlock(&v3_pump_mutex);
-        if (stop) break;
-        while (kafka_producer_Producer__execute_callbacks(view) > 0) {
-        }
-    }
-    return NULL;
-}
-
-static void v3_pump_start(const kafka_producer_Producer_t *view) {
-    v3_pump_stop = false;
-    v3_pump_pending = false;
-    kafka_producer_Producer__set_callbacks_notify(view, v3_pump_notify, NULL);
-    pthread_create(&v3_pump_thread, NULL, v3_pump_loop, (void *)view);
-    v3_pump_running = true;
-}
-
-// Joined before the producer is destroyed; `v3_drain_owed` then runs what is
-// still queued, since the destroy runs none.
-// Runs the producer's queued callbacks on this thread until
-// `__pending_callbacks` reads 0, which also counts a notify hook call until it
-// returned: a `_destroy` while the hook runs aborts.
-static void v3_drain_owed(const kafka_producer_Producer_t *view) {
-    while (kafka_producer_Producer__pending_callbacks(view) > 0) {
-        if (kafka_producer_Producer__execute_callbacks(view) == 0) {
-            struct timespec pause = {0, 1000 * 1000};
-            nanosleep(&pause, NULL);
-        }
-    }
-}
-
-static void v3_pump_stop_and_join(void) {
-    if (!v3_pump_running) return;
-    pthread_mutex_lock(&v3_pump_mutex);
-    v3_pump_stop = true;
-    pthread_cond_signal(&v3_pump_cond);
-    pthread_mutex_unlock(&v3_pump_mutex);
-    pthread_join(v3_pump_thread, NULL);
-    v3_pump_running = false;
-}
-
-// Delivery callback, run once per record by whichever thread drains the
-// callback vector (normally the pump). The metadata and error are borrowed for
-// the call; the result itself is read through the future, which completes
-// only after this report, so done_ns is set by the time `KafkaFuture_get`
-// returns.
 static void test_v3_dr(void *self_, const kafka_producer_RecordMetadata_t *metadata,
-                       const kafka_common_Error_t *error, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
-    (void)cancellation_token;
-    (void)metadata;
-    (void)error;
-    V3Future *f = (V3Future *)self_;
-    atomic_store_explicit(&f->done_ns, perf_now_ns(), memory_order_release);
-    kafka_producer_Producer__set_callback_result(v3_producer_view, callback_id, NULL, NULL);
+                       const kafka_common_Error_t *error, kafka_common_Error_t **out_err) {
+    (void)self_;
+    (void)out_err; // the callback itself never fails
+    long done_ns = perf_now_ns();
+    V3Future *f = (V3Future *)kafka_producer_RecordMetadata__opaque(metadata);
+    bool ok;
+    if (error) {
+        const char *msg = kafka_common_Error_message(error);
+        fprintf(stderr, "Send error: %s\n", msg ? msg : "Unknown error");
+        ok = false;
+    } else if (!check_record_metadata(metadata)) {
+        fprintf(stderr, "RecordMetadata verification failed\n");
+        ok = false;
+    } else {
+        ok = true;
+    }
+    if (f->measured) {
+        // Pushed before the record is accounted: once every record is
+        // accounted, nothing more is pushed.
+        long start_time = f->start_time;
+        done_records_push(f);
+        record_completion(ok, start_time, done_ns);
+    } else {
+        f->ok = ok;
+        atomic_store_explicit(&f->done, true, memory_order_release);
+    }
 }
 
-static test_Future_t test_v3_send(test_Producer_t producer, Message *message) {
+static test_Future_t test_v3_send(test_Producer_t producer, Message *message,
+                                  long start_time, bool measured) {
     (void)producer;
     kafka_common_Error_t *error = NULL;
     // NULL serializers: key and value are `kafka_Bytes_t` views, read while
@@ -433,74 +430,54 @@ static test_Future_t test_v3_send(test_Producer_t producer, Message *message) {
     kafka_Bytes_t value = { message->value, (int32_t)VALUE_SIZE };
     kafka_producer_ProducerRecord_t *record =
         kafka_producer_ProducerRecord_with_key(TOPIC, KEY_SIZE > 0 ? &key : NULL, &value);
-    V3Future *f = calloc(1, sizeof(V3Future));
-    atomic_init(&f->done_ns, 0);
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(f, test_v3_dr);
-    // The send consumes the callback handle, whatever the outcome.
-    f->future = kafka_producer_Producer_send_with_callback(v3_producer_view, record, callback, NULL, &error);
+    V3Future *f = sent_record_new(start_time, measured);
+    // The record's context travels as its opaque, as librdkafka's msg_opaque
+    // does; the shared callback handle is only borrowed by the send.
+    kafka_producer_ProducerRecord__set_opaque(record, f);
+    kafka_common_KafkaFuture_t *record_future =
+        kafka_producer_Producer_send_with_callback(v3_producer_view, record, v3_callback, NULL, &error);
     kafka_producer_ProducerRecord_destroy(record);
     // A synchronous failure (validation error or closed producer) is not
     // transient: report it as a rejection and let the send loop apply its
     // bounded-rejection rule rather than retrying here forever. The callback
     // may still fire once, if the record reached the accumulator, so the
-    // V3Future is leaked rather than freed.
-    if (error || f->future == NULL) {
+    // V3Future is leaked rather than freed (a measured one is then accounted
+    // as a completed record).
+    if (error || record_future == NULL) {
         log_send_rejection(error ? kafka_common_Error_message(error)
                                  : "send_with_callback returned no future");
         if (error) kafka_common_Error_destroy(error);
         return NULL;
     }
+    // The outcome arrives through the callback: the future is not needed.
+    // Destroying it while pending only releases this handle; the record
+    // completes and its callback fires as before.
+    kafka_common_KafkaFuture_destroy(record_future);
     return f;
 }
 
-static bool test_v3_verify_future(test_Future_t future, long *done_ns_out) {
-    V3Future *v3 = (V3Future *)future;
-    kafka_common_KafkaFuture_t *f = v3->future;
-    kafka_common_Error_t* error = NULL;
-    void *value = kafka_common_KafkaFuture_get(f, NULL, &error);
-    // The future completes only after the callback reported, and the callback
-    // stores done_ns before reporting, so it is set here.
-    long done_ns = atomic_load_explicit(&v3->done_ns, memory_order_acquire);
-    *done_ns_out = done_ns != 0 ? done_ns : perf_now_ns();
-    free(v3);
-
-    if (error) {
-        const char* msg = kafka_common_Error_message(error);
-        fprintf(stderr, "Send error: %s\n", msg ? msg : "Unknown error");
-        kafka_common_Error_destroy(error);
-        kafka_common_KafkaFuture_destroy(f);
-        return false;
+static bool test_v3_wait_warmup(test_Future_t future) {
+    V3Future *f = (V3Future *)future;
+    while (!atomic_load_explicit(&f->done, memory_order_acquire)) {
+        usleep(100);
     }
-
-    // The RecordMetadata is borrowed from the future: destroying the future
-    // frees it, and it is never passed to RecordMetadata_destroy.
-    const kafka_producer_RecordMetadata_t* metadata = (const kafka_producer_RecordMetadata_t*)value;
-    if (!verify_record_metadata(metadata)) {
-        fprintf(stderr, "RecordMetadata verification failed\n");
-        kafka_common_KafkaFuture_destroy(f);
-        return false;
-    }
-
-    kafka_common_KafkaFuture_destroy(f);
-    return true;
+    bool ok = f->ok;
+    free(f);
+    return ok;
 }
 
 #ifdef HAVE_RDKAFKA
-static bool verify_rdkafka_message(V2Future* rkmetadata) {
+// Checks a delivered record, borrowed for the delivery report that runs it;
+// the caller counts the verified records.
+static bool check_rdkafka_message(const rd_kafka_message_t *rkmessage) {
     if (!DO_VERIFY) {
-        verified++;
         return true;
     }
 
-    if (!rkmetadata) {
-        fprintf(stderr, "rkmetadata is NULL\n");
-        return false;
-    }
-
-    int64_t offset = rkmetadata->offset;
-    int32_t partition = rkmetadata->partition;
-    const char* topic = rkmetadata->topic;
-    int64_t timestamp = rkmetadata->timestamp;
+    int64_t offset = rkmessage->offset;
+    int32_t partition = rkmessage->partition;
+    const char* topic = rd_kafka_topic_name(rkmessage->rkt);
+    int64_t timestamp = rd_kafka_message_timestamp(rkmessage, NULL);
 
     if (offset < 0) {
         fprintf(stderr, "Invalid offset: %" PRId64 "\n", offset);
@@ -523,33 +500,39 @@ static bool verify_rdkafka_message(V2Future* rkmetadata) {
         return false;
     }
 
-    verified++;
     return true;
 }
 
 #endif
 
-static void queue_init(Queue* q, size_t capacity);
-static bool queue_push(Queue* q, void* item);
-static void queue_destroy(Queue* q);
-static bool queue_pop(Queue* q, void ** item, int timeout_ms);
-static size_t queue_size(Queue* q);
-
-
 #ifdef HAVE_RDKAFKA
+// Delivery report, run once per record on the rd_kafka_poll thread. The
+// message is borrowed for the call, so the checks run here. A measured
+// record's `f` goes to done_records, for the sending thread to free. A warmup
+// record's `f` may be freed by the warmup loop as soon as `done` is stored.
 static void test_v2_dr(rd_kafka_t *rk,
                       const rd_kafka_message_t *rkmessage,
                       void *opaque) {
+    (void)rk; (void)opaque;
+    long done_ns = perf_now_ns();
     V2Future *f = rkmessage->_private;
-    f->offset = rkmessage->offset;
-    f->partition = rkmessage->partition;
-    // Borrowed pointer: valid until rd_kafka_destroy, which runs only after
-    // the completion drain has joined. No per-message strdup.
-    f->topic = rd_kafka_topic_name(rkmessage->rkt);
-    f->timestamp = rd_kafka_message_timestamp(rkmessage, NULL);
-    f->err = rkmessage->err;
-    f->done_ns = perf_now_ns();
-    atomic_store_explicit(&f->done, true, memory_order_release);
+    bool ok;
+    if (rkmessage->err != RD_KAFKA_RESP_ERR_NO_ERROR) {
+        fprintf(stderr, "Delivery failed: %s\n", rd_kafka_err2str(rkmessage->err));
+        ok = false;
+    } else {
+        ok = check_rdkafka_message(rkmessage);
+    }
+    if (f->measured) {
+        // Pushed before the record is accounted: once every record is
+        // accounted, nothing more is pushed.
+        long start_time = f->start_time;
+        done_records_push(f);
+        record_completion(ok, start_time, done_ns);
+    } else {
+        f->ok = ok;
+        atomic_store_explicit(&f->done, true, memory_order_release);
+    }
 }
 
 /* PERF_LRK_STATS=1: librdkafka statistics JSON, one line per interval, for
@@ -561,11 +544,11 @@ static int v2_stats_cb(rd_kafka_t *rk, char *json, size_t json_len, void *opaque
     return 0; /* librdkafka frees json */
 }
 
-static test_Future_t test_v2_send(test_Producer_t producer,  Message *message) {
+static test_Future_t test_v2_send(test_Producer_t producer, Message *message,
+                                  long start_time, bool measured) {
     rd_kafka_t *rk = producer;
     rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR_NO_ERROR;
-    V2Future *future = calloc(1, sizeof(V2Future));
-    atomic_init(&future->done, false);
+    V2Future *future = sent_record_new(start_time, measured);
 
     long produce_start_ns = PERF_DEBUG_TIMING ? perf_now_ns() : 0;
     do {
@@ -605,163 +588,17 @@ static test_Future_t test_v2_send(test_Producer_t producer,  Message *message) {
     return future;
 }
 
-static bool test_v2_verify_future(test_Future_t future, long *done_ns_out) {
+static bool test_v2_wait_warmup(test_Future_t future) {
     V2Future *f = future;
-    // Wait for the delivery report. The fast path (already done — the steady
-    // state whenever completions are pending) is a single acquire load;
-    // otherwise poll with a short sleep. The wait can never skew the
-    // measurement: latency uses the DR-side done_ns, not this thread's clock.
     while (!atomic_load_explicit(&f->done, memory_order_acquire)) {
         usleep(100);
     }
-    *done_ns_out = f->done_ns;
-
-    bool ok;
-    if (f->err != RD_KAFKA_RESP_ERR_NO_ERROR) {
-        fprintf(stderr, "Delivery failed: %s\n", rd_kafka_err2str(f->err));
-        ok = false;
-    } else {
-        ok = verify_rdkafka_message(f);
-    }
+    bool ok = f->ok;
     free(f);
     return ok;
 }
 
-
 #endif
-
-static void queue_init(Queue* q, size_t capacity) {
-    q->items = malloc(sizeof(void *) * capacity);
-    q->head = 0;
-    q->tail = 0;
-    q->capacity = capacity;
-    q->cnt = 0;
-    q->closed = false;
-    pthread_mutex_init(&q->mutex, NULL);
-    pthread_cond_init(&q->not_empty, NULL);
-    pthread_cond_init(&q->not_full, NULL);
-}
-
-static void queue_destroy(Queue* q) {
-    pthread_mutex_destroy(&q->mutex);
-    pthread_cond_destroy(&q->not_empty);
-    pthread_cond_destroy(&q->not_full);
-    free(q->items);
-}
-
-// Current number of queued items (thread-safe snapshot).
-static size_t queue_size(Queue* q) {
-    pthread_mutex_lock(&q->mutex);
-    size_t n = q->cnt;
-    pthread_mutex_unlock(&q->mutex);
-    return n;
-}
-
-// queue_size for the metrics sampler.
-static size_t queue_depth(void *queue) {
-    return queue_size((Queue *)queue);
-}
-
-#define queue_full(q) (q->cnt > 0 && ((q)->tail + 1) % (q)->capacity == (q)->head)
-#define queue_empty(q) (q->cnt == 0)
-
-static bool queue_push(Queue* q, void* item) {
-    pthread_mutex_lock(&q->mutex);
-
-    if (q->closed) {
-        pthread_mutex_unlock(&q->mutex);
-        return false;
-    }
-
-    // The handoff queue imposes no size limit of its own: when full, grow it
-    // instead of blocking. The only backpressure on in-flight messages then
-    // comes from the producer client (Rust `buffer.memory` / librdkafka
-    // `queue.buffering.max.*`), which already bounds how many sends can be
-    // outstanding — so this queue naturally settles at the producer's buffer
-    // depth rather than an arbitrary test-imposed cap.
-    if (queue_full(q)) {
-        size_t new_capacity = q->capacity * 2;
-        void** new_items = malloc(sizeof(void*) * new_capacity);
-        for (size_t i = 0; i < q->cnt; i++) {
-            new_items[i] = q->items[(q->head + i) % q->capacity];
-        }
-        free(q->items);
-        q->items = new_items;
-        q->head = 0;
-        q->tail = q->cnt;
-        q->capacity = new_capacity;
-    }
-
-    q->items[q->tail] = item;
-    bool was_empty = queue_empty(q);
-    q->tail = (q->tail + 1) % q->capacity;
-    q->cnt++;
-    if (was_empty) {
-        pthread_cond_signal(&q->not_empty);
-    }
-    pthread_mutex_unlock(&q->mutex);
-    return true;
-}
-
-static bool queue_pop(Queue* q, void ** item, int timeout_ms) {
-    pthread_mutex_lock(&q->mutex);
-    if (!q->closed && q->cnt > 0) {
-        *item = q->items[q->head];
-        bool was_full = queue_full(q);
-        q->head = (q->head + 1) % q->capacity;
-        q->cnt--;
-        if (was_full) {
-            pthread_cond_signal(&q->not_full);
-        }
-        pthread_mutex_unlock(&q->mutex);
-        return true;
-    }
-
-    if (timeout_ms >= 0) {
-        // Absolute deadline on the condvar's clock (CLOCK_REALTIME, the
-        // default), computed once so a spurious wakeup waits out the rest.
-        struct timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_sec += timeout_ms / 1000;
-        deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-        if (deadline.tv_nsec >= 1000000000L) {
-            deadline.tv_sec++;
-            deadline.tv_nsec -= 1000000000L;
-        }
-
-        while (queue_empty(q) && !q->closed) {
-            if (pthread_cond_timedwait(&q->not_empty, &q->mutex, &deadline) == ETIMEDOUT)
-                break;
-        }
-    } else {
-        while (queue_empty(q) && !q->closed) {
-            pthread_cond_wait(&q->not_empty, &q->mutex);
-        }
-    }
-
-    if (queue_empty(q)) {
-        pthread_mutex_unlock(&q->mutex);
-        return false;
-    }
-
-    *item = q->items[q->head];
-    bool was_full = queue_full(q);
-    q->head = (q->head + 1) % q->capacity;
-    q->cnt--;
-    if (was_full) {
-        pthread_cond_signal(&q->not_full);
-    }
-    pthread_mutex_unlock(&q->mutex);
-    return true;
-}
-
-static void queue_close(Queue* q) {
-    pthread_mutex_lock(&q->mutex);
-    q->closed = true;
-    pthread_cond_broadcast(&q->not_empty);
-    pthread_cond_broadcast(&q->not_full);
-    pthread_mutex_unlock(&q->mutex);
-}
 
 static Message* generate_message_data() {
     Message* data = malloc(sizeof(Message) * GENERATED_MESSAGE_COUNT);
@@ -826,62 +663,50 @@ static void free_message_data(Message* data) {
 }
 
 
-static void record_completed_calls(ProducedMessage* pm) {
-    long done_ns = 0;
-    if (!test_verify_future(pm->future, &done_ns)) {
-        // A failed record still completes, but contributes no latency — like
-        // the Rust and Java harnesses.
-        completed_messages++;
-        return;
+// Accounts one completed measured record. Run by the delivery callbacks, all
+// on one thread (see latency_hist), so the statistics have a single writer;
+// `completed_messages` is incremented last, so the main thread that sees every
+// record completed also sees their statistics.
+static void record_completion(bool ok, long start_time, long done_ns) {
+    if (ok) {
+        verified++;
+
+        // Latency ends at the delivery callback's timestamp (v2: the delivery
+        // report; v3: the send_with_callback callback).
+        long current_latency = done_ns - start_time;
+        if (current_latency > max_latency) {
+            max_latency = current_latency;
+        }
+        if (current_latency < min_latency) {
+            min_latency = current_latency;
+        }
+        total_latency += current_latency;
+        latency_samples++;
+
+        long latency_ms = current_latency / 1000000L;
+        if (latency_ms < 0) latency_ms = 0;
+        if (latency_ms > PERF_MAX_LATENCY_MS + 1) latency_ms = PERF_MAX_LATENCY_MS + 1;
+        latency_hist[latency_ms]++;
+
+        perf_metrics_add_latency(&metrics, (double)(current_latency) / 1000000.0);
+        perf_metrics_add_bytes_sent(&metrics, MESSAGE_SIZE);
+        perf_metrics_add_messages_sent(&metrics, 1);
     }
-
-    long start_time = pm->start_time;
-    completed_messages++;
-
-    // Latency ends at the future's completion timestamp (v2: the delivery
-    // report; v3: the blocking get() return), NOT at this thread's clock —
-    // otherwise any backlog in this completion thread would be misreported
-    // as client latency.
-    long current_latency = done_ns - start_time;
-    if (current_latency > max_latency) {
-        max_latency = current_latency;
-    }
-    if (current_latency < min_latency) {
-        min_latency = current_latency;
-    }
-    total_latency += current_latency;
-    latency_samples++;
-
-    long latency_ms = current_latency / 1000000L;
-    if (latency_ms < 0) latency_ms = 0;
-    if (latency_ms > PERF_MAX_LATENCY_MS + 1) latency_ms = PERF_MAX_LATENCY_MS + 1;
-    latency_hist[latency_ms]++;
-
-    perf_metrics_add_latency(&metrics, (double)(current_latency) / 1000000.0);
-    perf_metrics_add_bytes_sent(&metrics, MESSAGE_SIZE);
-    perf_metrics_add_messages_sent(&metrics, 1);
+    // A failed record still completes, but contributes no latency, like the
+    // Rust and Java harnesses.
+    atomic_fetch_sub_explicit(&in_flight, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&completed_messages, 1, memory_order_release);
 }
 
-static void* record_completed_calls_thread(void* arg) {
-    Queue* queue = (Queue*)arg;
-    ProducedMessage *pmp = NULL;
-
-    while (record_running && (NUM_MESSAGES <= 0 || completed_messages < NUM_MESSAGES)) {
-        if (queue_pop(queue, (void**)&pmp, 1000)) {
-            record_completed_calls(pmp);
-            free(pmp);
-        }
-    }
-    // Process remaining items
-    while (queue_pop(queue, (void**)&pmp, 0)) {
-        record_completed_calls(pmp);
-        free(pmp);
-    }
-
-    return NULL;
+// The in-flight depth for the metrics sampler.
+static size_t in_flight_depth(void *ctx) {
+    (void)ctx;
+    long n = atomic_load_explicit(&in_flight, memory_order_relaxed);
+    return n > 0 ? (size_t)n : 0;
 }
 
 #ifdef HAVE_RDKAFKA
+// Serves the delivery reports, so test_v2_dr runs on this thread only.
 static void *poll_rdkafka_loop(void* rk) {
     while (poll_running) {
         rd_kafka_poll(rk, 1000);
@@ -895,16 +720,6 @@ static void start_polling_rdkafka(rd_kafka_t* rk) {
 }
 
 #endif
-
-static void start_recording_completed_calls(Queue* queue) {
-    record_running = true;
-    pthread_create(&record_thread, NULL, record_completed_calls_thread, queue);
-}
-
-static void stop_recording_completed_calls() {
-    record_running = false;
-    pthread_join(record_thread, NULL);
-}
 
 static void sleep_until_rate_limit_met(long messages_sent,
         double limit_rpns) {
@@ -928,7 +743,6 @@ static void run_test() {
     perf_metrics_init(&metrics, METRICS_FILE);
     perf_metrics_start_collecting(&metrics);
     test_Producer_t producer;
-    Queue produce_calls;
 
     if (CLIENT_VERSION == 3) {
         // `ProducerConfig` is built from a map of C strings; a map built in C
@@ -976,7 +790,7 @@ static void run_test() {
             if (!error) {
                 producer = kafka_producer;
                 v3_producer_view = kafka_producer_KafkaProducer__as_Producer(kafka_producer);
-                v3_pump_start(v3_producer_view);
+                v3_callback = kafka_producer_Callback_new(NULL, test_v3_dr);
             }
         }
 
@@ -1096,8 +910,7 @@ static void run_test() {
         const char *warmup_failure = NULL;
         while (perf_now_ns() < warmup_end_time) {
             Message* message = &messages[i % GENERATED_MESSAGE_COUNT];
-            test_Future_t future = test_send(producer, message);
-            long warmup_done_ns = 0;
+            test_Future_t future = test_send(producer, message, perf_now_ns(), false);
             // The warmup fails on its first failed record, rejected or not
             // verified: one send every 100 ms on an idle producer cannot be
             // rejected for load, so a rejection here is one the measured run
@@ -1107,7 +920,7 @@ static void run_test() {
                 warmup_succeeded = false;
                 break;
             }
-            if (!test_verify_future(future, &warmup_done_ns)) {
+            if (!test_wait_warmup(future)) {
                 warmup_failure = "message verification error";
                 warmup_succeeded = false;
                 break;
@@ -1120,22 +933,13 @@ static void run_test() {
             goto end;
         } else {
             printf("Warmup complete.\n");
-            verified = 0;
         }
     }
 
-    // Small initial capacity; queue_push grows it on demand, so the producer's
-    // own buffer/queue size is the only backpressure (no test-imposed cap).
-    queue_init(&produce_calls, 1024);
-    // The producer-to-completion handoff queue ("future queue"), sampled by the
-    // metrics thread to report its average/peak depth. By Little's Law the depth
-    // should sit at throughput * latency (rate * W); a depth that instead grows
-    // over time signals the completion side lagging — produced-but-unverified
-    // futures piling up — rather than steady in-flight buffering. (Latency is
-    // immune to that lag — it uses the future's own completion timestamp — but a
-    // growing depth still inflates RSS and delays per-window metric attribution.)
-    perf_metrics_set_queue(&metrics, queue_depth, &produce_calls);
-    start_recording_completed_calls(&produce_calls);
+    // In-flight depth (sent, not completed), sampled by the metrics thread. By
+    // Little's Law it should sit at throughput * latency; a depth that grows
+    // over time means the client falls behind.
+    perf_metrics_set_queue(&metrics, in_flight_depth, NULL);
     first_message_time = perf_now_ns();
     long current_ms = perf_now_ms();
     perf_metrics_set_measurement_start_ms(&metrics, current_ms);
@@ -1169,8 +973,12 @@ static void run_test() {
             break;
         }
 
-        test_Future_t future = test_send(producer, message);
+        // Counted before the send: the record's callback may complete it
+        // before the send returns.
+        atomic_fetch_add_explicit(&in_flight, 1, memory_order_relaxed);
+        test_Future_t future = test_send(producer, message, start_time, true);
         if (!future) {
+            atomic_fetch_sub_explicit(&in_flight, 1, memory_order_relaxed);
             // Rejected synchronously (already logged): retry the same record,
             // unless the rejection is persistent (see send_rejections).
             if (++consecutive_rejections >= MAX_CONSECUTIVE_SEND_REJECTIONS) {
@@ -1183,11 +991,6 @@ static void run_test() {
             continue;
         }
         consecutive_rejections = 0;
-
-        ProducedMessage *pm = calloc(1, sizeof(ProducedMessage));
-        pm->future = future;
-        pm->start_time = start_time;
-        queue_push(&produce_calls, pm);
 
         messages_sent++;
         if (LIMIT_RPS > 0) {
@@ -1204,8 +1007,11 @@ static void run_test() {
         }
     }
 
-    stop_recording_completed_calls();
-    queue_close(&produce_calls);
+    // Wait for every sent record's delivery callback, as the completion
+    // thread used to drain every queued future.
+    while (atomic_load_explicit(&completed_messages, memory_order_acquire) < messages_sent) {
+        usleep(100);
+    }
     if (messages_sent > 0 && LIMIT_RPS > 0) {
         sleep_until_rate_limit_met(messages_sent, limit_rpns);
     }
@@ -1214,7 +1020,7 @@ static void run_test() {
 
     // An inconsistent summary fails the run, but the summary below is ALWAYS
     // written so the run's numbers are not lost. Every queued future is
-    // drained above, so a verified/completed mismatch is a real verification
+    // completed above, so a verified/completed mismatch is a real verification
     // or delivery failure and always fails. A short count is excused only when
     // the counted-run time cap stopped the run (reported by the `capped:` line
     // below instead).
@@ -1330,11 +1136,7 @@ static void run_test() {
         results_write_failed = true;
     }
 
-    // Stop sampling the queue before destroying it: the metrics thread keeps
-    // running until main stops it, so clear the pointer under the metrics lock
-    // to avoid a sample after free (and a data race).
     perf_metrics_set_queue(&metrics, NULL, NULL);
-    queue_destroy(&produce_calls);
 end:
     if (CLIENT_VERSION == 3) {
         if (producer != NULL) {
@@ -1344,9 +1146,9 @@ end:
             if (error) {
                 kafka_common_Error_destroy(error);
             }
-            v3_pump_stop_and_join();
-            v3_drain_owed(v3_producer_view);
             kafka_producer_KafkaProducer_destroy((kafka_producer_KafkaProducer_t *)producer);
+            kafka_producer_Callback_destroy(v3_callback);
+            v3_callback = NULL;
             v3_producer_view = NULL;
         }
     } else {
@@ -1359,6 +1161,9 @@ end:
 #endif
     }
 
+    // No delivery callback runs after the producer is destroyed: free the
+    // structs they handed back.
+    done_records_free();
     free_message_data(messages);
 }
 
@@ -1577,12 +1382,12 @@ int main(void) {
     if (CLIENT_VERSION == 2) {
 #ifdef HAVE_RDKAFKA
         test_send = test_v2_send;
-        test_verify_future = test_v2_verify_future;
+        test_wait_warmup = test_v2_wait_warmup;
         printf("Using librdkafka producer (v2)\n");
 #endif
     } else {
         test_send = test_v3_send;
-        test_verify_future = test_v3_verify_future;
+        test_wait_warmup = test_v3_wait_warmup;
         printf("Using Rust C bindings producer (v3)\n");
     }
 

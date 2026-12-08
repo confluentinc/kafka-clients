@@ -516,14 +516,8 @@ static long v3_assignment(void) {
 static bool v3_close(char *error, size_t size) {
     kafka_common_Error_t *err = NULL;
     kafka_consumer_Consumer_close(v3_consumer, NULL, &err);
-    // `_destroy` runs no callback, and must not run inside one: run those the
-    // close left queued until none is owed, then destroy.
-    while (kafka_consumer_Consumer__pending_callbacks(v3_consumer) > 0) {
-        if (kafka_consumer_Consumer__execute_callbacks(v3_consumer) == 0) {
-            struct timespec pause = {0, 1000 * 1000};
-            nanosleep(&pause, NULL);
-        }
-    }
+    // `_destroy` runs no callback, and must not run inside one: the close
+    // returned, so the consumer calls none any more.
     kafka_consumer_KafkaConsumer_destroy(v3_kafka_consumer);
     v3_kafka_consumer = NULL;
     v3_consumer = NULL;

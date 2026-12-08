@@ -22,6 +22,8 @@
  */
 
 #include <inttypes.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,53 +75,58 @@ static kafka_producer_KafkaProducer_t *create_kafka_producer(kafka_common_serial
     return producer;
 }
 
-/* Shared by the delivery callbacks. They run on the thread that runs the
- * producer's queued callbacks (here the one calling `close`), so the first
- * delivery error is recorded here and checked once `close` has flushed every
- * outstanding record and invoked every callback. */
+/* Shared by the delivery callbacks, as their `self`. The producer calls the
+ * callback itself, where the record completes, as Java does: on its I/O
+ * thread, or inside `send` for a record that fails there. So the first
+ * delivery error is recorded under a lock, and checked once `close` returned,
+ * which is after every callback. */
 typedef struct {
-    const kafka_producer_Producer_t *producer;
+    pthread_mutex_t lock;
     /* The text of the first delivery error, freed with kafka_string_destroy. */
     char *first_delivery_error;
 } delivery_state_t;
 
-/* The `self` of one record's callback. */
-typedef struct {
-    int index;
-    delivery_state_t *state;
-} delivery_callback_t;
-
+/* The callback of every record: it is complete when it returns, so it must be
+ * fast and must not block the thread that sends the others. The record's
+ * index comes back in the opaque pointer the record was given. A callback
+ * that fails itself would store an error in `*out_err`, which the producer
+ * logs and frees (a `send` that ran the callback fails with it instead); this
+ * one never does. */
 static void on_completion(void *self, const kafka_producer_RecordMetadata_t *metadata,
-                          const kafka_common_Error_t *error, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
-    (void)cancellation_token;
-    delivery_callback_t *callback = self;
+                          const kafka_common_Error_t *error, kafka_common_Error_t **out_err) {
+    (void)out_err;
+    delivery_state_t *state = self;
+    int index = metadata != NULL ? (int)(intptr_t)kafka_producer_RecordMetadata__opaque(metadata) : -1;
     /* Per the `Callback` contract, on failure `metadata` still points to a
      * placeholder with a -1 offset (and a -1 partition if none could be
      * resolved), so `error` must be checked first to tell success from
      * failure. */
     if (error != NULL) {
         char *text = kafka_common_Error_to_string(error);
-        fprintf(stderr, "Failed to deliver record %d: %s\n", callback->index, text);
-        if (callback->state->first_delivery_error == NULL) {
-            callback->state->first_delivery_error = text;
-        } else {
-            kafka_string_destroy(text);
+        fprintf(stderr, "Failed to deliver record %d: %s\n", index, text);
+        pthread_mutex_lock(&state->lock);
+        if (state->first_delivery_error == NULL) {
+            state->first_delivery_error = text;
+            text = NULL;
         }
+        pthread_mutex_unlock(&state->lock);
+        kafka_string_destroy(text);
     } else if (metadata != NULL) {
-        printf("Delivered record %d to topic %s, partition %d at offset %" PRId64 "\n", callback->index,
+        printf("Delivered record %d to topic %s, partition %d at offset %" PRId64 "\n", index,
                kafka_producer_RecordMetadata_topic(metadata), kafka_producer_RecordMetadata_partition(metadata),
                kafka_producer_RecordMetadata_offset(metadata));
     } else {
-        fprintf(stderr, "Record %d completed with neither metadata nor error\n", callback->index);
+        fprintf(stderr, "Record %d completed with neither metadata nor error\n", index);
     }
-    /* The callback returned normally. */
-    kafka_producer_Producer__set_callback_result(callback->state->producer, callback_id, NULL, NULL);
 }
 
 /* Returns the error that stopped the records, or NULL. */
-static kafka_common_Error_t *produce_records(const kafka_producer_Producer_t *producer,
-                                             delivery_callback_t callbacks[NUM_RECORDS]) {
-    for (int i = 0; i < NUM_RECORDS; i++) {
+static kafka_common_Error_t *produce_records(const kafka_producer_Producer_t *producer, delivery_state_t *state) {
+    /* One callback serves every record, as one Java `Callback` object may: a
+     * send does not consume the handle. */
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(state, on_completion);
+    kafka_common_Error_t *error = NULL;
+    for (int i = 0; i < NUM_RECORDS && error == NULL; i++) {
         char key[32];
         char value[32];
         snprintf(key, sizeof key, "key-%d", i);
@@ -127,20 +134,18 @@ static kafka_common_Error_t *produce_records(const kafka_producer_Producer_t *pr
 
         printf("Producing record: key=%s, value=%s\n", key, value);
         kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_with_key(TOPIC_NAME, key, value);
+        /* What the callback receives back for this record. */
+        kafka_producer_ProducerRecord__set_opaque(record, (void *)(intptr_t)i);
 
-        /* The send consumes the callback handle, whatever its outcome. */
-        kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&callbacks[i], on_completion);
-        kafka_common_Error_t *error = NULL;
         kafka_common_KafkaFuture_t *future =
             kafka_producer_Producer_send_with_callback(producer, record, callback, NULL, &error);
         kafka_producer_ProducerRecord_destroy(record);
-        if (error != NULL) {
-            return error;
-        }
         /* The outcome arrives on the callback: the future is not needed. */
         kafka_common_KafkaFuture_destroy(future);
     }
-    return NULL;
+    /* The records in flight keep what they need of the callback. */
+    kafka_producer_Callback_destroy(callback);
+    return error;
 }
 
 int main(void) {
@@ -155,17 +160,11 @@ int main(void) {
     if (error == NULL) {
         printf("Kafka producer created successfully.\n");
         const kafka_producer_Producer_t *view = kafka_producer_KafkaProducer__as_Producer(producer);
-        delivery_state_t state = {view, NULL};
-        delivery_callback_t callbacks[NUM_RECORDS];
-        for (int i = 0; i < NUM_RECORDS; i++) {
-            callbacks[i] = (delivery_callback_t){i, &state};
-        }
+        delivery_state_t state = {PTHREAD_MUTEX_INITIALIZER, NULL};
 
-        error = produce_records(view, callbacks);
+        error = produce_records(view, &state);
         kafka_common_Error_t *close_error = NULL;
         kafka_producer_Producer_close(view, NULL, &close_error);
-        /* _destroy runs no callback: run those the close left queued first. */
-        kafka_producer_Producer__execute_callbacks(view);
         kafka_producer_KafkaProducer_destroy(producer);
         /* The first failure is the one reported: the send, then a delivery,
          * then the close. */

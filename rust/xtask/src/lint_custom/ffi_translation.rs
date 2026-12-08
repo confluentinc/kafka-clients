@@ -114,7 +114,9 @@
 //!     except on an async-only interface ([`ASYNC_ONLY_INTERFACES`]), which
 //!     has no `_new` and no `_fn_t`s but `_new_async` with one reported-form
 //!     `_async_fn_t` per method, `__is_async` and its own
-//!     `__set_callback_result`;
+//!     `__set_callback_result`, and on an interface with both forms
+//!     ([`SYNC_AND_ASYNC_INTERFACES`]), which has `_new` with synchronous
+//!     `_fn_t`s and `_new_async` with reported-form `_async_fn_t`s;
 //!   - a client trait ([`CLIENT_TRAITS`]): `__execute_callbacks`,
 //!     `__pending_callbacks`, `__set_callbacks_notify` with its
 //!     `_callbacks_notify_fn_t`, and
@@ -147,7 +149,9 @@
 //! queued twins of sync methods whose C form drains the submission queue
 //! ([`C_ONLY_DRAINING_CB_TWINS`]) have no async Rust method behind them; the
 //! consumer state reads the C handle's single-owner guard can refuse
-//! ([`C_GUARDED_READS`]) are fallible in C only; an `Option<i64>` whose
+//! ([`C_GUARDED_READS`]) are fallible in C only, and so are the mock's
+//! methods that complete a record, whose C form reports what the record's
+//! synchronous callback stored ([`C_CALLBACK_RUNNERS`]); an `Option<i64>` whose
 //! values include `-1` ([`C_PRESENCE_FLAG_OPTIONALS`]) crosses as a presence
 //! flag and an out-parameter instead of a `-1` sentinel; a live map's
 //! snapshot ([`C_SNAPSHOT_ITERATORS`]) crosses as an iterator over it; the factories of an error
@@ -159,9 +163,12 @@
 //! struct generic over a closure (`ClosureMeasurable<F>`, a Java lambda's
 //! stand-in) expects nothing, since C implements the trait's interface
 //! instead; a reported interface ([`REPORTED_INTERFACES`], Java's
-//! `Callback`) has each `_fn_t` take a trailing `cancellation_token, callback_id` instead of
-//! returning, adds the client's `__set_callback_result` to the expected
-//! surface and gives each invoker a `_cb` twin and `_cb_t`.
+//! `Callback`) adds the client's `__set_callback_result` to the expected
+//! surface and gives each invoker a `_cb` twin and `_cb_t`; an interface with
+//! both forms ([`SYNC_AND_ASYNC_INTERFACES`]) has a synchronous `_new` beside
+//! the queued `_new_async`, whose `_async_fn_t`s take a trailing `callback_id`
+//! and no cancellation token; the per-record context of a synchronous delivery
+//! callback ([`C_ONLY_RECORD_OPAQUE`]) has no Rust item behind it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -240,6 +247,42 @@ const ASYNC_ONLY_INTERFACES: &[&str] = &[
 fn is_async_only(prefix: &str) -> bool {
     ASYNC_ONLY_INTERFACES.contains(&prefix)
 }
+
+/// Interfaces a C implementation registers in either form: `<prefix>_new`
+/// takes one synchronous `_fn_t` per method, complete when it returns and
+/// called where the client or the future completes, and `<prefix>_new_async`
+/// one reported-form `_async_fn_t` per method, queued on the client's
+/// callback queue with a `callback_id`. `confluent_kafka.h` declares the
+/// first, for C programs, `confluent_kafka_bindings.h` both
+/// (`check-c-header-callback-queue`).
+///
+/// No call runs their methods, which fire when a record or a future
+/// completes, so neither form takes a cancellation token: the synchronous
+/// form is the plain one (the value returned, the error stored in `out_err`,
+/// which it always takes, as a C implementation reports Java's method
+/// throwing there also when the Rust method returns no `Result`) and the
+/// asynchronous form takes the same parameters and a trailing `callback_id`. A reported interface among them ([`REPORTED_INTERFACES`],
+/// Java's `Callback`) reports through its client's `__set_callback_result`;
+/// the other (`KafkaFuture.BaseFunction`) belongs to no client and reports
+/// through its own `<prefix>__set_callback_result(callback_id, result, error)`,
+/// which takes no handle.
+const SYNC_AND_ASYNC_INTERFACES: &[&str] = &["kafka_producer_Callback", "kafka_common_KafkaFuture_BaseFunction"];
+
+/// Whether the interface with C prefix `prefix` has both forms.
+fn is_sync_and_async(prefix: &str) -> bool {
+    SYNC_AND_ASYNC_INTERFACES.contains(&prefix)
+}
+
+/// The per-record context of a synchronous delivery callback: one handle
+/// serves every record (as one Java `Callback` object may be passed to many
+/// sends), so C attaches each record's context to the record and reads it
+/// back from the metadata the callback receives. Rust and Java capture it in
+/// the callback instead, so no Rust item is behind them (the double
+/// underscore: derived by convention, no Java counterpart).
+const C_ONLY_RECORD_OPAQUE: &[&str] = &[
+    "kafka_producer_ProducerRecord__set_opaque",
+    "kafka_producer_RecordMetadata__opaque",
+];
 
 /// C items with no Rust item behind them that CLAUDE.md §4 presupposes: a C
 /// caller classifies an error "beyond its numeric code" through the
@@ -344,6 +387,19 @@ const C_GUARDED_READS: &[&str] = &[
     "kafka_consumer_Consumer_group_metadata",
     "kafka_consumer_Consumer_paused",
     "kafka_consumer_Consumer_subscription",
+];
+
+/// `MockProducer` methods that are infallible in Rust and declare no throw in
+/// Java, but run a record's delivery callback with no `try`
+/// (`MockProducer.Completion#complete`), so Java's method throws what the
+/// callback throws and a Rust callback's panic unwinds out of the Rust one. A
+/// synchronous C callback reports its failure through its `out_err`, so the C
+/// form is fallible: it takes `out_err`, where it stores that error, and
+/// returns the value. The mock's `flush`, `send` and transaction ends are
+/// fallible already.
+const C_CALLBACK_RUNNERS: &[&str] = &[
+    "kafka_producer_MockProducer_complete_next",
+    "kafka_producer_MockProducer_error_next",
 ];
 
 /// Methods returning `Option<i64>` whose value domain includes `-1`, so the
@@ -2351,7 +2407,8 @@ fn expect_method(
     let output = output.unwrap_or(Output::Unit);
 
     let mut blocking = Sig { params: params.clone(), ret: None };
-    let guarded_read = C_GUARDED_READS.contains(&name.as_str());
+    // Fallible in C only: a guarded read, or a method reporting a C callback's error.
+    let guarded_read = C_GUARDED_READS.contains(&name.as_str()) || C_CALLBACK_RUNNERS.contains(&name.as_str());
     // A listed `Option<i64>` keeps its presence apart from its value
     // ([`C_PRESENCE_FLAG_OPTIONALS`]).
     let presence_flag = match &output {
@@ -2424,7 +2481,8 @@ fn expect_method(
 /// method (CLAUDE.md §4 rule 3). An async-only interface
 /// ([`ASYNC_ONLY_INTERFACES`]) has instead `_new_async` taking one
 /// reported-form `_async_fn_t` per method, async in Rust or not,
-/// `__is_async` and `__set_callback_result`.
+/// `__is_async` and `__set_callback_result`; an interface with both forms
+/// ([`SYNC_AND_ASYNC_INTERFACES`]) has both constructors and both typedefs.
 fn expect_interface<'a>(
     out: &mut Expectations,
     mapper_for: &dyn Fn(&syn::Signature) -> Mapper<'a>,
@@ -2433,6 +2491,7 @@ fn expect_interface<'a>(
     file: &str,
 ) {
     let async_only = is_async_only(prefix);
+    let both_forms = is_sync_and_async(prefix);
     let mut new_params = vec![Param::new("self", "*mut c_void".to_string())];
     let mut new_async_params = new_params.clone();
     for m in methods {
@@ -2490,11 +2549,23 @@ fn expect_interface<'a>(
         // The reported form: the result reported through `__set_callback_result`,
         // after the token of the call that triggered the method (CLAUDE.md §4,
         // cancellation token).
-        let mut reported_sig = Sig { params, ret: None };
+        let mut reported_sig = Sig { params: params.clone(), ret: None };
         reported_sig.params.push(Param::cancellation_token());
         reported_sig.params.push(Param::new("callback_id", "i64".to_string()));
         if async_only {
             out.add(async_fn_t, Shape::FnPtr { sig: reported_sig }, file);
+        } else if both_forms {
+            // A synchronous C implementation reports Java's method throwing through `out_err`,
+            // as the queued form reports it through `__set_callback_result`: also when the Rust
+            // method returns no `Result` (`Callback::on_completion`).
+            if !matches!(output, Ok(Output::Fallible(_))) {
+                sync_sig.params.push(Param::out_err());
+            }
+            // Run by no call: no token.
+            let mut queued_sig = Sig { params, ret: None };
+            queued_sig.params.push(Param::new("callback_id", "i64".to_string()));
+            out.add(fn_t, Shape::FnPtr { sig: sync_sig }, file);
+            out.add(async_fn_t, Shape::FnPtr { sig: queued_sig }, file);
         } else if is_async || is_reported(prefix) {
             out.add(fn_t, Shape::FnPtr { sig: reported_sig }, file);
         } else {
@@ -2502,7 +2573,32 @@ fn expect_interface<'a>(
         }
     }
     let handle = format!("*mut {prefix}_t");
-    if !async_only {
+    if both_forms {
+        out.add(
+            format!("{prefix}_new"),
+            Shape::Fn(Sig { params: new_params, ret: Some(handle.clone()) }),
+            file,
+        );
+        out.add(
+            format!("{prefix}_new_async"),
+            Shape::Fn(Sig { params: new_async_params, ret: Some(handle) }),
+            file,
+        );
+        if !is_reported(prefix) {
+            out.add(
+                format!("{prefix}__set_callback_result"),
+                Shape::Fn(Sig {
+                    params: vec![
+                        Param::new("callback_id", "i64".to_string()),
+                        Param::new("result", "*mut c_void".to_string()),
+                        Param::new("error", "*mut kafka_common_Error_t".to_string()),
+                    ],
+                    ret: None,
+                }),
+                file,
+            );
+        }
+    } else if !async_only {
         out.add(
             format!("{prefix}_new"),
             Shape::Fn(Sig { params: new_params, ret: Some(handle) }),
@@ -2723,6 +2819,7 @@ fn compare(expected: &BTreeMap<String, Expected>, actual: &CSurface, findings: &
             || C_ONLY_FREE_FUNCTIONS.contains(&name)
             || C_ONLY_ERROR_CODE.contains(&name)
             || C_ONLY_DRAINING_CB_TWINS.contains(&name)
+            || C_ONLY_RECORD_OPAQUE.contains(&name)
     };
 
     for (name, exp) in expected {
@@ -4231,7 +4328,9 @@ mod tests {
         // `then_apply` takes Java's `KafkaFuture.BaseFunction` as a trait bound:
         // the function crosses as a consumed `*mut` handle, the generic argument
         // as a borrowed `void *`, the result as an owned one; an item the trait
-        // does not stand behind is unexpected.
+        // does not stand behind is unexpected. The interface has both forms
+        // (`SYNC_AND_ASYNC_INTERFACES`): the synchronous `_new` and the queued
+        // `_new_async`, which reports through a reporter taking no handle.
         let rust = r#"
             pub mod common {
                 pub mod error { pub enum Error { Timeout(TimeoutError) } pub struct TimeoutError; }
@@ -4257,7 +4356,10 @@ mod tests {
             #[repr(C)] pub struct kafka_common_KafkaFuture_BaseFunction_t { _p: [u8; 0] }
             #[repr(C)] pub struct kafka_common_Error_t { _p: [u8; 0] }
             pub type kafka_common_KafkaFuture_BaseFunction_apply_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, a: *const c_void, out_err: *mut *mut kafka_common_Error_t) -> *mut c_void>;
+            pub type kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, a: *const c_void, callback_id: i64)>;
             #[unsafe(no_mangle)] pub extern "C" fn kafka_common_KafkaFuture_BaseFunction_new(self_: *mut c_void, apply: kafka_common_KafkaFuture_BaseFunction_apply_fn_t) -> *mut kafka_common_KafkaFuture_BaseFunction_t { std::ptr::null_mut() }
+            #[unsafe(no_mangle)] pub extern "C" fn kafka_common_KafkaFuture_BaseFunction_new_async(self_: *mut c_void, apply: kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t) -> *mut kafka_common_KafkaFuture_BaseFunction_t { std::ptr::null_mut() }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction__set_callback_result(callback_id: i64, result: *mut c_void, error: *mut kafka_common_Error_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_apply(self_: *const kafka_common_KafkaFuture_BaseFunction_t, a: *const c_void, out_err: *mut *mut kafka_common_Error_t) -> *mut c_void { std::ptr::null_mut() }
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_destroy(self_: *mut kafka_common_KafkaFuture_BaseFunction_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_stray(self_: *mut kafka_common_KafkaFuture_BaseFunction_t) {}
@@ -4286,8 +4388,9 @@ mod tests {
     #[test]
     fn test_reported_interface_matches_its_c_surface() {
         // `Producer::send_with_callback` takes Java's `Callback`, a reported
-        // interface: its `_fn_t` takes a trailing `callback_id`, its invoker has
-        // a `_cb` twin, and nothing else is admitted.
+        // interface with both forms: its `_async_fn_t` takes a trailing
+        // `callback_id`, its synchronous `_fn_t` does not, its invoker has a
+        // `_cb` twin, and nothing else is admitted.
         let findings = run("callback-interface", PRODUCER_CALLBACK_RUST, PRODUCER_CALLBACK_FFI);
         let keys: Vec<&str> = keys(&findings)
             .into_iter()
@@ -4298,35 +4401,60 @@ mod tests {
 
     #[test]
     fn test_reported_interface_fn_t_takes_callback_id() {
-        let ffi = PRODUCER_CALLBACK_FFI.replace(
-            ", cancellation_token: *const kafka_CancellationToken_t, callback_id: i64)>;",
-            ")>;",
-        );
+        let ffi = PRODUCER_CALLBACK_FFI.replace(", callback_id: i64)>;", ")>;");
         let findings = run("callback-fn-t", PRODUCER_CALLBACK_RUST, &ffi);
         assert_eq!(
-            detail(&findings, "shape kafka_producer_Callback_on_completion_fn_t"),
-            "expected `type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
-             offset: i64, error: *const kafka_common_Error_t, cancellation_token: *const kafka_CancellationToken_t, \
-             callback_id: i64)>`, found `Option<fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t)>`"
+            detail(&findings, "shape kafka_producer_Callback_on_completion_async_fn_t"),
+            "expected `type kafka_producer_Callback_on_completion_async_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
+             offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>`, found `Option<fn(self_: *mut c_void, \
+             offset: i64, error: *const kafka_common_Error_t)>`"
         );
     }
 
-    /// A reported method's `_fn_t` takes the token of the call that triggered
-    /// it before `callback_id` (CLAUDE.md §4, cancellation token): a typedef
-    /// without it is a shape finding.
+    /// No call runs a delivery callback, which fires when its record
+    /// completes, so neither of its forms takes a cancellation token: a
+    /// typedef with one is a shape finding.
     #[test]
-    fn test_reported_interface_fn_t_takes_the_cancellation_token() {
+    fn test_delivery_callback_fn_t_takes_no_cancellation_token() {
         let ffi = PRODUCER_CALLBACK_FFI.replace(
-            ", cancellation_token: *const kafka_CancellationToken_t, callback_id",
-            ", callback_id",
+            ", callback_id: i64)>;",
+            ", cancellation_token: *const kafka_CancellationToken_t, callback_id: i64)>;",
         );
         let findings = run("callback-fn-t-token", PRODUCER_CALLBACK_RUST, &ffi);
         assert_eq!(
+            detail(&findings, "shape kafka_producer_Callback_on_completion_async_fn_t"),
+            "expected `type kafka_producer_Callback_on_completion_async_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
+             offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>`, found `Option<fn(self_: *mut c_void, \
+             offset: i64, error: *const kafka_common_Error_t, cancellation_token: *const kafka_CancellationToken_t, \
+             callback_id: i64)>`"
+        );
+    }
+
+    /// An interface with both forms expects each constructor and each
+    /// typedef: the synchronous form takes `out_err` and no `callback_id`, the
+    /// queued form the same parameters and `callback_id`.
+    #[test]
+    fn test_sync_and_async_interface_expects_both_forms() {
+        let ffi = PRODUCER_CALLBACK_FFI
+            .lines()
+            .filter(|l| !l.contains("fn kafka_producer_Callback_new("))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(
+                "offset: i64, error: *const kafka_common_Error_t, out_err: *mut *mut kafka_common_Error_t)>;",
+                "offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>;",
+            );
+        let findings = run("callback-both-forms", PRODUCER_CALLBACK_RUST, &ffi);
+        assert_eq!(
+            detail(&findings, "missing kafka_producer_Callback_new"),
+            "expected `fn(self: *mut c_void, on_completion: kafka_producer_Callback_on_completion_fn_t) -> \
+             *mut kafka_producer_Callback_t`"
+        );
+        assert_eq!(
             detail(&findings, "shape kafka_producer_Callback_on_completion_fn_t"),
             "expected `type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
-             offset: i64, error: *const kafka_common_Error_t, cancellation_token: *const kafka_CancellationToken_t, \
-             callback_id: i64)>`, found `Option<fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, \
-             callback_id: i64)>`"
+             offset: i64, error: *const kafka_common_Error_t, out_err: *mut *mut kafka_common_Error_t)>`, found \
+             `Option<fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>`"
         );
     }
 
@@ -4424,9 +4552,11 @@ mod tests {
         #[repr(C)] pub struct kafka_producer_Producer_t { _p: [u8; 0] }
         #[repr(C)] pub struct kafka_producer_Callback_t { _p: [u8; 0] }
         #[repr(C)] pub struct kafka_common_Error_t { _p: [u8; 0] }
-        pub type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, cancellation_token: *const kafka_CancellationToken_t, callback_id: i64)>;
+        pub type kafka_producer_Callback_on_completion_async_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>;
+        pub type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, out_err: *mut *mut kafka_common_Error_t)>;
         pub type kafka_producer_Callback_on_completion_cb_t = Option<unsafe extern "C" fn(opaque: *mut c_void)>;
         #[unsafe(no_mangle)] pub extern "C" fn kafka_producer_Callback_new(self_: *mut c_void, on_completion: kafka_producer_Callback_on_completion_fn_t) -> *mut kafka_producer_Callback_t { std::ptr::null_mut() }
+        #[unsafe(no_mangle)] pub extern "C" fn kafka_producer_Callback_new_async(self_: *mut c_void, on_completion: kafka_producer_Callback_on_completion_async_fn_t) -> *mut kafka_producer_Callback_t { std::ptr::null_mut() }
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Callback_on_completion(self_: *mut kafka_producer_Callback_t, offset: i64, error: *const kafka_common_Error_t) {}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Callback_on_completion_cb(self_: *mut kafka_producer_Callback_t, offset: i64, error: *const kafka_common_Error_t, cb: kafka_producer_Callback_on_completion_cb_t, opaque: *mut c_void) {}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Callback_destroy(self_: *mut kafka_producer_Callback_t) {}
@@ -4984,6 +5114,42 @@ mod tests {
             "expected `fn(self: *const kafka_consumer_Consumer_t, partition: i32) -> i64`, \
              found `fn(self_: *const kafka_consumer_Consumer_t, partition: i32, \
              out_err: *mut *mut kafka_common_Error_t) -> i64`"
+        );
+    }
+
+    /// A `MockProducer` method listed in `C_CALLBACK_RUNNERS` is expected in
+    /// its fallible C form (it reports what the record's synchronous callback
+    /// stored); any other infallible method of the mock keeps the plain form.
+    #[test]
+    fn test_mock_completions_are_fallible_in_c() {
+        let rust = r#"
+            pub mod producer {
+                #[doc(alias = "org.apache.kafka.clients.producer.MockProducer")]
+                pub struct MockProducer;
+                impl MockProducer {
+                    pub fn complete_next(&self) -> bool { true }
+                    pub fn flushed(&self) -> bool { true }
+                }
+            }
+        "#;
+        let ffi = r#"
+            #[repr(C)] pub struct kafka_common_Error_t { _p: [u8; 0] }
+            #[repr(C)] pub struct kafka_producer_MockProducer_t { _p: [u8; 0] }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_MockProducer_destroy(self_: *mut kafka_producer_MockProducer_t) {}
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_MockProducer_complete_next(self_: *const kafka_producer_MockProducer_t) -> i8 { 0 }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_MockProducer_flushed(self_: *const kafka_producer_MockProducer_t, out_err: *mut *mut kafka_common_Error_t) -> i8 { 0 }
+        "#;
+        let findings = run("callback-runners", rust, ffi);
+        assert_eq!(
+            detail(&findings, "shape kafka_producer_MockProducer_complete_next"),
+            "expected `fn(self: *const kafka_producer_MockProducer_t, \
+             out_err: *mut *mut kafka_common_Error_t) -> i8`, found `fn(self_: *const kafka_producer_MockProducer_t) -> i8`"
+        );
+        assert_eq!(
+            detail(&findings, "shape kafka_producer_MockProducer_flushed"),
+            "expected `fn(self: *const kafka_producer_MockProducer_t) -> i8`, \
+             found `fn(self_: *const kafka_producer_MockProducer_t, \
+             out_err: *mut *mut kafka_common_Error_t) -> i8`"
         );
     }
 

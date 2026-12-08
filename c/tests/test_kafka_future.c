@@ -20,6 +20,11 @@
 // closures.
 
 #include <confluent_kafka.h>
+/* The callback queue, the `_cb` functions and the asynchronous callbacks,
+ * which confluent_kafka.h leaves to the header for language bindings: this
+ * file tests them next to the C API. A C program includes
+ * confluent_kafka.h alone. */
+#include <confluent_kafka_bindings_only.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,6 +226,14 @@ typedef struct {
     int calls;
 } offset_reader_t;
 
+/* `completeNext()` for a record without a callback: the call stores no error. */
+static int8_t complete_next(const kafka_producer_MockProducer_t *mock) {
+    kafka_common_Error_t *err = NULL;
+    int8_t completed = kafka_producer_MockProducer_complete_next(mock, &err);
+    TEST_ASSERT_NULL(err);
+    return completed;
+}
+
 static void *read_offset(void *self, const void *a, kafka_common_Error_t **out_err) {
     (void)out_err;
     offset_reader_t *reader = self;
@@ -229,11 +242,11 @@ static void *read_offset(void *self, const void *a, kafka_common_Error_t **out_e
     return &reader->offset;
 }
 
-// Over a client's pending future, `then_apply`'s function runs once, when the
-// source completes: queued on the client, since C code never runs on a Rust
-// task, and run by its `__execute_callbacks`, which completes the dependant.
-// Reading the dependant again does not run it again; over a source already
-// complete it runs inline.
+// Over a client's pending future, `then_apply`'s synchronous function runs
+// once, where the source completes (here inside the mock's `complete_next`),
+// as Java's does on the thread completing the future: nothing is queued and
+// the dependant is complete when the source is. Reading the dependant again
+// does not run it again; over a source already complete it runs inline.
 static void test_then_apply_runs_the_function_once_when_the_source_completes(void) {
     kafka_producer_MockProducer_t *mock = kafka_producer_MockProducer_with_auto_complete(0);
     const kafka_producer_Producer_t *producer = kafka_producer_MockProducer__as_Producer(mock);
@@ -244,19 +257,16 @@ static void test_then_apply_runs_the_function_once_when_the_source_completes(voi
     kafka_common_KafkaFuture_t *source = kafka_producer_Producer_send(producer, record, NULL, &error);
     TEST_ASSERT_NULL(error);
     kafka_producer_ProducerRecord_destroy(record);
-    kafka_producer_Producer__execute_callbacks(producer);
 
     offset_reader_t reader = {-1, 0};
     kafka_common_KafkaFuture_t *derived =
         kafka_common_KafkaFuture_then_apply(source, kafka_common_KafkaFuture_BaseFunction_new(&reader, read_offset));
     TEST_ASSERT_EQUAL_INT8(0, kafka_common_KafkaFuture_is_done(derived));
-
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(mock));
-    TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(source));
     TEST_ASSERT_EQUAL_INT(0, reader.calls);
-    TEST_ASSERT_EQUAL_INT8(0, kafka_common_KafkaFuture_is_done(derived));
 
-    TEST_ASSERT_TRUE(kafka_producer_Producer__execute_callbacks(producer) >= 1);
+    TEST_ASSERT_TRUE(complete_next(mock));
+    TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(source));
+    TEST_ASSERT_EQUAL_INT32(0, kafka_producer_Producer__pending_callbacks(producer));
     TEST_ASSERT_EQUAL_INT(1, reader.calls);
     TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(derived));
     for (int i = 0; i < 3; i++) {
@@ -278,9 +288,55 @@ static void test_then_apply_runs_the_function_once_when_the_source_completes(voi
     kafka_producer_MockProducer_destroy(mock);
 }
 
+// `read_offset` as an asynchronous function, for a language binding: it
+// reports its value with the `callback_id` it received.
+static void read_offset_async(void *self, const void *a, int64_t callback_id) {
+    offset_reader_t *reader = self;
+    reader->calls++;
+    reader->offset = kafka_producer_RecordMetadata_offset(a);
+    kafka_common_KafkaFuture_BaseFunction__set_callback_result(callback_id, &reader->offset, NULL);
+}
+
+// An asynchronous function, which only confluent_kafka_bindings.h declares,
+// is queued on the future's client when the source completes and run by the
+// client's `__execute_callbacks`; the dependant completes when it reports.
+static void test_then_apply_queues_an_asynchronous_function(void) {
+    kafka_producer_MockProducer_t *mock = kafka_producer_MockProducer_with_auto_complete(0);
+    const kafka_producer_Producer_t *producer = kafka_producer_MockProducer__as_Producer(mock);
+    kafka_common_Error_t *error = NULL;
+    kafka_producer_ProducerRecord_t *record =
+        kafka_producer_ProducerRecord_with_partition_key("topic", 0, NULL, NULL, &error);
+    TEST_ASSERT_NULL(error);
+    kafka_common_KafkaFuture_t *source = kafka_producer_Producer_send(producer, record, NULL, &error);
+    TEST_ASSERT_NULL(error);
+    kafka_producer_ProducerRecord_destroy(record);
+
+    offset_reader_t reader = {-1, 0};
+    kafka_common_KafkaFuture_t *derived = kafka_common_KafkaFuture_then_apply(
+        source, kafka_common_KafkaFuture_BaseFunction_new_async(&reader, read_offset_async));
+    TEST_ASSERT_EQUAL_INT8(0, kafka_common_KafkaFuture_is_done(derived));
+
+    TEST_ASSERT_TRUE(complete_next(mock));
+    TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(source));
+    TEST_ASSERT_EQUAL_INT(0, reader.calls);
+    TEST_ASSERT_EQUAL_INT8(0, kafka_common_KafkaFuture_is_done(derived));
+
+    TEST_ASSERT_TRUE(kafka_producer_Producer__execute_callbacks(producer) >= 1);
+    TEST_ASSERT_EQUAL_INT(1, reader.calls);
+    TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(derived));
+    void *out = kafka_common_KafkaFuture_get(derived, NULL, &error);
+    TEST_ASSERT_NULL(error);
+    TEST_ASSERT_EQUAL_PTR(&reader.offset, out);
+    TEST_ASSERT_EQUAL_INT64(0, *(int64_t *)out);
+
+    kafka_common_KafkaFuture_destroy(derived);
+    kafka_common_KafkaFuture_destroy(source);
+    kafka_producer_MockProducer_destroy(mock);
+}
+
 // Destroying the dependant before its source completes cancels the function:
-// the queued job then runs nothing, so `self` may be freed once `destroy`
-// returns (kept alive here to count the calls).
+// the completing source then runs nothing, so `self` may be freed once
+// `destroy` returns (kept alive here to count the calls).
 static void test_then_apply_does_not_run_the_function_of_a_destroyed_future(void) {
     kafka_producer_MockProducer_t *mock = kafka_producer_MockProducer_with_auto_complete(0);
     const kafka_producer_Producer_t *producer = kafka_producer_MockProducer__as_Producer(mock);
@@ -291,15 +347,13 @@ static void test_then_apply_does_not_run_the_function_of_a_destroyed_future(void
     kafka_common_KafkaFuture_t *source = kafka_producer_Producer_send(producer, record, NULL, &error);
     TEST_ASSERT_NULL(error);
     kafka_producer_ProducerRecord_destroy(record);
-    kafka_producer_Producer__execute_callbacks(producer);
 
     offset_reader_t reader = {-1, 0};
     kafka_common_KafkaFuture_t *derived =
         kafka_common_KafkaFuture_then_apply(source, kafka_common_KafkaFuture_BaseFunction_new(&reader, read_offset));
     kafka_common_KafkaFuture_destroy(derived);
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(mock));
-    kafka_producer_Producer__execute_callbacks(producer);
+    TEST_ASSERT_TRUE(complete_next(mock));
     TEST_ASSERT_EQUAL_INT(0, reader.calls);
 
     kafka_common_KafkaFuture_destroy(source);
@@ -422,6 +476,7 @@ int main(void) {
     RUN_TEST(test_then_apply_runs_the_function_once_and_borrows_its_result);
     RUN_TEST(test_then_apply_fails_with_the_functions_error_or_the_sources);
     RUN_TEST(test_then_apply_runs_the_function_once_when_the_source_completes);
+    RUN_TEST(test_then_apply_queues_an_asynchronous_function);
     RUN_TEST(test_then_apply_does_not_run_the_function_of_a_destroyed_future);
     RUN_TEST(test_a_future_without_a_client_starts_no_thread);
     return UNITY_END();

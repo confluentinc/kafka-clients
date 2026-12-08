@@ -37,11 +37,28 @@
 //! [`register`](CallbackResults::register) and once per
 //! [`complete`](CallbackResults::complete). Once the slab has grown, neither
 //! allocates: the boxed sink is the caller's only allocation. An id packs the
-//! slot index (bits 0-31) with the slot's generation (bits 32-61), bumped each
+//! slot index (bits 0-31) with the slot's generation (bits 32-60), bumped each
 //! time the slot is freed, so a repeated, stale or unknown id is recognised
 //! without a lookup table and ignored. Bit 62 is the registry's tag
 //! ([`CallbackResults::new_tagged`]), so the ids of a tagged and an untagged
 //! registry never collide; ids are always positive and never 0.
+//!
+//! # Deliveries reported during their call
+//!
+//! A producer's delivery callback almost always reports inside its own call.
+//! Such a delivery is not registered in the slab: the producer numbers it
+//! when it queues it ([`CallbackResults::issue_delivery`]), and its id is that
+//! number with bit 61 set. The job that runs the C callback holds the report
+//! in a thread-local slot for the call, where a report made on that thread
+//! during the call finds it (`ffi::producer::callback`); only a delivery whose
+//! callback returns without reporting is registered, after the call
+//! ([`CallbackResults::register_late_delivery`]), and a report for it that
+//! arrives from another thread before that is kept until then. The waits
+//! cover the numbered deliveries through a count: deliveries run in the order
+//! they were queued, so once the deliveries finished
+//! ([`CallbackResults::finish_delivery`]) reach a mark's number, every one
+//! numbered before the mark has run, and those still owing their report are
+//! registered.
 //!
 //! For the waits, registrations are grouped in epochs, a new one starting at
 //! each [`mark`](CallbackResults::mark), with a count of the sinks still
@@ -49,7 +66,7 @@
 //! A registration or a report only changes a count, so the per-epoch counts
 //! grow with the marks still awaited, not with the registrations. A second
 //! count per epoch holds the sinks registered as inline
-//! ([`CallbackResults::register_inline`]), which a wait in
+//! ([`CallbackResults::register_delivery`] with `inline`), which a wait in
 //! [`Scope::Deferred`] leaves out.
 //!
 //! # Why this exists (DoD #7)
@@ -60,9 +77,9 @@
 //! registry behind every client's `__set_callback_result`, so no client keeps
 //! a copy of its own (DoD #6). [`Mark`] is its snapshot token.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
@@ -70,12 +87,31 @@ use tokio::sync::Notify;
 
 use crate::common::Error;
 use crate::ffi::callback_queue::SendPtr;
+use crate::ffi::producer::callback::DeliveryReport;
 
 /// What a pending interface call does with its outcome: the method's return
 /// value as the raw pointer C reported, or the reported error. It runs on
 /// the reporting thread, once, and converts the pointer there, taking it
 /// over as the method's `_fn_t` documents.
 pub(crate) type ResultSink = Box<dyn FnOnce(Result<*mut c_void, Error>) + Send>;
+
+/// What a registration runs on its report: a boxed [`ResultSink`], or the
+/// report of a producer's delivery callback, stored inline so that
+/// registering one, once per record, allocates nothing (CLAUDE.md §13).
+pub(crate) enum Sink {
+    Boxed(ResultSink),
+    Delivery(DeliveryReport),
+}
+
+impl Sink {
+    /// Runs the sink with the report, once.
+    pub(crate) fn run(self, result: Result<*mut c_void, Error>) {
+        match self {
+            Sink::Boxed(sink) => sink(result),
+            Sink::Delivery(report) => report.deliver(result.map(|_| ())),
+        }
+    }
+}
 
 /// The sink of a `void` method: the reported value is ignored, so `deliver`
 /// receives `Ok(())` on success and the reported error otherwise.
@@ -125,25 +161,42 @@ pub(crate) static INVOKER_RESULTS: LazyLock<CallbackResults> = LazyLock::new(Cal
 
 /// Bits of an id holding the slot index.
 const INDEX_BITS: u32 = 32;
-/// The generation's mask, once shifted down by [`INDEX_BITS`]: 30 bits, so
-/// the generation never reaches the tag bit nor the sign bit.
-const GENERATION_MASK: u32 = (1 << 30) - 1;
+/// The generation's mask, once shifted down by [`INDEX_BITS`]: 29 bits, so
+/// the generation never reaches the delivery bit, the tag bit nor the sign
+/// bit.
+const GENERATION_MASK: u32 = (1 << 29) - 1;
+/// The bit set on the id of a numbered delivery ([`CallbackResults::issue_delivery`]).
+const DELIVERY_BIT: i64 = 1 << 61;
+/// The bits of a numbered delivery's id holding its number.
+const DELIVERY_MASK: i64 = DELIVERY_BIT - 1;
 /// The bit set on every id of a tagged registry.
 const TAG_BIT: i64 = 1 << 62;
 
 /// A point in a registry's registrations, from [`CallbackResults::mark`]:
-/// the epoch the registrations after it fall in.
+/// the epoch the registrations after it fall in, and the number the next
+/// numbered delivery gets.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Mark(u64);
+pub(crate) struct Mark {
+    epoch: u64,
+    deliveries: u64,
+}
 
 /// A registered sink, with its registration order and epoch, and whether it
-/// was registered with [`CallbackResults::register_inline`].
+/// was registered with [`CallbackResults::register_delivery`] with `inline`.
+/// A numbered delivery registered after its call (`late`) is counted by its
+/// number, not in an epoch.
 struct Pending {
     seq: u64,
     epoch: u64,
     inline: bool,
-    sink: ResultSink,
+    late: Option<u64>,
+    sink: Sink,
 }
+
+/// A value on a cache line of its own, so the counters one thread writes per
+/// record do not share a line with what another thread writes.
+#[repr(align(128))]
+struct Padded<T>(T);
 
 /// Which pending sinks a wait for the reports registered before a [`Mark`]
 /// waits for.
@@ -152,7 +205,7 @@ pub(crate) enum Scope {
     /// Every sink.
     All,
     /// The sinks registered with [`CallbackResults::register`], not those
-    /// registered with [`CallbackResults::register_inline`].
+    /// registered with [`CallbackResults::register_delivery`] with `inline`.
     Deferred,
 }
 
@@ -202,11 +255,17 @@ struct Slab<K> {
     /// their future waits for them.
     outstanding: VecDeque<usize>,
     /// Of each epoch's count in `outstanding`, the sinks registered with
-    /// [`CallbackResults::register_inline`]: the same epochs, never more.
+    /// [`CallbackResults::register_delivery`] with `inline`: the same epochs, never more.
     outstanding_inline: VecDeque<usize>,
     /// Set by [`CallbackResults::release`]: a sink registered later runs at
     /// once, as reported.
     released: bool,
+    /// The numbered deliveries registered after their call, by number, with
+    /// their slot.
+    late: BTreeMap<u64, u32>,
+    /// Reports of numbered deliveries that arrived before the delivery was
+    /// registered: from another thread while its callback ran.
+    early: Vec<(u64, Result<(), Error>)>,
 }
 
 impl<K: KeepAlive> Slab<K> {
@@ -271,8 +330,13 @@ impl<K: KeepAlive> Slab<K> {
     /// Takes the sink `id` names out of its slot and frees the slot; `None`
     /// for an id this registry did not issue, whose sink was taken, or that
     /// names a waiting registration.
-    fn take(&mut self, id: i64, tag: i64) -> Option<ResultSink> {
+    fn take(&mut self, id: i64, tag: i64) -> Option<Sink> {
         let index = self.find(id, tag)?;
+        self.take_index(index)
+    }
+
+    /// [`Self::take`] for the occupied slot `index`.
+    fn take_index(&mut self, index: usize) -> Option<Sink> {
         if !matches!(self.slots[index].entry, Some(Entry::Sink(_))) {
             return None;
         }
@@ -280,6 +344,10 @@ impl<K: KeepAlive> Slab<K> {
             return None;
         };
         self.release(index);
+        if let Some(number) = pending.late {
+            self.late.remove(&number);
+            return Some(pending.sink);
+        }
         // A pending sink's epoch is never trimmed (its count is not 0), so it is in range.
         let epoch = (pending.epoch - self.epoch_base) as usize;
         self.outstanding[epoch] -= 1;
@@ -326,6 +394,12 @@ pub(crate) struct CallbackResults<K = ()> {
     /// The allocation holding this registry, if it was set
     /// ([`Self::set_owner`]).
     owner: OnceLock<Weak<dyn Send + Sync>>,
+    /// The number the next numbered delivery gets ([`Self::issue_delivery`]).
+    deliveries_issued: Padded<AtomicU64>,
+    /// One past the highest number of a delivery whose job finished
+    /// ([`Self::finish_delivery`]): deliveries run in their numbers' order, so
+    /// every one below it finished.
+    deliveries_done: Padded<AtomicU64>,
 }
 
 impl CallbackResults {
@@ -368,11 +442,15 @@ impl<K: KeepAlive> CallbackResults<K> {
                 outstanding,
                 outstanding_inline,
                 released: false,
+                late: BTreeMap::new(),
+                early: Vec::new(),
             }),
             in_sink: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
             reported: Notify::new(),
             owner: OnceLock::new(),
+            deliveries_issued: Padded(AtomicU64::new(0)),
+            deliveries_done: Padded(AtomicU64::new(0)),
         }
     }
 
@@ -396,20 +474,22 @@ impl<K: KeepAlive> CallbackResults<K> {
     /// Registers `sink` and returns the id C reports with: positive, never
     /// 0, and unique within this registry while the sink is pending.
     pub(crate) fn register(&self, sink: ResultSink) -> i64 {
-        self.register_sink(sink, false)
+        self.register_sink(Sink::Boxed(sink), false)
     }
 
-    /// [`Self::register`] for the sink of a callback fired inside the call
-    /// that triggered it: a wait in [`Scope::Deferred`] does not wait for it.
-    pub(crate) fn register_inline(&self, sink: ResultSink) -> i64 {
-        self.register_sink(sink, true)
+    /// [`Self::register`] for the report of a delivery callback, which the
+    /// slab stores as it is. With `inline` it is the report of a callback
+    /// fired inside the call that triggered it: a wait in [`Scope::Deferred`]
+    /// does not wait for it.
+    pub(crate) fn register_delivery(&self, report: DeliveryReport, inline: bool) -> i64 {
+        self.register_sink(Sink::Delivery(report), inline)
     }
 
-    fn register_sink(&self, sink: ResultSink, inline: bool) -> i64 {
+    fn register_sink(&self, sink: Sink, inline: bool) -> i64 {
         let mut slab = self.lock();
         if slab.released {
             drop(slab);
-            sink(Ok(std::ptr::null_mut()));
+            sink.run(Ok(std::ptr::null_mut()));
             // Generation 0 is never issued, so this id names no registration.
             return self.tag | i64::from(u32::MAX);
         }
@@ -423,8 +503,99 @@ impl<K: KeepAlive> CallbackResults<K> {
             *count += 1;
         }
         let index = slab.allocate();
-        slab.slots[index as usize].entry = Some(Entry::Sink(Pending { seq, epoch, inline, sink }));
+        slab.slots[index as usize].entry = Some(Entry::Sink(Pending { seq, epoch, inline, late: None, sink }));
         slab.id(index, self.tag)
+    }
+
+    /// Numbers a delivery callback about to be queued and returns its
+    /// number. The caller holds the queue's lock, so the numbers follow the
+    /// queue's order, which is the order the deliveries run in.
+    pub(crate) fn issue_delivery(&self) -> u64 {
+        self.deliveries_issued.0.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The id C reports numbered delivery `number` with.
+    pub(crate) fn delivery_id(&self, number: u64) -> i64 {
+        // A number never reaches bit 61: that would take 2^61 deliveries.
+        self.tag | DELIVERY_BIT | (number as i64 & DELIVERY_MASK)
+    }
+
+    /// Registers the report of numbered delivery `number`, whose callback
+    /// returned without reporting (or never ran: its queue was released).
+    /// A report that already arrived from another thread is delivered now;
+    /// once the registry is released, the report runs at once, as reported.
+    /// Called before [`Self::finish_delivery`] for the same number.
+    pub(crate) fn register_late_delivery(&self, number: u64, report: DeliveryReport) {
+        let mut slab = self.lock();
+        if slab.released {
+            drop(slab);
+            report.deliver(Ok(()));
+            return;
+        }
+        if let Some(position) = slab.early.iter().position(|(early, _)| *early == number) {
+            let (_, outcome) = slab.early.swap_remove(position);
+            drop(slab);
+            report.deliver(outcome);
+            return;
+        }
+        let seq = slab.next_seq;
+        slab.next_seq += 1;
+        let epoch = slab.current_epoch();
+        let index = slab.allocate();
+        slab.slots[index as usize].entry = Some(Entry::Sink(Pending {
+            seq,
+            epoch,
+            inline: false,
+            late: Some(number),
+            sink: Sink::Delivery(report),
+        }));
+        slab.late.insert(number, index);
+    }
+
+    /// Records that the job of numbered delivery `number` finished: its
+    /// report was delivered, or registered ([`Self::register_late_delivery`]).
+    pub(crate) fn finish_delivery(&self, number: u64) {
+        self.deliveries_done.0.fetch_max(number + 1, Ordering::SeqCst);
+        // `SeqCst` on both sides, as `SinkRunning`: either a waiter's check sees the count, or this
+        // sees the waiter and wakes it.
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            self.reported.notify_waiters();
+        }
+    }
+
+    /// The report of numbered delivery `number` that did not reach it during
+    /// its call: delivered when the delivery was registered after its call,
+    /// kept until then when its job is still running, ignored when stale or
+    /// a second report.
+    fn complete_delivery(&self, number: u64, error: Option<Error>) -> bool {
+        let outcome = error.map_or(Ok(()), Err);
+        let mut slab = self.lock();
+        if let Some(index) = slab.late.get(&number).copied() {
+            let sink = slab.take_index(index as usize);
+            if sink.is_some() {
+                self.in_sink.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(slab);
+            let Some(sink) = sink else {
+                return false;
+            };
+            let _running = SinkRunning(self);
+            sink.run(outcome.map(|()| std::ptr::null_mut()));
+            return true;
+        }
+        // Read under the lock: the job registers its report, under the lock, before it counts
+        // itself done, so a number below the count that is not registered was reported.
+        let done = self.deliveries_done.0.load(Ordering::SeqCst);
+        if slab.released || number < done || number >= self.deliveries_issued.0.load(Ordering::SeqCst) {
+            return false;
+        }
+        // A second report made during the call leaves its first behind; drop what is stale.
+        slab.early.retain(|(early, _)| *early >= done);
+        if slab.early.iter().any(|(early, _)| *early == number) {
+            return false;
+        }
+        slab.early.push((number, outcome));
+        true
     }
 
     /// Registers a call whose report a [`WaitReport`] future waits for, and
@@ -480,6 +651,9 @@ impl<K: KeepAlive> CallbackResults<K> {
     /// The caller drops it after its last use of the registry, since it may
     /// be the last reference to the allocation holding the registry.
     pub(crate) fn complete_owned(&self, id: i64, result: *mut c_void, error: Option<Error>) -> (bool, Option<Owner>) {
+        if id & DELIVERY_BIT != 0 && id & TAG_BIT == self.tag && id > 0 {
+            return (self.complete_delivery((id & DELIVERY_MASK) as u64, error), None);
+        }
         let mut slab = self.lock();
         let Some(index) = slab.find(id, self.tag) else {
             return (false, None);
@@ -520,7 +694,7 @@ impl<K: KeepAlive> CallbackResults<K> {
             return (false, None);
         };
         let _running = SinkRunning(self);
-        sink(error.map_or(Ok(result), Err));
+        sink.run(error.map_or(Ok(result), Err));
         (true, None)
     }
 
@@ -584,11 +758,12 @@ impl<K: KeepAlive> CallbackResults<K> {
     /// The point a later [`Self::wait_reported`] waits for: the callbacks
     /// registered from now on do not delay it.
     pub(crate) fn mark(&self) -> Mark {
+        let deliveries = self.deliveries_issued.0.load(Ordering::SeqCst);
         let mut slab = self.lock();
         slab.outstanding.push_back(0);
         slab.outstanding_inline.push_back(0);
         slab.trim();
-        Mark(slab.current_epoch())
+        Mark { epoch: slab.current_epoch(), deliveries }
     }
 
     /// Returns once every sink registered before `mark` was reported,
@@ -625,8 +800,16 @@ impl<K: KeepAlive> CallbackResults<K> {
     /// Whether no sink of `scope` registered before `mark` is awaiting its
     /// report, and no sink is running, whatever its scope.
     pub(crate) fn reported_before_in(&self, mark: Mark, scope: Scope) -> bool {
+        // Read before the lock: a delivery registers its late report, under the lock, before it
+        // counts itself done, so a count that covers it means the registration is visible below.
+        if self.deliveries_done.0.load(Ordering::SeqCst) < mark.deliveries {
+            return false;
+        }
         let slab = self.lock();
-        let earlier = usize::try_from(mark.0.saturating_sub(slab.epoch_base)).unwrap_or(usize::MAX);
+        if slab.late.range(..mark.deliveries).next().is_some() {
+            return false;
+        }
+        let earlier = usize::try_from(mark.epoch.saturating_sub(slab.epoch_base)).unwrap_or(usize::MAX);
         let counts = slab.outstanding.iter().zip(&slab.outstanding_inline).take(earlier);
         let done = match scope {
             Scope::All => counts.into_iter().all(|(&count, _)| count == 0),
@@ -645,7 +828,7 @@ impl<K: KeepAlive> CallbackResults<K> {
     pub(crate) fn release(&self) {
         self.lock().released = true;
         for sink in self.drain() {
-            sink(Ok(std::ptr::null_mut()));
+            sink.run(Ok(std::ptr::null_mut()));
         }
     }
 
@@ -653,7 +836,7 @@ impl<K: KeepAlive> CallbackResults<K> {
     /// a client that completes them itself when it is destroyed; their ids
     /// are unknown afterwards, and the waiters are released. Waiting
     /// registrations stay: their futures, or their reports, free them.
-    pub(crate) fn drain(&self) -> Vec<ResultSink> {
+    pub(crate) fn drain(&self) -> Vec<Sink> {
         let mut drained = {
             let mut slab = self.lock();
             let current = slab.current_epoch();
@@ -671,6 +854,8 @@ impl<K: KeepAlive> CallbackResults<K> {
             slab.outstanding_inline.clear();
             slab.outstanding_inline.push_back(0);
             slab.epoch_base = current;
+            slab.late.clear();
+            slab.early.clear();
             drained
         };
         if self.waiters.load(Ordering::SeqCst) > 0 {
@@ -910,7 +1095,7 @@ mod tests {
     #[test]
     fn a_deferred_wait_leaves_out_the_inline_sinks() {
         let results = CallbackResults::new();
-        let inline = results.register_inline(Box::new(|_| {}));
+        let inline = results.register_sink(Sink::Boxed(Box::new(|_| {})), true);
         let deferred = results.register(Box::new(|_| {}));
         let mark = results.mark();
         let later = results.register(Box::new(|_| {}));
@@ -1037,7 +1222,7 @@ mod tests {
         assert!(poll_once(wait.as_mut()).is_ready(), "drain releases the waiter");
         assert!(!results.complete(ids[0], ptr::null_mut(), None), "drained ids are unknown");
         for sink in sinks {
-            sink(Ok(ptr::null_mut()));
+            sink.run(Ok(ptr::null_mut()));
         }
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 2, 3]);
         // The registry stays usable, waits included.

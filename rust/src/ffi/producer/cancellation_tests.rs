@@ -40,7 +40,7 @@ use crate::ffi::error_predicates::{
     kafka_common_Error_is_interrupt_error, kafka_common_Error_is_local_illegal_state_error,
 };
 use crate::ffi::kafka_future::{kafka_common_KafkaFuture_destroy, kafka_common_KafkaFuture_t};
-use crate::ffi::producer::callback::kafka_producer_Callback_new;
+use crate::ffi::producer::callback::kafka_producer_Callback_new_async;
 use crate::ffi::producer::mock_producer::{
     kafka_producer_MockProducer__as_Producer, kafka_producer_MockProducer_closed, kafka_producer_MockProducer_destroy,
     kafka_producer_MockProducer_history, kafka_producer_MockProducer_t,
@@ -54,6 +54,7 @@ use crate::ffi::producer::mock_producer::{
 };
 use crate::ffi::producer::producer_record::{
     kafka_producer_ProducerRecord_destroy, kafka_producer_ProducerRecord_new, kafka_producer_ProducerRecord_with_key,
+    producer_record_ref,
 };
 use crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_t;
 use crate::ffi::util::{c_str_to_string, kafka_Bytes_t, kafka_List_destroy, kafka_List_size};
@@ -340,7 +341,6 @@ unsafe extern "C" fn complete_late(
     self_: *mut c_void,
     _metadata: *const kafka_producer_RecordMetadata_t,
     _error: *const kafka_common_Error_t,
-    _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
     callback_id: i64,
 ) {
     let producer = SendPtr(self_);
@@ -367,7 +367,7 @@ unsafe extern "C" fn complete_late(
 unsafe fn send_reporting_late(view: *const kafka_producer_Producer_t, record: *const kafka_producer_ProducerRecord_t) {
     // SAFETY: Per this function's `# Safety`; the callback handle is consumed by the send.
     unsafe {
-        let callback = kafka_producer_Callback_new(view as *mut c_void, Some(complete_late));
+        let callback = kafka_producer_Callback_new_async(view as *mut c_void, Some(complete_late));
         let mut err = std::ptr::null_mut();
         let future = kafka_producer_Producer_send_with_callback(view, record, callback, std::ptr::null(), &raw mut err);
         assert_eq!(outcome(std::mem::replace(&mut err, std::ptr::null_mut())), None);
@@ -538,7 +538,6 @@ unsafe extern "C" fn cancel_then_report_late(
     self_: *mut c_void,
     _metadata: *const kafka_producer_RecordMetadata_t,
     _error: *const kafka_common_Error_t,
-    _cancellation_token: *const kafka_CancellationToken_t,
     callback_id: i64,
 ) {
     // SAFETY: `self_` is the test's `CancelThenReport`, alive until the report; its token and view
@@ -579,7 +578,7 @@ unsafe fn send_cancelling(
 ) {
     // SAFETY: Per this function's `# Safety`; the callback handle is consumed by the send.
     unsafe {
-        let callback = kafka_producer_Callback_new(
+        let callback = kafka_producer_Callback_new_async(
             (target as *const CancelThenReport) as *mut c_void,
             Some(cancel_then_report_late),
         );
@@ -604,7 +603,7 @@ unsafe fn send_cb_cancelling(
 ) {
     // SAFETY: Per this function's `# Safety`; the callback handle is consumed by the send.
     unsafe {
-        let callback = kafka_producer_Callback_new(
+        let callback = kafka_producer_Callback_new_async(
             (target as *const CancelThenReport) as *mut c_void,
             Some(cancel_then_report_late),
         );
@@ -963,7 +962,6 @@ unsafe extern "C" fn close_from_callback(
     self_: *mut c_void,
     _metadata: *const kafka_producer_RecordMetadata_t,
     _error: *const kafka_common_Error_t,
-    _cancellation_token: *const kafka_CancellationToken_t,
     callback_id: i64,
 ) {
     // SAFETY: `self_` is the test's `CloseFromCallback`, alive until the producer is destroyed;
@@ -993,7 +991,6 @@ unsafe extern "C" fn count_record(
     self_: *mut c_void,
     _metadata: *const kafka_producer_RecordMetadata_t,
     _error: *const kafka_common_Error_t,
-    _cancellation_token: *const kafka_CancellationToken_t,
     callback_id: i64,
 ) {
     // SAFETY: `self_` is the test's `Counted`, alive until the producer is destroyed.
@@ -1062,7 +1059,8 @@ fn a_kafka_producer_closed_from_a_callback_then_closed_and_pumped_invokes_every_
             target.view.store(view as *mut c_void, Ordering::SeqCst);
             let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), (&raw const small).cast());
             for _ in 0..RECORDS {
-                let callback = kafka_producer_Callback_new((&raw const counted) as *mut c_void, Some(count_record));
+                let callback =
+                    kafka_producer_Callback_new_async((&raw const counted) as *mut c_void, Some(count_record));
                 let mut err = std::ptr::null_mut();
                 let future =
                     kafka_producer_Producer_send_with_callback(view, record, callback, std::ptr::null(), &raw mut err);
@@ -1071,7 +1069,8 @@ fn a_kafka_producer_closed_from_a_callback_then_closed_and_pumped_invokes_every_
             }
             // Refused inside `send`: its callback, which closes, runs at the next pump.
             let too_large = kafka_producer_ProducerRecord_new(topic.as_ptr(), (&raw const big).cast());
-            let callback = kafka_producer_Callback_new((&raw const target) as *mut c_void, Some(close_from_callback));
+            let callback =
+                kafka_producer_Callback_new_async((&raw const target) as *mut c_void, Some(close_from_callback));
             let mut err = std::ptr::null_mut();
             let future =
                 kafka_producer_Producer_send_with_callback(view, too_large, callback, std::ptr::null(), &raw mut err);
@@ -1181,6 +1180,7 @@ fn a_cancel_during_the_drain_does_not_stop_the_call(commit: bool) {
             Cancellation::none(),
             record_send,
             (&raw const sent) as *mut c_void,
+            0,
         );
         let token = kafka_CancellationToken_new();
         let canceller = cancel_after(token, CANCEL_AFTER);
@@ -1329,7 +1329,8 @@ unsafe fn held_sender_producer(
         counted.view.store(view as *mut c_void, Ordering::SeqCst);
         let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), (value as *const kafka_Bytes_t).cast());
         for _ in 0..HELD_RECORDS {
-            let callback = kafka_producer_Callback_new((counted as *const Counted) as *mut c_void, Some(count_record));
+            let callback =
+                kafka_producer_Callback_new_async((counted as *const Counted) as *mut c_void, Some(count_record));
             let mut err = std::ptr::null_mut();
             let future =
                 kafka_producer_Producer_send_with_callback(view, record, callback, std::ptr::null(), &raw mut err);
@@ -1774,7 +1775,6 @@ unsafe extern "C" fn sync_report(
     self_: *mut c_void,
     _metadata: *const kafka_producer_RecordMetadata_t,
     _error: *const kafka_common_Error_t,
-    _cancellation_token: *const kafka_CancellationToken_t,
     callback_id: i64,
 ) {
     // SAFETY: `self_` is the test's `SyncReport`, alive until the producer is destroyed; its view
@@ -1816,7 +1816,7 @@ unsafe fn send_reporting_inside(
         let futures = (0..records)
             .map(|_| {
                 let callback =
-                    kafka_producer_Callback_new((target as *const SyncReport) as *mut c_void, Some(sync_report));
+                    kafka_producer_Callback_new_async((target as *const SyncReport) as *mut c_void, Some(sync_report));
                 let mut err = std::ptr::null_mut();
                 let future =
                     kafka_producer_Producer_send_with_callback(view, record, callback, std::ptr::null(), &raw mut err);

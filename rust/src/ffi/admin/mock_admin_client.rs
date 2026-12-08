@@ -475,15 +475,15 @@ pub unsafe extern "C" fn kafka_admin_MockAdminClient_set_fetches_remaining_until
 /// [`kafka_admin_MockAdminClient__as_Admin`] become invalid.
 ///
 /// It never blocks and never runs a callback, as `kafka_admin_Admin_destroy`:
-/// the callbacks and `_cb` completions still queued are dropped without being
-/// invoked, and the client is then closed and dropped by itself.
+/// what the client has not called yet never fires, and the client is then
+/// closed and dropped by itself.
 ///
 /// # Panics
 ///
 /// - `LocalIllegalStateError` if the calling thread is inside a call on the same client: a callback
-///   that a blocking call, `__execute_callbacks` or a get of one of its futures runs, its notify
-///   hook, or any other function called on its handle; or if one of the caller's functions (its
-///   notify hook) runs on one of the client's threads. `_destroy` does not wait, and the handle
+///   or another function of the caller that the client runs on that thread, or any other function
+///   called on its handle; or if one of the caller's functions runs on one of the client's threads
+///   (the header preamble lists them). `_destroy` does not wait, and the handle
 ///   stays valid, to be destroyed once that call or function returned. Once `_destroy` returned,
 ///   none of the caller's functions runs on a client thread and none starts.
 ///

@@ -3519,7 +3519,7 @@ mod tests {
         }
 
         /// Append a record to the accumulator for the given partition.
-        async fn append_to_accumulator(&self, tp: &TopicPartition) -> Arc<FutureRecordMetadata> {
+        async fn append_to_accumulator(&self, tp: &TopicPartition) -> FutureRecordMetadata {
             self.append_to_accumulator_with(tp, self.time.milliseconds(), "key", "value")
                 .await
         }
@@ -3531,7 +3531,7 @@ mod tests {
             timestamp: i64,
             key: &str,
             value: &str,
-        ) -> Arc<FutureRecordMetadata> {
+        ) -> FutureRecordMetadata {
             let cluster = self.metadata.fetch();
             let result = self
                 .accumulator
@@ -4420,6 +4420,62 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.error(), Errors::RequestTimedOut);
+    }
+
+    /// An in-flight batch that expires on the delivery timeout calls the
+    /// inline callback of each of its records once, with the sentinel
+    /// metadata and the timeout error.
+    #[tokio::test]
+    async fn inline_callbacks_fire_once_when_an_in_flight_batch_expires() {
+        use crate::producer::callback::RecordingInlineTarget;
+        let mut ctx = SenderTestContext::with_options(true, i32::MAX);
+        let tp0 = ctx.tp0.clone();
+        let target = Arc::new(RecordingInlineTarget::default());
+        let cluster = ctx.metadata.fetch();
+        for id in 0..3 {
+            ctx.accumulator
+                .append(
+                    tp0.topic(),
+                    tp0.partition(),
+                    ctx.time.milliseconds(),
+                    Some(b"key".as_slice()),
+                    Some(b"value".as_slice()),
+                    &[],
+                    Some(RecordingInlineTarget::callback(&target, id)),
+                    MAX_BLOCK_TIMEOUT,
+                    ctx.time.milliseconds(),
+                    &cluster,
+                )
+                .await
+                .expect("append should succeed");
+        }
+        ctx.sender.run_once().await.expect("run_once"); // connect
+        ctx.sender.run_once().await.expect("run_once"); // send request
+        assert_eq!(ctx.sender.in_flight_batches(&tp0).len(), 1);
+        assert!(target.sorted_calls().is_empty());
+
+        ctx.time.sleep(DELIVERY_TIMEOUT_MS as i64);
+        ctx.sender.run_once().await.expect("run_once"); // expire the batch
+        ctx.sender.run_once().await.expect("run_once"); // a later pass fires nothing again
+
+        let calls = target.sorted_calls();
+        assert_eq!(vec![0, 1, 2], calls.iter().map(|(id, _, _)| *id).collect::<Vec<_>>());
+        for (id, metadata, error) in &calls {
+            let metadata = metadata.as_ref().expect("the sentinel metadata");
+            assert_eq!(
+                crate::producer::RecordMetadata::INVALID_OFFSET,
+                metadata.offset(),
+                "record {id}"
+            );
+            assert_eq!(
+                Some(format!(
+                    "Expiring 3 record(s) for {tp0}:{DELIVERY_TIMEOUT_MS} ms has passed since batch creation. \
+                     The request has not been sent, or no server response has been received yet."
+                )),
+                *error,
+                "record {id}"
+            );
+        }
     }
 
     /// Translated from Java `SenderTest.testWhenFirstBatchExpireNoSendSecondBatchIfGuaranteeOrder()`.
@@ -9573,7 +9629,7 @@ mod tests {
     /// null, null, MAX_BLOCK_TIMEOUT, nowMs, cluster)` — a value half
     /// the batch size, so two of them make a batch the broker will reject and the
     /// client must split.
-    async fn append_half_batch(ctx: &SenderTestContext, tp: &TopicPartition, key: &str) -> Arc<FutureRecordMetadata> {
+    async fn append_half_batch(ctx: &SenderTestContext, tp: &TopicPartition, key: &str) -> FutureRecordMetadata {
         let cluster = ctx.metadata.fetch();
         let value = vec![0u8; (16 * 1024) / 2];
         ctx.accumulator
@@ -11935,7 +11991,7 @@ mod tests {
     }
 
     /// `assertProduceFutureFailed(future)`.
-    async fn assert_produce_future_failed(future: &Arc<FutureRecordMetadata>) {
+    async fn assert_produce_future_failed(future: &FutureRecordMetadata) {
         assert!(future.is_done());
         future.get().await.expect_err("Expected produce future to throw");
     }
@@ -12204,7 +12260,7 @@ mod tests {
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| result.is_completed()).await;
         }
         {
-            let send_future = Arc::clone(&send_future);
+            let send_future = send_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| send_future.is_done()).await;
         }
     }
@@ -12242,7 +12298,7 @@ mod tests {
         assert!(manager.lock().unwrap().is_send_to_partition_allowed(&tp0));
         assert!(!response_future.is_done());
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -12320,7 +12376,7 @@ mod tests {
         prepare_produce_response(&mut ctx, Errors::InvalidProducerIdMapping, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         assert!(!response_future.is_done());
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(ctx.transaction_manager().lock().unwrap().has_fatal_error());
@@ -12482,7 +12538,7 @@ mod tests {
         assert!(manager.lock().unwrap().has_abortable_error());
         let abort_result = begin_abort(&ctx);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert_produce_future_failed(&response_future).await;
@@ -12518,7 +12574,7 @@ mod tests {
         begin_commit(&ctx);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         response_future.get().await.expect("the send succeeded");
@@ -12767,7 +12823,7 @@ mod tests {
         begin_commit(&ctx);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let next_transaction_future = Arc::clone(&next_transaction_future);
+            let next_transaction_future = next_transaction_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| next_transaction_future.is_done()).await;
         }
         next_transaction_future.get().await.expect("the send succeeded");
@@ -12815,7 +12871,7 @@ mod tests {
 
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -12891,7 +12947,7 @@ mod tests {
 
         // Finally we get to the produce.
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(second_response_future.is_done());
@@ -12943,7 +12999,7 @@ mod tests {
 
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let authorized_topic_produce_future = Arc::clone(&authorized_topic_produce_future);
+            let authorized_topic_produce_future = authorized_topic_produce_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| authorized_topic_produce_future.is_done()).await;
         }
 
@@ -12986,7 +13042,7 @@ mod tests {
         begin_commit(&ctx);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let next_transaction_future = Arc::clone(&next_transaction_future);
+            let next_transaction_future = next_transaction_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| next_transaction_future.is_done()).await;
         }
         next_transaction_future.get().await.expect("the send succeeded");
@@ -13049,7 +13105,7 @@ mod tests {
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| commit_result.is_completed()).await;
         }
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -13086,7 +13142,7 @@ mod tests {
         ctx.sender.run_once().await.expect("run_once");
 
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(ctx.transaction_manager().lock().unwrap().has_error());
@@ -13209,7 +13265,7 @@ mod tests {
         send_produce_response(&mut ctx, Errors::OutOfOrderSequenceNumber, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         prepare_end_txn_response(&mut ctx, Errors::None, TransactionResult::Abort, TXN_PRODUCER_ID, TXN_EPOCH);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -13275,7 +13331,7 @@ mod tests {
         // Now the produce response returns.
         send_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(!ctx.accumulator.has_undrained());
@@ -13338,7 +13394,7 @@ mod tests {
         // Now the produce response returns.
         send_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(!ctx.accumulator.has_undrained());
@@ -13509,7 +13565,7 @@ mod tests {
             .await;
         }
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
     }
@@ -13852,7 +13908,7 @@ mod tests {
         }
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         // The retried batch for an already-added partition still succeeds.
@@ -13902,7 +13958,7 @@ mod tests {
     ///
     /// The message is asserted too, because it is the whole content of the claim that the
     /// batch expired rather than failing for some other timed-out reason.
-    async fn assert_produce_future_expired(future: &Arc<FutureRecordMetadata>, expected_message: &str) {
+    async fn assert_produce_future_expired(future: &FutureRecordMetadata, expected_message: &str) {
         let error = future.get().await.expect_err("the queued batch should have been expired");
         assert_eq!(
             error.error(),
@@ -13952,7 +14008,7 @@ mod tests {
         disconnect_and_backoff_node0(&mut ctx, Some(100));
 
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14004,11 +14060,11 @@ mod tests {
         disconnect_and_backoff_node0(&mut ctx, Some(100));
 
         {
-            let first_batch_response = Arc::clone(&first_batch_response);
+            let first_batch_response = first_batch_response.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| first_batch_response.is_done()).await;
         }
         {
-            let second_batch_response = Arc::clone(&second_batch_response);
+            let second_batch_response = second_batch_response.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| second_batch_response.is_done()).await;
         }
 
@@ -14058,7 +14114,7 @@ mod tests {
         // We should try to flush the produce, but expire it instead without sending
         // anything.
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14175,7 +14231,7 @@ mod tests {
         disconnect_and_backoff_node0(&mut ctx, Some(100));
 
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14210,7 +14266,7 @@ mod tests {
         let response_future = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14255,7 +14311,7 @@ mod tests {
         maybe_add_partition(&ctx, &tp0);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14327,21 +14383,21 @@ mod tests {
             .await; // Send AddPartitionsRequest
         }
         {
-            let response_future0 = Arc::clone(&response_future0);
+            let response_future0 = response_future0.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future0.is_done()).await;
         }
 
         let response_future1 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future1 = Arc::clone(&response_future1);
+            let response_future1 = response_future1.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future1.is_done()).await;
         }
 
         let response_future2 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::TopicAuthorizationFailed, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future2 = Arc::clone(&response_future2);
+            let response_future2 = response_future2.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future2.is_done()).await; // Receive abortable error
         }
 
@@ -14405,7 +14461,7 @@ mod tests {
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp1);
         let manager = ctx.transaction_manager();
         {
-            let future = Arc::clone(&success_partition_response_future);
+            let future = success_partition_response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
         assert!(manager.lock().unwrap().transaction_contains_partition(&tp1));
@@ -14415,7 +14471,7 @@ mod tests {
         prepare_add_partitions_to_txn_response(&mut ctx, Errors::None, &tp0, TXN_EPOCH, TXN_PRODUCER_ID);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let future = Arc::clone(&response_future0);
+            let future = response_future0.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
         assert!(manager.lock().unwrap().transaction_contains_partition(&tp0));
@@ -14423,7 +14479,7 @@ mod tests {
         let response_future1 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let future = Arc::clone(&response_future1);
+            let future = response_future1.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14437,7 +14493,7 @@ mod tests {
             0,
         );
         {
-            let future = Arc::clone(&response_future2);
+            let future = response_future2.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14505,14 +14561,14 @@ mod tests {
         let response_future0 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(ctx, Errors::None, TXN_PRODUCER_ID, initial_epoch, &tp0);
         {
-            let future = Arc::clone(&response_future0);
+            let future = response_future0.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
         let response_future1 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(ctx, Errors::None, TXN_PRODUCER_ID, initial_epoch, &tp0);
         {
-            let future = Arc::clone(&response_future1);
+            let future = response_future1.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14538,7 +14594,7 @@ mod tests {
             },
         }
         {
-            let future = Arc::clone(&response_future2);
+            let future = response_future2.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14647,7 +14703,7 @@ mod tests {
         prepare_add_partitions_to_txn_response(&mut ctx, Errors::None, &tp0, initial_epoch, TXN_PRODUCER_ID);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, initial_epoch, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14713,7 +14769,7 @@ mod tests {
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| commit_result.is_completed()).await;
         }
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14933,7 +14989,7 @@ mod tests {
     }
 
     /// `SenderTest.assertFutureFailure(future, Class)`.
-    async fn assert_future_failure(future: &Arc<FutureRecordMetadata>, expected: Errors) {
+    async fn assert_future_failure(future: &FutureRecordMetadata, expected: Errors) {
         assert!(future.is_done());
         let error = future.get().await.expect_err("Future should have raised");
         assert_eq!(error.error(), expected, "Unexpected cause {error}");

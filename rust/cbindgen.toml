@@ -35,9 +35,10 @@ header = """
  * trailing out_err: they fail by storing an owned error there, and their
  * return value is then ignored.
  *
- * A blocking function f that has a `_cb` twin, and the twin, take a
- * const kafka_CancellationToken_t *cancellation_token: f before out_err (last
- * when it has none), f_cb before cb. NULL means no cancellation. The token,
+ * A blocking function f that waits (on the network, on the client's
+ * background task, on a future) takes a
+ * const kafka_CancellationToken_t *cancellation_token, before out_err (last
+ * when it has none). NULL means no cancellation. The token,
  * made with kafka_CancellationToken_new and freed with
  * kafka_CancellationToken_destroy, is thread-safe:
  * kafka_CancellationToken_cancel may run on any thread while a call waits on
@@ -45,8 +46,7 @@ header = """
  * first point where the Java client throws InterruptException (a wait on the
  * consumer's background thread or on fetched data, on metadata, on buffer
  * memory, on a transactional result, flush, KafkaFuture get): f returns a
- * kafka_common_Error_is_interrupt_error error, and f_cb queues its
- * completion, exactly once, with it. What Java does before that point still
+ * kafka_common_Error_is_interrupt_error error. What Java does before that point still
  * happens, what it does after it does not, and the request goes on in the
  * background as in Java. A result that is ready wins where Java's wait
  * returns it first (an admin KafkaFuture get, a consumer call's result,
@@ -61,32 +61,28 @@ header = """
  * cancel after its last point leaves its outcome. As Java's, an interrupted
  * KafkaProducer flush, close, commit or abort, or a get of a send's future,
  * returns at once: it waits neither for the I/O task nor for the delivery
- * callbacks that have not reported yet (an interrupted commit or abort
+ * callbacks that have not finished yet (an interrupted commit or abort
  * leaves its result for a retry of the same call). A blocking call running
- * the queued callbacks on its thread starts none after the cancel and
+ * callbacks on its thread starts none after the cancel and
  * returns once the running one returned. Those
  * callbacks still fire once, later, unless the client is destroyed
- * first: keep calling
- * kafka_producer_Producer__execute_callbacks to receive them, keep each
- * callback's self_ alive until it fired, and report each through
- * kafka_producer_Producer__set_callback_result as usual. A second, ordinary
+ * first: keep each callback's self_ alive until it fired. A second, ordinary
  * close joins the I/O task. A MockProducer has no interrupt point there.
  * kafka_admin_Admin_close and kafka_admin_Admin_close_with_timeout stop
  * waiting and return, as Java's admin close does, while the close finishes
- * in the background; their _cb twins queue cb(opaque), which carries no
- * error, at once.
+ * in the background.
  * Passing a token that is already cancelled is a mistake, reported as a
  * kafka_common_Error_LOCAL_ILLEGAL_STATE error like a caught panic; the two
- * admin closes, which cannot report it, abort the process, and their _cb
- * twins log it and still queue cb(opaque).
- * f borrows the token for the call, f_cb until its completion is queued.
+ * admin closes, which cannot report it, abort the process.
+ * f borrows the token for the call.
  * The invokers of an interface a caller implements take no token: the
  * caller's own method decides how long they wait. The methods a caller
  * implements (a rebalance listener's, an OffsetCommitCallback's, a
- * serializer's, a deserializer's, a Callback's) receive, before callback_id,
- * the token of the client call that runs them, NULL when it has none, valid
- * until they report; a Callback, which runs once the send that triggered it
- * returned, configure, and a method run through its invoker receive NULL.
+ * serializer's, a deserializer's) receive, before callback_id, the token of
+ * the client call that runs them, NULL when it has none, valid until they
+ * report; configure and a method run through its invoker receive NULL. A
+ * delivery callback (a Callback) and the function of a future take no token:
+ * no call runs them, they fire when the record or the future completes.
  * Such a method that sees the cancel stops itself by reporting
  * kafka_common_Error_interrupt(message), as a Java listener throws
  * InterruptException: the call then fails with its first error.
@@ -101,28 +97,29 @@ header = """
  *
  * A client's _destroy (a KafkaProducer's, a KafkaConsumer's, an admin
  * client's, a mock's) never blocks and never runs a callback: it releases
- * the handle and drops the callbacks and _cb completions still queued,
- * which never fire. It never waits, and it is a violated precondition,
+ * the handle, and a callback the client has not called yet (the delivery
+ * callback of a record in flight, a commit callback no call delivered, the
+ * function of a future that is not complete) never fires. It never waits,
+ * and it is a violated precondition,
  * which aborts the process, in two cases. One is destroying a client while
- * one of the caller's functions runs on one of the client's threads (its
- * notify hook, a C partitioner, serializer or deserializer). The other is
+ * one of the caller's functions runs on one of the client's threads (a
+ * delivery callback, the function of a future, a C partitioner, serializer
+ * or deserializer). The other is
  * destroying it on a thread that is inside the client: from inside a
  * callback the client runs (one that a blocking call such as flush, close,
  * a transaction call, poll, a commit or unsubscribe runs on the calling
- * thread, one run by __execute_callbacks, one run by a blocking
+ * thread, one run by a blocking
  * kafka_common_KafkaFuture_get of one of its futures, a listener run by a
- * MockConsumer's rebalance or lose_partitions), from inside its notify hook
- * or one of its C serializers, deserializers or partitioners, or from inside
+ * MockConsumer's rebalance or lose_partitions), from inside
+ * one of its C serializers, deserializers or partitioners, or from inside
  * any other call on its handle. Java never collects a client while one of
  * its calls or callbacks runs, and the call around the destroy would go on
  * with the freed handle. Destroying another client from there is allowed,
- * and so is destroying this one once the call or the drain returned.
+ * and so is destroying this one once the call returned.
  * Once _destroy returned, none of the caller's functions runs on a client
- * thread and none starts. A program whose client has C
- * implementations of those interfaces or a notify hook closes it and calls
- * its __execute_callbacks until its __pending_callbacks reads 0 before
- * destroying it, since a hook call announcing a completion may still run
- * after the close returned. Any use
+ * thread and none starts. A program therefore closes a client before
+ * destroying it: an ordinary close returns once the client's threads call
+ * none of the caller's functions any more. Any use
  * of the handle afterwards, a late __set_callback_result included, is the
  * caller's error and cannot be detected. The client's event loop then finishes by
  * itself, as Java's I/O thread outlives a collected client: a producer sends
@@ -131,32 +128,22 @@ header = """
  * deserializer or partitioner is not called after _destroy. A
  * kafka_common_KafkaFuture_t of the client stays valid and keeps that work
  * running, so its blocking get still answers. A caller that wants its
- * callbacks closes the client and calls its __execute_callbacks until its
- * __pending_callbacks reads 0, then destroys it: each callback fires at most
+ * callbacks closes the client, then destroys it: each callback fires at most
  * once, and exactly once that way.
- *
- * A `_cb` function reports a caught panic the way it reports every other
- * outcome, once (unless the client is destroyed first), whether the panic
- * happens on the calling thread or later on the task running the operation: its completion carries the error
- * (and a NULL pointer, or -1 for an int64_t, as its value) and the caller's
- * opaque, queued on the client's callback queue for the client's
- * __execute_callbacks to run like any other completion. A handle with no
- * callback queue (a standalone listener or OffsetCommitCallback, a future of
- * no client, a ConsumerHandle whose consumer is destroyed) runs it on the
- * calling thread before returning, as it runs every completion; so does a
- * NULL `self_`, which has no queue to reach. A completion
- * with no error parameter (kafka_admin_Admin_close_cb,
- * kafka_admin_Admin_close_with_timeout_cb,
- * kafka_producer_Callback_on_completion_cb) fires with opaque
- * alone, the panic showing only in the log. That completion is where opaque
- * comes back to be released; there is no other release hook. A NULL
- * completion leaves nothing to carry an error, so the process aborts when
- * there is one.
  *
  * Any other function has no error channel: on a caught panic, a NULL
  * mandatory argument included, it prints the error to stderr, logs it and
- * aborts the process. A language binding includes confluent_kafka_bindings.h
- * instead, whose `_err` twins report it through out_err.
+ * aborts the process.
+ *
+ * This header is the API for C programs: its functions block, and a callback
+ * is complete when it returns or, for the interfaces that are asynchronous
+ * only (a rebalance listener, an OffsetCommitCallback, a serializer, a
+ * deserializer), when it reports with the callback_id it received, while the
+ * call that runs it waits. A language binding includes
+ * confluent_kafka_bindings.h instead, never both: it adds the form of each
+ * waiting function that completes through a callback, the client's callback
+ * queue those completions run from, and `_err` twins that report a caught
+ * panic through out_err.
  *
  * A panic that is a bug may leave the handle it happened on in an
  * inconsistent state: destroy that handle and create a new one. Later calls on

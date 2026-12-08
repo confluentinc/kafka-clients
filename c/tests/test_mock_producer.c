@@ -59,6 +59,22 @@ typedef struct {
     callback_pump_t pump;
 } fixture_t;
 
+/* `completeNext()` for a record whose callback does not fail: the call
+ * stores no error. Returns whether there was a call to complete. */
+static int8_t complete_next(const kafka_producer_MockProducer_t *mock) {
+    int8_t completed = 0;
+    ASSERT_OK(completed = kafka_producer_MockProducer_complete_next(mock, &err));
+    return completed;
+}
+
+/* `errorNext(error)` for a record whose callback does not fail; the mock
+ * takes `error` over, and `NULL` completes the record successfully. */
+static int8_t error_next(const kafka_producer_MockProducer_t *mock, kafka_common_Error_t *error) {
+    int8_t completed = 0;
+    ASSERT_OK(completed = kafka_producer_MockProducer_error_next(mock, error, &err));
+    return completed;
+}
+
 static void fixture_init(fixture_t *f, int8_t auto_complete) {
     f->mock = kafka_producer_MockProducer_with_auto_complete(auto_complete);
     TEST_ASSERT_NOT_NULL(f->mock);
@@ -205,8 +221,7 @@ typedef struct {
 } record_result_t;
 
 static void on_completion(void *self_, const kafka_producer_RecordMetadata_t *metadata,
-                          const kafka_common_Error_t *error, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
-    (void)cancellation_token;
+                          const kafka_common_Error_t *error, int64_t callback_id) {
     record_result_t *r = (record_result_t *)self_;
     r->callback_id = callback_id;
     if (metadata != NULL) {
@@ -429,7 +444,7 @@ void test_manual_complete(void) {
     TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(second));
 
     /* Complete the earliest one. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(first));
     TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(second));
 
@@ -437,7 +452,7 @@ void test_manual_complete(void) {
     TEST_ASSERT_EQUAL_INT64(0, kafka_producer_RecordMetadata_offset(metadata));
 
     /* As in Java, `errorNext(null)` completes the next send successfully. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(f.mock, NULL));
+    TEST_ASSERT_TRUE(error_next(f.mock, NULL));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(second));
     metadata = get_metadata(second);
     TEST_ASSERT_EQUAL_INT64(1, kafka_producer_RecordMetadata_offset(metadata));
@@ -454,7 +469,7 @@ void test_manual_error(void) {
     kafka_common_KafkaFuture_t *future = send_record(f.producer, "topic", -1, NULL, NULL);
 
     /* Fail it with an error the mock takes ownership of. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(
+    TEST_ASSERT_TRUE(error_next(
         f.mock, kafka_common_Error_timeout("test error")));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(future));
 
@@ -471,8 +486,8 @@ void test_manual_error(void) {
 void test_complete_next_no_pending(void) {
     fixture_t f;
     fixture_init(&f, 0);
-    TEST_ASSERT_FALSE(kafka_producer_MockProducer_complete_next(f.mock));
-    TEST_ASSERT_FALSE(kafka_producer_MockProducer_error_next(f.mock, NULL));
+    TEST_ASSERT_FALSE(complete_next(f.mock));
+    TEST_ASSERT_FALSE(error_next(f.mock, NULL));
     fixture_destroy(&f);
 }
 
@@ -823,7 +838,7 @@ void test_error_null_safety(void) {
 static kafka_common_Error_t *trigger_error(fixture_t *f, kafka_common_Error_t *error,
                                            kafka_common_KafkaFuture_t **out_future) {
     *out_future = send_record(f->producer, "topic", -1, NULL, NULL);
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(f->mock, error));
+    TEST_ASSERT_TRUE(error_next(f->mock, error));
     return get_error(*out_future);
 }
 
@@ -1220,12 +1235,12 @@ void test_async_callbacks_single_thread(void) {
     for (int i = 0; i < 5; i++) {
         kafka_producer_ProducerRecord_t *record = make_record("thread-topic", -1, NULL, &VALUE);
         results[i].producer = f.producer;
-        kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&results[i], on_completion);
+        kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&results[i], on_completion);
         ASSERT_OK(futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err));
         kafka_producer_ProducerRecord_destroy(record);
     }
     for (int i = 0; i < 5; i++) {
-        TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+        TEST_ASSERT_TRUE(complete_next(f.mock));
     }
 
     /* The hook announces the first completion; none has fired yet. */
@@ -1260,7 +1275,7 @@ void test_callbacks_notify_fires_once_per_transition(void) {
     for (int i = 0; i < 3; i++) {
         kafka_producer_ProducerRecord_t *record = make_record("notify-topic", -1, NULL, &VALUE);
         results[i].producer = f.producer;
-        kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&results[i], on_completion);
+        kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&results[i], on_completion);
         ASSERT_OK(futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err));
         kafka_producer_ProducerRecord_destroy(record);
     }
@@ -1269,9 +1284,9 @@ void test_callbacks_notify_fires_once_per_transition(void) {
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&f.pump));
 
     /* Three completions queued while the vector is non-empty: one notify. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&f.pump.notified));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&results[0].fired));
@@ -2114,7 +2129,7 @@ static kafka_common_KafkaFuture_t *send_with_callback(const kafka_producer_Produ
                                                       record_result_t *result) {
     kafka_producer_ProducerRecord_t *record = make_record(topic, partition, key, value);
     result->producer = producer;
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(result, on_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(result, on_completion);
     kafka_common_KafkaFuture_t *future = NULL;
     kafka_common_Error_t *err = NULL;
     future = kafka_producer_Producer_send_with_callback(producer, record, callback, NULL, &err);
@@ -2138,7 +2153,7 @@ void test_send_with_callback_fires_metadata_on_complete_next(void) {
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&f.pump));
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     /* Queued, not fired inline: the pump delivers exactly one callback. */
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
@@ -2170,7 +2185,7 @@ void test_send_with_callback_fires_error_on_error_next(void) {
     kafka_common_KafkaFuture_t *future = send_with_callback(f.producer, "cb-err-topic", -1, NULL, NULL, &result);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(f.mock, kafka_common_Error_timeout("test error")));
+    TEST_ASSERT_TRUE(error_next(f.mock, kafka_common_Error_timeout("test error")));
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
@@ -2291,7 +2306,7 @@ void test_send_with_callback_deferred_report_from_another_thread(void) {
     result.defer = 1;
     kafka_common_KafkaFuture_t *future = send_with_callback(f.producer, "deferred-topic", 2, NULL, &VALUE, &result);
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
     /* Ran, but not reported yet. */
@@ -2402,7 +2417,7 @@ void test_destroy_completes_a_future_whose_callback_never_reported(void) {
     result.defer = 1;
     kafka_common_KafkaFuture_t *future = send_with_callback(f.producer, "unreported-topic", 3, NULL, &VALUE,
                                                             &result);
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
     TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(future));
@@ -2413,6 +2428,75 @@ void test_destroy_completes_a_future_whose_callback_never_reported(void) {
     const kafka_producer_RecordMetadata_t *metadata = get_metadata(future);
     TEST_ASSERT_EQUAL_INT32(3, kafka_producer_RecordMetadata_partition(metadata));
     kafka_common_KafkaFuture_destroy(future);
+}
+
+/* A synchronous callback that fails: it stores an error in `*out_err`, Java's
+ * `onCompletion` throwing. */
+static void failing_on_completion(void *self_, const kafka_producer_RecordMetadata_t *metadata,
+                                  const kafka_common_Error_t *error, kafka_common_Error_t **out_err) {
+    (void)metadata;
+    (void)error;
+    atomic_fetch_add((atomic_int *)self_, 1);
+    *out_err = kafka_common_Error_local_illegal_state("the callback failed");
+}
+
+/* Fails the test unless `*err` is the error `failing_on_completion` stored;
+ * frees it and resets the slot. */
+static void assert_callback_error(kafka_common_Error_t **err) {
+    TEST_ASSERT_NOT_NULL(*err);
+    TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(*err));
+    TEST_ASSERT_EQUAL_STRING("the callback failed", kafka_common_Error_message(*err));
+    kafka_common_Error_destroy(*err);
+    *err = NULL;
+}
+
+/* Java's `MockProducer` calls `onCompletion` with no `try`: what the callback
+ * throws leaves `completeNext()`, `errorNext()`, `flush()` and an
+ * auto-completing `send()`, before the record's future is completed. So the C
+ * call fails with the error the synchronous callback stored, and the future
+ * stays not done. */
+void test_a_failing_synchronous_callback_fails_the_completing_call(void) {
+    fixture_t f;
+    fixture_init(&f, 0);
+    atomic_int calls = 0;
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&calls, failing_on_completion);
+    kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new("cb-topic", &VALUE);
+    kafka_common_Error_t *err = NULL;
+
+    kafka_common_KafkaFuture_t *futures[3];
+    for (int i = 0; i < 3; i++) {
+        futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err);
+        TEST_ASSERT_NULL(err);
+    }
+
+    TEST_ASSERT_FALSE(kafka_producer_MockProducer_complete_next(f.mock, &err));
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(1, atomic_load(&calls));
+
+    TEST_ASSERT_FALSE(
+        kafka_producer_MockProducer_error_next(f.mock, kafka_common_Error_timeout("test error"), &err));
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(2, atomic_load(&calls));
+
+    kafka_producer_Producer_flush(f.producer, NULL, &err);
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(3, atomic_load(&calls));
+
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(futures[i]));
+        kafka_common_KafkaFuture_destroy(futures[i]);
+    }
+    fixture_destroy(&f);
+
+    /* An auto-completing mock completes the record inside `send`. */
+    fixture_init(&f, 1);
+    TEST_ASSERT_NULL(kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err));
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(4, atomic_load(&calls));
+    fixture_destroy(&f);
+
+    kafka_producer_Callback_destroy(callback);
+    kafka_producer_ProducerRecord_destroy(record);
 }
 
 void test_send_with_callback_validation_error_no_callback(void) {
@@ -2546,7 +2630,7 @@ void test_send_with_callback_cb_future_completes_after_the_callback_reported(voi
     record_result_t delivery;
     memset(&delivery, 0, sizeof(delivery));
     delivery.producer = f.producer;
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&delivery, on_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&delivery, on_completion);
     kafka_producer_ProducerRecord_t *record = make_record("cb-topic", 4, &KEY, &VALUE);
     send_result_t result;
     memset(&result, 0, sizeof(result));
@@ -2563,7 +2647,7 @@ void test_send_with_callback_cb_future_completes_after_the_callback_reported(voi
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&delivery.fired));
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&f.pump));
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     /* The delivery callback is queued, not fired inline; the pump runs it. */
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&delivery.fired));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
@@ -2739,6 +2823,7 @@ int main(void) {
     RUN_TEST(test_flush_runs_the_delivery_callbacks_on_the_calling_thread);
     RUN_TEST(test_flush_returns_only_after_the_callbacks_reported);
     RUN_TEST(test_destroy_completes_a_future_whose_callback_never_reported);
+    RUN_TEST(test_a_failing_synchronous_callback_fails_the_completing_call);
     RUN_TEST(test_send_with_callback_validation_error_no_callback);
 
     /* `send_cb` tries the producer first */

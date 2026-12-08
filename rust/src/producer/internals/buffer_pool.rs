@@ -453,6 +453,8 @@ impl BufferPool {
         }
 
         let mut guard = WaitGuard { pool: self, waiter: more_memory, accumulated: 0 };
+        // After the guard, so a first poll stopped here and then dropped leaves no waiter queued.
+        crate::common::internals::first_poll::before_wait().await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(max_block_ms.max(0) as u64);
 
         loop {
@@ -868,6 +870,8 @@ impl BufferPool {
             non_pool_accumulated: 0,
             allocation_completed: false,
         };
+        // After the guard, so a first poll stopped here and then dropped leaves no waiter queued.
+        crate::common::internals::first_poll::before_wait().await;
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_millis(max_time_to_block_ms.max(0) as u64);
 
@@ -1738,6 +1742,37 @@ mod tests {
         assert_eq!(0, pool.queued(), "no waiter may be left behind");
         assert_eq!(2, pool.available_memory(), "all memory must be back in the pool");
     }
+
+    /// A first poll that stops before the wait (`first_poll::poll_once`) and
+    /// is then dropped, instead of being polled again, leaves no waiter in the
+    /// queue: a later allocation is still woken when memory returns.
+    #[tokio::test]
+    async fn a_first_poll_stopped_before_the_wait_and_dropped_leaves_no_waiter() {
+        let pool = Arc::new(BufferPool::new_for_test(2, 1));
+        let held = pool.allocate(2, 10).await.unwrap();
+        {
+            let mut stopped = std::pin::pin!(pool.allocate(2, 60_000));
+            assert!(crate::common::internals::first_poll::poll_once(stopped.as_mut()).is_pending());
+            assert_eq!(1, pool.queued(), "the stopped allocation is queued until it is dropped");
+        }
+        assert_eq!(0, pool.queued(), "the dropped allocation must leave the queue");
+
+        let served = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.allocate(2, 60_000).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(1, pool.queued(), "the later allocation waits");
+        pool.deallocate(held);
+        let buffer = tokio::time::timeout(std::time::Duration::from_secs(5), served)
+            .await
+            .expect("the later allocation must be signalled")
+            .expect("the waiter task must not panic")
+            .expect("memory was returned, so the allocation must succeed");
+        pool.deallocate(buffer);
+        assert_eq!(0, pool.queued());
+        assert_eq!(2, pool.available_memory(), "all memory must be back in the pool");
+    }
 }
 
 /// Translated from `BufferPoolChunkAllocationTest` (Apache Kafka 4.4, KAFKA-20578).
@@ -2219,6 +2254,39 @@ mod chunk_allocation_tests {
             p.deallocate(chunk);
         }
         assert_eq!(0, p.queued(), "no waiter may be left behind");
+        assert_eq!(total, p.available_memory(), "all memory must be back in the pool");
+    }
+
+    /// The chunk-path counterpart of
+    /// `a_first_poll_stopped_before_the_wait_and_dropped_leaves_no_waiter`.
+    #[tokio::test]
+    async fn a_first_poll_of_allocate_chunks_stopped_before_the_wait_and_dropped_leaves_no_waiter() {
+        let chunk_size = 64;
+        let total = chunk_size as i64;
+        let p = pool(total, chunk_size);
+        let held = take_one(&p, chunk_size).await;
+        {
+            let mut stopped = std::pin::pin!(p.allocate_chunks(chunk_size as i32, 60_000));
+            assert!(crate::common::internals::first_poll::poll_once(stopped.as_mut()).is_pending());
+            assert_eq!(1, p.queued(), "the stopped allocation is queued until it is dropped");
+        }
+        assert_eq!(0, p.queued(), "the dropped allocation must leave the queue");
+
+        let served = {
+            let p = Arc::clone(&p);
+            tokio::spawn(async move { p.allocate_chunks(chunk_size as i32, 60_000).await })
+        };
+        wait_for_condition(|| p.queued() == 1, "the later allocation should be parked").await;
+        p.deallocate(held);
+        let chunks = tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the later allocation must be signalled")
+            .expect("the waiter task must not panic")
+            .expect("memory was returned, so the allocation must succeed");
+        for chunk in chunks {
+            p.deallocate(chunk);
+        }
+        assert_eq!(0, p.queued());
         assert_eq!(total, p.available_memory(), "all memory must be back in the pool");
     }
 

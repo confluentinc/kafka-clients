@@ -19,6 +19,10 @@ mod bump_version;
 #[cfg(test)]
 #[path = "../../build_support/c_doc.rs"]
 mod c_doc;
+// Which C exports `confluent_kafka.h` leaves to the bindings header: the rule
+// `build.rs` applies, shared with `lint-custom` (`check-c-header-callback-queue`).
+#[path = "../../build_support/c_header.rs"]
+mod c_header;
 mod config_consts;
 mod config_types;
 mod debug_string_table;
@@ -2923,6 +2927,7 @@ fn print_help() {
                     check-api-docs                        public API docs list parameters, returns and errors
                     check-ffi-null-checks                 no C argument is read before its NULL check
                     check-ffi-enum-values                 every enumerator of a C enum has an explicit value
+                    check-c-header-callback-queue         confluent_kafka.h holds nothing of the callback queue
                   With a rule name only that rule runs; `--no-baseline` ignores
                   xtask/ffi-baseline.txt and xtask/doc-baseline.txt so every
                   finding is shown

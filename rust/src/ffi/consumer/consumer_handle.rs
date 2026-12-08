@@ -3446,8 +3446,7 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerHandle_commit_async_cb(
 /// `onComplete` runs where the consumer runs its other commit callbacks, in
 /// commit order: on the thread of the next blocking consumer or handle
 /// operation that drains them (a later handle commit included, as Java's
-/// `commit()` runs `executeCallbacks()` first), or queued for
-/// `kafka_consumer_Consumer__execute_callbacks` by a `_cb` one. On a
+/// `commit()` runs `executeCallbacks()` first). On a
 /// `MockConsumer` handle the mock's consumed positions are committed and
 /// `onComplete` runs before this call returns, on the calling thread, as
 /// Java's `MockConsumer.commitAsync(callback)` invokes it inline.

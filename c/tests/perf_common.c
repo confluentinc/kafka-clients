@@ -625,13 +625,6 @@ void perf_admin_close(kafka_admin_Admin_t *admin) {
         return;
     }
     kafka_admin_Admin_close(admin, NULL);
-    // `_destroy` runs no callback: run those the close left queued first.
-    while (kafka_admin_Admin__pending_callbacks(admin) > 0) {
-        if (kafka_admin_Admin__execute_callbacks(admin) == 0) {
-            struct timespec pause = {0, 1000 * 1000};
-            nanosleep(&pause, NULL);
-        }
-    }
     kafka_admin_Admin_destroy(admin);
 }
 

@@ -18,6 +18,11 @@
 // client's `_destroy` that is a violated precondition. Each case runs in a
 // forked child, which the parent expects to die of SIGABRT.
 #include <confluent_kafka.h>
+/* The callback queue, the `_cb` functions and the asynchronous callbacks,
+ * which confluent_kafka.h leaves to the header for language bindings: this
+ * file tests them next to the C API. A C program includes
+ * confluent_kafka.h alone. */
+#include <confluent_kafka_bindings_only.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -139,12 +144,10 @@ static void test_destroy_while_a_hook_runs_aborts(void) {
 static kafka_producer_MockProducer_t *destroyed_mock = NULL;
 
 static void destroying_completion(void *self_, const kafka_producer_RecordMetadata_t *metadata,
-                                  const kafka_common_Error_t *error,
-                                  const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+                                  const kafka_common_Error_t *error, int64_t callback_id) {
     (void)self_;
     (void)metadata;
     (void)error;
-    (void)cancellation_token;
     (void)callback_id;
     /* A callback the mock runs: the destroy is a type precondition. */
     kafka_producer_MockProducer_destroy(destroyed_mock);
@@ -158,7 +161,7 @@ static const kafka_producer_Producer_t *mock_with_a_destroying_callback_keeping(
     const kafka_producer_Producer_t *view = kafka_producer_MockProducer__as_Producer(destroyed_mock);
     kafka_Bytes_t value = {(const uint8_t *)"v", 1};
     kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new("t", &value);
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(NULL, destroying_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(NULL, destroying_completion);
     kafka_common_Error_t *err = NULL;
     kafka_common_KafkaFuture_t *future = kafka_producer_Producer_send_with_callback(view, record, callback, NULL, &err);
     if (err != NULL) {
@@ -218,12 +221,10 @@ static void test_destroy_inside_a_callback_of_a_future_get_aborts(void) {
 static kafka_producer_MockProducer_t *other_mock = NULL;
 
 static void destroying_other_completion(void *self_, const kafka_producer_RecordMetadata_t *metadata,
-                                        const kafka_common_Error_t *error,
-                                        const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+                                        const kafka_common_Error_t *error, int64_t callback_id) {
     (void)self_;
     (void)metadata;
     (void)error;
-    (void)cancellation_token;
     (void)callback_id;
     kafka_producer_MockProducer_destroy(other_mock);
     other_mock = NULL;
@@ -237,7 +238,7 @@ static void test_destroy_of_another_client_inside_a_callback_succeeds(void) {
     const kafka_producer_Producer_t *view = kafka_producer_MockProducer__as_Producer(mock);
     kafka_Bytes_t value = {(const uint8_t *)"v", 1};
     kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new("t", &value);
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(NULL, destroying_other_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(NULL, destroying_other_completion);
     kafka_common_Error_t *err = NULL;
     kafka_common_KafkaFuture_t *future = kafka_producer_Producer_send_with_callback(view, record, callback, NULL, &err);
     TEST_ASSERT_NULL(err);

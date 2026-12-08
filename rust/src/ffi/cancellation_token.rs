@@ -99,9 +99,10 @@
 //!
 //! The methods a C caller implements receive the token of the operation that
 //! runs them ([`current_token`], a task-local [`Cancellation::run`] sets),
-//! `NULL` when it has none; a delivery callback, which runs on its own once
-//! the `send` that triggered it returned, a serde the application runs
-//! through an invoker, and every `configure` receive `NULL`.
+//! `NULL` when it has none; a serde the application runs through an invoker
+//! and every `configure` receive `NULL`. A delivery callback and the function
+//! of a future take no token: no operation runs them, they fire when the
+//! record or the future completes.
 //!
 //! # Hooks
 //!
@@ -134,11 +135,12 @@ use crate::common::internals::thread_interrupt;
 use crate::ffi::ffi_guard;
 use crate::ffi::precondition::{fail, require_fn, require_ref};
 
-/// A cancellation token for the blocking functions and their `_cb` twins.
+/// A cancellation token for the functions that wait.
 ///
 /// `NULL` where a function takes one means no cancellation. A function takes
-/// the token borrowed: a blocking function for the duration of the call, a
-/// `_cb` twin until its completion is queued. The token is thread-safe:
+/// the token borrowed, a blocking function for the duration of the call (the
+/// header preamble says for how long any other one does). The token is
+/// thread-safe:
 /// `kafka_CancellationToken_cancel` may run on another thread while a call
 /// waits on it.
 #[repr(C)]
@@ -346,9 +348,8 @@ pub(crate) unsafe fn register(token: *const kafka_CancellationToken_t) -> Cancel
 /// # Safety
 ///
 /// The token is owned by the caller, which frees it with
-/// `kafka_CancellationToken_destroy` once no call it was passed to uses it
-/// any more: once each blocking call returned and each `_cb` twin's
-/// completion was queued.
+/// `kafka_CancellationToken_destroy` once no call it was passed to borrows it
+/// any more (the header preamble says for how long a call does).
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_CancellationToken_new() -> *mut kafka_CancellationToken_t {
@@ -427,8 +428,8 @@ pub type kafka_CancellationToken_on_cancel_fn_t = Option<unsafe extern "C" fn(op
 /// outside any lock of the token, so a hook may call
 /// `kafka_CancellationToken_is_cancelled`, `kafka_CancellationToken_on_cancel`
 /// or `kafka_CancellationToken_remove_on_cancel` on it. On a token already
-/// cancelled the hook runs at once, on this thread. A hook may only signal,
-/// as a `__set_callbacks_notify` hook may: it runs inside `cancel`, so it
+/// cancelled the hook runs at once, on this thread. A hook may only signal:
+/// it runs inside `cancel`, so it
 /// must not block nor call into a client. An interface method that received
 /// the token can register one to learn of the cancel, and then report
 /// `kafka_common_Error_interrupt` from where it runs.

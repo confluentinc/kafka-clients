@@ -24,46 +24,53 @@ the multilanguage tests.
   aborts the process instead, as does a fallible one given a NULL `out_err`
   when it has an error to store. `_destroy(NULL)` is a no-op. Language
   bindings include `confluent_kafka_bindings.h`, where every function reports
-  through `out_err`. Blocking operations come twice: the
-  blocking function and a `*_cb` variant that takes a `*_cb_t` plus an opaque
-  pointer and returns at once. No Rust thread ever runs a C callback: `_cb`
-  completions and delivery callbacks are queued on the client, and
-  `<Client>__execute_callbacks` runs the pending ones on the calling thread;
-  `<Client>__set_callbacks_notify` installs a hook fired once each time the
-  queue goes from empty to non-empty, which may only schedule a pump, never
-  run callbacks. A client's `_destroy` never blocks and never runs a
-  callback: it drops what is still queued, and the client's event loop then
+  through `out_err`. The C API blocks: an operation that waits is a blocking
+  function, and a callback is called by the client itself, as Java's is. A
+  delivery callback (`kafka_producer_Callback_new`) and the function of a
+  future (`kafka_common_KafkaFuture_BaseFunction_new`) are synchronous,
+  complete when they return (their result returned, a failure stored in their
+  trailing `out_err`), and run where the record or the future
+  completes, on one of the client's threads; a consumer's rebalance listener
+  and commit callback run on the thread of the consumer call that delivers
+  them, and report with the `callback_id` they receive
+  (`kafka_consumer_Consumer__set_callback_result`), as a C serializer or
+  deserializer does on its handle. The non-blocking form of each operation
+  (its `_cb` twin), the per-client callback queue those complete through
+  (`<Client>__execute_callbacks`, `__pending_callbacks`,
+  `__set_callbacks_notify`) and the asynchronous delivery callback and future
+  function are for language bindings: `confluent_kafka_bindings.h` declares
+  them, `confluent_kafka.h` does not (`cargo xtask lint-custom`,
+  `check-c-header-callback-queue`). A client's `_destroy` never blocks and
+  never runs a
+  callback: a callback the client has not called yet never fires, and the
+  client's event loop then
   finishes by itself (a producer sends the records it holds, a consumer
   leaves its group, an admin client's pending calls complete or time out).
   It never waits, and it is a violated precondition that aborts the process
   (the bindings header reports it through `out_err` and leaves the handle
   valid) in two cases: destroying a client while one of your functions runs
-  on one of its threads (its notify hook, a C partitioner, serializer or
+  on one of its threads (a delivery callback, the function of a future, a C
+  partitioner, serializer or
   deserializer), and destroying it on a thread that is inside the client.
   That is from inside a callback the client runs (one that a blocking call
   such as `flush`, `close`, a transaction call, `poll`, a commit or
-  `unsubscribe` runs on the calling thread, one run by
-  `__execute_callbacks`, one run by a blocking `kafka_common_KafkaFuture_get`
+  `unsubscribe` runs on the calling thread, one run by a blocking
+  `kafka_common_KafkaFuture_get`
   of one of its futures, a listener run by a `MockConsumer`'s `rebalance` or
-  `lose_partitions`), from inside its notify hook or one of its C
+  `lose_partitions`), from inside one of its C
   serializers, deserializers or partitioners, or from inside any other call
   on its handle: Java never collects a client while one of its calls or
   callbacks runs, and the call around the destroy would go on with the freed
   handle. Destroying another client from there is allowed, and so is
-  destroying this one once the call or the drain returned. So a client
-  with C implementations of those interfaces or a notify hook is closed, and `<Client>__execute_callbacks` pumped until
-  `<Client>__pending_callbacks` reads 0, before it is destroyed: a hook call
-  announcing a completion may still run after the close returned. Once `_destroy` returned, none of your functions runs on a
+  destroying this one once the call returned. Once `_destroy` returned, none
+  of your functions runs on a
   client thread and none starts. Any use of the handle afterwards, a late
   `__set_callback_result` included, is your error and cannot be detected;
-  its futures stay valid. To
-  receive every callback, `close` the client and pump
-  `<Client>__execute_callbacks` until `<Client>__pending_callbacks` (the
-  callbacks queued, running, or still owed by an operation in progress) reads
-  0 before `_destroy`: each callback then fires exactly once.
-- **Cancellation:** both forms of a blocking operation take a
-  `const kafka_CancellationToken_t *cancellation_token`, before `out_err` in
-  the blocking function and before the `*_cb_t` in the `*_cb` variant; pass
+  its futures stay valid. So `close` a client before `_destroy`: an ordinary
+  close returns once the client calls none of your functions any more, and
+  each callback has then fired exactly once.
+- **Cancellation:** a blocking operation that waits takes a
+  `const kafka_CancellationToken_t *cancellation_token`, before `out_err`; pass
   NULL for none. Create one with `kafka_CancellationToken_new`, call
   `kafka_CancellationToken_cancel` from any thread to interrupt the calls
   registered on it, as Java's `Thread.interrupt()` does, check it with
@@ -71,8 +78,8 @@ the multilanguage tests.
   `kafka_CancellationToken_destroy` once no call uses it. A call stops only at
   the points where the Java client throws `InterruptException` (a wait on the
   consumer's background thread or on fetched data, on metadata, on buffer
-  memory, on a transactional result, `flush`, `KafkaFuture` get): it returns,
-  or its completion fires once, with an error for which
+  memory, on a transactional result, `flush`, `KafkaFuture` get): it returns
+  with an error for which
   `kafka_common_Error_is_interrupt_error` answers 1. What Java does before that
   point still happens, and a result that is ready wins where Java's wait
   returns it first (an admin `KafkaFuture` get), the interrupt where Java
@@ -88,13 +95,12 @@ the multilanguage tests.
   `KafkaProducer` `flush`, `close`, `commit_transaction` or
   `abort_transaction`, or a get of a send's future, returns at once, waiting
   neither for the I/O task nor for the delivery callbacks that have not
-  reported yet; an interrupted commit or abort leaves its result for a retry
-  of the same call. A blocking call that runs the queued callbacks on its
+  finished yet; an interrupted commit or abort leaves its result for a retry
+  of the same call. A blocking call that runs callbacks on its
   thread starts none after the cancel and returns once the running one
   returned. Those
   callbacks still fire once, later, unless the client is destroyed first:
-  keep pumping
-  `kafka_producer_Producer__execute_callbacks` to receive them, and keep each
+  keep each
   callback's `self_` alive until it fired; a second, ordinary `close` joins
   the I/O task. A `MockProducer` has no interrupt point there;
   the admin
@@ -104,8 +110,9 @@ the multilanguage tests.
   `kafka_common_Error_LOCAL_ILLEGAL_STATE` error (the admin closes, which
   cannot report it, abort the process). The interface methods you implement
   receive, before `callback_id`, the token of the call that runs them, NULL
-  when it has none (always NULL for a `Callback`, which runs once its `send`
-  returned, for `configure`, and through an invoker), valid until they report.
+  when it has none (for `configure`, and through an invoker), valid until
+  they report. A delivery callback and the function of a future take no
+  token: no call runs them, they fire when the record or the future completes.
   One that sees the cancel stops itself by reporting
   `kafka_common_Error_interrupt(message)`, as a Java listener throws
   `InterruptException`, and the call fails with its first error. To learn of

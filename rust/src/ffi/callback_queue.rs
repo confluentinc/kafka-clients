@@ -40,11 +40,34 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::ffi::client_gate::{CFunction, ClientGate};
+use crate::ffi::producer::callback::DeliveryJob;
 
 /// A queued callback invocation: the C function pointer, its arguments and the
 /// ownership transfers it implies, baked into one closure so the queue holds
 /// one element type.
 pub(crate) type CallbackJob = Box<dyn FnOnce() + Send>;
+
+/// What the vector holds: a boxed [`CallbackJob`], or the invocation of a
+/// producer's delivery callback, stored inline so that queueing one, once per
+/// record, allocates nothing (CLAUDE.md §13). Dropped without being run, a
+/// job frees what it owns and calls nothing in C.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a delivery is stored inline, once per record: boxing it would allocate per record (CLAUDE.md §13)"
+)]
+pub(crate) enum Job {
+    Boxed(CallbackJob),
+    Delivery(DeliveryJob),
+}
+
+impl Job {
+    fn run(self) {
+        match self {
+            Job::Boxed(job) => job(),
+            Job::Delivery(job) => job.run(),
+        }
+    }
+}
 
 /// The shape every `kafka_<pkg>_<Client>_callbacks_notify_fn_t` typedef has.
 pub(crate) type NotifyFn = unsafe extern "C" fn(opaque: *mut c_void);
@@ -76,7 +99,7 @@ unsafe impl Sync for SendPtr {}
 
 /// The callbacks vector of one client handle.
 pub(crate) struct CallbackQueue {
-    pending: Mutex<VecDeque<CallbackJob>>,
+    pending: Mutex<VecDeque<Job>>,
     notify: Mutex<Option<(NotifyFn, SendPtr)>>,
     /// The client's gate ([`ClientGate`]): a call of the notify hook enters
     /// it, so the client's `_destroy` fails rather than waits while one runs
@@ -160,12 +183,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// No Java counterpart: Java has no C callback vector (see the module docs).
 struct Executing<'a> {
     queue: &'a CallbackQueue,
-    remaining: std::vec::IntoIter<CallbackJob>,
+    remaining: std::vec::IntoIter<Job>,
 }
 
 impl Drop for Executing<'_> {
     fn drop(&mut self) {
-        let unrun: Vec<CallbackJob> = self.remaining.by_ref().collect();
+        let unrun: Vec<Job> = self.remaining.by_ref().collect();
         // A callback that released the queue (its client's `_destroy`) leaves
         // the rest of the snapshot to be dropped, not run.
         if !unrun.is_empty() {
@@ -239,8 +262,23 @@ impl CallbackQueue {
     /// Queues `job` and fires the notify hook when the vector was empty; once
     /// the queue is [released](Self::release), drops `job` without running it.
     pub(crate) fn push(&self, job: CallbackJob) {
+        self.push_job(Job::Boxed(job));
+    }
+
+    /// [`Self::push`] for a delivery callback's invocation, which the vector
+    /// stores as it is.
+    pub(crate) fn push_delivery(&self, job: DeliveryJob) {
+        self.push_job(Job::Delivery(job));
+    }
+
+    fn push_job(&self, mut job: Job) {
         let was_empty = {
             let mut pending = lock(&self.pending);
+            // Numbered under the lock, so the numbers follow the queue's order; a job dropped
+            // below is numbered too, and its drop registers its report.
+            if let Job::Delivery(delivery) = &mut job {
+                delivery.number();
+            }
             if self.released.load(Ordering::Relaxed) {
                 drop(pending);
                 drop(job);
@@ -289,7 +327,7 @@ impl CallbackQueue {
     /// another thread (a callback calling `_destroy`) runs nothing more once
     /// its current callback returns. It never waits.
     pub(crate) fn release(&self) {
-        let dropped: Vec<CallbackJob> = {
+        let dropped: Vec<Job> = {
             let mut pending = lock(&self.pending);
             self.released.store(true, Ordering::Relaxed);
             pending.drain(..).collect()
@@ -419,13 +457,13 @@ impl CallbackQueue {
     /// `running`, until `stop` holds; returns how many callbacks ran.
     fn run_snapshot(&self, stop: &dyn Fn() -> bool) -> i32 {
         *lock(&self.owner) = Some(thread::current().id());
-        let snapshot: Vec<CallbackJob> = lock(&self.pending).drain(..).collect();
+        let snapshot: Vec<Job> = lock(&self.pending).drain(..).collect();
         let mut count = 0_i32;
         let mut executing = Executing { queue: self, remaining: snapshot.into_iter() };
         while !stop() && !self.is_released() {
             let Some(job) = executing.remaining.next() else { break };
             let _ran = JobRan(&self.outstanding);
-            job();
+            job.run();
             count = count.saturating_add(1);
         }
         drop(executing);

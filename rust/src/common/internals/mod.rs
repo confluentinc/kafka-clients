@@ -15,6 +15,7 @@
 //! Internal types (org.apache.kafka.common.internals)
 
 mod cluster_resource_listeners;
+pub(crate) mod first_poll;
 mod kafka_future_impl;
 mod partition_states;
 pub(crate) mod thread_interrupt;

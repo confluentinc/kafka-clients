@@ -142,6 +142,17 @@ impl AllocTrackingGuard {
         NET_BYTES.with(|n| n.get())
     }
 
+    /// Whether the tracker counts this thread's allocations: it makes one
+    /// under a guard of its own and reads the count. For a test whose code
+    /// under measurement may allocate nothing, where a zero must be a result
+    /// and not a tracker that is off. Call it with no guard held: its guard's
+    /// drop stops the tracking.
+    pub(crate) fn is_measuring() -> bool {
+        let _guard = Self::new();
+        drop(std::hint::black_box(Box::new(0u64)));
+        Self::count() > 0
+    }
+
     /// Resets the per-thread counter, largest allocation and net bytes to zero
     /// without changing whether tracking is enabled.
     pub(crate) fn reset() {

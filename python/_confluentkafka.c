@@ -1657,9 +1657,7 @@ static kafka_common_Error_t* callback_error_from_py_exception(void);
 // callback, completes on the report.
 static void producer_on_completion(void* self_,
                                    const kafka_producer_RecordMetadata_t* metadata,
-                                   const kafka_common_Error_t* error,
-                                   const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
-    (void)cancellation_token;
+                                   const kafka_common_Error_t* error, int64_t callback_id) {
     kafka_common_Error_t *ffi_err = NULL;
     DeliveryCtx* ctx = (DeliveryCtx*)self_;
     PyGILState_STATE g;
@@ -2605,7 +2603,7 @@ static PyObject* py_Producer_send(PyObject* self, PyObject* args) {
     DeliveryCtx* ctx = delivery_ctx_new(callable, p);
     if (ctx == NULL) { ffi_unraisable((kafka_producer_ProducerRecord_destroy_err(rec, &ffi_err), ffi_take(&ffi_err))); return NULL; }
     kafka_producer_Callback_t* cb = NULL;
-    err = (cb = kafka_producer_Callback_new_err(ctx, producer_on_completion, &ffi_err), ffi_take(&ffi_err));
+    err = (cb = kafka_producer_Callback_new_async_err(ctx, producer_on_completion, &ffi_err), ffi_take(&ffi_err));
     if (err != NULL) {
         // Never registered: no callback can fire.
         delivery_ctx_free(ctx);
@@ -2735,7 +2733,7 @@ static PyObject* py_Producer_send_cb(PyObject* self, PyObject* args) {
         return NULL;
     }
     kafka_producer_Callback_t* cb = NULL;
-    err = (cb = kafka_producer_Callback_new_err(ctx->delivery, producer_on_completion, &ffi_err), ffi_take(&ffi_err));
+    err = (cb = kafka_producer_Callback_new_async_err(ctx->delivery, producer_on_completion, &ffi_err), ffi_take(&ffi_err));
     if (err != NULL) {
         // Never registered: neither completion can fire.
         delivery_ctx_free(ctx->delivery);
@@ -3396,7 +3394,7 @@ static PyObject* py_MockProducer_complete_next(PyObject* self, PyObject* args) {
     int8_t r = 0;
     kafka_common_Error_t* call_err;
     Py_BEGIN_ALLOW_THREADS
-    call_err = (r = kafka_producer_MockProducer_complete_next_err(p->mp, &ffi_err), ffi_take(&ffi_err));
+    call_err = (r = kafka_producer_MockProducer_complete_next(p->mp, &ffi_err), ffi_take(&ffi_err));
     Py_END_ALLOW_THREADS
     if (ffi_raise(call_err)) return NULL;
     return PyBool_FromLong(r ? 1 : 0);
@@ -3415,7 +3413,7 @@ static PyObject* py_MockProducer_error_next(PyObject* self, PyObject* args) {
     int8_t r = 0;
     kafka_common_Error_t* call_err;
     Py_BEGIN_ALLOW_THREADS
-    call_err = (r = kafka_producer_MockProducer_error_next_err(p->mp, err, &ffi_err), ffi_take(&ffi_err));  // ownership moves to the mock
+    call_err = (r = kafka_producer_MockProducer_error_next(p->mp, err, &ffi_err), ffi_take(&ffi_err));  // ownership moves to the mock
     Py_END_ALLOW_THREADS
     if (ffi_raise(call_err)) return NULL;
     return PyBool_FromLong(r ? 1 : 0);

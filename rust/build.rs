@@ -26,6 +26,15 @@ mod generator;
 #[path = "build_support/c_doc.rs"]
 mod c_doc;
 
+// Which C exports `confluent_kafka.h` leaves to `confluent_kafka_bindings.h`:
+// the callback queue and what feeds it. `cargo xtask lint-custom`
+// (`check-c-header-callback-queue`) applies the same rule to the source and
+// uses what the build script does not; its tests run in `xtask`.
+#[cfg(feature = "ffi")]
+#[expect(dead_code)]
+#[path = "build_support/c_header.rs"]
+mod c_header;
+
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -149,19 +158,42 @@ fn main() {
             .with_config(config)
             .generate()
             .unwrap_or_else(|e| panic!("cbindgen failed to generate the C header: {e}"));
+        // The docs as the Rust source writes them: each header is translated
+        // by itself, so that a code span links only to what that header
+        // declares.
+        let (functions, items) = (bindings.functions.clone(), bindings.items.clone());
+
+        // `confluent_kafka.h`, for C programs: the blocking functions and the
+        // synchronous callbacks, without the callback queue and what feeds it
+        // (`build_support/c_header.rs`).
+        c_program_header::take_bindings_only(&mut bindings);
         doxygen::translate(&mut bindings);
         bindings.write_to_file(&header_path);
         eprintln!("C header generated: {}", header_path.display());
 
-        // The same bindings with every function that has no error channel
-        // replaced by the `_err` twin `#[ffi_guard]` (crate `ffi-macros`) emits
-        // beside it. cbindgen reads the unexpanded source and never sees the
-        // twins, so they are derived here from the functions it parsed, by the
-        // rule the macro follows.
+        // `confluent_kafka_bindings.h`: every function, each one that has no
+        // error channel replaced by the `_err` twin `#[ffi_guard]` (crate
+        // `ffi-macros`) emits beside it. cbindgen reads the unexpanded source
+        // and never sees the twins, so they are derived here from the
+        // functions it parsed, by the rule the macro follows.
+        bindings.functions = functions;
+        bindings.items = items;
+        doxygen::translate(&mut bindings);
+        let (functions, items) = (bindings.functions.clone(), bindings.items.clone());
         let bindings_path = Path::new(&crate_dir).join("target/include/confluent_kafka_bindings.h");
         bindings_header::to_err_twins(&mut bindings);
         bindings.write_to_file(&bindings_path);
         eprintln!("C header generated: {}", bindings_path.display());
+
+        // `confluent_kafka_bindings_only.h`: what `confluent_kafka.h` leaves
+        // out, under the names the library exports, for this repository's C
+        // tests of those functions.
+        bindings.functions = functions;
+        bindings.items = items;
+        let bindings_only_path = Path::new(&crate_dir).join("target/include/confluent_kafka_bindings_only.h");
+        c_program_header::to_bindings_only(&mut bindings);
+        bindings.write_to_file(&bindings_only_path);
+        eprintln!("C header generated: {}", bindings_only_path.display());
     }
 }
 
@@ -369,8 +401,103 @@ mod doxygen {
     }
 }
 
-/// `confluent_kafka_bindings.h`: `confluent_kafka.h` with every function `f`
-/// that has no error channel replaced by its `_err` twin.
+/// `confluent_kafka.h` without what only language bindings use: the callback
+/// queue and what feeds it (`build_support/c_header.rs`).
+#[cfg(feature = "ffi")]
+mod c_program_header {
+    use cbindgen::Bindings;
+    use cbindgen::ir::{Function, ItemContainer, Type};
+
+    use crate::c_header::{self, Decl};
+
+    /// Printed above the include guard of `confluent_kafka_bindings_only.h`.
+    const BINDINGS_ONLY_PREAMBLE: &str = r#"/**
+ * @file confluent_kafka_bindings_only.h
+ *
+ * The functions and types that confluent_kafka_bindings.h declares and
+ * confluent_kafka.h leaves out: each client's callback queue
+ * (__execute_callbacks, __pending_callbacks, __set_callbacks_notify) and what
+ * puts a job on it (the `_cb` functions, the asynchronous callback
+ * constructors and the functions their methods report through).
+ *
+ * It is not part of the C API and is not installed. It exists for the C tests
+ * of this repository, which test those functions next to the C API: it
+ * declares them under the names the library exports, to be included after
+ * confluent_kafka.h. A C program includes confluent_kafka.h alone and a
+ * language binding confluent_kafka_bindings.h alone, which documents them.
+ */"#;
+
+    /// Removes from `bindings` the functions and typedefs that only
+    /// `confluent_kafka_bindings.h` declares, and returns them.
+    pub(super) fn take_bindings_only(bindings: &mut Bindings) -> (Vec<Function>, Vec<ItemContainer>) {
+        let functions: Vec<Decl> = bindings.functions.iter().map(function_decl).collect();
+        let mut typedefs = Vec::new();
+        let mut other_uses = Vec::new();
+        for item in &bindings.items {
+            match item {
+                ItemContainer::Typedef(item) => {
+                    let mut uses = Vec::new();
+                    add_uses(&item.aliased, &mut uses);
+                    typedefs.push(Decl { name: item.export_name.clone(), uses });
+                },
+                ItemContainer::Struct(item) => {
+                    item.fields.iter().for_each(|field| add_uses(&field.ty, &mut other_uses))
+                },
+                ItemContainer::Union(item) => item.fields.iter().for_each(|field| add_uses(&field.ty, &mut other_uses)),
+                ItemContainer::Static(item) => add_uses(&item.ty, &mut other_uses),
+                ItemContainer::Enum(_) | ItemContainer::OpaqueItem(_) | ItemContainer::Constant(_) => {},
+            }
+        }
+        let left_out = c_header::bindings_only_typedefs(&functions, &typedefs, &other_uses);
+        let (taken_functions, kept_functions) = std::mem::take(&mut bindings.functions)
+            .into_iter()
+            .partition(|function| c_header::is_bindings_only(function.path.name()));
+        let (taken_items, kept_items) = std::mem::take(&mut bindings.items)
+            .into_iter()
+            .partition(|item| matches!(item, ItemContainer::Typedef(item) if left_out.contains(&item.export_name)));
+        bindings.functions = kept_functions;
+        bindings.items = kept_items;
+        (taken_functions, taken_items)
+    }
+
+    /// Leaves in `bindings` only what [`take_bindings_only`] takes, with the
+    /// include guard and the preamble of `confluent_kafka_bindings_only.h`.
+    pub(super) fn to_bindings_only(bindings: &mut Bindings) {
+        let (functions, items) = take_bindings_only(bindings);
+        bindings.functions = functions;
+        bindings.items = items;
+        bindings.globals.clear();
+        bindings.constants.clear();
+        bindings.config.include_guard = Some("CONFLUENT_KAFKA_BINDINGS_ONLY_H".to_owned());
+        bindings.config.header = Some(BINDINGS_ONLY_PREAMBLE.to_owned());
+        bindings.config.sys_includes.clear();
+        bindings.config.includes = vec!["confluent_kafka.h".to_owned()];
+    }
+
+    /// `function` with the type names of its return value and parameters.
+    fn function_decl(function: &Function) -> Decl {
+        let mut uses = Vec::new();
+        add_uses(&function.ret, &mut uses);
+        function.args.iter().for_each(|arg| add_uses(&arg.ty, &mut uses));
+        Decl { name: function.path.name().to_owned(), uses }
+    }
+
+    /// Adds the names of the types `ty` is made of.
+    fn add_uses(ty: &Type, uses: &mut Vec<String>) {
+        match ty {
+            Type::Ptr { ty, .. } | Type::Array(ty, _) => add_uses(ty, uses),
+            Type::Path(path) => uses.push(path.export_name().to_owned()),
+            Type::Primitive(_) => {},
+            Type::FuncPtr { ret, args, .. } => {
+                add_uses(ret, uses);
+                args.iter().for_each(|(_, ty)| add_uses(ty, uses));
+            },
+        }
+    }
+}
+
+/// `confluent_kafka_bindings.h`: every function of the C API, each `f` that
+/// has no error channel replaced by its `_err` twin.
 #[cfg(feature = "ffi")]
 mod bindings_header {
     use std::collections::BTreeMap;
@@ -395,11 +522,21 @@ mod bindings_header {
  *   - a `_cb` function is declared as itself: its completion reports every
  *     outcome once, a caught panic included, whether the panic happens on the
  *     calling thread or later on the task running the operation, unless the
- *     client is destroyed first. A
+ *     client is destroyed first. The completion carries the error (and a NULL
+ *     pointer, or -1 for an int64_t, as its value) and the caller's opaque,
+ *     queued on the client's callback queue for the client's
+ *     __execute_callbacks to run like any other completion. A handle with no
+ *     callback queue (a standalone listener or OffsetCommitCallback, a future
+ *     of no client, a ConsumerHandle whose consumer is destroyed) runs it on
+ *     the calling thread before returning, as it runs every completion; so
+ *     does a NULL `self_`, which has no queue to reach. A
  *     completion with no error parameter (kafka_admin_Admin_close_cb,
  *     kafka_admin_Admin_close_with_timeout_cb,
  *     kafka_producer_Callback_on_completion_cb) fires with opaque alone, the
- *     panic showing only in the log;
+ *     panic showing only in the log. That completion is where opaque comes
+ *     back to be released; there is no other release hook. A NULL completion
+ *     leaves nothing to carry an error, so the process aborts when there is
+ *     one;
  *   - any other function T f(args) is declared only as its twin
  *     T f_err(args, kafka_common_Error_t **out_err), with the documentation and
  *     the preconditions of f. Where f aborts the process on a caught panic, a
@@ -508,10 +645,11 @@ mod bindings_header {
  * The invokers of an interface a caller implements take no token: the
  * caller's own method decides how long they wait. The methods a caller
  * implements (a rebalance listener's, an OffsetCommitCallback's, a
- * serializer's, a deserializer's, a Callback's) receive, before callback_id,
- * the token of the client call that runs them, NULL when it has none, valid
- * until they report; a Callback, which runs once the send that triggered it
- * returned, configure, and a method run through its invoker receive NULL.
+ * serializer's, a deserializer's) receive, before callback_id, the token of
+ * the client call that runs them, NULL when it has none, valid until they
+ * report; configure and a method run through its invoker receive NULL. A
+ * delivery callback (a Callback) and the function of a future take no token:
+ * no call runs them, they fire when the record or the future completes.
  * Such a method that sees the cancel stops itself by reporting
  * kafka_common_Error_interrupt(message), as a Java listener throws
  * InterruptException: the call then fails with its first error.
@@ -526,7 +664,14 @@ mod bindings_header {
  *
  * Include either this header or confluent_kafka.h, never both: they declare
  * the same types. C programs use confluent_kafka.h, whose infallible functions
- * return their values directly and abort the process on a caught panic.
+ * return their values directly and abort the process on a caught panic. It
+ * declares the blocking functions and the synchronous callbacks only: each
+ * client's callback queue (__execute_callbacks, __pending_callbacks,
+ * __set_callbacks_notify) and what puts a job on it (the `_cb` functions,
+ * kafka_producer_Callback_new_async and
+ * kafka_common_KafkaFuture_BaseFunction_new_async, and the
+ * __set_callback_result their methods report through) are declared here
+ * alone.
  */"#;
 
     /// Replaces every function of `bindings` that has no error channel by its

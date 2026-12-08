@@ -245,7 +245,7 @@ impl ConsumerGroupMetadata for CGroupMetadata {
 ///
 /// The returned handle is owned by the caller, freed with
 /// `kafka_consumer_ConsumerGroupMetadata_destroy`. The caller owns `self_`. An operation it is
-/// passed to (`kafka_producer_Producer_send_offsets_to_transaction`, and its `_cb` form) calls the
+/// passed to (`kafka_producer_Producer_send_offsets_to_transaction`, in any of its forms) calls the
 /// functions only on the calling thread, before it returns, and keeps a copy of the values: none is
 /// called on a client thread.
 #[ffi_guard]

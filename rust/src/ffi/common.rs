@@ -125,8 +125,10 @@ pub(crate) fn init_default_logger() {
 /// and handed to `on_panic`, which stores it in `*out_err` or delivers it
 /// through the completion, and whose value the entry point returns. A type
 /// precondition ([`precondition`](crate::ffi::precondition)) arrives as the
-/// error it carries; any other panic is a bug of this crate, and the default
-/// panic hook has already printed its "thread … panicked at …" line.
+/// error it carries, and so does the error a C method reported where Java's
+/// throw leaves the call ([`CallbackThrow`]); any other panic is a bug of this
+/// crate, and the default panic hook has already printed its
+/// "thread … panicked at …" line.
 ///
 /// An entry point without an error channel runs under [`ffi_guard_abort`]
 /// instead.
@@ -157,10 +159,31 @@ pub(crate) fn ffi_guard_or<R>(
     })
 }
 
+/// The payload of the unwind that carries the error a C interface method
+/// reported out of the call that ran it, where Java's method, called with no
+/// `try`, throws out of that call (a delivery callback inside `send` or inside
+/// a `MockProducer` completion). It unwinds through the core as a Rust
+/// callback's panic does, so the core stops where Java's does, and the guard
+/// of the export, or of its task, reports the error unchanged
+/// ([`panic_error`]); the try a `_cb` send makes on the calling thread catches
+/// it itself and hands the error to `cb` inside the call.
+///
+/// No Java counterpart: the core's callback traits return nothing, as Java's
+/// methods do, and Rust has no throw.
+pub(crate) struct CallbackThrow(pub(crate) Error);
+
+/// Unwinds with `error` as what a C interface method reported
+/// ([`CallbackThrow`]). It skips the panic hook
+/// ([`std::panic::resume_unwind`]), so nothing is printed for it.
+pub(crate) fn throw_from_callback(error: Error) -> ! {
+    std::panic::resume_unwind(Box::new(CallbackThrow(error)))
+}
+
 /// The [`Error`] a panic caught by [`ffi_guard_or`] is reported as.
 ///
-/// A type precondition's [`PreconditionPanic`] is reported as the error it
-/// carries, unchanged. Any other panic is an [`Error::LocalIllegalState`] whose
+/// A type precondition's [`PreconditionPanic`] and a C method's
+/// [`CallbackThrow`] are reported as the error they carry, unchanged. Any
+/// other panic is an [`Error::LocalIllegalState`] whose
 /// message is
 /// `Rust panic caught at the FFI boundary in <fn_name>: <panic message>`. The
 /// panic message is the payload when it is a `&str` or a `String`, which is
@@ -169,6 +192,9 @@ pub(crate) fn ffi_guard_or<R>(
 pub(crate) fn panic_error(fn_name: &str, payload: &(dyn Any + Send)) -> Error {
     if let Some(precondition) = payload.downcast_ref::<PreconditionPanic>() {
         return precondition.0.clone();
+    }
+    if let Some(thrown) = payload.downcast_ref::<CallbackThrow>() {
+        return thrown.0.clone();
     }
     let message = if let Some(message) = payload.downcast_ref::<&'static str>() {
         message
@@ -517,19 +543,21 @@ where
 }
 
 /// The [`panic_error`] for a caught `payload`, logged at `error` level (at
-/// `debug` for a type precondition, which the caller receives as its error), with
+/// `debug` for a type precondition or a C method's [`CallbackThrow`], which the
+/// caller receives as its error), with
 /// the payload dropped under a second guard: a payload's destructor is
 /// arbitrary code, and one that panicked would unwind out of the catching
 /// frame after all, so whatever that second panic carries is leaked.
 pub(crate) fn caught_panic_error(fn_name: &'static str, payload: Box<dyn Any + Send>) -> Error {
-    let precondition = payload.is::<PreconditionPanic>();
+    let reported = payload.is::<PreconditionPanic>() || payload.is::<CallbackThrow>();
     let error = panic_error(fn_name, &*payload);
     if let Err(nested) = std::panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(nested);
     }
-    // A precondition is the caller's mistake, reported to it as an error; any
-    // other panic is a bug of this crate.
-    if precondition {
+    // A precondition is the caller's mistake and a callback's error the
+    // caller's own, both reported to it as an error; any other panic is a bug
+    // of this crate.
+    if reported {
         log::debug!("{fn_name}: {}", error.message());
     } else {
         log::error!("{}", error.message());

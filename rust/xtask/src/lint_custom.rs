@@ -21,6 +21,7 @@
 
 mod api_docs;
 mod baseline;
+mod c_header_callback_queue;
 mod derive_translation;
 mod doc_fill;
 mod ffi_enum_values;
@@ -95,6 +96,7 @@ fn rules(ctx: &Context) -> Vec<Box<dyn Rule>> {
         Box::new(ffi_translation::FfiTranslation::new(ctx)),
         Box::new(ffi_null_checks::FfiNullChecks),
         Box::new(ffi_enum_values::FfiEnumValues),
+        Box::new(c_header_callback_queue::CHeaderCallbackQueue::new(ctx)),
         Box::new(api_docs::ApiDocs::new(ctx)),
     ]
 }

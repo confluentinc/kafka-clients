@@ -1081,9 +1081,9 @@ internal static partial class NativeMethods
     internal static extern void ProducerRecordDestroy(IntPtr self, ref IntPtr outErr);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void CallbackOnCompletion(IntPtr self, IntPtr metadata, IntPtr error, IntPtr cancellationToken, long callbackId);
+    internal delegate void CallbackOnCompletion(IntPtr self, IntPtr metadata, IntPtr error, long callbackId);
 
-    [DllImport(DllName, EntryPoint = "kafka_producer_Callback_new_err", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport(DllName, EntryPoint = "kafka_producer_Callback_new_async_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr CallbackNew(IntPtr self, CallbackOnCompletion onCompletion, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer__set_callback_result_err", CallingConvention = CallingConvention.Cdecl)]
@@ -1140,10 +1140,10 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_flushed_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte MockProducerFlushed(IntPtr self, ref IntPtr outErr);
 
-    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_complete_next_err", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_complete_next", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte MockProducerCompleteNext(IntPtr self, ref IntPtr outErr);
 
-    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_error_next_err", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_error_next", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte MockProducerErrorNext(IntPtr self, IntPtr error, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_fence_producer", CallingConvention = CallingConvention.Cdecl)]

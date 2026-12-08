@@ -597,8 +597,7 @@ static double now_seconds(void) {
 }
 
 static void on_reentrant_completion(void *self_, const kafka_producer_RecordMetadata_t *metadata,
-                                    const kafka_common_Error_t *error, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
-    (void)cancellation_token;
+                                    const kafka_common_Error_t *error, int64_t callback_id) {
     (void)metadata;
     reentrant_result_t *r = (reentrant_result_t *)self_;
     r->had_record_error = error != NULL;
@@ -642,7 +641,7 @@ void test_delivery_callback_cannot_flush_and_closes_without_blocking(void) {
     reentrant_result_t result;
     memset(&result, 0, sizeof(result));
     result.producer = view;
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&result, on_reentrant_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&result, on_reentrant_completion);
     kafka_common_KafkaFuture_t *future = NULL;
     ASSERT_OK(future = kafka_producer_Producer_send_with_callback(view, record, callback, NULL, &err));
     kafka_producer_ProducerRecord_destroy(record);

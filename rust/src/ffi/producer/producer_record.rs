@@ -30,8 +30,10 @@
 //! `RecordHeaders`), so the handle passed to a constructor stays the
 //! caller's.
 
-use crate::ffi::precondition::{require_mut, require_ref, require_str_or};
-use std::ffi::{CString, c_char, c_void};
+use crate::ffi::precondition::{fail, require_mut, require_ref, require_str_or};
+use std::cell::RefCell;
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::{Arc, OnceLock};
 
 use crate::common::Error;
 use crate::common::header::RecordHeaders;
@@ -42,7 +44,7 @@ use crate::ffi::common::header::internals::record_headers::{
 };
 use crate::ffi::common::kafka_common_Error_t;
 use crate::ffi::ffi_guard;
-use crate::ffi::util::{GenericValue, into_c_string, owned_c_string};
+use crate::ffi::util::{GenericValue, interned_c_string, into_c_string};
 use crate::producer::{ProducerRecord, ProducerRecordOptions, ProducerRecordOptionsBuilder};
 
 /// The record type every producer handle works with.
@@ -56,18 +58,68 @@ pub struct kafka_producer_ProducerRecord_t {
 
 pub(crate) struct ProducerRecordInner {
     record: GenericRecord,
-    topic_c: CString,
-    /// The headers getter's view: a copy of the record's (immutable) headers
-    /// behind a stable address.
-    headers: Box<RecordHeadersInner>,
+    /// The topic getter's C string, set by its first call: a record a C
+    /// caller only sends allocates none, and one read shares the string with
+    /// the handles read before it on its thread.
+    topic_c: OnceLock<Arc<CStr>>,
+    /// The headers getter's view, made by its first call: a copy of the
+    /// record's (immutable) headers behind a stable address.
+    headers: OnceLock<Box<RecordHeadersInner>>,
+    /// The application's pointer for this record
+    /// ([`kafka_producer_ProducerRecord__set_opaque`]), which the record's
+    /// metadata hands back (`kafka_producer_RecordMetadata__opaque`).
+    opaque: std::sync::atomic::AtomicPtr<c_void>,
 }
 
 impl ProducerRecordInner {
     fn new(record: GenericRecord) -> Self {
-        let topic_c = owned_c_string(record.topic());
-        let headers = RecordHeadersInner::boxed(record.headers().clone());
-        Self { record, topic_c, headers }
+        Self {
+            record,
+            topic_c: OnceLock::new(),
+            headers: OnceLock::new(),
+            opaque: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+        }
     }
+}
+
+thread_local! {
+    /// The topic of the last record a constructor built on this thread, which the
+    /// next one reuses when its topic is the same: an application sending to one
+    /// topic allocates its name once per thread, not once per record.
+    static LAST_TOPIC: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+}
+
+/// The mandatory `topic` of a constructor, as a name shared with the records this
+/// thread built before for the same topic (see [`LAST_TOPIC`]); panics with Java's
+/// "Topic cannot be null." when it is `NULL`. Invalid UTF-8 is replaced, as
+/// `require_str` replaces it.
+///
+/// # Safety
+///
+/// `topic` must be `NULL` or a valid NUL-terminated string.
+unsafe fn interned_topic(topic: *const c_char) -> Arc<str> {
+    if topic.is_null() {
+        fail(Error::local_illegal_argument("Topic cannot be null."))
+    }
+    // SAFETY: `topic` is non-null (checked above) and, per this function's `# Safety`, a
+    // valid NUL-terminated string; the borrow ends before return.
+    let bytes = unsafe { CStr::from_ptr(topic) }.to_bytes();
+    LAST_TOPIC.with_borrow_mut(|last| {
+        if let Some(last) = last.as_ref()
+            && last.as_bytes() == bytes
+        {
+            return Arc::clone(last);
+        }
+        let interned: Arc<str> = Arc::from(String::from_utf8_lossy(bytes).as_ref());
+        *last = Some(Arc::clone(&interned));
+        interned
+    })
+}
+
+/// `record` with its topic replaced by the interned `topic`.
+fn with_shared_topic(mut record: GenericRecord, topic: Arc<str>) -> GenericRecord {
+    record.set_shared_topic(topic);
+    record
 }
 
 /// Boxes a record into an owned handle.
@@ -89,6 +141,48 @@ pub(crate) unsafe fn producer_record_ref<'a>(
     &unsafe { inner(record, param) }.record
 }
 
+/// The record behind a handle and the opaque set on it, as an address.
+///
+/// # Safety
+///
+/// `record` must be a live handle, kept alive for `'a`.
+pub(crate) unsafe fn producer_record_with_opaque<'a>(
+    record: *const kafka_producer_ProducerRecord_t,
+    param: &'static str,
+) -> (&'a GenericRecord, usize) {
+    // SAFETY: Per this function's `# Safety`, `record` is a live handle kept alive for `'a`, as
+    // `inner` requires; the record is a field of the handle, so it lives as long.
+    let inner = unsafe { inner(record, param) };
+    (&inner.record, inner.opaque.load(std::sync::atomic::Ordering::Relaxed) as usize)
+}
+
+/// Sets the application's pointer for this record: the record's metadata
+/// hands it back (`kafka_producer_RecordMetadata__opaque`), in the delivery
+/// callback and from the future a `send` returns, so one callback can serve
+/// every record. It is read when the record is sent. No Java counterpart: a
+/// Java callback captures its record's context.
+///
+/// # Parameters
+///
+/// - `opaque` - the application's pointer, never dereferenced; `NULL` clears it
+///
+/// # Safety
+///
+/// `self_` must be a live handle. The caller keeps what `opaque` points at
+/// alive for as long as it reads it back.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_producer_ProducerRecord__set_opaque(
+    self_: *mut kafka_producer_ProducerRecord_t,
+    opaque: *mut c_void,
+) {
+    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `inner` requires; the
+    // reference is used only within this call.
+    unsafe { inner(self_, "self_") }
+        .opaque
+        .store(opaque, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The state behind a handle.
 ///
 /// # Safety
@@ -97,8 +191,8 @@ pub(crate) unsafe fn producer_record_ref<'a>(
 unsafe fn inner<'a>(record: *const kafka_producer_ProducerRecord_t, param: &'static str) -> &'a ProducerRecordInner {
     // SAFETY: Per this function's `# Safety`, `record` is a live handle kept alive for `'a`, i.e.
     // the `Box::into_raw` of a `ProducerRecordInner` in `box_producer_record`, the only
-    // constructor. No function mutates a `ProducerRecordInner` after that, so the shared reference
-    // is sound.
+    // constructor. No function mutates a `ProducerRecordInner` after that, but for its
+    // `OnceLock`s, which are `Sync`, so the shared reference is sound.
     unsafe { require_ref::<_, ProducerRecordInner>(record, param) }
 }
 
@@ -165,11 +259,10 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_new(
     value: *const c_void,
 ) -> *mut kafka_producer_ProducerRecord_t {
     // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
-    // `require_str` requires; it is copied into an owned `String`.
-    box_producer_record(ProducerRecord::new(
-        unsafe { require_str_or(topic, "topic", || Error::local_illegal_argument("Topic cannot be null.")) },
-        generic(value),
-    ))
+    // `interned_topic` requires.
+    let topic = unsafe { interned_topic(topic) };
+    // The empty `String` allocates nothing; the interned topic replaces it.
+    box_producer_record(with_shared_topic(ProducerRecord::new(String::new(), generic(value)), topic))
 }
 
 /// `new ProducerRecord(String topic, K key, V value)`.
@@ -201,12 +294,13 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_key(
     key: *const c_void,
     value: *const c_void,
 ) -> *mut kafka_producer_ProducerRecord_t {
-    box_producer_record(ProducerRecord::with_key(
-        // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
-        // `require_str` requires; it is copied into an owned `String`.
-        unsafe { require_str_or(topic, "topic", || Error::local_illegal_argument("Topic cannot be null.")) },
-        generic(key),
-        generic(value),
+    // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
+    // `interned_topic` requires.
+    let topic = unsafe { interned_topic(topic) };
+    // The empty `String` allocates nothing; the interned topic replaces it.
+    box_producer_record(with_shared_topic(
+        ProducerRecord::with_key(String::new(), generic(key), generic(value)),
+        topic,
     ))
 }
 
@@ -253,15 +347,14 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_partition_key(
     value: *const c_void,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_producer_ProducerRecord_t {
-    let result = ProducerRecord::with_partition_key(
-        // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
-        // `require_str` requires; it is copied into an owned `String`.
-        unsafe { require_str_or(topic, "topic", || Error::local_illegal_argument("Topic cannot be null.")) },
-        optional_partition(partition),
-        generic(key),
-        generic(value),
-    )
-    .map_err(|e| Error::local_illegal_argument(e.message()));
+    // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
+    // `interned_topic` requires. Read first: Java checks the topic before the partition.
+    let topic = unsafe { interned_topic(topic) };
+    // The empty `String` allocates nothing; the interned topic replaces it.
+    let result =
+        ProducerRecord::with_partition_key(String::new(), optional_partition(partition), generic(key), generic(value))
+            .map(|record| with_shared_topic(record, topic))
+            .map_err(|e| Error::local_illegal_argument(e.message()));
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid slot, as
     // `deliver` requires.
     unsafe { deliver(result, out_err) }
@@ -312,10 +405,12 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_partition_key_header
     headers: *const kafka_common_header_internals_RecordHeaders_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_producer_ProducerRecord_t {
+    // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
+    // `interned_topic` requires. Read first: Java checks the topic before the partition.
+    let topic = unsafe { interned_topic(topic) };
+    // The empty `String` allocates nothing; the interned topic replaces it.
     let result = ProducerRecord::with_partition_key_headers(
-        // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
-        // `require_str` requires; it is copied into an owned `String`.
-        unsafe { require_str_or(topic, "topic", || Error::local_illegal_argument("Topic cannot be null.")) },
+        String::new(),
         optional_partition(partition),
         generic(key),
         generic(value),
@@ -324,6 +419,7 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_partition_key_header
         // expression only.
         unsafe { record_headers_ref(headers, "headers") }.clone(),
     )
+    .map(|record| with_shared_topic(record, topic))
     .map_err(|e| Error::local_illegal_argument(e.message()));
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid slot, as
     // `deliver` requires.
@@ -376,15 +472,18 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_with_partition_timestamp_
     value: *const c_void,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_producer_ProducerRecord_t {
+    // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
+    // `interned_topic` requires. Read first: Java checks the topic before the partition.
+    let topic = unsafe { interned_topic(topic) };
+    // The empty `String` allocates nothing; the interned topic replaces it.
     let result = ProducerRecord::with_partition_timestamp_key(
-        // SAFETY: Per this function's `# Safety`, `topic` is a NUL-terminated string, as
-        // `require_str` requires; it is copied into an owned `String`.
-        unsafe { require_str_or(topic, "topic", || Error::local_illegal_argument("Topic cannot be null.")) },
+        String::new(),
         optional_partition(partition),
         optional_timestamp(timestamp),
         generic(key),
         generic(value),
     )
+    .map(|record| with_shared_topic(record, topic))
     .map_err(|e| Error::local_illegal_argument(e.message()));
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid slot,
     // as `deliver` requires.
@@ -446,9 +545,11 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_topic(
     self_: *const kafka_producer_ProducerRecord_t,
 ) -> *const c_char {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `inner` requires. The
-    // string returned points into the handle's `topic_c`, which is never changed and is freed only
-    // with the handle, so it is valid until the handle is destroyed, as the rustdoc states.
-    unsafe { inner(self_, "self_") }.topic_c.as_ptr()
+    // string returned points into the handle's `topic_c`, which is set once, never changed after
+    // and freed only with the handle, so it is valid until the handle is destroyed, as the rustdoc
+    // states.
+    let inner = unsafe { inner(self_, "self_") };
+    inner.topic_c.get_or_init(|| interned_c_string(inner.record.topic())).as_ptr()
 }
 
 /// `ProducerRecord.headers()`.
@@ -467,13 +568,16 @@ pub unsafe extern "C" fn kafka_producer_ProducerRecord_headers(
     self_: *const kafka_producer_ProducerRecord_t,
 ) -> *const kafka_common_header_internals_RecordHeaders_t {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `inner` requires. The
-    // view returned is the handle's boxed `RecordHeadersInner`, whose address is stable and which
-    // is freed only with the handle, so it is valid until the handle is destroyed, as the rustdoc
+    // view returned is the handle's boxed `RecordHeadersInner`, set once, whose address is stable
+    // and which is freed only with the handle, so it is valid until the handle is destroyed, as the rustdoc
     // states. It is derived from a shared reference and handed out `const`, so C only reads through
     // it: the mutating `Headers_*` functions exclude, by their `# Safety`, a view on a handle the
     // caller received `const`, and `kafka_common_header_internals_RecordHeaders_set_read_only`
     // excludes such a handle.
-    &*unsafe { inner(self_, "self_") }.headers as *const RecordHeadersInner
+    let inner = unsafe { inner(self_, "self_") };
+    &**inner
+        .headers
+        .get_or_init(|| RecordHeadersInner::boxed(inner.record.headers().clone())) as *const RecordHeadersInner
         as *const kafka_common_header_internals_RecordHeaders_t
 }
 
@@ -895,6 +999,7 @@ mod tests {
     };
     use crate::ffi::common::{kafka_common_Error_destroy, kafka_common_Error_message};
     use crate::ffi::util::{c_str_to_string, kafka_string_destroy};
+    use std::ffi::CString;
 
     #[test]
     fn constructors_keep_the_pointers_and_map_null_to_minus_one() {
@@ -942,6 +1047,40 @@ mod tests {
             kafka_string_destroy(text);
             kafka_producer_ProducerRecord_destroy(out);
             kafka_producer_ProducerRecord_destroy(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn records_built_on_one_thread_share_their_topic() {
+        let topic = CString::new("shared-topic").unwrap();
+        let other = CString::new("other-topic").unwrap();
+        let mut err = std::ptr::null_mut();
+        // SAFETY: Test code: each record is live from its constructor to its single destroy
+        // below, `err` is a valid slot pointing at null (no call fails), and `topic` and `other`
+        // outlive every use.
+        unsafe {
+            let first = kafka_producer_ProducerRecord_with_key(topic.as_ptr(), std::ptr::null(), std::ptr::null());
+            let second = kafka_producer_ProducerRecord_with_partition_key(
+                topic.as_ptr(),
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut err,
+            );
+            assert!(err.is_null());
+            let third = kafka_producer_ProducerRecord_new(other.as_ptr(), std::ptr::null());
+            let name =
+                |record: *mut kafka_producer_ProducerRecord_t| producer_record_ref(record, "record").topic().as_ptr();
+            assert_eq!(name(first), name(second), "same topic, one allocation");
+            assert_ne!(name(first), name(third));
+            assert_eq!(c_str_to_string(kafka_producer_ProducerRecord_topic(third)), "other-topic");
+            // The clone a send makes shares the name too.
+            let clone = producer_record_ref(first, "record").clone();
+            assert_eq!(clone.topic().as_ptr(), name(first));
+            assert_eq!(&clone, producer_record_ref(first, "record"));
+            kafka_producer_ProducerRecord_destroy(first);
+            kafka_producer_ProducerRecord_destroy(second);
+            kafka_producer_ProducerRecord_destroy(third);
         }
     }
 

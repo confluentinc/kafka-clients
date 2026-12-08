@@ -44,12 +44,18 @@
 //! never elapses. `get_cb` queues its callback on the owning client's callbacks
 //! vector (drained by that client's `__execute_callbacks`); a future with no
 //! client invokes the callback inline, on the calling thread, before `get_cb`
-//! returns. A `then_apply` function over a client's future runs from that
-//! client's `__execute_callbacks`, queued when the source completes, unless
-//! the source is already complete when `then_apply` is called, in which case it
-//! runs inline. A blocking `get` on a future `then_apply` returned runs the
-//! client's pending callbacks, not only its own `apply`, on the calling thread
-//! while it waits.
+//! returns. A `then_apply` function runs inline when the source is already
+//! complete as `then_apply` is called. Otherwise a synchronous one
+//! (`kafka_common_KafkaFuture_BaseFunction_new`) runs where Java's does, on
+//! the thread that completes the source, inside the client's gate
+//! (`ffi::client_gate`): a client's own task, which it must not block, and
+//! on which a producer treats it as Java treats its I/O thread. An
+//! asynchronous one (`kafka_common_KafkaFuture_BaseFunction_new_async`) is
+//! queued when the source completes, runs from the client's
+//! `__execute_callbacks` and reports its result through
+//! `kafka_common_KafkaFuture_BaseFunction__set_callback_result`. A blocking
+//! `get` on a future `then_apply` returned runs the client's pending
+//! callbacks, not only its own `apply`, on the calling thread while it waits.
 //!
 //! A future may outlive its client, and keeps the client's runtime running
 //! while it is held, as a Java future outlives its collected client: after
@@ -68,6 +74,7 @@
 #![expect(non_camel_case_types)]
 
 use crate::ffi::precondition::{Required, require_element, require_fn, require_list, require_ref};
+use std::any::Any;
 use std::ffi::c_void;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,10 +84,12 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 
-use crate::common::internals::KafkaFutureImpl;
+use crate::common::internals::{KafkaFutureImpl, first_poll};
 use crate::common::{Error, KafkaFuture};
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr};
+use crate::ffi::callback_result::INVOKER_RESULTS;
 use crate::ffi::cancellation_token::{Cancellation, interrupted, kafka_CancellationToken_t, register};
+use crate::ffi::client_gate::CFunction;
 use crate::ffi::common::ClientRuntime;
 use crate::ffi::common::fail_with;
 use crate::ffi::common::{
@@ -88,7 +97,10 @@ use crate::ffi::common::{
     take_error,
 };
 use crate::ffi::ffi_guard;
-use crate::ffi::util::{destroy_boxed, kafka_List_t};
+use crate::ffi::producer::callback::IoTaskCallback;
+use crate::ffi::producer::record_metadata::shared_record_metadata_with_opaque;
+use crate::ffi::util::kafka_List_t;
+use crate::producer::RecordMetadata;
 
 // ---------------------------------------------------------------------------
 // The value behind the `void *`
@@ -96,36 +108,52 @@ use crate::ffi::util::{destroy_boxed, kafka_List_t};
 
 /// The resolved value of an FFI future: a `void *` plus, when Rust produced
 /// it, the destructor that frees it once the last handle sharing it is gone.
-pub(crate) struct FfiValue {
+///
+/// `P` is the value [`FfiValue::owned`] stores in the `Arc`'s own allocation,
+/// `ptr` pointing at it, so that sharing a Rust value with C costs one
+/// allocation rather than a box plus the `Arc`; it is `()` for the other
+/// constructors. Every `Arc<FfiValue<P>>` coerces to `Arc<FfiValue>`, the
+/// type-erased form every future holds.
+///
+/// cbindgen:ignore
+pub(crate) struct FfiValue<P: ?Sized + Send + Sync = dyn Any + Send + Sync> {
     ptr: *mut c_void,
     destroy: Option<unsafe fn(*mut c_void)>,
+    payload: P,
 }
 
 // SAFETY: the struct never dereferences `ptr`; moving it to another thread only
-// moves where `Drop` may run `destroy`. The pointer is one of three things:
-// - a boxed Rust value (`owned`), which may be freed on any thread because `T` is
-//   `Send` by the bound on `owned`;
+// moves where `Drop` may run `destroy`, and the payload, `Send` by the struct's
+// bound, with it. The pointer is one of three things:
+// - the payload (`owned`), dropped with the struct;
 // - a Rust-made C handle (`handle`), whose caller guarantees, per `handle`'s doc,
 //   that it may be freed from any thread;
 // - an opaque pointer C supplied and keeps alive (`borrowed`, `null`), never freed
 //   here.
-unsafe impl Send for FfiValue {}
+unsafe impl<P: ?Sized + Send + Sync> Send for FfiValue<P> {}
 // SAFETY: a shared `&FfiValue` only copies `ptr` out (`ptr()`) and never
 // dereferences it; `destroy` is used only by `Drop`, through `&mut self`. What
 // C reads through the pointer, possibly from several threads, is one of these:
-// - a value boxed by `owned`, `Sync` by the bound on `owned`;
+// - the payload stored by `owned`, `Sync` by the struct's bound;
 // - a C handle made by `handle`, whose caller guarantees, per `handle`'s doc,
 //   that its accessors may run from several threads at once;
 // - C's own pointee.
-unsafe impl Sync for FfiValue {}
+unsafe impl<P: ?Sized + Send + Sync> Sync for FfiValue<P> {}
 
 impl FfiValue {
-    /// Boxes a Rust value behind the `void *`, freed with the handle.
+    /// Stores a Rust value in the handle's own allocation, behind the `void *`;
+    /// it is dropped with the handle. The value does not move while the `Arc`
+    /// lives, so the pointer stays valid as long as any clone of it does.
     pub(crate) fn owned<T: Send + Sync + 'static>(value: T) -> Arc<Self> {
-        Arc::new(Self {
-            ptr: Box::into_raw(Box::new(value)) as *mut c_void,
-            destroy: Some(destroy_boxed::<T>),
-        })
+        let mut shared = Arc::new(FfiValue::<T> { ptr: std::ptr::null_mut(), destroy: None, payload: value });
+        let unique = Arc::get_mut(&mut shared).expect("an `Arc` just made is not shared");
+        unique.ptr = (&raw mut unique.payload).cast();
+        shared
+    }
+
+    /// A value without a payload.
+    fn without_payload(ptr: *mut c_void, destroy: Option<unsafe fn(*mut c_void)>) -> Arc<Self> {
+        Arc::new(FfiValue::<()> { ptr, destroy, payload: () })
     }
 
     /// Wraps an owned C handle (a `<Type>_t *` from one of the `box_*`
@@ -141,12 +169,12 @@ impl FfiValue {
     /// accessors from several threads at once: `Drop` frees it and the `Send`
     /// and `Sync` impls share it on that promise.
     pub(crate) unsafe fn handle(ptr: *mut c_void, destroy: unsafe fn(*mut c_void)) -> Arc<Self> {
-        Arc::new(Self { ptr, destroy: Some(destroy) })
+        Self::without_payload(ptr, Some(destroy))
     }
 
     /// Wraps a pointer C owns, never freed by Rust.
     pub(crate) fn borrowed(ptr: *mut c_void) -> Arc<Self> {
-        Arc::new(Self { ptr, destroy: None })
+        Self::without_payload(ptr, None)
     }
 
     /// The `NULL` a `Void` future delivers.
@@ -160,14 +188,14 @@ impl FfiValue {
     }
 }
 
-impl Drop for FfiValue {
+impl<P: ?Sized + Send + Sync> Drop for FfiValue<P> {
     fn drop(&mut self) {
         if let Some(destroy) = self.destroy
             && !self.ptr.is_null()
         {
             // SAFETY: `ptr` is non-null (checked above) and is the pointer `destroy` was
-            // paired with at construction. For `owned` that is a `Box::into_raw::<T>`
-            // paired with `destroy_boxed::<T>`. For `handle` it is a handle paired with
+            // paired with at construction (`owned` sets no `destroy`: its payload drops
+            // with the struct). For `handle` it is a handle paired with
             // the destructor that frees it, which `handle`'s caller guarantees. This is
             // the only drop of it, since the last `Arc` sharing this value has just gone.
             unsafe { destroy(self.ptr) };
@@ -178,7 +206,7 @@ impl Drop for FfiValue {
 /// A Rust future already mapped to its C value.
 pub(crate) type FfiFuture = KafkaFuture<Arc<FfiValue>>;
 
-/// Maps a typed future to its C value, boxing `T` when it resolves.
+/// Maps a typed future to its C value, storing `T` in it when it resolves.
 pub(crate) fn map_future<T>(future: &KafkaFuture<T>) -> FfiFuture
 where
     T: Clone + Send + Sync + 'static,
@@ -223,18 +251,13 @@ pub(crate) fn map_void_future(future: &KafkaFuture<()>) -> FfiFuture {
 /// What a `kafka_common_KafkaFuture_t` points at, shared between the handle
 /// and any in-flight `_cb` delivery.
 pub(crate) struct FutureInner {
-    future: FfiFuture,
+    future: Source,
     /// The value `get` returned, cached so every `get` answers the same
     /// pointer and the value lives as long as the handle.
     result: OnceLock<Arc<FfiValue>>,
-    /// The runtime of the client that produced the future, when any, kept
-    /// running for as long as the future is held, so its `get` works after
-    /// the client's `_destroy`, as a Java future's does after its client was
-    /// collected. A future without one is already complete (module docs), so
-    /// nothing drives it.
-    runtime: Option<Arc<ClientRuntime>>,
-    /// The callbacks vector of that client, when any.
-    queue: Option<Arc<CallbackQueue>>,
+    /// The client that produced the future, when any (see [`Self::runtime`]
+    /// and [`Self::queue`]).
+    owner: Owner,
     /// Whether the future waits for a callback in `queue` to report, so a
     /// blocking `get` runs the queued callbacks on the calling thread while
     /// it waits (see [`box_send_future`]).
@@ -252,6 +275,35 @@ pub(crate) struct FutureInner {
     sources: Vec<Arc<FutureInner>>,
     /// For a future `then_apply` returned, the gate its function runs through.
     apply_gate: Option<Arc<ApplyGate>>,
+}
+
+/// The client a future belongs to.
+enum Owner {
+    /// Its runtime and its callbacks vector, each with its own reference;
+    /// `None` for a future that belongs to no client.
+    Parts(Option<Arc<ClientRuntime>>, Option<Arc<CallbackQueue>>),
+    /// Both behind one reference: a producer record's future, one per
+    /// record, counts one reference where `Parts` counts two.
+    Shared(Arc<FutureOwner>),
+}
+
+/// The runtime and the callbacks vector of a client, shared by the futures
+/// of its records ([`box_record_send_future`]). No Java counterpart (DoD #7):
+/// a Java future holds no reference to its client's I/O thread, which the
+/// JVM keeps running.
+pub(crate) struct FutureOwner {
+    pub(crate) runtime: Arc<ClientRuntime>,
+    pub(crate) queue: Arc<CallbackQueue>,
+}
+
+/// What a future handle resolves.
+enum Source {
+    /// A Rust future mapped to its C value.
+    Future(FfiFuture),
+    /// A producer record's own future and the record's opaque, mapped to the
+    /// record's metadata handle only when it is read: a record's future that
+    /// nobody reads, one per record, allocates nothing but its handle.
+    Record(KafkaFuture<RecordMetadata>, usize),
 }
 
 impl Drop for FutureInner {
@@ -330,14 +382,52 @@ impl FutureInner {
         drains_queue: bool,
     ) -> Self {
         Self {
-            future,
+            future: Source::Future(future),
             result: OnceLock::new(),
-            runtime,
-            queue,
+            owner: Owner::Parts(runtime, queue),
             drains_queue,
             interrupt_first: false,
             sources: Vec::new(),
             apply_gate: None,
+        }
+    }
+
+    /// The runtime of the client that produced the future, when any, kept
+    /// running for as long as the future is held, so its `get` works after
+    /// the client's `_destroy`, as a Java future's does after its client was
+    /// collected. A future without one is already complete (module docs), so
+    /// nothing drives it.
+    fn runtime(&self) -> Option<&Arc<ClientRuntime>> {
+        match &self.owner {
+            Owner::Parts(runtime, _) => runtime.as_ref(),
+            Owner::Shared(owner) => Some(&owner.runtime),
+        }
+    }
+
+    /// The callbacks vector of that client, when any.
+    fn queue(&self) -> Option<&Arc<CallbackQueue>> {
+        match &self.owner {
+            Owner::Parts(_, queue) => queue.as_ref(),
+            Owner::Shared(owner) => Some(&owner.queue),
+        }
+    }
+
+    /// The Rust future behind the handle; a record's is mapped for this read.
+    fn future(&self) -> FfiFuture {
+        match &self.future {
+            Source::Future(future) => future.clone(),
+            Source::Record(future, opaque) => {
+                let opaque = *opaque;
+                future.map_lazily(move |metadata| shared_record_metadata_with_opaque(metadata, opaque))
+            },
+        }
+    }
+
+    /// Whether the future is complete.
+    fn is_done(&self) -> bool {
+        match &self.future {
+            Source::Future(future) => future.is_done(),
+            Source::Record(future, _) => future.is_done(),
         }
     }
 
@@ -346,9 +436,9 @@ impl FutureInner {
         if let Some(cached) = self.result.get() {
             return Ok(cached.clone());
         }
-        match &self.runtime {
+        match self.runtime() {
             Some(runtime) => {
-                let value = match &self.queue {
+                let value = match self.queue() {
                     // The client is stopped: only the destroy's last callbacks can
                     // still complete a future of it, and a wait here may be one of
                     // them, so it answers what the future holds now.
@@ -472,7 +562,7 @@ impl FutureInner {
         if let Some(cached) = self.result.get() {
             return Ok(cached.clone());
         }
-        match self.future.get().now_or_never() {
+        match self.future().get().now_or_never() {
             Some(result) => {
                 let value = result?;
                 Ok(self.result.get_or_init(|| value).clone())
@@ -482,24 +572,38 @@ impl FutureInner {
     }
 
     async fn resolve_future(&self, timeout: Option<Duration>) -> Result<Arc<FfiValue>, Error> {
+        let future = self.future();
         match timeout {
-            None => self.future.get().await,
-            Some(timeout) => self.future.get_with_timeout(timeout).await,
+            None => future.get().await,
+            Some(timeout) => future.get_with_timeout(timeout).await,
         }
     }
 }
 
 /// Drives `future` to completion on `handle`, the runtime of the client the
 /// operation belongs to, blocking the calling thread.
+///
+/// A caller already inside a runtime (a synchronous delivery callback, which
+/// runs on the producer's I/O task or inside the blocking call that fired it,
+/// or a C interface method running on a worker) leaves it for the wait
+/// (`block_in_place`), as Tokio requires: the thread blocks as Java's does,
+/// and the runtime's other tasks move to another worker. What the blocked
+/// task itself would have done waits, as in Java: a `send` made from the I/O
+/// task that needs metadata gets none before `max.block.ms`.
 pub(crate) fn block_on<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::Output {
-    handle.block_on(future)
+    first_poll::inside_runtime(|| {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| handle.block_on(future))
+        } else {
+            handle.block_on(future)
+        }
+    })
 }
 
 /// Opaque handle to a [`KafkaFuture`] whose value is a `void *`; the function
 /// that returned it documents the type behind the pointer. `get` hands out a
 /// pointer borrowed from the value the handle caches: it stays valid until the
-/// handle is destroyed and, for a `_cb` delivery, at least until the callback
-/// returns. A `Void` future delivers `NULL`.
+/// handle is destroyed. A `Void` future delivers `NULL`.
 #[repr(C)]
 pub struct kafka_common_KafkaFuture_t {
     _private: [u8; 0],
@@ -537,6 +641,27 @@ pub(crate) fn box_send_future(
     let mut inner = FutureInner::new(future, Some(runtime), Some(queue), drains_queue);
     inner.interrupt_first = true;
     box_inner(inner)
+}
+
+/// The future of a producer `send` over the producer's own record future
+/// (see [`box_send_future`]), whose metadata handle carries the record's
+/// `opaque`. Nothing is mapped, so nothing is allocated but the handle, until
+/// the future is read. `owner` is the runtime and the callbacks vector of the
+/// client that produced it.
+pub(crate) fn box_record_send_future(
+    future: KafkaFuture<RecordMetadata>,
+    opaque: usize,
+    owner: Arc<FutureOwner>,
+) -> *mut kafka_common_KafkaFuture_t {
+    box_inner(FutureInner {
+        future: Source::Record(future, opaque),
+        result: OnceLock::new(),
+        owner: Owner::Shared(owner),
+        drains_queue: false,
+        interrupt_first: true,
+        sources: Vec::new(),
+        apply_gate: None,
+    })
 }
 
 fn box_future_inner(
@@ -697,7 +822,7 @@ unsafe fn get_cb(
     let opaque = SendPtr(opaque);
     #[cfg(test)]
     crate::ffi::common::fail_point::hit();
-    match (inner.runtime.clone(), inner.queue.clone()) {
+    match (inner.runtime().cloned(), inner.queue().cloned()) {
         // The client was destroyed: no `__execute_callbacks` can run its
         // queue, so the future is answered now, on this thread, with what it
         // holds, as a client-less one would be.
@@ -743,7 +868,7 @@ unsafe fn completion_sink(future: *const kafka_common_KafkaFuture_t) -> impl FnO
     // SAFETY: per this function's `# Safety`, a non-NULL `future` is a valid handle, which is what
     // `future_arc` requires; the sink holds its own reference.
     let inner = (!future.is_null()).then(|| unsafe { future_arc(future, "self_") });
-    move |job| match inner.as_ref().map(|inner| (&inner.runtime, &inner.queue)) {
+    move |job| match inner.as_ref().map(|inner| (inner.runtime(), inner.queue())) {
         Some((Some(_), Some(queue))) => queue.push(job),
         _ => job(),
     }
@@ -846,7 +971,10 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get(
 ///
 /// `self_` must be a valid future handle; `opaque` is handed back to `cb`
 /// untouched. The value `cb` receives is borrowed from the future: it stays
-/// valid at least until `cb` returns, and until the future handle is destroyed.
+/// valid until the future handle is destroyed, and at least until `cb`
+/// returns when the handle is destroyed while the delivery is pending.
+/// A pending `cb` keeps the future's `then_apply` function alive as a future
+/// built on it does (`kafka_common_KafkaFuture_BaseFunction_new`).
 #[ffi_guard(on_panic = |err| {
     // SAFETY: per this function's `# Safety`, `self_` is a valid future handle, as
     // `completion_sink` requires. The guard runs this only when the body did not return,
@@ -934,7 +1062,10 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get_with_timeout(
 ///
 /// `self_` must be a valid future handle; `opaque` is handed back to `cb`
 /// untouched. The value `cb` receives is borrowed from the future: it stays
-/// valid at least until `cb` returns, and until the future handle is destroyed.
+/// valid until the future handle is destroyed, and at least until `cb`
+/// returns when the handle is destroyed while the delivery is pending.
+/// A pending `cb` keeps the future's `then_apply` function alive as a future
+/// built on it does (`kafka_common_KafkaFuture_BaseFunction_new`).
 #[ffi_guard(on_panic = |err| {
     // SAFETY: per this function's `# Safety`, `self_` is a valid future handle, as
     // `completion_sink` requires. The guard runs this only when the body did not return,
@@ -984,7 +1115,7 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_get_with_timeout_cb(
 pub unsafe extern "C" fn kafka_common_KafkaFuture_is_done(self_: *const kafka_common_KafkaFuture_t) -> i8 {
     // SAFETY: per this function's `# Safety`, `self_` is a valid future handle; the
     // borrow lasts for this call only.
-    i8::from(unsafe { future_ref(self_, "self_") }.future.is_done())
+    i8::from(unsafe { future_ref(self_, "self_") }.is_done())
 }
 
 /// Returns a new KafkaFuture that is completed when all the given futures have
@@ -1022,10 +1153,10 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_all_of(
     // A future waiting for a report drains its own client's queue, so the result takes that
     // client when one of the futures is such a future.
     let owner = inners.iter().find(|i| i.drains_queue);
-    let runtime = owner.map_or_else(|| inners.iter().find_map(|i| i.runtime.clone()), |i| i.runtime.clone());
-    let queue = owner.map_or_else(|| inners.iter().find_map(|i| i.queue.clone()), |i| i.queue.clone());
+    let runtime = owner.map_or_else(|| inners.iter().find_map(|i| i.runtime().cloned()), |i| i.runtime().cloned());
+    let queue = owner.map_or_else(|| inners.iter().find_map(|i| i.queue().cloned()), |i| i.queue().cloned());
     let drains_queue = owner.is_some();
-    let all = KafkaFuture::all_of(inners.iter().map(|i| i.future.clone()).collect());
+    let all = KafkaFuture::all_of(inners.iter().map(|i| i.future()).collect());
     let mut inner = FutureInner::new(map_void_future(&all), runtime, queue, drains_queue);
     inner.sources = inners;
     box_inner(inner)
@@ -1048,20 +1179,69 @@ pub type kafka_common_KafkaFuture_BaseFunction_apply_fn_t = Option<
     unsafe extern "C" fn(self_: *mut c_void, a: *const c_void, out_err: *mut *mut kafka_common_Error_t) -> *mut c_void,
 >;
 
+/// `typedef void (*kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t)(void *self, const void *a, int64_t callback_id);`
+///
+/// `BaseFunction.apply(A a)` of an asynchronous implementation: `a` is the
+/// source future's value, borrowed until the implementation reports (`NULL`
+/// for a `Void` future). It reports through
+/// `kafka_common_KafkaFuture_BaseFunction__set_callback_result` with
+/// `callback_id`, from inside the call or later, from any thread: the result,
+/// a `void *` the implementation owns and keeps alive as long as the derived
+/// future may deliver it (Rust never frees it), or an owned error, which
+/// fails the derived future, as a throwing Java function does.
+pub type kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t =
+    Option<unsafe extern "C" fn(self_: *mut c_void, a: *const c_void, callback_id: i64)>;
+
+/// The `apply` of a C `BaseFunction`, by the constructor that registered it.
+#[derive(Clone, Copy)]
+enum Apply {
+    /// Complete when it returns (`kafka_common_KafkaFuture_BaseFunction_new`).
+    Sync(Required<kafka_common_KafkaFuture_BaseFunction_apply_fn_t>),
+    /// Complete when it reports
+    /// (`kafka_common_KafkaFuture_BaseFunction_new_async`).
+    Async(Required<kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t>),
+}
+
 /// A C implementation of `KafkaFuture.BaseFunction` (CLAUDE.md §4 rule 3):
 /// the caller's `void *self` plus its `apply`.
 struct BaseFunctionInner {
     self_: SendPtr,
-    apply: Required<kafka_common_KafkaFuture_BaseFunction_apply_fn_t>,
+    apply: Apply,
 }
 
 impl BaseFunctionInner {
-    /// Invokes the C `apply` on `a`.
+    /// Invokes the C `apply` on `a` and waits for its result: a synchronous
+    /// one's return, an asynchronous one's report.
     fn apply(&self, a: *const c_void) -> Result<*mut c_void, Error> {
+        match self.apply {
+            Apply::Sync(apply) => self.apply_sync(apply, a),
+            Apply::Async(apply) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let callback_id = INVOKER_RESULTS.register(Box::new(move |result: Result<*mut c_void, Error>| {
+                    let _ = tx.send(result.map(SendPtr));
+                }));
+                // SAFETY: `apply` is the function pointer the C caller registered, called with
+                // its own `self`; `a` is the caller's, valid until this function returns, which
+                // is after the report.
+                unsafe { apply(self.self_.0, a, callback_id) };
+                // The sink is dropped unreported only when its registry is, which is never.
+                rx.recv()
+                    .unwrap_or_else(|_| Err(Error::local_illegal_state("the function never reported")))
+                    .map(SendPtr::get)
+            },
+        }
+    }
+
+    /// Invokes a synchronous C `apply` on `a`.
+    fn apply_sync(
+        &self,
+        apply: Required<kafka_common_KafkaFuture_BaseFunction_apply_fn_t>,
+        a: *const c_void,
+    ) -> Result<*mut c_void, Error> {
         let mut error: *mut kafka_common_Error_t = std::ptr::null_mut();
         // SAFETY: `apply` is the function pointer the C caller registered,
         // called with its own `self` and a slot pointing at null.
-        let out = unsafe { (self.apply)(self.self_.0, a, &raw mut error) };
+        let out = unsafe { apply(self.self_.0, a, &raw mut error) };
         // SAFETY: `apply` leaves the slot null or stores an owned error handle, per the
         // `kafka_common_KafkaFuture_BaseFunction_apply_fn_t` contract, consumed here once.
         match unsafe { take_error(error) } {
@@ -1070,6 +1250,15 @@ impl BaseFunctionInner {
         }
     }
 }
+
+/// The failure of a future whose function was not called because the future
+/// could no longer be observed.
+const FUTURE_DESTROYED_BEFORE_FUNCTION: &str = "The future was destroyed before its function ran";
+
+/// The failure of a future whose function was not called because its client
+/// was destroyed: none of the caller's functions runs on a client's thread,
+/// or from its callbacks vector, after its `_destroy`.
+const CLIENT_DESTROYED_BEFORE_FUNCTION: &str = "The client was destroyed before the future's function ran";
 
 /// Opaque handle to a C implementation of `KafkaFuture.BaseFunction<A, B>`,
 /// the function `then_apply` runs on a future's value. Java declares it as a
@@ -1098,7 +1287,8 @@ unsafe fn base_function_ref<'a>(
     unsafe { require_ref::<_, BaseFunctionInner>(function, param) }
 }
 
-/// Returns a C `BaseFunction`: `apply` is called with `self_` first.
+/// Returns a synchronous C `BaseFunction`: `apply` is called with `self_`
+/// first and is complete when it returns, as Java's `apply` is.
 ///
 /// # Parameters
 ///
@@ -1113,10 +1303,11 @@ unsafe fn base_function_ref<'a>(
 ///
 /// The caller owns `self_` and keeps it alive until `apply` has run, or until
 /// the future `kafka_common_KafkaFuture_then_apply` returned has been
-/// destroyed, with every future built on it (`then_apply`, `all_of`) and every
-/// pending `get_cb` on them: that last release cancels an `apply` not started,
-/// and waits for one running on another thread. The returned handle is owned
-/// until `kafka_common_KafkaFuture_then_apply` takes it over; freed with
+/// destroyed, with every future built on it (`then_apply`, `all_of`): that
+/// last release cancels an `apply` not started,
+/// and waits for one running on another thread. `apply` may run on a thread
+/// of the future's client, which it must not block. The returned handle is
+/// owned until `kafka_common_KafkaFuture_then_apply` takes it over; freed with
 /// `kafka_common_KafkaFuture_BaseFunction_destroy` only when not taken over.
 #[ffi_guard]
 #[unsafe(no_mangle)]
@@ -1124,11 +1315,78 @@ pub extern "C" fn kafka_common_KafkaFuture_BaseFunction_new(
     self_: *mut c_void,
     apply: kafka_common_KafkaFuture_BaseFunction_apply_fn_t,
 ) -> *mut kafka_common_KafkaFuture_BaseFunction_t {
-    let apply = require_fn(apply, "apply");
+    let apply = Apply::Sync(require_fn(apply, "apply"));
     Box::into_raw(Box::new(BaseFunctionInner { self_: SendPtr(self_), apply })) as *mut _
 }
 
-/// Invokes the registered `apply` with its `self`.
+/// Returns an asynchronous C `BaseFunction`: `apply` is called with `self_`
+/// first, from the `__execute_callbacks` of the future's client, and is
+/// complete when it reports through
+/// `kafka_common_KafkaFuture_BaseFunction__set_callback_result`.
+///
+/// # Parameters
+///
+/// - `self_` - the caller's opaque pointer
+/// - `apply` - the implementation of `apply`
+///
+/// # Returns
+///
+/// A C `BaseFunction`: `apply` is called with `self_` first.
+///
+/// # Safety
+///
+/// The caller owns `self_` and keeps it alive until `apply` has run and
+/// reported, or until the future `kafka_common_KafkaFuture_then_apply`
+/// returned has been destroyed, with every future built on it (`then_apply`,
+/// `all_of`) and every pending `get_cb` on them: that last release cancels an
+/// `apply` not started, and waits for one running on another thread. The
+/// returned handle is owned until `kafka_common_KafkaFuture_then_apply` takes
+/// it over; freed with `kafka_common_KafkaFuture_BaseFunction_destroy` only
+/// when not taken over.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub extern "C" fn kafka_common_KafkaFuture_BaseFunction_new_async(
+    self_: *mut c_void,
+    apply: kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t,
+) -> *mut kafka_common_KafkaFuture_BaseFunction_t {
+    let apply = Apply::Async(require_fn(apply, "apply"));
+    Box::into_raw(Box::new(BaseFunctionInner { self_: SendPtr(self_), apply })) as *mut _
+}
+
+/// Reports the result of an asynchronous `apply`
+/// (`kafka_common_KafkaFuture_BaseFunction_new_async`): the report completes
+/// the future `kafka_common_KafkaFuture_then_apply` returned.
+///
+/// Callable from inside `apply` or later, from any thread. A second report
+/// for the same id, or one for an id no `apply` was invoked with, is
+/// ignored: its error is freed.
+///
+/// # Parameters
+///
+/// - `callback_id` - the id `apply` was invoked with
+/// - `result` - the function's result, ignored when `error` is not `NULL`
+/// - `error` - `NULL`, or the error the function raised
+///
+/// # Safety
+///
+/// `result` stays the caller's, kept alive as long as the derived future may
+/// deliver it; `error` must be null or an owned error, which this call takes
+/// over.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction__set_callback_result(
+    callback_id: i64,
+    result: *mut c_void,
+    error: *mut kafka_common_Error_t,
+) {
+    // SAFETY: Per this function's `# Safety`, `error` is null or an owned error, as `take_error`
+    // requires; it is consumed here.
+    let error = unsafe { take_error(error) };
+    INVOKER_RESULTS.complete(callback_id, result, error);
+}
+
+/// Invokes the registered `apply` with its `self`, on the calling thread,
+/// and for an asynchronous implementation waits for its report.
 ///
 /// # Parameters
 ///
@@ -1198,8 +1456,9 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_destroy(
 ///
 /// # Translation notes
 ///
-/// `apply` runs inline if this future is complete, else from its client's
-/// `__execute_callbacks`. Its error fails the returned future.
+/// `apply` runs inline if this future is complete; a synchronous function
+/// otherwise runs where this future completes. Its error fails the returned
+/// future.
 ///
 /// # Safety
 ///
@@ -1207,9 +1466,8 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_destroy(
 /// handle, which this call takes over. The value `apply` returns stays the
 /// C side's; the source value is borrowed for the call only. The returned
 /// future is owned, freed with `kafka_common_KafkaFuture_destroy`; once it is
-/// destroyed, with every future built on it and every pending `get_cb` on
-/// them, an `apply` not started is not called
-/// (`kafka_common_KafkaFuture_BaseFunction_new`).
+/// destroyed, with every future built on it, an `apply` not started is not
+/// called (`kafka_common_KafkaFuture_BaseFunction_new`).
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_common_KafkaFuture_then_apply(
@@ -1234,9 +1492,9 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_then_apply(
     // thread is queued.
     let registered = Arc::new(AtomicBool::new(false));
     let caller = std::thread::current().id();
-    let queue = inner.queue.clone();
+    let queue = inner.queue().cloned();
     let registered_in_callback = Arc::clone(&registered);
-    inner.future.on_complete(move |result| {
+    inner.future().on_complete(move |result| {
         let source = match result {
             Ok(source) => Arc::clone(source),
             // The function is not called: the dependant fails as the source did.
@@ -1245,39 +1503,81 @@ pub unsafe extern "C" fn kafka_common_KafkaFuture_then_apply(
                 return;
             },
         };
-        // A function whose future can no longer be observed is not called: its
-        // `self_` may be freed (`ApplyGate`).
-        let apply = move || match apply_gate.enter() {
-            Some(_running) => {
-                completer.complete_result(function.apply(source.ptr()).map(FfiValue::borrowed));
+        // Completed later, by the client, rather than inside this call.
+        let later = registered_in_callback.load(Ordering::Acquire) || std::thread::current().id() != caller;
+        let queue = queue.filter(|_| later);
+        match function.apply {
+            // Java's `thenApply`: the thread that completes the future runs the function.
+            Apply::Sync(apply) => {
+                let gate = queue.as_ref().map(|queue| Arc::clone(queue.gate()));
+                // On a client's thread the function runs inside the client's gate, and never
+                // once the client is destroyed.
+                let entered = match gate.as_deref().map(|gate| gate.enter(CFunction::FutureFunction)) {
+                    Some(None) => {
+                        completer.complete_with_error(Error::local_illegal_state(CLIENT_DESTROYED_BEFORE_FUNCTION));
+                        return;
+                    },
+                    Some(entered) => entered,
+                    None => None,
+                };
+                let _io_task = gate.as_deref().map(IoTaskCallback::enter);
+                // A function whose future can no longer be observed is not called: its
+                // `self_` may be freed (`ApplyGate`).
+                match apply_gate.enter() {
+                    Some(_running) => {
+                        completer.complete_result(function.apply_sync(apply, source.ptr()).map(FfiValue::borrowed));
+                    },
+                    None => {
+                        completer.complete_with_error(Error::local_illegal_state(FUTURE_DESTROYED_BEFORE_FUNCTION));
+                    },
+                }
+                drop(entered);
             },
-            None => {
-                completer.complete_with_error(Error::local_illegal_state(
-                    "The future was destroyed before its function ran",
-                ));
+            Apply::Async(apply) => {
+                let self_ = function.self_;
+                let unqueued = completer.clone();
+                let invoke = move || match apply_gate.enter() {
+                    Some(running) => {
+                        // The source's value is borrowed until the report.
+                        let a = SendPtr(source.ptr());
+                        let callback_id =
+                            INVOKER_RESULTS.register(Box::new(move |result: Result<*mut c_void, Error>| {
+                                completer.complete_result(result.map(FfiValue::borrowed));
+                                drop(source);
+                            }));
+                        // SAFETY: `apply` is the function pointer the C caller registered, called
+                        // with its own `self`, which the caller keeps alive while the function may
+                        // start (`apply_gate` let it), and with the source's value, which the sink
+                        // registered under `callback_id` keeps alive until the report.
+                        unsafe { apply(self_.get(), a.get(), callback_id) };
+                        drop(running);
+                    },
+                    None => {
+                        completer.complete_with_error(Error::local_illegal_state(FUTURE_DESTROYED_BEFORE_FUNCTION));
+                    },
+                };
+                match queue {
+                    // C code that reports later never runs on a Rust background task: it
+                    // waits for `__execute_callbacks`. A destroyed client runs no callback.
+                    Some(queue) if queue.is_released() => {
+                        unqueued.complete_with_error(Error::local_illegal_state(CLIENT_DESTROYED_BEFORE_FUNCTION));
+                    },
+                    Some(queue) => queue.push(Box::new(invoke)),
+                    None => invoke(),
+                }
             },
-        };
-        match queue {
-            // Completed later, by the client: C code never runs on a Rust
-            // background task, so `apply` waits for `__execute_callbacks`
-            // (or runs on the pushing thread once the queue is closed).
-            Some(queue) if registered_in_callback.load(Ordering::Acquire) || std::thread::current().id() != caller => {
-                queue.push(Box::new(apply))
-            },
-            _ => apply(),
         }
     });
     registered.store(true, Ordering::Release);
-    let drains_queue = inner.drains_queue || inner.queue.is_some();
-    let mut derived = FutureInner::new(applied.future(), inner.runtime.clone(), inner.queue.clone(), drains_queue);
+    let drains_queue = inner.drains_queue || inner.queue().is_some();
+    let mut derived =
+        FutureInner::new(applied.future(), inner.runtime().cloned(), inner.queue().cloned(), drains_queue);
     derived.sources = vec![inner];
     derived.apply_gate = Some(gate);
     box_inner(derived)
 }
 
-/// Frees the handle. The value `get` returned becomes invalid, unless a `_cb`
-/// delivery is still pending, in which case it stays valid until that
-/// callback returns.
+/// Frees the handle. The value `get` returned becomes invalid.
 ///
 /// # Safety
 ///
@@ -1312,6 +1612,29 @@ mod tests {
             )
         };
         assert_null_self_delivered(&delivered);
+    }
+
+    /// A blocking call made on a thread that is already inside the runtime (a
+    /// synchronous delivery callback on the producer's I/O task, or one fired
+    /// inside a blocking call) leaves it for its wait and completes.
+    #[test]
+    fn block_on_works_from_inside_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let handle = runtime.handle().clone();
+        // On a worker, as a callback called by a task.
+        let on_worker = {
+            let handle = handle.clone();
+            runtime.spawn(async move {
+                block_on(&handle, async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    1
+                })
+            })
+        };
+        assert_eq!(runtime.block_on(on_worker).unwrap(), 1);
+        // Inside a blocking call of the caller's thread.
+        let nested = block_on(&handle, async { block_on(&handle, async { 2 }) });
+        assert_eq!(nested, 2);
     }
 
     use super::*;
@@ -1357,6 +1680,24 @@ mod tests {
             };
             Err(msg)
         }
+    }
+
+    #[test]
+    fn an_owned_value_lives_in_the_handle_and_drops_with_the_last_clone() {
+        let before = DROPS.load(Ordering::SeqCst);
+        let value = FfiValue::owned(Counted(11));
+        let clone = Arc::clone(&value);
+        let ptr = value.ptr();
+        // The payload is inside the `Arc`'s allocation, which starts at the struct.
+        let start = Arc::as_ptr(&value) as *const u8 as usize;
+        assert!((ptr as usize) > start && (ptr as usize) < start + std::mem::size_of::<FfiValue<Counted>>());
+        // SAFETY: Test code: `ptr` points at the `Counted` payload, alive while `clone` is.
+        assert_eq!(unsafe { (*(ptr as *const Counted)).0 }, 11);
+        drop(value);
+        assert_eq!(DROPS.load(Ordering::SeqCst), before, "a clone still holds it");
+        assert_eq!(clone.ptr(), ptr);
+        drop(clone);
+        assert_eq!(DROPS.load(Ordering::SeqCst), before + 1);
     }
 
     #[test]
@@ -1954,6 +2295,72 @@ mod tests {
         &raw mut *output as *mut c_void
     }
 
+    /// A C `BaseFunction`: records the thread of each call on `self` and
+    /// answers a pointer to `self`'s own copy of the `int64_t` behind `a`.
+    struct ThreadRecorder {
+        ran_on: Mutex<Vec<std::thread::ThreadId>>,
+        output: Mutex<i64>,
+    }
+
+    unsafe extern "C" fn record_thread(
+        self_: *mut c_void,
+        a: *const c_void,
+        _out_err: *mut *mut kafka_common_Error_t,
+    ) -> *mut c_void {
+        // SAFETY: Test code: every registration of this function passes a live
+        // `ThreadRecorder` as `self`, which outlives every future derived through it.
+        let recorder = unsafe { &*(self_ as *const ThreadRecorder) };
+        recorder.ran_on.lock().unwrap().push(std::thread::current().id());
+        let mut output = recorder.output.lock().unwrap();
+        // SAFETY: Test code: every source future this function is applied to delivers an
+        // `i64`, borrowed for the call.
+        *output = unsafe { *(a as *const i64) };
+        &raw mut *output as *mut c_void
+    }
+
+    /// An asynchronous C `BaseFunction`: counts its calls on `self` and keeps
+    /// the id and the `int64_t` behind `a` of the last one, which
+    /// [`AsyncDoubler::report`] answers with a pointer to `self`'s own output
+    /// slot holding the double; with `reports_inside`, it reports during the
+    /// call.
+    #[derive(Default)]
+    struct AsyncDoubler {
+        calls: AtomicUsize,
+        invoked: Mutex<Option<(i64, i64)>>,
+        output: Mutex<i64>,
+        reports_inside: bool,
+    }
+
+    impl AsyncDoubler {
+        /// Reports the pending call and returns its id.
+        fn report(&self) -> i64 {
+            let (callback_id, input) = self.invoked.lock().unwrap().take().expect("a call is pending");
+            let mut output = self.output.lock().unwrap();
+            *output = input * 2;
+            let result = &raw mut *output as *mut c_void;
+            drop(output);
+            // SAFETY: Test code: `result` points into `self`, which outlives every future
+            // derived through it; no error is passed.
+            unsafe {
+                kafka_common_KafkaFuture_BaseFunction__set_callback_result(callback_id, result, std::ptr::null_mut());
+            }
+            callback_id
+        }
+    }
+
+    unsafe extern "C" fn double_async(self_: *mut c_void, a: *const c_void, callback_id: i64) {
+        // SAFETY: Test code: every registration of this function passes a live `AsyncDoubler`
+        // as `self`, which outlives every future derived through it.
+        let doubler = unsafe { &*(self_ as *const AsyncDoubler) };
+        doubler.calls.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: Test code: every source future this function is applied to delivers an
+        // `i64`, borrowed until the report, or the test passes a live `i64`.
+        *doubler.invoked.lock().unwrap() = Some((callback_id, unsafe { *(a as *const i64) }));
+        if doubler.reports_inside {
+            doubler.report();
+        }
+    }
+
     unsafe extern "C" fn fail(
         _self: *mut c_void,
         _a: *const c_void,
@@ -2113,12 +2520,11 @@ mod tests {
         }
     }
 
-    /// Over a client's pending future, `then_apply`'s function is queued on the
-    /// client when the source completes, on whichever thread completes it, and
-    /// runs once, from `__execute_callbacks`, which completes the dependant;
-    /// reading the dependant does not run it again.
+    /// Over a client's pending future, a synchronous function runs once, on
+    /// the thread that completes the source, as Java's does: nothing is queued
+    /// and the dependant is complete when the source's completion returns.
     #[test]
-    fn then_apply_queues_the_function_on_completion_and_runs_it_once() {
+    fn then_apply_runs_a_synchronous_function_where_the_source_completes() {
         let runtime = client_runtime();
         let queue = Arc::new(CallbackQueue::new());
         for complete_on_another_thread in [true, false] {
@@ -2128,12 +2534,137 @@ mod tests {
                 Some(Arc::clone(&runtime)),
                 Some(Arc::clone(&queue)),
             );
-            let doubler = Doubler { calls: AtomicUsize::new(0), output: Mutex::new(0) };
-            let function = kafka_common_KafkaFuture_BaseFunction_new(&doubler as *const _ as *mut c_void, Some(double));
+            let recorder = ThreadRecorder { ran_on: Mutex::new(Vec::new()), output: Mutex::new(0) };
+            let function =
+                kafka_common_KafkaFuture_BaseFunction_new(&recorder as *const _ as *mut c_void, Some(record_thread));
+            // SAFETY: Test code: `source` is a fresh future handle and `function` a fresh function
+            // handle over `recorder`, a live local that outlives `derived`, consumed by
+            // `then_apply`. Both futures are destroyed once at the end of the iteration; the value
+            // read is the `i64` `record_thread` writes into `recorder`.
+            unsafe {
+                let derived = kafka_common_KafkaFuture_then_apply(source, function);
+                let completer = if complete_on_another_thread {
+                    let pending = pending.clone();
+                    std::thread::spawn(move || {
+                        pending.complete(21);
+                        std::thread::current().id()
+                    })
+                    .join()
+                    .unwrap()
+                } else {
+                    pending.complete(21);
+                    std::thread::current().id()
+                };
+                assert_eq!(
+                    *recorder.ran_on.lock().unwrap(),
+                    vec![completer],
+                    "run by the completing thread, once"
+                );
+                assert!(queue.is_empty(), "nothing is queued");
+                assert_eq!(kafka_common_KafkaFuture_is_done(derived), 1);
+                for _ in 0..3 {
+                    assert_eq!(*(get(derived).unwrap() as *const i64), 21);
+                }
+                assert_eq!(recorder.ran_on.lock().unwrap().len(), 1, "Java runs the function once");
+
+                // Over a source already complete, it runs inline.
+                let again = kafka_common_KafkaFuture_BaseFunction_new(
+                    &recorder as *const _ as *mut c_void,
+                    Some(record_thread),
+                );
+                let inline = kafka_common_KafkaFuture_then_apply(source, again);
+                assert_eq!(recorder.ran_on.lock().unwrap().last(), Some(&std::thread::current().id()));
+                assert_eq!(kafka_common_KafkaFuture_is_done(inline), 1);
+                assert!(queue.is_empty());
+
+                kafka_common_KafkaFuture_destroy(inline);
+                kafka_common_KafkaFuture_destroy(derived);
+                kafka_common_KafkaFuture_destroy(source);
+            }
+        }
+    }
+
+    /// A synchronous function runs inside the client's gate when a thread
+    /// other than `then_apply`'s caller completes the source, so it is not
+    /// called once the client is destroyed: the dependant fails instead. A
+    /// source already complete still runs it inline, on the caller's thread.
+    #[test]
+    fn then_apply_does_not_run_a_function_on_a_destroyed_clients_thread() {
+        let runtime = client_runtime();
+        let queue = Arc::new(CallbackQueue::new());
+        let pending = KafkaFutureImpl::<i64>::new();
+        let source = box_future(
+            map_future(&pending.future()),
+            Some(Arc::clone(&runtime)),
+            Some(Arc::clone(&queue)),
+        );
+        let doubler = Doubler { calls: AtomicUsize::new(0), output: Mutex::new(0) };
+        let async_doubler = AsyncDoubler::default();
+        // SAFETY: Test code: `source` is a fresh future handle and each function a fresh
+        // function handle over a live local that outlives the futures derived through it,
+        // consumed by `then_apply`. Each future is destroyed once at the end.
+        unsafe {
+            let sync = kafka_common_KafkaFuture_then_apply(
+                source,
+                kafka_common_KafkaFuture_BaseFunction_new(&doubler as *const _ as *mut c_void, Some(double)),
+            );
+            let asynchronous = kafka_common_KafkaFuture_then_apply(
+                source,
+                kafka_common_KafkaFuture_BaseFunction_new_async(
+                    &async_doubler as *const _ as *mut c_void,
+                    Some(double_async),
+                ),
+            );
+            // The client's `_destroy`: its gate, then its queue.
+            queue.gate().release("test_destroy", 0..0, false).unwrap();
+            queue.release();
+            {
+                let pending = pending.clone();
+                std::thread::spawn(move || pending.complete(21)).join().unwrap();
+            }
+            assert_eq!(doubler.calls.load(Ordering::SeqCst), 0, "not called on the client's thread");
+            assert_eq!(async_doubler.calls.load(Ordering::SeqCst), 0, "not queued on a released queue");
+            assert_eq!(get(sync), Err(CLIENT_DESTROYED_BEFORE_FUNCTION.to_string()));
+            assert_eq!(get(asynchronous), Err(CLIENT_DESTROYED_BEFORE_FUNCTION.to_string()));
+
+            // The source is complete: the caller's own thread runs the function.
+            let inline = kafka_common_KafkaFuture_then_apply(
+                source,
+                kafka_common_KafkaFuture_BaseFunction_new(&doubler as *const _ as *mut c_void, Some(double)),
+            );
+            assert_eq!(*(get(inline).unwrap() as *const i64), 42);
+
+            for f in [inline, asynchronous, sync, source] {
+                kafka_common_KafkaFuture_destroy(f);
+            }
+        }
+    }
+
+    /// Over a client's pending future, an asynchronous function is queued on
+    /// the client when the source completes, on whichever thread completes
+    /// it, runs once, from `__execute_callbacks`, and completes the dependant
+    /// only when it reports; a second report is ignored.
+    #[test]
+    fn then_apply_queues_an_asynchronous_function_and_completes_on_its_report() {
+        let runtime = client_runtime();
+        let queue = Arc::new(CallbackQueue::new());
+        for complete_on_another_thread in [true, false] {
+            let pending = KafkaFutureImpl::<i64>::new();
+            let source = box_future(
+                map_future(&pending.future()),
+                Some(Arc::clone(&runtime)),
+                Some(Arc::clone(&queue)),
+            );
+            let doubler = AsyncDoubler::default();
+            let function = kafka_common_KafkaFuture_BaseFunction_new_async(
+                &doubler as *const _ as *mut c_void,
+                Some(double_async),
+            );
             // SAFETY: Test code: `source` is a fresh future handle and `function` a fresh function
             // handle over `doubler`, a live local that outlives `derived`, consumed by `then_apply`.
             // Both futures are destroyed once at the end of the iteration; the values read are the
-            // `i64`s `source` caches and `double` writes into `doubler`.
+            // `i64`s `source` caches and the report hands over, which lives in `doubler`. The
+            // second report's error is a fresh handle the call takes over.
             unsafe {
                 let derived = kafka_common_KafkaFuture_then_apply(source, function);
                 if complete_on_another_thread {
@@ -2143,30 +2674,87 @@ mod tests {
                     pending.complete(21);
                 }
                 assert_eq!(kafka_common_KafkaFuture_is_done(source), 1);
-                assert_eq!(kafka_common_KafkaFuture_is_done(derived), 0, "the function is queued");
                 assert_eq!(doubler.calls.load(Ordering::SeqCst), 0, "not run on the completing thread");
                 assert_eq!(queue.execute(), 1);
                 assert_eq!(doubler.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(kafka_common_KafkaFuture_is_done(derived), 0, "it has not reported");
+
+                let callback_id = doubler.report();
                 assert_eq!(kafka_common_KafkaFuture_is_done(derived), 1);
+                kafka_common_KafkaFuture_BaseFunction__set_callback_result(
+                    callback_id,
+                    std::ptr::null_mut(),
+                    box_error(Error::local_illegal_state("a second report")),
+                );
                 for _ in 0..3 {
                     assert_eq!(*(get(derived).unwrap() as *const i64), 42);
                 }
                 assert_eq!(doubler.calls.load(Ordering::SeqCst), 1, "Java runs the function once");
                 assert_eq!(queue.execute(), 0);
 
-                // Over a source already complete, it runs inline, queuing nothing.
-                let again =
-                    kafka_common_KafkaFuture_BaseFunction_new(&doubler as *const _ as *mut c_void, Some(double));
+                // Over a source already complete, it is invoked inline, queuing nothing.
+                let again = kafka_common_KafkaFuture_BaseFunction_new_async(
+                    &doubler as *const _ as *mut c_void,
+                    Some(double_async),
+                );
                 let inline = kafka_common_KafkaFuture_then_apply(source, again);
                 assert_eq!(doubler.calls.load(Ordering::SeqCst), 2);
-                assert_eq!(kafka_common_KafkaFuture_is_done(inline), 1);
                 assert!(queue.is_empty());
+                assert_eq!(kafka_common_KafkaFuture_is_done(inline), 0);
+                doubler.report();
                 assert_eq!(*(get(inline).unwrap() as *const i64), 42);
 
                 kafka_common_KafkaFuture_destroy(inline);
                 kafka_common_KafkaFuture_destroy(derived);
                 kafka_common_KafkaFuture_destroy(source);
             }
+        }
+    }
+
+    /// An asynchronous function's reported error fails the dependant, and the
+    /// blocking invoker waits for the report of one that reports during its
+    /// call.
+    #[test]
+    fn an_asynchronous_function_reports_its_error_and_answers_the_blocking_invoker() {
+        let value = 4i64;
+        let failing = AsyncDoubler::default();
+        let reporting = AsyncDoubler { reports_inside: true, ..AsyncDoubler::default() };
+        // SAFETY: Test code: `completed` is a fresh future handle borrowing `value`, a live local;
+        // each function is a fresh handle over a live local, the first consumed by `then_apply`,
+        // the second destroyed once after the invoker used it. Each future is destroyed once.
+        // The reported error is a fresh handle the report takes over; `err` is a valid slot
+        // pointing at null.
+        unsafe {
+            let completed =
+                kafka_common_KafkaFuture_completed_future(&value as *const i64 as *const c_void, std::ptr::null_mut());
+            let derived = kafka_common_KafkaFuture_then_apply(
+                completed,
+                kafka_common_KafkaFuture_BaseFunction_new_async(
+                    &failing as *const _ as *mut c_void,
+                    Some(double_async),
+                ),
+            );
+            let (callback_id, _) = failing.invoked.lock().unwrap().take().unwrap();
+            kafka_common_KafkaFuture_BaseFunction__set_callback_result(
+                callback_id,
+                std::ptr::null_mut(),
+                box_error(Error::local_illegal_argument("apply failed")),
+            );
+            assert_eq!(get(derived), Err("apply failed".to_string()));
+
+            let function = kafka_common_KafkaFuture_BaseFunction_new_async(
+                &reporting as *const _ as *mut c_void,
+                Some(double_async),
+            );
+            let mut err = std::ptr::null_mut();
+            let out =
+                kafka_common_KafkaFuture_BaseFunction_apply(function, &value as *const i64 as *const c_void, &mut err);
+            assert!(err.is_null());
+            assert_eq!(*(out as *const i64), 8);
+            kafka_common_KafkaFuture_BaseFunction_destroy(function);
+
+            kafka_common_KafkaFuture_destroy(derived);
+            kafka_common_KafkaFuture_destroy(completed);
         }
     }
 
@@ -2202,12 +2790,12 @@ mod tests {
             kafka_common_KafkaFuture_destroy(kept);
 
             pending.complete(21);
-            assert_eq!(queue.execute(), 2, "both jobs are dequeued");
             assert_eq!(
                 doubler.calls.load(Ordering::SeqCst),
                 1,
                 "only the function `all` depends on runs"
             );
+            assert_eq!(queue.execute(), 0, "a synchronous function is not queued");
             assert!(get(all).unwrap().is_null());
 
             kafka_common_KafkaFuture_destroy(all);
@@ -2261,10 +2849,9 @@ mod tests {
                 source,
                 kafka_common_KafkaFuture_BaseFunction_new(Arc::as_ptr(&blocking) as *mut c_void, Some(block)),
             ) as usize;
-            pending.complete(21);
             let runner = {
-                let queue = Arc::clone(&queue);
-                std::thread::spawn(move || queue.execute())
+                let pending = pending.clone();
+                std::thread::spawn(move || pending.complete(21))
             };
             entered_rx.recv().unwrap();
             let destroyer = {
@@ -2280,7 +2867,7 @@ mod tests {
                 destroyer.join().unwrap(),
                 "destroy returns only after the function has returned"
             );
-            assert_eq!(runner.join().unwrap(), 1);
+            assert!(runner.join().unwrap(), "the completion returns once the function has");
             kafka_common_KafkaFuture_destroy(source);
         }
     }

@@ -685,7 +685,6 @@ unsafe extern "C" fn ignore_completion(
     _self: *mut c_void,
     _metadata: *const crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_t,
     _error: *const kafka_common_Error_t,
-    _cancellation_token: *const kafka_CancellationToken_t,
     _callback_id: i64,
 ) {
 }
@@ -703,7 +702,10 @@ unsafe fn blocking_send(view: *const kafka_producer_Producer_t, with_callback: b
     unsafe {
         let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), &value as *const kafka_Bytes_t as *const c_void);
         let callback = if with_callback {
-            crate::ffi::producer::callback::kafka_producer_Callback_new(std::ptr::null_mut(), Some(ignore_completion))
+            crate::ffi::producer::callback::kafka_producer_Callback_new_async(
+                std::ptr::null_mut(),
+                Some(ignore_completion),
+            )
         } else {
             std::ptr::null_mut()
         };
@@ -984,7 +986,6 @@ unsafe extern "C" fn destroying_completion(
     self_: *mut c_void,
     _metadata: *const crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_t,
     _error: *const kafka_common_Error_t,
-    _cancellation_token: *const kafka_CancellationToken_t,
     callback_id: i64,
 ) {
     // SAFETY: Test code: `self_` is the `DestroyingCallback` the test registered, alive until the
@@ -1054,7 +1055,7 @@ unsafe fn blocking_send_destroying_keeping_the_future(
     // SAFETY: Per this function's `# Safety`; the record is destroyed once, the future returned.
     unsafe {
         let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), &value as *const kafka_Bytes_t as *const c_void);
-        let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+        let callback = crate::ffi::producer::callback::kafka_producer_Callback_new_async(
             state as *const DestroyingCallback as *mut c_void,
             Some(destroying_completion),
         );

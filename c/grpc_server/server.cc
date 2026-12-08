@@ -60,6 +60,11 @@
 
 extern "C" {
 #include "confluent_kafka.h"
+// This server drives the clients as a language binding does: queued delivery
+// callbacks, `_cb` completions and the callback queue, which confluent_kafka.h
+// leaves to confluent_kafka_bindings.h. This header declares them under their
+// own names for this repository's tests.
+#include "confluent_kafka_bindings_only.h"
 }
 
 #include "producer_service.grpc.pb.h"
@@ -802,8 +807,7 @@ extern "C" void discard_commit_complete(void* self, const kafka_Map_t* /*offsets
 // with no error (Java's `onCompletion` returning normally): the record's
 // future, and any flush or close waiting for it, completes on that report.
 extern "C" void log_delivery(void* self, const kafka_producer_RecordMetadata_t* metadata,
-                             const kafka_common_Error_t* error, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
-  (void)cancellation_token;
+                             const kafka_common_Error_t* error, int64_t callback_id) {
   auto* state = static_cast<LogState*>(self);
   CallbackLogEntry entry;
   entry.set_kind(KIND_DELIVERY);
@@ -1086,7 +1090,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
     kafka_common_KafkaFuture_t* future = nullptr;
     if (req->with_callback()) {
       LogState* state = log_state_for(req->producer_id());
-      kafka_producer_Callback_t* callback = kafka_producer_Callback_new(state, log_delivery);
+      kafka_producer_Callback_t* callback = kafka_producer_Callback_new_async(state, log_delivery);
       future = kafka_producer_Producer_send_with_callback(producer, record, callback, nullptr, &send_err);
     } else {
       future = kafka_producer_Producer_send(producer, record, nullptr, &send_err);
@@ -6051,8 +6055,7 @@ void* chaos_send_cookie(uint64_t slot, uint64_t index) {
 // at its end, synchronously and with no error (Java's onCompletion returning):
 // the close in chaos_shutdown_producer waits for every such report.
 extern "C" void chaos_on_delivery(void* self, const kafka_producer_RecordMetadata_t* metadata,
-                                  const kafka_common_Error_t* error, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
-  (void)cancellation_token;
+                                  const kafka_common_Error_t* error, int64_t callback_id) {
   const uint64_t cookie = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self));
   const uint64_t index = cookie & kChaosCookieIndexMask;
   ChaosProducerState* state = nullptr;
@@ -6668,7 +6671,7 @@ class ChaosWorkloadServiceImpl final : public ChaosWorkloadService::Service {
         kafka_producer_ProducerRecord_t* record =
             kafka_producer_ProducerRecord_with_key(topic.c_str(), &key_bytes, &value_bytes);
         kafka_producer_Callback_t* callback =
-            kafka_producer_Callback_new(chaos_send_cookie(state->slot, index), chaos_on_delivery);
+            kafka_producer_Callback_new_async(chaos_send_cookie(state->slot, index), chaos_on_delivery);
         kafka_common_Error_t* send_err = nullptr;
         kafka_common_KafkaFuture_t* future =
             kafka_producer_Producer_send_with_callback(producer, record, callback, nullptr, &send_err);

@@ -81,6 +81,29 @@ pub(crate) fn into_c_string(s: &str) -> *mut c_char {
     owned_c_string(s).into_raw()
 }
 
+thread_local! {
+    /// The C string [`interned_c_string`] made last on this thread.
+    static LAST_C_STRING: std::cell::RefCell<Option<std::sync::Arc<std::ffi::CStr>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `s` as a C string shared with the last one this thread asked for when they are
+/// equal, as [`owned_c_string`] makes it (truncated at an interior NUL): a getter
+/// that hands C the same name for record after record, such as a topic, allocates
+/// it once per thread rather than once per handle.
+pub(crate) fn interned_c_string(s: &str) -> std::sync::Arc<std::ffi::CStr> {
+    LAST_C_STRING.with_borrow_mut(|last| {
+        if let Some(last) = last.as_ref()
+            && last.to_bytes() == s.as_bytes()
+        {
+            return std::sync::Arc::clone(last);
+        }
+        let interned: std::sync::Arc<std::ffi::CStr> = std::sync::Arc::from(owned_c_string(s));
+        *last = Some(std::sync::Arc::clone(&interned));
+        interned
+    })
+}
+
 /// A [`CString`] for `s`, truncated at an interior NUL rather than failing.
 pub(crate) fn owned_c_string(s: &str) -> CString {
     match CString::new(s) {

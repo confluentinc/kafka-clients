@@ -1028,10 +1028,9 @@ pub unsafe extern "C" fn kafka_admin_Admin__set_callbacks_notify(
 /// no-op. Never pass a view obtained from an `__as_Admin` function: that class
 /// handle has its own `_destroy`.
 ///
-/// It never blocks and never runs a callback: the callbacks and `_cb`
-/// completions still queued are dropped without being invoked, so a caller
-/// that wants them calls `close` and pumps `kafka_admin_Admin__execute_callbacks`
-/// first. Nothing may be called on the handle afterwards. The client then
+/// It never blocks and never runs a callback: what the client has not called
+/// yet never fires (the header preamble, on `_destroy`). Nothing may be
+/// called on the handle afterwards. The client then
 /// finishes by itself: it is closed as `close()` closes it, so the calls
 /// still pending complete or time out; the futures handed out stay valid (see
 /// the module docs, "Destroy").
@@ -1039,9 +1038,9 @@ pub unsafe extern "C" fn kafka_admin_Admin__set_callbacks_notify(
 /// # Panics
 ///
 /// - `LocalIllegalStateError` if the calling thread is inside a call on the same client: a callback
-///   that a blocking call, `__execute_callbacks` or a get of one of its futures runs, its notify
-///   hook, or any other function called on its handle; or if one of the caller's functions (its
-///   notify hook) runs on one of the client's threads. `_destroy` does not wait, and the handle
+///   or another function of the caller that the client runs on that thread, or any other function
+///   called on its handle; or if one of the caller's functions runs on one of the client's threads
+///   (the header preamble lists them). `_destroy` does not wait, and the handle
 ///   stays valid, to be destroyed once that call or function returned. Once `_destroy` returned,
 ///   none of the caller's functions runs on a client thread and none starts.
 ///
