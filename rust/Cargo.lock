@@ -696,6 +696,7 @@ dependencies = [
  "prost 0.13.5",
  "prost-reflect",
  "rand 0.9.4",
+ "rayon-core",
  "rcgen",
  "regex",
  "rustc-hash",

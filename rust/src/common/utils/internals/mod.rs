@@ -36,6 +36,7 @@ mod byte_buffer_output_stream;
 mod byte_utils;
 mod chunked_bytes_stream;
 mod copy_on_write_map;
+pub(crate) mod cpu_pool;
 mod exponential_backoff;
 mod log_context;
 mod producer_id_and_epoch;

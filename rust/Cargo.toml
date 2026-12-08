@@ -154,6 +154,11 @@ dns-lookup = "4.0.2"
 dashmap = "6"
 futures-util = "0.3"
 async-trait = "0.1"
+# The process-wide CPU pool (`common::utils::internals::cpu_pool`) the producer
+# compresses its record batches on, so that the single Sender task does not
+# compress them one after another. The core of `rayon`, without its parallel
+# iterators; already in `Cargo.lock` through the workspace's tools (`sysinfo`).
+rayon-core = "1"
 
 [dev-dependencies]
 # The Schema Registry examples and the performance tests; the library does not

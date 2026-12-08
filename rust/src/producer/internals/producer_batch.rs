@@ -37,6 +37,7 @@ use crate::common::record::internal::CompressionRatioEstimator;
 use crate::common::record::internal::CompressionType;
 use crate::common::record::internal::MemoryRecords;
 use crate::common::record::internal::MemoryRecordsBuilder;
+use crate::common::record::internal::PendingCompression;
 use crate::common::record::internal::Record;
 use crate::common::record::internal::RecordBatch;
 use crate::common::utils::SystemTime;
@@ -285,7 +286,23 @@ impl ProducerBatch {
             return Err(callback);
         }
 
+        // Rust-only: a compressed batch's staged records are charged against `buffer.memory`
+        // (`MemoryRecordsBuilder::set_staging_charge`). Without room for them, a batch holding
+        // records is full: the accumulator closes it and the record goes to a new batch, whose
+        // allocation waits for memory as any other, the accumulator first starting the
+        // compressions of the batches closed at append, which give their charge back. A new batch's first record is taken all the same, as Java always takes
+        // one, and the batch is closed for appends right after it.
+        let staging_covered = self.records_builder.reserve_staging(key, value, headers);
+        if !staging_covered && self.record_count > 0 {
+            return Err(callback);
+        }
+
         self.records_builder.append(timestamp, key, value, headers);
+        if !staging_covered {
+            // The accumulator finds the batch closed and starts its compression with others
+            // (`RecordAccumulator::prepare_drain`).
+            let _not_started = self.records_builder.close_for_record_appends_deferring_compression();
+        }
         // `KafkaProducer` rejected any record larger than `max.request.size`, an `i32`,
         // so the estimate fits.
         self.max_record_size = self.max_record_size.max(
@@ -899,13 +916,33 @@ impl ProducerBatch {
     }
 
     /// Release resources required for record appends (e.g. compression buffers).
+    ///
+    /// # Translation notes
+    ///
+    /// A compressed batch's staged records are not compressed here: the accumulator starts the
+    /// compressions of several closed batches in one CPU pool job, or `close()` compresses them
+    /// on its caller (`RecordAccumulator::prepare_drain`).
     #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerBatch#closeForRecordAppends")]
     pub fn close_for_record_appends(&mut self) {
         #[cfg(test)]
         if let Some(calls) = &self.close_for_record_appends_calls {
             calls.fetch_add(1, Ordering::Relaxed);
         }
-        self.records_builder.close_for_record_appends();
+        let _not_started = self.records_builder.close_for_record_appends_deferring_compression();
+    }
+
+    /// The compression of the batch's records, from when the batch is closed for appends until
+    /// it is closed; started on the CPU pool or not yet. `None` for an uncompressed batch. Rust-only: see
+    /// `RecordAccumulator::prepare_drain`.
+    pub(crate) fn pending_compression(&self) -> Option<&Arc<PendingCompression>> {
+        self.records_builder.pending_compression()
+    }
+
+    /// The size [`estimated_size_in_bytes`](Self::estimated_size_in_bytes) will return once the
+    /// batch is closed, when its records have already been compressed on the CPU pool; `None`
+    /// otherwise. Rust-only: see `RecordAccumulator::prepare_drain`.
+    pub(crate) fn compressed_size_in_bytes(&self) -> Option<usize> {
+        self.records_builder.compressed_size_in_bytes()
     }
 
     /// Close this batch, updating compression ratio estimates.
@@ -926,6 +963,18 @@ impl ProducerBatch {
     #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerBatch#abortRecordAppends")]
     pub fn abort_record_appends(&mut self) {
         self.records_builder.abort();
+    }
+
+    /// The bytes the builder's staging charge holds, `None` without one.
+    #[cfg(test)]
+    pub(crate) fn staging_reserved_for_test(&self) -> Option<usize> {
+        self.records_builder.staging_reserved()
+    }
+
+    /// The length and capacity of the builder's staging buffer, `None` when it stages nothing.
+    #[cfg(test)]
+    pub(crate) fn staged_for_test(&self) -> Option<(usize, usize)> {
+        self.records_builder.staged()
     }
 
     /// Whether the records have been built (closed).

@@ -2468,8 +2468,10 @@ impl<K, V> KafkaProducer<K, V> {
                     .await
             },
             None => {
+                // `try_send` probes: it is refused wherever `send` with time would wait, also for
+                // the staging step a compressed batch waits for beside a free buffer.
                 self.accumulator
-                    .append(
+                    .append_with_probe(
                         topic,
                         partition,
                         timestamp,
@@ -2480,6 +2482,7 @@ impl<K, V> KafkaProducer<K, V> {
                         remaining_wait_ms,
                         now_ms,
                         cluster,
+                        wait == SendWait::Never,
                     )
                     .await
             },
@@ -2581,7 +2584,10 @@ impl<K, V> KafkaProducer<K, V> {
             // The non-blocking path's second would-block point. `remaining_wait_ms`
             // is zero here, so the pool gave up at once with `BufferExhaustedException`
             // (`BufferPool.allocate`, or `try_allocate_chunks` on the incremental
-            // strategy) — on `send` with `max.block.ms = 0` that is an `ApiException`
+            // strategy), or, for a compressed batch, refused the probe because the buffer is free
+            // but not the staging step a `send` with time would wait for beside it
+            // (`BufferPool::allocate_with_staging`, which a `send` with `max.block.ms = 0` serves
+            // there). On `send` an exhaustion is an `ApiException`
             // and takes the arm below; `try_send` instead hands the record (and its
             // still un-invoked callback) back so the caller can retry it with `send`
             // when it can afford to block. The pool is untouched: a failed allocation
@@ -4597,6 +4603,111 @@ mod tests {
         assert!(invocations[0].1.contains("Failed to allocate"), "got: {}", invocations[0].1);
         let error = future.get().await.expect_err("the future must be failed");
         assert!(matches!(error, Error::ProducerBufferExhausted(_)), "got {error:?}");
+    }
+
+    /// A gzip producer whose pool holds three 1024-byte batch buffers, returned with the pool so
+    /// a test can hold and give back buffers itself.
+    #[cfg(feature = "gzip")]
+    fn create_compressed_producer(max_block_ms: i64) -> (KafkaProducer<String, String>, Arc<BufferPool>) {
+        const BATCH_SIZE: usize = 1024;
+        crate::common::record::internal::CompressionRatioEstimator::set_estimation(TOPIC, CompressionType::Gzip, 0.1);
+        let config = ProducerConfig {
+            batch_size: BATCH_SIZE as i32,
+            buffer_memory: 3 * BATCH_SIZE as i64,
+            max_block_ms,
+            linger_ms: 0,
+            ..ProducerConfig::defaults()
+        };
+        let pool = Arc::new(BufferPool::new_for_test(3 * BATCH_SIZE as i64, BATCH_SIZE));
+        let accumulator = Arc::new(RecordAccumulator::new(
+            BATCH_SIZE as i32,
+            Compression::gzip().build(),
+            0,
+            100,
+            1000,
+            120_000,
+            PartitionerConfig::new(true, 0, false, "").unwrap(),
+            Arc::new(Metrics::new()),
+            KafkaProducer::<String, String>::PRODUCER_METRIC_GROUP_NAME,
+            Arc::new(crate::common::utils::SystemTime),
+            Arc::clone(&pool),
+            None,
+        ));
+        let producer = create_producer_with_config(config, create_metadata_with_topic(TOPIC, 2), accumulator);
+        (producer, pool)
+    }
+
+    /// On a compressed producer with exactly one buffer free, `try_send` is refused where `send`
+    /// with time waits for the staging step beside the buffer: `WouldBlock`, no batch created,
+    /// the pool untouched. The `send` that follows waits for the step and gets a batch that
+    /// takes more than one record.
+    ///
+    /// Not a translation of a Java test: `try_send` and the staging step are Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn try_send_would_block_where_a_compressed_send_waits_for_its_step() {
+        let (producer, pool) = create_compressed_producer(10_000);
+        let mut held = vec![
+            pool.allocate(1024, 0).await.unwrap(),
+            pool.allocate(1024, 0).await.unwrap(),
+        ];
+        assert_eq!(1024, pool.available_memory());
+
+        let (callback, invocations) = recording_callback();
+        let outcome = producer
+            .try_send(string_record(Some(1), "first"), Some(callback.into()))
+            .await
+            .expect("would-block is an outcome");
+        assert!(matches!(outcome, TrySendOutcome::WouldBlock(Some(_))), "got {outcome:?}");
+        assert!(invocations.lock().unwrap().is_empty());
+        let tp = TopicPartition::new(TOPIC.to_string(), 1);
+        assert_eq!(0, producer.accumulator.deque_size(&tp), "no batch created");
+        assert_eq!(1024, pool.available_memory());
+        assert_eq!(0, pool.queued());
+
+        // `send` waits for the step; giving back a held buffer serves it.
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            pool.deallocate(held.pop().unwrap());
+        };
+        let (sent, ()) = tokio::join!(producer.send(string_record(Some(1), "first")), release);
+        sent.expect("served once the step is free");
+        producer
+            .send(string_record(Some(1), "second"))
+            .await
+            .expect("appended to the same batch");
+        assert_eq!(1, producer.accumulator.deque_size(&tp));
+        producer.accumulator.with_deque_for_test(&tp, |deque| {
+            assert_eq!(2, deque.back().unwrap().record_count, "a batch holding more than one record");
+        });
+        drop(held);
+    }
+
+    /// A compressed `send` with no time to block (`max.block.ms = 0`) and exactly one buffer free
+    /// is still served, as Java's is, where `try_send` would block.
+    ///
+    /// Not a translation of a Java test: the staging step is Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn compressed_send_without_time_to_block_is_served_with_one_buffer_free() {
+        let (producer, pool) = create_compressed_producer(0);
+        let held = vec![
+            pool.allocate(1024, 0).await.unwrap(),
+            pool.allocate(1024, 0).await.unwrap(),
+        ];
+        assert_eq!(1024, pool.available_memory());
+
+        let (callback, invocations) = recording_callback();
+        let future = producer
+            .send_with_callback(string_record(Some(1), "first"), Some(callback))
+            .await
+            .expect("served");
+        assert!(!future.is_done(), "appended, not failed");
+        assert!(invocations.lock().unwrap().is_empty());
+        let tp = TopicPartition::new(TOPIC.to_string(), 1);
+        assert_eq!(1, producer.accumulator.deque_size(&tp));
+        assert_eq!(0, pool.available_memory());
+        drop(held);
     }
 
     /// The metadata would-block point. An unknown topic makes `send` wait for a

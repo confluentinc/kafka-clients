@@ -58,6 +58,7 @@ use crate::common::metrics::TimeUnit;
 use crate::common::metrics::sensor::record_or_log;
 use crate::common::metrics::stats::Meter;
 use crate::common::metrics::{Metrics, Sensor};
+use crate::common::record::internal::StagingBudget;
 use crate::common::utils::Time;
 
 /// Mutable state protected by the lock.
@@ -76,6 +77,11 @@ struct PoolInner {
 enum AllocResult {
     /// Allocation succeeded immediately — here is the buffer.
     Immediate(BytesMut),
+    /// `allocate_with_staging` with no time to wait served the buffer with part of its extra
+    /// bytes, possibly none: the buffer and the bytes reserved.
+    ImmediateWithExtra((BytesMut, usize)),
+    /// `allocate_with_staging`'s probe found the buffer free but not the extra bytes beside it.
+    ProbeRefused,
     /// Need to wait — here is the Notify to wait on.
     NeedWait(Arc<tokio::sync::Notify>),
     /// Pool is closed.
@@ -344,6 +350,66 @@ impl BufferPool {
     /// Returns [`Error::KafkaError`] if the pool is closed while waiting.
     #[doc(alias = "org.apache.kafka.clients.producer.internals.BufferPool#allocate")]
     pub async fn allocate(&self, size: usize, max_block_ms: i64) -> Result<BytesMut, Error> {
+        self.allocate_and_reserve(size, 0, max_block_ms, false)
+            .await
+            .map(|(buffer, _)| buffer)
+    }
+
+    /// [`allocate`](Self::allocate) for a compressed batch: allocates the `size` byte buffer and
+    /// reserves `staging` more bytes for the records the batch stages before they are compressed
+    /// (`StagingCharge`), waiting for both together up to `max_block_ms`. `staging` is cut to what
+    /// fits in the pool beside the buffer, so a pool with room only for the buffer still serves
+    /// it, with nothing reserved. With no time left to wait (a zero budget, or a wait reaching its
+    /// deadline) it is served wherever Java's `allocate(size)` would be, with the part of
+    /// `staging` that is free, possibly none. A `probe` is served only when it would be served
+    /// with time to wait and without waiting, so it fails where such a send would wait for
+    /// `staging` beside a free buffer.
+    ///
+    /// Rust-only, with no Java counterpart (DoD #7): Java's codec stream compresses each record
+    /// into the batch's buffer as it is appended, so it has nothing staged to reserve. Without
+    /// this, a send woken by one freed buffer under backpressure takes it, finds no room for its
+    /// first record's staged bytes, and closes the new batch after that record.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - The buffer size to allocate in bytes
+    /// * `staging` - The bytes to reserve beside the buffer
+    /// * `max_block_ms` - The maximum time in milliseconds to block for both
+    /// * `probe` - Whether the caller only asks if a send with time to wait would be served at
+    ///   once (`KafkaProducer::try_send`, which hands a refused record to such a send)
+    ///
+    /// # Returns
+    ///
+    /// The buffer and the bytes reserved beside it, which the caller gives back through the
+    /// pool's `StagingBudget` (a `StagingCharge` holding them).
+    ///
+    /// # Errors
+    ///
+    /// As [`allocate`](Self::allocate), and only where `allocate(size)` would fail: the
+    /// buffer-exhausted message names `size`, as Java's does. A `probe` also fails, at once and
+    /// recording no metric, when `size` is free but `staging` is not.
+    pub(crate) async fn allocate_with_staging(
+        &self,
+        size: usize,
+        staging: usize,
+        max_block_ms: i64,
+        probe: bool,
+    ) -> Result<(BytesMut, usize), Error> {
+        let staging = (staging as i64).min((self.total_memory - size as i64).max(0)) as usize;
+        self.allocate_and_reserve(size, staging, max_block_ms, probe).await
+    }
+
+    /// The body of [`allocate`](Self::allocate) and
+    /// [`allocate_with_staging`](Self::allocate_with_staging): Java's `allocate` when `extra` is
+    /// 0, otherwise the same steps waiting for `size + extra` bytes, of which `extra` stay
+    /// reserved beside the buffer. `probe` is `allocate_with_staging`'s.
+    async fn allocate_and_reserve(
+        &self,
+        size: usize,
+        extra: usize,
+        max_block_ms: i64,
+        probe: bool,
+    ) -> Result<(BytesMut, usize), Error> {
         if self.allocation_mode != AllocationMode::Full {
             return Err(Error::local_illegal_state(format!(
                 "allocate() is not supported in {} allocation mode; use allocateChunks()",
@@ -363,18 +429,35 @@ impl BufferPool {
 
             if self.closed.load(Ordering::Acquire) {
                 AllocResult::Closed
-            } else if size == self.poolable_size && !inner.free.is_empty() {
+            } else if size == self.poolable_size
+                && !inner.free.is_empty()
+                && Self::extra_available_beside_free_buffer(&inner, self.poolable_size, extra as i64)
+            {
                 // Fast path: grab a recycled buffer (Java's `buffer.clear()`: no zero-fill)
                 let mut buf = inner.free.pop_front().unwrap();
                 buf.clear();
+                Self::take_reserved(&mut inner, extra as i64);
                 AllocResult::Immediate(buf)
             } else {
                 let free_list_size = inner.free.len() as i64 * self.poolable_size as i64;
-                if inner.non_pooled_available_memory + free_list_size >= size as i64 {
+                let wanted = (size + extra) as i64;
+                if inner.non_pooled_available_memory + free_list_size >= wanted {
                     // Enough memory available right now
-                    Self::free_up(&mut inner, size as i64);
-                    inner.non_pooled_available_memory -= size as i64;
+                    Self::free_up(&mut inner, wanted);
+                    inner.non_pooled_available_memory -= wanted;
                     AllocResult::Immediate(self.allocate_byte_buffer(size))
+                } else if extra > 0 && probe && Self::size_available(&inner, self.poolable_size, size, 0) {
+                    // A send with time to wait would wait here for the extra bytes, so the probe
+                    // is refused. It is no exhaustion: the caller hands the record to such a
+                    // send, so nothing is recorded.
+                    AllocResult::ProbeRefused
+                } else if let Some(served) = (extra > 0 && !probe && max_block_ms <= 0)
+                    .then(|| self.take_buffer_with_part_of_extra(&mut inner, size, extra, 0, true))
+                    .flatten()
+                {
+                    // No time to wait for the extra bytes: served wherever Java's `allocate`
+                    // would be, with what part of them is free.
+                    AllocResult::ImmediateWithExtra(served)
                 } else {
                     // Need to wait
                     let notify = Arc::new(tokio::sync::Notify::new());
@@ -385,7 +468,9 @@ impl BufferPool {
         }; // MutexGuard dropped here, before any .await
 
         match alloc_result {
-            AllocResult::Immediate(buf) => Ok(buf),
+            AllocResult::Immediate(buf) => Ok((buf, extra)),
+            AllocResult::ImmediateWithExtra(served) => Ok(served),
+            AllocResult::ProbeRefused => Err(Error::buffer_exhausted(self.exhausted_message(size, max_block_ms))),
             // Java: `throw new KafkaException("Producer closed while allocating
             // memory")` (`org.apache.kafka.clients.producer.internals.BufferPool#allocate`) — a
             // BARE `KafkaException`, not an
@@ -400,19 +485,27 @@ impl BufferPool {
             AllocResult::Closed => Err(Error::kafka_message("Producer closed while allocating memory")),
             AllocResult::NeedWait(more_memory) => {
                 // Phase 2: blocking wait loop
-                self.allocate_blocking(size, max_block_ms, &more_memory).await
+                self.allocate_blocking(size, extra, max_block_ms, probe, &more_memory).await
             },
         }
     }
 
     /// The blocking portion of allocate, called when memory is not immediately available.
-    /// The `more_memory` Notify has already been registered in the waiters queue.
+    /// The `more_memory` Notify has already been registered in the waiters queue. Returns the
+    /// buffer and the bytes reserved beside it: `extra` (0 for Java's `allocate`), or, when the
+    /// wait for `size + extra` reaches its deadline, what Java's timed-out `allocate(size)` would
+    /// leave: the waiter at the head of the queue is served when what it holds and what is free
+    /// reach `size`, with the part of `extra` it holds or finds free; a waiter behind it is served
+    /// only from what it holds, which is nothing, since only the head accumulates, so it fails as
+    /// Java's timed-out waiter does. A `probe` is not served at its deadline.
     async fn allocate_blocking(
         &self,
         size: usize,
+        extra: usize,
         max_block_ms: i64,
+        probe: bool,
         more_memory: &Arc<tokio::sync::Notify>,
-    ) -> Result<BytesMut, Error> {
+    ) -> Result<(BytesMut, usize), Error> {
         /// Java's inner `finally` in `BufferPool#allocate`, as a `Drop` type:
         ///
         /// ```java
@@ -467,37 +560,59 @@ impl BufferPool {
             // error exit leaves the waiter removal, the credit-back and the
             // next-waiter signal to `WaitGuard::drop`, mirroring Java's `finally`s;
             // doing it by hand as well would return the memory twice.
-            self.await_memory(more_memory, remaining, true, || {
-                format!(
-                    "Failed to allocate {} bytes within the configured max blocking time \
-                     {} ms. Total memory: {} bytes. Available memory: {} bytes. \
-                     Poolable size: {} bytes",
-                    size,
-                    max_block_ms,
-                    self.total_memory,
-                    self.available_memory(),
-                    self.poolable_size
-                )
-            })
-            .await?;
+            //
+            // With `extra` bytes asked for, a timeout is not yet a failure: it fails only where
+            // Java's `allocate` of `size` would, so the buffer-exhausted metric is recorded below.
+            let waited = self
+                .await_memory(more_memory, remaining, extra == 0, || {
+                    self.exhausted_message(size, max_block_ms)
+                })
+                .await;
+            if let Err(error) = waited {
+                if extra > 0 && matches!(error, Error::ProducerBufferExhausted(_)) {
+                    let served = (!probe)
+                        .then(|| {
+                            let mut inner = self.inner.lock().unwrap();
+                            // Only the head waiter may take free memory beyond what it holds.
+                            let head = inner.waiters.front().is_some_and(|w| Arc::ptr_eq(w, more_memory));
+                            self.take_buffer_with_part_of_extra(&mut inner, size, extra, guard.accumulated, head)
+                        })
+                        .flatten();
+                    if let Some(served) = served {
+                        // What was accumulated leaves with the caller, as on the other successes.
+                        guard.accumulated = 0;
+                        return Ok(served);
+                    }
+                    self.record_buffer_exhausted();
+                }
+                return Err(error);
+            }
 
             // Check state under the lock (no await in this block).
             let wake_result = {
                 let mut inner = self.inner.lock().unwrap();
 
-                if guard.accumulated == 0 && size == self.poolable_size && !inner.free.is_empty() {
+                // `wanted` is Java's `size`; it is larger only by the bytes reserved beside the
+                // buffer for `allocate_with_staging`.
+                let wanted = (size + extra) as i64;
+                if guard.accumulated == 0
+                    && size == self.poolable_size
+                    && !inner.free.is_empty()
+                    && Self::extra_available_beside_free_buffer(&inner, self.poolable_size, extra as i64)
+                {
                     // Grab a buffer from the free list (Java's `buffer.clear()`: no zero-fill)
                     let mut buf = inner.free.pop_front().unwrap();
                     buf.clear();
+                    Self::take_reserved(&mut inner, extra as i64);
                     WakeResult::GotBuffer(buf)
                 } else {
                     // Try to accumulate memory
-                    Self::free_up(&mut inner, size as i64 - guard.accumulated);
-                    let got = std::cmp::min(size as i64 - guard.accumulated, inner.non_pooled_available_memory);
+                    Self::free_up(&mut inner, wanted - guard.accumulated);
+                    let got = std::cmp::min(wanted - guard.accumulated, inner.non_pooled_available_memory);
                     inner.non_pooled_available_memory -= got;
                     guard.accumulated += got;
 
-                    if guard.accumulated >= size as i64 {
+                    if guard.accumulated >= wanted {
                         WakeResult::Ready
                     } else {
                         WakeResult::NeedMore
@@ -511,13 +626,13 @@ impl BufferPool {
                     // `accumulated = size` and then zeroes it; the buffer came off the free list, so there is nothing
                     // to credit back either way.
                     guard.accumulated = 0;
-                    return Ok(buf);
+                    return Ok((buf, extra));
                 },
                 WakeResult::Ready => {
                     // "Don't reclaim memory on throwable since nothing was thrown"
                     // (Java's `BufferPool#allocate`): the reserved bytes leave with the caller.
                     guard.accumulated = 0;
-                    return Ok(self.allocate_byte_buffer(size));
+                    return Ok((self.allocate_byte_buffer(size), extra));
                 },
                 WakeResult::NeedMore => continue,
             }
@@ -553,6 +668,87 @@ impl BufferPool {
             let buf = inner.free.pop_back().unwrap();
             inner.non_pooled_available_memory += buf.capacity() as i64;
         }
+    }
+
+    /// Whether `extra` bytes are available besides the free-list buffer at the front, which the
+    /// caller is about to take. Always true for `extra == 0`, so Java's `allocate` is unchanged.
+    fn extra_available_beside_free_buffer(inner: &PoolInner, poolable_size: usize, extra: i64) -> bool {
+        let other_free = (inner.free.len() as i64 - 1) * poolable_size as i64;
+        inner.non_pooled_available_memory + other_free >= extra
+    }
+
+    /// Reserves `extra` bytes known to be available (`extra_available_beside_free_buffer`),
+    /// freeing pooled buffers as needed.
+    fn take_reserved(inner: &mut PoolInner, extra: i64) {
+        if extra > 0 {
+            Self::free_up(inner, extra);
+            inner.non_pooled_available_memory -= extra;
+        }
+    }
+
+    /// The buffer for an `allocate_with_staging` with no time left to wait for all of its
+    /// `extra` bytes: served exactly where Java's `allocate(size)` would be served, with the
+    /// part of `extra` that is free besides it, possibly none. `accumulated` is what the request
+    /// already holds (0 on the immediate path). Without `take_free` (a waiter not at the head of
+    /// the queue) it is served only from `accumulated`.
+    ///
+    /// # Returns
+    ///
+    /// The buffer and the bytes reserved beside it, or `None`, having taken nothing, when even
+    /// `size` is not there.
+    fn take_buffer_with_part_of_extra(
+        &self,
+        inner: &mut PoolInner,
+        size: usize,
+        extra: usize,
+        accumulated: i64,
+        take_free: bool,
+    ) -> Option<(BytesMut, usize)> {
+        if !take_free {
+            return (accumulated >= size as i64)
+                .then(|| (self.allocate_byte_buffer(size), (accumulated - size as i64) as usize));
+        }
+        if !Self::size_available(inner, self.poolable_size, size, accumulated) {
+            return None;
+        }
+        let free_list_size = inner.free.len() as i64 * self.poolable_size as i64;
+        if accumulated == 0 && size == self.poolable_size && !inner.free.is_empty() {
+            // Java's free-list fast path.
+            let mut buf = inner.free.pop_front().unwrap();
+            buf.clear();
+            let part = (extra as i64).min(inner.non_pooled_available_memory + free_list_size - size as i64);
+            Self::take_reserved(inner, part);
+            return Some((buf, part as usize));
+        }
+        // Takes what is free up to `size + extra`, at least `size` in all.
+        let missing = (size + extra) as i64 - accumulated;
+        Self::free_up(inner, missing);
+        let got = missing.min(inner.non_pooled_available_memory);
+        inner.non_pooled_available_memory -= got;
+        Some((self.allocate_byte_buffer(size), (accumulated + got - size as i64) as usize))
+    }
+
+    /// Whether Java's `allocate(size)` would be served now for a request holding `accumulated`
+    /// bytes: from a free buffer of the poolable size, or from enough free memory in all.
+    fn size_available(inner: &PoolInner, poolable_size: usize, size: usize, accumulated: i64) -> bool {
+        let free_list_size = inner.free.len() as i64 * poolable_size as i64;
+        (accumulated == 0 && size == poolable_size && !inner.free.is_empty())
+            || accumulated + inner.non_pooled_available_memory + free_list_size >= size as i64
+    }
+
+    /// Java's buffer-exhausted message for `size` bytes. It takes the pool's lock, so it is
+    /// called without it.
+    fn exhausted_message(&self, size: usize, max_block_ms: i64) -> String {
+        format!(
+            "Failed to allocate {} bytes within the configured max blocking time \
+             {} ms. Total memory: {} bytes. Available memory: {} bytes. \
+             Poolable size: {} bytes",
+            size,
+            max_block_ms,
+            self.total_memory,
+            self.available_memory(),
+            self.poolable_size
+        )
     }
 
     /// Remove a specific waiter from the waiters queue.
@@ -1022,6 +1218,31 @@ impl BufferPool {
         }
     }
 
+    /// Reserves `bytes` of non-pooled memory now if `allocate` could give them now, freeing
+    /// pooled buffers as it does; never waits.
+    ///
+    /// Rust-only, with no Java counterpart (DoD #7): a compressed batch's staged records are
+    /// charged against `buffer.memory` while they wait to be compressed on the CPU pool
+    /// (`StagingCharge`), which Java's codec stream never needs. It never waits because the caller
+    /// holds a deque lock; without room the batch is closed early instead.
+    ///
+    /// # Returns
+    ///
+    /// Whether the bytes were reserved; nothing is reserved when the pool is closed.
+    fn try_reserve(&self, bytes: i64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let free_list_size = inner.free.len() as i64 * self.poolable_size as i64;
+        if inner.non_pooled_available_memory + free_list_size < bytes {
+            return false;
+        }
+        Self::free_up(&mut inner, bytes);
+        inner.non_pooled_available_memory -= bytes;
+        true
+    }
+
     /// Allocate an empty buffer with capacity `size` (Java's protected `allocateByteBuffer`, the
     /// override point its tests use to inject an `OutOfMemoryError`). Like Java's
     /// `ByteBuffer.allocate`, it does not touch the memory: a 1 MiB batch buffer is not
@@ -1125,6 +1346,18 @@ impl BufferPool {
         for waiter in &inner.waiters {
             waiter.notify_one();
         }
+    }
+}
+
+/// The staged records of compressed batches are charged against the pool (`StagingCharge`).
+impl StagingBudget for BufferPool {
+    fn try_reserve_staging(&self, bytes: usize) -> bool {
+        self.try_reserve(bytes as i64)
+    }
+
+    /// Gives the bytes back and wakes the next task waiting in `allocate`, as `deallocate` does.
+    fn release_staging(&self, bytes: usize) {
+        self.release_reserved_bytes(bytes as i64);
     }
 }
 
@@ -1615,6 +1848,431 @@ mod tests {
 
         // Ensure deallocation still works.
         pool.deallocate(buffer);
+    }
+
+    /// The staging budget reserves what `allocate` could give at once, freeing pooled buffers as
+    /// it does, never waits, and its release wakes a task waiting in `allocate`.
+    ///
+    /// Not a translation of a Java test: the staging budget is Rust-only.
+    #[tokio::test]
+    async fn test_staging_reservation_and_release() {
+        let pool = BufferPool::new_for_test(4096, 1024);
+        let buffer = pool.allocate(1024, 0).await.unwrap();
+        pool.deallocate(buffer);
+        assert_eq!(1, pool.free_size());
+
+        assert!(pool.try_reserve_staging(3072));
+        assert_eq!(1024, pool.available_memory());
+        assert!(pool.try_reserve_staging(1024), "frees the pooled buffer");
+        assert_eq!(0, pool.free_size());
+        assert_eq!(0, pool.available_memory());
+        assert!(!pool.try_reserve_staging(1), "no room: refused at once");
+
+        let waiting = pool.allocate(1024, 10_000);
+        let mut waiting = std::pin::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        assert_eq!(1, pool.queued());
+        pool.release_staging(1024);
+        let buffer = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("woken by the release")
+            .unwrap();
+        pool.release_staging(3072);
+        pool.deallocate(buffer);
+        assert_eq!(pool.total_memory(), pool.available_memory());
+
+        pool.close();
+        assert!(!pool.try_reserve_staging(1), "closed");
+    }
+
+    /// A pool of `total` bytes with 1024-byte poolable buffers, with its metrics.
+    fn staging_pool(total: i64) -> (BufferPool, Arc<Metrics>) {
+        let metrics = Arc::new(Metrics::new());
+        let pool = BufferPool::new(
+            total,
+            1024,
+            Arc::clone(&metrics),
+            Arc::new(crate::common::utils::SystemTime),
+            "producer-metrics",
+        );
+        (pool, metrics)
+    }
+
+    /// `buffer-exhausted-total` of `metrics`.
+    fn exhausted_total(metrics: &Metrics) -> f64 {
+        let name = metrics.metric_name_with_description_tags(
+            "buffer-exhausted-total",
+            "producer-metrics",
+            "",
+            std::collections::BTreeMap::new(),
+        );
+        metrics.metric(&name).unwrap().measurable_value(0)
+    }
+
+    /// `bufferpool-wait-time-ns-total` of `metrics`.
+    fn wait_time_total(metrics: &Metrics) -> f64 {
+        let name = metrics.metric_name_with_description_tags(
+            "bufferpool-wait-time-ns-total",
+            "producer-metrics",
+            "",
+            std::collections::BTreeMap::new(),
+        );
+        metrics.metric(&name).unwrap().measurable_value(0)
+    }
+
+    /// Takes `count` buffers out of `pool`, returning them.
+    async fn take_buffers(pool: &BufferPool, count: usize) -> Vec<BytesMut> {
+        let mut buffers = Vec::with_capacity(count);
+        for _ in 0..count {
+            buffers.push(pool.allocate(1024, 0).await.unwrap());
+        }
+        buffers
+    }
+
+    /// A buffer on the free list with a step free beside it is served from the free list, and
+    /// the pool's memory falls by the buffer and the step.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_from_the_free_list_with_room_for_the_step() {
+        let (pool, _) = staging_pool(4096);
+        let buffers = take_buffers(&pool, 2).await;
+        let recycled = buffers[0].as_ptr();
+        for buffer in buffers {
+            pool.deallocate(buffer);
+        }
+        assert_eq!(2, pool.free_size());
+
+        let (buffer, reserved) = pool.allocate_with_staging(1024, 1024, 0, false).await.unwrap();
+        assert_eq!(recycled, buffer.as_ptr(), "the free list's first buffer");
+        assert_eq!(1024, reserved);
+        assert_eq!(4096 - 2048, pool.available_memory());
+        assert_eq!(1, pool.free_size(), "the other buffer stays pooled");
+        assert_eq!(1024, pool.unallocated_memory(), "the step came from non-pooled memory");
+        pool.release_staging(reserved);
+        pool.deallocate(buffer);
+        assert_eq!(4096, pool.available_memory());
+    }
+
+    /// One buffer on the free list and nothing else free: the request waits rather than reserve a
+    /// step that is not there, the pool's memory never goes below 0, and it is served once a step
+    /// comes back.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_waits_for_the_step_beside_a_free_buffer() {
+        let (pool, _) = staging_pool(2048);
+        let mut buffers = take_buffers(&pool, 2).await;
+        pool.deallocate(buffers.pop().unwrap());
+        assert_eq!(1, pool.free_size());
+        assert_eq!(1024, pool.available_memory());
+
+        let waiting = pool.allocate_with_staging(1024, 1024, 10_000, false);
+        let mut waiting = std::pin::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waiting.as_mut())
+                .await
+                .is_err(),
+            "no step beside the free buffer: waits"
+        );
+        assert_eq!(1, pool.queued());
+        assert!(pool.available_memory() >= 0);
+        assert!(pool.unallocated_memory() >= 0);
+
+        pool.deallocate(buffers.pop().unwrap());
+        let (buffer, reserved) = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("served once the step is free")
+            .unwrap();
+        assert_eq!(1024, reserved);
+        assert_eq!(0, pool.available_memory());
+        assert_eq!(0, pool.unallocated_memory());
+        pool.release_staging(reserved);
+        pool.deallocate(buffer);
+        assert_eq!(2048, pool.available_memory());
+    }
+
+    /// The step is cut to what fits beside the buffer: nothing when the buffer is the whole
+    /// pool, the rest of the pool when `size < total < size + step`.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_cuts_the_step_to_the_pool() {
+        // `total == size`.
+        // Served at once, not at the deadline, where a request too large for the pool would
+        // be served with what it holds.
+        let at_once = std::time::Duration::from_secs(1);
+        let (pool, _) = staging_pool(1024);
+        let (buffer, reserved) = tokio::time::timeout(at_once, pool.allocate_with_staging(1024, 1024, 10_000, false))
+            .await
+            .expect("served at once")
+            .unwrap();
+        assert_eq!(0, reserved);
+        assert_eq!(0, pool.available_memory());
+        pool.deallocate(buffer);
+        assert_eq!(1024, pool.available_memory());
+
+        // `size < total < size + step`: `batch.size` above half of `buffer.memory`.
+        let (pool, _) = staging_pool(1536);
+        let (buffer, reserved) = tokio::time::timeout(at_once, pool.allocate_with_staging(1024, 1024, 10_000, false))
+            .await
+            .expect("served at once")
+            .unwrap();
+        assert_eq!(512, reserved);
+        assert_eq!(0, pool.available_memory());
+        pool.release_staging(reserved);
+        pool.deallocate(buffer);
+        assert_eq!(1536, pool.available_memory());
+    }
+
+    /// Without a free buffer the request accumulates non-pooled memory until the buffer and the
+    /// step are both there, then holds exactly both.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_accumulates_the_buffer_and_the_step() {
+        let (pool, _) = staging_pool(3072);
+        assert!(pool.try_reserve_staging(3072));
+        let waiting = pool.allocate_with_staging(1024, 1024, 10_000, false);
+        let mut waiting = std::pin::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        pool.release_staging(1024);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waiting.as_mut())
+                .await
+                .is_err(),
+            "holds the buffer's bytes, waits for the step"
+        );
+        assert_eq!(0, pool.available_memory(), "accumulated");
+        pool.release_staging(2048);
+        let (buffer, reserved) = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("served")
+            .unwrap();
+        assert_eq!(1024, reserved);
+        assert_eq!(1024, pool.available_memory());
+        pool.release_staging(reserved);
+        pool.deallocate(buffer);
+        assert_eq!(3072, pool.available_memory());
+    }
+
+    /// With no time to wait, a request is served wherever Java's `allocate(size)` is, with the
+    /// part of the step that is free, possibly none; without even `size` it fails as Java's does.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_without_time_takes_what_part_of_the_step_is_free() {
+        // Exactly `size` free as non-pooled memory.
+        let (pool, metrics) = staging_pool(3072);
+        let held = take_buffers(&pool, 2).await;
+        let (buffer, reserved) = pool.allocate_with_staging(1024, 1024, 0, false).await.unwrap();
+        assert_eq!(0, reserved, "no step");
+        assert_eq!(0, pool.available_memory());
+        assert_eq!(0, pool.queued());
+        pool.deallocate(buffer);
+        assert_eq!(1024, pool.available_memory());
+
+        // Exactly `size` free as a free-list buffer: the same buffer comes back.
+        let recycled = pool.allocate(1024, 0).await.unwrap();
+        let address = recycled.as_ptr();
+        pool.deallocate(recycled);
+        let (buffer, reserved) = pool.allocate_with_staging(1024, 1024, 0, false).await.unwrap();
+        assert_eq!(address, buffer.as_ptr());
+        assert_eq!(0, reserved);
+        assert_eq!(0, pool.available_memory());
+        // Both were served without waiting, as Java's immediate path serves them: no wait time.
+        assert_eq!(0.0, wait_time_total(&metrics), "served without a wait");
+
+        // Less than `size`: Java's error and message, at once.
+        let started = std::time::Instant::now();
+        let error = pool.allocate_with_staging(1024, 1024, 0, false).await.unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(matches!(error, Error::ProducerBufferExhausted(_)), "{error:?}");
+        assert_eq!(
+            "Failed to allocate 1024 bytes within the configured max blocking time 0 ms. \
+             Total memory: 3072 bytes. Available memory: 0 bytes. Poolable size: 1024 bytes",
+            error.message()
+        );
+        assert_eq!(1.0, exhausted_total(&metrics));
+        pool.deallocate(buffer);
+
+        // `size` and half a step free: the half step is reserved.
+        let mut held = held;
+        pool.deallocate(held.pop().unwrap());
+        let half = pool.allocate(512, 0).await.unwrap();
+        assert_eq!(1536, pool.available_memory());
+        let (buffer, reserved) = pool.allocate_with_staging(1024, 1024, 0, false).await.unwrap();
+        assert_eq!(512, reserved);
+        assert_eq!(0, pool.available_memory());
+        pool.release_staging(reserved);
+        pool.deallocate(buffer);
+        pool.deallocate(half);
+        pool.deallocate(held.pop().unwrap());
+        assert_eq!(3072, pool.available_memory());
+        assert_eq!(1.0, exhausted_total(&metrics), "only the failure counts");
+    }
+
+    /// A wait that reaches its deadline holding `size` but not `size + step` is served with what
+    /// it holds; one holding less than `size` fails with Java's message at the deadline.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_at_the_deadline_serves_the_buffer() {
+        let (pool, metrics) = staging_pool(3072);
+        let mut held = take_buffers(&pool, 3).await;
+        let started = std::time::Instant::now();
+        let waiting = pool.allocate_with_staging(1024, 1024, 300, false);
+        let mut waiting = std::pin::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        pool.deallocate(held.pop().unwrap());
+        let (buffer, reserved) = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("served at the deadline")
+            .unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(300),
+            "waited for the step"
+        );
+        assert_eq!(0, reserved);
+        assert_eq!(0, pool.available_memory());
+        assert_eq!(0, pool.queued());
+        assert_eq!(0.0, exhausted_total(&metrics));
+
+        // Nothing free: fails at the deadline, as Java's `allocate` does.
+        let started = std::time::Instant::now();
+        let error = pool.allocate_with_staging(1024, 1024, 100, false).await.unwrap_err();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        assert_eq!(
+            "Failed to allocate 1024 bytes within the configured max blocking time 100 ms. \
+             Total memory: 3072 bytes. Available memory: 0 bytes. Poolable size: 1024 bytes",
+            error.message()
+        );
+        assert_eq!(1.0, exhausted_total(&metrics));
+        assert_eq!(0, pool.queued());
+
+        pool.deallocate(buffer);
+        for buffer in held {
+            pool.deallocate(buffer);
+        }
+        assert_eq!(3072, pool.available_memory());
+    }
+
+    /// A probe (`try_send`) is served only where a send with time would be served at once: with
+    /// the buffer free but not the step it fails at once, recording nothing; with the buffer not
+    /// free it fails as `allocate` with no time does; with both free it is served with the step.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_probe_is_refused_where_a_send_would_wait() {
+        let (pool, metrics) = staging_pool(2048);
+        let mut held = take_buffers(&pool, 1).await;
+
+        // The buffer free, the step not: refused at once, with nothing taken or recorded.
+        let error = pool.allocate_with_staging(1024, 1024, 0, true).await.unwrap_err();
+        assert!(matches!(error, Error::ProducerBufferExhausted(_)), "{error:?}");
+        assert_eq!(
+            "Failed to allocate 1024 bytes within the configured max blocking time 0 ms. \
+             Total memory: 2048 bytes. Available memory: 1024 bytes. Poolable size: 1024 bytes",
+            error.message()
+        );
+        assert_eq!(1024, pool.available_memory());
+        assert_eq!(0, pool.queued());
+        assert_eq!(0.0, exhausted_total(&metrics), "a refused probe is no exhaustion");
+        assert_eq!(0.0, wait_time_total(&metrics), "a refused probe does not wait");
+
+        // The same with the free buffer on the free list.
+        held.extend(take_buffers(&pool, 1).await);
+        pool.deallocate(held.pop().unwrap());
+        let error = pool.allocate_with_staging(1024, 1024, 0, true).await.unwrap_err();
+        assert!(matches!(error, Error::ProducerBufferExhausted(_)), "{error:?}");
+        assert_eq!(1024, pool.available_memory());
+        assert_eq!(0.0, exhausted_total(&metrics));
+        assert_eq!(0.0, wait_time_total(&metrics));
+
+        // The buffer not free: fails as `allocate` with no time to wait does.
+        held.extend(take_buffers(&pool, 1).await);
+        let error = pool.allocate_with_staging(1024, 1024, 0, true).await.unwrap_err();
+        assert_eq!(
+            "Failed to allocate 1024 bytes within the configured max blocking time 0 ms. \
+             Total memory: 2048 bytes. Available memory: 0 bytes. Poolable size: 1024 bytes",
+            error.message()
+        );
+        assert_eq!(1.0, exhausted_total(&metrics));
+        assert_eq!(0, pool.queued());
+
+        // Both free: served with the step.
+        for buffer in held {
+            pool.deallocate(buffer);
+        }
+        let (buffer, reserved) = pool.allocate_with_staging(1024, 1024, 0, true).await.unwrap();
+        assert_eq!(1024, reserved);
+        assert_eq!(0, pool.available_memory());
+        pool.release_staging(reserved);
+        pool.deallocate(buffer);
+        assert_eq!(2048, pool.available_memory());
+    }
+
+    /// At its deadline only the waiter at the head of the queue takes free memory beyond what it
+    /// holds: a waiter behind it fails with Java's message and takes nothing, while the head is
+    /// still served at its own deadline.
+    ///
+    /// Not a translation of a Java test: `allocate_with_staging` is Rust-only.
+    #[tokio::test]
+    async fn test_allocate_with_staging_at_the_deadline_serves_only_the_head() {
+        let (pool, metrics) = staging_pool(3072);
+        let mut held = take_buffers(&pool, 3).await;
+        let short = std::time::Duration::from_millis(20);
+
+        let head = pool.allocate_with_staging(1024, 1024, 600, false);
+        let mut head = std::pin::pin!(head);
+        assert!(tokio::time::timeout(short, head.as_mut()).await.is_err());
+        let behind = pool.allocate_with_staging(1024, 1024, 200, false);
+        let mut behind = std::pin::pin!(behind);
+        assert!(tokio::time::timeout(short, behind.as_mut()).await.is_err());
+        assert_eq!(2, pool.queued());
+
+        // A buffer comes free for the head, which is not polled until `behind` is done.
+        pool.deallocate(held.pop().unwrap());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), behind)
+            .await
+            .expect("fails at its deadline")
+            .unwrap_err();
+        assert!(matches!(error, Error::ProducerBufferExhausted(_)), "{error:?}");
+        assert_eq!(
+            "Failed to allocate 1024 bytes within the configured max blocking time 200 ms. \
+             Total memory: 3072 bytes. Available memory: 1024 bytes. Poolable size: 1024 bytes",
+            error.message()
+        );
+        assert_eq!(1024, pool.available_memory(), "the waiter behind the head took nothing");
+        assert_eq!(1.0, exhausted_total(&metrics));
+        assert_eq!(1, pool.queued());
+
+        let (buffer, reserved) = tokio::time::timeout(std::time::Duration::from_secs(5), head)
+            .await
+            .expect("served at its deadline")
+            .unwrap();
+        assert_eq!(0, reserved);
+        assert_eq!(0, pool.available_memory());
+        assert_eq!(0, pool.queued());
+        assert_eq!(1.0, exhausted_total(&metrics));
+
+        pool.deallocate(buffer);
+        for buffer in held {
+            pool.deallocate(buffer);
+        }
+        assert_eq!(3072, pool.available_memory());
     }
 
     /// Translated from `BufferPoolTest.testCloseNotifyWaiters`.

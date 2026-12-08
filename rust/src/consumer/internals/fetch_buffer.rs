@@ -38,15 +38,15 @@
 #![cfg_attr(not(test), expect(dead_code))]
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use log::debug;
 use tokio::sync::Notify;
 
 use crate::common::TopicPartition;
-use crate::consumer::internals::CompletedFetch;
+use crate::consumer::internals::{CompletedFetch, DecodeBudget};
 
 /// Thread-safe buffer of [`CompletedFetch`] entries returned by fetch
 /// responses, awaiting consumption by the application.
@@ -59,6 +59,14 @@ pub(crate) struct FetchBuffer {
     inner: Mutex<FetchBufferInner>,
     notify: Notify,
     wokenup: AtomicBool,
+    /// The decode jobs this consumer's fetches may have started and not yet
+    /// consumed, one per CPU-pool thread, handed to every fetch the buffer
+    /// receives and offered to the fetches in the order the application reads
+    /// them (`FetchBuffer::top_up_decodes`).
+    ///
+    /// Rust-only (no Java field): Java decompresses each batch on the
+    /// application thread when it reaches it.
+    decode_budget: Arc<DecodeBudget>,
 }
 
 #[derive(Debug, Default)]
@@ -94,18 +102,155 @@ struct FetchBufferInner {
     /// [`FetchBuffer::buffered_partitions`] and the background task does not
     /// fetch it again from the position not yet moved.
     exhausted_fetches: Vec<CompletedFetch>,
+    /// How many fetches in `completed_fetches` and `next_in_line_fetch` want
+    /// a decode slot, that is would start another decoding ahead: those whose
+    /// `counted_as_wanting_decode_slot` is set.
+    /// Each is counted as it enters (`count_in`) and uncounted as it leaves
+    /// (`count_out`) or once [`FetchBuffer::top_up_decodes`] finds it no
+    /// longer wants one, so the top-up costs nothing while no fetch can use a
+    /// slot, uncompressed data in particular.
+    ///
+    /// Rust-only (no Java field), like the decoding ahead it serves. A
+    /// buffered fetch changes only through the buffer, under its lock, so the
+    /// count stays exact.
+    wanting_decode_slot: usize,
+    /// How many fetches the top-ups visited, for a test to count.
+    #[cfg(test)]
+    top_up_visits: usize,
     closed: bool,
+}
+
+/// Counts `fetch`, entering the buffer, among the fetches that want a decode
+/// slot when it wants one.
+fn count_in(wanting: &mut usize, fetch: &mut CompletedFetch) {
+    fetch.counted_as_wanting_decode_slot = fetch.wants_decode_slot();
+    *wanting += usize::from(fetch.counted_as_wanting_decode_slot);
+}
+
+/// Uncounts `fetch`, leaving the buffer.
+fn count_out(wanting: &mut usize, fetch: &mut CompletedFetch) {
+    if std::mem::take(&mut fetch.counted_as_wanting_decode_slot) {
+        *wanting -= 1;
+    }
 }
 
 impl FetchBuffer {
     /// Constructs an empty fetch buffer.
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchBuffer#FetchBuffer")]
     pub(crate) fn new() -> Self {
+        Self::with_decode_budget(DecodeBudget::for_consumer())
+    }
+
+    /// Constructs an empty fetch buffer whose fetches may start at most
+    /// `slots` decode jobs at a time, for compressed batches of any size, so
+    /// a test's small batches are decoded ahead.
+    #[cfg(test)]
+    pub(crate) fn with_decode_slots(slots: usize) -> Self {
+        Self::with_decode_budget(DecodeBudget::with_slots(slots))
+    }
+
+    /// Constructs an empty fetch buffer whose fetches decode ahead under
+    /// `decode_budget`.
+    #[cfg(test)]
+    pub(crate) fn with_decode_budget_for_test(decode_budget: Arc<DecodeBudget>) -> Self {
+        Self::with_decode_budget(decode_budget)
+    }
+
+    /// Constructs an empty fetch buffer whose fetches may start at most
+    /// `slots` decode jobs at a time, each for a group of compressed batches
+    /// of at least `min_group_bytes` on the wire.
+    #[cfg(test)]
+    pub(crate) fn with_decode_slots_and_min_group_bytes(slots: usize, min_group_bytes: usize) -> Self {
+        Self::with_decode_budget(DecodeBudget::with_slots_and_min_group_bytes(slots, min_group_bytes))
+    }
+
+    fn with_decode_budget(decode_budget: Arc<DecodeBudget>) -> Self {
         Self {
             inner: Mutex::new(FetchBufferInner::default()),
             notify: Notify::new(),
             wokenup: AtomicBool::new(false),
+            decode_budget,
         }
+    }
+
+    /// Offers the free decode slots to the fetches the application reads
+    /// next: the next-in-line fetch, then the queue from its head.
+    ///
+    /// A fetch that got no slot when it arrived gets one here once the fetches
+    /// ahead of it have consumed or dropped theirs; the fetch the collector is
+    /// reading starts its own as it moves from batch to batch
+    /// (`CompletedFetch::maybe_start_decode_ahead`). A visited fetch takes as
+    /// many free slots as it can use: up to the budget's window for the fetch
+    /// the application reads, one for any other.
+    ///
+    /// Only the fetches counted as wanting a slot, those that would start
+    /// another decoding, are offered one
+    /// (`FetchBufferInner::wanting_decode_slot`), and none is visited while
+    /// none is counted or no slot is free. A visit either starts a decoding or
+    /// finds the fetch no longer wants a slot, unless the fetch being read
+    /// took the free slot meanwhile, so each scan that visits a fetch serves
+    /// at least one compressed batch.
+    fn top_up_decodes(&self, inner: &mut FetchBufferInner) {
+        let FetchBufferInner {
+            completed_fetches,
+            next_in_line_fetch,
+            wanting_decode_slot,
+            #[cfg(test)]
+            top_up_visits,
+            ..
+        } = inner;
+        if *wanting_decode_slot == 0 {
+            return;
+        }
+        for fetch in next_in_line_fetch.iter_mut().chain(completed_fetches.iter_mut()) {
+            if *wanting_decode_slot == 0 || !self.decode_budget.has_free_slot() {
+                break;
+            }
+            #[cfg(test)]
+            {
+                *top_up_visits += 1;
+            }
+            if !fetch.counted_as_wanting_decode_slot {
+                continue;
+            }
+            fetch.maybe_start_decode_ahead();
+            if !fetch.wants_decode_slot() {
+                fetch.counted_as_wanting_decode_slot = false;
+                *wanting_decode_slot -= 1;
+            }
+        }
+    }
+
+    /// How many fetches the top-ups have visited.
+    #[cfg(test)]
+    pub(crate) fn top_up_visits_for_test(&self) -> usize {
+        self.inner.lock().expect("FetchBuffer mutex poisoned").top_up_visits
+    }
+
+    /// How many buffered fetches are counted as wanting a decode slot, after
+    /// checking the count against the fetches' own flags.
+    #[cfg(test)]
+    pub(crate) fn wanting_decode_slot_for_test(&self) -> usize {
+        let guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
+        let flagged = guard
+            .next_in_line_fetch
+            .iter()
+            .chain(guard.completed_fetches.iter())
+            .filter(|cf| cf.counted_as_wanting_decode_slot)
+            .count();
+        assert_eq!(flagged, guard.wanting_decode_slot, "the count matches the flags");
+        guard.wanting_decode_slot
+    }
+
+    /// Runs `f` on the next-in-line fetch, if any.
+    #[cfg(test)]
+    pub(crate) fn with_next_in_line_for_test<R>(&self, f: impl FnOnce(&CompletedFetch) -> R) -> Option<R> {
+        self.inner
+            .lock()
+            .expect("FetchBuffer mutex poisoned")
+            .next_in_line_fetch
+            .as_ref()
+            .map(f)
     }
 
     /// Returns true if there are no completed fetches pending return to
@@ -152,11 +297,14 @@ impl FetchBuffer {
     {
         let mut guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
         let mut any = false;
-        for cf in items {
+        for mut cf in items {
+            cf.set_decode_budget(Arc::clone(&self.decode_budget));
+            count_in(&mut guard.wanting_decode_slot, &mut cf);
             guard.completed_fetches.push_back(cf);
             any = true;
         }
         if any {
+            self.top_up_decodes(&mut guard);
             // Drop the lock before notifying to avoid contention on the
             // notify path. Java's signalAll runs with the lock held, but
             // tokio's Notify::notify_waiters is lock-free.
@@ -173,7 +321,12 @@ impl FetchBuffer {
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchBuffer#poll")]
     pub(crate) fn poll(&self) -> Option<CompletedFetch> {
         let mut guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
-        guard.completed_fetches.pop_front()
+        let mut fetch = guard.completed_fetches.pop_front();
+        if let Some(cf) = fetch.as_mut() {
+            count_out(&mut guard.wanting_decode_slot, cf);
+        }
+        self.top_up_decodes(&mut guard);
+        fetch
     }
 
     /// Returns whether the front of the queue is initialized (peek view).
@@ -197,11 +350,13 @@ impl FetchBuffer {
     /// the entry must be left on the queue for the next collect_fetch call.
     /// This preserves the Java behavior exactly: an entry is removed iff the
     /// Java code would have polled it.
-    pub(crate) fn push_front(&self, completed_fetch: CompletedFetch) {
+    pub(crate) fn push_front(&self, mut completed_fetch: CompletedFetch) {
         let mut guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
+        count_in(&mut guard.wanting_decode_slot, &mut completed_fetch);
         guard.completed_fetches.push_front(completed_fetch);
         // A fetch handed out by `poll_checked_out` is queued again.
         guard.checked_out_next_in_line = None;
+        self.top_up_decodes(&mut guard);
     }
 
     /// Removes and returns the head of the queue, as [`Self::poll`] does, but
@@ -219,8 +374,12 @@ impl FetchBuffer {
     /// task could fetch it again (the KAFKA-15529 duplicate fetch).
     pub(crate) fn poll_checked_out(&self) -> Option<CompletedFetch> {
         let mut guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
-        let fetch = guard.completed_fetches.pop_front();
+        let mut fetch = guard.completed_fetches.pop_front();
+        if let Some(cf) = fetch.as_mut() {
+            count_out(&mut guard.wanting_decode_slot, cf);
+        }
         guard.checked_out_next_in_line = fetch.as_ref().filter(|cf| !cf.is_consumed()).map(|cf| cf.partition.clone());
+        self.top_up_decodes(&mut guard);
         fetch
     }
 
@@ -257,8 +416,12 @@ impl FetchBuffer {
     /// `FetchBufferInner::checked_out_next_in_line`).
     pub(crate) fn take_next_in_line_fetch(&self) -> Option<CompletedFetch> {
         let mut guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
-        let fetch = guard.next_in_line_fetch.take();
+        let mut fetch = guard.next_in_line_fetch.take();
+        if let Some(cf) = fetch.as_mut() {
+            count_out(&mut guard.wanting_decode_slot, cf);
+        }
         guard.checked_out_next_in_line = fetch.as_ref().filter(|cf| !cf.is_consumed()).map(|cf| cf.partition.clone());
+        self.top_up_decodes(&mut guard);
         fetch
     }
 
@@ -272,13 +435,19 @@ impl FetchBuffer {
     ///
     /// Translates `void setNextInLineFetch(CompletedFetch)`.
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchBuffer#setNextInLineFetch")]
-    pub(crate) fn set_next_in_line_fetch(&self, fetch: Option<CompletedFetch>) {
+    pub(crate) fn set_next_in_line_fetch(&self, mut fetch: Option<CompletedFetch>) {
         let mut guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
-        if let Some(prev) = guard.next_in_line_fetch.as_mut() {
+        let FetchBufferInner { next_in_line_fetch, wanting_decode_slot, .. } = &mut *guard;
+        if let Some(prev) = next_in_line_fetch.as_mut() {
+            count_out(wanting_decode_slot, prev);
             prev.drain();
+        }
+        if let Some(cf) = fetch.as_mut() {
+            count_in(wanting_decode_slot, cf);
         }
         guard.next_in_line_fetch = fetch;
         guard.checked_out_next_in_line = None;
+        self.top_up_decodes(&mut guard);
     }
 
     /// Holds `completed_fetch`, which the collector has read to the end, until
@@ -390,23 +559,26 @@ impl FetchBuffer {
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchBuffer#retainAll")]
     pub(crate) fn retain_all(&self, partitions: &HashSet<TopicPartition>) {
         let mut guard = self.inner.lock().expect("FetchBuffer mutex poisoned");
-        guard.completed_fetches.retain_mut(|cf| {
+        let FetchBufferInner { completed_fetches, next_in_line_fetch, wanting_decode_slot, .. } = &mut *guard;
+        completed_fetches.retain_mut(|cf| {
             if !partitions.contains(&cf.partition) {
                 debug!(
                     "Removing {} from buffered fetch data as it is not in the set of partitions to retain",
                     cf.partition
                 );
+                count_out(wanting_decode_slot, cf);
                 cf.drain();
                 false
             } else {
                 true
             }
         });
-        if let Some(next) = guard.next_in_line_fetch.as_mut()
+        if let Some(next) = next_in_line_fetch.as_mut()
             && !partitions.contains(&next.partition)
         {
+            count_out(wanting_decode_slot, next);
             next.drain();
-            guard.next_in_line_fetch = None;
+            *next_in_line_fetch = None;
         }
         if guard
             .checked_out_next_in_line
@@ -423,6 +595,7 @@ impl FetchBuffer {
                 false
             }
         });
+        self.top_up_decodes(&mut guard);
     }
 
     /// Returns the set of partitions for which we have data in the buffer,

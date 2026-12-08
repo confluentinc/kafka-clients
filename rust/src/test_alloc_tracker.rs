@@ -168,6 +168,53 @@ impl Drop for AllocTrackingGuard {
     }
 }
 
+/// What a piece of work allocated on one thread, to be counted on another: work the code under
+/// measurement hands to a pool thread ([`AllocCounts::measure`]) is counted on the thread that
+/// takes its result ([`AllocCounts::absorb`]), so moving work off the measured thread hides none
+/// of its allocations.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AllocCounts {
+    count: usize,
+    max: usize,
+    net: isize,
+}
+
+impl AllocCounts {
+    /// Runs `work` with tracking on for this thread and returns what it allocated, leaving this
+    /// thread's own counters and tracking flag as they were.
+    pub(crate) fn measure<R>(work: impl FnOnce() -> R) -> (R, Self) {
+        let saved = (
+            TRACK_ENABLED.with(Cell::get),
+            ALLOC_COUNT.with(Cell::get),
+            MAX_ALLOC_SIZE.with(Cell::get),
+            NET_BYTES.with(Cell::get),
+        );
+        AllocTrackingGuard::reset();
+        TRACK_ENABLED.with(|t| t.set(true));
+        let result = work();
+        TRACK_ENABLED.with(|t| t.set(false));
+        let counts = Self {
+            count: AllocTrackingGuard::count(),
+            max: AllocTrackingGuard::max_allocation(),
+            net: AllocTrackingGuard::net_bytes(),
+        };
+        TRACK_ENABLED.with(|t| t.set(saved.0));
+        ALLOC_COUNT.with(|c| c.set(saved.1));
+        MAX_ALLOC_SIZE.with(|m| m.set(saved.2));
+        NET_BYTES.with(|n| n.set(saved.3));
+        (result, counts)
+    }
+
+    /// Adds these counts to this thread's, if tracking is enabled on it.
+    pub(crate) fn absorb(self) {
+        if TRACK_ENABLED.with(Cell::get) {
+            ALLOC_COUNT.with(|c| c.set(c.get().saturating_add(self.count)));
+            MAX_ALLOC_SIZE.with(|m| m.set(m.get().max(self.max)));
+            NET_BYTES.with(|n| n.set(n.get().saturating_add(self.net)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
