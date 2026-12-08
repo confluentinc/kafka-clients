@@ -714,9 +714,110 @@ mod grpc_backends {
             crate::common::backend_pool::uses_containers()
         }
     }
+
+    /// Backend that drives the Node.js producer (`javascript/src/producer`),
+    /// consumer (`javascript/src/consumer`) and admin client
+    /// (`javascript/src/admin`) through
+    /// `javascript/grpc-server/grpc_server.js`, natively or in the
+    /// `confluent-kafka-rust/javascript-grpc-server:<MULTILANG_IMAGE_TAG>`
+    /// Docker image.
+    ///
+    /// The server registers `ProducerService`, `ConsumerService` and
+    /// `AdminService`, and the producer, consumer and admin macros each have
+    /// a `__grpc_js` arm.
+    pub struct JsGrpcFactory {
+        channel: Channel,
+        /// The same backend without the channel's per-request timeout, for the
+        /// producer's blocking RPCs.
+        untimed_channel: Channel,
+    }
+
+    impl JsGrpcFactory {
+        pub fn new(channel: Channel, untimed_channel: Channel) -> Self {
+            Self { channel, untimed_channel }
+        }
+    }
+
+    impl ProducerBackendFactory for JsGrpcFactory {
+        type Producer = MultilanguageProducer;
+
+        async fn create(&self, config: HashMap<String, String>) -> Result<Self::Producer, Error> {
+            MultilanguageProducer::new(self.channel.clone(), self.untimed_channel.clone(), config, "js").await
+        }
+
+        async fn create_with_callback_log(
+            &self,
+            config: HashMap<String, String>,
+        ) -> Result<(Self::Producer, ProducerCallbackLog), Error> {
+            producer_with_log(&self.channel, &self.untimed_channel, config, "js").await
+        }
+
+        fn name(&self) -> &'static str {
+            "js"
+        }
+
+        fn needs_container_bootstrap(&self) -> bool {
+            crate::common::backend_pool::uses_containers()
+        }
+    }
+
+    /// The admin client of the JavaScript server's `AdminService`
+    /// (`javascript/grpc-server/grpc_admin.js`, over the binding's `Admin`);
+    /// wired as [`CGrpcFactory`]'s admin impl, only the backend label differs.
+    impl AdminBackendFactory for JsGrpcFactory {
+        type Admin = MultilanguageAdmin;
+
+        async fn create(&self, config: HashMap<String, String>) -> Result<Self::Admin, Error> {
+            MultilanguageAdmin::new(self.channel.clone(), config, "js").await
+        }
+
+        async fn create_mock(&self, num_brokers: i32) -> Result<Self::Admin, Error> {
+            MultilanguageAdmin::new_mock(self.channel.clone(), num_brokers, "js").await
+        }
+
+        fn name(&self) -> &'static str {
+            "js"
+        }
+
+        fn needs_container_bootstrap(&self) -> bool {
+            crate::common::backend_pool::uses_containers()
+        }
+    }
+
+    /// The consumer of the JavaScript server's `ConsumerService`
+    /// (`javascript/grpc-server/grpc_consumer.js`, over the binding's
+    /// `KafkaConsumer` and `MockConsumer`), for the consumer scenarios'
+    /// `__grpc_js` arm and the producer test bodies that read back through a
+    /// consumer; wired as [`CGrpcFactory`]'s consumer impl, only the backend
+    /// label differs.
+    impl ConsumerBackendFactory for JsGrpcFactory {
+        async fn create(
+            &self,
+            config: HashMap<String, String>,
+        ) -> Result<Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>, Error> {
+            Ok(Box::new(
+                MultilanguageConsumer::new(self.channel.clone(), self.untimed_channel.clone(), config, "js").await?,
+            ))
+        }
+
+        async fn create_with_callback_log(
+            &self,
+            config: HashMap<String, String>,
+        ) -> Result<(Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>, ConsumerCallbackLog), Error> {
+            consumer_with_log(&self.channel, &self.untimed_channel, config, "js").await
+        }
+
+        fn name(&self) -> &'static str {
+            "js"
+        }
+
+        fn needs_container_bootstrap(&self) -> bool {
+            crate::common::backend_pool::uses_containers()
+        }
+    }
 }
 
 #[cfg(feature = "multilanguage-tests")]
 pub use grpc_backends::{
-    CGrpcFactory, DotnetAsyncGrpcFactory, DotnetGrpcFactory, PythonAsyncGrpcFactory, PythonGrpcFactory,
+    CGrpcFactory, DotnetAsyncGrpcFactory, DotnetGrpcFactory, JsGrpcFactory, PythonAsyncGrpcFactory, PythonGrpcFactory,
 };

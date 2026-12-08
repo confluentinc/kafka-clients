@@ -37,13 +37,14 @@ CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.ex
 MULTILANG_IMAGE_TAG ?= dev
 export MULTILANG_IMAGE_TAG
 
-.PHONY: build build-integration-tests build-all-features build-cdylib \
+.PHONY: build build-integration-tests build-all-features build-cdylib header \
 	devel-build devel-build-integration-tests devel-build-all-features build-tests-all-features \
 	test test-all-features test-all-features-ssl test-all-features-sasl-ssl \
 	test-integration test-integration-plaintext test-integration-ssl test-integration-sasl-ssl \
 	test-integration-grpc-python test-integration-grpc-c test-integration-grpc-dotnet \
 	test-integration-grpc-python-native test-integration-grpc-c-native test-integration-grpc-dotnet-native \
 	test-integration-grpc-dotnet-native-aot test-integration-admin-examples-dotnet \
+	test-integration-grpc-js test-integration-grpc-js-native chaos-javascript \
 	test-integration-perf test-integration-perf-macos producer-perf-test verify verify-macos \
 	format-check check-generated lint clippy-default-features test-ssl-factory-default-features doc-check package-check check-api-compat audit bump-version install-rust-analyzer clean
 
@@ -53,6 +54,29 @@ build-integration-tests:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --features ffi,integration-tests --release
 build-all-features:
 	RUSTFLAGS="$(RUSTFLAGS_NATIVE)" cargo build --all-features --release
+
+# The C bindings header alone, target/include/confluent_kafka_bindings.h, for
+# the Node.js client's rule linter, which reads it and links nothing. build.rs
+# writes it under the `ffi` feature, and build scripts run under `cargo check`
+# too, so a check build writes the same header, byte for byte, as
+# `build-all-features`, in about a third of the time (51 s against 167 s,
+# clean). It is a file target: up to date while the header is newer than what
+# cbindgen reads (src/, cbindgen.toml) and what decides how it runs (build.rs,
+# Cargo.toml, Cargo.lock), so it costs nothing after a check made it.
+# cbindgen leaves a header whose content did not change untouched, so the
+# recipe touches it. After a source edit a build that wrote no new header
+# leaves it older than the edit, and the next `header` makes a check build
+# again; the content is the same either way. A header removed while the build
+# script's own inputs did not change would not be written again, so the recipe
+# then marks cbindgen.toml changed first, and fails if no header came out.
+HEADER = target/include/confluent_kafka_bindings.h
+HEADER_INPUTS = $(shell find src -type f) cbindgen.toml build.rs Cargo.toml Cargo.lock
+header: $(HEADER)
+$(HEADER): $(HEADER_INPUTS)
+	@if [ ! -f $@ ]; then touch cbindgen.toml; fi
+	cargo check --all-features --lib
+	touch -c $@
+	@test -f $@ || { echo "cargo check wrote no $@" >&2; exit 1; }
 
 # The library the C binding, the Python wheel and the .NET package link: the C
 # API with every codec, TLS and SCRAM, the platform verifier as the default
@@ -221,7 +245,8 @@ test-all-features-sasl-ssl:
 #
 # The `multilanguage_test!` / `multilanguage_consumer_test!` macros expand each
 # case into one test per backend, named `<case>__rust`, `<case>__grpc_python`,
-# `<case>__grpc_python_async` and `<case>__grpc_c`. So a backend is selectable
+# `<case>__grpc_python_async`, `<case>__grpc_c` and (producer, consumer and admin)
+# `<case>__grpc_js`. So a backend is selectable
 # with a plain libtest name filter -- no cargo feature or env var needed.
 #
 # The shared `__grpc_` infix is what lets `test-all-features` exclude every
@@ -282,6 +307,134 @@ test-integration-grpc-dotnet-native-aot:
 	MULTILANG_BACKEND_MODE=native \
 	MULTILANG_DOTNET_GRPC_SERVER=$(CURDIR)/target/grpc-native/dotnet-aot/Confluent.Kafka.GrpcServer \
 		$(CARGO_TEST_GRPC_DOTNET) --all-features --test integration -- __grpc_dotnet
+
+# ── The JavaScript-backend arms ───────────────────────────────────────────
+#
+# The same pair for the Node.js binding: the container arm, run by javascript/'s
+# `test-integration-grpc` after it builds the javascript gRPC image, and the
+# native arm, run by the root `test-integration-javascript-native` after the root
+# `build-grpc-native-javascript` builds the addon and checks the gRPC packages
+# `npm ci` installs in javascript/node_modules, where the server loads them.
+#
+# The binding has a producer, a consumer and an admin client, so
+# `multilanguage_test!`, `multilanguage_consumer_test!` and
+# `multilanguage_admin_test!` each have a `__grpc_js` arm, and
+# javascript/grpc-server/grpc_server.js registers ProducerService,
+# ConsumerService (grpc_consumer.js) and AdminService (grpc_admin.js).
+#
+# THE SKIPS BELOW ARE FOR JAVASCRIPT ONLY. They are defined once, in
+# JS_GRPC_SKIPS, and used only by the two targets below, which only ever run
+# __grpc_js, so no other backend loses coverage. They come in blocks, one per
+# reason, each saying why its scenarios cannot pass on this backend (a core or
+# C FFI limit, or a feature the JS binding leaves out by its rules) and the
+# condition for removing it.
+#
+# Block 1, the producer's transaction tests. The JS producer has no
+# transaction surface (initTransactions /
+# beginTransaction / sendOffsetsToTransaction / commitTransaction /
+# abortTransaction), so grpc-server/grpc_server.js leaves the five transaction
+# RPCs out and they answer gRPC UNIMPLEMENTED (the bodies that read back
+# through a consumer have the ConsumerService of grpc-server/grpc_consumer.js).
+# Every `multilanguage_test!`
+# case that calls the transaction API is listed, one per line, by its module:
+# the producer transaction suite but its idempotent-producer case
+# (test_producer_id_expiration_with_no_transactions, which runs), the bounce
+# test and the transactional producer's authentication failure.
+# REMOVE them when the JS producer implements transactions.
+#
+# Every `multilanguage_consumer_test!` scenario passes on this backend, so none
+# has a block.
+#
+# With all of them gone, remove JS_GRPC_SKIPS (the definition below and its uses in
+# test-integration-grpc-js and test-integration-grpc-js-native).
+#
+# Plain `cargo test`, with the other arms' features: the test selection has no
+# section for the JavaScript arm, so the arm runs whole whatever TEST_SELECTION
+# names.
+JS_GRPC_SKIPS = --skip client_authentication_failure_test::test_transactional_producer_with_invalid_credentials \
+	--skip producer_transactions_test::test_abort_transaction_timeout \
+	--skip producer_transactions_test::test_aborted_transaction_records_are_discarded \
+	--skip producer_transactions_test::test_bump_transactional_epoch_with_tv2_disabled \
+	--skip producer_transactions_test::test_bump_transactional_epoch_with_tv2_enabled \
+	--skip producer_transactions_test::test_commit_transaction_timeout \
+	--skip producer_transactions_test::test_consecutively_run_init_transactions \
+	--skip producer_transactions_test::test_consume_transform_produce_with_offsets \
+	--skip producer_transactions_test::test_consume_transform_produce_with_offsets_tv0 \
+	--skip producer_transactions_test::test_consume_transform_produce_with_offsets_tv1 \
+	--skip producer_transactions_test::test_delayed_fetch_includes_aborted_transaction \
+	--skip producer_transactions_test::test_empty_abort_after_commit \
+	--skip producer_transactions_test::test_failure_to_fence_epoch_tv1 \
+	--skip producer_transactions_test::test_failure_to_fence_epoch_tv2 \
+	--skip producer_transactions_test::test_fatal_error_after_invalid_producer_id_mapping_with_tv1 \
+	--skip producer_transactions_test::test_fatal_error_after_invalid_producer_id_mapping_with_tv2 \
+	--skip producer_transactions_test::test_fence_after_producer_commit \
+	--skip producer_transactions_test::test_fence_before_producer_commit \
+	--skip producer_transactions_test::test_fencing_on_commit \
+	--skip producer_transactions_test::test_fencing_on_send \
+	--skip producer_transactions_test::test_fencing_on_send_offsets \
+	--skip producer_transactions_test::test_fencing_on_transaction_expiration \
+	--skip producer_transactions_test::test_idempotent_produce_survives_a_forced_epoch_bump \
+	--skip producer_transactions_test::test_init_transactions_timeout \
+	--skip producer_transactions_test::test_multiple_markers_one_leader \
+	--skip producer_transactions_test::test_offset_metadata_in_send_offsets_to_transaction \
+	--skip producer_transactions_test::test_read_committed_consumer_should_not_see_undecided_data \
+	--skip producer_transactions_test::test_send_offsets_to_transaction_timeout \
+	--skip producer_transactions_test::test_send_offsets_with_group_metadata \
+	--skip producer_transactions_test::test_transaction_after_producer_id_expires_with_tv1 \
+	--skip producer_transactions_test::test_transaction_after_producer_id_expires_with_tv2 \
+	--skip producer_transactions_test::test_transaction_after_transaction_id_expires_but_producer_id_remains \
+	--skip producer_transactions_test::test_transaction_with_and_without_send \
+	--skip producer_transactions_test::test_transaction_with_and_without_send_tv0 \
+	--skip producer_transactions_test::test_transaction_with_and_without_send_tv1 \
+	--skip producer_transactions_test::test_transaction_with_invalid_send_and_end_txn_request_sent \
+	--skip producer_transactions_test::test_transaction_with_invalid_send_and_end_txn_request_sent_tv0 \
+	--skip producer_transactions_test::test_transaction_with_invalid_send_and_end_txn_request_sent_tv1 \
+	--skip producer_transactions_test::test_transactional_producer_single_broker_max_in_flight_one \
+	--skip producer_transactions_test::test_transactional_records_are_visible_only_after_commit \
+	--skip transactions_bounce_test::test_with_group_metadata
+
+test-integration-grpc-js:
+	cargo test --all-features --test integration -- __grpc_js \
+		$(JS_GRPC_SKIPS)
+
+test-integration-grpc-js-native:
+	MULTILANG_BACKEND_MODE=native \
+		cargo test --all-features --test integration -- __grpc_js \
+		$(JS_GRPC_SKIPS)
+
+# ── Chaos runs of the JavaScript producer and consumer ───────────────────
+#
+# `cargo xtask chaos` (tests/chaos/README.md) on the harness's dedicated
+# three-broker cluster, each run ending in the conservation verdict: first
+# with the Node.js producer (`producer:javascript`, served by
+# javascript/grpc-server/grpc_server.js) and the Rust consumer, then with the
+# Rust producer and the Node.js consumer (`consumer:javascript`), each under
+# two schedules:
+#
+#   - leader movement without broker restarts: a preferred-leader change and a
+#     partition reassignment every cycle, at replication factor 2 so the
+#     reassignment moves data onto the third broker (Java's producer retries
+#     the NOT_LEADER_OR_FOLLOWER errors it meets with a metadata refresh);
+#   - an unclean broker roll (SIGKILL) under the workload's idempotent producer
+#     (acks=all, enable.idempotence=true): every acknowledged record is read
+#     back once, in order, per partition.
+#
+# The JavaScript backend runs in its container (the root
+# `chaos-javascript`, after `build-grpc-images-javascript`) or as a host
+# process (the root `chaos-javascript-native`, MULTILANG_BACKEND_MODE=native,
+# after `build-grpc-native-javascript`). A long run, so neither is part of
+# `verify` or of a pull request's CI; .semaphore/chaos-javascript.yml runs the
+# container form as a scheduled task (service.yml).
+CHAOS_JAVASCRIPT_WORKLOADS = --workload producer:javascript --workload consumer:rust --reports
+CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS = --workload producer:rust --workload consumer:javascript --reports
+
+chaos-javascript:
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --no-broker-roll --change-leader \
+		--reassign-partitions --replication-factor 2 --cycles 3
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_WORKLOADS) --unclean --cycles 3
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS) --no-broker-roll --change-leader \
+		--reassign-partitions --replication-factor 2 --cycles 3
+	cargo xtask chaos $(CHAOS_JAVASCRIPT_CONSUMER_WORKLOADS) --unclean --cycles 3
 
 # The admin examples test (tests/integration/admin_examples_test.rs) against the
 # .NET examples instead of the Rust ones: run by dotnet/'s
@@ -396,8 +549,10 @@ audit:
 # PYTHON_VERSION is required whenever VERSION's PEP 440 form is below the
 # current Python version (python/pyproject.toml). DOTNET_VERSION (semver, e.g.
 # 4.4.0-beta.1) sets the .NET package's version (dotnet/Directory.Build.props),
-# which stays as it is without it and only moves up too; to change only that
-# one, give VERSION and PYTHON_VERSION their current values. The recipe reads them
+# which stays as it is without it and only moves up too; JAVASCRIPT_VERSION
+# (semver, 4.0.0 or higher, e.g. 4.4.0-beta.2) likewise sets the Node.js
+# package's version (javascript/package.json and package-lock.json). To change
+# only one of those, give VERSION and PYTHON_VERSION their current values. The recipe reads them
 # from its environment ("$$VERSION"), never through $(VERSION), so make pastes no
 # value into the shell. make still expands $(...) in a value given on its
 # command line, so a caller passing values it did not write (the Semaphore
@@ -421,8 +576,8 @@ AGENT_MODEL ?= opus
 BUMP_VERSION_FLAGS ?=
 
 bump-version:
-	@test -n "$$VERSION" || { echo "usage: make bump-version VERSION=X.Y.Z[-alpha.N|-beta.N|-dev.N|-rc.N] [PYTHON_VERSION=PEP440] [DOTNET_VERSION=SEMVER] [AGENT=COMMAND] [AGENT_MODEL=MODEL] [BUMP_VERSION_FLAGS='--timeout SECONDS'|--no-agent]" >&2; exit 2; }
-	cargo xtask bump-version "$$VERSION" $${PYTHON_VERSION:+--python-version "$$PYTHON_VERSION"} $${DOTNET_VERSION:+--dotnet-version "$$DOTNET_VERSION"} $(if $(filter --no-agent,$(BUMP_VERSION_FLAGS)),,--agent "$(AGENT)" --model "$(AGENT_MODEL)") $(BUMP_VERSION_FLAGS)
+	@test -n "$$VERSION" || { echo "usage: make bump-version VERSION=X.Y.Z[-alpha.N|-beta.N|-dev.N|-rc.N] [PYTHON_VERSION=PEP440] [DOTNET_VERSION=SEMVER] [JAVASCRIPT_VERSION=SEMVER] [AGENT=COMMAND] [AGENT_MODEL=MODEL] [BUMP_VERSION_FLAGS='--timeout SECONDS'|--no-agent]" >&2; exit 2; }
+	cargo xtask bump-version "$$VERSION" $${PYTHON_VERSION:+--python-version "$$PYTHON_VERSION"} $${DOTNET_VERSION:+--dotnet-version "$$DOTNET_VERSION"} $${JAVASCRIPT_VERSION:+--javascript-version "$$JAVASCRIPT_VERSION"} $(if $(filter --no-agent,$(BUMP_VERSION_FLAGS)),,--agent "$(AGENT)" --model "$(AGENT_MODEL)") $(BUMP_VERSION_FLAGS)
 
 # Opt-in editor/AI-assistant tooling setup: installs the rust-analyzer
 # component for the toolchain pinned in rust-toolchain.toml, and, if the
