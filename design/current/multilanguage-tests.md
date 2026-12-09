@@ -245,7 +245,9 @@ few tests: 9102 (SASL/PLAIN without TLS) and 9103 (the controllers, for
 One run uses one protocol, chosen by `INTEGRATION_TEST_PROTOCOL` (`plaintext`,
 `ssl` or `sasl_ssl`), and one broker version, chosen by
 `INTEGRATION_TEST_BROKER_TAG` (default `DEFAULT_KAFKA_TAG` in
-`rust/tests/common/kafka_cluster.rs`). The context fills in the matching addresses
+`rust/tests/common/kafka_cluster.rs`), the Apache Kafka version of the broker
+image `confluent-kafka-rust/kafka-mockinjector:<version>-<MULTILANG_IMAGE_TAG>`
+(`tools/mockinjector`). The context fills in the matching addresses
 and security settings, so a scenario runs under each protocol unchanged.
 
 ## Running the tests

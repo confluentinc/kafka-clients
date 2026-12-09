@@ -91,22 +91,103 @@ use testcontainers::core::{ContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, CopyToContainer, Image, ImageExt};
 
-/// Default `apache/kafka` image tag for the integration tests.
-const DEFAULT_KAFKA_TAG: &str = "4.2.0";
+/// Default Apache Kafka version of the integration-test brokers.
+const DEFAULT_KAFKA_TAG: &str = "4.4.0";
 
-/// `apache/kafka` image tag for the integration tests: the
+/// Apache Kafka version of the integration-test brokers: the
 /// `INTEGRATION_TEST_BROKER_TAG` environment variable (trimmed) when set and
 /// non-empty, [`DEFAULT_KAFKA_TAG`] otherwise. Read once per test-binary
 /// process, like `INTEGRATION_TEST_PROTOCOL`, so every cluster in a run uses the
 /// same broker version — e.g. `INTEGRATION_TEST_BROKER_TAG=4.4.0-rc4` runs the
-/// suite against a newer broker without a code change.
+/// suite against another broker without a code change. It is the version of
+/// the `apache/kafka` image that [`BROKER_IMAGE_NAME`] is built from, not the
+/// tag of the image the harness runs ([`BROKER_IMAGE_TAG`]).
 static KAFKA_TAG: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| match std::env::var("INTEGRATION_TEST_BROKER_TAG") {
         Ok(tag) if !tag.trim().is_empty() => tag.trim().to_string(),
         _ => DEFAULT_KAFKA_TAG.to_string(),
     });
 
-/// The `(major, minor)` release of the broker image this run uses
+/// The broker image every integration-test node runs: `apache/kafka` with the
+/// MockInjector javaagent (`tools/mockinjector`), built locally by
+/// `make -C tools/mockinjector image`.
+const BROKER_IMAGE_NAME: &str = "confluent-kafka-rust/kafka-mockinjector";
+
+/// The tag of the locally built test images, `MULTILANG_IMAGE_TAG`, `dev` when
+/// unset or empty: the broker image ([`BROKER_IMAGE_TAG`]) and the gRPC
+/// backend images of the multilanguage harness (`backend_pool`). Set it per
+/// worktree so concurrent sessions on one host do not overwrite each other's
+/// images.
+pub fn multilang_image_tag() -> String {
+    std::env::var("MULTILANG_IMAGE_TAG")
+        .ok()
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| "dev".to_string())
+}
+
+/// The tag of [`BROKER_IMAGE_NAME`] this run uses,
+/// `<KAFKA_TAG>-<MULTILANG_IMAGE_TAG>` (e.g. `4.4.0-dev`), as
+/// `tools/mockinjector/Makefile` tags it.
+static BROKER_IMAGE_TAG: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{}-{}", *KAFKA_TAG, multilang_image_tag()));
+
+/// The broker image reference, `<BROKER_IMAGE_NAME>:<BROKER_IMAGE_TAG>`.
+fn broker_image() -> String {
+    format!("{BROKER_IMAGE_NAME}:{}", *BROKER_IMAGE_TAG)
+}
+
+/// The command that builds [`broker_image`].
+fn broker_image_build_command() -> String {
+    format!(
+        "INTEGRATION_TEST_BROKER_TAG={} MULTILANG_IMAGE_TAG={} make -C tools/mockinjector image",
+        *KAFKA_TAG,
+        multilang_image_tag()
+    )
+}
+
+/// Whether `image` exists locally: `Err` carries `docker image inspect`'s
+/// failure.
+fn inspect_image(image: &str) -> Result<(), String> {
+    match std::process::Command::new("docker")
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+        Err(err) => Err(format!("could not run `docker image inspect`: {err}")),
+    }
+}
+
+/// Whether [`broker_image`] exists locally, checked once per process.
+static BROKER_IMAGE_PRESENT: std::sync::LazyLock<Result<(), String>> =
+    std::sync::LazyLock::new(|| inspect_image(&broker_image()));
+
+/// The panic message of [`ensure_broker_image`] for a missing `image`.
+fn missing_broker_image_message(image: &str, err: &str, build_command: &str) -> String {
+    format!(
+        "The integration-test broker image {image} is not available locally ({err}).\n\
+         Build it from the repository root with `{build_command}`."
+    )
+}
+
+/// Panics unless the broker image exists locally. The image is built from
+/// this repository and never published, so without the check testcontainers
+/// would try to pull it from Docker Hub and fail with an unrelated-looking
+/// error.
+///
+/// # Panics
+///
+/// Panics, naming the build command, when `docker image inspect` fails.
+fn ensure_broker_image() {
+    if let Err(err) = &*BROKER_IMAGE_PRESENT {
+        panic!(
+            "{}",
+            missing_broker_image_message(&broker_image(), err, &broker_image_build_command())
+        );
+    }
+}
+
+/// The `(major, minor)` Apache Kafka release of the brokers this run uses
 /// ([`KAFKA_TAG`]): `4.4.0-rc4` is `(4, 4)`. A component that does not parse
 /// counts as 0. Lets a test skip itself at runtime on a broker that predates a
 /// config it needs.
@@ -743,8 +824,10 @@ fn is_retryable_start_error(err: &str) -> bool {
 /// (`TLSONLY`, `SASLTLS`) that don't contain `SSL://`, and mapping
 /// them to the real protocols via `listener.security.protocol.map`.
 ///
-/// Uses the JVM-based `apache/kafka` image (not native) because SASL
-/// requires the full JVM runtime.
+/// Runs [`BROKER_IMAGE_NAME`], the JVM-based `apache/kafka` image (not the
+/// native one, because SASL requires the full JVM runtime) with the
+/// MockInjector agent, which the image wires through `JAVA_TOOL_OPTIONS`, so
+/// the `KAFKA_OPTS` set here for JAAS does not displace it.
 #[derive(Debug, Clone)]
 struct KafkaAllProtocols {
     env_vars: HashMap<String, String>,
@@ -954,12 +1037,13 @@ impl KafkaAllProtocols {
 
 impl Image for KafkaAllProtocols {
     fn name(&self) -> &str {
-        // JVM image, not native — SASL requires full JVM runtime
-        "apache/kafka"
+        // Built on the JVM `apache/kafka` image, not the native one: SASL
+        // requires the full JVM runtime.
+        BROKER_IMAGE_NAME
     }
 
     fn tag(&self) -> &str {
-        &KAFKA_TAG
+        &BROKER_IMAGE_TAG
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
@@ -1069,9 +1153,11 @@ impl KafkaCluster {
     ///
     /// # Panics
     ///
-    /// Panics if the cluster cannot be started within [`MAX_START_ATTEMPTS`]
-    /// attempts, or if ports cannot be retrieved.
+    /// Panics if the broker image is missing ([`ensure_broker_image`]), if the
+    /// cluster cannot be started within [`MAX_START_ATTEMPTS`] attempts, or if
+    /// ports cannot be retrieved.
     pub async fn start_with_config(config: &ClusterConfig) -> Self {
+        ensure_broker_image();
         let mut last_error = String::new();
         for attempt in 1..=MAX_START_ATTEMPTS {
             match Self::try_start_with_config(config).await {
@@ -1855,9 +1941,9 @@ fn random_suffix(len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        KAFKA_TAG, MAX_START_ATTEMPTS, attempt_network_name, docker_cli, is_port_allocation_error,
-        is_retryable_start_error, is_transient_docker_api_error, random_suffix, reap_failed_attempt,
-        start_retry_backoff,
+        BROKER_IMAGE_NAME, MAX_START_ATTEMPTS, attempt_network_name, broker_image, docker_cli,
+        ensure_broker_image, inspect_image, is_port_allocation_error, missing_broker_image_message, is_retryable_start_error, is_transient_docker_api_error, random_suffix,
+        reap_failed_attempt, start_retry_backoff,
     };
 
     #[test]
@@ -1982,6 +2068,23 @@ mod tests {
         }
     }
 
+    /// A broker image that was never built is reported, with the command that
+    /// builds it, before testcontainers would try to pull it.
+    #[test]
+    fn missing_broker_image_names_the_build_command() {
+        let image = format!("{BROKER_IMAGE_NAME}:0.0.0-nonexistent-{}", random_suffix(8));
+        let err = inspect_image(&image).expect_err("an image that was never built");
+        assert!(!err.is_empty(), "docker's error is carried");
+        let message = missing_broker_image_message(&image, &err, "make -C tools/mockinjector image");
+        assert_eq!(
+            message,
+            format!(
+                "The integration-test broker image {image} is not available locally ({err}).\n\
+                 Build it from the repository root with `make -C tools/mockinjector image`."
+            )
+        );
+    }
+
     /// A failed attempt can leave a container that was created but never
     /// started, still attached to the attempt's network (PLAN Phase 20).
     /// Stage exactly that with the broker image (`docker create` does not
@@ -1990,19 +2093,11 @@ mod tests {
     async fn reap_removes_created_containers_and_network() {
         let suffix = random_suffix(8);
         let network = attempt_network_name(&suffix);
-        let image = format!("apache/kafka:{}", *KAFKA_TAG);
-        // Pull up front, without `DOCKER_CLI_TIMEOUT`: a cold pull can take
-        // longer than 30 s. The creates below then use `--pull never`, so
-        // none of the bounded calls can turn into a pull.
-        if docker_cli(&["image", "inspect", &image]).await.is_err() {
-            let pull_image = image.clone();
-            let pulled = tokio::task::spawn_blocking(move || {
-                std::process::Command::new("docker").args(["pull", &pull_image]).status()
-            })
-            .await
-            .expect("pull task");
-            assert!(pulled.is_ok_and(|status| status.success()), "could not pull {image}");
-        }
+        // The broker image is built locally and never pulled: require it, as
+        // a cluster start does. The creates below use `--pull never`, so none
+        // of the bounded calls can turn into a pull.
+        ensure_broker_image();
+        let image = broker_image();
 
         // Created before anything is staged, so every exit path cleans up.
         let _cleanup = StagedAttemptCleanup { suffix: suffix.clone() };

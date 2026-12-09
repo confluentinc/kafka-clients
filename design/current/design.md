@@ -977,8 +977,10 @@ Cargo features: `integration-tests`, `multilanguage-tests`, `ffi`.
 ### Integration Tests (27 files, 109 `#[tokio::test]`s, feature-gated)
 
 - They require `--features integration-tests` and Docker.
-- They use `testcontainers` with Kafka 4.2.0 (`tests/common/kafka_cluster.rs:36`),
-  one minor version behind the 4.3.1 source the client is translated from.
+- They use `testcontainers` with Kafka 4.4.0 (`DEFAULT_KAFKA_TAG` in
+  `tests/common/kafka_cluster.rs`), on the broker image
+  `confluent-kafka-rust/kafka-mockinjector:<version>-<MULTILANG_IMAGE_TAG>`
+  (`apache/kafka` with the `tools/mockinjector` agent, built locally).
 - The consumer suites mirror Java's `PlaintextConsumerTest` family (assign,
   callback, commit, fetch, poll, subscription), plus
   `sasl_ssl_consumer_test`.

@@ -1660,7 +1660,7 @@ fn is_cluster_network_name(name: &str) -> bool {
 }
 
 /// Host, Docker and source-tree facts recorded with the results.
-/// The `apache/kafka` tag the chaos runs use, resolved as `KAFKA_TAG` in
+/// The Apache Kafka version the chaos runs use, resolved as `KAFKA_TAG` in
 /// `tests/common/kafka_cluster.rs` resolves it: `INTEGRATION_TEST_BROKER_TAG`
 /// (trimmed) when set and non-empty — the child test processes inherit this
 /// environment — else the `DEFAULT_KAFKA_TAG` constant read from
@@ -1710,7 +1710,13 @@ fn describe_environment(options: &Options) -> String {
             .ok()
             .as_deref(),
     );
-    let kafka_image = format!("apache/kafka:{kafka_tag}");
+    // The harness's broker image, tagged `<Kafka version>-<MULTILANG_IMAGE_TAG>`
+    // (`broker_image` in `tests/common/kafka_cluster.rs`).
+    let image_tag = std::env::var("MULTILANG_IMAGE_TAG")
+        .ok()
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| "dev".to_string());
+    let kafka_image = format!("confluent-kafka-rust/kafka-mockinjector:{kafka_tag}-{image_tag}");
     format!(
         "started: {}\nbranch: {branch}\ncommit: {commit}{}\nmatrix: {}\nprotocols: {}\nmessage sizes: {}\nproducer rate: {} records/s per topic\nrun timeout: {} min\ndocker: {docker}\nbroker image: {kafka_image}\nhost: {}\n",
         now_utc(),

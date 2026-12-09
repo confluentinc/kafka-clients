@@ -979,8 +979,9 @@ fn producer_perf_test() -> anyhow::Result<()> {
 /// half an hour of writers and a transactional copier, all at once, read by a
 /// restarting consumer group and checked by a final read-back of every record.
 /// Against the cluster in
-/// `BOOTSTRAP_SERVERS`, or a local three-broker one when it is unset, whose
-/// image tag defaults to Apache Kafka 4.4.0 (`INTEGRATION_TEST_BROKER_TAG`).
+/// `BOOTSTRAP_SERVERS`, or a local three-broker one when it is unset, on the
+/// integration tests' broker image (Apache Kafka 4.4.0 unless
+/// `INTEGRATION_TEST_BROKER_TAG` says otherwise).
 /// Configure it through environment variables, listed in
 /// `tests/integrity/README.md`; extra arguments go to the test binary.
 fn integrity_test() -> anyhow::Result<()> {
@@ -1006,12 +1007,7 @@ fn integrity_test() -> anyhow::Result<()> {
     .to_vec();
     args.extend(env::args().skip(2));
 
-    let mut command = Command::new("cargo");
-    command.args(&args);
-    if env::var_os("INTEGRATION_TEST_BROKER_TAG").is_none() {
-        command.env("INTEGRATION_TEST_BROKER_TAG", "4.4.0");
-    }
-    let status = command.status()?;
+    let status = Command::new("cargo").args(&args).status()?;
     if !status.success() {
         anyhow::bail!("Command failed: cargo {}", args.join(" "));
     }

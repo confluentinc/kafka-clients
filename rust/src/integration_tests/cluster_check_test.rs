@@ -50,6 +50,7 @@ use crate::common::utils::{SystemTime, Time};
 use crate::{ApiVersions, DefaultHostResolver, KafkaClient, Metadata, MetadataRecoveryStrategy, NetworkClient};
 
 use crate::integration_tests::common::cluster_config::ClusterConfig;
+use crate::integration_tests::common::kafka_cluster::broker_release;
 use crate::integration_tests::common::selector_utils::{connect_until_ready, protocol_selector};
 use crate::integration_tests::common::test_context::TestContext;
 
@@ -139,16 +140,11 @@ async fn broker_info(ctx: &TestContext) -> BrokerInfo {
     // Guard the version-dependent branches below against a harness that ran
     // another broker than the one asked for: 4.4 is the first release with
     // ApiVersions v5.
-    let tag = std::env::var("INTEGRATION_TEST_BROKER_TAG")
-        .ok()
-        .filter(|tag| !tag.trim().is_empty())
-        .unwrap_or_else(|| "4.2.0".to_string());
-    let mut parts = tag.trim().split(['.', '-']).map(|p| p.parse::<u32>().unwrap_or(0));
-    let release = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    let release = broker_release();
     assert_eq!(
         release >= (4, 4),
         checks_cluster,
-        "broker tag {tag}: ApiVersions v5 support should follow the release"
+        "broker release {release:?}: ApiVersions v5 support should follow the release"
     );
     BrokerInfo { metadata, checks_cluster }
 }

@@ -161,9 +161,11 @@ top of `DURATION_S`, and the read-back reads every record again: after a
 
 Leave `BOOTSTRAP_SERVERS` unset. The test starts three combined
 broker/controller containers, with every topic replicated three ways and
-`min.insync.replicas=2`. Docker must be running. The image is `apache/kafka`,
-at tag `INTEGRATION_TEST_BROKER_TAG`, which `cargo xtask integrity-test` sets
-to 4.4.0 when it is unset (the integration tests' default is older).
+`min.insync.replicas=2`. Docker must be running. The image is the integration
+tests' broker image, `confluent-kafka-rust/kafka-mockinjector:<version>-<MULTILANG_IMAGE_TAG>`
+(Apache Kafka `INTEGRATION_TEST_BROKER_TAG`, 4.4.0 when it is unset, with the
+MockInjector agent); build it from the repository root with
+`make -C tools/mockinjector image`.
 
 ```sh
 cargo xtask integrity-test
@@ -217,7 +219,7 @@ permissions:
 | `TOPIC_PREFIX` | `integrity` | The prefix of the topic, group and transactional id names |
 | `KEEP_TOPICS` | `false` | Keep the topics of an external run |
 | `REPORT_DIR` | `target/integrity-runs` | Where the report is written, relative to `rust/` |
-| `INTEGRATION_TEST_BROKER_TAG` | `4.4.0` (via xtask) | The `apache/kafka` image tag of the local cluster |
+| `INTEGRATION_TEST_BROKER_TAG` | `4.4.0` | The Apache Kafka version of the local cluster's broker image |
 | `RUST_LOG` | unset | The client's log filter, for example `confluent_kafka=info` |
 
 ### The report

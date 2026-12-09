@@ -438,7 +438,7 @@ rust/tests/                  # 59 .rs files across 4 cargo test targets
 │   ├── cluster_config.rs       # ClusterConfig, SecurityMode,
 │   │                           # authorizer_single_broker() fixture
 │   ├── cluster_pool.rs         # process-global pool of shared containers
-│   ├── kafka_cluster.rs        # Docker wrapper (KAFKA_TAG 4.2.0)
+│   ├── kafka_cluster.rs        # Docker wrapper (KAFKA_TAG 4.4.0, kafka-mockinjector image)
 │   ├── backend_factory.rs, backend_pool.rs, admin_backend.rs
 │   ├── multilanguage_{producer,consumer,admin}.rs,
 │   │   multilanguage_{test,consumer_test,admin_test}_macro.rs

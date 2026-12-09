@@ -29,8 +29,8 @@ This project's stack is different in two load-bearing ways, so this is a
 **re-implementation of the chaos concepts on our stack**, not a port of the
 Python/bash:
 
-- Brokers run as **one Docker container per broker** (`apache/kafka:4.2.0`,
-  JVM), stood up by `tests/common/kafka_cluster.rs`.
+- Brokers run as **one Docker container per broker** (`confluent-kafka-rust/kafka-mockinjector:4.4.0-dev`,
+  JVM `apache/kafka` with the MockInjector agent), stood up by `tests/common/kafka_cluster.rs`.
 - CLAUDE.md §6 requires **xtask Rust programs, not shell/Python scripts**, and
   workloads are driven **in-process through the Rust client** (we have a
   producer perf driver and a `consumer-perf` crate), not an external binary.
