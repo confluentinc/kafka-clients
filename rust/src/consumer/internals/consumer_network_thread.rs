@@ -626,8 +626,10 @@ impl<K: KafkaClient + Send + 'static> ConsumerNetworkThread<K> {
         //   * `ApplicationEventHandler::add` pokes it after enqueuing
         //     (Java: `add()` -> `wakeupNetworkThread()` ->
         //     `networkClientDelegate.wakeup()` -> `Selector.wakeup()`);
-        //   * the §31 rebalance-ack path and `FetchRequestManager`'s completion
-        //     signal poke the same handle;
+        //   * the §31 rebalance-ack path, the request managers' response
+        //     forwarders, and the `AsyncPoll` continuation that waits for an
+        //     offsets request poke the same handle (the fetch manager's
+        //     responses need no poke: Phase 4.5 handles them);
         //   * `wakeup()` pokes it alongside cancelling the user-facing token,
         //     and `signal_close()` pokes it after clearing the running flag.
         //
@@ -645,6 +647,17 @@ impl<K: KafkaClient + Send + 'static> ConsumerNetworkThread<K> {
         // three primitives is what produced several silent-latency bugs.
         delegate_guard.poll_default(poll_wait_time_ms, current_time_ms).await;
 
+        // ──── Phase 4.5: handle the fetch responses that just arrived ────
+        //
+        // Java's network poll runs each fetch response's `whenComplete`
+        // handler (`handleFetchSuccess` → `fetchBuffer.add`) before it
+        // returns. The Rust network poll completes the request's receiver
+        // instead, and the fetch manager handles the ready ones here, in
+        // the same pass, so the records reach the buffer (and wake the
+        // application task) before this iteration ends, and Phase 5 reads
+        // the post-response `maximumTimeToWait`. Done under Phase 5's
+        // `request_managers` lock, at its top.
+        //
         // ──── Phase 5: refresh cached maximumTimeToWait ────
         //
         // Java takes the minimum over `requestManagers.entries()`, which
@@ -664,6 +677,10 @@ impl<K: KafkaClient + Send + 'static> ConsumerNetworkThread<K> {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            // Phase 4.5 (see above).
+            if let Some(fetch) = rm_guard.fetch.as_mut() {
+                fetch.handle_completed_fetch_responses();
+            }
             if let Some(coordinator) = rm_guard.coordinator_handle() {
                 max_time_to_wait_ms = max_time_to_wait_ms
                     .min(RequestManager::maximum_time_to_wait(coordinator.as_ref(), current_time_ms));
@@ -1097,6 +1114,19 @@ impl<K: KafkaClient + Send + 'static> ConsumerNetworkThread<K> {
                 {
                     let mut delegate_guard = self.network_client_delegate.lock().await;
                     delegate_guard.poll_on_close(remaining, now).await;
+                }
+                // Java's close-time network poll runs the fetch responses'
+                // handlers (the close-fetch-session ones included) as it
+                // receives them; the fetch manager runs them here, as
+                // `run_once` does after its network poll (Phase 4.5).
+                {
+                    let mut rm_guard = match self.request_managers.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(fetch) = rm_guard.fetch.as_mut() {
+                        fetch.handle_completed_fetch_responses();
+                    }
                 }
                 // `while (timer.notExpired() && hasAnyPendingRequests())` —
                 // short-circuits, so pending is not read once expired.
@@ -4186,6 +4216,81 @@ mod tests {
             request.data().topics().is_empty(),
             "the close request carries no partition data"
         );
+    }
+
+    /// A fetch response is handled by the `run_once` whose network poll
+    /// receives it, as Java's network poll runs the response handler
+    /// (`handleFetchSuccess` → `fetchBuffer.add`) before it returns. One
+    /// `run_once` builds the fetch, sends it, receives the answer and
+    /// handles it: when it returns, the node is no longer in flight, the
+    /// session is established and the response is in the fetch buffer, with
+    /// no task, wake or second pass in between.
+    #[tokio::test]
+    async fn run_once_handles_a_fetch_response_in_the_pass_that_receives_it() {
+        use crate::common::requests::{ConcreteResponse, FetchResponse};
+        use crate::fetch_response_data::{FetchableTopicResponse, PartitionData as RespPartitionData};
+
+        let config = make_config();
+        let subs = Arc::new(Mutex::new(SubscriptionState::new(AutoOffsetResetStrategy::LATEST)));
+        let metadata = make_metadata(&config, subs.clone());
+        let time: Arc<MockTime> = Arc::new(mock_time(1_000));
+        let (tp, leader, topic_id, fetch) =
+            fetchable_partition_on_node_0(&config, &subs, &metadata, time.milliseconds(), 1);
+        let request_managers = Arc::new(Mutex::new(RequestManagers::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(fetch),
+        )));
+        let mut client = MockClient::with_static_nodes(Vec::<Node>::new(), time.clone() as Arc<dyn Time>);
+        let session_id = 123;
+        let mut partition = RespPartitionData::new();
+        partition.set_partition_index(tp.partition());
+        partition.set_error_code(crate::common::protocol::Errors::None.code());
+        partition.set_high_watermark(100);
+        partition.set_last_stable_offset(100);
+        partition.set_log_start_offset(0);
+        partition.set_preferred_read_replica(FetchResponse::INVALID_PREFERRED_REPLICA_ID);
+        let mut topic = FetchableTopicResponse::new();
+        topic.set_topic(tp.topic().to_string());
+        topic.set_topic_id(topic_id);
+        topic.set_partitions(vec![partition]);
+        let mut data = crate::FetchResponseData::new();
+        data.set_error_code(crate::common::protocol::Errors::None.code());
+        data.set_throttle_time_ms(0);
+        data.set_session_id(session_id);
+        data.set_responses(vec![topic]);
+        client.prepare_response(ConcreteResponse::Fetch(FetchResponse::new(data)));
+        let (mut thread, delegate, _cached) =
+            mock_client_thread(&config, &subs, &metadata, &time, &request_managers, client);
+        let mut ack = request_managers
+            .lock()
+            .unwrap()
+            .fetch
+            .as_mut()
+            .expect("fetch manager")
+            .create_fetch_requests();
+
+        thread.run_once().await;
+
+        assert!(matches!(ack.try_recv(), Ok(Ok(()))));
+        assert!(!delegate.lock().await.has_any_pending_requests(), "the fetch was sent and answered");
+        let rm_guard = request_managers.lock().unwrap();
+        let abstract_fetch = rm_guard.fetch.as_ref().expect("fetch manager").abstract_fetch();
+        assert!(
+            !abstract_fetch.nodes_with_pending_fetch_requests.contains(&leader.id()),
+            "the response was handled in the pass that received it"
+        );
+        assert!(
+            abstract_fetch
+                .session_handler(leader.id())
+                .is_some_and(|handler| handler.session_id() == session_id),
+            "the response established session {session_id}"
+        );
+        assert!(abstract_fetch.has_completed_fetches(), "the response is in the fetch buffer");
     }
 
     /// Close-time request order, with the group coordinator also leading the

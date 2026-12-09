@@ -1581,12 +1581,13 @@ impl OffsetsRequestManager {
                 let _ = tx.send(Err(ConsumerUtils::maybe_wrap_as_kafka_error(err)));
             },
         }
-        // The `AsyncPoll` event calls this from a spawned task, possibly after
-        // the bg loop polled this manager for the current iteration. Java's
-        // network thread processes the `AsyncPollEvent` and then polls the
-        // request managers in the same `runOnce`, so the validation /
-        // reset requests go out at once; wake the bg loop to match. Nothing is
-        // woken when nothing was queued.
+        // Java's network thread processes the `AsyncPollEvent` and then polls
+        // the request managers in the same `runOnce`, so the validation /
+        // reset requests go out at once. Both callers here, the `AsyncPoll`
+        // and `CheckAndUpdatePositions` events, also run on the bg loop during
+        // its event drain, before it polls this manager, so they get the same
+        // pass; the wake covers a call made off the loop. Nothing is woken
+        // when nothing was queued.
         if self.shared.queued_poll_work() > queued_before {
             self.shared.wake_background_task();
         }

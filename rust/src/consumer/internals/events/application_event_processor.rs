@@ -72,6 +72,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::oneshot::error::TryRecvError;
+
 use super::ApplicationEvent;
 use super::CompletableEventReaper;
 use super::EventProcessor;
@@ -1003,33 +1005,26 @@ impl ApplicationEventProcessor {
     }
 
     /// Java: `process(CreateFetchRequestsEvent)`.
+    ///
+    /// Java's `future.whenComplete(complete(event.future()))` completes the
+    /// event when the fetch manager serves the request, later in the same
+    /// `runOnce`. The fetch manager calls the completion itself
+    /// (`create_fetch_requests_then`), so no task waits for its answer.
     fn process_create_fetch_requests(&mut self, handle: super::CompletableEventHandle<()>) {
-        let fetch_rx = {
-            let mut rm_guard = self.lock_request_managers();
-            let Some(fetch_mgr) = rm_guard.fetch.as_mut() else {
-                drop(rm_guard);
-                handle.complete_with_error(Error::local_illegal_state(
-                    "FetchRequestManager not available when processing a CreateFetchRequests event",
-                ));
-                return;
-            };
-            fetch_mgr.create_fetch_requests()
+        let mut rm_guard = self.lock_request_managers();
+        let Some(fetch_mgr) = rm_guard.fetch.as_mut() else {
+            drop(rm_guard);
+            handle.complete_with_error(Error::local_illegal_state(
+                "FetchRequestManager not available when processing a CreateFetchRequests event",
+            ));
+            return;
         };
-        tokio::spawn(async move {
-            match fetch_rx.await {
-                Ok(Ok(())) => {
-                    handle.complete(());
-                },
-                Ok(Err(err)) => {
-                    handle.complete_with_error(err);
-                },
-                Err(_recv_err) => {
-                    handle.complete_with_error(Error::local_illegal_state(
-                        "FetchRequestManager create_fetch_requests sender dropped",
-                    ));
-                },
-            }
-        });
+        fetch_mgr.create_fetch_requests_then(Box::new(move |result| {
+            match result {
+                Ok(()) => handle.complete(()),
+                Err(err) => handle.complete_with_error(err),
+            };
+        }));
     }
 
     /// Java: `process(UnsubscribeEvent)`.
@@ -1206,16 +1201,21 @@ impl ApplicationEventProcessor {
     /// Pumps the membership/fetch state machine. Mirrors Java's
     /// processing phase-for-phase:
     ///
-    /// 1. `maybeReconcile(true)` on the membership manager, run inline on
-    ///    the bg task before this method returns (Java runs it on the
-    ///    network thread during `processApplicationEvents`), then
-    ///    `markReconciliationCheckComplete`. Steps 2-4 run on a spawned
-    ///    task because step 3 awaits the `updateFetchPositions` result.
+    /// 1. `maybeReconcile(true)` on the membership manager, then
+    ///    `markReconciliationCheckComplete`.
     /// 2. If commit manager present, `updateTimerAndMaybeCommit(pollTimeMs)`.
     /// 3. If heartbeat present: `maybeUpdatePatternSubscription`,
     ///    `onConsumerPoll`, `resetPollTimer(pollTimeMs)`.
     /// 4. `updateFetchPositions(deadlineMs)` → continues to
-    ///    `createFetchRequests()` on success; mark state complete.
+    ///    `createFetchRequests()` on success; the fetch manager completes
+    ///    the state when it serves that request.
+    ///
+    /// Every step runs inline on the bg task during the event drain, as
+    /// Java runs them on the network thread during
+    /// `processApplicationEvents`, so the fetch manager serves the request
+    /// in the same `run_once`. Only when `updateFetchPositions` has not
+    /// answered yet, because positions still need an offsets request, does
+    /// step 4 wait for it on a spawned task.
     /// 5. Errors from steps 3-4 mapped via
     ///    `maybe_complete_async_poll_event_with_error` semantics (timeout
     ///    errors are ignored; other errors fail the state). A reconcile error
@@ -1226,19 +1226,19 @@ impl ApplicationEventProcessor {
     /// `event.markValidatePositionsComplete()` — Java sets it
     /// synchronously, between the call and the `whenComplete`).
     fn process_async_poll(&mut self, deadline_ms: i64, poll_time_ms: i64, state: Arc<super::AsyncPollState>) {
-        // Snapshot Arc clones for the spawned task — every shared
-        // dependency the continuation needs.
+        // An `Arc` clone, for the continuation that waits on an offsets
+        // request when positions are still missing.
         let request_managers = Arc::clone(&self.request_managers);
         // Pattern-subscription refresh.
         //
         // Java places `maybeUpdatePatternSubscription` INSIDE step 2 of
         // `process(AsyncPollEvent)` (after `maybeReconcile`, inside the
-        // `commitRequestManager.isPresent()` block). We invoke it here —
-        // synchronously, before spawning — because:
+        // `commitRequestManager.isPresent()` block). We invoke it here,
+        // before step 1, because:
         //   1. `maybe_update_pattern_subscription` reads/writes
-        //      `self.metadata_version_snapshot`, which is an inherent
-        //      field of `ApplicationEventProcessor` (not Send-shared with
-        //      the spawned task).
+        //      `self.metadata_version_snapshot`, an inherent field of
+        //      `ApplicationEventProcessor`, which steps 2-4 could not
+        //      reach when they ran on a spawned task; this order is kept.
         //   2. Java's reconcile→pattern-update ordering is a
         //      side-channel ordering (the pattern update notifies
         //      `onSubscriptionUpdated`, which the *next* reconcile
@@ -1260,9 +1260,9 @@ impl ApplicationEventProcessor {
 
         // --- Step 1: maybeReconcile(true). ---
         //
-        // Runs HERE, on the bg task during the Phase 1 event drain, not in
-        // the spawned task below — Java's `process(AsyncPollEvent)` runs
-        // `maybeReconcile(true)` on the network thread, and `reconcile` must
+        // Runs HERE, on the bg task during the Phase 1 event drain — Java's
+        // `process(AsyncPollEvent)` runs `maybeReconcile(true)` on the
+        // network thread, and `reconcile` must
         // only be called from the bg task (its in-progress check and mark
         // are separate lock scopes; a second concurrent driver could start
         // the same reconciliation twice — audit finding C2-05). The
@@ -1344,137 +1344,105 @@ impl ApplicationEventProcessor {
         // the `maybeReconcile(true)` call.
         state.mark_reconciliation_check_complete();
 
-        tokio::spawn(async move {
-            // --- Step 2: commit manager auto-commit + heartbeat onPoll. ---
-            // Java guards step-2 work on `commitRequestManager.isPresent()`.
-            {
-                let mut rm_guard = match request_managers.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if rm_guard.commit.is_some() {
-                    if let Some(commit) = rm_guard.commit.as_ref() {
-                        commit.update_timer_and_maybe_commit(poll_time_ms);
+        // --- Step 2: commit manager auto-commit + heartbeat onPoll. ---
+        // Java guards step-2 work on `commitRequestManager.isPresent()`.
+        {
+            let mut rm_guard = match request_managers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if rm_guard.commit.is_some() {
+                if let Some(commit) = rm_guard.commit.as_ref() {
+                    commit.update_timer_and_maybe_commit(poll_time_ms);
+                }
+                if let Some(hrm) = rm_guard.consumer_heartbeat.as_mut() {
+                    // Java: `membershipManager.onConsumerPoll();`.
+                    // Rust's `abstract_mm.on_consumer_poll(epoch)`
+                    // takes the join-group epoch — we forward the
+                    // membership manager's `join_group_epoch()`
+                    // (mirroring Java's `joinGroupEpoch()` override).
+                    let mm = hrm.membership_manager();
+                    let join_epoch = mm.join_group_epoch();
+                    if let Err(e) = mm.abstract_mm.on_consumer_poll(join_epoch) {
+                        log::warn!("on_consumer_poll failed: {}", e);
                     }
-                    if let Some(hrm) = rm_guard.consumer_heartbeat.as_mut() {
-                        // Java: `membershipManager.onConsumerPoll();`.
-                        // Rust's `abstract_mm.on_consumer_poll(epoch)`
-                        // takes the join-group epoch — we forward the
-                        // membership manager's `join_group_epoch()`
-                        // (mirroring Java's `joinGroupEpoch()` override).
-                        let mm = hrm.membership_manager();
-                        let join_epoch = mm.join_group_epoch();
-                        if let Err(e) = mm.abstract_mm.on_consumer_poll(join_epoch) {
-                            log::warn!("on_consumer_poll failed: {}", e);
-                        }
-                        // Java's `resetPollTimer(pollMs)` checks
-                        // `pollTimer.isExpired()` BEFORE the reset and
-                        // calls `membershipManager().maybeRejoinStaleMember()`
-                        // when expired
-                        // (`AbstractHeartbeatRequestManager#resetPollTimer`).
-                        // Required for fence-rejoin recovery: when the
-                        // poll timer expires the heartbeat manager
-                        // transitions the member to STALE via leave
-                        // group; the next `poll()` is what brings it
-                        // back to JOINING. Without this, the member
-                        // remains STALE forever and `max.poll.interval.ms`
-                        // -driven fence tests cannot rejoin.
-                        if hrm.inner().poll_timer_is_expired(poll_time_ms) {
-                            log::warn!(
-                                "Time between subsequent calls to poll() was longer than the configured \
-                                 max.poll.interval.ms, exceeded approximately by {} ms. Member {} will rejoin \
-                                 the group now.",
-                                hrm.inner().poll_timer_is_expired_by(poll_time_ms),
-                                mm.member_id(),
-                            );
-                            mm.abstract_mm.maybe_rejoin_stale_member(join_epoch);
-                        }
-                        hrm.inner_mut().reset_poll_timer(poll_time_ms);
+                    // Java's `resetPollTimer(pollMs)` checks
+                    // `pollTimer.isExpired()` BEFORE the reset and
+                    // calls `membershipManager().maybeRejoinStaleMember()`
+                    // when expired
+                    // (`AbstractHeartbeatRequestManager#resetPollTimer`).
+                    // Required for fence-rejoin recovery: when the
+                    // poll timer expires the heartbeat manager
+                    // transitions the member to STALE via leave
+                    // group; the next `poll()` is what brings it
+                    // back to JOINING. Without this, the member
+                    // remains STALE forever and `max.poll.interval.ms`
+                    // -driven fence tests cannot rejoin.
+                    if hrm.inner().poll_timer_is_expired(poll_time_ms) {
+                        log::warn!(
+                            "Time between subsequent calls to poll() was longer than the configured \
+                             max.poll.interval.ms, exceeded approximately by {} ms. Member {} will rejoin \
+                             the group now.",
+                            hrm.inner().poll_timer_is_expired_by(poll_time_ms),
+                            mm.member_id(),
+                        );
+                        mm.abstract_mm.maybe_rejoin_stale_member(join_epoch);
                     }
+                    hrm.inner_mut().reset_poll_timer(poll_time_ms);
                 }
             }
-            // --- Step 3: updateFetchPositions → createFetchRequests. ---
-            let update_rx = {
-                let mut rm_guard = match request_managers.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                let Some(offsets_mgr) = rm_guard.offsets.as_mut() else {
-                    // Without OffsetsRequestManager we cannot make progress.
-                    state.complete_with_error(Error::local_illegal_state(
-                        "OffsetsRequestManager not available when processing AsyncPoll",
-                    ));
-                    return;
-                };
-                offsets_mgr.update_fetch_positions(deadline_ms, poll_time_ms)
-            };
-            // Java: `event.markValidatePositionsComplete()` — fires
-            // immediately after the call returns, before the
-            // `whenComplete` chain.
-            state.mark_validate_positions_complete();
+        }
 
-            match update_rx.await {
-                Ok(Ok(())) => {
-                    // Continue to createFetchRequests.
-                },
-                Ok(Err(err)) => {
-                    if is_ignorable_async_poll_error(&err) {
-                        // Java: `log.trace("Ignoring timeout for {}: {}", ...)`.
-                        log::trace!("Ignoring timeout during update_fetch_positions: {}", err);
-                    } else {
-                        state.complete_with_error(err);
-                        return;
-                    }
-                },
-                Err(_recv_err) => {
-                    state.complete_with_error(Error::local_illegal_state(
-                        "OffsetsRequestManager update_fetch_positions sender dropped",
-                    ));
-                    return;
-                },
-            }
-
-            // --- Step 4: createFetchRequests. ---
-            let fetch_rx = {
-                let mut rm_guard = match request_managers.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                let Some(fetch_mgr) = rm_guard.fetch.as_mut() else {
-                    state.complete_with_error(Error::local_illegal_state(
-                        "FetchRequestManager not available when processing AsyncPoll",
-                    ));
-                    return;
-                };
-                let rx = fetch_mgr.create_fetch_requests();
-                // Java runs this on the network thread, so the same `runOnce`
-                // polls the fetch manager; this continuation runs on a spawned
-                // task, so wake the bg task to get the same prompt completion.
-                fetch_mgr.wake_background_task();
-                rx
+        // --- Step 3: updateFetchPositions. ---
+        let mut update_rx = {
+            let mut rm_guard = match request_managers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
             };
-            match fetch_rx.await {
-                Ok(Ok(())) => {
-                    state.complete_successfully();
-                },
-                Ok(Err(err)) => {
-                    if is_ignorable_async_poll_error(&err) {
-                        // Mirror Java's trace-log-and-complete behaviour:
-                        // a timeout during createFetchRequests should NOT
-                        // fail the event (Java logs and falls through to
-                        // event.completeSuccessfully).
-                        state.complete_successfully();
-                    } else {
-                        state.complete_with_error(err);
+            let Some(offsets_mgr) = rm_guard.offsets.as_mut() else {
+                drop(rm_guard);
+                // Without OffsetsRequestManager we cannot make progress.
+                state.complete_with_error(Error::local_illegal_state(
+                    "OffsetsRequestManager not available when processing AsyncPoll",
+                ));
+                return;
+            };
+            offsets_mgr.update_fetch_positions(deadline_ms, poll_time_ms)
+        };
+        // Java: `event.markValidatePositionsComplete()` — fires
+        // immediately after the call returns, before the
+        // `whenComplete` chain.
+        state.mark_validate_positions_complete();
+
+        // --- Step 4: createFetchRequests, in `whenComplete`. ---
+        //
+        // Java's `updatePositionsFuture.whenComplete(...)` runs its action at
+        // once when the future is already complete, as it is whenever every
+        // partition has a position. `createFetchRequests()` then runs here, in
+        // the event drain, and the fetch manager serves it later in the same
+        // `runOnce`. Rust does the same when the answer is already there. Only
+        // when positions still need an offsets request (OffsetFetch,
+        // ListOffsets) does the rest wait for it on a spawned task, whose
+        // request lands after this pass's fetch-manager poll and so wakes the
+        // bg task.
+        match update_rx.try_recv() {
+            Ok(result) => {
+                if async_poll_continues_after_update_positions(&state, Some(result)) {
+                    create_fetch_requests_for_async_poll(&request_managers, state, false);
+                }
+            },
+            Err(TryRecvError::Empty) => {
+                tokio::spawn(async move {
+                    let result = update_rx.await.ok();
+                    if async_poll_continues_after_update_positions(&state, result) {
+                        create_fetch_requests_for_async_poll(&request_managers, state, true);
                     }
-                },
-                Err(_recv_err) => {
-                    state.complete_with_error(Error::local_illegal_state(
-                        "FetchRequestManager create_fetch_requests sender dropped",
-                    ));
-                },
-            }
-        });
+                });
+            },
+            Err(TryRecvError::Closed) => {
+                async_poll_continues_after_update_positions(&state, None);
+            },
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1532,6 +1500,65 @@ fn log_async_poll_reconcile_error(result: Result<(), Error>) {
 /// not user-facing. Non-timeout errors are surfaced.
 fn is_ignorable_async_poll_error(err: &Error) -> bool {
     matches!(err, Error::Timeout(_))
+}
+
+/// Java's `updatePositionsFuture.whenComplete((__, updatePositionsError) ->
+/// { if (maybeCompleteAsyncPollEventExceptionally(event,
+/// updatePositionsError)) return; ... })`: whether the `AsyncPoll` event goes
+/// on to `createFetchRequests`. A timeout is ignored, any other error
+/// completes the state with it, and `None` (the offsets manager dropped the
+/// result unanswered) completes it with an `IllegalStateError`.
+fn async_poll_continues_after_update_positions(state: &super::AsyncPollState, result: Option<Result<(), Error>>) -> bool {
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) if is_ignorable_async_poll_error(&err) => {
+            // Java: `log.trace("Ignoring timeout for {}: {}", ...)`.
+            log::trace!("Ignoring timeout during update_fetch_positions: {}", err);
+            true
+        },
+        Some(Err(err)) => {
+            state.complete_with_error(err);
+            false
+        },
+        None => {
+            state.complete_with_error(Error::local_illegal_state(
+                "OffsetsRequestManager update_fetch_positions sender dropped",
+            ));
+            false
+        },
+    }
+}
+
+/// Java's `fetchRequestManager.createFetchRequests().whenComplete((___,
+/// fetchError) -> ...)`: asks the fetch manager for a fetch, and has it
+/// complete the `AsyncPoll` state when it serves the request, ignoring a
+/// timeout as Java does. `wake` wakes the bg task, for a caller that runs
+/// after this pass's fetch-manager poll.
+fn create_fetch_requests_for_async_poll(
+    request_managers: &Mutex<RequestManagers>,
+    state: Arc<super::AsyncPollState>,
+    wake: bool,
+) {
+    let mut rm_guard = match request_managers.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Some(fetch_mgr) = rm_guard.fetch.as_mut() else {
+        drop(rm_guard);
+        state.complete_with_error(Error::local_illegal_state(
+            "FetchRequestManager not available when processing AsyncPoll",
+        ));
+        return;
+    };
+    fetch_mgr.create_fetch_requests_then(Box::new(move |result| match result {
+        Ok(()) => state.complete_successfully(),
+        // Java logs a timeout and falls through to `event.completeSuccessfully()`.
+        Err(err) if is_ignorable_async_poll_error(&err) => state.complete_successfully(),
+        Err(err) => state.complete_with_error(err),
+    }));
+    if wake {
+        fetch_mgr.wake_background_task();
+    }
 }
 
 impl EventProcessor<ApplicationEvent> for ApplicationEventProcessor {
@@ -3280,8 +3307,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn application_event_is_processed_dispatches_all_representatives() {
         let mut fx = setup_processor(true);
-        // AsyncPollEvent — drives the spawn path (no assertions on
-        // outcome here; covered by the dedicated AsyncPoll tests).
+        // AsyncPollEvent (no assertions on outcome here; covered by the
+        // dedicated AsyncPoll tests).
         let state = Arc::new(super::super::AsyncPollState::new());
         fx.processor
             .process(ApplicationEvent::AsyncPoll { deadline_ms: 12_445, poll_time_ms: 12_345, state });
@@ -3343,8 +3370,8 @@ mod tests {
     // timer-update, the heartbeat's reset-poll-timer, the offsets
     // manager's update-positions, and the fetch manager's
     // create-fetch-requests. With empty subscriptions all of these
-    // short-circuit, so `state.is_complete()` flips after the spawned
-    // task drains its continuation chain.
+    // short-circuit, so `state.is_complete()` flips once the fetch
+    // manager's poll serves the request.
     // -------------------------------------------------------------------
     #[tokio::test(flavor = "current_thread")]
     async fn async_poll_event_completes_state_through_full_chain() {
@@ -3358,10 +3385,9 @@ mod tests {
             state: Arc::clone(&state),
         });
 
-        // Drive the fetch manager's `poll()` to complete the
-        // `create_fetch_requests` ack the spawned task is awaiting. Empty
-        // subscriptions → empty prepared map → all pending acks complete
-        // Ok(()).
+        // Drive the fetch manager's `poll()` to serve the event's
+        // `create_fetch_requests`. Empty subscriptions → empty prepared map
+        // → all pending acks complete Ok(()).
         let request_managers_for_drive = Arc::clone(&request_managers);
         let driver = tokio::spawn(async move {
             for _ in 0..200 {
@@ -3386,6 +3412,55 @@ mod tests {
         );
         // No error was set on the state.
         assert!(state.error().is_none(), "happy-path AsyncPoll must not set an error");
+    }
+
+    /// The `AsyncPoll` steps run while the bg task processes the event, as
+    /// Java runs them on the network thread: with every position known, the
+    /// event asks for its fetch before `process` returns, and the fetch
+    /// manager's next `poll` (the request-manager phase of the same
+    /// `run_once`) completes it. No task runs in between and nothing wakes
+    /// the bg task.
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_poll_event_is_completed_by_the_next_fetch_manager_poll() {
+        let fx = setup_processor_with_fetch(true, true);
+        let request_managers = Arc::clone(&fx.request_managers);
+        let mut processor = fx.processor;
+        let state = Arc::new(super::super::AsyncPollState::new());
+        processor.process(ApplicationEvent::AsyncPoll {
+            deadline_ms: 12_446,
+            poll_time_ms: 12_345,
+            state: Arc::clone(&state),
+        });
+        assert!(state.is_validate_positions_complete());
+        assert!(!state.is_complete(), "the fetch manager has not served the request yet");
+
+        {
+            let mut guard = request_managers.lock().expect("rm poisoned");
+            let fetch_mgr = guard.fetch.as_mut().expect("fetch manager");
+            let _ = fetch_mgr.poll(&crate::consumer::internals::TestNodeStatus::all_available(), 12_345);
+        }
+        assert!(state.is_complete(), "the fetch manager's poll completes the AsyncPoll event");
+        assert!(state.error().is_none());
+    }
+
+    /// A `CreateFetchRequests` event is completed by the fetch manager's
+    /// next `poll`, Java's `future.whenComplete(complete(event.future()))`,
+    /// without a task waiting for the answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_fetch_requests_event_is_completed_by_the_next_fetch_manager_poll() {
+        let fx = setup_processor_with_fetch(true, true);
+        let request_managers = Arc::clone(&fx.request_managers);
+        let mut processor = fx.processor;
+        let (handle, mut rx) = CompletableEventHandle::<()>::new(20_000);
+        processor.process(ApplicationEvent::CreateFetchRequests { handle });
+        assert!(rx.try_recv().is_err(), "the fetch manager has not served the request yet");
+
+        {
+            let mut guard = request_managers.lock().expect("rm poisoned");
+            let fetch_mgr = guard.fetch.as_mut().expect("fetch manager");
+            let _ = fetch_mgr.poll(&crate::consumer::internals::TestNodeStatus::all_available(), 12_345);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Ok(()))), "the fetch manager's poll completes the event");
     }
 
     // -------------------------------------------------------------------

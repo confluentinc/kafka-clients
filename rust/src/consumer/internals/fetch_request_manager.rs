@@ -40,11 +40,12 @@
 use std::sync::{Arc, Mutex};
 
 use log::trace;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{Notify, oneshot};
 
+use crate::ClientResponse;
 use crate::common::protocol::Errors;
 use crate::common::requests::ConcreteResponse;
-use crate::common::requests::FetchResponse;
 use crate::common::utils::internals::BufferSupplier;
 use crate::common::{Error, Node};
 use crate::consumer::internals::AbstractFetch;
@@ -122,53 +123,41 @@ impl NodeStatus for TestNodeStatus {
     }
 }
 
-/// Envelope for routing a fetch-request completion (or its
-/// transport-level failure) from the spawned response forwarder back
-/// to the fetch manager's next `poll(now)` call.
+/// A fetch request whose response the manager has not handled yet.
 ///
-/// Mirrors Java's
-/// `AbstractFetch.createFetchRequest(...).whenComplete((clientResponse, exception) -> { handleFetchSuccess / handleFetchFailure })`
-/// dispatch, but defers the `&mut AbstractFetch` access to the next
-/// bg-task `poll(now)` cycle so the cross-task hand-off stays serialized.
+/// Holds what the response-handler lambda of Java's
+/// `FetchRequestManager.pollInternal` captures (`fetchTarget`, `data`), plus
+/// the request's response receiver, which stands for the
+/// `CompletableFuture<ClientResponse>` that lambda is registered on. Java's
+/// `NetworkClient.poll` runs the lambda while it completes the response;
+/// [`FetchRequestManager::handle_completed_fetch_responses`] runs the same
+/// handlers right after the bg task's network poll returns, in the same
+/// `run_once` pass.
 ///
-/// The fields are carried by **ownership** through the channel — in
-/// particular the `FetchResponse` carries `Bytes` partition payloads,
-/// so moving the enum across the channel does NOT copy the receive-path
-/// record bytes (consumer-threading.md §27 zero-copy invariant
-/// preserved — the spawned forwarder does NOT decode the response).
+/// Rust-only type (DoD #7). The Rust network client cannot run a callback
+/// that mutates this manager, which the bg task borrows elsewhere for the
+/// whole iteration, so the manager keeps the receivers and reads the ready
+/// ones itself. The `FetchResponse` later moves out of the `ClientResponse`
+/// by value, so the record bytes are never copied (consumer-threading.md
+/// §27).
 ///
 /// `for_close = true` routes to
 /// `AbstractFetch::handle_close_fetch_session_success` /
 /// `handle_close_fetch_session_failure` (close-fetch-session) instead of
 /// the normal fetch handlers; `poll_on_close` builders set this.
-pub(crate) enum PendingFetchCompletion {
-    /// Broker returned a `FetchResponse`. The forwarder captures the
-    /// response body, the per-node request data, the fetch target, and
-    /// the request API version (needed by Java's
-    /// `handleFetchSuccess` to dispatch through `responseData(version)`).
-    /// The drain applies the success path on `&mut AbstractFetch`
-    /// inside the next `poll(now)`.
-    Response {
-        fetch_target: Node,
-        request_data: FetchSessionRequestData,
-        response: FetchResponse,
-        request_version: i16,
-        for_close: bool,
-        /// `ClientResponse.requestLatencyMs()` — recorded by
-        /// `handle_fetch_success` against the fetch-latency / per-node
-        /// latency sensors (Java `metricsManager.recordLatency`).
-        request_latency_ms: i64,
-    },
-    /// Transport-level failure (network error, in-flight cancellation,
-    /// type mismatch on the response body). The drain calls
-    /// `AbstractFetch::handle_fetch_failure`.
-    Failure {
-        fetch_target: Node,
-        request_data: FetchSessionRequestData,
-        error: Error,
-        for_close: bool,
-    },
+struct InFlightFetch {
+    response_rx: oneshot::Receiver<Result<ClientResponse, Error>>,
+    fetch_target: Node,
+    request_data: FetchSessionRequestData,
+    for_close: bool,
 }
+
+/// Completes one [`FetchRequestManager::create_fetch_requests_then`] request:
+/// Java's `whenComplete` action on `pendingFetchRequestFuture`.
+///
+/// The manager calls it once, on the bg task, from the `poll` that serves the
+/// request (`Ok`, or the preparation error), or from `Drop` with an error.
+pub(crate) type FetchRequestsAck = Box<dyn FnOnce(Result<(), Error>) + Send>;
 
 /// `FetchRequestManager` — owns an [`AbstractFetch`] and produces fetch
 /// `UnsentRequest`s in response to [`Self::poll`].
@@ -182,33 +171,17 @@ pub(crate) struct FetchRequestManager {
     /// are completed together on the next `pollInternal` (Java does
     /// this via `whenComplete` chaining; Rust collects them in a single
     /// slot and resolves them in one shot).
-    pending_fetch_requests: Option<Vec<oneshot::Sender<Result<(), Error>>>>,
-    /// Cloned into each spawned response forwarder so the forwarder can
-    /// route the fetch response back through `poll(now)`'s drain step.
-    /// See [`PendingFetchCompletion`] for the rationale.
-    pending_completion_tx: mpsc::UnboundedSender<PendingFetchCompletion>,
-    /// Drained by [`Self::drain_pending_completions`] at the top of
-    /// every `poll(now)` / `poll_on_close(now)` call. Held directly (no
-    /// outer `Mutex`) because the fetch manager is single-owner — only
-    /// the bg-task `poll(now)` cycle touches the receiver.
-    /// (`mpsc::UnboundedReceiver` is `Send` but not `Sync`;
-    /// single-ownership keeps it sound.)
-    pending_completion_rx: mpsc::UnboundedReceiver<PendingFetchCompletion>,
-    /// Cloned into each spawned response forwarder. After a forwarder
-    /// enqueues a [`PendingFetchCompletion`], it pokes this `Notify` so the
-    /// bg task's network poll returns at a safe boundary and the next
-    /// `run_once` drains the completion (→ `FetchBuffer::add`) promptly.
-    ///
-    /// Without this, a fetch response that arrives on the wire while the bg
-    /// task is parked in its network poll is not handled until the poll's
-    /// `maximumTimeToWait` elapses (up to `MAX_POLL_TIMEOUT_MS`). When the
-    /// consumer has caught up — so there is no backlog keeping `run_once`
-    /// cycling — that adds up to ~`fetch.max.wait.ms` of latency per record
-    /// even though the data was already on the socket. This is the same wake
-    /// the application-event enqueue path uses (it is a clone of the bg
-    /// task's `event_notify`); a default no-listener `Notify` is used until
-    /// the production path installs the real one via
-    /// [`Self::set_completion_notify`].
+    pending_fetch_requests: Option<Vec<FetchRequestsAck>>,
+    /// The fetch requests whose responses have not been handled yet, in the
+    /// order they were built. Filled by `poll_internal` and emptied by
+    /// [`Self::handle_completed_fetch_responses`].
+    in_flight_fetches: Vec<InFlightFetch>,
+    /// The bg task's wakeup `Notify`, poked by
+    /// [`Self::wake_background_task`] for a `create_fetch_requests` call
+    /// made off the bg loop. This is the same wake the application-event
+    /// enqueue path uses (it is a clone of the bg task's `event_notify`); a
+    /// default no-listener `Notify` is used until the production path
+    /// installs the real one via [`Self::set_completion_notify`].
     completion_notify: Arc<Notify>,
     /// `retry.backoff.ms`: the bound [`Self::maximum_time_to_wait`]
     /// puts on the application thread's wait while no fetch is in flight.
@@ -240,7 +213,6 @@ impl FetchRequestManager {
         metrics_manager: Arc<FetchMetricsManager>,
         retry_backoff_ms: i64,
     ) -> Self {
-        let (pending_completion_tx, pending_completion_rx) = mpsc::unbounded_channel();
         Self {
             abstract_fetch: AbstractFetch::new(
                 metadata,
@@ -252,8 +224,7 @@ impl FetchRequestManager {
                 metrics_manager,
             ),
             pending_fetch_requests: None,
-            pending_completion_tx,
-            pending_completion_rx,
+            in_flight_fetches: Vec::new(),
             completion_notify: Arc::new(Notify::new()),
             retry_backoff_ms,
             #[cfg(test)]
@@ -261,19 +232,21 @@ impl FetchRequestManager {
         }
     }
 
-    /// Wakes the bg task's network poll (the same `Notify` the response
-    /// forwarders poke, see [`Self::completion_notify`]), so the next
-    /// `run_once` polls this manager promptly.
+    /// Wakes the bg task's network poll (see [`Self::completion_notify`]),
+    /// so the next `run_once` polls this manager promptly.
     ///
     /// For callers of [`Self::create_fetch_requests`] that run off the bg
     /// task. Java calls `createFetchRequests()` on the network thread, inside
     /// `ApplicationEventProcessor.process(AsyncPollEvent)`, so the same
     /// `runOnce` polls the manager and completes (or fails) the future. The
-    /// Rust `AsyncPoll` continuation runs on a spawned task: without this wake
-    /// the request waits until something else wakes the bg task, and the
-    /// application's `poll()` has usually given up on the event by then
-    /// (`maybeClearPreviousInflightPoll` clears an expired event), so an error
-    /// such as a leader's cached authentication failure never reaches it.
+    /// Rust `AsyncPoll` event does the same when the fetch positions are
+    /// already known; only when they still need an offsets request does its
+    /// continuation run on a spawned task, after this pass's poll of the
+    /// manager. Without this wake that request waits until something else
+    /// wakes the bg task, and the application's `poll()` has usually given up
+    /// on the event by then (`maybeClearPreviousInflightPoll` clears an
+    /// expired event), so an error such as a leader's cached authentication
+    /// failure never reaches it.
     pub(crate) fn wake_background_task(&self) {
         self.completion_notify.notify_one();
     }
@@ -284,11 +257,11 @@ impl FetchRequestManager {
         self.fetch_requests_built.get(&node_id).copied().unwrap_or(0)
     }
 
-    /// Installs the bg task's wakeup `Notify` (a clone of `event_notify`) so
-    /// response forwarders can wake the network poll when a fetch completion
-    /// is ready. See [`Self::completion_notify`]. Called by the production
-    /// consumer wiring after construction; tests that don't drive a real bg
-    /// task can leave the default no-listener `Notify` in place.
+    /// Installs the bg task's wakeup `Notify` (a clone of `event_notify`)
+    /// that [`Self::wake_background_task`] pokes. See
+    /// [`Self::completion_notify`]. Called by the production consumer wiring
+    /// after construction; tests that don't drive a real bg task can leave
+    /// the default no-listener `Notify` in place.
     pub(crate) fn set_completion_notify(&mut self, notify: Arc<Notify>) {
         self.completion_notify = notify;
     }
@@ -306,19 +279,31 @@ impl FetchRequestManager {
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchRequestManager#createFetchRequests")]
     pub(crate) fn create_fetch_requests(&mut self) -> oneshot::Receiver<Result<(), Error>> {
         let (tx, rx) = oneshot::channel();
-        self.pending_fetch_requests.get_or_insert_with(Vec::new).push(tx);
+        self.enqueue_create_fetch_requests(tx);
         rx
+    }
+
+    /// [`Self::create_fetch_requests`] with the completion as a callback, as
+    /// Java's callers chain `whenComplete` on the returned future: the next
+    /// `poll` calls `on_complete` itself, on the bg task, when it serves the
+    /// request.
+    ///
+    /// The bg task's own callers (the `AsyncPoll` and `CreateFetchRequests`
+    /// events) use this form, so completing their event needs no task to
+    /// wait for the answer. `on_complete` runs inside `poll`, so it must not
+    /// lock the bg task's `RequestManagers`.
+    pub(crate) fn create_fetch_requests_then(&mut self, on_complete: FetchRequestsAck) {
+        self.pending_fetch_requests.get_or_insert_with(Vec::new).push(on_complete);
     }
 
     /// Enqueue an ack supplied by the Phase 5 `CreateFetchRequestsEvent`.
     ///
-    /// This is the Phase 10 wiring entry point — the bg task receives
-    /// the event and immediately calls `enqueue_create_fetch_requests`
-    /// to enqueue the ack. The next `poll(current_time_ms)` completes
-    /// all accumulated acks together (Java's single-slot
-    /// `pendingFetchRequestFuture` semantics).
+    /// The next `poll(current_time_ms)` completes all accumulated acks
+    /// together (Java's single-slot `pendingFetchRequestFuture` semantics).
     pub(crate) fn enqueue_create_fetch_requests(&mut self, ack: oneshot::Sender<Result<(), Error>>) {
-        self.pending_fetch_requests.get_or_insert_with(Vec::new).push(ack);
+        self.create_fetch_requests_then(Box::new(move |result| {
+            let _ = ack.send(result);
+        }));
     }
 
     /// Borrowed access to the underlying `AbstractFetch`. Used by the bg
@@ -388,8 +373,8 @@ impl FetchRequestManager {
                     // `is_authentication_error()`, `is_api_error()` and
                     // `is_kafka_error()` all answer false, i.e. a fatal
                     // authentication failure presented as client misuse.
-                    for tx in pending_acks {
-                        let _ = tx.send(Err(e.clone()));
+                    for ack in pending_acks {
+                        ack(Err(e.clone()));
                     }
                     return PollResult::empty();
                 },
@@ -413,8 +398,8 @@ impl FetchRequestManager {
                 // the buffer when the request completes, whatever its outcome.
                 self.abstract_fetch.fetch_buffer.wakeup();
             }
-            for tx in pending_acks {
-                let _ = tx.send(Ok(()));
+            for ack in pending_acks {
+                ack(Ok(()));
             }
             return PollResult::empty();
         }
@@ -423,20 +408,12 @@ impl FetchRequestManager {
         // create-fetch-requests callers together (Java's
         // `pendingFetchRequestFuture` single-slot semantics).
         //
-        // For each per-node `UnsentRequest`, take the response
-        // receiver out and spawn a forwarder that converts the
-        // resolved `ClientResponse` (or transport error) into a
-        // `PendingFetchCompletion` envelope and routes it back through
-        // the mpsc channel. The next `poll(now)` / `poll_on_close(now)`
-        // call's `drain_pending_completions` then dispatches into
-        // `AbstractFetch::handle_fetch_*` on `&mut self`, mirroring
-        // Java's `whenComplete((response, exception) -> { ... })`
-        // lambda on `AbstractFetch.createFetchRequest`. CLAUDE.md §13
-        // hot-path note: one spawn per FetchRequest (per-broker batch),
-        // NOT per-record — the forwarder lives outside any per-record
-        // loop, and the response body bytes (a `Bytes` buffer inside
-        // `FetchResponse`) travel by **ownership** through the channel,
-        // never copied (consumer-threading.md §27).
+        // Java registers a `whenComplete` response handler on each
+        // `UnsentRequest`. Rust keeps each request's response receiver in
+        // `in_flight_fetches` instead, and
+        // `handle_completed_fetch_responses` runs the handler once the
+        // response is there: right after the bg task's network poll, the
+        // point where Java's `NetworkClient.poll` runs it.
         let prepared = prepared.into_requests();
         let mut requests: Vec<UnsentRequest> = Vec::with_capacity(prepared.len());
         for (_node_id, (target_node, request_data)) in prepared {
@@ -446,128 +423,102 @@ impl FetchRequestManager {
             }
             let builder = self.abstract_fetch.create_fetch_request(&target_node, &request_data);
             let mut unsent = UnsentRequest::new(Box::new(builder), Some(target_node.clone()));
-
             let response_rx = unsent.take_response_receiver().expect("receiver fresh");
-            let tx = self.pending_completion_tx.clone();
-            let completion_notify = Arc::clone(&self.completion_notify);
-            let request_data_for_forwarder = request_data.clone();
-            let fetch_target_for_forwarder = target_node.clone();
-            let for_close_flag = for_close;
-            tokio::spawn(async move {
-                let completion = match response_rx.await {
-                    Ok(Ok(mut client_response)) => {
-                        let request_version = client_response.request_header().api_version();
-                        let request_latency_ms = client_response.request_latency_ms();
-                        match client_response.take_response_body() {
-                            Some(ConcreteResponse::Fetch(resp)) => PendingFetchCompletion::Response {
-                                fetch_target: fetch_target_for_forwarder,
-                                request_data: request_data_for_forwarder,
-                                response: resp,
-                                request_version,
-                                for_close: for_close_flag,
-                                request_latency_ms,
-                            },
-                            _ => PendingFetchCompletion::Failure {
-                                fetch_target: fetch_target_for_forwarder,
-                                request_data: request_data_for_forwarder,
-                                error: Error::new(Errors::UnknownServerError),
-                                for_close: for_close_flag,
-                            },
-                        }
-                    },
-                    Ok(Err(err)) => PendingFetchCompletion::Failure {
-                        fetch_target: fetch_target_for_forwarder,
-                        request_data: request_data_for_forwarder,
-                        error: err,
-                        for_close: for_close_flag,
-                    },
-                    Err(_recv) => PendingFetchCompletion::Failure {
-                        fetch_target: fetch_target_for_forwarder,
-                        request_data: request_data_for_forwarder,
-                        error: Error::new(Errors::NetworkError),
-                        for_close: for_close_flag,
-                    },
-                };
-                // Receiver lives as long as the fetch manager; ignore
-                // the send error in case the manager has been dropped
-                // during a shutdown race.
-                let _ = tx.send(completion);
-                // Wake the bg task so the next `run_once` drains this
-                // completion (→ `FetchBuffer::add`) promptly, instead of the
-                // response sitting in the channel until the network poll's
-                // `maximumTimeToWait` elapses. See `completion_notify`.
-                completion_notify.notify_one();
+            self.in_flight_fetches.push(InFlightFetch {
+                response_rx,
+                fetch_target: target_node,
+                request_data,
+                for_close,
             });
             requests.push(unsent);
         }
 
-        for tx in pending_acks {
-            let _ = tx.send(Ok(()));
+        for ack in pending_acks {
+            ack(Ok(()));
         }
         trace!("FetchRequestManager: produced {} fetch requests", requests.len());
         PollResult::with_requests(requests)
     }
 
-    /// Drains the [`PendingFetchCompletion`] mpsc channel into
-    /// `AbstractFetch::handle_fetch_*` / `handle_close_fetch_session_*`.
-    /// Called at the top of [`Self::poll`] and [`Self::poll_on_close`].
+    /// Runs the response handler of every fetch request whose response (or
+    /// transport failure) has arrived: `AbstractFetch::handle_fetch_*`, or
+    /// `handle_close_fetch_session_*` for a close-fetch-session request.
     ///
-    /// Java reference: the `whenComplete` lambda body on
-    /// `AbstractFetch.createFetchRequest` — `handleFetchSuccess(...)` /
-    /// `handleFetchFailure(...)` (or `handleCloseFetchSessionSuccess` /
-    /// `handleCloseFetchSessionFailure` for the close path). The Java
-    /// code runs the lambda on the network-IO thread; Rust runs the
-    /// equivalent work here on the bg-task to keep all
-    /// `&mut AbstractFetch` access serialized through `poll(now)` and
-    /// to preserve §27 zero-copy (the response body bytes were moved
-    /// by ownership through the channel — `handle_fetch_success` takes
-    /// the owned `FetchResponse` by value and `into_response_data` MOVES
-    /// each `PartitionData` into the `CompletedFetch`, so the record
-    /// buffer is never copied between the wire and the fetch buffer).
+    /// Java runs these handlers inside `NetworkClient.poll`, from the
+    /// `whenComplete` lambda `pollInternal` registers on each request, so a
+    /// response is in the fetch buffer before the network poll returns. The bg
+    /// task calls this right after its network poll (`run_once`, and the
+    /// close loop of `cleanup`), which keeps the response in the same pass.
+    /// [`Self::poll`] and [`Self::poll_on_close`] call it first as well, so
+    /// request building always sees the latest
+    /// `nodes_with_pending_fetch_requests` set.
     ///
-    /// **§16 audit**: between draining the channel and calling
-    /// `handle_fetch_success/_failure`, the only `Mutex` acquired is
-    /// `self.abstract_fetch.subscriptions` inside `handle_fetch_failure`
-    /// (which `AbstractFetch` already holds for the duration of that
-    /// call). No `MutexGuard` is held across an `.await` here — the
-    /// `try_recv` loop is synchronous and the cross-call dispatch is
-    /// synchronous too.
-    fn drain_pending_completions(&mut self) {
-        while let Ok(completion) = self.pending_completion_rx.try_recv() {
-            match completion {
-                PendingFetchCompletion::Response {
-                    fetch_target,
-                    request_data,
-                    response,
-                    request_version,
-                    for_close,
-                    request_latency_ms,
-                } => {
-                    if for_close {
-                        self.abstract_fetch
-                            .handle_close_fetch_session_success(&fetch_target, &request_data);
-                    } else {
-                        // Phase 20 Fix #2b: pass the owned FetchResponse by value so
-                        // its PartitionData record bytes MOVE into the CompletedFetch
-                        // (no payload copy on the receive path — §27).
-                        self.abstract_fetch.handle_fetch_success(
+    /// A request whose response has not arrived stays in `in_flight_fetches`.
+    /// `handle_fetch_success` takes the owned `FetchResponse` by value and
+    /// moves each `PartitionData` into the `CompletedFetch`, so the record
+    /// buffer is never copied between the wire and the fetch buffer (§27). No
+    /// `MutexGuard` is held across an `.await` here: the whole method is
+    /// synchronous (§16).
+    pub(crate) fn handle_completed_fetch_responses(&mut self) {
+        let mut i = 0;
+        while i < self.in_flight_fetches.len() {
+            let result = match self.in_flight_fetches[i].response_rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                },
+                Ok(result) => result,
+                // The request was dropped without completing its handler.
+                Err(TryRecvError::Closed) => Err(Error::new(Errors::NetworkError)),
+            };
+            let InFlightFetch { fetch_target, request_data, for_close, .. } = self.in_flight_fetches.remove(i);
+            match result {
+                Ok(mut client_response) => {
+                    let request_version = client_response.request_header().api_version();
+                    let request_latency_ms = client_response.request_latency_ms();
+                    match client_response.take_response_body() {
+                        Some(ConcreteResponse::Fetch(response)) => {
+                            if for_close {
+                                self.abstract_fetch
+                                    .handle_close_fetch_session_success(&fetch_target, &request_data);
+                            } else {
+                                self.abstract_fetch.handle_fetch_success(
+                                    &fetch_target,
+                                    &request_data,
+                                    response,
+                                    request_version,
+                                    request_latency_ms,
+                                );
+                            }
+                        },
+                        _ => self.handle_fetch_response_failure(
                             &fetch_target,
                             &request_data,
-                            response,
-                            request_version,
-                            request_latency_ms,
-                        );
+                            for_close,
+                            &Error::new(Errors::UnknownServerError),
+                        ),
                     }
                 },
-                PendingFetchCompletion::Failure { fetch_target, request_data, error, for_close } => {
-                    if for_close {
-                        self.abstract_fetch
-                            .handle_close_fetch_session_failure(&fetch_target, &request_data, &error);
-                    } else {
-                        self.abstract_fetch.handle_fetch_failure(&fetch_target, &request_data, &error);
-                    }
-                },
+                Err(error) => self.handle_fetch_response_failure(&fetch_target, &request_data, for_close, &error),
             }
+        }
+    }
+
+    /// The failure half of the response handler: Java's `errorHandler`
+    /// (`handleFetchFailure`, or `handleCloseFetchSessionFailure` for a
+    /// close-fetch-session request).
+    fn handle_fetch_response_failure(
+        &mut self,
+        fetch_target: &Node,
+        request_data: &FetchSessionRequestData,
+        for_close: bool,
+        error: &Error,
+    ) {
+        if for_close {
+            self.abstract_fetch
+                .handle_close_fetch_session_failure(fetch_target, request_data, error);
+        } else {
+            self.abstract_fetch.handle_fetch_failure(fetch_target, request_data, error);
         }
     }
 }
@@ -590,11 +541,11 @@ impl FetchRequestManager {
     /// and a cached authentication failure fails the pending acks.
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchRequestManager#poll")]
     pub(crate) fn poll(&mut self, node_status: &impl NodeStatus, current_time_ms: i64) -> PollResult {
-        // 0. Drain any pending fetch completions from prior spawned
-        // forwarders. State-update happens before request-building so
-        // the next `prepare_fetch_requests` observes the
-        // post-completion `nodes_with_pending_fetch_requests` set.
-        self.drain_pending_completions();
+        // 0. Handle any response that arrived since the bg task last did.
+        // State-update happens before request-building so
+        // `prepare_fetch_requests` observes the post-completion
+        // `nodes_with_pending_fetch_requests` set.
+        self.handle_completed_fetch_responses();
         self.poll_internal(node_status, current_time_ms, false)
     }
 
@@ -603,13 +554,12 @@ impl FetchRequestManager {
     /// close-fetch-session requests, skipping unavailable nodes.
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchRequestManager#pollOnClose")]
     pub(crate) fn poll_on_close(&mut self, node_status: &impl NodeStatus, current_time_ms: i64) -> PollResult {
-        // Drain any pending completions one last time so close paths
-        // observe the post-completion state.
-        self.drain_pending_completions();
+        // Handle any arrived response first so close paths observe the
+        // post-completion state.
+        self.handle_completed_fetch_responses();
         // Java's pollOnClose unconditionally enqueues a fresh ack so
         // pollInternal has something to satisfy.
-        let (tx, _rx) = oneshot::channel();
-        self.pending_fetch_requests.get_or_insert_with(Vec::new).push(tx);
+        self.create_fetch_requests_then(Box::new(|_| {}));
         self.poll_internal(node_status, current_time_ms, true)
     }
 
@@ -620,13 +570,12 @@ impl FetchRequestManager {
     /// promptly.
     ///
     /// Translates Java's `maximumTimeToWait(long)` override (KAFKA-20854).
-    /// `nodes_with_pending_fetch_requests` is read as `poll(now)` last left it.
-    /// Java removes a node inside the network poll's response callback; Rust
-    /// removes it when the next `poll(now)` drains the completion, which the
-    /// forwarder's `completion_notify` poke schedules at once. So a node whose
-    /// response landed during this iteration's network poll still reads as in
-    /// flight here for one iteration — harmless, since that drain is what wakes
-    /// the buffer the application task is waiting on.
+    /// Java removes a node from `nodes_with_pending_fetch_requests` inside the
+    /// network poll's response callback; Rust removes it in
+    /// [`Self::handle_completed_fetch_responses`], which `run_once` calls
+    /// right after its network poll and before it reads this bound, so a node
+    /// whose response landed during this iteration's network poll no longer
+    /// reads as in flight here, as in Java.
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.FetchRequestManager#maximumTimeToWait")]
     pub(crate) fn maximum_time_to_wait(&self, _current_time_ms: i64) -> i64 {
         if self.abstract_fetch.nodes_with_pending_fetch_requests.is_empty() {
@@ -640,10 +589,10 @@ impl FetchRequestManager {
 impl Drop for FetchRequestManager {
     fn drop(&mut self) {
         // Fail any outstanding pending acks so callers don't hang on a
-        // dropped receiver.
+        // request no poll will serve.
         if let Some(pending) = self.pending_fetch_requests.take() {
-            for tx in pending {
-                let _ = tx.send(Err(Error::local_illegal_state(
+            for ack in pending {
+                ack(Err(Error::local_illegal_state(
                     "FetchRequestManager dropped with pending CreateFetchRequests ack",
                 )));
             }
@@ -655,6 +604,7 @@ impl Drop for FetchRequestManager {
 mod tests {
     use super::*;
     use crate::common::IsolationLevel;
+    use crate::common::requests::FetchResponse;
     /// Java `FetchRequestManagerTest#retryBackoffMs`.
     const RETRY_BACKOFF_MS: i64 = 100;
     use crate::common::TopicPartition;
@@ -933,114 +883,134 @@ mod tests {
         )
     }
 
-    /// Phase 12.5 (4/N) regression — response routing via the
-    /// `PendingFetchCompletion` mpsc channel on the **failure** path.
-    /// Drive `poll_on_close(now)` so a close-fetch-session
-    /// `UnsentRequest` is emitted, fire `on_failure` on the request's
-    /// handler, and then the next `poll_on_close` call's drain
-    /// dispatches into `AbstractFetch::handle_close_fetch_session_failure`,
-    /// which removes the node from
-    /// `nodes_with_pending_fetch_requests`.
+    /// Builds one close-fetch-session request for node 0, with node 0 in the
+    /// pending-fetch set, so a test can observe the response handler
+    /// removing it.
+    fn close_session_request_for_node_0(mgr: &mut FetchRequestManager) -> UnsentRequest {
+        // Seed the cluster with node id=0 so `poll_on_close` can resolve
+        // the node, and create a session handler so the close path
+        // produces a request.
+        bootstrap_cluster_node(mgr, 0, "t", 1);
+        let _ = mgr.abstract_fetch.session_handler_or_create(0);
+        mgr.abstract_fetch.nodes_with_pending_fetch_requests.insert(0);
+        let result = mgr.poll_on_close(&TestNodeStatus::all_available(), 100);
+        assert_eq!(1, result.unsent_requests.len(), "expected one close-fetch-session request");
+        result.unsent_requests.into_iter().next().unwrap()
+    }
+
+    /// An empty but successful `FetchResponse`.
+    fn empty_fetch_response() -> FetchResponse {
+        use crate::FetchResponseData;
+        let mut data = FetchResponseData::new();
+        data.set_error_code(0);
+        data.set_session_id(0);
+        data.set_throttle_time_ms(0);
+        FetchResponse::new(data)
+    }
+
+    /// Phase 12.5 (4/N) regression — response routing on the **failure**
+    /// path. Fire `on_failure` on a close-fetch-session request's handler:
+    /// the next `handle_completed_fetch_responses` call dispatches into
+    /// `AbstractFetch::handle_close_fetch_session_failure`, which removes
+    /// the node from `nodes_with_pending_fetch_requests`. No task or wait is
+    /// involved, as in Java, whose network poll runs the handler.
     ///
     /// This is the test that would have caught the Phase-12 audit
     /// response-routing gap on the fetch path (audit verdict: BROKEN,
     /// no production callsite of `take_response_receiver`).
-    #[tokio::test]
-    async fn test_response_routing_failure_path() {
+    #[test]
+    fn test_response_routing_failure_path() {
         let mut mgr = make_manager();
-        // Seed the cluster with node id=0 so `poll_on_close` can resolve
-        // the node, and create a session handler so the close path
-        // produces a request.
-        bootstrap_cluster_node(&mgr, 0, "t", 1);
-        let _ = mgr.abstract_fetch.session_handler_or_create(0);
-        // Insert node 0 into the pending-fetch set so we can observe
-        // it being removed by the failure-path drain.
-        mgr.abstract_fetch.nodes_with_pending_fetch_requests.insert(0);
-
-        // `poll_on_close` builds a close-fetch-session request for the
-        // session-holding node.
-        let result = mgr.poll_on_close(&TestNodeStatus::all_available(), 100);
-        assert_eq!(1, result.unsent_requests.len(), "expected one close-fetch-session request");
-        let unsent = result.unsent_requests.into_iter().next().unwrap();
+        let unsent = close_session_request_for_node_0(&mut mgr);
 
         // Fire a transport-level retriable failure through the handler.
         unsent
             .handler()
             .on_failure(0, Error::new(crate::common::protocol::Errors::NetworkError));
 
-        // Wait deterministically for the drain on the next `poll(now)`
-        // to observe the failure and remove node 0 from the pending set.
-        // The observable: `pending_fetch_node_ids()` no longer contains
-        // node 0 after `handle_close_fetch_session_failure` runs.
-        //
-        // NOTE: drive `poll(now)` (not `poll_on_close`) — both call
-        // `drain_pending_completions` at their top, but `poll_on_close`
-        // also unconditionally enqueues a fresh ack and re-emits a
-        // close-fetch-session request, which calls `create_fetch_request`
-        // and RE-INSERTS the node into the pending-fetch set. Using
-        // `poll` keeps the loop drain-only.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        loop {
-            let _ = mgr.poll(&TestNodeStatus::all_available(), 200);
-            if !mgr.abstract_fetch.pending_fetch_node_ids().contains(&0) {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!("node 0 remained in pending-fetch set; drain did not observe the spawned forwarder's failure");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        mgr.handle_completed_fetch_responses();
         assert!(
             !mgr.abstract_fetch.pending_fetch_node_ids().contains(&0),
             "handle_close_fetch_session_failure must remove the node from the pending-fetch set"
         );
     }
 
-    /// Phase 12.5 (4/N) regression — response routing via the
-    /// `PendingFetchCompletion` mpsc channel on the **success** path.
-    /// Drive `poll_on_close(now)`, synthesise a successful
-    /// `FetchResponse`, fire `on_complete` on the handler, then
-    /// observe `AbstractFetch::handle_close_fetch_session_success`
-    /// removing the node from the pending-fetch set on the next
-    /// drain.
-    #[tokio::test]
-    async fn test_response_routing_success_path() {
-        use crate::FetchResponseData;
+    /// Phase 12.5 (4/N) regression — response routing on the **success**
+    /// path: a successful `FetchResponse` on a close-fetch-session request
+    /// reaches `AbstractFetch::handle_close_fetch_session_success` in the
+    /// next `handle_completed_fetch_responses` call.
+    #[test]
+    fn test_response_routing_success_path() {
         let mut mgr = make_manager();
-        bootstrap_cluster_node(&mgr, 0, "t", 1);
-        let _ = mgr.abstract_fetch.session_handler_or_create(0);
-        mgr.abstract_fetch.nodes_with_pending_fetch_requests.insert(0);
+        let unsent = close_session_request_for_node_0(&mut mgr);
 
-        let result = mgr.poll_on_close(&TestNodeStatus::all_available(), 100);
-        assert_eq!(1, result.unsent_requests.len());
-        let unsent = result.unsent_requests.into_iter().next().unwrap();
+        unsent
+            .handler()
+            .on_complete(build_fetch_client_response(Some(empty_fetch_response())));
 
-        // Synthesise an empty but successful `FetchResponse`.
-        let mut data = FetchResponseData::new();
-        data.set_error_code(0);
-        data.set_session_id(0);
-        data.set_throttle_time_ms(0);
-        let resp = FetchResponse::new(data);
-        unsent.handler().on_complete(build_fetch_client_response(Some(resp)));
-
-        // Wait deterministically for the drain on the next `poll(now)`
-        // to observe the success and remove node 0. See the failure-path
-        // test for why we use `poll` not `poll_on_close` here.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        loop {
-            let _ = mgr.poll(&TestNodeStatus::all_available(), 200);
-            if !mgr.abstract_fetch.pending_fetch_node_ids().contains(&0) {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!("node 0 remained in pending-fetch set; drain did not observe the spawned forwarder's success");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        mgr.handle_completed_fetch_responses();
         assert!(
             !mgr.abstract_fetch.pending_fetch_node_ids().contains(&0),
             "handle_close_fetch_session_success must remove the node from the pending-fetch set"
         );
+    }
+
+    /// A request whose response has not arrived stays in flight: handling
+    /// the completed responses leaves it alone, and the response is handled
+    /// once, by the first call after it arrives.
+    #[test]
+    fn test_response_handled_once_after_it_arrives() {
+        let mut mgr = make_manager();
+        let unsent = close_session_request_for_node_0(&mut mgr);
+
+        mgr.handle_completed_fetch_responses();
+        assert!(mgr.abstract_fetch.pending_fetch_node_ids().contains(&0), "no response yet");
+        assert_eq!(1, mgr.in_flight_fetches.len());
+
+        unsent
+            .handler()
+            .on_complete(build_fetch_client_response(Some(empty_fetch_response())));
+        mgr.handle_completed_fetch_responses();
+        assert!(!mgr.abstract_fetch.pending_fetch_node_ids().contains(&0));
+        assert!(mgr.in_flight_fetches.is_empty());
+
+        // A later call has nothing left to handle.
+        mgr.abstract_fetch.nodes_with_pending_fetch_requests.insert(0);
+        mgr.handle_completed_fetch_responses();
+        assert!(mgr.abstract_fetch.pending_fetch_node_ids().contains(&0));
+    }
+
+    /// A request dropped without completing its handler is handled as a
+    /// network failure, so its node does not stay in the pending-fetch set.
+    #[test]
+    fn test_dropped_request_is_handled_as_a_failure() {
+        let mut mgr = make_manager();
+        let unsent = close_session_request_for_node_0(&mut mgr);
+        drop(unsent);
+
+        mgr.handle_completed_fetch_responses();
+        assert!(!mgr.abstract_fetch.pending_fetch_node_ids().contains(&0));
+        assert!(mgr.in_flight_fetches.is_empty());
+    }
+
+    /// `create_fetch_requests_then` runs its callback from the `poll` that
+    /// serves the request, once, and not before (Java's `whenComplete` on
+    /// `pendingFetchRequestFuture`).
+    #[test]
+    fn test_create_fetch_requests_then_runs_the_callback_in_poll() {
+        let mut mgr = make_manager();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        mgr.create_fetch_requests_then(Box::new(move |result| {
+            assert!(result.is_ok());
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert_eq!(0, calls.load(std::sync::atomic::Ordering::SeqCst));
+
+        let _ = mgr.poll(&TestNodeStatus::all_available(), 0);
+        assert_eq!(1, calls.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = mgr.poll(&TestNodeStatus::all_available(), 0);
+        assert_eq!(1, calls.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
 
@@ -1055,11 +1025,11 @@ mod tests {
 /// Java drives `sendFetches()` → `client.prepareResponse(...)` →
 /// `networkClientDelegate.poll(...)` → `fetcher.collectFetch()`. The bg-task
 /// pipeline in Rust is `poll(now)` (builds `UnsentRequest`s from
-/// `prepare_fetch_requests`) → network send → spawned forwarder routes a
-/// `PendingFetchCompletion` back → the next `poll(now)` drains it into
-/// `handle_fetch_success/_failure` → `collect_fetch`. The harness collapses
-/// that to the behaviorally-equivalent synchronous sequence the bg task
-/// performs:
+/// `prepare_fetch_requests`) → network send → the response lands in the
+/// request's receiver → `handle_completed_fetch_responses`, right after the
+/// network poll, runs `handle_fetch_success/_failure` → `collect_fetch`. The
+/// harness collapses that to the behaviorally-equivalent synchronous sequence
+/// the bg task performs:
 ///
 ///  1. [`RoundTrip::build_fetch_requests`] runs `prepare_fetch_requests(now)`
 ///     and returns the per-node `(Node, FetchSessionRequestData)` map, plus
@@ -1067,14 +1037,14 @@ mod tests {
 ///     forget list, leader epoch, session id/epoch).
 ///  2. The test builds a [`FetchResponse`] with [`FullFetchResponse`].
 ///  3. [`RoundTrip::deliver`] feeds it to `handle_fetch_success`/`_failure` —
-///     the same `&mut AbstractFetch` call `drain_pending_completions` makes
-///     (i.e. what `networkClientDelegate.poll` ends up invoking).
+///     the same `&mut AbstractFetch` call `handle_completed_fetch_responses`
+///     makes (i.e. what `networkClientDelegate.poll` ends up invoking).
 ///  4. [`RoundTrip::collect_records`] runs `FetchCollector::collect_fetch`.
 ///
 /// The `MockClient` send leg only moves the already-owned `FetchResponse`
-/// across a channel; the decode / position / leadership behavior is identical
-/// whether the response goes through the channel or straight into
-/// `handle_fetch_success`. The existing
+/// through the request's receiver; the decode / position / leadership
+/// behavior is identical whether the response goes through the receiver or
+/// straight into `handle_fetch_success`. The existing
 /// `test_response_routing_{success,failure}_path` already cover the `MockClient`
 /// `UnsentRequest` handler dispatch, so the round-trip tests drive `handle_*`
 /// directly to stay fast and deterministic (these are unit tests, no broker).

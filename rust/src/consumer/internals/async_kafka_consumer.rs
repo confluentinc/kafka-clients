@@ -6049,24 +6049,15 @@ where
         }
 
         // Java's `fetchBuffer.awaitWakeup(pollTimer)` returns at once for a
-        // timer of 0, so with no time left there is nothing to wait for and
-        // no fetch to send ahead of a wait: go straight to the second
-        // `collectFetch()`, as Java does.
+        // timer of 0, so with no time left there is nothing to wait for: go
+        // straight to the second `collectFetch()`, as Java does.
+        //
+        // Java sends no fetch request here. The `AsyncPoll` event this poll
+        // submitted asks the fetch manager for one, in the bg task's same
+        // pass, so a fetch is in flight while the wait below runs; a
+        // `CreateFetchRequests` from here would only cost the bg task an
+        // extra pass.
         if poll_timeout_ms > 0 {
-            // Ensure a fetch is in flight before we block. `await_wakeup` only
-            // wakes when the bg task adds fetched data, so blocking with no fetch
-            // outstanding strands the wait until `maximum_time_to_wait` even
-            // though records may be available at the broker. This happens when
-            // the consumer has just caught up and the prefetch chain
-            // (`poll`-returns-records → `send_prefetches`) did not fire — the
-            // residual latency tail in `design/current/consumer-latency-findings.md`.
-            // `createFetchRequests` is a no-op for any node that already has a
-            // fetch in flight (the in-flight skip in `prepare_fetch_requests`),
-            // so this issues a fetch only when none is outstanding. The issued
-            // fetch long-polls at the broker (`fetch.max.wait.ms`) and its
-            // response wakes us the instant data lands.
-            self.send_prefetches();
-
             // Java: `fetchBuffer.awaitWakeup(pollTimer)`, which a `wakeup()`
             // with the fetch action set interrupts (`WakeupTrigger.wakeup`
             // calls `fetchBuffer.wakeup()` and leaves a `WakeupFuture`
@@ -17103,7 +17094,9 @@ mod tests {
 
         let (polls, prefetches) = drain_poll_events(&mut handles);
         assert_eq!(1, polls.len(), "only one AsyncPoll event despite multiple loop iterations");
-        assert!(prefetches >= 2, "each pass waited for fetches ({prefetches} prefetches)");
+        // As in Java's `pollForFetches`, waiting for fetches sends no
+        // `CreateFetchRequests`; only a poll that returns records does.
+        assert_eq!(0, prefetches, "a pass that waited for fetches sent {prefetches} prefetches");
     }
 
     // ─── KAFKA-20854: the `pollForFetches` wait bound ────────────────────
