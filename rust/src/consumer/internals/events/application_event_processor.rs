@@ -1508,7 +1508,10 @@ fn is_ignorable_async_poll_error(err: &Error) -> bool {
 /// on to `createFetchRequests`. A timeout is ignored, any other error
 /// completes the state with it, and `None` (the offsets manager dropped the
 /// result unanswered) completes it with an `IllegalStateError`.
-fn async_poll_continues_after_update_positions(state: &super::AsyncPollState, result: Option<Result<(), Error>>) -> bool {
+fn async_poll_continues_after_update_positions(
+    state: &super::AsyncPollState,
+    result: Option<Result<(), Error>>,
+) -> bool {
     match result {
         Some(Ok(())) => true,
         Some(Err(err)) if is_ignorable_async_poll_error(&err) => {
@@ -3460,7 +3463,10 @@ mod tests {
             let fetch_mgr = guard.fetch.as_mut().expect("fetch manager");
             let _ = fetch_mgr.poll(&crate::consumer::internals::TestNodeStatus::all_available(), 12_345);
         }
-        assert!(matches!(rx.try_recv(), Ok(Ok(()))), "the fetch manager's poll completes the event");
+        assert!(
+            matches!(rx.try_recv(), Ok(Ok(()))),
+            "the fetch manager's poll completes the event"
+        );
     }
 
     // -------------------------------------------------------------------

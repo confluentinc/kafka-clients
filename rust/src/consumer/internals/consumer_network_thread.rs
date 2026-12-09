@@ -4277,7 +4277,10 @@ mod tests {
         thread.run_once().await;
 
         assert!(matches!(ack.try_recv(), Ok(Ok(()))));
-        assert!(!delegate.lock().await.has_any_pending_requests(), "the fetch was sent and answered");
+        assert!(
+            !delegate.lock().await.has_any_pending_requests(),
+            "the fetch was sent and answered"
+        );
         let rm_guard = request_managers.lock().unwrap();
         let abstract_fetch = rm_guard.fetch.as_ref().expect("fetch manager").abstract_fetch();
         assert!(
