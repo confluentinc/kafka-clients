@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Integration tests for the AsyncKafkaConsumer against a real
-//! Kafka 4.2.0 broker.
+//! Kafka broker.
 //!
 //! These tests exercise the production constructor wired in Phase 12
 //! (commit 4/N): `KafkaConsumer::<K, V>::new(...)` returns a real
@@ -22,7 +22,7 @@
 //! state machine end-to-end.
 //!
 //! All four tests run against a testcontainers-provisioned Kafka
-//! 4.2.0 broker with `group.coordinator.rebalance.protocols=classic,consumer`
+//! broker with `group.coordinator.rebalance.protocols=classic,consumer`
 //! enabled, exercising the full subscribe/poll/commit/seek loop end
 //! to end. Phase 12.5 wired the per-RM response routing
 //! (FindCoordinator, Heartbeat, TopicMetadata, Fetch, OffsetCommit,
@@ -93,9 +93,8 @@ type BytesConsumer = Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>;
 /// Cluster config with KIP-848 (`group.protocol=consumer`) enabled
 /// on the broker side.
 ///
-/// Kafka 4.2.0 ships KIP-848 support, but the broker default
-/// `group.coordinator.rebalance.protocols` is `classic` only. We
-/// override to `classic,consumer` so the consumer-side
+/// The cluster sets `group.coordinator.rebalance.protocols` to
+/// `classic,consumer` explicitly, so the consumer-side
 /// `group.protocol=consumer` is accepted. PLAN.md is the source of
 /// truth for this override; do NOT mutate `ClusterConfig::default()`
 /// — other integration suites depend on its hash key for cluster
