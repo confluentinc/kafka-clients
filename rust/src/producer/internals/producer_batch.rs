@@ -932,7 +932,8 @@ impl ProducerBatch {
     }
 
     /// The compression of the batch's records, from when the batch is closed for appends until
-    /// it is closed; started on the CPU pool or not yet. `None` for an uncompressed batch. Rust-only: see
+    /// it is closed; started on the CPU pool or not yet. `None` for a batch that stages no
+    /// records: uncompressed, or of a codec compressed as its records are appended. Rust-only: see
     /// `RecordAccumulator::prepare_drain`.
     pub(crate) fn pending_compression(&self) -> Option<&Arc<PendingCompression>> {
         self.records_builder.pending_compression()

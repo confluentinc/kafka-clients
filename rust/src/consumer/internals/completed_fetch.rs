@@ -51,8 +51,11 @@
 //! - Iteration is lazy via a `BatchCursor`: records are decoded one at a
 //!   time, on demand, by walking the current batch's record bytes with a
 //!   byte cursor. We never materialize a `Vec<DefaultRecord>` of owned
-//!   copies — neither across batches nor within a batch. Compressed batches
-//!   are decompressed off the application's task: as soon as the fetch is
+//!   copies — neither across batches nor within a batch. Batches of a codec
+//!   the CPU pool decompresses, gzip only (`cpu_pool::decompresses`: snappy,
+//!   lz4 and zstd decompress faster than a pool job hands off, so the cursor
+//!   reads them, as without a pool, a batch of theirs ending a run like an
+//!   uncompressed one), are decompressed off the application's task: as soon as the fetch is
 //!   offered the CPU pool, queued or being read, its run of compressed
 //!   batches is split into up to [`DECODE_AHEAD_MAX_CHUNKS`] chunks of
 //!   consecutive batches of at least [`DECODE_AHEAD_MIN_CHUNK_BYTES`] on the
@@ -998,7 +1001,7 @@ const DECODE_AHEAD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The smallest chunk of batches, by their size on the wire (whole batches,
 /// headers included), a consumer decodes ahead of its cursor on the CPU pool
-/// as one job ([`ChunkDecode::run`]), whatever the codec. A fetch
+/// as one job ([`ChunkDecode::run`]), whatever the codec it decodes ahead. A fetch
 /// holding this or less from its first batch not yet installed or decoded
 /// ahead to its end is read by the cursor, as `poll()` reaches its records,
 /// as it is without a pool; a larger one is split into chunks of at least
@@ -1541,8 +1544,8 @@ impl DecodeAhead {
     /// Starts decoding `chunk`, consecutive batches of `buffer`, the fetch's
     /// records, as one job in `slot` ([`ChunkDecode::run`]), and adds their
     /// decodings to `decode_ahead`, in batch order. Each batch is what
-    /// [`Self::decodable`] read from its header at its start: a compressed
-    /// data batch whose header passes the size, magic and header checks the
+    /// [`Self::decodable`] read from its header at its start: a data batch
+    /// of a codec the pool decompresses (`cpu_pool::decompresses`) whose header passes the size, magic and header checks the
     /// cursor makes before it reads one ([`CompletedFetch::load_next_batch`]),
     /// and which declares records to read. Any other batch is left to the
     /// cursor, which reads it or reports it: this is an optimisation only, so
@@ -1645,7 +1648,9 @@ impl DecodeAhead {
         let batch = DefaultRecordBatchRef::new(batch_bytes).ok()?;
         let compression_type = batch.try_compression_type().ok()?;
         let records_count = batch.records_count();
-        if compression_type == CompressionType::None || batch.is_control_batch() || records_count <= 0 {
+        // Only a codec the pool decompresses (`cpu_pool::decompresses`): the cursor reads the
+        // others as it reaches them, as without a pool.
+        if !cpu_pool::decompresses(compression_type) || batch.is_control_batch() || records_count <= 0 {
             return None;
         }
         Some(DecodableBatch { size, compression_type, magic: batch.magic(), records_count })
@@ -5476,6 +5481,24 @@ mod tests {
         .collect()
     }
 
+    /// The enabled codecs the CPU pool decompresses: a consumer decodes their
+    /// batches ahead (`cpu_pool::decompresses`).
+    fn pooled_codecs() -> Vec<Compression> {
+        codecs()
+            .into_iter()
+            .filter(|compression| cpu_pool::decompresses(compression.compression_type()))
+            .collect()
+    }
+
+    /// The enabled codecs the CPU pool does not decompress: the cursor reads
+    /// their batches, as without a pool.
+    fn inline_codecs() -> Vec<Compression> {
+        codecs()
+            .into_iter()
+            .filter(|compression| !cpu_pool::decompresses(compression.compression_type()))
+            .collect()
+    }
+
     /// Rebuilds the uncompressed `batch` around `records`, a records section of
     /// the test's choosing given in pieces, compressed with `compression`. Each
     /// piece is written to the codec with its own write, so a piece per record
@@ -5533,13 +5556,18 @@ mod tests {
     /// ahead of the cursor ([`ChunkDecode`]), so the fault is met by that
     /// read-ahead and reported where the cursor reaches it.
     fn records_then_fault(buf: &[u8], check_crcs: bool) -> (Vec<i64>, Error) {
-        let compressed = buf[RecordBatch::ATTRIBUTES_OFFSET + 1] & 0x07 != 0;
+        let codec = CompressionType::for_id(buf[RecordBatch::ATTRIBUTES_OFFSET + 1] & 0x07).unwrap();
+        let decoded_ahead = cpu_pool::decompresses(codec);
         let mut cf = new_completed_fetch(0, buf.to_vec());
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, check_crcs);
         let first = cf
             .fetch_records_now::<String, String>(&config, &StringDeserializer, &StringDeserializer, 10)
             .expect("the records before the fault are returned");
-        assert_eq!(usize::from(compressed), cf.decoded_ahead_batches, "the batch was decoded ahead");
+        assert_eq!(
+            usize::from(decoded_ahead),
+            cf.decoded_ahead_batches,
+            "decoded ahead for {codec}"
+        );
         let err = cf
             .fetch_records_now::<String, String>(&config, &StringDeserializer, &StringDeserializer, 10)
             .expect_err("the fault surfaces on the next call");
@@ -6419,7 +6447,7 @@ mod tests {
             let (size, second_size_length) =
                 ByteUtils::read_varint(&records[size_length + size as usize..]).expect("a record starts with its size");
             assert_eq!(total, second_size_length + size as usize, "the record is {total} bytes long");
-            for compression in codecs() {
+            for compression in pooled_codecs() {
                 assert!(
                     compression.decompression_output_size().expect("a codec has a buffer size") < total,
                     "{compression:?}: the record is bigger than the read buffer"
@@ -6574,7 +6602,7 @@ mod tests {
             };
             let (_, plain_records, plain_kept, plain_kept_by_first) = fetch_keeping(batch.clone());
             assert_eq!(1, plain_records.len(), "{shape}");
-            for compression in codecs() {
+            for compression in pooled_codecs() {
                 let buf = compressed_by_record(&batch, &compression);
                 let compressed_size = buf.len() - RecordBatch::RECORD_BATCH_OVERHEAD;
                 let (decoded_ahead, records, kept, kept_by_first) = fetch_keeping(buf);
@@ -6961,7 +6989,7 @@ mod tests {
         let plain = allocations(new_completed_fetch_reading_inline(0, batch.clone(), pool()), false);
         let ahead_budget = plain + STREAM_BUDGET;
         let cursor_budget = plain + RECORD_COUNT as usize + STREAM_BUDGET;
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let compressed = compressed_by_record(&batch, &compression);
             let ahead = allocations(new_completed_fetch(0, compressed.clone()), true);
             assert!(
@@ -6995,7 +7023,7 @@ mod tests {
     /// unread.
     #[test]
     fn test_compressed_batches_decoded_ahead_reuse_one_read_buffer_from_the_fetch_pool() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let size = compression.decompression_output_size().expect("a codec has a buffer size");
             // Read whole, then dropped.
             let pool = Arc::new(BufferSupplier::create());
@@ -7059,7 +7087,7 @@ mod tests {
             });
             started
         };
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let buffer = FetchBuffer::with_decode_slots(2);
             buffer.add_all((0..4).map(|n| {
                 new_completed_fetch_reading_inline(
@@ -7332,7 +7360,7 @@ mod tests {
     fn test_a_batch_after_a_skipped_batch_is_awaited_not_blocked_on() {
         const PRODUCER_ID: i64 = 42;
         let config = |isolation| make_fetch_config(isolation, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let first = new_multi_batch_records(0, 1, 3, compression.clone());
             let control = {
                 let mut buf = first.clone();
@@ -7506,7 +7534,7 @@ mod tests {
     /// chunk, and every record comes out once, in order.
     #[test]
     fn test_every_compressed_batch_of_a_fetch_is_decoded_ahead() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut cf = new_completed_fetch(0, new_multi_batch_records(0, 4, 3, compression.clone()));
             assert_eq!(
                 1, cf.decodes_started,
@@ -7555,7 +7583,7 @@ mod tests {
     /// the same result.
     #[test]
     fn test_a_batch_below_the_minimum_size_is_read_by_the_cursor() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             // A valid batch, and one whose records end inside its second record.
             for buf in [
                 new_multi_batch_records(0, 1, 3, compression.clone()),
@@ -7602,7 +7630,7 @@ mod tests {
     /// once, in order, every batch from its chunk's job.
     #[test]
     fn test_a_fetch_mixing_small_and_large_batches_reads_every_record_in_order() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             // (records, large) per batch.
             let layout = [(1, false), (40, true), (1, false), (40, true), (40, true), (1, false)];
             let mut buf = Vec::new();
@@ -7708,7 +7736,7 @@ mod tests {
     #[test]
     fn test_a_fetch_decodes_ahead_as_many_chunks_as_it_gets_slots() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts) = batches_with_starts(6, 3, &compression);
             let budget = batch_budget(4);
             let mut cf = fetch_with_budget(buf, &budget);
@@ -7756,7 +7784,7 @@ mod tests {
     #[test]
     fn test_decodings_finishing_out_of_order_are_consumed_in_order() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts) = batches_with_starts(6, 3, &compression);
             let budget = batch_budget(4);
             let mut cf = fetch_with_budget_not_started(buf, &budget);
@@ -7839,7 +7867,7 @@ mod tests {
     #[test]
     fn test_a_decoding_no_pool_thread_started_is_read_by_the_cursor() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             // Valid batches, and a batch whose records end inside its second
             // record, after a valid one.
             let (valid, _) = batches_with_starts(3, 3, &compression);
@@ -7900,7 +7928,7 @@ mod tests {
     #[test]
     fn test_a_running_decoding_is_awaited_by_the_cursor() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (valid, _) = batches_with_starts(3, 3, &compression);
             let faulting = compressed_batch(2, 2, 3, &compression);
             for buf in [valid, faulting] {
@@ -7980,7 +8008,7 @@ mod tests {
     #[test]
     fn test_an_aborted_batch_in_the_window_is_skipped() {
         const PRODUCER_ID: i64 = 42;
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut buf = new_multi_batch_records(0, 2, 3, compression.clone());
             let aborted_start = buf.len();
             buf.extend_from_slice(&batch_full(6, 2, PRODUCER_ID, true, false));
@@ -8026,7 +8054,7 @@ mod tests {
     #[test]
     fn test_no_decoding_is_started_for_the_batch_the_cursor_installs_now() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts) = batches_with_starts(4, 3, &compression);
             let budget = batch_budget(4);
             let mut cf = fetch_with_budget_not_started(buf, &budget);
@@ -8070,7 +8098,7 @@ mod tests {
     fn test_the_window_resumes_past_the_batch_after_a_skipped_batch() {
         const PRODUCER_ID: i64 = 42;
         let config = make_fetch_config(IsolationLevel::ReadCommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut buf = new_multi_batch_records(0, 1, 3, compression.clone());
             buf.extend_from_slice(&batch_full(3, 2, PRODUCER_ID, true, false));
             buf.extend_from_slice(&new_multi_batch_records(5, 1, 3, compression.clone()));
@@ -8288,7 +8316,7 @@ mod tests {
     /// one slot each, and reads every record from them.
     #[test]
     fn test_a_queued_fetch_starts_all_its_chunks() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts, size) = same_size_batches(10, &compression);
             let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
             let expected = fetch_all_lengths(&mut inline, 2);
@@ -8346,7 +8374,7 @@ mod tests {
     /// many slots are free, and a fetch of the floor or less into none.
     #[test]
     fn test_a_fetch_is_split_into_at_most_max_chunks() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts, size) = same_size_batches(10, &compression);
             for max_chunks in [1, 2, 3, 4] {
                 let budget = DecodeBudget::with_policy(8, size, max_chunks);
@@ -8386,7 +8414,7 @@ mod tests {
     #[test]
     fn test_a_fetch_short_of_slots_starts_its_other_chunks_with_the_same_marks() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts, size) = same_size_batches(10, &compression);
             let budget = DecodeBudget::with_policy(1, size, 4);
             let buffer = FetchBuffer::with_decode_budget_for_test(Arc::clone(&budget));
@@ -8437,7 +8465,7 @@ mod tests {
     /// again, the fetch returns every record once, in order.
     #[test]
     fn test_parking_a_fetch_gives_its_whole_window_back() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts) = batches_with_starts(6, 3, &compression);
             let budget = batch_budget(4);
             let mut cf = fetch_with_budget_not_started(buf, &budget);
@@ -8475,17 +8503,21 @@ mod tests {
     #[test]
     fn test_a_batch_not_decoded_ahead_ends_the_window() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             // Two batches before the separator and three after it.
             let large: Vec<Vec<u8>> = [0, 3, 7, 10, 13]
                 .into_iter()
                 .map(|base| new_multi_batch_records(base, 1, 3, compression.clone()))
                 .collect();
             let min = large.iter().map(Vec::len).min().expect("batches");
-            let separators: [(&str, Vec<u8>, i64); 2] = [
-                ("control", marker_batch(6, 1, 42, ControlRecordType::Commit), 0),
-                ("uncompressed", new_records(6, 1, 6), 1),
+            let mut separators: Vec<(String, Vec<u8>, i64)> = vec![
+                ("control".to_string(), marker_batch(6, 1, 42, ControlRecordType::Commit), 0),
+                ("uncompressed".to_string(), new_records(6, 1, 6), 1),
             ];
+            // A batch of a codec the pool does not decompress ends the window too.
+            for cheap in inline_codecs() {
+                separators.push((format!("{cheap:?}"), new_multi_batch_records(6, 1, 1, cheap), 1));
+            }
             for (name, separator, returned) in separators {
                 let mut buf = [&large[0][..], &large[1][..]].concat();
                 let separator_start = buf.len();
@@ -8550,7 +8582,12 @@ mod tests {
             for (n, (cf, read)) in fetches.iter().zip(&read).enumerate() {
                 let base = n as i64 * 100;
                 assert_eq!((base..base + 12).collect::<Vec<_>>(), *read, "{compression:?}, fetch {n}");
-                assert_eq!(3, cf.decoded_ahead_batches, "{compression:?}, fetch {n}: each by the pool");
+                let pooled = cpu_pool::decompresses(compression.compression_type());
+                assert_eq!(
+                    if pooled { 3 } else { 0 },
+                    cf.decoded_ahead_batches,
+                    "{compression:?}, fetch {n}: each by the pool, or by the cursor"
+                );
                 assert_eq!(0, cf.decodes_claimed, "{compression:?}, fetch {n}");
             }
         }
@@ -8579,7 +8616,7 @@ mod tests {
             cf.fetch_records_now::<bytes::Bytes, bytes::Bytes>(&config, &deserializer, &deserializer, max_records)
                 .expect("the records are valid")
         };
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut cf = new_completed_fetch(0, compressed_by_record(&batch, &compression));
             settle_decode_ahead(&cf);
             let mut read = fetch(&mut cf, 1);
@@ -8643,7 +8680,7 @@ mod tests {
     #[test]
     fn test_fetch_records_dropped_while_a_decoding_runs_resumes_on_the_next_call() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let gate = Arc::new(DecodeGate::default());
             let mut cf = with_decode_hook(gate.hook(), || {
                 new_completed_fetch(0, new_multi_batch_records(0, 2, 3, compression.clone()))
@@ -8951,7 +8988,7 @@ mod tests {
     /// with nothing decoded ahead.
     #[test]
     fn test_small_batches_are_decoded_ahead_in_groups_of_the_minimum() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts, size) = same_size_batches(10, &compression);
             let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
             let expected = fetch_all_lengths(&mut inline, 2);
@@ -9003,7 +9040,7 @@ mod tests {
     /// records. One holding exactly the minimum is one group.
     #[test]
     fn test_a_fetch_below_the_minimum_starts_no_job() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts, _) = same_size_batches(4, &compression);
             let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
             let expected = fetch_all_lengths(&mut inline, 2);
@@ -9039,7 +9076,7 @@ mod tests {
     /// its own, as before groups; the small batch after the last one joins it.
     #[test]
     fn test_a_large_batch_is_a_group_of_its_own() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let large = new_multi_batch_records(0, 1, 40, compression.clone());
             let mut buf = large.clone();
             buf.extend_from_slice(&new_multi_batch_records(40, 1, 40, compression.clone()));
@@ -9178,7 +9215,7 @@ mod tests {
     /// for a group, are decoded ahead as one.
     #[test]
     fn test_a_group_starts_past_a_marker_that_cut_the_one_before_it_short() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let size = fixed_batch(0, Some(&compression)).len();
             let mut buf = Vec::new();
             for base in [0, 3] {
@@ -9232,7 +9269,7 @@ mod tests {
     /// job when it reaches the minimum.
     #[test]
     fn test_a_group_cut_short_at_the_minimum_gets_its_job() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (mut buf, starts, size) = same_size_batches(4, &compression);
             let marker = marker_batch(12, 1, 7, ControlRecordType::Commit);
             assert!(marker.len() < 4 * size, "{compression:?}: the marker is too small for a group");
@@ -9255,7 +9292,7 @@ mod tests {
     /// started or waits for them; every batch is read through its group.
     #[test]
     fn test_many_small_batches_in_groups_read_as_inline() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, _, size) = same_size_batches(20, &compression);
             let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
             let expected = fetch_all_lengths(&mut inline, 2);
@@ -9293,7 +9330,7 @@ mod tests {
     #[cfg(feature = "gzip")]
     #[test]
     fn test_a_corrupt_batch_in_a_group_fails_where_it_fails_without_one() {
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             for resign in [false, true] {
                 let (mut buf, starts, _) = same_size_batches(6, &compression);
                 buf[starts[2] + RecordBatch::ATTRIBUTES_OFFSET + 1] &= !0x07;
@@ -9337,7 +9374,7 @@ mod tests {
     #[test]
     fn test_an_aborted_batch_in_a_group_is_skipped() {
         const PRODUCER_ID: i64 = 42;
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut buf = new_multi_batch_records(0, 2, 3, compression.clone());
             let aborted_start = buf.len();
             buf.extend_from_slice(&batch_full(6, 2, PRODUCER_ID, true, false));
@@ -9384,7 +9421,7 @@ mod tests {
     #[test]
     fn test_fetch_records_dropped_while_a_group_runs_resumes_on_the_next_call() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts, _) = same_size_batches(4, &compression);
             let budget = DecodeBudget::with_policy(2, buf.len() - 1, 4);
             let gate = Arc::new(DecodeGate::default());
@@ -9424,7 +9461,7 @@ mod tests {
     #[test]
     fn test_a_partly_run_group_gives_its_slot_back_when_given_up() {
         for action in ["park", "drain", "drop", "error"] {
-            for compression in codecs() {
+            for compression in pooled_codecs() {
                 let (mut buf, starts, _) = same_size_batches(4, &compression);
                 if action == "error" {
                     buf[starts[0] + RecordBatch::CRC_OFFSET] ^= 0xFF;
@@ -9520,7 +9557,7 @@ mod tests {
     #[test]
     fn test_a_group_decodes_ahead_at_most_the_cap() {
         const VALUE_SIZE: usize = 1 << 20;
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut buf = Vec::new();
             for offset in 0..8 {
                 buf.extend_from_slice(&text_batch(offset, VALUE_SIZE, &compression));
@@ -9578,6 +9615,87 @@ mod tests {
         }
     }
 
+    /// A batch of a codec the pool does not decompress (snappy, lz4, zstd:
+    /// `cpu_pool::decompresses`) starts no job, even with free slots and no
+    /// floor, and is read by the cursor, the records and their values those
+    /// of a fetch with no budget.
+    #[test]
+    fn test_a_codec_the_pool_does_not_decompress_is_read_by_the_cursor() {
+        let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
+        for compression in inline_codecs() {
+            let buf = new_multi_batch_records(0, 4, 3, compression.clone());
+            let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
+            let expected = read_values_to_end_or_fault(&mut inline, &config);
+            assert_eq!(
+                (0..12).collect::<Vec<i64>>(),
+                expected.0.iter().map(|(offset, _)| *offset).collect::<Vec<_>>(),
+                "{compression:?}"
+            );
+            assert_eq!(None, expected.1, "{compression:?}");
+
+            let budget = batch_budget(4);
+            let mut cf = fetch_with_budget(buf, &budget);
+            assert!(cf.decode_ahead.is_empty(), "{compression:?}");
+            assert_eq!(Some(0), cf.undecodable_batch, "{compression:?}");
+            assert_eq!(4, budget.free_slots_for_test(), "{compression:?}: no slot taken");
+            assert_eq!(expected, read_values_to_end_or_fault(&mut cf, &config), "{compression:?}");
+            assert_eq!(
+                (0, 0, 0),
+                (cf.decodes_started, cf.decoded_ahead_batches, cf.decodes_claimed),
+                "{compression:?}: no job"
+            );
+            assert_eq!(4, budget.free_slots_for_test(), "{compression:?}");
+        }
+    }
+
+    /// A fetch mixing gzip batches with a batch of a codec the pool does not
+    /// decompress decodes the gzip batches ahead and leaves the other to the
+    /// cursor: that batch ends the run, as an uncompressed one does, and once
+    /// the cursor has installed it a new run starts from the batch after it.
+    /// Every record is returned once, in order, with the values of a fetch
+    /// with no budget.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn test_a_fetch_mixing_gzip_with_a_cheap_codec_decodes_only_the_gzip_batches_ahead() {
+        let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
+        let gzip = Compression::gzip().build();
+        for cheap in inline_codecs() {
+            let codecs = [&gzip, &gzip, &cheap, &gzip, &gzip];
+            let mut buf = Vec::new();
+            let mut starts = Vec::new();
+            for (n, compression) in (0..).zip(codecs) {
+                starts.push(buf.len());
+                buf.extend_from_slice(&new_multi_batch_records(n * 3, 1, 3, compression.clone()));
+            }
+            let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
+            let expected = read_values_to_end_or_fault(&mut inline, &config);
+            assert_eq!(
+                ((0..15).collect::<Vec<i64>>(), None),
+                (
+                    expected.0.iter().map(|(offset, _)| *offset).collect::<Vec<_>>(),
+                    expected.1.clone()
+                ),
+                "{cheap:?}"
+            );
+
+            let budget = batch_budget(4);
+            let mut cf = fetch_with_budget(buf, &budget);
+            assert_eq!(
+                vec![vec![starts[0]], vec![starts[1]]],
+                decoding_groups(&cf),
+                "{cheap:?}: the run stops before the {cheap:?} batch"
+            );
+            assert_eq!(Some(starts[2]), cf.undecodable_batch, "{cheap:?}");
+            assert_eq!(expected, read_values_to_end_or_fault(&mut cf, &config), "{cheap:?}");
+            assert_eq!(
+                (4, 4),
+                (cf.decodes_started, cf.decoded_ahead_batches),
+                "{cheap:?}: the four gzip batches by the pool, resumed after the {cheap:?} batch"
+            );
+            wait_for_free_slots(&budget, 4);
+        }
+    }
+
     /// A batch in the middle of a chunk read ahead by one job that fails its
     /// checksum fails, under `check.crcs`, at that batch, after every record
     /// before it is returned, with the text the cursor reports when it reads
@@ -9586,13 +9704,21 @@ mod tests {
     #[test]
     fn test_a_checksum_failure_in_a_chunk_read_ahead_fails_at_its_batch() {
         for compression in codecs() {
+            // A codec the pool does not decompress is read by the cursor alone.
+            let pooled = cpu_pool::decompresses(compression.compression_type());
             for check_crcs in [true, false] {
                 let (mut buf, starts) = batches_with_starts(4, 3, &compression);
                 buf[starts[2] + RecordBatch::CRC_OFFSET] ^= 0xFF;
                 let config = make_fetch_config(IsolationLevel::ReadUncommitted, check_crcs);
                 let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
                 let expected = read_values_to_end_or_fault(&mut inline, &config);
-                let mut cf = fetch_as_one_chunk(buf);
+                let mut cf = if pooled {
+                    fetch_as_one_chunk(buf)
+                } else {
+                    let cf = new_completed_fetch(0, buf);
+                    assert!(cf.decode_ahead.is_empty(), "{compression:?}: no chunk");
+                    cf
+                };
                 let read = read_values_to_end_or_fault(&mut cf, &config);
                 assert_eq!(expected, read, "{compression:?} check.crcs={check_crcs}");
                 if check_crcs {
@@ -9605,10 +9731,14 @@ mod tests {
                         "{compression:?}: {:?}",
                         read.1
                     );
-                    assert_eq!(2, cf.decoded_ahead_batches, "{compression:?}: those before it from the job");
+                    assert_eq!(
+                        if pooled { 2 } else { 0 },
+                        cf.decoded_ahead_batches,
+                        "{compression:?}: those before it from the job"
+                    );
                 } else {
                     assert_eq!((12, None), (read.0.len(), read.1.clone()), "{compression:?}");
-                    assert_eq!(4, cf.decoded_ahead_batches, "{compression:?}");
+                    assert_eq!(if pooled { 4 } else { 0 }, cf.decoded_ahead_batches, "{compression:?}");
                 }
             }
         }
@@ -9622,7 +9752,7 @@ mod tests {
     #[test]
     fn test_a_corrupt_stream_in_a_chunk_read_ahead_fails_where_the_cursor_fails() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (valid, starts) = batches_with_starts(2, 3, &compression);
             // Garbled as a gzip stream, whatever its codec was, and re-signed.
             let garbled = {
@@ -9673,7 +9803,7 @@ mod tests {
     fn test_an_aborted_batch_inside_a_chunk_read_ahead_raises_nothing() {
         const PRODUCER_ID: i64 = 42;
         let config = make_fetch_config(IsolationLevel::ReadCommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut buf = new_multi_batch_records(0, 2, 3, compression.clone());
             let aborted_start = buf.len();
             buf.extend_from_slice(&batch_full(6, 2, PRODUCER_ID, true, false));
@@ -9718,7 +9848,7 @@ mod tests {
     fn test_a_chunk_capped_part_way_leaves_the_rest_to_the_cursor_with_the_same_records() {
         const VALUE_SIZE: usize = 1 << 20;
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let mut buf = Vec::new();
             for offset in 0..7 {
                 buf.extend_from_slice(&text_batch(offset, VALUE_SIZE, &compression));
@@ -9740,7 +9870,7 @@ mod tests {
     #[test]
     fn test_the_first_chunk_is_read_while_the_second_still_decodes() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-        for compression in codecs() {
+        for compression in pooled_codecs() {
             let (buf, starts, _) = same_size_batches(4, &compression);
             let budget = DecodeBudget::with_policy(2, 0, 2);
             let mut cf = fetch_with_budget_not_started(buf, &budget);
