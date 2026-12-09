@@ -122,7 +122,7 @@ def integrationTest = tasks.register('integrationTest', Test) {
     useJUnitPlatform()
     systemProperty 'mockinjector.image',
         providers.gradleProperty('mockinjectorImage')
-            .orElse('confluent-kafka-rust/kafka-mockinjector:dev').get()
+            .orElse('confluent-kafka-rust/kafka-mockinjector:4.4.0-dev').get()
     outputs.upToDateWhen { false }
     testLogging {
         events = ['passed', 'failed', 'skipped']

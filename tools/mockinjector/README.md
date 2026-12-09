@@ -9,8 +9,10 @@ It is a javaagent loaded into the broker JVM that:
 - returns a registration id, which can then be unregistered (the original bytecode is
   restored), registered again, or deleted (its classes become unloadable).
 
-The `Dockerfile` builds `apache/kafka` with the agent and a JDK preinstalled. It is meant
-for the client integration tests in this repository.
+The `Dockerfile` builds `apache/kafka` with the agent and a JDK preinstalled. It is the
+broker image of the Rust integration tests in this repository
+(`rust/tests/common/kafka_cluster.rs`): every node of a test cluster runs it, and the
+`rust/Makefile` targets that run those tests build it first (`mockinjector-image`).
 
 > **Security.** The gRPC endpoint runs arbitrary code inside the broker, unauthenticated.
 > The image is for local tests only. Never publish it or expose its port beyond the test
@@ -22,19 +24,22 @@ Every target runs in Docker (`gradle:9-jdk25`), so no host JDK or Gradle is need
 
 ```sh
 make -C tools/mockinjector test               # unit tests
-make -C tools/mockinjector image              # confluent-kafka-rust/kafka-mockinjector:dev
+make -C tools/mockinjector image              # confluent-kafka-rust/kafka-mockinjector:4.4.0-dev
 make -C tools/mockinjector integration-test   # builds the image, then the Testcontainers test
 ```
 
-Variables: `KAFKA_VERSION` (base image tag, default `4.4.0`), `MULTILANG_IMAGE_TAG`
-(image tag, default `dev`), `IMAGE` (full image name). Gradle caches go to the
+Variables: `KAFKA_VERSION` (base image tag, default `4.4.0`), overridden by
+`INTEGRATION_TEST_BROKER_TAG` when that is set, as for the Rust integration tests;
+`MULTILANG_IMAGE_TAG` (default `dev`); `IMAGE` (full image name, default
+`confluent-kafka-rust/kafka-mockinjector:<KAFKA_VERSION>-<MULTILANG_IMAGE_TAG>`, the
+name the Rust harness runs). Gradle caches go to the
 git-ignored `tools/mockinjector/.gradle-home`.
 
 Run the image like `apache/kafka`:
 
 ```sh
 docker run --rm -e CLUSTER_ID=4L6g3nShT-eMCtK--X86sw \
-    -p 9092:9092 -p 50051:50051 confluent-kafka-rust/kafka-mockinjector:dev
+    -p 9092:9092 -p 50051:50051 confluent-kafka-rust/kafka-mockinjector:4.4.0-dev
 ```
 
 The broker logs `MockInjector gRPC server listening on port 50051` once the server is up;

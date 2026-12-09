@@ -20,7 +20,7 @@
 #
 # Build from the repository root (tools/mockinjector/Makefile `image`):
 #   docker build -f tools/mockinjector/Dockerfile \
-#       --build-arg KAFKA_VERSION=4.4.0 -t confluent-kafka-rust/kafka-mockinjector:dev .
+#       --build-arg KAFKA_VERSION=4.4.0 -t confluent-kafka-rust/kafka-mockinjector:4.4.0-dev .
 
 ARG KAFKA_VERSION=4.4.0
 

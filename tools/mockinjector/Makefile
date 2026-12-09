@@ -22,9 +22,17 @@
 MOCKINJECTOR_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 REPO_ROOT := $(abspath $(MOCKINJECTOR_DIR)/../..)
 
+# The Apache Kafka version of the base image. INTEGRATION_TEST_BROKER_TAG, the
+# variable that picks the broker version of the Rust integration tests
+# (rust/tests/common/kafka_cluster.rs), overrides it when set, so one variable
+# drives both the harness and this build. The image is tagged
+# <KAFKA_VERSION>-<MULTILANG_IMAGE_TAG>, the tag the harness runs.
 KAFKA_VERSION ?= 4.4.0
+ifneq ($(strip $(INTEGRATION_TEST_BROKER_TAG)),)
+KAFKA_VERSION := $(strip $(INTEGRATION_TEST_BROKER_TAG))
+endif
 MULTILANG_IMAGE_TAG ?= dev
-IMAGE ?= confluent-kafka-rust/kafka-mockinjector:$(MULTILANG_IMAGE_TAG)
+IMAGE ?= confluent-kafka-rust/kafka-mockinjector:$(KAFKA_VERSION)-$(MULTILANG_IMAGE_TAG)
 GRADLE_IMAGE ?= gradle:9-jdk25
 DOCKER_SOCKET ?= /var/run/docker.sock
 
