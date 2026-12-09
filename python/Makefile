@@ -200,8 +200,9 @@ test-verifiable-clients: venv
 # container arms passed, only that this host cannot build the Linux images.
 #
 # The image builds are invoked *inside* the recipe (rather than as
-# prerequisites) so the skip also short-circuits the Docker builds. The images
-# build the binding themselves, so only the Rust library comes first.
+# prerequisites) so the skip also short-circuits the Docker builds: the gRPC
+# server images and the broker image (rust/Makefile's mockinjector-image). The
+# images build the binding themselves, so only the Rust library comes first.
 test-integration: rust-lib
 	@if [ "$$(uname -s)" != "Linux" ]; then \
 		printf '\n========================================================================\n'; \
@@ -217,6 +218,7 @@ test-integration: rust-lib
 		printf '========================================================================\n\n'; \
 	else \
 		$(call selected_run,--section python.grpc -- $(MAKE) -C $(CURDIR) grpc-image grpc-image-async) && \
+		$(call selected_run,--section python.grpc -- $(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image) && \
 		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-python; \
 	fi
 
@@ -233,6 +235,7 @@ test-integration-sasl-ssl:
 # (MULTILANG_BACKEND_MODE=native, rust/tests/common/backend_pool.rs): only the
 # broker runs in Docker. Used on macOS; also works on Linux.
 test-integration-native: grpc-native
+	$(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image
 	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-python-native
 
 # A latency smoke run at a fixed low rate (100 rps, p99 budget), like the Rust

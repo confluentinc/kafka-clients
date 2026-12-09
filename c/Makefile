@@ -93,8 +93,11 @@ test-unit: build
 # skipped in CI, which runs on Linux. The skip is honest -- it never claims the
 # container arm passed, only that this host cannot build the Linux image.
 #
-# The image build is invoked *inside* the recipe (rather than as a
-# prerequisite) so the skip also short-circuits the Docker build.
+# The image builds are invoked *inside* the recipe (rather than as
+# prerequisites) so the skip also short-circuits the Docker builds: the gRPC
+# server image and the broker image (rust/Makefile's mockinjector-image),
+# which the harness runs and rust/Makefile's test-integration-grpc-c does not
+# build.
 test-integration: rust-lib
 	@if [ "$$(uname -s)" != "Linux" ]; then \
 		printf '\n========================================================================\n'; \
@@ -110,6 +113,7 @@ test-integration: rust-lib
 		printf '========================================================================\n\n'; \
 	else \
 		$(call selected_run,--section c.integration -- $(MAKE) -C $(CURDIR) grpc-image) && \
+		$(call selected_run,--section c.integration -- $(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image) && \
 		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-c; \
 	fi
 
@@ -126,6 +130,7 @@ test-integration-sasl-ssl:
 # (MULTILANG_BACKEND_MODE=native, rust/tests/common/backend_pool.rs): only the
 # broker runs in Docker. Used on macOS; also works on Linux.
 test-integration-native: grpc-native
+	$(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image
 	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-c-native
 
 # C producer performance benchmark (opt-in; needs a reachable broker). Same

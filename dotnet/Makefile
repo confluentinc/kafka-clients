@@ -159,7 +159,8 @@ grpc-native-aot: rust-lib
 # Grpc.Tools has no macOS arm64 protoc, and its macosx_x64 one runs under Rosetta 2.
 #
 # The image builds are invoked *inside* the recipe (rather than as prerequisites)
-# so the skip also short-circuits the Docker builds.
+# so the skip also short-circuits the Docker builds: the gRPC server images and
+# the broker image (rust/Makefile's mockinjector-image).
 test-integration: rust-lib
 	@if [ "$$(uname -s)" != "Linux" ]; then \
 		printf '\n========================================================================\n'; \
@@ -175,6 +176,7 @@ test-integration: rust-lib
 		printf '========================================================================\n\n'; \
 	else \
 		$(call selected_run,--section dotnet.grpc -- $(MAKE) -C $(CURDIR) grpc-image grpc-image-async) && \
+		$(call selected_run,--section dotnet.grpc -- $(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image) && \
 		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-dotnet; \
 	fi
 
@@ -189,7 +191,8 @@ test-integration-sasl-ssl:
 
 # The same container arm against the Native AOT images (grpc-image-aot,
 # grpc-image-async-aot), which the harness runs under the tag
-# $(MULTILANG_IMAGE_TAG)-aot. Off Linux it skips, for test-integration's reason;
+# $(MULTILANG_IMAGE_TAG)-aot, and so the broker image tagged
+# <Kafka version>-$(MULTILANG_IMAGE_TAG)-aot, built here too. Off Linux it skips, for test-integration's reason;
 # there the AOT arms run natively (test-integration-native-aot). The images go
 # with `MULTILANG_IMAGE_TAG=<tag>-aot make clean-grpc-images`.
 test-integration-aot: rust-lib
@@ -199,6 +202,7 @@ test-integration-aot: rust-lib
 		printf 'Run the AOT arms natively on this host with: make -C dotnet test-integration-native-aot\n\n'; \
 	else \
 		$(call selected_run,--section dotnet.grpc -- $(MAKE) -C $(CURDIR) grpc-image-aot grpc-image-async-aot) && \
+		$(call selected_run,--section dotnet.grpc -- $(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image MULTILANG_IMAGE_TAG=$(MULTILANG_IMAGE_TAG)-aot) && \
 		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-dotnet MULTILANG_IMAGE_TAG=$(MULTILANG_IMAGE_TAG)-aot; \
 	fi
 
@@ -207,12 +211,14 @@ test-integration-aot: rust-lib
 # broker runs in Docker. Used on macOS; also works on Linux. Needs the .NET 10
 # SDK on PATH (grpc-native).
 test-integration-native: grpc-native
+	$(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image
 	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-dotnet-native
 
 # The same arms against the Native AOT build of the server and binding
 # (grpc-native-aot), which the harness runs without the dotnet host. Besides the
 # .NET 10 SDK it needs the platform's C toolchain.
 test-integration-native-aot: grpc-native-aot
+	$(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image
 	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-dotnet-native-aot
 
 # The Rust library the .NET binding loads, built by rust/Makefile: the debug
@@ -359,6 +365,7 @@ test-examples-dotnet: build-dotnet
 
 test-examples-integration-dotnet: rust-lib
 	$(DOTNET) build -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) $(EXAMPLES_SOLUTION)
+	$(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image
 	ADMIN_EXAMPLES_DOTNET=$(REPO_ROOT)/dotnet/examples/AdminApis/bin/$(DOTNET_CONFIG)/net10.0/AdminApis.dll \
 		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-admin-examples-dotnet
 

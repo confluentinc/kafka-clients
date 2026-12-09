@@ -15,7 +15,10 @@
 # (confluent-kafka-rust/{python,python-async,c,dotnet,dotnet-async}-grpc-server).
 # python/Makefile, c/Makefile and dotnet/Makefile build them under it and
 # rust/tests/common/backend_pool.rs runs them under it (the variable reaches
-# cargo through the environment). Set it per worktree, e.g.
+# cargo through the environment). It is also the suffix of the integration
+# tests' broker image, confluent-kafka-rust/kafka-mockinjector:<Kafka
+# version>-<tag> (tools/mockinjector, rust/tests/common/kafka_cluster.rs).
+# Set it per worktree, e.g.
 # `MULTILANG_IMAGE_TAG=mlconv-1234 make build-grpc-images`, so concurrent
 # sessions on one host do not overwrite each other's images.
 MULTILANG_IMAGE_TAG ?= dev
