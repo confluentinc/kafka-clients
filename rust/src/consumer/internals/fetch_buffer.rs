@@ -142,11 +142,12 @@ impl FetchBuffer {
     }
 
     /// Constructs an empty fetch buffer whose fetches may start at most
-    /// `slots` decode jobs at a time, for compressed batches of any size, so
-    /// a test's small batches are decoded ahead.
+    /// `slots` decode jobs at a time, each fetch decoding its run of
+    /// compressed batches, whatever its size, as one chunk, so a test's small
+    /// batches are decoded ahead one slot per fetch.
     #[cfg(test)]
     pub(crate) fn with_decode_slots(slots: usize) -> Self {
-        Self::with_decode_budget(DecodeBudget::with_slots(slots))
+        Self::with_decode_budget(DecodeBudget::with_slots_and_min_chunk_bytes(slots, 0))
     }
 
     /// Constructs an empty fetch buffer whose fetches decode ahead under
@@ -157,11 +158,12 @@ impl FetchBuffer {
     }
 
     /// Constructs an empty fetch buffer whose fetches may start at most
-    /// `slots` decode jobs at a time, each for a group of compressed batches
-    /// of at least `min_group_bytes` on the wire.
+    /// `slots` decode jobs at a time, a fetch holding more than
+    /// `min_chunk_bytes` of compressed batches on the wire being decoded
+    /// ahead as one chunk.
     #[cfg(test)]
-    pub(crate) fn with_decode_slots_and_min_group_bytes(slots: usize, min_group_bytes: usize) -> Self {
-        Self::with_decode_budget(DecodeBudget::with_slots_and_min_group_bytes(slots, min_group_bytes))
+    pub(crate) fn with_decode_slots_and_min_chunk_bytes(slots: usize, min_chunk_bytes: usize) -> Self {
+        Self::with_decode_budget(DecodeBudget::with_slots_and_min_chunk_bytes(slots, min_chunk_bytes))
     }
 
     fn with_decode_budget(decode_budget: Arc<DecodeBudget>) -> Self {
@@ -179,9 +181,9 @@ impl FetchBuffer {
     /// A fetch that got no slot when it arrived gets one here once the fetches
     /// ahead of it have consumed or dropped theirs; the fetch the collector is
     /// reading starts its own as it moves from batch to batch
-    /// (`CompletedFetch::maybe_start_decode_ahead`). A visited fetch takes as
-    /// many free slots as it can use: up to the budget's window for the fetch
-    /// the application reads, one for any other.
+    /// (`CompletedFetch::maybe_start_decode_ahead`). A visited fetch, queued
+    /// or being read, takes as many free slots as it has chunks left to start
+    /// (`DecodeRun`).
     ///
     /// Only the fetches counted as wanting a slot, those that would start
     /// another decoding, are offered one

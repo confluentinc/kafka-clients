@@ -52,17 +52,19 @@
 //!   time, on demand, by walking the current batch's record bytes with a
 //!   byte cursor. We never materialize a `Vec<DefaultRecord>` of owned
 //!   copies — neither across batches nor within a batch. Compressed batches
-//!   are decompressed off the application's task, in groups of consecutive
-//!   batches of at least [`DECODE_AHEAD_MIN_GROUP_BYTES`] on the wire: the
-//!   fetch decodes its next group on the CPU pool, one job per group
-//!   ([`PendingDecode`]), and while the application reads it up to
-//!   [`DECODE_AHEAD_WINDOW`] consecutive ones, each group reading up to
-//!   [`DECODE_AHEAD_MAX_BYTES`] of its records, each batch's into one chunk
-//!   the records are slices of, and the cursor reads the rest one record at a
-//!   time, as `poll()` asks for them, the way Java's `streamingIterator`
-//!   reads them ([`RecordStream`]), each into a buffer of its own. A fetch
-//!   holding less than a group from a batch to its end has those batches
-//!   read by the cursor alone, as it reaches them, and so is a batch whose
+//!   are decompressed off the application's task: as soon as the fetch is
+//!   offered the CPU pool, queued or being read, its run of compressed
+//!   batches is split into up to [`DECODE_AHEAD_MAX_CHUNKS`] chunks of
+//!   consecutive batches of at least [`DECODE_AHEAD_MIN_CHUNK_BYTES`] on the
+//!   wire ([`DecodeRun`]), one job per chunk ([`PendingDecode`]) decoding
+//!   them in parallel, each chunk reading up to [`DECODE_AHEAD_MAX_BYTES`]
+//!   of its records, each batch's into one chunk of memory the records are
+//!   slices of, and the cursor reads the rest one record at a time, as
+//!   `poll()` asks for them, the way Java's `streamingIterator` reads them
+//!   ([`RecordStream`]), each into a buffer of its own. A fetch holding
+//!   [`DECODE_AHEAD_MIN_CHUNK_BYTES`] or less from a batch to its end has
+//!   those batches read by the cursor alone, as it reaches them, and so is a
+//!   batch whose
 //!   decoding no pool thread has started by then: the cursor waits only for
 //!   a decoding that is running. A whole batch is never decompressed into
 //!   one buffer, since a few kilobytes of compressed data can expand to
@@ -229,47 +231,43 @@ pub(crate) struct CompletedFetch {
     cursor: Option<BatchCursor>,
     /// The next compressed batches, being decoded ahead of the cursor on the
     /// CPU pool ([`PendingDecode`]), in batch order: consecutive batches from
-    /// the one the cursor installs next, in groups decoded by one job each
-    /// ([`DECODE_AHEAD_MIN_GROUP_BYTES`]), each group started once the fetch
-    /// is given a slot of its consumer's [`DecodeBudget`], up to the budget's
-    /// window of groups while the application reads the fetch and one
-    /// otherwise. Kept here rather than in a `fetch_records` future, so a call
-    /// dropped while it waits for a decoding loses nothing.
+    /// the one the cursor installs next, in chunks decoded by one job each
+    /// ([`DecodeRun`]), each chunk started once the fetch is given a slot of
+    /// its consumer's [`DecodeBudget`]. Kept here rather than in a
+    /// `fetch_records` future, so a call dropped while it waits for a
+    /// decoding loses nothing.
     decode_ahead: VecDeque<DecodeAhead>,
-    /// How many groups `decode_ahead` holds a batch of: those whose last
-    /// batch it holds.
-    decode_groups: usize,
     /// The consumer's budget of decodings ahead, given by the [`FetchBuffer`]
     /// the fetch is added to; without one the fetch decodes nothing ahead and
     /// its cursor reads every batch itself.
     decode_budget: Option<Arc<DecodeBudget>>,
-    /// The start of a batch no group is decoded ahead from, as it is not
-    /// decodable ([`DecodeAhead::decodable`]), the fetch holds less than a
-    /// group from it to its end, or the group from it, cut short by a batch
-    /// that is not decodable, is below the minimum, so the fetch does not
-    /// parse its headers again each time it is offered a slot.
+    /// How the run of decodable batches the fetch decodes ahead is split into
+    /// chunks, computed once when the run starts, so the chunks a fetch
+    /// starts later, once it gets a slot, keep the same marks.
+    decode_run: Option<DecodeRun>,
+    /// The start of a batch no chunk is decoded ahead from, as it is not
+    /// decodable ([`DecodeAhead::decodable`]), the fetch holds
+    /// [`DecodeBudget::min_chunk_bytes`] or less from it to its end, or the
+    /// chunk from it, cut short by a batch that is not decodable, holds that
+    /// or less, so the fetch does not parse its headers again each time it
+    /// is offered a slot.
     undecodable_batch: Option<usize>,
-    /// The start of a batch whose group reaches the minimum, so the fetch
-    /// does not walk the group's headers again each time it is offered a
-    /// slot.
-    decodable_group: Option<usize>,
+    /// The start of a batch whose chunk is decoded ahead, so the fetch does
+    /// not walk the chunk's headers again each time it is offered a slot.
+    decodable_chunk: Option<usize>,
     /// Set while the fetch is parked because its partition is paused
     /// ([`Self::park_decode_ahead`]): it decodes nothing ahead until the
     /// application reads it again.
     decode_parked: bool,
-    /// Set once the application reads the fetch (`fetch_records`), until it
-    /// is parked: the fetch then decodes up to the budget's window of batches
-    /// ahead ([`DecodeBudget`]), not one.
-    decode_reading: bool,
     /// Whether the [`FetchBuffer`] holding the fetch counts it among the
     /// fetches that want a decode slot (`FetchBuffer::top_up_decodes`). Set
     /// and cleared only by the buffer, together with its count.
     pub(super) counted_as_wanting_decode_slot: bool,
-    /// How many group jobs were started ahead of the cursor, how many
+    /// How many chunk jobs were started ahead of the cursor, how many
     /// batches it installed as a pool thread read them ahead, how many it
     /// claimed before a pool thread started them and read itself, and how
-    /// many it read itself as their group's job left them to it at the
-    /// group's cap, so a test can tell which path a batch took.
+    /// many it read itself as their chunk's job left them to it at the
+    /// chunk's cap, so a test can tell which path a batch took.
     #[cfg(test)]
     decodes_started: usize,
     #[cfg(test)]
@@ -981,42 +979,75 @@ impl SizeField {
     }
 }
 
-/// The most decompressed record bytes one group of batches decoded ahead
+/// The most decompressed record bytes one chunk of batches decoded ahead
 /// together ([`PendingDecode::run_group`]) holds read ahead. Past it, the
-/// rest of the batch the group's job stops in, and the batches after it in
-/// the group, are read by the cursor, a record at a time, as [`RecordStream`]
+/// rest of the batch the chunk's job stops in, and the batches after it in
+/// the chunk, are read by the cursor, a record at a time, as [`RecordStream`]
 /// describes, so a few kilobytes of compressed data that expand to gigabytes
 /// cost no more memory read ahead than this, plus the one record the job was
 /// reading when it got there.
 const DECODE_AHEAD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// The smallest group of batches, by their size on the wire (whole batches,
+/// The smallest chunk of batches, by their size on the wire (whole batches,
 /// headers included), a consumer decodes ahead of its cursor on the CPU pool
-/// as one job ([`PendingDecode::run_group`]). Consecutive compressed batches
-/// of a fetch are grouped until together they reach it, and the last group
-/// takes the rest of the fetch when that is smaller, so a group is between
-/// one and two times this, or a single bigger batch. Batches from which the
-/// fetch holds less than this to its end are decoded by the cursor, as
-/// `poll()` reaches their records, as they are without a pool, and so are
-/// those of a group that a batch not decoded ahead (uncompressed, or a
-/// control batch such as a transaction marker) cuts short below this.
+/// as one job ([`PendingDecode::run_group`]), whatever the codec. A fetch
+/// holding this or less from its first batch not yet installed or decoded
+/// ahead to its end is read by the cursor, as `poll()` reaches its records,
+/// as it is without a pool; a larger one is split into chunks of at least
+/// this ([`DecodeRun`]). Not configurable.
 ///
-/// A pool job costs 35 to 50 µs on top of the decoding itself, which the
-/// decoding of a small batch does not repay: with gzip on one broker,
-/// decoding ahead was 0.12 times as fast as decoding by the cursor for
-/// batches of 2 KiB on the wire, 0.91 times at 94 KiB and 1.14 times at 670
-/// KiB, breaking even near 290 KiB. A faster codec would move the break-even
-/// up, since the job's cost stays and the decoding it saves shrinks. Not
-/// configurable.
-const DECODE_AHEAD_MIN_GROUP_BYTES: usize = 320 * 1024;
+/// A pool job costs 35 to 50 µs on top of the decoding itself. An earlier
+/// scheme, which started one group of batches of a fetch at a time, measured
+/// its break-even with gzip near 290 KiB; that figure measured one job at a
+/// time against the cursor, not chunks decoded in parallel, and is not the
+/// reason for this floor.
+const DECODE_AHEAD_MIN_CHUNK_BYTES: usize = 64 * 1024;
 
-/// How many groups of batches ([`DECODE_AHEAD_MIN_GROUP_BYTES`]) the fetch
-/// the application reads decodes ahead of its cursor at once, each by a job
-/// on a pool thread of its own, so the batches of the partition being read
-/// are decoded in parallel rather than one after the other. Every other
-/// buffered fetch decodes one group, so the first batches of the next
-/// partition are ready when the cursor reaches them. Not configurable.
-const DECODE_AHEAD_WINDOW: usize = 4;
+/// Into how many chunks, at most, a consumer splits the run of decodable
+/// batches of a fetch ([`DecodeRun`]), each decoded by a job on a pool thread
+/// of its own, so the batches of one partition are decoded in parallel; the
+/// pool's thread count when it has fewer threads. Not configurable.
+const DECODE_AHEAD_MAX_CHUNKS: usize = 4;
+
+/// How a fetch splits the run of decodable batches from `start` into chunks,
+/// one job each ([`PendingDecode::run_group`]): the `total` bytes from
+/// `start` to the end of the fetch's records, known without walking the
+/// batches, give `chunk_size = max(total / P, min_chunk_bytes)`, `P` the
+/// budget's [`DecodeBudget::max_chunks`], and `total / chunk_size` chunks, at
+/// most `P`. The chunk starting at `x` ends at the first batch boundary at or
+/// past the next mark after `x`, the marks lying at `start` plus multiples of
+/// `chunk_size`; the last chunk takes the rest, so a tail smaller than a
+/// chunk joins it. A batch that is not decodable ends the run: the chunk it
+/// cuts short ends before it, and once the cursor has installed it a new run
+/// starts from the batch after it, from the bytes left.
+///
+/// Computed once per run, so a fetch that gets only some of its slots starts
+/// its other chunks later with the same marks. Rust-only (DoD #7), like the
+/// decoding ahead it serves.
+#[derive(Debug)]
+struct DecodeRun {
+    start: usize,
+    chunk_size: usize,
+    chunks: usize,
+}
+
+impl DecodeRun {
+    /// The split of the `total` bytes from `start` into up to `max_chunks`
+    /// chunks of at least `min_chunk_bytes`.
+    fn new(start: usize, total: usize, min_chunk_bytes: usize, max_chunks: usize) -> Self {
+        let max_chunks = max_chunks.max(1);
+        let chunk_size = (total / max_chunks).max(min_chunk_bytes).max(1);
+        let chunks = (total / chunk_size).clamp(1, max_chunks);
+        Self { start, chunk_size, chunks }
+    }
+
+    /// Where the chunk starting at `chunk_start` ends at the earliest: the
+    /// next mark after it, or `None` for the last chunk, which takes the rest.
+    fn mark_after(&self, chunk_start: usize) -> Option<usize> {
+        let next = (chunk_start.saturating_sub(self.start)) / self.chunk_size + 1;
+        (next < self.chunks).then(|| self.start + next * self.chunk_size)
+    }
+}
 
 /// What a pool thread needs to open a compressed batch's stream and read it
 /// ahead.
@@ -1056,8 +1087,8 @@ enum DecodeState {
     /// ([`PendingDecode::claim_unless_running`]): [`PendingDecode::take`]
     /// opens it, and the pool job finds nothing to do.
     Claimed(DecodeInput),
-    /// Left to the cursor by its group's job, which stopped before it at the
-    /// group's cap ([`DECODE_AHEAD_MAX_BYTES`]): [`PendingDecode::take`]
+    /// Left to the cursor by its chunk's job, which stopped before it at the
+    /// chunk's cap ([`DECODE_AHEAD_MAX_BYTES`]): [`PendingDecode::take`]
     /// opens it, as for a claimed one.
     LeftToCursor(DecodeInput),
     /// A pool thread is opening and reading the stream.
@@ -1071,21 +1102,22 @@ enum DecodeState {
 /// The decoding of one compressed batch of a fetch, ahead of the cursor, on
 /// the CPU pool (`common::utils::internals::cpu_pool`): the batch's
 /// [`RecordStream`] opened and records read into it
-/// ([`RecordStream::read_ahead`]), up to what is left to its group of
+/// ([`RecordStream::read_ahead`]), up to what is left to its chunk of
 /// [`DECODE_AHEAD_MAX_BYTES`].
 ///
 /// Rust-only, with no Java counterpart (DoD #7). Java decompresses a batch's
 /// records as `poll()` reaches them, on the application thread. Here a
-/// fetch decodes its next compressed batches in groups of at least
-/// [`DECODE_AHEAD_MIN_GROUP_BYTES`] on the wire, one job per group
-/// ([`Self::run_group`]), each group as soon as its consumer's
-/// [`DecodeBudget`] has a slot for it, from when the fetch is buffered, and
-/// again whenever it installs a batch: one group ahead while the fetch is
-/// buffered, up to [`DECODE_AHEAD_WINDOW`] consecutive ones while the
-/// application reads it. Each batch of a group has a decoding of its own,
-/// which the cursor takes as soon as it is done. A fetch the application starts reading
-/// with nothing decoded ahead leaves the batch its cursor installs at once to
-/// the cursor, and decodes from the batch after it. So decompression overlaps the network and
+/// fetch splits its run of compressed batches into up to
+/// [`DECODE_AHEAD_MAX_CHUNKS`] chunks of at least
+/// [`DECODE_AHEAD_MIN_CHUNK_BYTES`] on the wire ([`DecodeRun`]), one job per
+/// chunk ([`Self::run_group`]), and starts every chunk its consumer's
+/// [`DecodeBudget`] has a slot for as soon as the fetch is buffered, whether
+/// it waits in the buffer or is being read; the chunks that found no free
+/// slot start later, when a slot comes back. Each batch of a chunk has a
+/// decoding of its own, which the cursor takes as soon as it is done. A fetch
+/// the application starts reading with nothing decoded ahead leaves the
+/// batch its cursor installs at once to the cursor, and decodes from the
+/// batch after it. So decompression overlaps the network and
 /// runs in parallel across partitions and across the batches of the
 /// partition being read, while the deserializers still run on the caller's
 /// task. Only the reads move: the cursor's checks run in the same order as
@@ -1095,7 +1127,7 @@ enum DecodeState {
 ///
 /// When the cursor reaches the batch it installs next, a decoding no pool
 /// thread has started yet, queued behind other jobs, is claimed by the
-/// cursor ([`Self::claim_unless_running`]), which lets go of its group's slot
+/// cursor ([`Self::claim_unless_running`]), which lets go of its chunk's slot
 /// and reads the batch itself, as when nothing was decoded ahead; the pool
 /// job then skips it. A decoding a pool thread runs is awaited by the
 /// fetch's `fetch_records` ([`Self::wait`]), and no other, before it
@@ -1111,8 +1143,8 @@ struct PendingDecode {
     finished: Condvar,
     /// Wakes the asynchronous [`wait`](Self::wait).
     notify: Notify,
-    /// The consumer's [`DecodeBudget`] slot the decoding's group holds,
-    /// shared by the group's batches. Each lets go of it once what it read
+    /// The consumer's [`DecodeBudget`] slot the decoding's chunk holds,
+    /// shared by the chunk's batches. Each lets go of it once what it read
     /// ahead is taken by the cursor or freed: when a decoding is given up
     /// while it runs, only when its pool thread has finished and dropped it.
     /// The slot is given back when the last of them lets go, so a slot given
@@ -1134,17 +1166,17 @@ thread_local! {
 }
 
 impl PendingDecode {
-    /// Starts decoding `group`, consecutive batches of one fetch, on the CPU
+    /// Starts decoding `group`, a chunk of consecutive batches of one fetch, on the CPU
     /// pool, as one job ([`Self::run_group`]).
     fn start_group(group: Vec<Arc<Self>>) {
         cpu_pool::spawn(move || Self::run_group(&group));
     }
 
-    /// The job decoding a group of batches: runs their decodings in batch
+    /// The job decoding a chunk of batches: runs their decodings in batch
     /// order, skipping one the cursor has claimed or that was given up on,
-    /// until the group's records read ahead reach [`DECODE_AHEAD_MAX_BYTES`]
+    /// until the chunk's records read ahead reach [`DECODE_AHEAD_MAX_BYTES`]
     /// or a batch is not read ahead whole; the batches after that are left to
-    /// the cursor. So the group holds at most that many bytes of records, one
+    /// the cursor. So the chunk holds at most that many bytes of records, one
     /// record past it, and the codec of the one batch it stopped in.
     fn run_group(group: &[Arc<Self>]) {
         let mut left = DECODE_AHEAD_MAX_BYTES;
@@ -1208,12 +1240,12 @@ impl PendingDecode {
 
     /// Opens the stream and reads up to `max_bytes` of its records ahead,
     /// unless [`take`](Self::take) has claimed the input or it was given up
-    /// on. Runs on a pool thread, from its group's job ([`Self::run_group`]).
+    /// on. Runs on a pool thread, from its chunk's job ([`Self::run_group`]).
     ///
     /// # Returns
     ///
     /// What the decoding read, for the job to tell whether it goes on with
-    /// the group's next batch.
+    /// the chunk's next batch.
     fn run(&self, max_bytes: usize) -> Ran {
         let input = {
             let mut state = self.lock();
@@ -1270,7 +1302,7 @@ impl PendingDecode {
     }
 
     /// Leaves the decoding to the cursor when no pool thread has started it,
-    /// letting go of the group's slot: its group's job stops before it
+    /// letting go of the chunk's slot: its chunk's job stops before it
     /// ([`Self::run_group`]).
     fn leave_to_cursor(&self) {
         let mut state = self.lock();
@@ -1404,21 +1436,22 @@ enum Ran {
 /// fetch's records, held by the fetch, in batch order with the others it
 /// decodes ahead, until its cursor installs that batch or moves past it.
 /// Dropping it gives the decoding up ([`PendingDecode::cancel`]), which lets
-/// go of its group's slot of the consumer's [`DecodeBudget`] once the
+/// go of its chunk's slot of the consumer's [`DecodeBudget`] once the
 /// decoding's memory is freed. Rust-only (DoD #7), like [`PendingDecode`].
 struct DecodeAhead {
     batch_start: usize,
     /// The batch's size on the wire, so the batch after it is found from its
     /// header alone.
     size: usize,
-    /// Whether the batch is the last of its group, which the fetch counts
-    /// its groups by ([`CompletedFetch::decode_groups`]).
-    last_of_group: bool,
+    /// Whether the batch is the last of its chunk, so a test can tell the
+    /// chunks apart.
+    #[cfg(test)]
+    last_of_chunk: bool,
     pending: Arc<PendingDecode>,
 }
 
 impl DecodeAhead {
-    /// Starts decoding `group`, consecutive batches of `buffer`, the fetch's
+    /// Starts decoding `chunk`, consecutive batches of `buffer`, the fetch's
     /// records, as one job in `slot` ([`PendingDecode::run_group`]), and adds
     /// their decodings to `decode_ahead`, in batch order. Each batch is what
     /// [`Self::decodable`] read from its header at its start: a compressed
@@ -1433,52 +1466,61 @@ impl DecodeAhead {
     /// READ_COMMITTED, is decoded ahead all the same, and its decoding dropped
     /// unseen when the cursor refuses or skips the batch. What the cursor
     /// reports is unchanged; the cost is the pool's work on that batch.
-    fn start_group(
+    fn start_chunk(
         buffer: &bytes::Bytes,
-        group: Vec<(usize, DecodableBatch)>,
+        chunk: Vec<(usize, DecodableBatch)>,
         buffer_supplier: &Arc<BufferSupplier>,
         slot: DecodeSlot,
         decode_ahead: &mut VecDeque<DecodeAhead>,
     ) {
         let slot = Arc::new(slot);
-        let last = group.len().saturating_sub(1);
-        let mut job = Vec::with_capacity(group.len());
-        for (index, (batch_start, batch)) in group.into_iter().enumerate() {
+        #[cfg(test)]
+        let last = chunk.len().saturating_sub(1);
+        let mut job = Vec::with_capacity(chunk.len());
+        #[cfg_attr(not(test), expect(unused_variables))]
+        for (index, (batch_start, batch)) in chunk.into_iter().enumerate() {
             let input = Self::input(buffer, batch_start, &batch, buffer_supplier);
             let pending = Arc::new(PendingDecode::new(input, Some(Arc::clone(&slot))));
             job.push(Arc::clone(&pending));
-            decode_ahead.push_back(Self { batch_start, size: batch.size, last_of_group: index == last, pending });
+            decode_ahead.push_back(Self {
+                batch_start,
+                size: batch.size,
+                #[cfg(test)]
+                last_of_chunk: index == last,
+                pending,
+            });
         }
         PendingDecode::start_group(job);
     }
 
-    /// The group of batches decoded ahead by one job from `first`, the
-    /// batch at `batch_start` in `buffer`: it and the decodable batches after
-    /// it ([`Self::decodable`]), until together they reach `min_group_bytes`
-    /// on the wire and the fetch holds at least that much after them, so
-    /// that the rest of a fetch too small for a group of its own joins the
-    /// last group. A batch that is not decodable ends the group.
-    fn group(
+    /// The chunk of batches decoded ahead by one job from `first`, the batch
+    /// at `batch_start` in `buffer`: it and the decodable batches after it
+    /// ([`Self::decodable`]), up to the first batch boundary at or past
+    /// `mark`, or to the end of `buffer` when there is no mark (the last chunk
+    /// of a run, [`DecodeRun`]). A batch that is not decodable ends the chunk.
+    ///
+    /// # Returns
+    ///
+    /// The chunk's batches, and whether a batch that is not decodable cut the
+    /// chunk short.
+    fn chunk(
         buffer: &bytes::Bytes,
         batch_start: usize,
         first: DecodableBatch,
-        min_group_bytes: usize,
-    ) -> Vec<(usize, DecodableBatch)> {
-        let mut size = first.size;
+        mark: Option<usize>,
+    ) -> (Vec<(usize, DecodableBatch)>, bool) {
         let mut next = batch_start + first.size;
-        let mut group = vec![(batch_start, first)];
+        let mut chunk = vec![(batch_start, first)];
         loop {
-            let rest = buffer.len().saturating_sub(next);
-            if rest == 0 || (size >= min_group_bytes && rest >= min_group_bytes) {
-                return group;
+            if next >= buffer.len() || mark.is_some_and(|mark| next >= mark) {
+                return (chunk, false);
             }
             let Some(batch) = Self::decodable(buffer, next) else {
-                return group;
+                return (chunk, true);
             };
             let start = next;
-            size += batch.size;
             next += batch.size;
-            group.push((start, batch));
+            chunk.push((start, batch));
         }
     }
 
@@ -1499,7 +1541,7 @@ impl DecodeAhead {
     }
 
     /// The header of the batch at `batch_start` in `buffer` when it is one
-    /// [`Self::start_group`] decodes; reads nothing past the header.
+    /// [`Self::start_chunk`] decodes; reads nothing past the header.
     fn decodable(buffer: &bytes::Bytes, batch_start: usize) -> Option<DecodableBatch> {
         let unread = buffer.get(batch_start..)?;
         let size = ByteBufferLogInputStream::new(unread, i32::MAX).next_batch_size().ok()??;
@@ -1526,20 +1568,20 @@ struct DecodableBatch {
     records_count: i32,
 }
 
-/// How many groups of batches a consumer decodes ahead of its application at
+/// How many chunks of batches a consumer decodes ahead of its application at
 /// once: one slot per thread of the CPU pool
 /// (`common::utils::internals::cpu_pool`), shared by the consumer's fetches
 /// through its [`FetchBuffer`], which offers the free slots to its fetches in
-/// the order the application reads them. A group's slot is held from when its
+/// the order the application reads them. A chunk's slot is held from when its
 /// job is started until the result of each of its batches is taken by the
-/// cursor or, given up, its memory is freed ([`PendingDecode`]). The fetch
-/// the application reads holds up to the budget's window of them
-/// ([`DECODE_AHEAD_WINDOW`] for a consumer), every other fetch at most one,
-/// and a fetch parked because its partition is paused none. The budget also
-/// carries the smallest group decoded ahead ([`DECODE_AHEAD_MIN_GROUP_BYTES`]
-/// for a consumer), so a test sets the whole policy.
+/// cursor or, given up, its memory is freed ([`PendingDecode`]). A fetch,
+/// whether it waits in the buffer or is being read, holds one slot per chunk
+/// it decodes ahead, up to the budget's [`Self::max_chunks`]; a fetch parked
+/// because its partition is paused holds none. The budget also carries the
+/// smallest chunk decoded ahead ([`DECODE_AHEAD_MIN_CHUNK_BYTES`] for a
+/// consumer), so a test sets the whole policy.
 ///
-/// Rust-only (DoD #7): Java decodes no batch ahead. Each group holds at most
+/// Rust-only (DoD #7): Java decodes no batch ahead. Each chunk holds at most
 /// [`DECODE_AHEAD_MAX_BYTES`] of records, its read ranges included, and one
 /// record past it, plus the state and read buffer of the codec of the one
 /// batch its job stopped in (a batch read ahead whole lets go of its codec),
@@ -1552,43 +1594,47 @@ struct DecodableBatch {
 /// chunk not yet handed out), and the chunks of the records it holds.
 pub(crate) struct DecodeBudget {
     free: AtomicUsize,
-    /// The smallest group of batches decoded ahead, by their size on the
-    /// wire ([`DECODE_AHEAD_MIN_GROUP_BYTES`] for a consumer).
-    min_group_bytes: usize,
-    /// How many groups the fetch the application reads decodes ahead at
-    /// once ([`DECODE_AHEAD_WINDOW`] for a consumer); every other fetch
-    /// decodes one.
-    reading_window: usize,
+    /// The smallest chunk of batches decoded ahead, by their size on the
+    /// wire ([`DECODE_AHEAD_MIN_CHUNK_BYTES`] for a consumer): a fetch
+    /// holding this or less to its end is read by the cursor.
+    min_chunk_bytes: usize,
+    /// Into how many chunks, at most, a fetch splits a run of decodable
+    /// batches ([`DECODE_AHEAD_MAX_CHUNKS`], or the pool's thread count when
+    /// smaller, for a consumer).
+    max_chunks: usize,
 }
 
 impl DecodeBudget {
     /// A consumer's budget: one slot per thread of the CPU pool, none when
-    /// the pool could not be started, for groups of at least
-    /// [`DECODE_AHEAD_MIN_GROUP_BYTES`].
+    /// the pool could not be started, for chunks of at least
+    /// [`DECODE_AHEAD_MIN_CHUNK_BYTES`], up to [`DECODE_AHEAD_MAX_CHUNKS`] or
+    /// the pool's thread count per run.
     pub(crate) fn for_consumer() -> Arc<Self> {
-        Self::with_policy(cpu_pool::thread_count(), DECODE_AHEAD_MIN_GROUP_BYTES, DECODE_AHEAD_WINDOW)
+        let threads = cpu_pool::thread_count();
+        Self::with_policy(threads, DECODE_AHEAD_MIN_CHUNK_BYTES, DECODE_AHEAD_MAX_CHUNKS.min(threads))
     }
 
-    /// A budget of `slots` slots, decoding ahead groups of batches of at
-    /// least `min_group_bytes` on the wire, up to `reading_window` of them
-    /// for the fetch the application reads.
-    fn with_policy(slots: usize, min_group_bytes: usize, reading_window: usize) -> Arc<Self> {
-        Arc::new(Self { free: AtomicUsize::new(slots), min_group_bytes, reading_window })
+    /// A budget of `slots` slots, splitting a fetch's run of decodable
+    /// batches into up to `max_chunks` chunks of at least `min_chunk_bytes`
+    /// on the wire, a fetch holding `min_chunk_bytes` or less being left to
+    /// its cursor.
+    fn with_policy(slots: usize, min_chunk_bytes: usize, max_chunks: usize) -> Arc<Self> {
+        Arc::new(Self { free: AtomicUsize::new(slots), min_chunk_bytes, max_chunks: max_chunks.max(1) })
     }
 
     /// A budget of `slots` slots decoding ahead every compressed batch,
-    /// whatever its size, as a group of its own, one group per fetch, so a
-    /// test's small batches are decoded ahead one at a time.
+    /// whatever its size, as a chunk of its own, so a test's small batches
+    /// are decoded ahead one job per batch.
     #[cfg(test)]
     pub(crate) fn with_slots(slots: usize) -> Arc<Self> {
-        Self::with_policy(slots, 0, 1)
+        Self::with_policy(slots, 0, usize::MAX)
     }
 
-    /// A budget of `slots` slots decoding ahead groups of at least
-    /// `min_group_bytes`, one group per fetch.
+    /// A budget of `slots` slots decoding ahead fetches holding more than
+    /// `min_chunk_bytes`, each run as a single chunk.
     #[cfg(test)]
-    pub(crate) fn with_slots_and_min_group_bytes(slots: usize, min_group_bytes: usize) -> Arc<Self> {
-        Self::with_policy(slots, min_group_bytes, 1)
+    pub(crate) fn with_slots_and_min_chunk_bytes(slots: usize, min_chunk_bytes: usize) -> Arc<Self> {
+        Self::with_policy(slots, min_chunk_bytes, 1)
     }
 
     /// How many slots are free.
@@ -1620,8 +1666,8 @@ impl std::fmt::Debug for DecodeBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DecodeBudget")
             .field("free", &self.free.load(Ordering::Relaxed))
-            .field("min_group_bytes", &self.min_group_bytes)
-            .field("reading_window", &self.reading_window)
+            .field("min_chunk_bytes", &self.min_chunk_bytes)
+            .field("max_chunks", &self.max_chunks)
             .finish()
     }
 }
@@ -1645,7 +1691,6 @@ impl std::fmt::Debug for DecodeAhead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DecodeAhead")
             .field("batch_start", &self.batch_start)
-            .field("last_of_group", &self.last_of_group)
             .field("done", &self.pending.is_done())
             .finish()
     }
@@ -1678,12 +1723,11 @@ impl CompletedFetch {
             decompression_buffer_supplier,
             cursor: None,
             decode_ahead: VecDeque::new(),
-            decode_groups: 0,
             decode_budget: None,
+            decode_run: None,
             undecodable_batch: None,
-            decodable_group: None,
+            decodable_chunk: None,
             decode_parked: false,
-            decode_reading: false,
             counted_as_wanting_decode_slot: false,
             #[cfg(test)]
             decodes_started: 0,
@@ -1731,12 +1775,11 @@ impl CompletedFetch {
             decompression_buffer_supplier,
             cursor: None,
             decode_ahead: VecDeque::new(),
-            decode_groups: 0,
             decode_budget: None,
+            decode_run: None,
             undecodable_batch: None,
-            decodable_group: None,
+            decodable_chunk: None,
             decode_parked: false,
-            decode_reading: false,
             counted_as_wanting_decode_slot: false,
             #[cfg(test)]
             decodes_started: 0,
@@ -1774,13 +1817,14 @@ impl CompletedFetch {
         self.decode_budget = Some(budget);
     }
 
-    /// Starts decoding ahead of the cursor the batches after those it decodes
-    /// already, each in a slot of the consumer's [`DecodeBudget`], while the
-    /// fetch wants a decode slot ([`Self::wants_decode_slot`]), the CPU pool
-    /// runs (a background task never decodes in its place), and a slot is
-    /// free. Called when the fetch is offered a slot by the [`FetchBuffer`],
-    /// when the application starts reading it, and as the cursor moves past
-    /// each batch, so a fetch that found no slot free gets one later.
+    /// Starts decoding ahead of the cursor the chunks after those it decodes
+    /// already ([`DecodeRun`]), each in a slot of the consumer's
+    /// [`DecodeBudget`], while the fetch wants a decode slot
+    /// ([`Self::wants_decode_slot`]), the CPU pool runs (a background task
+    /// never decodes in its place), and a slot is free. Called when the fetch
+    /// is offered slots by the [`FetchBuffer`], when the application starts
+    /// reading it, and as the cursor moves past each batch, so a fetch that
+    /// found too few slots free starts its other chunks later.
     pub(crate) fn maybe_start_decode_ahead(&mut self) {
         self.start_decode_ahead(false);
     }
@@ -1788,7 +1832,7 @@ impl CompletedFetch {
     /// [`Self::maybe_start_decode_ahead`] when the cursor installs its next
     /// batch now, in the same call: when nothing is decoded ahead, that batch
     /// is left to the cursor, which would claim a decoding started for it
-    /// before any pool thread could run it, and the window starts at the batch
+    /// before any pool thread could run it, and the chunks start at the batch
     /// after it.
     fn start_decode_ahead_past_the_batch_installed_now(&mut self) {
         self.start_decode_ahead(true);
@@ -1802,7 +1846,6 @@ impl CompletedFetch {
             let Some(budget) = self.decode_budget.as_ref() else {
                 return;
             };
-            let min_group_bytes = budget.min_group_bytes;
             let Some(slot) = budget.try_acquire() else {
                 return;
             };
@@ -1813,9 +1856,9 @@ impl CompletedFetch {
                     None => return,
                 },
             };
-            let group = DecodeAhead::group(buffer, batch_start, batch, min_group_bytes);
-            DecodeAhead::start_group(buffer, group, &self.decompression_buffer_supplier, slot, &mut self.decode_ahead);
-            self.decode_groups += 1;
+            let mark = self.decode_run.as_ref().and_then(|run| run.mark_after(batch_start));
+            let (chunk, _) = DecodeAhead::chunk(buffer, batch_start, batch, mark);
+            DecodeAhead::start_chunk(buffer, chunk, &self.decompression_buffer_supplier, slot, &mut self.decode_ahead);
             #[cfg(test)]
             {
                 self.decodes_started += 1;
@@ -1824,39 +1867,37 @@ impl CompletedFetch {
     }
 
     /// Whether a free slot of the consumer's [`DecodeBudget`] would start
-    /// another group's decoding: the fetch has a budget, is not consumed or
-    /// parked, decodes fewer groups ahead than it may (the budget's window
-    /// while the application reads it, one otherwise), and the batch after
-    /// the last it decodes, or the batch its cursor installs next when it
-    /// decodes none, is a compressed data batch starting a group of at least
-    /// the budget's minimum group size on the wire
-    /// ([`DECODE_AHEAD_MIN_GROUP_BYTES`] for a consumer). Only the headers of
-    /// the group's batches are read, and the answer is kept, so asking again
-    /// is cheap.
+    /// another chunk's decoding: the fetch has a budget, is not consumed or
+    /// parked, and the batch after the last it decodes, or the batch its
+    /// cursor installs next when it decodes none, is a compressed data batch
+    /// starting a chunk of its run ([`DecodeRun`]). Only the headers of the
+    /// chunk's batches are read, and the answer is kept, so asking again is
+    /// cheap.
     pub(crate) fn wants_decode_slot(&mut self) -> bool {
         self.decode_target(false).is_some()
     }
 
-    /// The batch [`Self::maybe_start_decode_ahead`] would start a group's
+    /// The batch [`Self::maybe_start_decode_ahead`] would start a chunk's
     /// decoding from next, if any (see [`Self::wants_decode_slot`]), and what
     /// its header says.
     ///
-    /// A batch that is not decoded ahead ends the window: nothing after it is
-    /// decoded ahead until the cursor has installed it, and the window then
-    /// goes on from the batch after it. With `installs_next_now`, and nothing
-    /// decoded ahead, the batch the cursor installs next is skipped too
+    /// The first batch not yet installed or decoded ahead starts a run
+    /// ([`DecodeRun`]) unless it lies in the run already split: a fetch
+    /// holding [`DecodeBudget::min_chunk_bytes`] or less from it to its end
+    /// is left to the cursor. A batch that is not decoded ahead ends the run:
+    /// nothing after it is decoded ahead until the cursor has installed it,
+    /// and a new run then starts from the batch after it. A chunk cut short
+    /// by such a batch to the minimum or less is left to the cursor too. With
+    /// `installs_next_now`, and nothing decoded ahead, the batch the cursor
+    /// installs next is skipped too
     /// ([`Self::start_decode_ahead_past_the_batch_installed_now`]).
     fn decode_target(&mut self, installs_next_now: bool) -> Option<(usize, DecodableBatch)> {
         if self.is_consumed || self.decode_parked {
             return None;
         }
         let budget = self.decode_budget.as_ref()?;
-        let depth = if self.decode_reading { budget.reading_window } else { 1 };
-        let min_group_bytes = budget.min_group_bytes;
+        let (min_chunk_bytes, max_chunks) = (budget.min_chunk_bytes, budget.max_chunks);
         self.drop_decodes_behind_cursor();
-        if self.decode_groups >= depth {
-            return None;
-        }
         let batch_start = match (self.decode_ahead.back(), &self.cursor) {
             (Some(last), _) => last.batch_start + last.size,
             (None, Some(cursor)) => cursor.next_batch_start?,
@@ -1878,28 +1919,37 @@ impl CompletedFetch {
         if self.undecodable_batch == Some(batch_start) {
             return None;
         }
-        // A fetch whose rest is too small for a group is read by the cursor.
-        let decodable = if buffer.len().saturating_sub(batch_start) < min_group_bytes {
-            None
-        } else {
-            DecodeAhead::decodable(buffer, batch_start)
-        };
-        let Some(batch) = decodable else {
+        if self.decode_run.as_ref().is_none_or(|run| batch_start < run.start) {
+            // A fetch whose rest is too small for a chunk is read by the cursor.
+            let total = buffer.len().saturating_sub(batch_start);
+            if total <= min_chunk_bytes {
+                self.undecodable_batch = Some(batch_start);
+                return None;
+            }
+            self.decode_run = Some(DecodeRun::new(batch_start, total, min_chunk_bytes, max_chunks));
+            self.decodable_chunk = None;
+        }
+        let Some(batch) = DecodeAhead::decodable(buffer, batch_start) else {
+            // The batch ends the run.
             self.undecodable_batch = Some(batch_start);
+            self.decode_run = None;
             return None;
         };
-        if self.decodable_group == Some(batch_start) {
+        if self.decodable_chunk == Some(batch_start) {
             return Some((batch_start, batch));
         }
-        // A group cut short below the minimum by a batch that is not decoded
-        // ahead is read by the cursor too: a job would not repay itself.
-        let mut group = DecodeAhead::group(buffer, batch_start, batch, min_group_bytes);
-        if group.iter().map(|(_, batch)| batch.size).sum::<usize>() < min_group_bytes {
+        // A chunk cut short to the minimum or less by a batch that is not
+        // decoded ahead is read by the cursor too: a job would not repay
+        // itself.
+        let mark = self.decode_run.as_ref().and_then(|run| run.mark_after(batch_start));
+        let (mut chunk, cut_short) = DecodeAhead::chunk(buffer, batch_start, batch, mark);
+        if cut_short && chunk.iter().map(|(_, batch)| batch.size).sum::<usize>() <= min_chunk_bytes {
             self.undecodable_batch = Some(batch_start);
+            self.decode_run = None;
             return None;
         }
-        self.decodable_group = Some(batch_start);
-        let (_, batch) = group.swap_remove(0);
+        self.decodable_chunk = Some(batch_start);
+        let (_, batch) = chunk.swap_remove(0);
         Some((batch_start, batch))
     }
 
@@ -1922,17 +1972,12 @@ impl CompletedFetch {
 
     /// Takes the decoding of the first batch decoded ahead out of the fetch.
     fn pop_front_decode(&mut self) -> Option<DecodeAhead> {
-        let ahead = self.decode_ahead.pop_front()?;
-        if ahead.last_of_group {
-            self.decode_groups -= 1;
-        }
-        Some(ahead)
+        self.decode_ahead.pop_front()
     }
 
     /// Gives up every decoding ahead.
     fn clear_decodes(&mut self) {
         self.decode_ahead.clear();
-        self.decode_groups = 0;
     }
 
     /// Parks the fetch while its partition is paused: gives up the decodings
@@ -1943,7 +1988,6 @@ impl CompletedFetch {
     pub(crate) fn park_decode_ahead(&mut self) {
         self.clear_decodes();
         self.decode_parked = true;
-        self.decode_reading = false;
     }
 
     /// How many batches the cursor installed from a decoding ahead.
@@ -2240,12 +2284,10 @@ impl CompletedFetch {
         V: Send + 'static,
     {
         self.ensure_cursor();
-        // The application reads this fetch now: it decodes up to the budget's
-        // window of batches ahead from here, and a fetch that was offered no
-        // slot while it was queued, or was parked while its partition was
-        // paused, starts decoding ahead.
+        // The application reads this fetch now: a fetch that was offered too
+        // few slots while it was queued, or was parked while its partition
+        // was paused, starts its chunks.
         self.decode_parked = false;
-        self.decode_reading = true;
         self.start_decode_ahead_past_the_batch_installed_now();
         // Preallocate the output Vec to avoid the realloc churn of growing from
         // zero on every batch. At this point no batch has been loaded yet
@@ -3717,10 +3759,11 @@ mod tests {
 
     /// `fetch` with a decode budget of its own, one slot per pool thread, as
     /// the fetch buffer gives every fetch it receives, but decoding ahead
-    /// batches of any size, and its first batch's decoding started when that
-    /// budget allows it.
+    /// batches of any size, its run of batches as one chunk, so one job reads
+    /// them in turn, and that chunk's decoding started when that budget allows
+    /// it.
     fn reading_ahead(mut fetch: CompletedFetch) -> CompletedFetch {
-        fetch.set_decode_budget(DecodeBudget::with_slots(cpu_pool::thread_count()));
+        fetch.set_decode_budget(DecodeBudget::with_slots_and_min_chunk_bytes(cpu_pool::thread_count(), 0));
         fetch.maybe_start_decode_ahead();
         fetch
     }
@@ -7229,7 +7272,7 @@ mod tests {
                         .and_then(|budget| budget.try_acquire())
                         .expect("a free slot");
                     with_decode_hook(gate.hook(), || {
-                        DecodeAhead::start_group(
+                        DecodeAhead::start_chunk(
                             buffer,
                             vec![(second_start, batch)],
                             &cf.decompression_buffer_supplier,
@@ -7237,7 +7280,6 @@ mod tests {
                             &mut cf.decode_ahead,
                         );
                     });
-                    cf.decode_groups += 1;
                 }
                 gate.wait_entered();
                 let (release, released) = std::sync::mpsc::channel::<()>();
@@ -7340,16 +7382,16 @@ mod tests {
         }
     }
 
-    /// Every batch of a compressed fetch is decoded ahead of the cursor, the
-    /// first from the fetch's creation and each later one from when the one
-    /// before it is installed, and every record comes out once, in order.
+    /// Every batch of a compressed fetch is decoded ahead of the cursor, by
+    /// one job started at the fetch's creation for its run of batches as one
+    /// chunk, and every record comes out once, in order.
     #[test]
     fn test_every_compressed_batch_of_a_fetch_is_decoded_ahead() {
         for compression in codecs() {
             let mut cf = new_completed_fetch(0, new_multi_batch_records(0, 4, 3, compression.clone()));
             assert_eq!(
                 1, cf.decodes_started,
-                "{compression:?}: the first batch from the fetch's creation"
+                "{compression:?}: the whole run from the fetch's creation"
             );
             let read = fetch_all_lengths(&mut cf, 2);
             assert_eq!(
@@ -7357,7 +7399,7 @@ mod tests {
                 read.iter().map(|&(offset, _)| offset).collect::<Vec<_>>(),
                 "{compression:?}"
             );
-            assert_eq!(4, cf.decodes_started, "{compression:?}");
+            assert_eq!(1, cf.decodes_started, "{compression:?}: no other job");
             assert_eq!(4, cf.decoded_ahead_batches, "{compression:?}: each by the pool");
             assert_eq!(0, cf.decodes_claimed, "{compression:?}");
         }
@@ -7404,12 +7446,12 @@ mod tests {
                 let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
                 let expected = read_to_end_or_fault(&mut inline);
 
-                let below = DecodeBudget::with_slots_and_min_group_bytes(4, size + 1);
+                let below = DecodeBudget::with_slots_and_min_chunk_bytes(4, size);
                 let mut cf = fetch_with_budget(buf.clone(), &below);
                 assert_eq!(0, cf.decodes_started, "{compression:?}: nothing is decoded ahead");
                 assert_eq!(4, below.free_slots_for_test(), "{compression:?}: no slot is taken");
                 assert!(!cf.wants_decode_slot(), "{compression:?}");
-                let buffer = FetchBuffer::with_decode_slots_and_min_group_bytes(4, size + 1);
+                let buffer = FetchBuffer::with_decode_slots_and_min_chunk_bytes(4, size);
                 buffer.add(new_completed_fetch_reading_inline(
                     0,
                     buf.clone(),
@@ -7425,7 +7467,7 @@ mod tests {
                 assert_eq!(0, cf.decoded_ahead_batches, "{compression:?}");
                 assert_eq!(4, below.free_slots_for_test(), "{compression:?}");
 
-                let at = DecodeBudget::with_slots_and_min_group_bytes(4, size);
+                let at = DecodeBudget::with_slots_and_min_chunk_bytes(4, size - 1);
                 let mut cf = fetch_with_budget(buf, &at);
                 assert_eq!(1, cf.decodes_started, "{compression:?}: decoded ahead at the minimum");
                 settle_decode_ahead(&cf);
@@ -7435,10 +7477,10 @@ mod tests {
         }
     }
 
-    /// A fetch mixing batches below and above the minimum decodes a small
-    /// batch ahead in one job with the large one after it, and its last small
-    /// batch, too small for a group of its own, with the group before it, and
-    /// reads every record once, in order.
+    /// A fetch mixing small and large batches is split by the bytes, not the
+    /// batches: its chunks follow the rule ([`DecodeRun`]), a small batch
+    /// sharing a job with the large one after it, and every record is read
+    /// once, in order, every batch from its chunk's job.
     #[test]
     fn test_a_fetch_mixing_small_and_large_batches_reads_every_record_in_order() {
         for compression in codecs() {
@@ -7448,8 +7490,10 @@ mod tests {
             let mut offset = 0;
             let mut smallest_large = usize::MAX;
             let mut largest_small = 0;
+            let mut starts = Vec::new();
             for (records, large) in layout {
                 let batch = new_multi_batch_records(offset, 1, records, compression.clone());
+                starts.push(buf.len());
                 if large {
                     smallest_large = smallest_large.min(batch.len());
                 } else {
@@ -7459,8 +7503,12 @@ mod tests {
                 offset += i64::from(records);
             }
             assert!(largest_small < smallest_large, "{compression:?}");
-            let budget = DecodeBudget::with_slots_and_min_group_bytes(4, smallest_large);
+            let budget = DecodeBudget::with_policy(4, smallest_large, 4);
+            let total = buf.len();
             let mut cf = fetch_with_budget(buf, &budget);
+            let chunks = decoding_groups(&cf);
+            assert_split(&chunks, &starts, total, 0, smallest_large, 4, &format!("{compression:?}"));
+            assert!(chunks.iter().any(|chunk| chunk.len() > 1), "{compression:?}: {chunks:?}");
             assert_eq!(
                 (0..offset).collect::<Vec<_>>(),
                 fetch_all_lengths(&mut cf, 7)
@@ -7469,7 +7517,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 "{compression:?}"
             );
-            assert_eq!(3, cf.decodes_started, "{compression:?}: a job per large batch");
+            assert_eq!(chunks.len(), cf.decodes_started, "{compression:?}: a job per chunk");
             assert_eq!(6, cf.decoded_ahead_batches, "{compression:?}: every batch by the pool");
         }
     }
@@ -7493,10 +7541,10 @@ mod tests {
         cf.decode_ahead.iter().map(|ahead| ahead.batch_start).collect()
     }
 
-    /// A budget of `slots` slots decoding ahead every compressed batch, up to
-    /// `window` of them for the fetch the application reads.
-    fn window_budget(slots: usize, window: usize) -> Arc<DecodeBudget> {
-        DecodeBudget::with_policy(slots, 0, window)
+    /// A budget of `slots` slots decoding ahead every compressed batch as a
+    /// chunk of its own, a fetch taking as many slots as it has batches.
+    fn batch_budget(slots: usize) -> Arc<DecodeBudget> {
+        DecodeBudget::with_slots(slots)
     }
 
     /// `records` in a fetch given `budget` and nothing decoded ahead yet.
@@ -7506,12 +7554,11 @@ mod tests {
         cf
     }
 
-    /// Starts the window of `cf`, as read by the application: the decoding of
-    /// the batch its cursor installs next held by `gate`, then those after it,
-    /// up to the window, unheld. Only one slot is left free for the first, so
+    /// Starts the chunks of `cf`: the decoding of the batch its cursor
+    /// installs next held by `gate`, then those after it, as many as the
+    /// budget's free slots, unheld. Only one slot is left free for the first, so
     /// it alone starts with the gate's hook.
     fn start_window_with_front_held(cf: &mut CompletedFetch, budget: &Arc<DecodeBudget>, gate: &Arc<DecodeGate>) {
-        cf.decode_reading = true;
         let free = budget.free_slots_for_test();
         let held: Vec<DecodeSlot> = (1..free).map(|_| budget.try_acquire().expect("a free slot")).collect();
         with_decode_hook(gate.hook(), || cf.maybe_start_decode_ahead());
@@ -7534,19 +7581,23 @@ mod tests {
         }
     }
 
-    /// The fetch the application reads decodes up to the budget's window of
-    /// batches ahead at once, in batch order from the one its cursor installs
-    /// next, a slot each; another starts as soon as the cursor takes the first.
-    /// Every record comes out once, in offset order, and every slot comes
-    /// back.
+    /// A fetch, before it is read and while it is, decodes as many chunks
+    /// ahead as it gets slots, here a batch each, in batch order from the one
+    /// its cursor installs next; another starts as soon as the cursor takes
+    /// the first. Every record comes out once, in offset order, and every
+    /// slot comes back.
     #[test]
-    fn test_the_fetch_being_read_decodes_its_window_of_batches_ahead() {
+    fn test_a_fetch_decodes_ahead_as_many_chunks_as_it_gets_slots() {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
         for compression in codecs() {
             let (buf, starts) = batches_with_starts(6, 3, &compression);
-            let budget = window_budget(4, 4);
+            let budget = batch_budget(4);
             let mut cf = fetch_with_budget(buf, &budget);
-            assert_eq!(vec![starts[0]], decoding_starts(&cf), "{compression:?}: one until it is read");
+            assert_eq!(
+                starts[0..4].to_vec(),
+                decoding_starts(&cf),
+                "{compression:?}: four before it is read"
+            );
             let mut read = cf
                 .fetch_records_now::<usize, usize>(&config, &LenDeserializer, &LenDeserializer, 1)
                 .expect("the records are valid");
@@ -7588,7 +7639,7 @@ mod tests {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
         for compression in codecs() {
             let (buf, starts) = batches_with_starts(6, 3, &compression);
-            let budget = window_budget(4, 4);
+            let budget = batch_budget(4);
             let mut cf = fetch_with_budget_not_started(buf, &budget);
             let gate = Arc::new(DecodeGate::default());
             start_window_with_front_held(&mut cf, &budget, &gate);
@@ -7641,10 +7692,9 @@ mod tests {
         cf.decode_ahead.push_back(DecodeAhead {
             batch_start,
             size: batch.size,
-            last_of_group: true,
+            last_of_chunk: true,
             pending: Arc::clone(&pending),
         });
-        cf.decode_groups += 1;
         pending
     }
 
@@ -7683,13 +7733,16 @@ mod tests {
                 let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
                 let expected = read_to_end_or_fault(&mut inline);
 
-                let budget = window_budget(2, 1);
+                let budget = batch_budget(1);
                 let mut cf = fetch_with_budget_not_started(buf, &budget);
                 cf.claims_unstarted_decodes = true;
-                cf.decode_reading = true;
                 let (hook, ran) = counting_hook();
                 let job = queue_decoding_not_started(&mut cf, hook);
-                assert_eq!(1, budget.free_slots_for_test(), "{compression:?}");
+                assert_eq!(
+                    0,
+                    budget.free_slots_for_test(),
+                    "{compression:?}: the queued decoding holds the slot"
+                );
                 let mut out = Vec::new();
                 let returned = {
                     let call = cf.fetch_records(&config, &LenDeserializer, &LenDeserializer, 1, &mut out);
@@ -7699,7 +7752,7 @@ mod tests {
                 assert_eq!(1, cf.decodes_claimed, "{compression:?}: the cursor claimed the decoding");
                 assert_eq!(0, cf.decoded_ahead_batches, "{compression:?}: not read by the pool");
                 assert_eq!(1, cf.decodes_started, "{compression:?}: the next batch got the slot back");
-                assert_eq!(1, budget.free_slots_for_test(), "{compression:?}: one slot, the next batch's");
+                assert_eq!(0, budget.free_slots_for_test(), "{compression:?}: the slot, the next batch's");
 
                 // The pool job, run late, finds the decoding claimed.
                 job.run(DECODE_AHEAD_MAX_BYTES);
@@ -7709,13 +7762,13 @@ mod tests {
                     "{compression:?}: nothing decoded"
                 );
                 assert!(matches!(*job.lock(), DecodeState::Taken), "{compression:?}");
-                assert_eq!(1, budget.free_slots_for_test(), "{compression:?}: no slot given back twice");
+                assert_eq!(0, budget.free_slots_for_test(), "{compression:?}: no slot given back twice");
 
                 let (mut offsets, fault) = read_to_end_or_fault(&mut cf);
                 offsets.splice(0..0, out.iter().map(ConsumerRecord::offset));
                 assert_eq!(expected, (offsets, fault), "{compression:?}");
                 drop(cf);
-                wait_for_free_slots(&budget, 2);
+                wait_for_free_slots(&budget, 1);
             }
         }
     }
@@ -7733,7 +7786,7 @@ mod tests {
                 let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
                 let expected = read_to_end_or_fault(&mut inline);
 
-                let budget = window_budget(1, 1);
+                let budget = batch_budget(1);
                 let mut cf = fetch_with_budget_not_started(buf, &budget);
                 cf.claims_unstarted_decodes = true;
                 let gate = Arc::new(DecodeGate::default());
@@ -7781,7 +7834,7 @@ mod tests {
                 assert_eq!((0..6).collect::<Vec<i64>>(), expected.0, "{compression:?} resign={resign}");
                 assert!(expected.1.is_some(), "{compression:?} resign={resign}");
 
-                let budget = window_budget(4, 4);
+                let budget = batch_budget(4);
                 let mut cf = fetch_with_budget(buf, &budget);
                 assert_eq!(expected, read_to_end_or_fault(&mut cf), "{compression:?} resign={resign}");
                 assert_eq!(
@@ -7813,7 +7866,7 @@ mod tests {
             garble_as_compressed(&mut buf[aborted_start..]);
             recompute_crc(&mut buf[aborted_start..]);
             buf.extend_from_slice(&new_multi_batch_records(8, 2, 3, compression.clone()));
-            let budget = window_budget(4, 4);
+            let budget = batch_budget(4);
             let mut cf = CompletedFetch::with_full(
                 make_subscriptions(),
                 Arc::new(BufferSupplier::create()),
@@ -7854,7 +7907,7 @@ mod tests {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
         for compression in codecs() {
             let (buf, starts) = batches_with_starts(4, 3, &compression);
-            let budget = window_budget(4, 4);
+            let budget = batch_budget(4);
             let mut cf = fetch_with_budget_not_started(buf, &budget);
             cf.claims_unstarted_decodes = true;
             let read = cf
@@ -7902,7 +7955,7 @@ mod tests {
             buf.extend_from_slice(&new_multi_batch_records(5, 1, 3, compression.clone()));
             let last_start = buf.len();
             buf.extend_from_slice(&new_multi_batch_records(8, 1, 3, compression.clone()));
-            let budget = window_budget(4, 4);
+            let budget = batch_budget(4);
             let mut cf = CompletedFetch::with_full(
                 make_subscriptions(),
                 Arc::new(BufferSupplier::create()),
@@ -7971,32 +8024,75 @@ mod tests {
         compressed_by_record(builder.build().buffer(), compression)
     }
 
+    /// Checks `chunks`, the batches of each chunk by where they start, against
+    /// the split of the run from `run_start` to `end` of a fetch whose
+    /// batches start at `starts`, under a floor of `min_chunk_bytes` and at
+    /// most `max_chunks` chunks: `max(total / P, floor)` bytes a chunk,
+    /// `total / chunk_size` chunks, each but the last ending at the first
+    /// batch boundary at or past the next mark after its start, the last
+    /// taking the rest.
+    fn assert_split(
+        chunks: &[Vec<usize>],
+        starts: &[usize],
+        end: usize,
+        run_start: usize,
+        min_chunk_bytes: usize,
+        max_chunks: usize,
+        context: &str,
+    ) {
+        let total = end - run_start;
+        let chunk_size = (total / max_chunks).max(min_chunk_bytes).max(1);
+        let count = (total / chunk_size).clamp(1, max_chunks);
+        assert_eq!(count, chunks.len(), "{context}: {chunks:?}, chunks of {chunk_size} bytes");
+        let boundary_after = |start: usize| starts.iter().copied().find(|&next| next > start).unwrap_or(end);
+        let mut chunk_start = run_start;
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(Some(&chunk_start), chunk.first(), "{context}: chunk {index} of {chunks:?}");
+            for pair in chunk.windows(2) {
+                assert_eq!(boundary_after(pair[0]), pair[1], "{context}: consecutive batches {chunks:?}");
+            }
+            let last = *chunk.last().expect("a batch");
+            let chunk_end = boundary_after(last);
+            if index + 1 < count {
+                let mark = run_start + ((chunk_start - run_start) / chunk_size + 1) * chunk_size;
+                assert!(
+                    chunk_end >= mark && last < mark,
+                    "{context}: chunk {index} of {chunks:?} and mark {mark}"
+                );
+            } else {
+                assert_eq!(end, chunk_end, "{context}: the last chunk takes the rest, {chunks:?}");
+            }
+            chunk_start = chunk_end;
+        }
+    }
+
     /// A consumer's fetch buffer ([`FetchBuffer::new`], whose budget is
     /// [`DecodeBudget::for_consumer`]) decodes ahead a compressed batch of
-    /// [`DECODE_AHEAD_MIN_GROUP_BYTES`] on the wire and not one just under it,
-    /// and the fetch it reads decodes up to [`DECODE_AHEAD_WINDOW`] batches
-    /// ahead, as the pool's threads allow.
+    /// more than [`DECODE_AHEAD_MIN_CHUNK_BYTES`] on the wire and not one of
+    /// exactly that, and splits a fetch into up to
+    /// [`DECODE_AHEAD_MAX_CHUNKS`] chunks, as the pool's threads allow,
+    /// whether it is queued or being read.
     #[test]
     fn test_a_consumers_fetch_buffer_decodes_ahead_by_the_production_policy() {
-        assert_eq!(320 * 1024, DECODE_AHEAD_MIN_GROUP_BYTES);
-        assert_eq!(4, DECODE_AHEAD_WINDOW);
+        assert_eq!(64 * 1024, DECODE_AHEAD_MIN_CHUNK_BYTES);
+        assert_eq!(4, DECODE_AHEAD_MAX_CHUNKS);
         let compression = codecs().remove(0);
-        // The smallest value whose batch reaches the minimum on the wire.
-        let (mut below, mut at) = (DECODE_AHEAD_MIN_GROUP_BYTES / 2, 2 * DECODE_AHEAD_MIN_GROUP_BYTES);
-        while at - below > 1 {
-            let middle = (below + at) / 2;
-            if incompressible_batch(0, middle, &compression).len() >= DECODE_AHEAD_MIN_GROUP_BYTES {
-                at = middle;
+        // The largest value whose batch is at most the floor on the wire.
+        let (mut below, mut above) = (DECODE_AHEAD_MIN_CHUNK_BYTES / 2, 2 * DECODE_AHEAD_MIN_CHUNK_BYTES);
+        while above - below > 1 {
+            let middle = (below + above) / 2;
+            if incompressible_batch(0, middle, &compression).len() > DECODE_AHEAD_MIN_CHUNK_BYTES {
+                above = middle;
             } else {
                 below = middle;
             }
         }
-        let just_under = incompressible_batch(0, below, &compression);
-        let at_minimum = incompressible_batch(0, at, &compression);
-        assert!(just_under.len() < DECODE_AHEAD_MIN_GROUP_BYTES, "{}", just_under.len());
-        assert!(DECODE_AHEAD_MIN_GROUP_BYTES - just_under.len() < 64, "{}", just_under.len());
-        assert!(at_minimum.len() >= DECODE_AHEAD_MIN_GROUP_BYTES, "{}", at_minimum.len());
-        for (buf, decoded) in [(just_under, 0), (at_minimum, 1)] {
+        let at_floor = incompressible_batch(0, below, &compression);
+        let past_floor = incompressible_batch(0, above, &compression);
+        assert!(at_floor.len() <= DECODE_AHEAD_MIN_CHUNK_BYTES, "{}", at_floor.len());
+        assert!(DECODE_AHEAD_MIN_CHUNK_BYTES - at_floor.len() < 64, "{}", at_floor.len());
+        assert!(past_floor.len() > DECODE_AHEAD_MIN_CHUNK_BYTES, "{}", past_floor.len());
+        for (buf, decoded) in [(at_floor, 0), (past_floor, 1)] {
             let size = buf.len();
             let buffer = FetchBuffer::new();
             buffer.add(new_completed_fetch_reading_inline(0, buf, Arc::new(BufferSupplier::create())));
@@ -8006,77 +8102,46 @@ mod tests {
             assert_eq!(1, fetch_all_lengths(&mut cf, 10).len(), "{size}");
             assert_eq!(decoded, cf.decoded_ahead_batches, "{size}");
         }
-        // The fetch being read decodes its window of batches ahead.
         let threads = cpu_pool::thread_count();
-        let mut buf = Vec::new();
-        for offset in 0..6 {
-            buf.extend_from_slice(&incompressible_batch(offset, at, &compression));
+        let chunks = DECODE_AHEAD_MAX_CHUNKS.min(threads);
+        {
+            let budget = DecodeBudget::for_consumer();
+            assert_eq!(
+                (threads, DECODE_AHEAD_MIN_CHUNK_BYTES, chunks.max(1)),
+                (budget.free_slots_for_test(), budget.min_chunk_bytes, budget.max_chunks),
+                "the consumer's budget"
+            );
         }
-        let buffer = FetchBuffer::new();
-        buffer.add(new_completed_fetch_reading_inline(0, buf, Arc::new(BufferSupplier::create())));
-        let mut cf = buffer.poll().expect("a fetch");
-        settle_decode_ahead(&cf);
-        let read = cf
-            .fetch_records_now::<usize, usize>(
-                &make_fetch_config(IsolationLevel::ReadUncommitted, true),
-                &LenDeserializer,
-                &LenDeserializer,
-                1,
-            )
-            .expect("the record is valid");
-        assert_eq!(1, read.len());
-        assert_eq!(
-            DECODE_AHEAD_WINDOW.min(threads),
-            cf.decode_ahead.len(),
-            "the fetch being read decodes its window ahead, {threads} pool threads"
-        );
-        let budget = cf.decode_budget.as_ref().expect("the buffer's budget");
-        assert_eq!(
-            (threads, DECODE_AHEAD_MIN_GROUP_BYTES, DECODE_AHEAD_WINDOW),
-            (
-                budget.free_slots_for_test() + cf.decode_ahead.len(),
-                budget.min_group_bytes,
-                budget.reading_window
-            ),
-            "the consumer's budget"
-        );
-        drop(cf);
-        // A fetch of small batches is decoded ahead in groups of the minimum.
+        // A queued fetch of small batches is split into its chunks at once.
         let batches: Vec<Vec<u8>> = (0..30)
             .map(|offset| incompressible_batch(offset, 40 * 1024, &compression))
             .collect();
-        let sizes: std::collections::HashMap<usize, usize> = batches
+        let starts: Vec<usize> = batches
             .iter()
             .scan(0, |start, batch| {
                 let at = *start;
                 *start += batch.len();
-                Some((at, batch.len()))
+                Some(at)
             })
             .collect();
         let buf = batches.concat();
         let total = buf.len();
-        assert!(sizes.values().all(|&size| size < DECODE_AHEAD_MIN_GROUP_BYTES / 4));
-        assert!(total > 3 * DECODE_AHEAD_MIN_GROUP_BYTES, "{total}");
+        assert!(total > DECODE_AHEAD_MAX_CHUNKS * DECODE_AHEAD_MIN_CHUNK_BYTES, "{total}");
         let buffer = FetchBuffer::new();
         buffer.add(new_completed_fetch_reading_inline(0, buf, Arc::new(BufferSupplier::create())));
         let mut cf = buffer.poll().expect("a fetch");
-        let groups = decoding_groups(&cf);
-        assert!(!groups.is_empty(), "{threads} pool threads");
-        assert_eq!(0, groups[0][0], "from the first batch");
-        for group in &groups {
-            let size: usize = group.iter().map(|start| sizes[start]).sum();
-            let last = group.last().expect("a batch");
-            let end = last + sizes[last];
-            assert!(
-                size - sizes[last] < DECODE_AHEAD_MIN_GROUP_BYTES || total - *last < DECODE_AHEAD_MIN_GROUP_BYTES,
-                "a group ends once it reaches the minimum, unless what is left is below it: {group:?}"
-            );
-            assert!(
-                size >= DECODE_AHEAD_MIN_GROUP_BYTES && total - end >= DECODE_AHEAD_MIN_GROUP_BYTES || end == total,
-                "a group reaches the minimum, or takes the rest of the fetch: {group:?}"
+        if threads > 0 {
+            assert_split(
+                &decoding_groups(&cf),
+                &starts,
+                total,
+                0,
+                DECODE_AHEAD_MIN_CHUNK_BYTES,
+                chunks,
+                &format!("{threads} pool threads"),
             );
         }
-        assert_eq!(groups.len(), cf.decodes_started, "one job per group");
+        assert_eq!(decoding_groups(&cf).len(), cf.decodes_started, "one job per chunk");
         assert_eq!(
             (0..30).collect::<Vec<i64>>(),
             fetch_all_lengths(&mut cf, 7)
@@ -8084,55 +8149,165 @@ mod tests {
                 .map(|(offset, _)| offset)
                 .collect::<Vec<_>>()
         );
-        assert!(
-            cf.decodes_started < cf.decoded_ahead_batches,
-            "fewer jobs than batches: {} jobs, {} batches",
-            cf.decodes_started,
-            cf.decoded_ahead_batches
-        );
+        if threads > 0 {
+            assert!(
+                cf.decodes_started < cf.decoded_ahead_batches,
+                "fewer jobs than batches: {} jobs, {} batches",
+                cf.decodes_started,
+                cf.decoded_ahead_batches
+            );
+        }
     }
 
-    /// A buffered fetch the application does not read decodes one batch
-    /// ahead, however many slots are free; the one it reads, put back as the
-    /// next in line, keeps its window.
+    /// Small batches of one size, with a floor of one batch and up to four
+    /// chunks: ten batches split by `10 * size / 4` bytes a chunk, marks at
+    /// 2.5, 5 and 7.5 batches, into chunks of 3, 2, 3 and 2 batches, each
+    /// ending at the first batch boundary at or past its mark, the last
+    /// taking the rest. A queued fetch starts them all at once, one job and
+    /// one slot each, and reads every record from them.
     #[test]
-    fn test_a_fetch_not_being_read_decodes_one_batch_ahead() {
+    fn test_a_queued_fetch_starts_all_its_chunks() {
         for compression in codecs() {
-            let budget = window_budget(8, 4);
+            let (buf, starts, size) = same_size_batches(10, &compression);
+            let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
+            let expected = fetch_all_lengths(&mut inline, 2);
+            let budget = DecodeBudget::with_policy(6, size, 4);
             let buffer = FetchBuffer::with_decode_budget_for_test(Arc::clone(&budget));
-            buffer.add_all((0..3).map(|n| {
-                new_completed_fetch_reading_inline(
-                    n * 100,
-                    new_multi_batch_records(n * 100, 6, 3, compression.clone()),
-                    Arc::new(BufferSupplier::create()),
-                )
-            }));
-            let held = |buffer: &FetchBuffer| {
-                let mut held = Vec::new();
-                buffer.has_completed_fetches(|cf| {
-                    held.push(cf.decode_ahead.len());
-                    false
-                });
-                held
-            };
-            assert_eq!(vec![1, 1, 1], held(&buffer), "{compression:?}");
-            assert_eq!(5, budget.free_slots_for_test(), "{compression:?}");
+            buffer.add(new_completed_fetch_reading_inline(
+                0,
+                buf.clone(),
+                Arc::new(BufferSupplier::create()),
+            ));
+            let chunks = buffer.has_completed_fetches(|cf| {
+                assert_eq!(4, cf.decodes_started, "{compression:?}");
+                assert_eq!(
+                    vec![
+                        starts[0..3].to_vec(),
+                        starts[3..5].to_vec(),
+                        starts[5..8].to_vec(),
+                        starts[8..10].to_vec()
+                    ],
+                    decoding_groups(cf),
+                    "{compression:?}"
+                );
+                assert_split(
+                    &decoding_groups(cf),
+                    &starts,
+                    buf.len(),
+                    0,
+                    size,
+                    4,
+                    &format!("{compression:?}"),
+                );
+                false
+            });
+            assert!(!chunks, "{compression:?}");
+            assert_eq!(2, budget.free_slots_for_test(), "{compression:?}: one slot per chunk");
+            assert_eq!(0, buffer.wanting_decode_slot_for_test(), "{compression:?}: no chunk left");
             let mut cf = buffer.poll().expect("a fetch");
-            let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
-            let read = cf
-                .fetch_records_now::<usize, usize>(&config, &LenDeserializer, &LenDeserializer, 1)
-                .expect("the records are valid");
-            assert_eq!(1, read.len(), "{compression:?}");
-            assert_eq!(4, cf.decode_ahead.len(), "{compression:?}: the fetch read has its window");
-            buffer.set_next_in_line_fetch(Some(cf));
-            assert_eq!(vec![1, 1], held(&buffer), "{compression:?}: the others still decode one");
+            assert_eq!(expected, fetch_all_lengths(&mut cf, 2), "{compression:?}");
             assert_eq!(
-                Some(4),
-                buffer.with_next_in_line_for_test(|cf| cf.decode_ahead.len()),
+                (4, 10, 0, 0),
+                (
+                    cf.decodes_started,
+                    cf.decoded_ahead_batches,
+                    cf.decodes_claimed,
+                    cf.decodes_left_to_cursor
+                ),
+                "{compression:?}: every batch from its chunk's job"
+            );
+            drop(cf);
+            wait_for_free_slots(&budget, 6);
+        }
+    }
+
+    /// A fetch is split into at most the budget's number of chunks however
+    /// many slots are free, and a fetch of the floor or less into none.
+    #[test]
+    fn test_a_fetch_is_split_into_at_most_max_chunks() {
+        for compression in codecs() {
+            let (buf, starts, size) = same_size_batches(10, &compression);
+            for max_chunks in [1, 2, 3, 4] {
+                let budget = DecodeBudget::with_policy(8, size, max_chunks);
+                let cf = read_fetch_with_budget(buf.clone(), &budget);
+                let context = format!("{compression:?} max_chunks={max_chunks}");
+                assert_eq!(max_chunks, cf.decodes_started, "{context}");
+                assert_split(&decoding_groups(&cf), &starts, buf.len(), 0, size, max_chunks, &context);
+                assert_eq!(8 - max_chunks, budget.free_slots_for_test(), "{context}");
+                drop(cf);
+                wait_for_free_slots(&budget, 8);
+            }
+            // Ten batches with a floor of four: two chunks, the first ending
+            // at the mark of four batches, the last taking the rest.
+            let budget = DecodeBudget::with_policy(8, 4 * size, 4);
+            let cf = read_fetch_with_budget(buf.clone(), &budget);
+            assert_eq!(
+                vec![starts[0..4].to_vec(), starts[4..10].to_vec()],
+                decoding_groups(&cf),
                 "{compression:?}"
             );
-            assert_eq!(2, budget.free_slots_for_test(), "{compression:?}");
-            assert_eq!(0, buffer.wanting_decode_slot_for_test(), "{compression:?}: none wants another");
+            drop(cf);
+            wait_for_free_slots(&budget, 8);
+            // A fetch of exactly the floor: none.
+            let budget = DecodeBudget::with_policy(8, buf.len(), 4);
+            let mut cf = read_fetch_with_budget(buf.clone(), &budget);
+            assert_eq!(0, cf.decodes_started, "{compression:?}");
+            assert!(!cf.wants_decode_slot(), "{compression:?}");
+            assert_eq!(8, budget.free_slots_for_test(), "{compression:?}");
+        }
+    }
+
+    /// A fetch offered fewer slots than it has chunks starts the rest as
+    /// slots come back, from the marks of its first split, not from a split
+    /// of the bytes left: here, the cursor taking each chunk's batches gives
+    /// its slot back, and the next chunk starts with the marks at 2.5, 5 and
+    /// 7.5 batches.
+    #[test]
+    fn test_a_fetch_short_of_slots_starts_its_other_chunks_with_the_same_marks() {
+        let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
+        for compression in codecs() {
+            let (buf, starts, size) = same_size_batches(10, &compression);
+            let budget = DecodeBudget::with_policy(1, size, 4);
+            let buffer = FetchBuffer::with_decode_budget_for_test(Arc::clone(&budget));
+            buffer.add(new_completed_fetch_reading_inline(
+                0,
+                buf.clone(),
+                Arc::new(BufferSupplier::create()),
+            ));
+            assert_eq!(1, buffer.wanting_decode_slot_for_test(), "{compression:?}: three chunks left");
+            let mut cf = buffer.poll().expect("a fetch");
+            assert_eq!(vec![starts[0..3].to_vec()], decoding_groups(&cf), "{compression:?}");
+            let mut seen = vec![decoding_groups(&cf)[0].clone()];
+            let mut offsets = Vec::new();
+            loop {
+                settle_decode_ahead(&cf);
+                for chunk in decoding_groups(&cf) {
+                    if !seen.iter().any(|known| known.contains(&chunk[0])) {
+                        seen.push(chunk);
+                    }
+                }
+                let records = cf
+                    .fetch_records_now::<usize, usize>(&config, &LenDeserializer, &LenDeserializer, 1)
+                    .expect("the records are valid");
+                if records.is_empty() {
+                    break;
+                }
+                offsets.extend(records.iter().map(ConsumerRecord::offset));
+            }
+            assert_eq!((0..30).collect::<Vec<i64>>(), offsets, "{compression:?}");
+            assert_eq!(
+                vec![
+                    starts[0..3].to_vec(),
+                    starts[3..5].to_vec(),
+                    starts[5..8].to_vec(),
+                    starts[8..10].to_vec()
+                ],
+                seen,
+                "{compression:?}: the marks of the first split"
+            );
+            assert_eq!(4, cf.decodes_started, "{compression:?}");
+            drop(cf);
+            wait_for_free_slots(&budget, 1);
         }
     }
 
@@ -8143,7 +8318,7 @@ mod tests {
     fn test_parking_a_fetch_gives_its_whole_window_back() {
         for compression in codecs() {
             let (buf, starts) = batches_with_starts(6, 3, &compression);
-            let budget = window_budget(4, 4);
+            let budget = batch_budget(4);
             let mut cf = fetch_with_budget_not_started(buf, &budget);
             let gate = Arc::new(DecodeGate::default());
             start_window_with_front_held(&mut cf, &budget, &gate);
@@ -8216,12 +8391,16 @@ mod tests {
                     .expect("the records are valid");
                 assert_eq!(5, rest.len(), "{compression:?} {name}");
                 assert!(cf.decode_ahead.is_empty(), "{compression:?} {name}");
-                assert_eq!(2, cf.decodes_started, "{compression:?} {name}: none started past the separator");
+                // One chunk of the two batches before the separator: the run's
+                // first mark lies past the first batch.
+                assert_eq!(1, cf.decodes_started, "{compression:?} {name}: none started past the separator");
                 let mut offsets: Vec<i64> = first.iter().chain(&rest).map(ConsumerRecord::offset).collect();
                 offsets.extend(fetch_all_lengths(&mut cf, 1).into_iter().map(|(offset, _)| offset));
                 let expected: Vec<i64> = (0..6).chain(6..6 + returned).chain(7..16).collect();
                 assert_eq!(expected, offsets, "{compression:?} {name}");
-                assert_eq!(5, cf.decodes_started, "{compression:?} {name}: resumed after the separator");
+                // A new run after the separator, of three batches of at least
+                // the floor: a chunk each.
+                assert_eq!(4, cf.decodes_started, "{compression:?} {name}: resumed after the separator");
                 assert_eq!(5, cf.decoded_ahead_batches, "{compression:?} {name}");
             }
         }
@@ -8582,7 +8761,7 @@ mod tests {
         let mut groups = vec![Vec::new()];
         for ahead in &cf.decode_ahead {
             groups.last_mut().expect("a group").push(ahead.batch_start);
-            if ahead.last_of_group {
+            if ahead.last_of_chunk {
                 groups.push(Vec::new());
             }
         }
@@ -8630,7 +8809,6 @@ mod tests {
     /// window started.
     fn read_fetch_with_budget(records: Vec<u8>, budget: &Arc<DecodeBudget>) -> CompletedFetch {
         let mut cf = fetch_with_budget_not_started(records, budget);
-        cf.decode_reading = true;
         cf.maybe_start_decode_ahead();
         cf
     }
@@ -8657,8 +8835,8 @@ mod tests {
             );
             assert_eq!(
                 (3, 3),
-                (cf.decodes_started, cf.decode_groups),
-                "{compression:?}: one job per group"
+                (cf.decodes_started, decoding_groups(&cf).len()),
+                "{compression:?}: one job per chunk"
             );
             assert_eq!(1, budget.free_slots_for_test(), "{compression:?}: one slot per group");
             assert_eq!(expected, fetch_all_lengths(&mut cf, 2), "{compression:?}");
@@ -8699,7 +8877,7 @@ mod tests {
             let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
             let expected = fetch_all_lengths(&mut inline, 2);
 
-            let below = DecodeBudget::with_policy(4, buf.len() + 1, 4);
+            let below = DecodeBudget::with_policy(4, buf.len(), 4);
             let mut cf = read_fetch_with_budget(buf.clone(), &below);
             assert_eq!(0, cf.decodes_started, "{compression:?}: no job");
             assert_eq!(4, below.free_slots_for_test(), "{compression:?}: no slot");
@@ -8716,7 +8894,7 @@ mod tests {
                 "{compression:?}: every batch by the cursor"
             );
 
-            let at = DecodeBudget::with_policy(4, buf.len(), 4);
+            let at = DecodeBudget::with_policy(4, buf.len() - 1, 4);
             let mut cf = read_fetch_with_budget(buf, &at);
             assert_eq!(vec![starts], decoding_groups(&cf), "{compression:?}");
             assert_eq!(1, cf.decodes_started, "{compression:?}");
@@ -8775,7 +8953,7 @@ mod tests {
                 let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
                 let expected = fetch_all_lengths(&mut inline, 2);
 
-                let budget = DecodeBudget::with_policy(4, buf.len(), 4);
+                let budget = DecodeBudget::with_policy(4, buf.len() - 1, 4);
                 let mut cf = read_fetch_with_budget(buf, &budget);
                 assert!(decoding_groups(&cf).is_empty(), "{compression:?} control={control}");
                 assert!(!cf.wants_decode_slot(), "{compression:?} control={control}");
@@ -8931,7 +9109,7 @@ mod tests {
             let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
             let expected = fetch_all_lengths(&mut inline, 2);
 
-            let budget = DecodeBudget::with_policy(4, 4 * size, 4);
+            let budget = DecodeBudget::with_policy(4, 4 * size - 1, 4);
             let mut cf = read_fetch_with_budget(buf, &budget);
             assert_eq!(vec![starts], decoding_groups(&cf), "{compression:?}: cut short by the marker");
             assert_eq!(1, cf.decodes_started, "{compression:?}");
@@ -8957,8 +9135,9 @@ mod tests {
                 cf.claims_unstarted_decodes = claims;
                 cf.maybe_start_decode_ahead();
                 assert_eq!(expected, fetch_all_lengths(&mut cf, 2), "{compression:?} claims={claims}");
-                // Groups of three, the last five batches in one.
-                assert_eq!(6, cf.decodes_started, "{compression:?} claims={claims}");
+                // Four chunks of five batches: 20 batches split by
+                // max(20 * size / 4, 3 * size) = 5 * size.
+                assert_eq!(4, cf.decodes_started, "{compression:?} claims={claims}");
                 assert_eq!(
                     20,
                     cf.decoded_ahead_batches + cf.decodes_claimed + cf.decodes_left_to_cursor,
@@ -8996,7 +9175,7 @@ mod tests {
                 assert_eq!((0..6).collect::<Vec<i64>>(), expected.0, "{compression:?} resign={resign}");
                 assert!(expected.1.is_some(), "{compression:?} resign={resign}");
 
-                let budget = DecodeBudget::with_policy(2, buf.len(), 4);
+                let budget = DecodeBudget::with_policy(2, buf.len() - 1, 4);
                 let mut cf = read_fetch_with_budget(buf, &budget);
                 assert_eq!(vec![starts], decoding_groups(&cf), "{compression:?} resign={resign}");
                 assert_eq!(expected, read_to_end_or_fault(&mut cf), "{compression:?} resign={resign}");
@@ -9034,7 +9213,7 @@ mod tests {
             garble_as_compressed(&mut buf[aborted_start..]);
             recompute_crc(&mut buf[aborted_start..]);
             buf.extend_from_slice(&new_multi_batch_records(8, 2, 3, compression.clone()));
-            let budget = DecodeBudget::with_policy(2, buf.len(), 4);
+            let budget = DecodeBudget::with_policy(2, buf.len() - 1, 4);
             let mut cf = CompletedFetch::with_full(
                 make_subscriptions(),
                 Arc::new(BufferSupplier::create()),
@@ -9044,7 +9223,6 @@ mod tests {
                 0,
             );
             cf.set_decode_budget(Arc::clone(&budget));
-            cf.decode_reading = true;
             cf.maybe_start_decode_ahead();
             assert_eq!(1, decoding_groups(&cf).len(), "{compression:?}");
             assert_eq!(5, cf.decode_ahead.len(), "{compression:?}: the aborted batch in it");
@@ -9077,7 +9255,7 @@ mod tests {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
         for compression in codecs() {
             let (buf, starts, _) = same_size_batches(4, &compression);
-            let budget = DecodeBudget::with_policy(2, buf.len(), 4);
+            let budget = DecodeBudget::with_policy(2, buf.len() - 1, 4);
             let gate = Arc::new(DecodeGate::default());
             let mut cf = with_decode_hook(gate.hook(), || read_fetch_with_budget(buf, &budget));
             assert_eq!(vec![starts], decoding_groups(&cf), "{compression:?}");
@@ -9118,7 +9296,7 @@ mod tests {
                 if action == "error" {
                     buf[starts[0] + RecordBatch::CRC_OFFSET] ^= 0xFF;
                 }
-                let budget = DecodeBudget::with_policy(2, buf.len(), 4);
+                let budget = DecodeBudget::with_policy(2, buf.len() - 1, 4);
                 let gate = Arc::new(DecodeGate::default());
                 let hold = gate.hook();
                 let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -9188,7 +9366,7 @@ mod tests {
             for offset in 0..8 {
                 buf.extend_from_slice(&text_batch(offset, VALUE_SIZE, &compression));
             }
-            let budget = DecodeBudget::with_policy(2, buf.len(), 4);
+            let budget = DecodeBudget::with_policy(2, buf.len() - 1, 4);
             let mut cf = read_fetch_with_budget(buf, &budget);
             assert_eq!(1, decoding_groups(&cf).len(), "{compression:?}");
             assert_eq!(8, cf.decode_ahead.len(), "{compression:?}");
