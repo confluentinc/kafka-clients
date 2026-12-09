@@ -23,8 +23,8 @@
 //! `FetchCollector` allocation test): only the user-supplied
 //! `Deserializer<T>` allocations for the key and value `T`, plus the
 //! `RecordHeaders` clone (which §27 explicitly allows in Milestone-8), plus,
-//! for a compressed batch, one chunk per batch for the records read ahead of
-//! the cursor, and past that chunk the buffer each record is decompressed
+//! for a compressed batch, one output buffer per chunk of batches for the
+//! records read ahead of the cursor, and past that buffer the buffer each record is decompressed
 //! into, the one Java allocates per record, which §27 does not allow
 //! ([`RecordStream`] says why it is taken).
 //! Specifically preserved here:
@@ -56,19 +56,22 @@
 //!   offered the CPU pool, queued or being read, its run of compressed
 //!   batches is split into up to [`DECODE_AHEAD_MAX_CHUNKS`] chunks of
 //!   consecutive batches of at least [`DECODE_AHEAD_MIN_CHUNK_BYTES`] on the
-//!   wire ([`DecodeRun`]), one job per chunk ([`PendingDecode`]) decoding
-//!   them in parallel, each chunk reading up to [`DECODE_AHEAD_MAX_BYTES`]
-//!   of its records, each batch's into one chunk of memory the records are
-//!   slices of, and the cursor reads the rest one record at a time, as
-//!   `poll()` asks for them, the way Java's `streamingIterator` reads them
-//!   ([`RecordStream`]), each into a buffer of its own. A fetch holding
+//!   wire ([`DecodeRun`]), one job per chunk ([`ChunkDecode`]) decoding
+//!   them in parallel. A chunk's job walks its batches in order, checks each
+//!   batch's CRC and decompresses its records into the chunk's one output
+//!   buffer, up to [`DECODE_AHEAD_MAX_BYTES`] for the whole chunk, the
+//!   records being slices of it; it keeps one small entry per batch (the CRC
+//!   verdict and the batch's records, or the stream it stopped in). The
+//!   cursor reads the rest one record at a time, as `poll()` asks for them,
+//!   the way Java's `streamingIterator` reads them ([`RecordStream`]), each
+//!   into a buffer of its own. A fetch holding
 //!   [`DECODE_AHEAD_MIN_CHUNK_BYTES`] or less from a batch to its end has
 //!   those batches read by the cursor alone, as it reaches them, and so is a
-//!   batch whose
-//!   decoding no pool thread has started by then: the cursor waits only for
-//!   a decoding that is running. A whole batch is never decompressed into
-//!   one buffer, since a few kilobytes of compressed data can expand to
-//!   gigabytes.
+//!   batch whose chunk no pool thread has started by then: the cursor waits
+//!   only for a chunk that is running, and a chunk is read as soon as its
+//!   job ends, whatever the later chunks are doing. A whole batch is never
+//!   decompressed into one buffer, since a few kilobytes of compressed data
+//!   can expand to gigabytes.
 //!
 //! # READ_COMMITTED
 //!
@@ -230,7 +233,7 @@ pub(crate) struct CompletedFetch {
     /// `fetch_records` call so that empty fetches incur no setup cost.
     cursor: Option<BatchCursor>,
     /// The next compressed batches, being decoded ahead of the cursor on the
-    /// CPU pool ([`PendingDecode`]), in batch order: consecutive batches from
+    /// CPU pool ([`ChunkDecode`]), in batch order: consecutive batches from
     /// the one the cursor installs next, in chunks decoded by one job each
     /// ([`DecodeRun`]), each chunk started once the fetch is given a slot of
     /// its consumer's [`DecodeBudget`]. Kept here rather than in a
@@ -398,6 +401,10 @@ enum RecordSource {
     /// be handed out zero-copy via [`bytes::Bytes::slice_ref`] (§27). Boxed, as the
     /// decompressor is large next to the other variants.
     Stream(Box<RecordStream>),
+    /// Compressed, read whole ahead of the cursor by its chunk's job
+    /// ([`ChunkDecode`]): the batch's records, a slice of the chunk's output,
+    /// iterated in place as an uncompressed batch's are.
+    Decoded(bytes::Bytes),
 }
 
 /// Where a batch's record bytes live *before* the batch is installed: the
@@ -405,7 +412,7 @@ enum RecordSource {
 /// READ_COMMITTED skip and the record-count check, and turns into a
 /// [`RecordSource`] only once both have passed. So a compressed batch is not
 /// visibly inflated for its count to be refused, nor when it is skipped as
-/// aborted: the decoding started ahead of the cursor ([`PendingDecode`]) is
+/// aborted: the decoding started ahead of the cursor ([`ChunkDecode`]) is
 /// dropped unseen, and reports nothing. Java reads nothing either:
 /// `compressedIterator` wraps the records in a decompression stream but reads
 /// nothing through it until `RecordIterator`'s constructor
@@ -450,9 +457,9 @@ enum PendingRecordSource {
 /// share one buffer, as they do in Java (`CompletedFetch#nextFetchedRecord`).
 ///
 /// The first records of a batch are read ahead of the cursor, on the CPU pool
-/// ([`PendingDecode`]), into one chunk of up to [`DECODE_AHEAD_MAX_BYTES`]
-/// that ends on a record boundary ([`Self::read_ahead`]); those records are
-/// slices of the chunk, as an uncompressed batch's records are slices of the
+/// ([`ChunkDecode`]), into the one output of up to [`DECODE_AHEAD_MAX_BYTES`]
+/// that the batches of a chunk share, ending on a record boundary
+/// ([`Self::read_ahead`]); those records are slices of that output, as an uncompressed batch's records are slices of the
 /// fetch buffer (`consumer-threading.md` §27), so they cost one allocation
 /// per chunk, not per record. A record the application holds keeps its whole
 /// chunk alive, at most [`DECODE_AHEAD_MAX_BYTES`], as an uncompressed record
@@ -487,7 +494,7 @@ struct RecordStream {
     /// stream held.
     record: bytes::Bytes,
     /// The chunk [`Self::read_ahead`] read records into ahead of the cursor,
-    /// on the CPU pool ([`PendingDecode`]), held until the last of them is
+    /// on the CPU pool ([`ChunkDecode`]), held until the last of them is
     /// handed out.
     chunk: bytes::Bytes,
     /// Where each record read ahead lies in `chunk`, in stream order, served
@@ -582,12 +589,17 @@ impl RecordStream {
     /// the cursor asks of the stream from there. So a batch read ahead whole
     /// holds its records and no codec.
     ///
+    /// The records are appended to `chunk`, the output a chunk of batches
+    /// shares ([`ChunkDecode`]), and their ranges are in it; `max_bytes`
+    /// bounds the whole of it. The caller points the stream's `chunk` at it
+    /// once it is frozen.
+    ///
     /// # Returns
     ///
-    /// The bytes the records read ahead take: the chunk, the ranges and a
-    /// record read into a buffer of its own.
-    fn read_ahead(&mut self, records_count: i32, max_bytes: usize) -> usize {
-        let mut chunk: Vec<u8> = Vec::new();
+    /// Whether every record was read whole and the stream ended right after
+    /// the last: the records are then the bytes appended to `chunk`, and the
+    /// stream has nothing more to say.
+    fn read_ahead(&mut self, chunk: &mut Vec<u8>, records_count: i32, max_bytes: usize) -> bool {
         let mut records_read = 0;
         for _ in 0..records_count {
             // Where each record lies counts against `max_bytes` too, so a
@@ -611,8 +623,8 @@ impl RecordStream {
             // it is not the chunk's last growth that ends the read-ahead.
             let chunk_room = max_bytes.saturating_sub(Self::range_bytes(2 * range_count));
             if total > room - start
-                || !Self::grow_chunk(&mut chunk, start + total, chunk_room)
-                || !Self::grow_ranges(&mut self.prefetched, max_bytes - chunk.capacity())
+                || !Self::grow_chunk(chunk, start + total, chunk_room)
+                || !Self::grow_ranges(&mut self.prefetched, max_bytes.saturating_sub(chunk.capacity()))
             {
                 self.read_body(field.bytes(), size);
                 let record = std::mem::take(&mut self.record);
@@ -625,7 +637,7 @@ impl RecordStream {
             // The chunk has room for the whole record, so `read_to_end` does
             // not grow it, and keeps the bytes read before a failure.
             let read = match self.reader.as_mut() {
-                Some(reader) => reader.by_ref().take(size as u64).read_to_end(&mut chunk),
+                Some(reader) => reader.by_ref().take(size as u64).read_to_end(chunk),
                 None => Ok(0),
             };
             match read {
@@ -643,18 +655,14 @@ impl RecordStream {
                 break;
             }
         }
-        if records_read == records_count && !self.eof && self.error.is_none() {
+        let probed = records_read == records_count && !self.eof && self.error.is_none();
+        if probed {
             self.probe_end();
         }
         if self.eof || self.error.is_some() {
             self.reader = None;
         }
-        let held = chunk.capacity()
-            + Self::range_bytes(self.prefetched.capacity())
-            + self.prefetched_alone.as_ref().map_or(0, bytes::Bytes::len);
-        // Adopts the allocation; nothing is copied.
-        self.chunk = bytes::Bytes::from(chunk);
-        held
+        probed && self.eof && self.error.is_none()
     }
 
     /// Reads whether any byte follows what has been read, setting `eof` when
@@ -980,7 +988,7 @@ impl SizeField {
 }
 
 /// The most decompressed record bytes one chunk of batches decoded ahead
-/// together ([`PendingDecode::run_group`]) holds read ahead. Past it, the
+/// together ([`ChunkDecode::run`]) holds read ahead. Past it, the
 /// rest of the batch the chunk's job stops in, and the batches after it in
 /// the chunk, are read by the cursor, a record at a time, as [`RecordStream`]
 /// describes, so a few kilobytes of compressed data that expand to gigabytes
@@ -990,7 +998,7 @@ const DECODE_AHEAD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The smallest chunk of batches, by their size on the wire (whole batches,
 /// headers included), a consumer decodes ahead of its cursor on the CPU pool
-/// as one job ([`PendingDecode::run_group`]), whatever the codec. A fetch
+/// as one job ([`ChunkDecode::run`]), whatever the codec. A fetch
 /// holding this or less from its first batch not yet installed or decoded
 /// ahead to its end is read by the cursor, as `poll()` reaches its records,
 /// as it is without a pool; a larger one is split into chunks of at least
@@ -1010,7 +1018,7 @@ const DECODE_AHEAD_MIN_CHUNK_BYTES: usize = 64 * 1024;
 const DECODE_AHEAD_MAX_CHUNKS: usize = 4;
 
 /// How a fetch splits the run of decodable batches from `start` into chunks,
-/// one job each ([`PendingDecode::run_group`]): the `total` bytes from
+/// one job each ([`ChunkDecode::run`]): the `total` bytes from
 /// `start` to the end of the fetch's records, known without walking the
 /// batches, give `chunk_size = max(total / P, min_chunk_bytes)`, `P` the
 /// budget's [`DecodeBudget::max_chunks`], and `total / chunk_size` chunks, at
@@ -1049,158 +1057,188 @@ impl DecodeRun {
     }
 }
 
-/// What a pool thread needs to open a compressed batch's stream and read it
-/// ahead.
+/// What a chunk's job needs to read one of its batches ahead.
 struct DecodeInput {
-    records: bytes::Bytes,
+    /// The whole batch, its header included, for its checksum; its records
+    /// section is what is decompressed. Shares the fetch buffer.
+    batch: bytes::Bytes,
     compression_type: CompressionType,
     magic: i8,
-    buffer_supplier: Arc<BufferSupplier>,
     records_count: i32,
 }
 
 impl DecodeInput {
-    /// Opens the stream, as the cursor would.
-    fn open(self) -> io::Result<Box<RecordStream>> {
-        RecordStream::open(self.records, self.compression_type, self.magic, self.buffer_supplier).map(Box::new)
+    /// Opens the stream over the batch's records, as the cursor would.
+    fn open(&self, buffer_supplier: &Arc<BufferSupplier>) -> io::Result<RecordStream> {
+        RecordStream::open(
+            self.batch.slice(RecordBatch::RECORD_BATCH_OVERHEAD..),
+            self.compression_type,
+            self.magic,
+            Arc::clone(buffer_supplier),
+        )
+    }
+
+    /// The checksum half of Java's `maybeEnsureValid(batch)`, which the
+    /// cursor makes under `check.crcs` ([`CompletedFetch::load_next_batch`]),
+    /// computed by the job so the cursor does not.
+    fn checksum(&self) -> Result<(), InvalidRecordError> {
+        match DefaultRecordBatchRef::new(&self.batch) {
+            Ok(batch) if batch.magic() >= RecordVersion::V2.value() => batch.ensure_valid(),
+            // The batch passed this check to be decodable; the cursor checks
+            // it again.
+            _ => Ok(()),
+        }
     }
 }
 
-/// The stream opened and read ahead, or the error it opened with, or the
-/// payload of a panic, which [`PendingDecode::take`] resumes on its caller.
-/// The stream is boxed as the cursor holds it ([`RecordSource::Stream`]).
-type DecodeOutcome = Result<io::Result<Box<RecordStream>>, Box<dyn Any + Send + 'static>>;
+/// How a chunk's job left one of its batches, for the cursor to take.
+enum BatchRead {
+    /// Every record read whole, the stream ending right after the last: the
+    /// batch's records, a slice of the chunk's output, iterated as an
+    /// uncompressed batch's are.
+    Records(bytes::Bytes),
+    /// Anything else: the records read ahead are slices of the chunk's
+    /// output, and the stream says what follows them (more records, its end
+    /// or failure inside the batch, a record not read whole), as the cursor
+    /// reads a batch it opened itself ([`RecordStream`]).
+    Stream(Box<RecordStream>),
+    /// The codec failed to open the stream.
+    OpenFailed(io::Error),
+    /// The job panicked on the batch: resumed on the cursor's task when it
+    /// installs the batch.
+    Panicked(Box<dyn Any + Send + 'static>),
+}
 
-/// A finished decoding: its outcome and, in tests, what the pool thread
-/// allocated, for the thread that takes it to count.
-struct Decoded {
-    outcome: DecodeOutcome,
+/// What a chunk's job made of one of its batches.
+struct BatchDecoded {
+    /// The batch's checksum verdict, `None` when the job panicked before it.
+    checksum: Option<Result<(), InvalidRecordError>>,
+    read: BatchRead,
+}
+
+/// What a chunk's job made of the chunk's batches from `first`, in order;
+/// the batches after the last are left to the cursor.
+struct ChunkOutput {
+    first: usize,
+    batches: Vec<Option<BatchDecoded>>,
+    /// What the job allocated, counted on the thread that takes the first
+    /// batch.
     #[cfg(test)]
-    counts: crate::AllocCounts,
+    counts: Option<crate::AllocCounts>,
 }
 
-/// Where the decoding of a batch is.
-enum DecodeState {
+impl ChunkOutput {
+    /// Where the batches the job read end.
+    fn stop(&self) -> usize {
+        self.first + self.batches.len()
+    }
+}
+
+/// Where the decoding of a chunk is.
+enum ChunkPhase {
     /// Not started.
-    Input(DecodeInput),
-    /// Claimed by the cursor before a pool thread started it
-    /// ([`PendingDecode::claim_unless_running`]): [`PendingDecode::take`]
-    /// opens it, and the pool job finds nothing to do.
-    Claimed(DecodeInput),
-    /// Left to the cursor by its chunk's job, which stopped before it at the
-    /// chunk's cap ([`DECODE_AHEAD_MAX_BYTES`]): [`PendingDecode::take`]
-    /// opens it, as for a claimed one.
-    LeftToCursor(DecodeInput),
-    /// A pool thread is opening and reading the stream.
+    Queued,
+    /// A pool thread runs the job.
     Running,
-    /// Read ahead, not yet taken.
-    Done(Decoded),
-    /// Taken by [`PendingDecode::take`], or given up on.
-    Taken,
+    /// The job has finished.
+    Done(ChunkOutput),
+    /// Every batch the job read has been let go of: nothing of it is held.
+    GivenUp,
 }
 
-/// The decoding of one compressed batch of a fetch, ahead of the cursor, on
-/// the CPU pool (`common::utils::internals::cpu_pool`): the batch's
-/// [`RecordStream`] opened and records read into it
-/// ([`RecordStream::read_ahead`]), up to what is left to its chunk of
-/// [`DECODE_AHEAD_MAX_BYTES`].
+struct ChunkState {
+    phase: ChunkPhase,
+    /// The batches before this one were claimed by the cursor before the job
+    /// started ([`ChunkDecode::claim_unless_running`]): the job starts after
+    /// them.
+    claimed: usize,
+    /// The batches before this one have been let go of by the fetch
+    /// ([`ChunkDecode::let_go`]), always in batch order.
+    let_go: usize,
+}
+
+/// The decoding of one chunk of consecutive compressed batches of a fetch,
+/// ahead of the cursor, by one job on the CPU pool
+/// (`common::utils::internals::cpu_pool`): for each batch in turn, its
+/// checksum, then its records decompressed into one output shared by the
+/// chunk ([`RecordStream::read_ahead`]), up to [`DECODE_AHEAD_MAX_BYTES`] for
+/// the chunk.
 ///
 /// Rust-only, with no Java counterpart (DoD #7). Java decompresses a batch's
 /// records as `poll()` reaches them, on the application thread. Here a
 /// fetch splits its run of compressed batches into up to
 /// [`DECODE_AHEAD_MAX_CHUNKS`] chunks of at least
 /// [`DECODE_AHEAD_MIN_CHUNK_BYTES`] on the wire ([`DecodeRun`]), one job per
-/// chunk ([`Self::run_group`]), and starts every chunk its consumer's
+/// chunk ([`Self::run`]), and starts every chunk its consumer's
 /// [`DecodeBudget`] has a slot for as soon as the fetch is buffered, whether
 /// it waits in the buffer or is being read; the chunks that found no free
-/// slot start later, when a slot comes back. Each batch of a chunk has a
-/// decoding of its own, which the cursor takes as soon as it is done. A fetch
-/// the application starts reading with nothing decoded ahead leaves the
-/// batch its cursor installs at once to the cursor, and decodes from the
-/// batch after it. So decompression overlaps the network and
-/// runs in parallel across partitions and across the batches of the
-/// partition being read, while the deserializers still run on the caller's
-/// task. Only the reads move: the cursor's checks run in the same order as
-/// before ([`CompletedFetch::load_next_batch`]), a batch they skip or refuse
-/// drops its decoding unseen, and what the stream read ahead is reported
+/// slot start later, when a slot comes back. The job publishes the chunk's
+/// batches when it ends, each one's records a slice of the chunk's output,
+/// which the cursor iterates as an uncompressed batch's; a batch the job read
+/// whole leaves no codec, stream or buffer of its own behind. So
+/// decompression and the checksum overlap the network and run in parallel
+/// across partitions and across the chunks of the partition being read,
+/// while the deserializers still run on the caller's task. Only the reads
+/// move: the cursor's checks run in the same order as before
+/// ([`CompletedFetch::load_next_batch`]), a batch they skip or refuse drops
+/// what the job made of it unseen, and what the stream read is reported
 /// record by record as the cursor reaches it.
 ///
-/// When the cursor reaches the batch it installs next, a decoding no pool
-/// thread has started yet, queued behind other jobs, is claimed by the
-/// cursor ([`Self::claim_unless_running`]), which lets go of its chunk's slot
-/// and reads the batch itself, as when nothing was decoded ahead; the pool
-/// job then skips it. A decoding a pool thread runs is awaited by the
-/// fetch's `fetch_records` ([`Self::wait`]), and no other, before it
-/// installs the batch, whatever the cursor skipped to reach it, so it never
-/// blocks on a pool thread; decodings of later batches that finish first
-/// wait in their slots. The synchronous [`Self::take`] still waits for a
-/// running decoding, which takes at most the read-ahead of this one batch;
-/// no path of the cursor reaches it before the decoding is done. The mutex
-/// is a leaf lock, and the decoding runs outside it.
-struct PendingDecode {
-    state: Mutex<DecodeState>,
-    /// Wakes the synchronous [`take`](Self::take) waiting for a running decoding.
+/// When the cursor reaches a batch of a chunk no pool thread has started yet,
+/// queued behind other jobs, it claims the batch
+/// ([`Self::claim_unless_running`]) and reads it itself, as when nothing was
+/// decoded ahead; the job, when it starts, begins after it. A chunk a pool
+/// thread runs is awaited by the fetch's `fetch_records` ([`Self::wait`])
+/// before it installs the batch, so it never blocks on a pool thread; the
+/// synchronous [`Self::take`] still waits for a running job, which no path of
+/// the cursor reaches. The mutex is a leaf lock, and the job runs outside it.
+struct ChunkDecode {
+    state: Mutex<ChunkState>,
+    inputs: Vec<DecodeInput>,
+    /// The fetch's pool, which the streams' read buffers come from.
+    buffer_supplier: Arc<BufferSupplier>,
+    /// Wakes the synchronous [`take`](Self::take) waiting for a running job.
     finished: Condvar,
     /// Wakes the asynchronous [`wait`](Self::wait).
     notify: Notify,
-    /// The consumer's [`DecodeBudget`] slot the decoding's chunk holds,
-    /// shared by the chunk's batches. Each lets go of it once what it read
-    /// ahead is taken by the cursor or freed: when a decoding is given up
-    /// while it runs, only when its pool thread has finished and dropped it.
-    /// The slot is given back when the last of them lets go, so a slot given
-    /// back holds no memory.
-    slot: Mutex<Option<Arc<DecodeSlot>>>,
-    /// Test seam: runs on the decoding thread before it decodes, to hold a
-    /// decoding while it is running or to make it panic.
+    /// The consumer's [`DecodeBudget`] slot the chunk holds, given back once
+    /// every batch the job read has been let go of, or the chunk is given up
+    /// on, and not while the job runs, so a slot given back holds no memory
+    /// read ahead.
+    slot: Mutex<Option<DecodeSlot>>,
+    /// Test seam: runs on the job's thread before it decodes each batch, to
+    /// hold the job while it is running or to make it panic.
     #[cfg(test)]
     before_decode: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Test seam: the hook the next [`PendingDecode`] started on this thread
-    /// runs before it decodes ([`PendingDecode::before_decode`]), so a test can
-    /// reach a decoding the fetch starts itself.
+    /// Test seam: the hook the next [`ChunkDecode`] created on this thread
+    /// runs before it decodes each batch ([`ChunkDecode::before_decode`]), so
+    /// a test can reach a decoding the fetch starts itself.
     static NEXT_DECODE_HOOK: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-impl PendingDecode {
-    /// Starts decoding `group`, a chunk of consecutive batches of one fetch, on the CPU
-    /// pool, as one job ([`Self::run_group`]).
-    fn start_group(group: Vec<Arc<Self>>) {
-        cpu_pool::spawn(move || Self::run_group(&group));
-    }
+/// What [`ChunkDecode::take`] gives the cursor for a batch.
+enum Taken {
+    /// What the job made of it.
+    Decoded(BatchDecoded),
+    /// Claimed by the cursor before the job started: read by the cursor.
+    Claimed,
+    /// Left to the cursor by the job, which stopped before it: read by the
+    /// cursor.
+    LeftToCursor,
+}
 
-    /// The job decoding a chunk of batches: runs their decodings in batch
-    /// order, skipping one the cursor has claimed or that was given up on,
-    /// until the chunk's records read ahead reach [`DECODE_AHEAD_MAX_BYTES`]
-    /// or a batch is not read ahead whole; the batches after that are left to
-    /// the cursor. So the chunk holds at most that many bytes of records, one
-    /// record past it, and the codec of the one batch it stopped in.
-    fn run_group(group: &[Arc<Self>]) {
-        let mut left = DECODE_AHEAD_MAX_BYTES;
-        let mut go_on = true;
-        for pending in group {
-            if !go_on {
-                pending.leave_to_cursor();
-                continue;
-            }
-            match pending.run(left) {
-                Ran::Nothing => {},
-                Ran::Whole(held) => {
-                    left = left.saturating_sub(held);
-                    go_on = left > 0;
-                },
-                Ran::Part => go_on = false,
-            }
-        }
-    }
-
-    /// The decoding of `input`, not started yet, holding `slot`.
-    fn new(input: DecodeInput, slot: Option<Arc<DecodeSlot>>) -> Self {
+impl ChunkDecode {
+    /// The decoding of the batches `inputs`, not started yet, holding `slot`.
+    fn new(inputs: Vec<DecodeInput>, buffer_supplier: Arc<BufferSupplier>, slot: Option<DecodeSlot>) -> Self {
         Self {
-            state: Mutex::new(DecodeState::Input(input)),
+            state: Mutex::new(ChunkState { phase: ChunkPhase::Queued, claimed: 0, let_go: 0 }),
+            inputs,
+            buffer_supplier,
             finished: Condvar::new(),
             notify: Notify::new(),
             slot: Mutex::new(slot),
@@ -1209,165 +1247,200 @@ impl PendingDecode {
         }
     }
 
-    /// [`Self::new`] holding no slot.
+    /// The decoding of the one batch `input`, not started, holding no slot.
     #[cfg(test)]
-    fn new_for_test(input: DecodeInput) -> Self {
-        Self::new(input, None)
+    fn for_test(input: DecodeInput, buffer_supplier: &Arc<BufferSupplier>) -> Arc<Self> {
+        Arc::new(Self::new(vec![input], Arc::clone(buffer_supplier), None))
     }
 
-    /// The decoding of `input` started on the pool alone, in a slot of a
-    /// budget of its own.
+    /// The decoding of the one batch `input` started on the pool alone, in a
+    /// slot of a budget of its own.
     #[cfg(test)]
-    fn start_for_test(input: DecodeInput) -> Arc<Self> {
+    fn start_for_test(input: DecodeInput, buffer_supplier: &Arc<BufferSupplier>) -> Arc<Self> {
         let slot = DecodeBudget::with_slots(1).try_acquire().expect("a free slot");
-        let pending = Arc::new(Self::new(input, Some(Arc::new(slot))));
-        Self::start_group(vec![Arc::clone(&pending)]);
-        pending
+        let chunk = Arc::new(Self::new(vec![input], Arc::clone(buffer_supplier), Some(slot)));
+        chunk.start();
+        chunk
     }
 
-    /// Gives the decoding's slot back, once nothing it read ahead is held
-    /// for it any more.
-    fn release_slot(&self) {
-        let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-        drop(slot);
+    /// The stream the job left batch `index` in, when it did not read it
+    /// whole.
+    #[cfg(test)]
+    fn take_stream_for_test(&self, index: usize) -> Box<RecordStream> {
+        match self.take(index) {
+            Taken::Decoded(BatchDecoded { read: BatchRead::Stream(stream), .. }) => stream,
+            Taken::Decoded(BatchDecoded { read: BatchRead::Records(..), .. }) => panic!("read whole"),
+            Taken::Decoded(..) => panic!("failed"),
+            Taken::Claimed => panic!("claimed"),
+            Taken::LeftToCursor => panic!("left to the cursor"),
+        }
     }
 
-    fn lock(&self) -> MutexGuard<'_, DecodeState> {
+    /// Starts the job on the CPU pool.
+    fn start(self: &Arc<Self>) {
+        let chunk = Arc::clone(self);
+        cpu_pool::spawn(move || chunk.run());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ChunkState> {
         // No code panics while holding the lock, so a poisoned lock still
         // holds a valid state.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Opens the stream and reads up to `max_bytes` of its records ahead,
-    /// unless [`take`](Self::take) has claimed the input or it was given up
-    /// on. Runs on a pool thread, from its chunk's job ([`Self::run_group`]).
-    ///
-    /// # Returns
-    ///
-    /// What the decoding read, for the job to tell whether it goes on with
-    /// the chunk's next batch.
-    fn run(&self, max_bytes: usize) -> Ran {
-        let input = {
+    /// Gives the chunk's slot back.
+    fn release_slot(&self) {
+        let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(slot);
+    }
+
+    /// The job: reads the chunk's batches in order, from the first the cursor
+    /// has neither claimed nor let go of, until the chunk's output reaches
+    /// [`DECODE_AHEAD_MAX_BYTES`] or a batch is not read ahead whole; the
+    /// batches after it are left to the cursor. So the chunk holds at most
+    /// that many bytes of records, one record past it, and the codec of the
+    /// one batch it stopped in.
+    fn run(&self) {
+        let first = {
             let mut state = self.lock();
-            match std::mem::replace(&mut *state, DecodeState::Running) {
-                DecodeState::Input(input) => input,
-                other => {
-                    *state = other;
-                    return Ran::Nothing;
-                },
+            if !matches!(state.phase, ChunkPhase::Queued) {
+                return;
             }
+            state.phase = ChunkPhase::Running;
+            state.claimed.max(state.let_go)
         };
-        let mut ran = Ran::Part;
-        let decode = || {
-            catch_unwind(AssertUnwindSafe(|| {
+        let job = || self.decode_from(first);
+        #[cfg(test)]
+        let (batches, counts) = crate::AllocCounts::measure(job);
+        #[cfg(not(test))]
+        let batches = job();
+        let output = ChunkOutput {
+            first,
+            batches,
+            #[cfg(test)]
+            counts: Some(counts),
+        };
+        let mut state = self.lock();
+        let given_up = state.let_go >= output.stop() || output.batches.is_empty();
+        let output = if given_up {
+            state.phase = ChunkPhase::GivenUp;
+            Some(output)
+        } else {
+            state.phase = ChunkPhase::Done(output);
+            None
+        };
+        drop(state);
+        if given_up {
+            // Freed here, before the slot comes back.
+            drop(output);
+            self.release_slot();
+        }
+        self.finished.notify_all();
+        self.notify.notify_waiters();
+    }
+
+    /// Reads the chunk's batches from `first` (see [`Self::run`]).
+    fn decode_from(&self, first: usize) -> Vec<Option<BatchDecoded>> {
+        let inputs = &self.inputs[first.min(self.inputs.len())..];
+        let wire: usize = inputs.iter().map(|input| input.batch.len()).sum();
+        let mut out: Vec<u8> = Vec::new();
+        // Room for about as much as the batches take on the wire, so the
+        // output does not grow through every small size.
+        let _ = out.try_reserve_exact(wire.min(DECODE_AHEAD_MAX_BYTES / 2));
+        let mut ranges = VecDeque::new();
+        let mut batches = Vec::with_capacity(inputs.len());
+        // Records read whole are in `out` at these ranges, until it is frozen.
+        let mut whole: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        for input in inputs {
+            if !batches.is_empty() && self.lock().let_go >= self.inputs.len() {
+                // Given up on while running: nothing more is wanted.
+                break;
+            }
+            let start = out.len();
+            let mut go_on = false;
+            let decoded = catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(test)]
                 if let Some(hook) = &self.before_decode {
                     hook();
                 }
-                let records_count = input.records_count;
-                let mut stream = input.open()?;
-                let held = stream.read_ahead(records_count, max_bytes);
-                if stream.is_read_whole() {
-                    ran = Ran::Whole(held);
+                let checksum = input.checksum();
+                let mut stream = match input.open(&self.buffer_supplier) {
+                    Ok(stream) => stream,
+                    Err(e) => return BatchDecoded { checksum: Some(checksum), read: BatchRead::OpenFailed(e) },
+                };
+                stream.prefetched = std::mem::take(&mut ranges);
+                if stream.read_ahead(&mut out, input.records_count, DECODE_AHEAD_MAX_BYTES) {
+                    ranges = std::mem::take(&mut stream.prefetched);
+                    ranges.clear();
+                    whole.push((batches.len(), start..out.len()));
+                    go_on = out.len() + RecordStream::range_bytes(ranges.capacity()) < DECODE_AHEAD_MAX_BYTES;
+                    // Placeholder, replaced once `out` is frozen.
+                    BatchDecoded { checksum: Some(checksum), read: BatchRead::Records(bytes::Bytes::new()) }
+                } else {
+                    go_on = stream.is_read_whole()
+                        && out.len() + RecordStream::range_bytes(stream.prefetched.capacity()) < DECODE_AHEAD_MAX_BYTES;
+                    BatchDecoded { checksum: Some(checksum), read: BatchRead::Stream(Box::new(stream)) }
                 }
-                Ok(stream)
-            }))
-        };
-        #[cfg(test)]
-        let decoded = {
-            let (outcome, counts) = crate::AllocCounts::measure(decode);
-            Decoded { outcome, counts }
-        };
-        #[cfg(not(test))]
-        let decoded = Decoded { outcome: decode() };
-        let mut state = self.lock();
-        let given_up = if matches!(*state, DecodeState::Running) {
-            *state = DecodeState::Done(decoded);
-            None
-        } else {
-            Some(decoded)
-        };
-        drop(state);
-        // Given up on while running: the stream is dropped here, giving its
-        // read buffer back to the fetch's pool, and then the slot.
-        let given_up = given_up.is_some_and(|decoded| {
-            drop(decoded);
-            self.release_slot();
-            true
-        });
-        self.finished.notify_all();
-        self.notify.notify_waiters();
-        // What was given up holds nothing any more.
-        if given_up { Ran::Nothing } else { ran }
-    }
-
-    /// Leaves the decoding to the cursor when no pool thread has started it,
-    /// letting go of the chunk's slot: its chunk's job stops before it
-    /// ([`Self::run_group`]).
-    fn leave_to_cursor(&self) {
-        let mut state = self.lock();
-        match std::mem::replace(&mut *state, DecodeState::Taken) {
-            DecodeState::Input(input) => {
-                *state = DecodeState::LeftToCursor(input);
-                drop(state);
-                self.release_slot();
-                self.finished.notify_all();
-                self.notify.notify_waiters();
-            },
-            other => *state = other,
+            }));
+            let decoded = decoded.unwrap_or_else(|payload| {
+                out.truncate(start);
+                go_on = false;
+                BatchDecoded { checksum: None, read: BatchRead::Panicked(payload) }
+            });
+            batches.push(Some(decoded));
+            if !go_on {
+                break;
+            }
         }
-    }
-
-    /// Gives up on the result: an input no thread has started on is dropped
-    /// unread, and a running decoding finishes for nobody.
-    fn cancel(&self) {
-        // A running job finds `Taken` when it finishes and drops its stream;
-        // a finished one's is dropped here, outside the lock.
-        let given_up = std::mem::replace(&mut *self.lock(), DecodeState::Taken);
-        let running = matches!(given_up, DecodeState::Running);
-        drop(given_up);
-        // A running decoding gives the slot back when it finishes (`run`).
-        if !running {
-            self.release_slot();
+        // Adopts the allocation; nothing is copied.
+        let data = bytes::Bytes::from(out);
+        for (at, range) in whole {
+            if let Some(Some(decoded)) = batches.get_mut(at) {
+                decoded.read = BatchRead::Records(data.slice(range));
+            }
         }
-        self.notify.notify_waiters();
+        for decoded in batches.iter_mut().flatten() {
+            if let BatchRead::Stream(stream) = &mut decoded.read
+                && !stream.prefetched.is_empty()
+            {
+                stream.chunk = data.clone();
+            }
+        }
+        batches
     }
 
-    /// Whether the decoding has finished, or no pool thread will run it.
+    /// Whether the job has finished, or will not run.
     fn is_done(&self) -> bool {
-        matches!(
-            *self.lock(),
-            DecodeState::Done(..) | DecodeState::Claimed(..) | DecodeState::LeftToCursor(..) | DecodeState::Taken
-        )
+        matches!(self.lock().phase, ChunkPhase::Done(..) | ChunkPhase::GivenUp)
     }
 
-    /// Claims the decoding for the cursor when no pool thread has started
-    /// it, giving its slot back, so [`Self::take`] opens the stream on the
-    /// cursor's task and the pool job does nothing.
+    /// Claims batch `index` for the cursor when no pool thread has started
+    /// the job, so the cursor reads it itself and the job starts after it.
     ///
     /// # Returns
     ///
-    /// Whether a pool thread is running the decoding, which the cursor then
-    /// waits for ([`Self::wait`]); `false` when it was claimed here, or had
-    /// finished or been given up on.
-    fn claim_unless_running(&self) -> bool {
+    /// Whether a pool thread is running the job, which the cursor then waits
+    /// for ([`Self::wait`]).
+    fn claim_unless_running(&self, index: usize) -> bool {
         let mut state = self.lock();
-        match std::mem::replace(&mut *state, DecodeState::Taken) {
-            DecodeState::Input(input) => {
-                *state = DecodeState::Claimed(input);
-                drop(state);
-                self.release_slot();
+        match state.phase {
+            ChunkPhase::Queued => {
+                state.claimed = state.claimed.max(index + 1);
+                if state.claimed >= self.inputs.len() {
+                    // The job has nothing left to read.
+                    state.phase = ChunkPhase::GivenUp;
+                    drop(state);
+                    self.release_slot();
+                    self.notify.notify_waiters();
+                }
                 false
             },
-            other => {
-                let running = matches!(other, DecodeState::Running);
-                *state = other;
-                running
-            },
+            ChunkPhase::Running => true,
+            ChunkPhase::Done(..) | ChunkPhase::GivenUp => false,
         }
     }
 
-    /// Waits, without blocking the thread, until the decoding has finished.
+    /// Waits, without blocking the thread, until the job has finished.
     async fn wait(&self) {
         loop {
             // Registered before the state is checked, so a finish between the
@@ -1382,62 +1455,75 @@ impl PendingDecode {
         }
     }
 
-    /// Takes the stream, blocking the thread until it is ready: when no pool
-    /// thread has started on it, it is opened here and read by the cursor as
-    /// it goes; when one has, this waits for it.
-    ///
-    /// # Errors
-    ///
-    /// The codec's error opening the stream, or an `Other` error when the
-    /// stream has already been taken.
-    ///
-    /// # Panics
-    ///
-    /// Resumes the panic of the pool thread that decoded the batch.
-    fn take(&self) -> io::Result<Box<RecordStream>> {
+    /// Takes what the job made of batch `index`, blocking the thread while
+    /// the job runs; a batch of a chunk no pool thread has started is claimed.
+    fn take(&self, index: usize) -> Taken {
         let mut state = self.lock();
-        loop {
-            match std::mem::replace(&mut *state, DecodeState::Taken) {
-                DecodeState::Input(input) | DecodeState::Claimed(input) | DecodeState::LeftToCursor(input) => {
-                    drop(state);
-                    self.release_slot();
-                    return input.open();
-                },
-                DecodeState::Running => {
-                    *state = DecodeState::Running;
-                    state = self.finished.wait(state).unwrap_or_else(PoisonError::into_inner);
-                },
-                DecodeState::Done(decoded) => {
-                    drop(state);
-                    // What was read ahead is the cursor's batch from here.
-                    self.release_slot();
-                    #[cfg(test)]
-                    decoded.counts.absorb();
-                    return decoded.outcome.unwrap_or_else(|payload| resume_unwind(payload));
-                },
-                DecodeState::Taken => return Err(io::Error::other("The decoded batch has already been taken")),
-            }
+        while matches!(state.phase, ChunkPhase::Running) {
+            state = self.finished.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        if matches!(state.phase, ChunkPhase::Queued) {
+            drop(state);
+            self.claim_unless_running(index);
+            return Taken::Claimed;
+        }
+        let claimed = state.claimed;
+        match &mut state.phase {
+            ChunkPhase::Done(output) if index >= output.first => {
+                #[cfg(test)]
+                if let Some(counts) = output.counts.take() {
+                    counts.absorb();
+                }
+                match output.batches.get_mut(index - output.first).and_then(Option::take) {
+                    Some(decoded) => Taken::Decoded(decoded),
+                    None => Taken::LeftToCursor,
+                }
+            },
+            _ if index < claimed => Taken::Claimed,
+            ChunkPhase::Done(..) => Taken::Claimed,
+            _ => Taken::LeftToCursor,
+        }
+    }
+
+    /// Lets go of batch `index`, the fetch having installed, skipped or given
+    /// up the batch, in batch order: once every batch the job read is let go
+    /// of, what is left of the output is freed and the slot given back; a job
+    /// still running does that when it finishes.
+    fn let_go(&self, index: usize) {
+        let mut state = self.lock();
+        state.let_go = state.let_go.max(index + 1);
+        let let_go = state.let_go;
+        let (given_up, freed) = match &mut state.phase {
+            ChunkPhase::Queued => (let_go >= self.inputs.len(), None),
+            ChunkPhase::Done(output) if let_go >= output.stop() => (true, None),
+            ChunkPhase::Done(output) => {
+                let freed = index
+                    .checked_sub(output.first)
+                    .and_then(|at| output.batches.get_mut(at))
+                    .and_then(Option::take);
+                (false, freed)
+            },
+            ChunkPhase::Running | ChunkPhase::GivenUp => (false, None),
+        };
+        let phase = given_up.then(|| std::mem::replace(&mut state.phase, ChunkPhase::GivenUp));
+        drop(state);
+        // Freed outside the lock, before the slot comes back.
+        drop(freed);
+        if given_up {
+            drop(phase);
+            self.release_slot();
+            self.notify.notify_waiters();
         }
     }
 }
 
-/// What [`PendingDecode::run`] did. Rust-only (DoD #7), like the decoding.
-enum Ran {
-    /// Nothing: the decoding had been claimed or given up on.
-    Nothing,
-    /// Read every record ahead, the stream let go of, the records taking
-    /// these many bytes.
-    Whole(usize),
-    /// Stopped inside the batch, or failed: the cursor reads the rest.
-    Part,
-}
-
-/// The decoding of the compressed batch starting at `batch_start` in the
-/// fetch's records, held by the fetch, in batch order with the others it
-/// decodes ahead, until its cursor installs that batch or moves past it.
-/// Dropping it gives the decoding up ([`PendingDecode::cancel`]), which lets
-/// go of its chunk's slot of the consumer's [`DecodeBudget`] once the
-/// decoding's memory is freed. Rust-only (DoD #7), like [`PendingDecode`].
+/// The compressed batch starting at `batch_start` in the fetch's records,
+/// batch `index` of the chunk decoded ahead by `pending`, held by the fetch,
+/// in batch order with the others it decodes ahead, until its cursor installs
+/// that batch or moves past it. Dropping it lets go of the batch
+/// ([`ChunkDecode::let_go`]), which gives the chunk's slot of the consumer's
+/// [`DecodeBudget`] back once the chunk's memory is freed. Rust-only (DoD
+/// #7), like [`ChunkDecode`].
 struct DecodeAhead {
     batch_start: usize,
     /// The batch's size on the wire, so the batch after it is found from its
@@ -1447,13 +1533,14 @@ struct DecodeAhead {
     /// chunks apart.
     #[cfg(test)]
     last_of_chunk: bool,
-    pending: Arc<PendingDecode>,
+    index: usize,
+    pending: Arc<ChunkDecode>,
 }
 
 impl DecodeAhead {
     /// Starts decoding `chunk`, consecutive batches of `buffer`, the fetch's
-    /// records, as one job in `slot` ([`PendingDecode::run_group`]), and adds
-    /// their decodings to `decode_ahead`, in batch order. Each batch is what
+    /// records, as one job in `slot` ([`ChunkDecode::run`]), and adds their
+    /// decodings to `decode_ahead`, in batch order. Each batch is what
     /// [`Self::decodable`] read from its header at its start: a compressed
     /// data batch whose header passes the size, magic and header checks the
     /// cursor makes before it reads one ([`CompletedFetch::load_next_batch`]),
@@ -1462,10 +1549,11 @@ impl DecodeAhead {
     /// it never fails.
     ///
     /// The checks that need the fetch's configuration or the cursor's state
-    /// are not made: a batch failing `check.crcs`, or skipped as aborted under
-    /// READ_COMMITTED, is decoded ahead all the same, and its decoding dropped
-    /// unseen when the cursor refuses or skips the batch. What the cursor
-    /// reports is unchanged; the cost is the pool's work on that batch.
+    /// are not made: a batch skipped as aborted under READ_COMMITTED is
+    /// decoded ahead all the same, and what the job made of it dropped unseen
+    /// when the cursor skips the batch; the job computes every batch's
+    /// checksum, which the cursor uses only under `check.crcs`. What the
+    /// cursor reports is unchanged; the cost is the pool's work on that batch.
     fn start_chunk(
         buffer: &bytes::Bytes,
         chunk: Vec<(usize, DecodableBatch)>,
@@ -1473,24 +1561,24 @@ impl DecodeAhead {
         slot: DecodeSlot,
         decode_ahead: &mut VecDeque<DecodeAhead>,
     ) {
-        let slot = Arc::new(slot);
+        let inputs = chunk
+            .iter()
+            .map(|(batch_start, batch)| Self::input(buffer, *batch_start, batch))
+            .collect();
+        let pending = Arc::new(ChunkDecode::new(inputs, Arc::clone(buffer_supplier), Some(slot)));
         #[cfg(test)]
         let last = chunk.len().saturating_sub(1);
-        let mut job = Vec::with_capacity(chunk.len());
-        #[cfg_attr(not(test), expect(unused_variables))]
         for (index, (batch_start, batch)) in chunk.into_iter().enumerate() {
-            let input = Self::input(buffer, batch_start, &batch, buffer_supplier);
-            let pending = Arc::new(PendingDecode::new(input, Some(Arc::clone(&slot))));
-            job.push(Arc::clone(&pending));
             decode_ahead.push_back(Self {
                 batch_start,
                 size: batch.size,
                 #[cfg(test)]
                 last_of_chunk: index == last,
-                pending,
+                index,
+                pending: Arc::clone(&pending),
             });
         }
-        PendingDecode::start_group(job);
+        pending.start();
     }
 
     /// The chunk of batches decoded ahead by one job from `first`, the batch
@@ -1525,19 +1613,24 @@ impl DecodeAhead {
     }
 
     /// What decoding `batch`, at `batch_start` in `buffer`, reads.
-    fn input(
-        buffer: &bytes::Bytes,
-        batch_start: usize,
-        batch: &DecodableBatch,
-        buffer_supplier: &Arc<BufferSupplier>,
-    ) -> DecodeInput {
+    fn input(buffer: &bytes::Bytes, batch_start: usize, batch: &DecodableBatch) -> DecodeInput {
         DecodeInput {
-            records: buffer.slice(batch_start + RecordBatch::RECORD_BATCH_OVERHEAD..batch_start + batch.size),
+            batch: buffer.slice(batch_start..batch_start + batch.size),
             compression_type: batch.compression_type,
             magic: batch.magic,
-            buffer_supplier: Arc::clone(buffer_supplier),
             records_count: batch.records_count,
         }
+    }
+
+    /// Whether the cursor would wait for this batch's chunk: claims the batch
+    /// when no pool thread runs its chunk ([`ChunkDecode::claim_unless_running`]).
+    fn claim_unless_running(&self) -> bool {
+        self.pending.claim_unless_running(self.index)
+    }
+
+    /// Takes what the chunk's job made of this batch ([`ChunkDecode::take`]).
+    fn take(&self) -> Taken {
+        self.pending.take(self.index)
     }
 
     /// The header of the batch at `batch_start` in `buffer` when it is one
@@ -1574,7 +1667,7 @@ struct DecodableBatch {
 /// through its [`FetchBuffer`], which offers the free slots to its fetches in
 /// the order the application reads them. A chunk's slot is held from when its
 /// job is started until the result of each of its batches is taken by the
-/// cursor or, given up, its memory is freed ([`PendingDecode`]). A fetch,
+/// cursor or, given up, its memory is freed ([`ChunkDecode`]). A fetch,
 /// whether it waits in the buffer or is being read, holds one slot per chunk
 /// it decodes ahead, up to the budget's [`Self::max_chunks`]; a fetch parked
 /// because its partition is paused holds none. The budget also carries the
@@ -1683,7 +1776,7 @@ impl Drop for DecodeSlot {
 
 impl Drop for DecodeAhead {
     fn drop(&mut self) {
-        self.pending.cancel();
+        self.pending.let_go(self.index);
     }
 }
 
@@ -1691,6 +1784,7 @@ impl std::fmt::Debug for DecodeAhead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DecodeAhead")
             .field("batch_start", &self.batch_start)
+            .field("index", &self.index)
             .field("done", &self.pending.is_done())
             .finish()
     }
@@ -2009,13 +2103,13 @@ impl CompletedFetch {
     }
 
     /// The decoding of the batch the cursor installs next, when a pool thread
-    /// runs it: `fetch_records` waits for it ([`PendingDecode::wait`]) rather
+    /// runs it: `fetch_records` waits for it ([`ChunkDecode::wait`]) rather
     /// than [`Self::load_next_batch`] blocking on it. Only the first decoding
     /// held is waited for; those after it finish in their slots meanwhile.
     /// One no pool thread has started is claimed here instead
-    /// ([`PendingDecode::claim_unless_running`]), and the cursor reads the
+    /// ([`ChunkDecode::claim_unless_running`]), and the cursor reads the
     /// batch itself.
-    fn pending_decode_of_next_batch(&mut self) -> Option<Arc<PendingDecode>> {
+    fn pending_decode_of_next_batch(&mut self) -> Option<Arc<ChunkDecode>> {
         self.drop_decodes_behind_cursor();
         let cursor = self.cursor.as_ref()?;
         if cursor.records_remaining > 0 {
@@ -2029,7 +2123,7 @@ impl CompletedFetch {
         if !self.claims_unstarted_decodes {
             return (!ahead.pending.is_done()).then(|| Arc::clone(&ahead.pending));
         }
-        ahead.pending.claim_unless_running().then(|| Arc::clone(&ahead.pending))
+        ahead.claim_unless_running().then(|| Arc::clone(&ahead.pending))
     }
 
     /// Returns the offset the next fetch round should start at.
@@ -2740,6 +2834,7 @@ impl CompletedFetch {
         let records_remain = match &mut cursor.record_source {
             RecordSource::None => false,
             RecordSource::Borrowed(range) => cursor.record_byte_offset + record_size < range.len(),
+            RecordSource::Decoded(records) => cursor.record_byte_offset + record_size < records.len(),
             RecordSource::Stream(stream) => stream
                 .has_remaining()
                 .map_err(|e| invalid_batch_error(&self.partition, batch.base_offset, e.message()))?,
@@ -2763,6 +2858,7 @@ impl CompletedFetch {
         match &cursor.record_source {
             RecordSource::None => None,
             RecordSource::Borrowed(_) => Some(cursor.memory_records.buffer_bytes()),
+            RecordSource::Decoded(records) => Some(records),
             RecordSource::Stream(stream) => Some(stream.record()),
         }
     }
@@ -2808,9 +2904,11 @@ impl CompletedFetch {
             RecordSource::Borrowed(range) => &cursor.memory_records.buffer()[range.clone()],
             // The current record is in a buffer of its own, and
             // `record_byte_offset` stays 0.
+            RecordSource::Decoded(records) => &records[..],
             RecordSource::Stream(stream) => &stream.record()[..],
         };
-        let from_stream = matches!(cursor.record_source, RecordSource::Stream(_));
+        // A batch read ahead whole was read off its stream too.
+        let from_stream = matches!(cursor.record_source, RecordSource::Stream(_) | RecordSource::Decoded(_));
         if cursor.record_byte_offset >= records_bytes.len()
             || record_size_is_premature_eof(&records_bytes[cursor.record_byte_offset..], from_stream)
         {
@@ -3019,6 +3117,10 @@ impl CompletedFetch {
             } else {
                 None
             };
+            // What the chunk's job made of the batch, taken now: its checksum
+            // stands in for the cursor's below, and its records are installed
+            // once every check has passed. Dropped unseen on every other exit.
+            let mut taken = decoded_ahead.as_ref().map(DecodeAhead::take);
             // Phase 1: pull batch metadata + record-source descriptor out of
             // the cursor in a tight scope that drops the &mut self.cursor
             // borrow before touching the other self fields.
@@ -3096,11 +3198,16 @@ impl CompletedFetch {
 
                 // The checksum half of Java's `maybeEnsureValid(batch)`, still gated
                 // on `check.crcs` as in Java.
-                if config.check_crcs
-                    && batch.magic() >= RecordVersion::V2.value()
-                    && let Err(e) = batch.ensure_valid()
-                {
-                    return Err(invalid_batch_error(&self.partition, batch.base_offset(), e.message()));
+                if config.check_crcs && batch.magic() >= RecordVersion::V2.value() {
+                    let verdict = match &mut taken {
+                        Some(Taken::Decoded(BatchDecoded { checksum: Some(checksum), .. })) => {
+                            std::mem::replace(checksum, Ok(()))
+                        },
+                        _ => batch.ensure_valid(),
+                    };
+                    if let Err(e) = verdict {
+                        return Err(invalid_batch_error(&self.partition, batch.base_offset(), e.message()));
+                    }
                 }
 
                 let meta = BatchMetadata {
@@ -3221,32 +3328,47 @@ impl CompletedFetch {
             let source = match source {
                 PendingRecordSource::Borrowed(range) => RecordSource::Borrowed(range),
                 PendingRecordSource::Compressed { records, compression_type } => {
-                    let opened = match &decoded_ahead {
-                        Some(ahead) => {
+                    let read = match taken.take() {
+                        Some(Taken::Decoded(decoded)) => {
                             #[cfg(test)]
-                            match *ahead.pending.lock() {
-                                DecodeState::Claimed(..) => self.decodes_claimed += 1,
-                                DecodeState::LeftToCursor(..) => self.decodes_left_to_cursor += 1,
-                                _ => self.decoded_ahead_batches += 1,
+                            {
+                                self.decoded_ahead_batches += 1;
                             }
-                            ahead.pending.take()
+                            Some(decoded.read)
                         },
+                        #[cfg(test)]
+                        Some(Taken::Claimed) => {
+                            self.decodes_claimed += 1;
+                            None
+                        },
+                        #[cfg(test)]
+                        Some(Taken::LeftToCursor) => {
+                            self.decodes_left_to_cursor += 1;
+                            None
+                        },
+                        _ => None,
+                    };
+                    let opened = match read {
+                        Some(BatchRead::Records(records)) => Ok(RecordSource::Decoded(records)),
+                        Some(BatchRead::Stream(stream)) => Ok(RecordSource::Stream(stream)),
+                        Some(BatchRead::OpenFailed(e)) => Err(e),
+                        Some(BatchRead::Panicked(payload)) => resume_unwind(payload),
                         None => {
                             let buffer_supplier = Arc::clone(&self.decompression_buffer_supplier);
                             RecordStream::open(records, compression_type, batch_meta.magic, buffer_supplier)
-                                .map(Box::new)
+                                .map(|stream| RecordSource::Stream(Box::new(stream)))
                         },
                     };
-                    let stream = opened.map_err(|e| {
+                    opened.map_err(|e| {
                         invalid_batch_error(
                             &self.partition,
                             batch_meta.base_offset,
                             DefaultRecordBatch::decompression_error(&e).message(),
                         )
-                    })?;
-                    RecordSource::Stream(stream)
+                    })?
                 },
             };
+            drop(taken);
             drop(decoded_ahead);
             let Some(cursor) = self.cursor.as_mut() else {
                 return Ok(Load::End);
@@ -3292,7 +3414,7 @@ enum Advance {
     /// Past the last batch.
     End,
     /// At a batch still decoding ahead, which the caller awaits before it
-    /// advances again ([`PendingDecode::wait`]).
+    /// advances again ([`ChunkDecode::wait`]).
     AwaitDecode,
 }
 
@@ -5408,7 +5530,7 @@ mod tests {
     /// Returns the offsets the first call returned and the fault.
     ///
     /// A compressed batch is read through the decoding the fetch started
-    /// ahead of the cursor ([`PendingDecode`]), so the fault is met by that
+    /// ahead of the cursor ([`ChunkDecode`]), so the fault is met by that
     /// read-ahead and reported where the cursor reaches it.
     fn records_then_fault(buf: &[u8], check_crcs: bool) -> (Vec<i64>, Error) {
         let compressed = buf[RecordBatch::ATTRIBUTES_OFFSET + 1] & 0x07 != 0;
@@ -5802,7 +5924,7 @@ mod tests {
     }
 
     /// [`fetch_all_lengths`], each decoding ahead finished before the cursor
-    /// reaches it, so the cursor claims none (`PendingDecode::claim_unless_running`).
+    /// reaches it, so the cursor claims none (`ChunkDecode::claim_unless_running`).
     fn fetch_all_lengths_settled(cf: &mut CompletedFetch, max_records: i32) -> Vec<(i64, usize)> {
         let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
         let mut out = Vec::new();
@@ -6435,8 +6557,6 @@ mod tests {
                 settle_decode_ahead(&cf);
                 cf.ensure_cursor();
                 let handle = cf.decode_ahead.front().map(|ahead| Arc::clone(&ahead.pending));
-                // So is its group's slot, which the decoding lets go of as it is taken.
-                let slot = handle.as_ref().and_then(|pending| pending.slot.lock().unwrap().clone());
                 let guard = crate::AllocTrackingGuard::new();
                 let mut records = cf
                     .fetch_records_now::<bytes::Bytes, bytes::Bytes>(&config, &deserializer, &deserializer, max_records)
@@ -6445,7 +6565,7 @@ mod tests {
                 records.truncate(1);
                 let kept_by_first = crate::AllocTrackingGuard::net_bytes();
                 drop(guard);
-                drop((handle, slot));
+                drop(handle);
                 assert!(
                     matches!(&cf.cursor, Some(cursor) if matches!(cursor.record_source, RecordSource::None)),
                     "{shape}: the stream is dropped once the batch is read"
@@ -7170,11 +7290,11 @@ mod tests {
         let pieces: Vec<&[u8]> = records.chunks(16 * 1024).collect();
         for compression in codecs() {
             let buf = compressed_batch_with_records(&header, &pieces, &compression);
-            let pending = PendingDecode::new_for_test(decode_input(&buf, &no_caching()));
+            let pending = ChunkDecode::for_test(decode_input(&buf), &no_caching());
             let (stream, held, largest) = {
                 let _guard = crate::AllocTrackingGuard::new();
-                pending.run(DECODE_AHEAD_MAX_BYTES);
-                let stream = pending.take().expect("the stream opens");
+                pending.run();
+                let stream = pending.take_stream_for_test(0);
                 (
                     stream,
                     crate::AllocTrackingGuard::net_bytes(),
@@ -7204,7 +7324,7 @@ mod tests {
     /// control batch, read and dropped, or an aborted transaction's, dropped
     /// unread under READ_COMMITTED) waits for that batch's running decoding in
     /// `fetch_records`, returning control to its caller, rather than blocking
-    /// on it ([`PendingDecode::take`]) or reading the batch itself. The
+    /// on it ([`ChunkDecode::take`]) or reading the batch itself. The
     /// decoding is started once the cursor stands before the skipped batch,
     /// and held running on the pool until well after the call is polled, so
     /// a call that blocked would come back done.
@@ -7363,13 +7483,12 @@ mod tests {
 
     /// The decoding input of the compressed batch `buf`, as
     /// [`DecodeAhead::start`] builds it.
-    fn decode_input(buf: &[u8], pool: &Arc<BufferSupplier>) -> DecodeInput {
+    fn decode_input(buf: &[u8]) -> DecodeInput {
         let batch = DefaultRecordBatchRef::new(buf).expect("a valid batch");
         DecodeInput {
-            records: bytes::Bytes::copy_from_slice(&buf[RecordBatch::RECORD_BATCH_OVERHEAD..]),
+            batch: bytes::Bytes::copy_from_slice(buf),
             compression_type: batch.try_compression_type().expect("a known codec"),
             magic: batch.magic(),
-            buffer_supplier: Arc::clone(pool),
             records_count: batch.records_count(),
         }
     }
@@ -7674,9 +7793,9 @@ mod tests {
     /// Queues the decoding of the batch `cf`'s cursor installs next, in a
     /// slot of `cf`'s budget, as the pool would hold it when its threads are
     /// all busy: started on no pool thread. The returned handle is the pool
-    /// job's, run by the test when it chooses ([`PendingDecode::run`]).
+    /// job's, run by the test when it chooses ([`ChunkDecode::run`]).
     /// `hook` is the decoding's test hook.
-    fn queue_decoding_not_started(cf: &mut CompletedFetch, hook: Arc<dyn Fn() + Send + Sync>) -> Arc<PendingDecode> {
+    fn queue_decoding_not_started(cf: &mut CompletedFetch, hook: Arc<dyn Fn() + Send + Sync>) -> Arc<ChunkDecode> {
         let (batch_start, batch) = cf.decode_target(false).expect("a batch to decode");
         let slot = cf
             .decode_budget
@@ -7687,12 +7806,14 @@ mod tests {
             Some(cursor) => cursor.memory_records.buffer_bytes(),
             None => cf.partition_data.records.as_ref().expect("the records"),
         };
-        let input = DecodeAhead::input(buffer, batch_start, &batch, &cf.decompression_buffer_supplier);
-        let pending = Arc::new(with_decode_hook(hook, || PendingDecode::new(input, Some(Arc::new(slot)))));
+        let input = DecodeAhead::input(buffer, batch_start, &batch);
+        let pool = Arc::clone(&cf.decompression_buffer_supplier);
+        let pending = Arc::new(with_decode_hook(hook, || ChunkDecode::new(vec![input], pool, Some(slot))));
         cf.decode_ahead.push_back(DecodeAhead {
             batch_start,
             size: batch.size,
             last_of_chunk: true,
+            index: 0,
             pending: Arc::clone(&pending),
         });
         pending
@@ -7755,13 +7876,13 @@ mod tests {
                 assert_eq!(0, budget.free_slots_for_test(), "{compression:?}: the slot, the next batch's");
 
                 // The pool job, run late, finds the decoding claimed.
-                job.run(DECODE_AHEAD_MAX_BYTES);
+                job.run();
                 assert_eq!(
                     0,
                     ran.load(std::sync::atomic::Ordering::SeqCst),
                     "{compression:?}: nothing decoded"
                 );
-                assert!(matches!(*job.lock(), DecodeState::Taken), "{compression:?}");
+                assert!(matches!(job.lock().phase, ChunkPhase::GivenUp), "{compression:?}");
                 assert_eq!(0, budget.free_slots_for_test(), "{compression:?}: no slot given back twice");
 
                 let (mut offsets, fault) = read_to_end_or_fault(&mut cf);
@@ -8573,35 +8694,35 @@ mod tests {
         assert_eq!(Some(&"decoding failed on the pool"), caught.downcast_ref::<&str>());
     }
 
-    /// [`PendingDecode::take`] on a decoding no pool thread has started opens
-    /// the stream itself and reads nothing ahead; the pool thread then finds
-    /// nothing to do; a second take reports the stream taken.
+    /// [`ChunkDecode::take`] on a chunk no pool thread has started claims the
+    /// batch for the cursor, which reads it itself; the job then finds
+    /// nothing to do.
     #[test]
-    fn test_pending_decode_take_before_the_pool_starts_opens_the_stream_itself() {
+    fn test_chunk_decode_take_before_the_pool_starts_claims_the_batch() {
         let compression = codecs().remove(0);
         let pool = Arc::new(BufferSupplier::create());
         let buf = new_multi_batch_records(0, 1, 3, compression);
-        let pending = PendingDecode::new_for_test(decode_input(&buf, &pool));
+        let (hook, ran) = counting_hook();
+        let pending = with_decode_hook(hook, || ChunkDecode::for_test(decode_input(&buf), &pool));
         assert!(!pending.is_done());
-        let stream = pending.take().expect("the stream opens");
-        assert!(stream.prefetched.is_empty(), "nothing was read ahead");
-        assert!(pending.is_done());
-        pending.run(DECODE_AHEAD_MAX_BYTES);
-        assert!(matches!(*pending.lock(), DecodeState::Taken), "the pool thread did nothing");
-        let err = pending.take().expect_err("taken twice");
-        assert_eq!("The decoded batch has already been taken", err.to_string());
+        assert!(matches!(pending.take(0), Taken::Claimed), "the cursor reads the batch itself");
+        assert!(pending.is_done(), "nothing is left for the job");
+        pending.run();
+        assert_eq!(0, ran.load(std::sync::atomic::Ordering::SeqCst), "the pool thread did nothing");
+        assert!(matches!(pending.lock().phase, ChunkPhase::GivenUp));
+        assert!(matches!(pending.take(0), Taken::Claimed), "still the cursor's");
     }
 
-    /// [`PendingDecode::wait`] returns once a running decoding finishes, and
-    /// [`PendingDecode::take`] then returns what it read ahead, every record
-    /// of a small batch.
+    /// [`ChunkDecode::wait`] returns once a running job finishes, and
+    /// [`ChunkDecode::take`] then returns what it read: every record of a
+    /// small batch, read whole into the chunk's output, with its checksum.
     #[test]
-    fn test_pending_decode_wait_returns_once_the_decoding_finishes() {
+    fn test_chunk_decode_wait_returns_once_the_job_finishes() {
         let compression = codecs().remove(0);
         let pool = Arc::new(BufferSupplier::create());
         let buf = new_multi_batch_records(0, 1, 3, compression);
         let gate = Arc::new(DecodeGate::default());
-        let pending = with_decode_hook(gate.hook(), || PendingDecode::start_for_test(decode_input(&buf, &pool)));
+        let pending = with_decode_hook(gate.hook(), || ChunkDecode::start_for_test(decode_input(&buf), &pool));
         gate.wait_entered();
         assert!(!pending.is_done(), "running");
         let releaser = {
@@ -8611,35 +8732,45 @@ mod tests {
         block_on(pending.wait());
         releaser.join().unwrap();
         assert!(pending.is_done());
-        let stream = pending.take().expect("the stream opens");
-        assert_eq!(3, stream.prefetched.len(), "every record was read ahead");
+        let Taken::Decoded(BatchDecoded { checksum, read: BatchRead::Records(records) }) = pending.take(0) else {
+            panic!("the batch was read whole");
+        };
+        assert!(matches!(checksum, Some(Ok(()))), "the checksum holds");
+        let mut count = 0;
+        let mut at = 0;
+        while at < records.len() {
+            let (size, size_length) = ByteUtils::read_varint(&records[at..]).expect("a record size");
+            at += size_length + size as usize;
+            count += 1;
+        }
+        assert_eq!((3, records.len()), (count, at), "every record, whole, and nothing else");
     }
 
-    /// [`PendingDecode::cancel`] gives a running decoding up: it reports done,
-    /// cannot be taken, and the stream the pool thread finishes is dropped,
-    /// giving its read buffer back to the pool.
+    /// Letting go of every batch of a running chunk gives it up: the job
+    /// finishes for nobody, drops what it read, giving its read buffer back
+    /// to the pool, and only then gives the slot back.
     #[test]
-    fn test_pending_decode_cancel_gives_a_running_decoding_up() {
+    fn test_chunk_decode_let_go_gives_a_running_job_up() {
         let compression = codecs().remove(0);
         let size = compression.decompression_output_size().expect("a codec has a buffer size");
         let pool = Arc::new(BufferSupplier::create());
         let buf = new_multi_batch_records(0, 1, 3, compression);
         let gate = Arc::new(DecodeGate::default());
-        let pending = with_decode_hook(gate.hook(), || PendingDecode::start_for_test(decode_input(&buf, &pool)));
+        let budget = DecodeBudget::with_slots(1);
+        let slot = budget.try_acquire().expect("a free slot");
+        let pending = with_decode_hook(gate.hook(), || {
+            Arc::new(ChunkDecode::new(vec![decode_input(&buf)], Arc::clone(&pool), Some(slot)))
+        });
+        pending.start();
         gate.wait_entered();
-        pending.cancel();
-        assert!(pending.is_done(), "given up on");
+        pending.let_go(0);
+        assert!(!pending.is_done(), "still running");
+        assert_eq!(0, budget.free_slots_for_test(), "the slot is held while the job runs");
         gate.release();
-        // The pool thread drops its stream once it finishes; it holds the only
-        // other reference to the handle until then.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while Arc::strong_count(&pending) > 1 {
-            assert!(std::time::Instant::now() < deadline, "the decoding finishes");
-            std::thread::yield_now();
-        }
+        wait_for_free_slots(&budget, 1);
+        assert!(matches!(pending.lock().phase, ChunkPhase::GivenUp));
         assert_eq!(1, pooled_buffers(&pool, size), "the dropped stream gave its buffer back");
-        let err = pending.take().expect_err("given up on");
-        assert_eq!("The decoded batch has already been taken", err.to_string());
+        assert!(matches!(pending.take(0), Taken::LeftToCursor), "nothing to take");
     }
 
     /// Declares a batch's first record 63 bytes long where 13 remain, by
@@ -9284,10 +9415,12 @@ mod tests {
         }
     }
 
-    /// Parking, draining (as a seek does) or dropping a fetch, or a fetch
-    /// error, while its group's job is part way, its first batch decoded and
-    /// its second running, gives the group's slot back once the running
-    /// decoding has finished, and not before.
+    /// Parking, draining (as a seek does) or dropping a fetch while its
+    /// group's job is part way, its first batch decoded and its second
+    /// running, gives the group's slot back once the job has finished, and not
+    /// before, and the job reads no batch after the one it was on. A fetch
+    /// error in the group's first batch is reported once the job has finished,
+    /// the cursor waiting for it, and then gives the slot back.
     #[test]
     fn test_a_partly_run_group_gives_its_slot_back_when_given_up() {
         for action in ["park", "drain", "drop", "error"] {
@@ -9310,17 +9443,43 @@ mod tests {
                 gate.wait_entered();
                 let fetch = cf.as_mut().expect("the fetch");
                 assert_eq!(vec![starts], decoding_groups(fetch), "{action} {compression:?}");
-                assert!(fetch.decode_ahead[0].pending.is_done(), "{action} {compression:?}");
+                assert!(
+                    !fetch.decode_ahead[0].pending.is_done(),
+                    "{action} {compression:?}: the job runs"
+                );
                 assert_eq!(1, budget.free_slots_for_test(), "{action} {compression:?}");
+                if action == "error" {
+                    let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
+                    {
+                        let mut out = Vec::new();
+                        let call = fetch.fetch_records(&config, &LenDeserializer, &LenDeserializer, 10, &mut out);
+                        assert!(
+                            futures_util::FutureExt::now_or_never(call).is_none(),
+                            "{compression:?}: the cursor waits for the job"
+                        );
+                    }
+                    gate.release();
+                    let (offsets, fault) = read_to_end_or_fault(fetch);
+                    assert!(offsets.is_empty(), "{compression:?}");
+                    assert!(
+                        fault
+                            .as_deref()
+                            .is_some_and(|fault| fault.contains("Record is corrupt (stored crc = ")),
+                        "{compression:?}: the checksum fails, {fault:?}"
+                    );
+                    assert!(fetch.decode_ahead.is_empty(), "{compression:?}");
+                    wait_for_free_slots(&budget, 2);
+                    assert_eq!(
+                        4,
+                        runs.load(std::sync::atomic::Ordering::SeqCst),
+                        "{compression:?}: the job read the group"
+                    );
+                    continue;
+                }
                 match action {
                     "park" => fetch.park_decode_ahead(),
                     "drain" => fetch.drain(),
-                    "drop" => cf = None,
-                    _ => {
-                        let (offsets, fault) = read_to_end_or_fault(fetch);
-                        assert!(offsets.is_empty(), "{compression:?}");
-                        assert!(fault.is_some(), "{compression:?}: the checksum fails");
-                    },
+                    _ => cf = None,
                 }
                 if let Some(fetch) = &cf {
                     assert!(fetch.decode_ahead.is_empty(), "{action} {compression:?}");
@@ -9328,7 +9487,7 @@ mod tests {
                 assert_eq!(
                     1,
                     budget.free_slots_for_test(),
-                    "{action} {compression:?}: held by the running decoding"
+                    "{action} {compression:?}: held by the running job"
                 );
                 gate.release();
                 wait_for_free_slots(&budget, 2);
@@ -9389,6 +9548,246 @@ mod tests {
                 "{compression:?}: the rest left to the cursor"
             );
             assert_eq!(0, cf.decodes_claimed, "{compression:?}");
+            wait_for_free_slots(&budget, 2);
+        }
+    }
+
+    /// A fetch whose run of batches is one chunk read ahead by one job
+    /// (`reading_ahead`), held for the job to finish before it is read.
+    fn fetch_as_one_chunk(records: Vec<u8>) -> CompletedFetch {
+        let cf = new_completed_fetch(0, records);
+        assert_eq!(1, decoding_groups(&cf).len(), "one chunk");
+        settle_decode_ahead(&cf);
+        cf
+    }
+
+    /// Reads `cf` to its end or its fault under `config`, 3 records a call:
+    /// each record's offset and value, and the cause of the fault, if any.
+    fn read_values_to_end_or_fault(
+        cf: &mut CompletedFetch,
+        config: &FetchConfig,
+    ) -> (Vec<(i64, Option<bytes::Bytes>)>, Option<String>) {
+        let deserializer = crate::common::serialization::BytesDeserializer::new();
+        let mut read = Vec::new();
+        loop {
+            match cf.fetch_records_now::<bytes::Bytes, bytes::Bytes>(config, &deserializer, &deserializer, 3) {
+                Ok(records) if records.is_empty() => return (read, None),
+                Ok(records) => read.extend(records.into_iter().map(|r| (r.offset(), r.value().cloned()))),
+                Err(err) => return (read, Some(cause(&err).message().to_string())),
+            }
+        }
+    }
+
+    /// A batch in the middle of a chunk read ahead by one job that fails its
+    /// checksum fails, under `check.crcs`, at that batch, after every record
+    /// before it is returned, with the text the cursor reports when it reads
+    /// the batch itself; the batches before it are installed from the job.
+    /// Without `check.crcs` its records are returned, as the cursor's are.
+    #[test]
+    fn test_a_checksum_failure_in_a_chunk_read_ahead_fails_at_its_batch() {
+        for compression in codecs() {
+            for check_crcs in [true, false] {
+                let (mut buf, starts) = batches_with_starts(4, 3, &compression);
+                buf[starts[2] + RecordBatch::CRC_OFFSET] ^= 0xFF;
+                let config = make_fetch_config(IsolationLevel::ReadUncommitted, check_crcs);
+                let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
+                let expected = read_values_to_end_or_fault(&mut inline, &config);
+                let mut cf = fetch_as_one_chunk(buf);
+                let read = read_values_to_end_or_fault(&mut cf, &config);
+                assert_eq!(expected, read, "{compression:?} check.crcs={check_crcs}");
+                if check_crcs {
+                    assert_eq!(6, read.0.len(), "{compression:?}: the first two batches' records");
+                    assert!(
+                        read.1.as_deref().is_some_and(|fault| fault.starts_with(
+                            "Record batch for partition test-0 at offset 6 is invalid, cause: Record is corrupt \
+                             (stored crc = "
+                        )),
+                        "{compression:?}: {:?}",
+                        read.1
+                    );
+                    assert_eq!(2, cf.decoded_ahead_batches, "{compression:?}: those before it from the job");
+                } else {
+                    assert_eq!((12, None), (read.0.len(), read.1.clone()), "{compression:?}");
+                    assert_eq!(4, cf.decoded_ahead_batches, "{compression:?}");
+                }
+            }
+        }
+    }
+
+    /// A batch in the middle of a chunk read ahead by one job whose stream is
+    /// corrupt, or ends inside a record, fails at the same record and offset
+    /// as when the cursor reads it, the records before the corruption, in
+    /// that batch and those before it, returned first, with the same values.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn test_a_corrupt_stream_in_a_chunk_read_ahead_fails_where_the_cursor_fails() {
+        let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
+        for compression in codecs() {
+            let (valid, starts) = batches_with_starts(2, 3, &compression);
+            // Garbled as a gzip stream, whatever its codec was, and re-signed.
+            let garbled = {
+                let mut buf = valid.clone();
+                let mut third = new_multi_batch_records(6, 1, 3, compression.clone());
+                third[RecordBatch::ATTRIBUTES_OFFSET + 1] &= !0x07;
+                garble_as_compressed(&mut third);
+                recompute_crc(&mut third);
+                buf.extend_from_slice(&third);
+                buf.extend_from_slice(&new_multi_batch_records(9, 1, 3, compression.clone()));
+                buf
+            };
+            // A batch whose records end inside its second record.
+            let cut = {
+                let mut buf = valid.clone();
+                let third = batch_with_overridden_record_count(6, 2, 2);
+                let records = &third[RecordBatch::RECORD_BATCH_OVERHEAD..third.len() - 3];
+                buf.extend_from_slice(&compressed_batch_with_records(&third, &[records], &compression));
+                buf.extend_from_slice(&new_multi_batch_records(8, 1, 3, compression.clone()));
+                buf
+            };
+            assert_eq!(2, starts.len());
+            for (name, buf) in [("garbled", garbled), ("cut", cut)] {
+                let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
+                let expected = read_values_to_end_or_fault(&mut inline, &config);
+                assert!(expected.1.is_some(), "{compression:?} {name}: the batch fails");
+                let mut cf = fetch_as_one_chunk(buf);
+                assert_eq!(
+                    expected,
+                    read_values_to_end_or_fault(&mut cf, &config),
+                    "{compression:?} {name}"
+                );
+                assert_eq!(
+                    3, cf.decoded_ahead_batches,
+                    "{compression:?} {name}: the failing one from the job too"
+                );
+            }
+        }
+    }
+
+    /// An aborted transaction's batch inside a chunk read ahead by one job,
+    /// its stream garbage and its checksum good, is skipped under
+    /// READ_COMMITTED without a fault, its read dropped unseen, and the
+    /// batches after it are installed from the job; the records are those the
+    /// cursor returns reading the fetch itself.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn test_an_aborted_batch_inside_a_chunk_read_ahead_raises_nothing() {
+        const PRODUCER_ID: i64 = 42;
+        let config = make_fetch_config(IsolationLevel::ReadCommitted, true);
+        for compression in codecs() {
+            let mut buf = new_multi_batch_records(0, 2, 3, compression.clone());
+            let aborted_start = buf.len();
+            buf.extend_from_slice(&batch_full(6, 2, PRODUCER_ID, true, false));
+            garble_as_compressed(&mut buf[aborted_start..]);
+            recompute_crc(&mut buf[aborted_start..]);
+            buf.extend_from_slice(&new_multi_batch_records(8, 2, 3, compression.clone()));
+            let fetch = |buf: Vec<u8>| {
+                CompletedFetch::with_full(
+                    make_subscriptions(),
+                    Arc::new(BufferSupplier::create()),
+                    tp("test", 0),
+                    partition_data_with_aborted_txn(buf, PRODUCER_ID, 6),
+                    test_aggregator(),
+                    0,
+                )
+            };
+            let mut inline = fetch(buf.clone());
+            let expected = read_values_to_end_or_fault(&mut inline, &config);
+            assert_eq!(None, expected.1, "{compression:?}");
+            let mut cf = reading_ahead(fetch(buf));
+            assert_eq!(
+                vec![5],
+                decoding_groups(&cf).iter().map(Vec::len).collect::<Vec<_>>(),
+                "{compression:?}"
+            );
+            settle_decode_ahead(&cf);
+            let read = read_values_to_end_or_fault(&mut cf, &config);
+            assert_eq!(expected, read, "{compression:?}");
+            assert_eq!(
+                vec![0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13],
+                read.0.iter().map(|(offset, _)| *offset).collect::<Vec<_>>(),
+                "{compression:?}"
+            );
+            assert_eq!(4, cf.decoded_ahead_batches, "{compression:?}: the others from the job");
+        }
+    }
+
+    /// A chunk whose job reaches [`DECODE_AHEAD_MAX_BYTES`] part way leaves
+    /// the rest of the chunk to the cursor, which reads it itself: the
+    /// records, values included, are those read with nothing decoded ahead.
+    #[test]
+    fn test_a_chunk_capped_part_way_leaves_the_rest_to_the_cursor_with_the_same_records() {
+        const VALUE_SIZE: usize = 1 << 20;
+        let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
+        for compression in codecs() {
+            let mut buf = Vec::new();
+            for offset in 0..7 {
+                buf.extend_from_slice(&text_batch(offset, VALUE_SIZE, &compression));
+            }
+            let mut inline = new_completed_fetch_reading_inline(0, buf.clone(), Arc::new(BufferSupplier::create()));
+            let expected = read_values_to_end_or_fault(&mut inline, &config);
+            assert_eq!((7, None), (expected.0.len(), expected.1.clone()), "{compression:?}");
+            let mut cf = fetch_as_one_chunk(buf);
+            assert_eq!(expected, read_values_to_end_or_fault(&mut cf, &config), "{compression:?}");
+            assert!(cf.decoded_ahead_batches >= 2, "{compression:?}: {}", cf.decoded_ahead_batches);
+            assert!(cf.decodes_left_to_cursor >= 1, "{compression:?}: {}", cf.decodes_left_to_cursor);
+            assert_eq!(7, cf.decoded_ahead_batches + cf.decodes_left_to_cursor, "{compression:?}");
+        }
+    }
+
+    /// The records of a fetch's first chunk are returned while its second
+    /// chunk's job still runs: `fetch_records` waits only once the cursor
+    /// reaches the second chunk, and a call dropped there loses nothing.
+    #[test]
+    fn test_the_first_chunk_is_read_while_the_second_still_decodes() {
+        let config = make_fetch_config(IsolationLevel::ReadUncommitted, true);
+        for compression in codecs() {
+            let (buf, starts, _) = same_size_batches(4, &compression);
+            let budget = DecodeBudget::with_policy(2, 0, 2);
+            let mut cf = fetch_with_budget_not_started(buf, &budget);
+            // The first chunk alone, unheld, then the second, held.
+            let held = budget.try_acquire().expect("a free slot");
+            cf.maybe_start_decode_ahead();
+            assert_eq!(vec![vec![starts[0], starts[1]]], decoding_groups(&cf), "{compression:?}");
+            settle_decode_ahead(&cf);
+            drop(held);
+            let gate = Arc::new(DecodeGate::default());
+            with_decode_hook(gate.hook(), || cf.maybe_start_decode_ahead());
+            assert_eq!(
+                vec![vec![starts[0], starts[1]], vec![starts[2], starts[3]]],
+                decoding_groups(&cf),
+                "{compression:?}"
+            );
+            gate.wait_entered();
+            let mut out = Vec::new();
+            {
+                let call = cf.fetch_records(&config, &LenDeserializer, &LenDeserializer, 6, &mut out);
+                assert!(
+                    futures_util::FutureExt::now_or_never(call).is_some_and(|result| result.is_ok()),
+                    "{compression:?}: the first chunk's records come without waiting"
+                );
+            }
+            assert_eq!(
+                (0..6).collect::<Vec<i64>>(),
+                out.iter().map(ConsumerRecord::offset).collect::<Vec<_>>(),
+                "{compression:?}"
+            );
+            {
+                let mut more = Vec::new();
+                let call = cf.fetch_records(&config, &LenDeserializer, &LenDeserializer, 6, &mut more);
+                assert!(
+                    futures_util::FutureExt::now_or_never(call).is_none(),
+                    "{compression:?}: the second chunk is waited for"
+                );
+                assert!(more.is_empty(), "{compression:?}");
+            }
+            gate.release();
+            let rest = fetch_all_lengths(&mut cf, 10);
+            assert_eq!(
+                (6..12).collect::<Vec<i64>>(),
+                rest.iter().map(|&(offset, _)| offset).collect::<Vec<_>>(),
+                "{compression:?}: nothing lost by the dropped call"
+            );
+            assert_eq!(4, cf.decoded_ahead_batches, "{compression:?}");
             wait_for_free_slots(&budget, 2);
         }
     }
