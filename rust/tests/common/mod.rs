@@ -32,6 +32,10 @@ pub mod cluster_config;
 pub mod cluster_pool;
 #[cfg(feature = "integration-tests")]
 pub mod kafka_cluster;
+// Each test uses only the operations it needs.
+#[cfg(feature = "integration-tests")]
+#[expect(dead_code)]
+pub mod mock_injector;
 #[cfg(feature = "integration-tests")]
 pub mod test_certs;
 #[cfg(feature = "integration-tests")]

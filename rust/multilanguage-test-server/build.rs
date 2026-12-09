@@ -38,5 +38,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/consumer_service.proto");
     println!("cargo:rerun-if-changed=proto/admin_service.proto");
     println!("cargo:rerun-if-changed=proto/chaos_service.proto");
+
+    // Client stubs for the MockInjector agent's gRPC service, which the
+    // integration-test broker image runs inside every Kafka node
+    // (`tools/mockinjector`). The proto lives with the agent; only the client
+    // side is needed here.
+    const MOCK_INJECTOR_PROTO_DIR: &str = "../../tools/mockinjector/src/main/proto";
+    let mock_injector_proto = format!("{MOCK_INJECTOR_PROTO_DIR}/mock_injector.proto");
+    tonic_build::configure()
+        .build_client(true)
+        .build_server(false)
+        .compile_protos(&[mock_injector_proto.as_str()], &[MOCK_INJECTOR_PROTO_DIR])?;
+    println!("cargo:rerun-if-changed={mock_injector_proto}");
     Ok(())
 }

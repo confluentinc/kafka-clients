@@ -66,7 +66,11 @@
 //!   - its data — the log directory lives in the container's writable layer,
 //!     which survives a stop. The image's start-up script re-runs the storage
 //!     format on every start but tolerates "already formatted", and
-//!     [`CLUSTER_ID`] is fixed, so nothing is reformatted.
+//!     [`CLUSTER_ID`] is fixed, so nothing is reformatted;
+//!   - its MockInjector host port ([`KafkaCluster::mock_injector`]), pinned
+//!     with `with_mapped_port` like the backend ports. Not its MockInjector
+//!     registrations: they live in the broker JVM, which a restart replaces,
+//!     so a test that injects across a restart uploads again afterwards.
 //!
 //! **Deviations from Java.**
 //!   - Lifecycle requires a [`ClusterConfig::dedicated`] [`Type::Kraft`]
@@ -85,6 +89,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use super::cluster_config::{ClusterConfig, Type};
+use super::mock_injector::{ClusterMockInjector, MockInjector};
 use super::test_certs;
 
 use testcontainers::core::{ContainerPort, WaitFor};
@@ -237,6 +242,12 @@ const CONTROLLER_HOST_PORT_NUM: u16 = 9098;
 const CONTROLLER_CONTAINER_PORT_NUM: u16 = 9103;
 /// [`CONTROLLER_HOST_PORT_NUM`] as a mapped container port.
 const CONTROLLER_HOST_PORT: ContainerPort = ContainerPort::Tcp(CONTROLLER_HOST_PORT_NUM);
+/// Container port of the MockInjector agent's gRPC server, which the broker
+/// image starts in every node's Kafka JVM (`tools/mockinjector`, its default
+/// port). Mapped to a pre-reserved host port on every node.
+const MOCK_INJECTOR_PORT: ContainerPort = ContainerPort::Tcp(50051);
+/// The line the agent prints on stdout once its gRPC server is serving.
+const MOCK_INJECTOR_READY_MESSAGE: &str = "MockInjector gRPC server listening on port";
 
 /// Path for the JAAS config file inside the container.
 const JAAS_CONFIG_PATH: &str = "/opt/kafka/config/kafka_server_jaas.conf";
@@ -361,6 +372,9 @@ struct NodeSpec {
     /// `Some` for a combined node only. A controller-only node cannot publish
     /// one: the image rejects `KAFKA_ADVERTISED_LISTENERS` on a controller.
     controller_host_port: Option<u16>,
+    /// Host port mapped to the node's MockInjector gRPC server
+    /// ([`MOCK_INJECTOR_PORT`]); every node has one.
+    mock_injector_port: u16,
 }
 
 /// Java `TestKitDefaults.BROKER_ID_OFFSET`: first broker id of a [`Type::Kraft`] cluster.
@@ -385,6 +399,7 @@ fn node_specs(config: &ClusterConfig, suffix: &str) -> Vec<NodeSpec> {
                 ports: Some(BrokerPorts::reserve()),
                 backend_ports: None,
                 controller_host_port: Some(find_available_port()),
+                mock_injector_port: find_available_port(),
             })
             .collect(),
         Type::Kraft => {
@@ -396,6 +411,7 @@ fn node_specs(config: &ClusterConfig, suffix: &str) -> Vec<NodeSpec> {
                 ports: Some(BrokerPorts::reserve()),
                 backend_ports: proxied.then(BrokerPorts::reserve),
                 controller_host_port: None,
+                mock_injector_port: find_available_port(),
             });
             let controller_nodes =
                 (CONTROLLER_ID_OFFSET..CONTROLLER_ID_OFFSET + i32::from(config.controllers)).map(|id| NodeSpec {
@@ -405,6 +421,7 @@ fn node_specs(config: &ClusterConfig, suffix: &str) -> Vec<NodeSpec> {
                     ports: None,
                     backend_ports: None,
                     controller_host_port: None,
+                    mock_injector_port: find_available_port(),
                 });
             broker_nodes.chain(controller_nodes).collect()
         },
@@ -1047,7 +1064,13 @@ impl Image for KafkaAllProtocols {
     }
 
     fn ready_conditions(&self) -> Vec<WaitFor> {
-        vec![WaitFor::message_on_stdout("Kafka Server started")]
+        // Each condition follows the log from its start, so the order of the
+        // two lines (the agent starts its server on a thread of its own) does
+        // not matter.
+        vec![
+            WaitFor::message_on_stdout("Kafka Server started"),
+            WaitFor::message_on_stdout(MOCK_INJECTOR_READY_MESSAGE),
+        ]
     }
 
     fn env_vars(&self) -> impl IntoIterator<Item = (impl Into<Cow<'_, str>>, impl Into<Cow<'_, str>>)> {
@@ -1128,6 +1151,8 @@ pub struct KafkaCluster {
     container_bootstrap_controllers: Option<String>,
     /// CA certificate PEM for SSL tests.
     ca_cert_pem: String,
+    /// Host port of each node's MockInjector gRPC server, keyed by node id.
+    mock_injector_ports: BTreeMap<i32, u16>,
     /// The config this cluster was started with.
     config: ClusterConfig,
 }
@@ -1280,6 +1305,7 @@ impl KafkaCluster {
             if let Some(port) = node.controller_host_port {
                 mapped_ports.push((port, CONTROLLER_HOST_PORT));
             }
+            mapped_ports.push((node.mock_injector_port, MOCK_INJECTOR_PORT));
 
             handles.push(tokio::spawn(async move {
                 let mut request = testcontainers::ContainerRequest::from(kafka)
@@ -1410,6 +1436,7 @@ impl KafkaCluster {
             container_bootstrap_controllers: (!container_controller_addrs.is_empty())
                 .then(|| container_controller_addrs.join(",")),
             ca_cert_pem,
+            mock_injector_ports: nodes.iter().map(|node| (node.node_id, node.mock_injector_port)).collect(),
             config: config.clone(),
         })
     }
@@ -1534,6 +1561,41 @@ impl KafkaCluster {
     /// role (for [`Type::CoKraft`] that is every node).
     pub fn controller_ids(&self) -> BTreeSet<i32> {
         self.controller_ids.clone()
+    }
+
+    /// The client of `node_id`'s MockInjector (a broker or a controller), to
+    /// change how that one node answers; connected at its first call.
+    ///
+    /// A test that injects must run on a dedicated cluster
+    /// (`ClusterConfig { dedicated: true, .. }`), never a pooled one: an
+    /// interceptor changes the broker for every test sharing it. A broker
+    /// restarted by [`Self::start_broker`] keeps its MockInjector port but
+    /// loses its registrations with its JVM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cluster has no node `node_id`.
+    pub fn mock_injector(&self, node_id: i32) -> MockInjector {
+        let port = self.mock_injector_ports.get(&node_id).unwrap_or_else(|| {
+            panic!(
+                "mock_injector: the cluster has no node {node_id} (nodes: {:?})",
+                self.mock_injector_ports.keys().collect::<Vec<_>>()
+            )
+        });
+        MockInjector::new(node_id, *port)
+    }
+
+    /// One [`MockInjector`] per node of the cluster, controllers included, in
+    /// node-id order, for an interceptor that must act whichever node a
+    /// request reaches. The same rules as [`Self::mock_injector`] apply: a
+    /// dedicated cluster only, and registrations lost on a broker restart.
+    pub fn mock_injector_all(&self) -> ClusterMockInjector {
+        ClusterMockInjector::new(
+            self.mock_injector_ports
+                .iter()
+                .map(|(&node_id, &port)| MockInjector::new(node_id, port))
+                .collect(),
+        )
     }
 
     /// Java `ClusterInstance.brokerBoundPorts()`: the PLAINTEXT host port of
@@ -1941,9 +2003,9 @@ fn random_suffix(len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BROKER_IMAGE_NAME, MAX_START_ATTEMPTS, attempt_network_name, broker_image, docker_cli,
-        ensure_broker_image, inspect_image, is_port_allocation_error, missing_broker_image_message, is_retryable_start_error, is_transient_docker_api_error, random_suffix,
-        reap_failed_attempt, start_retry_backoff,
+        BROKER_IMAGE_NAME, MAX_START_ATTEMPTS, attempt_network_name, broker_image, docker_cli, ensure_broker_image,
+        inspect_image, is_port_allocation_error, is_retryable_start_error, is_transient_docker_api_error,
+        missing_broker_image_message, random_suffix, reap_failed_attempt, start_retry_backoff,
     };
 
     #[test]

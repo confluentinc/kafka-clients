@@ -26,6 +26,9 @@ pub(crate) mod cluster_pool;
 #[expect(dead_code)]
 #[path = "../../../tests/common/kafka_cluster.rs"]
 pub(crate) mod kafka_cluster;
+#[expect(dead_code)]
+#[path = "../../../tests/common/mock_injector.rs"]
+pub(crate) mod mock_injector;
 #[path = "../../../tests/common/test_certs.rs"]
 pub(crate) mod test_certs;
 #[expect(dead_code)]
