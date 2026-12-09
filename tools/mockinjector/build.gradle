@@ -1,0 +1,172 @@
+// Copyright 2026 Confluent Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Builds the MockInjector javaagent: a gRPC server running inside the Apache
+// Kafka broker JVM that compiles uploaded interceptor sources and installs them
+// with ByteBuddy. See README.md.
+
+plugins {
+    id 'java'
+    id 'com.gradleup.shadow' version '9.6.1'
+    id 'com.google.protobuf' version '0.10.1'
+}
+
+repositories {
+    mavenCentral()
+}
+
+ext {
+    // gRPC and the protobuf runtime it is built against (grpc-protobuf's pom).
+    grpcVersion = '1.86.0'
+    protobufVersion = '3.25.9'
+    // Must read Java 25 class files: the broker image runs Kafka on JDK 25.
+    byteBuddyVersion = '1.18.17'
+    junitVersion = '6.1.3'
+    testcontainersVersion = '2.0.5'
+    kafkaVersion = '4.4.0'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 25
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:all,-processing,-serial,-classfile', '-Werror']
+}
+
+// The generated gRPC/protobuf sources do not compile cleanly under -Werror.
+tasks.named('compileJava') {
+    options.compilerArgs -= ['-Werror']
+}
+
+sourceSets {
+    integrationTest {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+
+configurations {
+    integrationTestImplementation.extendsFrom testImplementation
+    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
+}
+
+dependencies {
+    // ByteBuddy stays unrelocated: uploaded interceptor sources import net.bytebuddy.
+    implementation "net.bytebuddy:byte-buddy:${byteBuddyVersion}"
+
+    implementation "io.grpc:grpc-netty-shaded:${grpcVersion}"
+    implementation "io.grpc:grpc-protobuf:${grpcVersion}"
+    implementation "io.grpc:grpc-stub:${grpcVersion}"
+    implementation "io.grpc:grpc-services:${grpcVersion}"
+    implementation "com.google.protobuf:protobuf-java:${protobufVersion}"
+    // javax.annotation.Generated, used by the generated gRPC stubs.
+    compileOnly 'org.apache.tomcat:annotations-api:6.0.53'
+
+    testImplementation platform("org.junit:junit-bom:${junitVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    // Self-attach in unit tests, to get an Instrumentation without -javaagent.
+    testImplementation "net.bytebuddy:byte-buddy-agent:${byteBuddyVersion}"
+    testImplementation "io.grpc:grpc-inprocess:${grpcVersion}"
+
+    integrationTestImplementation "org.testcontainers:testcontainers:${testcontainersVersion}"
+    integrationTestImplementation "org.testcontainers:testcontainers-kafka:${testcontainersVersion}"
+    integrationTestImplementation "org.testcontainers:testcontainers-junit-jupiter:${testcontainersVersion}"
+    integrationTestImplementation "org.apache.kafka:kafka-clients:${kafkaVersion}"
+    integrationTestRuntimeOnly 'org.slf4j:slf4j-simple:2.0.17'
+}
+
+protobuf {
+    protoc {
+        artifact = "com.google.protobuf:protoc:${protobufVersion}"
+    }
+    plugins {
+        grpc {
+            artifact = "io.grpc:protoc-gen-grpc-java:${grpcVersion}"
+        }
+    }
+    generateProtoTasks {
+        all().configureEach {
+            plugins {
+                grpc {}
+            }
+        }
+    }
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    // ByteBuddyAgent.install() attaches an agent to the test JVM itself.
+    jvmArgs '-XX:+EnableDynamicAgentLoading', '-Djdk.attach.allowAttachSelf=true'
+    testLogging {
+        events = ['failed']
+        exceptionFormat = 'full'
+    }
+}
+
+def integrationTest = tasks.register('integrationTest', Test) {
+    description = 'Runs the Testcontainers test against the MockInjector broker image.'
+    group = 'verification'
+    testClassesDirs = sourceSets.integrationTest.output.classesDirs
+    classpath = sourceSets.integrationTest.runtimeClasspath
+    useJUnitPlatform()
+    systemProperty 'mockinjector.image',
+        providers.gradleProperty('mockinjectorImage')
+            .orElse('confluent-kafka-rust/kafka-mockinjector:dev').get()
+    outputs.upToDateWhen { false }
+    testLogging {
+        events = ['passed', 'failed', 'skipped']
+        exceptionFormat = 'full'
+        showStandardStreams = true
+    }
+}
+
+tasks.named('jar') {
+    manifest {
+        attributes(
+            'Premain-Class': 'io.confluent.kafka.mockinjector.MockInjectorAgent',
+            'Can-Redefine-Classes': 'true',
+            'Can-Retransform-Classes': 'true'
+        )
+    }
+}
+
+tasks.named('shadowJar') {
+    archiveBaseName.set('mockinjector-agent')
+    archiveClassifier.set('all')
+    archiveVersion.set('')
+    mergeServiceFiles()
+    manifest {
+        attributes(
+            'Premain-Class': 'io.confluent.kafka.mockinjector.MockInjectorAgent',
+            'Can-Redefine-Classes': 'true',
+            'Can-Retransform-Classes': 'true'
+        )
+    }
+    // The broker ships its own protobuf-java (and could ship guava): relocate
+    // everything gRPC pulls in except gRPC itself, whose shaded Netty derives
+    // native library names from its package, and ByteBuddy, which uploaded
+    // sources import by its real name.
+    def shaded = 'io.confluent.kafka.mockinjector.shaded'
+    relocate 'com.google', "${shaded}.com.google"
+    relocate 'io.perfmark', "${shaded}.io.perfmark"
+    relocate 'android.annotation', "${shaded}.android.annotation"
+    relocate 'org.codehaus.mojo.animal_sniffer', "${shaded}.org.codehaus.mojo.animal_sniffer"
+    relocate 'org.checkerframework', "${shaded}.org.checkerframework"
+    relocate 'org.jspecify', "${shaded}.org.jspecify"
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/versions/*/module-info.class', 'module-info.class'
+}
+
+tasks.named('assemble') {
+    dependsOn tasks.named('shadowJar')
+}

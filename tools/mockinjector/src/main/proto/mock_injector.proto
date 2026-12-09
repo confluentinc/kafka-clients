@@ -1,0 +1,99 @@
+// Copyright 2026 Confluent Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+// Runtime mock injection into an Apache Kafka broker. The server runs inside
+// the broker JVM (the MockInjector javaagent); see tools/mockinjector/README.md.
+package confluent.kafka.mockinjector;
+
+option java_package = "io.confluent.kafka.mockinjector.grpc.proto";
+option java_multiple_files = true;
+option java_outer_classname = "MockInjectorProto";
+
+service MockInjectorService {
+  // Compiles `source` inside the broker JVM, loads it in its own class loader,
+  // instantiates it (it must implement
+  // io.confluent.kafka.mockinjector.api.MockInterceptor) and installs it.
+  // INVALID_ARGUMENT: compile error, no class name found, or the class is not
+  // a MockInterceptor; the status description carries the diagnostics.
+  // INTERNAL: ByteBuddy failed to install the interceptor.
+  rpc Upload(UploadRequest) returns (UploadResponse);
+
+  // Installs an UNREGISTERED registration again.
+  // NOT_FOUND: unknown id. FAILED_PRECONDITION: already registered.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+
+  // Restores the original bytecode of every class the registration changed.
+  // NOT_FOUND: unknown id. FAILED_PRECONDITION: not registered.
+  rpc Unregister(UnregisterRequest) returns (UnregisterResponse);
+
+  // Unregisters the registration if needed and drops it, so its classes can
+  // be unloaded at a later GC. NOT_FOUND: unknown id.
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+  // Lists every registration that has not been deleted.
+  rpc List(ListRequest) returns (ListResponse);
+}
+
+message UploadRequest {
+  // Java source of one compilation unit.
+  string source = 1;
+  // Binary name of the class to instantiate. When absent, it is derived from
+  // the `package` line and the first top-level `public class` or `record`.
+  optional string class_name = 2;
+}
+
+message UploadResponse {
+  // Registration id (a UUID string).
+  string id = 1;
+  // Compiler warnings, if any.
+  repeated string diagnostics = 2;
+}
+
+message RegisterRequest {
+  string id = 1;
+}
+
+message RegisterResponse {}
+
+message UnregisterRequest {
+  string id = 1;
+}
+
+message UnregisterResponse {}
+
+message DeleteRequest {
+  string id = 1;
+}
+
+message DeleteResponse {}
+
+message ListRequest {}
+
+message ListResponse {
+  repeated RegistrationInfo registrations = 1;
+}
+
+enum RegistrationState {
+  REGISTRATION_STATE_UNSPECIFIED = 0;
+  REGISTRATION_STATE_REGISTERED = 1;
+  REGISTRATION_STATE_UNREGISTERED = 2;
+}
+
+message RegistrationInfo {
+  string id = 1;
+  string class_name = 2;
+  RegistrationState state = 3;
+}
