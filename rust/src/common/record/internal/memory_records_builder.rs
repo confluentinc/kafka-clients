@@ -52,13 +52,14 @@ const MAX_INITIAL_STAGING_CAPACITY: usize = 64 * 1024;
 /// State of the append stream.
 ///
 /// Java's `appendStream` is the codec's output stream over the batch buffer, so a compressed
-/// record is compressed as it is appended. A builder over a single buffer whose codec the CPU pool
-/// compresses (`cpu_pool::compresses`: gzip and zstd) stages the uncompressed records instead and
-/// compresses them as one block once the batch is closed for appends, on the CPU pool
-/// ([`PendingCompression`]), straight into the batch's buffer after the header slot: the
-/// batch-level work leaves the caller of `send()` and the single Sender task, and `close()` takes
-/// the buffer back. Any other codec (snappy, lz4) is compressed as Java compresses it, through the
-/// codec's writer as each record is appended ([`AppendState::Compressed`]).
+/// record is compressed as it is appended. A compressed builder over a single buffer
+/// (`cpu_pool::stages`: every codec) stages the uncompressed records instead and compresses them as
+/// one block once the batch is closed for appends ([`PendingCompression`]), straight into the
+/// batch's buffer after the header slot, so the batch-level work leaves the caller of `send()`.
+/// For gzip and zstd (`cpu_pool::compresses`) the block is compressed on the CPU pool and `close()`
+/// takes the buffer back; snappy and lz4 get no pool job, and `close()` compresses the block on its
+/// caller, the Sender task as it drains the batch. A builder over a chunked stream compresses as
+/// Java does, through the codec's writer as each record is appended ([`AppendState::Compressed`]).
 ///
 /// Memory, for a staging builder: the staging buffer holds the batch's records **uncompressed**,
 /// so an open compressed batch costs about `batch.size / (ratio × 1.05)` bytes besides its pooled
@@ -72,14 +73,14 @@ enum AppendState<W: Write> {
     /// No compression — records are written directly into the main buffer,
     /// eliminating one full copy of the record bytes.
     Direct,
-    /// Compression on the CPU pool, over a single buffer — records are written uncompressed into
-    /// this staging buffer, compressed when the batch is closed for appends.
+    /// Compression as one block, over a single buffer — records are written uncompressed into
+    /// this staging buffer, compressed once the batch is closed for appends, on the CPU pool or by
+    /// `close()`.
     Staged(Vec<u8>),
-    /// Compression as records are appended, for a codec the CPU pool does not compress or over a
-    /// chunked stream (KIP-1332) — records go through a `CompressingWriter` into a separate
-    /// buffer, whose output is written after the batch header when appends close. The producer
-    /// rejects compression with the incremental strategy, so only tests build it over a chunked
-    /// stream.
+    /// Compression as records are appended, over a chunked stream (KIP-1332) — records go through
+    /// a `CompressingWriter` into a separate buffer, whose output is written after the batch header
+    /// when appends close. The producer rejects compression with the incremental strategy, so only
+    /// tests build it.
     Compressed(CompressingWriter<W>),
     /// Closed for appends, the staged records handed with the batch's buffer to a compression,
     /// started on the CPU pool or not yet, which holds the buffer meanwhile (the builder's
@@ -319,7 +320,7 @@ impl MemoryRecordsBuilder {
         let append_stream = if compression.compression_type() == CompressionType::None {
             AppendState::Direct
         } else if matches!(buffer_stream, ByteBufferOutputStream::Chunked(_))
-            || !cpu_pool::compresses(compression.compression_type())
+            || !cpu_pool::stages(compression.compression_type())
         {
             let append_buf = Vec::new();
             // Fails for a codec left out of the build, which the producer's
@@ -648,11 +649,15 @@ impl MemoryRecordsBuilder {
     ///
     /// # Translation notes
     ///
-    /// Staged records (a codec `cpu_pool::compresses`) start compressing on the CPU pool here, and
-    /// `close()` takes the result; for the other codecs this finishes the codec's stream, as Java.
+    /// Staged records of a codec the CPU pool compresses (`cpu_pool::compresses`: gzip, zstd)
+    /// start compressing on the pool here, and `close()` takes the result; those of snappy and lz4
+    /// are left to `close()`, which compresses them on its caller. Over a chunked stream this
+    /// finishes the codec's stream, as Java.
     #[doc(alias = "org.apache.kafka.common.record.internal.MemoryRecordsBuilder#closeForRecordAppends")]
     pub fn close_for_record_appends(&mut self) {
-        if let Some(pending) = self.close_for_record_appends_deferring_compression() {
+        if let Some(pending) = self.close_for_record_appends_deferring_compression()
+            && cpu_pool::compresses(self.compression.compression_type())
+        {
             PendingCompression::start_group(vec![pending]);
         }
     }
@@ -712,7 +717,7 @@ impl MemoryRecordsBuilder {
 
     /// The compression of the staged records, once the batch is closed for appends and until
     /// `close()` takes its result. `None` for a batch that stages no records: uncompressed, or
-    /// compressed as its records are appended.
+    /// over a chunked stream, compressed as its records are appended.
     pub(crate) fn pending_compression(&self) -> Option<&Arc<PendingCompression>> {
         match &self.append_stream {
             AppendState::Compressing(pending) => Some(pending),
@@ -2862,10 +2867,11 @@ mod frozen_buffer_tests {
     }
 }
 
-/// Rust tests for the staged compression: a builder of a codec the CPU pool compresses stages its
-/// records uncompressed, compresses them on the CPU pool once closed for appends
-/// ([`PendingCompression`]), and `close()` writes the result after the header; a builder of any
-/// other codec compresses its records as they are appended, as Java's.
+/// Rust tests for the staged compression: a compressed builder over a single buffer stages its
+/// records uncompressed; once closed for appends, a codec the CPU pool compresses (gzip, zstd)
+/// compresses them there ([`PendingCompression`]), and `close()` writes the result after the
+/// header, compressing on its caller what no pool job has started on, which is every snappy and
+/// lz4 batch.
 #[cfg(test)]
 mod staged_compression_tests {
     use std::io::Read;
@@ -2888,141 +2894,150 @@ mod staged_compression_tests {
         .collect()
     }
 
-    /// The enabled codecs the CPU pool compresses: the builder stages their records.
+    /// The enabled codecs the builder stages: all of them.
     fn compressions() -> Vec<Compression> {
+        all_codecs()
+            .into_iter()
+            .filter(|compression| cpu_pool::stages(compression.compression_type()))
+            .collect()
+    }
+
+    /// The enabled codecs the CPU pool compresses once a batch is closed for appends.
+    fn pooled_codecs() -> Vec<Compression> {
         all_codecs()
             .into_iter()
             .filter(|compression| cpu_pool::compresses(compression.compression_type()))
             .collect()
     }
 
-    /// The enabled codecs the CPU pool does not compress: the builder compresses their records
-    /// as they are appended.
-    fn inline_codecs() -> Vec<Compression> {
+    /// The enabled codecs the CPU pool does not compress: `close()` compresses their staged
+    /// records on its caller, which for the producer is the Sender's drain.
+    fn drain_codecs() -> Vec<Compression> {
         all_codecs()
             .into_iter()
             .filter(|compression| !cpu_pool::compresses(compression.compression_type()))
             .collect()
     }
 
-    /// Only gzip and zstd stage their records; snappy and lz4 compress them through the codec's
-    /// writer as they are appended.
+    /// Every codec stages its records; only gzip and zstd get a pool job.
     #[test]
-    fn test_only_the_pooled_codecs_stage_their_records() {
+    fn test_every_codec_stages_its_records() {
         for compression in all_codecs() {
             let mut builder = builder(&compression);
             append_records(&mut builder);
-            let staged = builder.staged().is_some();
+            assert!(builder.staged().is_some(), "{compression:?}");
+            assert!(matches!(builder.append_stream, AppendState::Staged(_)), "{compression:?}");
             let codec = compression.compression_type();
             assert_eq!(
                 matches!(codec, CompressionType::Gzip | CompressionType::Zstd),
-                staged,
-                "{compression:?}"
-            );
-            assert_eq!(
-                !staged,
-                matches!(builder.append_stream, AppendState::Compressed(_)),
+                cpu_pool::compresses(codec),
                 "{compression:?}"
             );
         }
     }
 
-    /// The records of a batch written through the codec's writer as they are appended, as Java
-    /// and the inline path write them: one write per record.
-    fn compressed_record_by_record(compression: &Compression) -> Vec<u8> {
-        let mut writer = compression
-            .wrap_for_output(Vec::new(), RecordBatch::CURRENT_MAGIC_VALUE)
-            .unwrap();
-        for i in 0..20u8 {
-            DefaultRecord::write_to(&mut writer, i32::from(i), i64::from(i), Some(&key(i)), Some(&value(i)), &[])
-                .unwrap();
-        }
-        writer.finish().unwrap()
-    }
-
-    /// A codec the pool does not compress: the builder never stages, closing it for appends leaves
-    /// no compression pending and finishes the codec's stream into the batch's own buffer after the
-    /// header, and the batch decodes to the records appended. The record bytes are those the
-    /// codec's writer gives for the records written one by one, as master's builder writes them.
+    /// Closing a batch for appends starts a pool job for a pooled codec only: a snappy or lz4
+    /// batch keeps its compression pending and not started, and `close()` compresses it on the
+    /// caller, into the batch's own buffer, with the bytes one write through the codec gives; the
+    /// batch decodes to the records appended.
     #[test]
-    fn test_inline_codec_compresses_as_records_are_appended() {
-        for compression in inline_codecs() {
-            for close_for_appends_first in [true, false] {
-                let mut builder = builder(&compression);
-                let allocation = buffer_address(&builder);
-                append_records(&mut builder);
-                assert!(builder.staged().is_none(), "{compression:?}");
-                assert_eq!(None, builder.staging_reserved(), "{compression:?}");
-                assert!(!builder.is_full(), "{compression:?}");
-                if close_for_appends_first {
-                    let before = PendingCompression::inline_takes_on_this_thread();
-                    builder.close_for_record_appends();
-                    assert_eq!(before, PendingCompression::inline_takes_on_this_thread());
-                    assert!(builder.pending_compression().is_none(), "{compression:?}");
-                    assert_eq!(None, builder.compressed_size_in_bytes());
-                    assert!(builder.is_full());
-                    assert!(!builder.has_room_for(0, Some(b"k"), Some(b"v"), &[]));
-                }
-                let records = builder.build();
-                assert!(builder.pending_compression().is_none());
-                assert_eq!(allocation, records.buffer().as_ptr(), "{compression:?}");
-                assert_records(&records, &compression);
-                let header = builder.batch_header_size_in_bytes;
-                assert_eq!(
-                    compressed_record_by_record(&compression),
-                    &records.buffer()[header..],
-                    "{compression:?}"
-                );
-                assert_eq!(records.size_in_bytes(), builder.estimated_size_in_bytes());
+    fn test_close_for_record_appends_starts_a_job_for_pooled_codecs_only() {
+        for compression in compressions() {
+            let pooled = cpu_pool::compresses(compression.compression_type());
+            let mut builder = builder(&compression);
+            let allocation = buffer_address(&builder);
+            append_records(&mut builder);
+            PendingCompression::take_started_groups_on_this_thread();
+            builder.close_for_record_appends();
+            let started = PendingCompression::take_started_groups_on_this_thread();
+            assert_eq!(if pooled { vec![1] } else { vec![] }, started, "{compression:?}");
+            let pending = builder.pending_compression().expect("closed for appends, compressing");
+            if !pooled {
+                assert!(pending.staged_size().is_some(), "{compression:?}: not started");
+                assert_eq!(None, builder.compressed_size_in_bytes(), "{compression:?}");
             }
+            assert!(builder.is_full());
+            assert!(!builder.has_room_for(0, Some(b"k"), Some(b"v"), &[]));
+            if pooled {
+                continue;
+            }
+            let before = PendingCompression::inline_takes_on_this_thread();
+            let records = builder.build();
+            assert_eq!(before + 1, PendingCompression::inline_takes_on_this_thread(), "{compression:?}");
+            assert!(builder.pending_compression().is_none());
+            assert_eq!(allocation, records.buffer().as_ptr(), "{compression:?}");
+            assert_records(&records, &compression);
+            let header = builder.batch_header_size_in_bytes;
+            assert_eq!(
+                compressed_in_one_write(&compression),
+                &records.buffer()[header..],
+                "{compression:?}"
+            );
+            assert_eq!(records.size_in_bytes(), builder.estimated_size_in_bytes());
         }
     }
 
-    /// A codec the pool does not compress takes no staging charge: the charge given to the
-    /// builder is dropped, releasing what it holds, and appends reserve nothing.
+    /// The bytes reserved from it.
+    struct Budget(std::sync::atomic::AtomicI64);
+
+    impl crate::common::record::internal::StagingBudget for Budget {
+        fn try_reserve_staging(&self, bytes: usize) -> bool {
+            self.0.fetch_add(bytes as i64, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        fn release_staging(&self, bytes: usize) {
+            self.0.fetch_sub(bytes as i64, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A snappy or lz4 batch holds its staging charge while closed for appends, as no job has
+    /// compressed its records, and gives it back once `close()` compresses them, or once it is
+    /// aborted.
     #[test]
-    fn test_inline_codec_drops_the_staging_charge() {
+    fn test_drain_codec_releases_the_staging_charge_when_compressed_or_aborted() {
         use crate::common::record::internal::StagingBudget;
         use std::sync::atomic::{AtomicI64, Ordering};
 
-        /// The bytes reserved from it.
-        struct Budget(AtomicI64);
-        impl StagingBudget for Budget {
-            fn try_reserve_staging(&self, bytes: usize) -> bool {
-                self.0.fetch_add(bytes as i64, Ordering::SeqCst);
-                true
+        for compression in drain_codecs() {
+            for abort in [false, true] {
+                // A charge holding one step, reserved with the buffer.
+                let budget = Arc::new(Budget(AtomicI64::new(100)));
+                let charge = StagingCharge::with_reserved(Arc::clone(&budget) as Arc<dyn StagingBudget>, 100, 100);
+                let mut builder = builder(&compression);
+                builder.set_staging_charge(charge);
+                assert_eq!(Some(100), builder.staging_reserved(), "{compression:?}");
+                assert!(builder.reserve_staging(Some(b"k"), Some(&[b'v'; 1000]), &[]));
+                builder.append(1_700_000_000_000, Some(b"k"), Some(&[b'v'; 1000]), &[]);
+                let charged = budget.0.load(Ordering::SeqCst);
+                assert!(charged >= 1000, "{compression:?}: {charged}");
+                builder.close_for_record_appends();
+                assert_eq!(charged, budget.0.load(Ordering::SeqCst), "{compression:?}: still staged");
+                if abort {
+                    builder.abort();
+                } else {
+                    let records = builder.build();
+                    assert_eq!(1, records.records().count(), "{compression:?}");
+                }
+                assert_eq!(0, budget.0.load(Ordering::SeqCst), "{compression:?}, abort {abort}");
             }
-            fn release_staging(&self, bytes: usize) {
-                self.0.fetch_sub(bytes as i64, Ordering::SeqCst);
-            }
-        }
-
-        for compression in inline_codecs() {
-            // A charge holding one step, reserved with the buffer.
-            let budget = Arc::new(Budget(AtomicI64::new(100)));
-            let charge = StagingCharge::with_reserved(Arc::clone(&budget) as Arc<dyn StagingBudget>, 100, 100);
-            let mut builder = builder(&compression);
-            builder.set_staging_charge(charge);
-            assert_eq!(None, builder.staging_reserved(), "{compression:?}");
-            assert_eq!(0, budget.0.load(Ordering::SeqCst), "{compression:?}");
-            assert!(builder.reserve_staging(Some(b"k"), Some(&[b'v'; 1000]), &[]));
-            assert_eq!(0, budget.0.load(Ordering::SeqCst), "{compression:?}");
         }
     }
 
-    /// A codec the pool does not compress: aborting, with or without closing for appends first,
-    /// leaves the buffer reset to the batch's start and nothing pending, and an empty batch builds
-    /// to empty records.
+    /// A snappy or lz4 batch: aborting, with or without closing for appends first, leaves the
+    /// buffer reset to the batch's start and nothing pending, and an empty batch builds to empty
+    /// records.
     #[test]
-    fn test_inline_codec_abort_and_empty_close() {
-        for compression in inline_codecs() {
+    fn test_drain_codec_abort_and_empty_close() {
+        for compression in drain_codecs() {
             for close_for_appends_first in [true, false] {
                 let mut builder = builder(&compression);
                 append_records(&mut builder);
                 if close_for_appends_first {
                     builder.close_for_record_appends();
                 }
+                let before = PendingCompression::inline_takes_on_this_thread();
                 builder.abort();
+                assert_eq!(before, PendingCompression::inline_takes_on_this_thread(), "never compressed");
                 assert!(builder.pending_compression().is_none());
                 assert_eq!(0, builder.buffer().unwrap().len(), "{compression:?}");
             }
@@ -3132,7 +3147,7 @@ mod staged_compression_tests {
     /// the caller. Before `close()`, the size the pool reports is the size of the closed batch.
     #[tokio::test]
     async fn test_staged_batch_compressed_on_the_pool_matches_the_inline_batch() {
-        for compression in compressions() {
+        for compression in pooled_codecs() {
             let mut inline = builder(&compression);
             append_records(&mut inline);
             let inline = inline.build();
@@ -3170,23 +3185,29 @@ mod staged_compression_tests {
         }
     }
 
-    /// The pool compresses into the batch's own buffer: the closed batch is a view of the buffer
-    /// the builder was given, with no separate copy of the compressed records, both when the pool
-    /// compressed it and when `close()` compressed it itself.
+    /// The records are compressed into the batch's own buffer: the closed batch is a view of the
+    /// buffer the builder was given, with no separate copy of the compressed records, whether the
+    /// pool compressed it, after it was closed for appends, or `close()` compressed it itself.
     #[tokio::test]
     async fn test_compressed_records_are_written_into_the_batch_buffer() {
         for compression in compressions() {
-            for pooled in [true, false] {
+            for closed_for_appends in [true, false] {
                 let mut builder = builder(&compression);
                 let allocation = buffer_address(&builder);
                 append_records(&mut builder);
                 assert_eq!(allocation, buffer_address(&builder), "staging leaves the buffer alone");
-                if pooled {
+                if closed_for_appends {
                     builder.close_for_record_appends();
-                    builder.pending_compression().unwrap().wait().await;
+                    if cpu_pool::compresses(compression.compression_type()) {
+                        builder.pending_compression().unwrap().wait().await;
+                    }
                 }
                 let records = builder.build();
-                assert_eq!(allocation, records.buffer().as_ptr(), "{compression:?}, pooled {pooled}");
+                assert_eq!(
+                    allocation,
+                    records.buffer().as_ptr(),
+                    "{compression:?}, closed for appends {closed_for_appends}"
+                );
                 assert_records(&records, &compression);
             }
         }
@@ -3282,7 +3303,7 @@ mod staged_compression_tests {
     /// records.
     #[tokio::test]
     async fn test_reopen_after_pooled_compression_keeps_the_records() {
-        for compression in compressions() {
+        for compression in pooled_codecs() {
             let mut builder = builder(&compression);
             append_records(&mut builder);
             builder.close_for_record_appends();
