@@ -21,10 +21,9 @@
 //! core. Batches are instead compressed on this pool, sized to
 //! [`std::thread::available_parallelism`], while the Sender keeps its single-task design.
 //!
-//! Only the codecs that are expensive per byte use the pool ([`compresses`], [`decompresses`]):
-//! a job's hand-off costs more than snappy or lz4 spend on a batch, so those batches are compressed
-//! as Java compresses them, record by record as they are appended, and decoded by the consumer as
-//! its application reads them.
+//! The producer compresses the batches of every codec on the pool. The consumer decodes ahead on
+//! the pool only the codecs that are expensive per byte ([`decompresses`]): a job's hand-off costs
+//! more than the other codecs spend on a batch, so it decodes those as its application reads them.
 //!
 //! The pool is built on first use and never torn down: idle workers sleep. It is not
 //! configurable and has no public API.
@@ -40,15 +39,6 @@ use std::sync::OnceLock;
 use log::{error, warn};
 
 use crate::common::record::internal::CompressionType;
-
-/// Whether the producer compresses the batches of `codec` on the pool, once a batch is closed for
-/// appends, rather than record by record as they are appended, inside `send()`: only for gzip and
-/// zstd. Snappy and lz4 spend less on a batch than the job's hand-off and the uncompressed copy of
-/// the records it compresses, so for them the pool raises the CPU per record for a gain in rate
-/// that is small or absent.
-pub(crate) fn compresses(codec: CompressionType) -> bool {
-    matches!(codec, CompressionType::Gzip | CompressionType::Zstd)
-}
 
 /// Whether the consumer decodes the batches of `codec` ahead of its application on the pool,
 /// rather than as the application reads them: only for gzip. The other codecs decompress fast
@@ -132,13 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_only_the_expensive_codecs_use_the_pool() {
-        let compressed: Vec<CompressionType> = CompressionType::values()
-            .iter()
-            .copied()
-            .filter(|codec| compresses(*codec))
-            .collect();
-        assert_eq!(vec![CompressionType::Gzip, CompressionType::Zstd], compressed);
+    fn test_only_gzip_is_decoded_ahead() {
         let decompressed: Vec<CompressionType> = CompressionType::values()
             .iter()
             .copied()

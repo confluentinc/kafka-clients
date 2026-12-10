@@ -54,7 +54,6 @@ use crate::common::utils::Time;
 use crate::common::utils::internals::ExponentialBackoff;
 use crate::common::utils::internals::LogContext;
 use crate::common::utils::internals::ProducerIdAndEpoch;
-use crate::common::utils::internals::cpu_pool;
 #[cfg(test)]
 use crate::producer::Callback;
 use crate::producer::callback::RecordCallback;
@@ -1083,15 +1082,13 @@ impl RecordAccumulator {
                 // re-raises that one without firing.) Either way the callback has not
                 // been handed to a batch.
                 //
-                // A batch of a codec the CPU pool compresses (`cpu_pool::compresses`: gzip, zstd)
-                // stages its records uncompressed until it is closed for
+                // A compressed batch stages its records uncompressed until it is closed for
                 // appends, charged against the pool in steps of one poolable buffer
                 // (`StagingCharge`). Its first step is reserved here, waiting with the buffer:
                 // otherwise a send woken under backpressure by one freed buffer would find no room
                 // for its first record's step and close the new batch after that record. The
-                // uncompressed path, and the codecs compressed as their records are appended,
-                // allocate exactly as Java does.
-                if !self.stages_records() {
+                // uncompressed path allocates exactly as Java does.
+                if self.compression.compression_type() == CompressionType::None {
                     guard.buffer = Some(
                         self.free
                             .allocate(size as usize, max_time_to_block)
@@ -1455,7 +1452,7 @@ impl RecordAccumulator {
     /// TimestampType.CREATE_TIME, 0L)` supplier in `append` (Java 4.4 removed the
     /// `recordsBuilder(ByteBuffer)` helper that held it before, so this carries no Java marker).
     ///
-    /// A staging builder's records ([`Self::stages_records`]) are charged against the pool, in steps of one
+    /// A compressed builder's staged records are charged against the pool, in steps of one
     /// poolable buffer (`BufferPool`'s `StagingBudget`), starting from `staging`, the step
     /// reserved with the buffer, when there is one.
     fn new_records_builder(&self, buffer: BytesMut, staging: Option<StagingCharge>) -> MemoryRecordsBuilder {
@@ -1466,21 +1463,12 @@ impl RecordAccumulator {
             TimestampType::CreateTime,
             0,
         );
-        if self.stages_records() {
+        if self.compression.compression_type() != CompressionType::None {
             let charge =
                 staging.unwrap_or_else(|| StagingCharge::new(self.staging_budget(), self.free.poolable_size()));
             builder.set_staging_charge(charge);
         }
         builder
-    }
-
-    /// Whether this accumulator's batches stage their records uncompressed and compress them on
-    /// the CPU pool once closed for appends: a codec `cpu_pool::compresses` (gzip, zstd). Batches
-    /// of the other codecs compress their records as they are appended, as Java's do, and charge
-    /// nothing beside their buffer. Rust-only, with the staging it decides (DoD #7).
-    fn stages_records(&self) -> bool {
-        self.compression.compression_type() != CompressionType::None
-            && cpu_pool::compresses(self.compression.compression_type())
     }
 
     /// The pool as the budget compressed batches charge their staged records to.
@@ -2325,10 +2313,9 @@ impl RecordAccumulator {
     /// the node without waiting out the poll timeout.
     ///
     /// Rust-only: Java compresses each record as it is appended and finishes a batch in `drain`
-    /// itself. Here a batch of a codec the CPU pool compresses (gzip, zstd: `cpu_pool::compresses`)
-    /// is compressed as one block on the CPU pool (`PendingCompression`); for the other codecs this
-    /// returns nothing, their batches being compressed as their records are appended. `drain`
-    /// must know the compressed size of each batch it takes to keep Java's `max.request.size` rule, so the compression has to finish before `drain` runs,
+    /// itself. Here a compressed batch is compressed as one block on the CPU pool
+    /// (`PendingCompression`), and `drain` must know the compressed size of each batch it takes to
+    /// keep Java's `max.request.size` rule, so the compression has to finish before `drain` runs,
     /// or `drain` compresses the batch itself. A node for which this returns nothing gets from
     /// `drain` exactly the batches this pass looked at, all of them compressed.
     ///
@@ -2366,7 +2353,7 @@ impl RecordAccumulator {
         wake: &Arc<Notify>,
     ) -> HashMap<i32, Vec<Arc<PendingCompression>>> {
         let mut pending: HashMap<i32, Vec<Arc<PendingCompression>>> = HashMap::new();
-        if !self.stages_records() {
+        if self.compression.compression_type() == CompressionType::None {
             return pending;
         }
         // Per node, the head batches the drain will take whose compression has not started, with
@@ -7592,97 +7579,6 @@ mod tests {
     /// A value that gzip compresses well, different for each `i`.
     fn compressible_value(i: usize) -> Vec<u8> {
         format!("value-{i:04}-{}", "abcdefgh".repeat(12)).into_bytes()
-    }
-
-    /// Only the codecs the CPU pool compresses (`cpu_pool::compresses`: gzip, zstd) stage their
-    /// records and reserve a staging step beside the batch's buffer; snappy and lz4 compress each
-    /// record as it is appended, as Java does: their batches take no staging charge, the pool
-    /// lends only their buffers, closing them for appends leaves no compression pending,
-    /// `prepare_drain` has nothing to wait for, and the drained batch decodes to the records.
-    ///
-    /// Not a translation of a Java test: the staging is Rust-only.
-    #[tokio::test]
-    async fn test_only_the_pooled_codecs_stage_their_records() {
-        const POLICY_TOPIC: &str = "codec-policy-test";
-        let n1 = node1();
-        let metadata = make_metadata_snapshot(std::slice::from_ref(&n1), POLICY_TOPIC, &[(0, Some(0))]);
-        let cluster = metadata.cluster().clone();
-        let nodes = HashSet::from([n1.clone()]);
-        let tp = TopicPartition::new(POLICY_TOPIC.to_string(), 0);
-        let batch_size = 1024;
-        let total = 64 * 1024;
-        let codecs = [
-            Compression::gzip().build(),
-            Compression::snappy().build(),
-            Compression::lz4().build(),
-            Compression::zstd().build(),
-        ];
-        for compression in codecs.into_iter().filter(|c| Compression::is_enabled(c.compression_type())) {
-            let codec = compression.compression_type();
-            let pooled = matches!(codec, CompressionType::Gzip | CompressionType::Zstd);
-            assert_eq!(pooled, cpu_pool::compresses(codec), "{codec}");
-            CompressionRatioEstimator::reset_estimation(POLICY_TOPIC);
-            let accum = create_test_accumulator(batch_size, total, compression.clone(), 0);
-            // A job per batch, so that the preparation starts the small batch's compression.
-            accum.set_compression_group_min_bytes_for_test(0);
-            for i in 0..3 {
-                accum
-                    .append(
-                        POLICY_TOPIC,
-                        0,
-                        0,
-                        Some(&key()),
-                        Some(&compressible_value(i)),
-                        &[],
-                        None,
-                        0,
-                        0,
-                        &cluster,
-                    )
-                    .await
-                    .unwrap();
-            }
-            let (staged, reserved) = accum.with_deque_for_test(&tp, |deque| {
-                assert_eq!(1, deque.len(), "{codec}");
-                let batch = deque.front().unwrap();
-                (batch.staged_for_test().is_some(), batch.staging_reserved_for_test())
-            });
-            assert_eq!(pooled, staged, "{codec}: staged");
-            let step = batch_size as usize;
-            assert_eq!(if pooled { Some(step) } else { None }, reserved, "{codec}: the staging charge");
-            let pool = accum.buffer_pool_for_test();
-            let charged = if pooled { 2 * step } else { step } as i64;
-            assert_eq!(
-                total - charged,
-                pool.available_memory(),
-                "{codec}: the buffer, and the step if staged"
-            );
-
-            let pending = prepare_compressions(&accum, &metadata, &nodes, i32::MAX, 0);
-            let closed_pending =
-                accum.with_deque_for_test(&tp, |deque| deque.front().unwrap().pending_compression().is_some());
-            assert_eq!(pooled, closed_pending, "{codec}: closed for appends, compressing");
-            if pooled {
-                for compression in pending {
-                    compression.wait().await;
-                }
-            } else {
-                assert!(pending.is_empty(), "{codec}: nothing to wait for");
-            }
-            let inline_takes = PendingCompression::inline_takes_on_this_thread();
-            let mut drained = accum.drain(&metadata, &nodes, i32::MAX, 0).unwrap();
-            assert_eq!(inline_takes, PendingCompression::inline_takes_on_this_thread(), "{codec}");
-            let mut batches = drained.remove(&n1.id()).unwrap();
-            assert_eq!(1, batches.len(), "{codec}");
-            let records = batches.remove(0).records();
-            let batch = records.batches().next().unwrap();
-            assert_eq!(codec, batch.compression_type());
-            let values: Vec<Vec<u8>> = records
-                .records()
-                .map(|record| crate::common::record::internal::Record::value(&record).unwrap().to_vec())
-                .collect();
-            assert_eq!((0..3).map(compressible_value).collect::<Vec<_>>(), values, "{codec}");
-        }
     }
 
     /// `prepare_drain` followed by `drain` of the nodes it reports drainable returns exactly what
