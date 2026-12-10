@@ -295,6 +295,9 @@ pub struct Selector {
     time: Arc<dyn Time>,
     /// Whether progress was made reading in the last poll.
     made_read_progress_last_poll: bool,
+    /// While `true`, a wakeup alone does not end `poll()`; see
+    /// [`Selectable::set_hold_wakeups`].
+    hold_wakeups: bool,
     /// Reusable scratch buffer for the per-iteration snapshot of channel ids in
     /// [`Self::poll`]. Hoisted to a field (taken via `mem::take`, refilled, and
     /// restored each iteration) so the poll loop does not heap-allocate a fresh
@@ -403,6 +406,7 @@ impl Selector {
             time,
             notify: Arc::new(Notify::new()),
             made_read_progress_last_poll: true,
+            hold_wakeups: false,
             poll_id_scratch: Vec::new(),
             ready_scratch: FxHashSet::default(),
             ready_queue: Arc::new(ReadyQueue::new()),
@@ -1370,6 +1374,10 @@ impl Selectable for Selector {
         self.notify.clone()
     }
 
+    fn set_hold_wakeups(&mut self, hold: bool) {
+        self.hold_wakeups = hold;
+    }
+
     fn wakeup_notify(&self) -> Arc<Notify> {
         self.notify.clone()
     }
@@ -1739,8 +1747,9 @@ impl Selectable for Selector {
                             // run_once round-trips). Give it one more drain pass,
                             // but remember the wakeup — the `select!` consumed the
                             // permit, so the loop's `deferred_wakeup` check will
-                            // honor it if that pass makes no progress.
-                            deferred_wakeup = true;
+                            // honor it if that pass makes no progress. While
+                            // wakeups are held there is nothing to honor.
+                            deferred_wakeup = !self.hold_wakeups;
                             // The wakeup cancelled `readiness_wait`, so `ready_ids`
                             // does not reflect a fresh readiness snapshot. Sweep
                             // all channels on the drain pass so the mid-receive
@@ -1752,10 +1761,14 @@ impl Selectable for Selector {
                             // `wakeup()` call: Java's `finishConnect()` registers the channel in
                             // this same `poll()`, so process it now. Honor the wakeup on the
                             // next pass, as above, in case it was a real one.
-                            deferred_wakeup = true;
-                        } else {
+                            deferred_wakeup = !self.hold_wakeups;
+                        } else if !self.hold_wakeups {
                             break;
                         }
+                        // Holding wakeups (a request is in flight): keep waiting
+                        // for a receive, a connection, a disconnect or the
+                        // deadline, like the inner `selector.poll()` loop of the
+                        // experimental `NetworkClient.poll`.
                     }
                 },
                 _ => {

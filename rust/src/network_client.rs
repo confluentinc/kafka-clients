@@ -191,6 +191,9 @@ pub struct NetworkClient<S: Selectable, H: HostResolver> {
     /// `false` unless a client wires the config in via
     /// [`set_metadata_cluster_check_enable`](Self::set_metadata_cluster_check_enable).
     metadata_cluster_check_enable: bool,
+    /// Whether a wakeup is held while requests are in flight; see
+    /// [`Selectable::set_hold_wakeups`]. Off unless the owner turns it on.
+    hold_wakeups_while_in_flight: bool,
     /// True if we should send an ApiVersionRequest when first connecting to a broker.
     discover_broker_versions: bool,
     /// API versions for each node.
@@ -417,6 +420,7 @@ impl<S: Selectable, H: HostResolver> NetworkClient<S, H> {
             rebootstrap_trigger_ms,
             metadata_recovery_strategy,
             metadata_cluster_check_enable: false,
+            hold_wakeups_while_in_flight: false,
             discover_broker_versions,
             api_versions,
             nodes_needing_api_versions_fetch: rustc_hash::FxHashMap::default(),
@@ -568,6 +572,7 @@ impl<S: Selectable, H: HostResolver> NetworkClient<S, H> {
             rebootstrap_trigger_ms,
             metadata_recovery_strategy,
             metadata_cluster_check_enable: false,
+            hold_wakeups_while_in_flight: false,
             discover_broker_versions,
             api_versions,
             nodes_needing_api_versions_fetch: rustc_hash::FxHashMap::default(),
@@ -614,6 +619,13 @@ impl<S: Selectable, H: HostResolver> NetworkClient<S, H> {
         if !self.bootstrap_configuration.is_disabled() {
             self.start_bootstrap_resolution();
         }
+    }
+
+    /// Holds wakeups while requests are in flight (see
+    /// [`Selectable::set_hold_wakeups`]). The consumer turns it on; the producer
+    /// and the admin client leave it off.
+    pub(crate) fn set_hold_wakeups_while_in_flight(&mut self, hold: bool) {
+        self.hold_wakeups_while_in_flight = hold;
     }
 
     /// Wires in `metadata.cluster.check.enable` (KIP-1242), which defaults to
@@ -2182,6 +2194,10 @@ impl<S: Selectable, H: HostResolver> KafkaClient for NetworkClient<S, H> {
         let metadata_timeout = self.maybe_update(now).await;
         let effective_timeout = timeout.min(metadata_timeout).min(self.default_request_timeout_ms as i64);
 
+        // Experiment: while a request is in flight, a wakeup alone does not end
+        // the poll (only when the owner turned it on).
+        self.selector
+            .set_hold_wakeups(self.hold_wakeups_while_in_flight && !self.in_flight_requests.is_empty());
         let _poll_result = self.selector.poll(effective_timeout).await;
 
         // Compute a fresh timestamp after the (potentially blocking) poll,
