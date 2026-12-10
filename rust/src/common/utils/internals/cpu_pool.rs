@@ -21,10 +21,12 @@
 //! core. Batches are instead compressed on this pool, sized to
 //! [`std::thread::available_parallelism`], while the Sender keeps its single-task design.
 //!
-//! Only the codecs that are expensive per byte use the pool ([`compresses`], [`decompresses`]):
-//! a job's hand-off costs more than snappy or lz4 spend on a batch, so those batches are compressed
-//! as Java compresses them, record by record as they are appended, and decoded by the consumer as
-//! its application reads them.
+//! The producer stages the records of every compressed batch uncompressed and compresses them as
+//! one block once the batch is closed for appends. The batches of one node go to the pool only
+//! when they total at least [`MIN_COMPRESSION_JOB_BYTES`] staged; a smaller amount is compressed
+//! in place by the Sender's drain, since a job's hand-off costs more than compressing it. The
+//! consumer decodes ahead on the pool only the codecs that are expensive per byte
+//! ([`decompresses`]); it decodes the others as its application reads them.
 //!
 //! The pool is built on first use and never torn down: idle workers sleep. It is not
 //! configurable and has no public API.
@@ -41,14 +43,15 @@ use log::{error, warn};
 
 use crate::common::record::internal::CompressionType;
 
-/// Whether the producer compresses the batches of `codec` on the pool, once a batch is closed for
-/// appends, rather than record by record as they are appended, inside `send()`: only for gzip and
-/// zstd. Snappy and lz4 spend less on a batch than the job's hand-off and the uncompressed copy of
-/// the records it compresses, so for them the pool raises the CPU per record for a gain in rate
-/// that is small or absent.
-pub(crate) fn compresses(codec: CompressionType) -> bool {
-    matches!(codec, CompressionType::Gzip | CompressionType::Zstd)
-}
+/// The staged (uncompressed) record bytes one producer compression job takes at least, whatever
+/// the codec: the producer starts the compressions of one node's batches on the pool only when they
+/// total at least this many bytes, in jobs of at least this many bytes each, and leaves a smaller
+/// amount to the Sender's drain, which compresses it in place.
+///
+/// A pool job has a fixed cost (queueing, waking a worker, the Sender waiting for it) that
+/// compressing a small batch does not repay: with one job per batch, the throughput per core only
+/// matched compressing on the caller from a `batch.size` near 60 KiB.
+pub(crate) const MIN_COMPRESSION_JOB_BYTES: usize = 64 * 1024;
 
 /// Whether the consumer decodes the batches of `codec` ahead of its application on the pool,
 /// rather than as the application reads them: only for gzip. The other codecs decompress fast
@@ -132,13 +135,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_only_the_expensive_codecs_use_the_pool() {
-        let compressed: Vec<CompressionType> = CompressionType::values()
-            .iter()
-            .copied()
-            .filter(|codec| compresses(*codec))
-            .collect();
-        assert_eq!(vec![CompressionType::Gzip, CompressionType::Zstd], compressed);
+    fn test_only_gzip_is_decoded_ahead() {
         let decompressed: Vec<CompressionType> = CompressionType::values()
             .iter()
             .copied()

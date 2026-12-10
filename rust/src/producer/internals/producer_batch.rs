@@ -920,8 +920,9 @@ impl ProducerBatch {
     /// # Translation notes
     ///
     /// A compressed batch's staged records are not compressed here: the accumulator starts the
-    /// compressions of several closed batches in one CPU pool job, or `close()` compresses them
-    /// on its caller (`RecordAccumulator::prepare_drain`).
+    /// compressions of a node's closed batches on the CPU pool when they total at least 64 KiB
+    /// staged, and otherwise `close()` compresses them in place on its caller, the Sender's drain
+    /// (`RecordAccumulator::prepare_drain`).
     #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerBatch#closeForRecordAppends")]
     pub fn close_for_record_appends(&mut self) {
         #[cfg(test)]
@@ -933,8 +934,8 @@ impl ProducerBatch {
 
     /// The compression of the batch's records, from when the batch is closed for appends until
     /// it is closed; started on the CPU pool or not yet. `None` for a batch that stages no
-    /// records: uncompressed, or of a codec compressed as its records are appended. Rust-only: see
-    /// `RecordAccumulator::prepare_drain`.
+    /// records: uncompressed, or over a chunked stream, compressed as its records are appended.
+    /// Rust-only: see `RecordAccumulator::prepare_drain`.
     pub(crate) fn pending_compression(&self) -> Option<&Arc<PendingCompression>> {
         self.records_builder.pending_compression()
     }

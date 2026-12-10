@@ -1222,8 +1222,8 @@ impl BufferPool {
     /// pooled buffers as it does; never waits.
     ///
     /// Rust-only, with no Java counterpart (DoD #7): a compressed batch's staged records are
-    /// charged against `buffer.memory` while they wait to be compressed on the CPU pool
-    /// (`StagingCharge`), which Java's codec stream never needs. It never waits because the caller
+    /// charged against `buffer.memory` while they wait to be compressed, on the CPU pool or by the
+    /// Sender's drain (`StagingCharge`), which Java's codec stream never needs. It never waits because the caller
     /// holds a deque lock; without room the batch is closed early instead.
     ///
     /// # Returns
