@@ -22,8 +22,8 @@
 //! [`std::thread::available_parallelism`], while the Sender keeps its single-task design.
 //!
 //! The producer stages the records of every compressed batch uncompressed and compresses them as
-//! one block once the batch is closed for appends. The batches of a node's next produce request go
-//! to the pool only when they total at least [`MIN_COMPRESSION_JOB_BYTES`] staged; a smaller amount is compressed
+//! one block once the batch is closed for appends. The batches of one node go to the pool only
+//! when they total at least [`MIN_COMPRESSION_JOB_BYTES`] staged; a smaller amount is compressed
 //! in place by the Sender's drain, since a job's hand-off costs more than compressing it. The
 //! consumer decodes ahead on the pool only the codecs that are expensive per byte
 //! ([`decompresses`]); it decodes the others as its application reads them.
@@ -44,8 +44,8 @@ use log::{error, warn};
 use crate::common::record::internal::CompressionType;
 
 /// The staged (uncompressed) record bytes one producer compression job takes at least, whatever
-/// the codec: the producer starts the compressions of the batches of a node's next request on the
-/// pool only when they total at least this many bytes, in jobs of at least this many bytes each, and leaves a smaller
+/// the codec: the producer starts the compressions of one node's batches on the pool only when they
+/// total at least this many bytes, in jobs of at least this many bytes each, and leaves a smaller
 /// amount to the Sender's drain, which compresses it in place.
 ///
 /// A pool job has a fixed cost (queueing, waking a worker, the Sender waiting for it) that

@@ -24,7 +24,7 @@
 //! when it writes the batch header in `close()`, or when the batch is aborted or deallocated.
 //!
 //! The producer creates the compression without starting it ([`PendingCompression::new_staged`])
-//! and starts on the pool only the batches of a node's next request that total at least
+//! and starts on the pool only the batches of a node that total at least
 //! `cpu_pool::MIN_COMPRESSION_JOB_BYTES` staged, several at once in one job
 //! ([`PendingCompression::start_group`]), one after the other, since a pool job costs more than
 //! compressing a smaller amount; one it never starts is compressed in place by `close()` on the
