@@ -5812,7 +5812,7 @@ mod tests {
         let batch = batch_of_values(300, VALUE_SIZE);
         // (codec, records before the cut, the codec's failure).
         let cases = [
-            (Compression::gzip().build(), 142, "unexpected end of file"),
+            (Compression::gzip().build(), 141, "unexpected end of file"),
             (Compression::snappy().build(), 129, "failed to fill whole buffer"),
             (Compression::lz4().build(), 129, "failed to fill whole buffer"),
             (Compression::zstd().build(), 129, "incomplete frame"),

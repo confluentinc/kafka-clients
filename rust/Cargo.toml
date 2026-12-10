@@ -124,7 +124,7 @@ env_logger = { version = "0.11", optional = true }
 # package-check` and the crates.io release blocks in `.semaphore/semaphore.yml`
 # both make that edit.
 ffi-macros = { path = "ffi-macros", optional = true }
-flate2 = { version = "1", optional = true }
+flate2 = { version = "1", optional = true, features = ["zlib-rs"] }
 snap = { version = "1", optional = true }
 lz4_flex = { version = "0.11", optional = true }
 zstd = { version = "0.14.3", optional = true }
