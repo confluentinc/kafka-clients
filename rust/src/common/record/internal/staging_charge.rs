@@ -16,10 +16,9 @@
 //!
 //! Rust-only, with no Java counterpart (DoD #7). Java's codec stream compresses each record into
 //! the batch's pooled buffer as it is appended, so the records never sit uncompressed outside
-//! `buffer.memory`. For every codec (`cpu_pool::stages`), the Rust builder stages them
-//! uncompressed until the batch is closed for appends and they are compressed as one block
-//! (`PendingCompression`), on the CPU pool for gzip and zstd and by the Sender's drain for snappy
-//! and lz4; a
+//! `buffer.memory`. For the codecs the CPU pool compresses (`cpu_pool::compresses`: gzip, zstd),
+//! the Rust builder stages them uncompressed until the batch is closed for
+//! appends and compressed as one block on the CPU pool (`PendingCompression`); a
 //! [`StagingCharge`] reserves those staged bytes from a [`StagingBudget`] (the producer's
 //! `BufferPool`) in steps, and gives them back when it is dropped, which happens when the staged
 //! bytes go away: once compressed, on the pool thread or on the caller, or discarded.

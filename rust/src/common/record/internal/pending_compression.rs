@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The compression of one record batch, on the CPU pool or on the caller of `close()`.
+//! The compression of one record batch, running on the CPU pool.
 //!
 //! Rust-only, with no Java counterpart (DoD #7). Java's `MemoryRecordsBuilder` writes each record
 //! through the codec's output stream as it is appended and finishes that stream in
@@ -24,10 +24,9 @@
 //! when it writes the batch header in `close()`, or when the batch is aborted or deallocated.
 //!
 //! The producer creates the compression without starting it ([`PendingCompression::new_staged`])
-//! and, for gzip and zstd (`cpu_pool::compresses`), starts several at once in one pool job
-//! ([`PendingCompression::start_group`]), one after the other, since one job per small batch costs
-//! more than compressing it. One it never starts, which includes every snappy and lz4 batch, is
-//! compressed by `close()` on the caller: the Sender task, as it drains the batch.
+//! and starts several at once in one pool job ([`PendingCompression::start_group`]), one after the
+//! other, since one job per small batch costs more than compressing it; one it never starts is
+//! compressed by `close()` on the caller.
 //!
 //! The Sender never waits for a compression: it leaves a node whose batches are still compressing
 //! out of its drain, registering them with one [`CompressionWakeLatch`] for the node through
