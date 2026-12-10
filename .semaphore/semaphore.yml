@@ -321,7 +321,8 @@ blocks:
     #
     # Node.js comes from `sem-version node 22`, as confluent-kafka-javascript's
     # CI installs it; Node 24 and 26 run the static, unit and typing tests and
-    # the broker-backed ones too. npm packages come from the public npm registry, as pip's
+    # the broker-backed ones too. Bun and Deno, each installed from npm at a
+    # pinned version, run the unit and broker-backed tests. npm packages come from the public npm registry, as pip's
     # come from public PyPI: NPM_CONFIG_REGISTRY overrides any registry the
     # agent's npm config names, and package-lock.json resolves every package
     # there.
@@ -537,6 +538,39 @@ blocks:
             - (cd javascript && npm ci --no-audit --no-fund)
             - make build-javascript
             - make -C javascript test-static test-unit test-typing test-integration
+        # The client on Bun and on Deno, the other runtimes that load Node-API
+        # addons: the unit tests, and the broker-backed tests against the
+        # scratch broker test-integration starts, with Jest and every test file
+        # on the runtime (the root test-javascript-bun and test-javascript-deno;
+        # javascript/Makefile's test-bun and test-deno say how each runs).
+        # Node.js 22 still builds the addon and the library. Each runtime comes
+        # from npm at a pinned version, so that a new release changes nothing
+        # until the version here is bumped. Fixed names, as the Node.js jobs
+        # above, for REQUIRED_CI_JOBS.
+        - name: "verify-javascript (Linux amd64) — bun"
+          execution_time_limit:
+            minutes: 30
+          env_vars:
+            - name: NPM_CONFIG_REGISTRY
+              value: https://registry.npmjs.org/
+          commands:
+            - sem-version node 22
+            - npm install --global --no-audit --no-fund bun@1.4.5
+            - node --version && bun --version
+            - (cd javascript && npm ci --no-audit --no-fund)
+            - make test-javascript-bun
+        - name: "verify-javascript (Linux amd64) — deno"
+          execution_time_limit:
+            minutes: 30
+          env_vars:
+            - name: NPM_CONFIG_REGISTRY
+              value: https://registry.npmjs.org/
+          commands:
+            - sem-version node 22
+            - npm install --global --no-audit --no-fund deno@2.9.6
+            - node --version && deno --version
+            - (cd javascript && npm ci --no-audit --no-fund)
+            - make test-javascript-deno
         - name: "verify-dotnet (Linux amd64) — admin examples"
           execution_time_limit:
             minutes: 30

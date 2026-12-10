@@ -2098,7 +2098,11 @@ binding:
   (the static, unit and typing tests, and the broker-backed tests against the
   scratch broker `test-integration` starts), as the JS conventions ask (CI
   on Node 22, 24 and 26, Q73). The gRPC arms and the SSL and SASL_SSL tests
-  run on Node 22.
+  run on Node 22. CI also runs the unit and broker-backed tests on Bun and on
+  Deno (`make test-javascript-bun`, `make test-javascript-deno`), each
+  installed from npm at the version its job pins: Node 22 builds the addon
+  and the library, and Jest and every test file run on the runtime
+  (`TEST_RUNTIME`, javascript/Makefile's `test-bun` and `test-deno`).
 
 ### Generated files
 
