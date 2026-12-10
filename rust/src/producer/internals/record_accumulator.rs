@@ -22,7 +22,7 @@
 //! when that memory is exhausted, unless this behavior is explicitly disabled.
 
 use crate::producer::RecordMetadata;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -575,10 +575,10 @@ pub struct RecordAccumulator {
     #[cfg(test)]
     mock_random: Option<Arc<AtomicI32>>,
     /// The compressions of batches closed for appends by `try_append` or `append_new_batch`, not
-    /// started yet, each with its batch's partition, so that the next [`Self::prepare_drain`]
-    /// counts it for the partition's leader. Rust-only: see [`Self::COMPRESSION_GROUP_MIN_BYTES`]. A
-    /// leaf lock, taken under a deque lock by the appends and alone by `prepare_drain`.
-    closed_at_append: Mutex<RecordedCompressions>,
+    /// started yet, for the next [`Self::prepare_drain`] to start in groups. Rust-only: see
+    /// [`Self::COMPRESSION_GROUP_MIN_BYTES`]. A leaf lock, taken under a deque lock by the appends and
+    /// alone by `prepare_drain`.
+    closed_at_append: Mutex<Vec<Arc<PendingCompression>>>,
     /// Test seam: [`Self::COMPRESSION_GROUP_MIN_BYTES`] unless a test sets it.
     #[cfg(test)]
     compression_group_min_bytes: std::sync::atomic::AtomicUsize,
@@ -591,9 +591,6 @@ type StagedCompressions = Vec<(Arc<PendingCompression>, usize)>;
 /// What `RecordAccumulator::prepare_drain` gathers for one node: its id, the latch its pending
 /// head compressions are registered with, once one is, and its head compressions not started.
 type NodeHeads = (i32, Option<Arc<CompressionWakeLatch>>, StagedCompressions);
-
-/// The compressions of the batches closed at append, each with its batch's partition.
-type RecordedCompressions = Vec<(TopicPartition, Arc<PendingCompression>)>;
 
 /// What `shouldStopDrainBatchesForPartition` reads from a partition's `TxnPartitionEntry`:
 /// Java's `hasInflightBatches`, `hasStaleProducerIdAndEpoch` and `firstInFlightSequence`.
@@ -608,14 +605,16 @@ struct DrainPartitionState {
 }
 
 impl RecordAccumulator {
-    /// The staged (uncompressed) record bytes one CPU pool job takes at least, whatever the codec
-    /// (`cpu_pool::MIN_COMPRESSION_JOB_BYTES`): [`Self::prepare_drain`] starts the compressions of
-    /// one node's closed batches on the pool only when they total at least this many bytes, in jobs
-    /// of at least this many bytes each, and otherwise starts none for that node, leaving its head
-    /// batches to `drain`, which compresses them in place on the Sender task.
+    /// The staged (uncompressed) record bytes [`Self::prepare_drain`] puts in one CPU
+    /// pool job: it starts the compressions of the closed batches it finds in groups of at least this
+    /// many bytes, and starts none when they total less, leaving them to `drain`, which compresses
+    /// them on the Sender task.
     ///
-    /// Rust-only, with no Java counterpart (DoD #7).
-    pub(crate) const COMPRESSION_GROUP_MIN_BYTES: usize = cpu_pool::MIN_COMPRESSION_JOB_BYTES;
+    /// Rust-only, with no Java counterpart (DoD #7). A pool job has a fixed cost (queueing, waking a
+    /// worker, the Sender waiting for it) that compressing a small batch does not repay: with one job
+    /// per batch, the throughput per core only matched compressing on the caller from a `batch.size`
+    /// near 60 KiB.
+    pub(crate) const COMPRESSION_GROUP_MIN_BYTES: usize = 64 * 1024;
 
     /// Create a new record accumulator.
     ///
@@ -1084,12 +1083,14 @@ impl RecordAccumulator {
                 // re-raises that one without firing.) Either way the callback has not
                 // been handed to a batch.
                 //
-                // A compressed batch stages its records uncompressed until it is closed for
+                // A batch of a codec the CPU pool compresses (`cpu_pool::compresses`: gzip, zstd)
+                // stages its records uncompressed until it is closed for
                 // appends, charged against the pool in steps of one poolable buffer
                 // (`StagingCharge`). Its first step is reserved here, waiting with the buffer:
                 // otherwise a send woken under backpressure by one freed buffer would find no room
                 // for its first record's step and close the new batch after that record. The
-                // uncompressed path allocates exactly as Java does.
+                // uncompressed path, and the codecs compressed as their records are appended,
+                // allocate exactly as Java does.
                 if !self.stages_records() {
                     guard.buffer = Some(
                         self.free
@@ -1101,14 +1102,11 @@ impl RecordAccumulator {
                     let step = self.free.poolable_size();
                     // The staged records of the batches closed at append are charged against the
                     // pool until they are compressed: when the pool is short, start compressing
-                    // now, rather than at the Sender's next pass, those of each node that has at
-                    // least `COMPRESSION_GROUP_MIN_BYTES` staged, so that their staging comes back
-                    // to this send sooner, as the records of a batch Java closes are compressed
-                    // already. A node with less keeps them for the Sender: being closed for
-                    // appends, they are ready, and its drain compresses them in place and gives
-                    // their staging back, waking this send.
+                    // them now rather than at the Sender's next pass, so that their staging comes
+                    // back to this send, as the records of a batch Java closes are compressed
+                    // already.
                     if self.free.available_memory() < (size as usize + step) as i64 {
-                        self.start_closed_at_append_compressions(cluster);
+                        self.start_closed_at_append_compressions();
                     }
                     let (buffer, reserved) = self
                         .free
@@ -1476,12 +1474,13 @@ impl RecordAccumulator {
         builder
     }
 
-    /// Whether this accumulator's batches stage their records uncompressed and compress them as
-    /// one block once closed for appends: every codec but none. They are compressed on the CPU
-    /// pool or in place by the drain ([`Self::prepare_drain`]). Rust-only, with the staging it
-    /// decides (DoD #7).
+    /// Whether this accumulator's batches stage their records uncompressed and compress them on
+    /// the CPU pool once closed for appends: a codec `cpu_pool::compresses` (gzip, zstd). Batches
+    /// of the other codecs compress their records as they are appended, as Java's do, and charge
+    /// nothing beside their buffer. Rust-only, with the staging it decides (DoD #7).
     fn stages_records(&self) -> bool {
         self.compression.compression_type() != CompressionType::None
+            && cpu_pool::compresses(self.compression.compression_type())
     }
 
     /// The pool as the budget compressed batches charge their staged records to.
@@ -1617,20 +1616,22 @@ impl RecordAccumulator {
             return;
         }
         if let Some(compression) = batch.pending_compression() {
-            // A refcount increment on the batch's `Arc<str>` topic.
             self.closed_at_append
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((batch.topic_partition.clone(), Arc::clone(compression)));
+                .push(Arc::clone(compression));
         }
     }
 
-    /// For a send short of memory: starts on the CPU pool the compressions of the batches closed
-    /// at append that have not started, for each node whose batches total at least
-    /// [`Self::COMPRESSION_GROUP_MIN_BYTES`] staged, in jobs of at least that many bytes, and keeps
-    /// the others recorded, as [`Self::prepare_drain`] does. Called with no lock held.
-    fn start_closed_at_append_compressions(&self, cluster: &Cluster) {
-        self.start_compression_groups(cluster, &mut [], None, &mut HashMap::new());
+    /// Starts, in one CPU pool job, the compressions of the batches closed at append that have
+    /// not started, whatever their size, for a send short of memory. Called with no lock held.
+    fn start_closed_at_append_compressions(&self) {
+        let mut closed_at_append =
+            std::mem::take(&mut *self.closed_at_append.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        closed_at_append.retain(|compression| compression.staged_size().is_some());
+        if !closed_at_append.is_empty() {
+            PendingCompression::start_group(closed_at_append);
+        }
     }
 
     /// The staged bytes one compression job takes at least: [`Self::COMPRESSION_GROUP_MIN_BYTES`].
@@ -1645,17 +1646,6 @@ impl RecordAccumulator {
     #[cfg(test)]
     pub(crate) fn set_compression_group_min_bytes_for_test(&self, bytes: usize) {
         self.compression_group_min_bytes.store(bytes, Ordering::Relaxed);
-    }
-
-    /// The compressions of the batches closed at append still recorded, by address, for a test.
-    #[cfg(test)]
-    pub(crate) fn recorded_compressions_for_test(&self) -> Vec<usize> {
-        self.closed_at_append
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, compression)| Arc::as_ptr(compression) as usize)
-            .collect()
     }
 
     /// The error `tryAppend` throws once the accumulator is closed, shared with the incremental
@@ -2335,8 +2325,9 @@ impl RecordAccumulator {
     /// the node without waiting out the poll timeout.
     ///
     /// Rust-only: Java compresses each record as it is appended and finishes a batch in `drain`
-    /// itself. Here a compressed batch is compressed as one block (`PendingCompression`), on the
-    /// CPU pool or in place by `drain`; without compression this returns nothing. `drain`
+    /// itself. Here a batch of a codec the CPU pool compresses (gzip, zstd: `cpu_pool::compresses`)
+    /// is compressed as one block on the CPU pool (`PendingCompression`); for the other codecs this
+    /// returns nothing, their batches being compressed as their records are appended. `drain`
     /// must know the compressed size of each batch it takes to keep Java's `max.request.size` rule, so the compression has to finish before `drain` runs,
     /// or `drain` compresses the batch itself. A node for which this returns nothing gets from
     /// `drain` exactly the batches this pass looked at, all of them compressed.
@@ -2352,17 +2343,16 @@ impl RecordAccumulator {
     /// no longer fits once the batches before it turn out larger than estimated stays at the head
     /// of its deque, for a later drain.
     ///
-    /// Pool or in place is then decided per node. A node's candidates are its compressions not
-    /// started yet: those of its head batches above, and those of the batches closed for appends
-    /// by the appends since the last call whose partition's leader is the node, wherever they are
-    /// in their deques, also for a node not ready in this pass. When they total at least
-    /// [`Self::COMPRESSION_GROUP_MIN_BYTES`] staged for one node, they are started on the CPU pool,
-    /// heads first, in jobs of at least that many bytes each, a remainder smaller than the minimum
-    /// joining the node's last job, and the heads are returned as pending for the node. Otherwise
-    /// none is started for the node: `drain` compresses the head batches it takes in place, on
-    /// the Sender task, and the node's other batches are kept for the next call, as are those of a
-    /// partition whose leader is unknown. No job holds the batches of two nodes, and none starts
-    /// with less than the minimum. Each batch keeps its own compressed stream.
+    /// The compressions not started yet, of those head batches and of the batches closed for
+    /// appends by the appends since the last call wherever they are in their deques, are then
+    /// started in CPU pool jobs of at least [`Self::COMPRESSION_GROUP_MIN_BYTES`] staged bytes each.
+    /// A job holds the head batches of one node only, so that no node waits for another node's
+    /// batches: a node's heads go in jobs of their own, the last one filled up to the minimum with
+    /// batches closed at append, after the heads; the batches closed at append left go in jobs of
+    /// their own, a remainder smaller than the minimum joining the last job. When they all total
+    /// less than the minimum, none is started: `drain` compresses the head batches it takes on its
+    /// caller, and the other batches are kept for the next call. Each batch keeps its own
+    /// compressed stream.
     ///
     /// A no-op without compression. Called with no lock held; takes each deque lock in turn and,
     /// under it, the `TransactionManager` lock, in the drain's order, then the leaf lock of the
@@ -2435,7 +2425,7 @@ impl RecordAccumulator {
                 heads.push((node.id(), latch, node_heads));
             }
         }
-        self.start_compression_groups(metadata_snapshot.cluster(), &mut heads, Some(wake), &mut pending);
+        self.start_compression_groups(&mut heads, wake, &mut pending);
         // The pass's hold on each node's latch: the last of the node's compressions to finish,
         // or this release when they all have, pokes `wake` once.
         for (_, latch, _) in heads {
@@ -2446,20 +2436,17 @@ impl RecordAccumulator {
         pending
     }
 
-    /// Starts on the CPU pool, per node, the compressions of `heads` and of the batches closed at
-    /// append whose partition's leader in `cluster` is that node, for each node whose candidates
-    /// total at least [`Self::COMPRESSION_GROUP_MIN_BYTES`] staged, heads first, in jobs of at least
-    /// that many bytes each. The heads started are added to `pending` under their node, registered
-    /// with the node's latch (created, poking `wake`, when the node has none yet); a node under the
-    /// minimum starts nothing, and its batches closed at append are kept for the next call, as are
-    /// those of a partition with no known leader. The batches closed at append are registered with
-    /// no latch: no one waits for them. `wake` is `None` only without heads. See
+    /// Starts the compressions of `heads`, per node, and of the batches closed at append in CPU
+    /// pool jobs of at least [`Self::COMPRESSION_GROUP_MIN_BYTES`] staged bytes, each holding the
+    /// heads of one node at most, adding those of `heads` to `pending` under their node,
+    /// registered with the node's latch (created, poking `wake`, when the node has none yet), or
+    /// starts none when they total less, keeping the batches closed at append for the next call.
+    /// The batches closed at append are registered with no latch: no one waits for them. See
     /// [`Self::prepare_drain`].
     fn start_compression_groups(
         &self,
-        cluster: &Cluster,
         heads: &mut [NodeHeads],
-        wake: Option<&Arc<Notify>>,
+        wake: &Arc<Notify>,
         pending: &mut HashMap<i32, Vec<Arc<PendingCompression>>>,
     ) {
         let closed_at_append =
@@ -2473,93 +2460,88 @@ impl RecordAccumulator {
             .flat_map(|(_, _, node_heads)| node_heads.iter().map(|(compression, _)| Arc::as_ptr(compression)))
             .collect();
         head_addresses.sort_unstable();
-        let mut kept: RecordedCompressions = Vec::new();
-        let mut others: BTreeMap<i32, Vec<(TopicPartition, Arc<PendingCompression>, usize)>> = BTreeMap::new();
-        for (tp, compression) in closed_at_append {
+        let mut others = Vec::with_capacity(closed_at_append.len());
+        for compression in closed_at_append {
             if head_addresses.binary_search(&Arc::as_ptr(&compression)).is_ok() {
                 continue;
             }
             // A compression started, taken or given up on since it was recorded is dropped here.
-            let Some(staged) = compression.staged_size() else {
-                continue;
-            };
-            match cluster.leader_for(&tp) {
-                Some(leader) => others.entry(leader.id()).or_default().push((tp, compression, staged)),
-                None => kept.push((tp, compression)),
+            if let Some(staged) = compression.staged_size() {
+                others.push((compression, staged));
             }
         }
         let min_bytes = self.compression_group_min_bytes();
-        let mut jobs: Vec<Vec<Arc<PendingCompression>>> = Vec::new();
-        heads.sort_unstable_by_key(|(node_id, _, _)| *node_id);
-        for (node_id, latch, node_heads) in heads.iter_mut() {
-            let node_heads = std::mem::take(node_heads);
-            let node_others = others.remove(node_id).unwrap_or_default();
-            let total: usize = node_heads.iter().map(|(_, staged)| staged).sum::<usize>()
-                + node_others.iter().map(|(_, _, staged)| staged).sum::<usize>();
-            if total == 0 || total < min_bytes {
-                // Not started: `drain` compresses the heads it takes in place.
-                kept.extend(node_others.into_iter().map(|(tp, compression, _)| (tp, compression)));
-                continue;
-            }
-            // `wake` is only `None` without heads.
-            if let Some(wake) = wake.filter(|_| !node_heads.is_empty()) {
-                let latch = latch.get_or_insert_with(|| CompressionWakeLatch::new(wake));
-                let node_pending = pending.entry(*node_id).or_default();
-                for (compression, _) in &node_heads {
-                    // Not started yet, so not finished: registers it with the node's latch.
-                    compression.is_done_or_wake(latch);
-                    node_pending.push(Arc::clone(compression));
-                }
-            }
-            let candidates = node_heads
-                .into_iter()
-                .chain(node_others.into_iter().map(|(_, compression, staged)| (compression, staged)));
-            Self::push_compression_jobs(&mut jobs, candidates, total, min_bytes);
-        }
-        // The nodes with batches closed at append but no head started in this pass.
-        for node_others in others.into_values() {
-            let total: usize = node_others.iter().map(|(_, _, staged)| staged).sum();
-            if total == 0 || total < min_bytes {
-                kept.extend(node_others.into_iter().map(|(tp, compression, _)| (tp, compression)));
-                continue;
-            }
-            let candidates = node_others.into_iter().map(|(_, compression, staged)| (compression, staged));
-            Self::push_compression_jobs(&mut jobs, candidates, total, min_bytes);
-        }
-        if !kept.is_empty() {
+        let heads_bytes: usize = heads
+            .iter()
+            .flat_map(|(_, _, node_heads)| node_heads.iter().map(|(_, staged)| staged))
+            .sum();
+        let mut others_bytes: usize = others.iter().map(|(_, staged)| staged).sum();
+        if heads_bytes + others_bytes < min_bytes {
             self.closed_at_append
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(kept);
+                .extend(others.into_iter().map(|(compression, _)| compression));
+            return;
         }
-        for job in jobs {
-            PendingCompression::start_group(job);
-        }
-    }
-
-    /// Splits the `candidates` of one node, totalling `total` staged bytes, at least `min_bytes`,
-    /// into jobs of at least `min_bytes` each, in order, a remainder smaller than `min_bytes`
-    /// joining the last job, and pushes them onto `jobs`.
-    fn push_compression_jobs(
-        jobs: &mut Vec<Vec<Arc<PendingCompression>>>,
-        candidates: impl Iterator<Item = (Arc<PendingCompression>, usize)>,
-        total: usize,
-        min_bytes: usize,
-    ) {
-        let mut remaining = total;
-        let mut job = Vec::new();
-        let mut job_bytes = 0;
-        for (compression, staged) in candidates {
-            job.push(compression);
-            job_bytes += staged;
-            remaining -= staged;
-            if job_bytes >= min_bytes && remaining >= min_bytes {
-                jobs.push(std::mem::take(&mut job));
-                job_bytes = 0;
+        let mut groups: Vec<Vec<Arc<PendingCompression>>> = Vec::new();
+        let mut others = others.into_iter();
+        for (node_id, latch, node_heads) in heads.iter_mut() {
+            let node_heads = std::mem::take(node_heads);
+            if node_heads.is_empty() {
+                continue;
+            }
+            let latch = latch.get_or_insert_with(|| CompressionWakeLatch::new(wake));
+            let node_pending = pending.entry(*node_id).or_default();
+            let mut remaining: usize = node_heads.iter().map(|(_, staged)| staged).sum();
+            let mut group = Vec::new();
+            let mut group_bytes = 0;
+            for (compression, staged) in node_heads {
+                // Not started yet, so not finished: registers it with the node's latch.
+                compression.is_done_or_wake(latch);
+                node_pending.push(Arc::clone(&compression));
+                group.push(compression);
+                group_bytes += staged;
+                remaining -= staged;
+                // A remainder smaller than a group joins this one.
+                if group_bytes >= min_bytes && remaining >= min_bytes {
+                    groups.push(std::mem::take(&mut group));
+                    group_bytes = 0;
+                }
+            }
+            // The node's last job, filled up to the minimum with batches closed at append, which
+            // it compresses after the node's heads.
+            while group_bytes < min_bytes {
+                let Some((compression, staged)) = others.next() else {
+                    break;
+                };
+                group.push(compression);
+                group_bytes += staged;
+                others_bytes -= staged;
+            }
+            if !group.is_empty() {
+                groups.push(group);
             }
         }
-        if !job.is_empty() {
-            jobs.push(job);
+        // The batches closed at append left, a remainder smaller than a group joining the last.
+        let mut group = Vec::new();
+        let mut group_bytes = 0;
+        for (compression, staged) in others {
+            group.push(compression);
+            group_bytes += staged;
+            others_bytes -= staged;
+            if group_bytes >= min_bytes && others_bytes >= min_bytes {
+                groups.push(std::mem::take(&mut group));
+                group_bytes = 0;
+            }
+        }
+        if !group.is_empty() {
+            match groups.last_mut() {
+                Some(last) if group_bytes < min_bytes => last.extend(group),
+                _ => groups.push(group),
+            }
+        }
+        for group in groups {
+            PendingCompression::start_group(group);
         }
     }
 
@@ -7612,38 +7594,15 @@ mod tests {
         format!("value-{i:04}-{}", "abcdefgh".repeat(12)).into_bytes()
     }
 
-    /// The record bytes, after the batch header, of one write of `values` (with `key()`, at
-    /// timestamp 0) through a fresh `compression` encoder.
-    fn compressed_in_one_write(compression: &Compression, values: &[Vec<u8>]) -> Vec<u8> {
-        let mut plain = MemoryRecords::builder_with_buffer_magic(
-            BytesMut::with_capacity(4096),
-            RecordBatch::CURRENT_MAGIC_VALUE,
-            Compression::none().build(),
-            TimestampType::CreateTime,
-            0,
-        );
-        for value in values {
-            plain.append(0, Some(&key()), Some(value), &[]);
-        }
-        let records = plain.build();
-        let header =
-            AbstractRecords::record_batch_header_size_in_bytes(RecordBatch::CURRENT_MAGIC_VALUE, CompressionType::None);
-        let mut writer = compression
-            .wrap_for_output(Vec::new(), RecordBatch::CURRENT_MAGIC_VALUE)
-            .unwrap();
-        std::io::Write::write_all(&mut writer, &records.buffer()[header..]).unwrap();
-        writer.finish().unwrap()
-    }
-
-    /// Every codec stages its records and reserves a staging step beside the batch's buffer. A
-    /// node with less than `COMPRESSION_GROUP_MIN_BYTES` staged gets no pool job: `prepare_drain`
-    /// starts nothing and returns nothing pending, the head's compression stays not started, and
-    /// `drain` compresses it in place, giving the staging step back; the drained batch holds the
-    /// bytes one write through the codec gives, and decodes to the records.
+    /// Only the codecs the CPU pool compresses (`cpu_pool::compresses`: gzip, zstd) stage their
+    /// records and reserve a staging step beside the batch's buffer; snappy and lz4 compress each
+    /// record as it is appended, as Java does: their batches take no staging charge, the pool
+    /// lends only their buffers, closing them for appends leaves no compression pending,
+    /// `prepare_drain` has nothing to wait for, and the drained batch decodes to the records.
     ///
     /// Not a translation of a Java test: the staging is Rust-only.
     #[tokio::test]
-    async fn test_every_codec_stages_and_a_small_node_is_compressed_in_place() {
+    async fn test_only_the_pooled_codecs_stage_their_records() {
         const POLICY_TOPIC: &str = "codec-policy-test";
         let n1 = node1();
         let metadata = make_metadata_snapshot(std::slice::from_ref(&n1), POLICY_TOPIC, &[(0, Some(0))]);
@@ -7658,14 +7617,28 @@ mod tests {
             Compression::lz4().build(),
             Compression::zstd().build(),
         ];
-        let values: Vec<Vec<u8>> = (0..3).map(compressible_value).collect();
         for compression in codecs.into_iter().filter(|c| Compression::is_enabled(c.compression_type())) {
             let codec = compression.compression_type();
+            let pooled = matches!(codec, CompressionType::Gzip | CompressionType::Zstd);
+            assert_eq!(pooled, cpu_pool::compresses(codec), "{codec}");
             CompressionRatioEstimator::reset_estimation(POLICY_TOPIC);
             let accum = create_test_accumulator(batch_size, total, compression.clone(), 0);
-            for value in &values {
+            // A job per batch, so that the preparation starts the small batch's compression.
+            accum.set_compression_group_min_bytes_for_test(0);
+            for i in 0..3 {
                 accum
-                    .append(POLICY_TOPIC, 0, 0, Some(&key()), Some(value), &[], None, 0, 0, &cluster)
+                    .append(
+                        POLICY_TOPIC,
+                        0,
+                        0,
+                        Some(&key()),
+                        Some(&compressible_value(i)),
+                        &[],
+                        None,
+                        0,
+                        0,
+                        &cluster,
+                    )
                     .await
                     .unwrap();
             }
@@ -7674,51 +7647,41 @@ mod tests {
                 let batch = deque.front().unwrap();
                 (batch.staged_for_test().is_some(), batch.staging_reserved_for_test())
             });
-            assert!(staged, "{codec}: staged");
+            assert_eq!(pooled, staged, "{codec}: staged");
             let step = batch_size as usize;
-            assert_eq!(Some(step), reserved, "{codec}: the staging charge");
+            assert_eq!(if pooled { Some(step) } else { None }, reserved, "{codec}: the staging charge");
             let pool = accum.buffer_pool_for_test();
+            let charged = if pooled { 2 * step } else { step } as i64;
             assert_eq!(
-                total - 2 * step as i64,
+                total - charged,
                 pool.available_memory(),
-                "{codec}: the buffer and the step"
+                "{codec}: the buffer, and the step if staged"
             );
 
-            PendingCompression::take_started_groups_on_this_thread();
             let pending = prepare_compressions(&accum, &metadata, &nodes, i32::MAX, 0);
-            assert!(pending.is_empty(), "{codec}: nothing pending");
-            assert!(
-                PendingCompression::take_started_groups_on_this_thread().is_empty(),
-                "{codec}: no job"
-            );
-            let not_started = accum.with_deque_for_test(&tp, |deque| {
-                deque.front().unwrap().pending_compression().unwrap().staged_size().is_some()
-            });
-            assert!(not_started, "{codec}: closed for appends, not started");
+            let closed_pending =
+                accum.with_deque_for_test(&tp, |deque| deque.front().unwrap().pending_compression().is_some());
+            assert_eq!(pooled, closed_pending, "{codec}: closed for appends, compressing");
+            if pooled {
+                for compression in pending {
+                    compression.wait().await;
+                }
+            } else {
+                assert!(pending.is_empty(), "{codec}: nothing to wait for");
+            }
             let inline_takes = PendingCompression::inline_takes_on_this_thread();
             let mut drained = accum.drain(&metadata, &nodes, i32::MAX, 0).unwrap();
-            assert_eq!(
-                inline_takes + 1,
-                PendingCompression::inline_takes_on_this_thread(),
-                "{codec}: in place"
-            );
-            assert_eq!(total - step as i64, pool.available_memory(), "{codec}: the step given back");
+            assert_eq!(inline_takes, PendingCompression::inline_takes_on_this_thread(), "{codec}");
             let mut batches = drained.remove(&n1.id()).unwrap();
             assert_eq!(1, batches.len(), "{codec}");
             let records = batches.remove(0).records();
             let batch = records.batches().next().unwrap();
             assert_eq!(codec, batch.compression_type());
-            let header = AbstractRecords::record_batch_header_size_in_bytes(RecordBatch::CURRENT_MAGIC_VALUE, codec);
-            assert_eq!(
-                compressed_in_one_write(&compression, &values),
-                &records.buffer()[header..],
-                "{codec}: one write through the codec"
-            );
-            let decoded: Vec<Vec<u8>> = records
+            let values: Vec<Vec<u8>> = records
                 .records()
                 .map(|record| crate::common::record::internal::Record::value(&record).unwrap().to_vec())
                 .collect();
-            assert_eq!(values, decoded, "{codec}");
+            assert_eq!((0..3).map(compressible_value).collect::<Vec<_>>(), values, "{codec}");
         }
     }
 
@@ -8157,57 +8120,15 @@ mod tests {
     /// `min_bytes` staged bytes per pool job.
     #[cfg(feature = "gzip")]
     fn group_accumulator(topic: &str, batch_size: i32, min_bytes: usize) -> RecordAccumulator {
-        codec_group_accumulator(topic, Compression::gzip().build(), batch_size, min_bytes)
-    }
-
-    /// [`group_accumulator`] for `compression`.
-    fn codec_group_accumulator(
-        topic: &str,
-        compression: Compression,
-        batch_size: i32,
-        min_bytes: usize,
-    ) -> RecordAccumulator {
-        CompressionRatioEstimator::set_estimation(topic, compression.compression_type(), 1.0);
-        let accum = create_test_accumulator(batch_size, i64::MAX, compression, 0);
+        CompressionRatioEstimator::set_estimation(topic, CompressionType::Gzip, 1.0);
+        let accum = create_test_accumulator(batch_size, i64::MAX, Compression::gzip().build(), 0);
         accum.set_compression_group_min_bytes_for_test(min_bytes);
         accum
     }
 
-    /// The enabled codecs.
-    fn enabled_codecs() -> Vec<Compression> {
-        [
-            Compression::gzip().build(),
-            Compression::snappy().build(),
-            Compression::lz4().build(),
-            Compression::zstd().build(),
-        ]
-        .into_iter()
-        .filter(|compression| Compression::is_enabled(compression.compression_type()))
-        .collect()
-    }
-
-    /// The staged bytes of every compression `accum` holds not started, by address, over the
-    /// deques of `partitions` of `topic`.
-    fn not_started_sizes(accum: &RecordAccumulator, topic: &str, partitions: &[i32]) -> HashMap<usize, usize> {
-        partitions
-            .iter()
-            .flat_map(|&partition| {
-                let tp = TopicPartition::new(topic.to_string(), partition);
-                accum.with_deque_for_test(&tp, |deque| {
-                    deque
-                        .iter()
-                        .filter_map(|batch| {
-                            let compression = batch.pending_compression()?;
-                            Some((Arc::as_ptr(compression) as usize, compression.staged_size()?))
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect()
-    }
-
     /// Appends `count` compressible records to each of `partitions` of `topic`, the same records
     /// to each accumulator.
+    #[cfg(feature = "gzip")]
     async fn append_to_partitions(
         accums: &[&RecordAccumulator],
         topic: &str,
@@ -8228,20 +8149,14 @@ mod tests {
         }
     }
 
-    /// The staged bytes of the head batch of each of `partitions`, in that order, open or closed
-    /// for appends and not started.
+    /// The staged bytes of the head batch of each of `partitions`, in that order.
+    #[cfg(feature = "gzip")]
     fn head_staged_sizes(accum: &RecordAccumulator, topic: &str, partitions: &[i32]) -> Vec<usize> {
         partitions
             .iter()
             .map(|&partition| {
                 let tp = TopicPartition::new(topic.to_string(), partition);
-                accum.with_deque_for_test(&tp, |deque| {
-                    let head = deque.front().unwrap();
-                    match head.pending_compression() {
-                        Some(compression) => compression.staged_size().unwrap(),
-                        None => head.staged_for_test().unwrap().0,
-                    }
-                })
+                accum.with_deque_for_test(&tp, |deque| deque.front().unwrap().staged_for_test().unwrap().0)
             })
             .collect()
     }
@@ -8350,7 +8265,7 @@ mod tests {
         let staged = head_staged_sizes(&grouped, GROUP_TOPIC, &partitions);
         assert!(staged.windows(2).all(|pair| pair[0] == pair[1]), "{staged:?}");
         // Node 0 leads the fourteen even partitions, node 1 the thirteen odd ones.
-        let expected_jobs = [expected_groups(&staged[..14], min), expected_groups(&staged[..13], min)];
+        let mut expected_jobs = [expected_groups(&staged[..14], min), expected_groups(&staged[..13], min)];
         assert!(expected_jobs[0].len() >= 2, "several jobs: {expected_jobs:?}");
         assert!(
             expected_jobs[0].last() > expected_jobs[0].first(),
@@ -8360,7 +8275,10 @@ mod tests {
         PendingCompression::take_started_groups_on_this_thread();
         let pending = grouped.prepare_drain(&metadata, &nodes, i32::MAX, 0, &Arc::new(Notify::new()));
         let jobs = PendingCompression::take_started_groups_on_this_thread();
-        // The nodes in the order of their ids.
+        // The nodes are visited in the order of the set.
+        if nodes.iter().next().unwrap().id() == 1 {
+            expected_jobs.reverse();
+        }
         assert_eq!(expected_jobs.concat(), jobs);
         assert_eq!(14, pending[&0].len(), "every head is waited for, under its node");
         assert_eq!(13, pending[&1].len(), "every head is waited for, under its node");
@@ -8380,105 +8298,41 @@ mod tests {
         assert_eq!(expected, actual);
     }
 
-    /// The pool or in place is decided per node, never over the pass: two nodes staging less
-    /// than one job's bytes each start no job although together they stage more, `prepare_drain`
-    /// reports nothing pending, and `drain` compresses every batch in place, giving the batches of
-    /// a drain that compresses everything itself. For every codec.
+    /// One pool job compresses batches of several partitions but never the heads of two nodes:
+    /// four heads, two per node, staging more than one job's bytes and less than two in all and
+    /// less than one per node, go to one job per node, so that no node waits for another node's
+    /// batches.
     ///
     /// Not a translation of a Java test: the compression groups are Rust-only.
+    #[cfg(feature = "gzip")]
     #[tokio::test]
-    async fn test_nodes_under_the_minimum_start_no_job_whatever_the_pass_total() {
-        const GROUP_TOPIC: &str = "compression-group-per-node";
+    async fn test_a_compression_group_spans_partitions_not_nodes() {
+        const GROUP_TOPIC: &str = "compression-group-spanning";
         let (n1, n2) = (node1(), node2());
         let nodes = HashSet::from([n1.clone(), n2.clone()]);
-        let partitions = [0, 1, 2, 3, 4, 5];
-        let leaders: Vec<(i32, Option<i32>)> = partitions.iter().map(|&p| (p, Some(p % 2))).collect();
+        let leaders = [(0, Some(0)), (1, Some(1)), (2, Some(0)), (3, Some(1))];
         let metadata = make_metadata_snapshot(&[n1.clone(), n2.clone()], GROUP_TOPIC, &leaders);
         let cluster = metadata.cluster().clone();
         let min = RecordAccumulator::COMPRESSION_GROUP_MIN_BYTES;
-        for compression in enabled_codecs() {
-            let codec = compression.compression_type();
-            let grouped = codec_group_accumulator(GROUP_TOPIC, compression.clone(), 16 * 1024, min);
-            let control = codec_group_accumulator(GROUP_TOPIC, compression, 16 * 1024, usize::MAX);
-            append_to_partitions(&[&grouped, &control], GROUP_TOPIC, &cluster, &partitions, 100).await;
-            let staged = head_staged_sizes(&grouped, GROUP_TOPIC, &partitions);
-            let per_node: Vec<usize> = (0..2).map(|node| staged.iter().skip(node).step_by(2).sum()).collect();
-            assert!(per_node.iter().all(|&bytes| bytes < min), "{codec}: {per_node:?}");
-            assert!(per_node.iter().sum::<usize>() >= min, "{codec}: {per_node:?}");
+        let grouped = group_accumulator(GROUP_TOPIC, 32 * 1024, min);
+        let control = group_accumulator(GROUP_TOPIC, 32 * 1024, usize::MAX);
+        append_to_partitions(&[&grouped, &control], GROUP_TOPIC, &cluster, &[0, 1, 2, 3], 150).await;
+        let staged: usize = head_staged_sizes(&grouped, GROUP_TOPIC, &[0, 1, 2, 3]).iter().sum();
+        assert!((min..2 * min).contains(&staged), "{staged}");
 
-            PendingCompression::take_started_groups_on_this_thread();
-            let pending = grouped.prepare_drain(&metadata, &nodes, i32::MAX, 0, &Arc::new(Notify::new()));
-            assert!(pending.is_empty(), "{codec}: nothing pending");
-            assert!(
-                PendingCompression::take_started_groups_on_this_thread().is_empty(),
-                "{codec}: no job"
-            );
-            let inline_takes = PendingCompression::inline_takes_on_this_thread();
-            let actual = drain_outcome(grouped.drain(&metadata, &nodes, i32::MAX, 0).unwrap());
-            assert_eq!(
-                inline_takes + partitions.len(),
-                PendingCompression::inline_takes_on_this_thread(),
-                "{codec}: every batch in place"
-            );
-            assert_eq!(2, actual.len(), "{codec}: both nodes");
-            let expected = drain_outcome(control.drain(&metadata, &nodes, i32::MAX, 0).unwrap());
-            assert_eq!(expected, actual, "{codec}");
+        PendingCompression::take_started_groups_on_this_thread();
+        let pending = prepare_compressions(&grouped, &metadata, &nodes, i32::MAX, 0);
+        assert_eq!(vec![2, 2], PendingCompression::take_started_groups_on_this_thread());
+        for compression in pending {
+            compression.wait().await;
         }
-    }
-
-    /// In one pass a node staging at least one job's bytes gets its jobs while a node staging less
-    /// gets none: only the first node's heads are pending; the second node's heads are not, so the
-    /// Sender drains that node now and `drain` compresses its batches in place. For every codec.
-    ///
-    /// Not a translation of a Java test: the compression groups are Rust-only.
-    #[tokio::test]
-    async fn test_only_a_node_at_the_minimum_gets_a_job() {
-        const GROUP_TOPIC: &str = "compression-group-one-node";
-        let (n1, n2) = (node1(), node2());
-        let nodes = HashSet::from([n1.clone(), n2.clone()]);
-        // Node 0 leads six partitions, node 1 two.
-        let leaders = [0, 1, 2, 3, 4, 5, 6, 7].map(|p| (p, Some(if p < 6 { 0 } else { 1 })));
-        let partitions: Vec<i32> = leaders.iter().map(|(p, _)| *p).collect();
-        let metadata = make_metadata_snapshot(&[n1.clone(), n2.clone()], GROUP_TOPIC, &leaders);
-        let cluster = metadata.cluster().clone();
-        let min = RecordAccumulator::COMPRESSION_GROUP_MIN_BYTES;
-        for compression in enabled_codecs() {
-            let codec = compression.compression_type();
-            let grouped = codec_group_accumulator(GROUP_TOPIC, compression.clone(), 16 * 1024, min);
-            let control = codec_group_accumulator(GROUP_TOPIC, compression, 16 * 1024, usize::MAX);
-            append_to_partitions(&[&grouped, &control], GROUP_TOPIC, &cluster, &partitions, 100).await;
-            let staged = head_staged_sizes(&grouped, GROUP_TOPIC, &partitions);
-            let (big, small): (usize, usize) = (staged[..6].iter().sum(), staged[6..].iter().sum());
-            assert!(big >= min && small < min, "{codec}: {big}, {small}");
-
-            PendingCompression::take_started_groups_on_this_thread();
-            let pending = grouped.prepare_drain(&metadata, &nodes, i32::MAX, 0, &Arc::new(Notify::new()));
-            let jobs = PendingCompression::take_started_group_members_on_this_thread();
-            assert_eq!(
-                vec![n1.id()],
-                pending.keys().copied().collect::<Vec<_>>(),
-                "{codec}: only node 0"
-            );
-            assert_eq!(6, pending[&n1.id()].len(), "{codec}");
-            assert!(!pending.contains_key(&n2.id()), "{codec}: node 1's heads are not pending");
-            assert_eq!(
-                expected_groups(&staged[..6], min),
-                jobs.iter().map(Vec::len).collect::<Vec<_>>()
-            );
-            let node0: HashSet<usize> = pending[&n1.id()].iter().map(|c| Arc::as_ptr(c) as usize).collect();
-            assert!(
-                jobs.iter().flatten().all(|address| node0.contains(address)),
-                "{codec}: node 0's only"
-            );
-            for compression in pending.into_values().flatten() {
-                compression.wait().await;
-            }
-            let inline_takes = PendingCompression::inline_takes_on_this_thread();
-            let actual = drain_outcome(grouped.drain(&metadata, &nodes, i32::MAX, 0).unwrap());
-            assert_eq!(inline_takes + 2, PendingCompression::inline_takes_on_this_thread(), "{codec}");
-            let expected = drain_outcome(control.drain(&metadata, &nodes, i32::MAX, 0).unwrap());
-            assert_eq!(expected, actual, "{codec}");
-        }
+        let inline_takes = PendingCompression::inline_takes_on_this_thread();
+        let actual = drain_outcome(grouped.drain(&metadata, &nodes, i32::MAX, 0).unwrap());
+        assert_eq!(inline_takes, PendingCompression::inline_takes_on_this_thread());
+        assert_eq!(2, actual.len(), "both nodes");
+        assert!(actual.iter().all(|(_, batches)| batches.len() == 2));
+        let expected = drain_outcome(control.drain(&metadata, &nodes, i32::MAX, 0).unwrap());
+        assert_eq!(expected, actual);
     }
 
     /// A compression held on the pool delays only its own node: the other node's compressions
@@ -8501,9 +8355,6 @@ mod tests {
         let cluster = metadata.cluster().clone();
         let accum = group_accumulator(GROUP_TOPIC, 32 * 1024, RecordAccumulator::COMPRESSION_GROUP_MIN_BYTES);
         append_to_partitions(&[&accum], GROUP_TOPIC, &cluster, &[0, 1, 2, 3], 150).await;
-        // One job per node: the minimum is what the smaller node stages.
-        let staged = head_staged_sizes(&accum, GROUP_TOPIC, &[0, 1, 2, 3]);
-        accum.set_compression_group_min_bytes_for_test((staged[0] + staged[2]).min(staged[1] + staged[3]));
 
         // Holds the first compression the preparation creates, the first of its node's job, until
         // `release` is dropped.
@@ -8632,15 +8483,15 @@ mod tests {
         assert_eq!(2, drained[0].1.len());
     }
 
-    /// A node's batches closed at append count for that node only: they follow the node's head in
-    /// its jobs and never join another node's job, every job stages at least the minimum, and the
-    /// node's first job opens with its head.
+    /// The heads of a node whose job is not full are compressed after it in that job by batches
+    /// closed at append, which never join another node's heads; the batches closed at append
+    /// left go to jobs of their own.
     ///
     /// Not a translation of a Java test: the compression groups are Rust-only.
     #[cfg(feature = "gzip")]
     #[tokio::test]
-    async fn test_batches_closed_at_append_count_for_their_node_only() {
-        const GROUP_TOPIC: &str = "compression-group-closed-per-node";
+    async fn test_batches_closed_at_append_fill_a_nodes_job_after_its_heads() {
+        const GROUP_TOPIC: &str = "compression-group-fill-after-heads";
         let (n1, n2) = (node1(), node2());
         let nodes = HashSet::from([n1.clone(), n2.clone()]);
         let metadata = make_metadata_snapshot(&[n1.clone(), n2.clone()], GROUP_TOPIC, &[(0, Some(0)), (1, Some(1))]);
@@ -8649,131 +8500,52 @@ mod tests {
         let accum = group_accumulator(GROUP_TOPIC, 16 * 1024, min);
         PendingCompression::take_started_groups_on_this_thread();
         append_to_partitions(&[&accum], GROUP_TOPIC, &cluster, &[0, 1], 3000).await;
-        // Every batch but the last of each partition was closed at append, the head among them.
-        let sizes = [0, 1].map(|partition| not_started_sizes(&accum, GROUP_TOPIC, &[partition]));
-        assert!(
-            sizes
-                .iter()
-                .all(|node| node.len() >= 3 && node.values().sum::<usize>() >= 2 * min)
-        );
-        let head_sizes = head_staged_sizes(&accum, GROUP_TOPIC, &[0, 1]);
-        assert!(head_sizes.iter().all(|&head| head < min), "a head alone does not fill a job");
+        let tps = [0, 1].map(|partition| TopicPartition::new(GROUP_TOPIC.to_string(), partition));
+        // Every batch but the last of each partition was closed at append; the heads among them.
+        let closed: Vec<Vec<usize>> = tps
+            .iter()
+            .map(|tp| {
+                accum.with_deque_for_test(tp, |deque| {
+                    deque
+                        .iter()
+                        .filter_map(|batch| batch.pending_compression()?.staged_size())
+                        .collect()
+                })
+            })
+            .collect();
+        assert!(closed.iter().all(|sizes| sizes.len() >= 3), "{closed:?}");
+        let head = closed[0][0];
+        assert!(head < min && closed[1][0] < min, "a head alone does not fill a job");
 
         let pending = accum.prepare_drain(&metadata, &nodes, i32::MAX, 0, &Arc::new(Notify::new()));
         let jobs = PendingCompression::take_started_group_members_on_this_thread();
         assert_eq!(2, pending.len());
         assert!(pending.values().all(|compressions| compressions.len() == 1), "only the heads");
-        let heads = [n1.id(), n2.id()].map(|node| Arc::as_ptr(&pending[&node][0]) as usize);
+        let heads: HashMap<usize, i32> = pending
+            .iter()
+            .map(|(&node_id, compressions)| (Arc::as_ptr(&compressions[0]) as usize, node_id))
+            .collect();
+        // Each node's head opens a job of its own, filled up to the minimum with batches closed
+        // at append; the others follow in jobs without a head.
+        let others: usize = closed.iter().map(|sizes| sizes.len() - 1).sum();
         assert_eq!(
-            sizes.iter().map(HashMap::len).sum::<usize>(),
+            others + 2,
             jobs.iter().map(Vec::len).sum::<usize>(),
             "every closed batch started once"
         );
-        // Node 0's jobs, then node 1's, each holding one node's batches only.
-        let mut previous_node = 0;
+        assert!(jobs.len() >= 3, "{jobs:?}");
         for (index, job) in jobs.iter().enumerate() {
-            let node = sizes.iter().position(|node| node.contains_key(&job[0])).unwrap();
-            assert!(
-                job.iter().all(|address| sizes[node].contains_key(address)),
-                "job {index}: one node"
-            );
-            assert!(
-                job.iter().map(|address| sizes[node][address]).sum::<usize>() >= min,
-                "job {index}"
-            );
-            assert!(node >= previous_node, "job {index}: by node id");
-            if node != previous_node || index == 0 {
-                assert_eq!(heads[node], job[0], "job {index} opens with node {node}'s head");
+            let job_heads: Vec<usize> = job.iter().copied().filter(|address| heads.contains_key(address)).collect();
+            if index < 2 {
+                assert_eq!(vec![job[0]], job_heads, "job {index} opens with one node's head");
+            } else {
+                assert!(job_heads.is_empty(), "job {index} holds no head");
             }
-            assert!(job[1..].iter().all(|address| !heads.contains(address)));
-            previous_node = node;
         }
         for compression in pending.into_values().flatten() {
             compression.wait().await;
         }
         accum.abort_undrained_batches(Error::kafka_message("aborted"));
-    }
-
-    /// The batches closed at append of a partition whose leader is unknown stay recorded, not
-    /// started, and are started for their node once the leader is known.
-    ///
-    /// Not a translation of a Java test: the compression groups are Rust-only.
-    #[cfg(feature = "gzip")]
-    #[tokio::test]
-    async fn test_batches_with_an_unknown_leader_stay_recorded() {
-        const GROUP_TOPIC: &str = "compression-group-unknown-leader";
-        let n1 = node1();
-        let nodes = HashSet::from([n1.clone()]);
-        let unknown = make_metadata_snapshot(std::slice::from_ref(&n1), GROUP_TOPIC, &[(0, None)]);
-        let known = make_metadata_snapshot(std::slice::from_ref(&n1), GROUP_TOPIC, &[(0, Some(0))]);
-        let min = RecordAccumulator::COMPRESSION_GROUP_MIN_BYTES;
-        let accum = group_accumulator(GROUP_TOPIC, 16 * 1024, min);
-        append_to_partitions(&[&accum], GROUP_TOPIC, known.cluster(), &[0], 1000).await;
-        let closed = not_started_sizes(&accum, GROUP_TOPIC, &[0]);
-        assert!(closed.values().sum::<usize>() >= min, "{closed:?}");
-        let mut recorded = accum.recorded_compressions_for_test();
-        recorded.sort_unstable();
-        let mut expected: Vec<usize> = closed.keys().copied().collect();
-        expected.sort_unstable();
-        assert_eq!(expected, recorded);
-
-        PendingCompression::take_started_groups_on_this_thread();
-        assert!(prepare_compressions(&accum, &unknown, &nodes, i32::MAX, 0).is_empty());
-        accum.start_closed_at_append_compressions(unknown.cluster());
-        assert!(PendingCompression::take_started_groups_on_this_thread().is_empty(), "no job");
-        let mut still = accum.recorded_compressions_for_test();
-        still.sort_unstable();
-        assert_eq!(expected, still, "kept recorded");
-
-        let pending = prepare_compressions(&accum, &known, &nodes, i32::MAX, 0);
-        assert_eq!(1, pending.len(), "the head");
-        let jobs = PendingCompression::take_started_group_members_on_this_thread();
-        assert_eq!(closed.len(), jobs.iter().map(Vec::len).sum::<usize>());
-        assert!(accum.recorded_compressions_for_test().is_empty());
-        for compression in pending {
-            compression.wait().await;
-        }
-        accum.abort_undrained_batches(Error::kafka_message("aborted"));
-    }
-
-    /// The memory-pressure path follows the per-node rule: it starts the batches closed at append
-    /// of a node staging at least one job's bytes, in jobs of at least that many, and keeps those
-    /// of a node staging less recorded, for the Sender's drain. For every codec.
-    ///
-    /// Not a translation of a Java test: the compression groups are Rust-only.
-    #[tokio::test]
-    async fn test_memory_pressure_starts_only_the_nodes_at_the_minimum() {
-        const GROUP_TOPIC: &str = "compression-group-memory-pressure";
-        let (n1, n2) = (node1(), node2());
-        let metadata = make_metadata_snapshot(&[n1.clone(), n2.clone()], GROUP_TOPIC, &[(0, Some(0)), (1, Some(1))]);
-        let cluster = metadata.cluster().clone();
-        let min = RecordAccumulator::COMPRESSION_GROUP_MIN_BYTES;
-        for compression in enabled_codecs() {
-            let codec = compression.compression_type();
-            let accum = codec_group_accumulator(GROUP_TOPIC, compression, 16 * 1024, min);
-            // Partition 0, led by node 0, closes many batches; partition 1, led by node 1, two.
-            append_to_partitions(&[&accum], GROUP_TOPIC, &cluster, &[0], 1500).await;
-            append_to_partitions(&[&accum], GROUP_TOPIC, &cluster, &[1], 300).await;
-            let big = not_started_sizes(&accum, GROUP_TOPIC, &[0]);
-            let small = not_started_sizes(&accum, GROUP_TOPIC, &[1]);
-            assert!(big.values().sum::<usize>() >= min, "{codec}");
-            assert!(!small.is_empty() && small.values().sum::<usize>() < min, "{codec}: {small:?}");
-
-            PendingCompression::take_started_groups_on_this_thread();
-            accum.start_closed_at_append_compressions(&cluster);
-            let jobs = PendingCompression::take_started_group_members_on_this_thread();
-            assert_eq!(big.len(), jobs.iter().map(Vec::len).sum::<usize>(), "{codec}: node 0's all");
-            for job in &jobs {
-                assert!(job.iter().all(|address| big.contains_key(address)), "{codec}");
-                assert!(job.iter().map(|address| big[address]).sum::<usize>() >= min, "{codec}");
-            }
-            let mut recorded = accum.recorded_compressions_for_test();
-            recorded.sort_unstable();
-            let mut expected: Vec<usize> = small.keys().copied().collect();
-            expected.sort_unstable();
-            assert_eq!(expected, recorded, "{codec}: node 1's kept");
-            accum.abort_undrained_batches(Error::kafka_message("aborted"));
-        }
     }
 
     /// A batch that fills at append is closed for appends and its compression is left to the
