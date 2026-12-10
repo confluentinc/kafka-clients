@@ -3763,6 +3763,9 @@ where
         // `org.apache.kafka.clients.ClientUtils#createNetworkClient` passes `metadata.cluster.check.enable`
         // to the `NetworkClient` constructor (KIP-1242).
         network_client.set_metadata_cluster_check_enable(config.metadata_cluster_check_enable);
+        // Experiment, not in Java: while a request is in flight, a wakeup alone
+        // does not end the network poll.
+        network_client.set_hold_wakeups_while_in_flight(true);
         // `ClientUtils.createNetworkClient(config, bootstrap.servers, ...)` passes
         // `bootstrapConfiguration(config, bootstrapServers)` to the
         // `NetworkClient` constructor (KIP-909,

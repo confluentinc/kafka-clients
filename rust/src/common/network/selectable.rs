@@ -113,6 +113,18 @@ pub trait Selectable: Send {
         Arc::new(Notify::new())
     }
 
+    /// Sets whether a wakeup alone ends [`Self::poll`].
+    ///
+    /// While `hold` is `true`, a wakeup does not end the poll: it keeps waiting
+    /// for a completed receive, a connection, a disconnect or its timeout.
+    /// `NetworkClient` sets it before every poll when it holds wakeups while
+    /// requests are in flight (the consumer's client does). The default
+    /// implementation ignores it.
+    ///
+    /// Not present in Java: an experiment with an inner `selector.poll()` loop
+    /// in `NetworkClient.poll`.
+    fn set_hold_wakeups(&mut self, _hold: bool) {}
+
     /// Close this selector.
     #[doc(alias = "org.apache.kafka.common.network.Selectable#close")]
     fn close(&mut self) -> impl std::future::Future<Output = ()> + Send;

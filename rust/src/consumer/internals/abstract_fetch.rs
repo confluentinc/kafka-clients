@@ -792,6 +792,22 @@ impl AbstractFetch {
 
         let mut guard = self.subscriptions.lock().expect("SubscriptionState mutex poisoned");
 
+        // Experiment, not in Java: a second early return, before the
+        // fetchable-partition scan, when every node either hosts buffered
+        // partitions or already has a fetch in flight. A node in reconnect
+        // backoff does not count, for the reason the first early return gives.
+        // `can_wake` follows the same rule as there.
+        let buffered_nodes: FxHashSet<i32> =
+            self.compute_buffered_nodes(&mut guard, &buffered, current_time_ms, &cluster);
+        if nodes.iter().all(|node| {
+            buffered_nodes.contains(&node.id()) || self.nodes_with_pending_fetch_requests.contains(&node.id())
+        }) {
+            let can_wake = !buffered.is_empty()
+                && guard.has_fetchable_partitions(|_| true)
+                && !guard.has_fetchable_partitions(|tp| !buffered.contains(tp));
+            return Ok(FetchRequestPreparationResult::new(HashMap::new(), can_wake));
+        }
+
         let unbuffered: Vec<TopicPartition> = guard.fetchable_partitions(|tp| !buffered.contains(tp));
         if unbuffered.is_empty() {
             // If every currently fetchable partition already has buffered data, there is no need to issue
@@ -807,10 +823,9 @@ impl AbstractFetch {
             ));
         }
 
-        // Compute the set of nodes for which we have buffered data —
-        // skip these so we don't evict the broker's fetch session cache.
-        let buffered_nodes: FxHashSet<i32> =
-            self.compute_buffered_nodes(&mut guard, &buffered, current_time_ms, &cluster);
+        // `buffered_nodes` (computed above): the nodes for which we have
+        // buffered data — skip these so we don't evict the broker's fetch
+        // session cache.
 
         // For each unbuffered partition, find the target node and add the
         // partition to that node's session-handler builder. These per-fetch
