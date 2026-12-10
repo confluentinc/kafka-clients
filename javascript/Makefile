@@ -55,10 +55,14 @@ export TSC TS_TYPE_ROOTS
 # by jest-light-runner in plain Node.js child processes). JEST_ARGS goes to
 # Jest before the project, so a test file (`JEST_ARGS=test/unit/x.test.js`)
 # runs only that file and `-t <name>` only the tests it names. The integration tests run in band, one file
-# at a time, so two files never share the broker at once.
+# at a time, so two files never share the broker at once. TEST_RUNTIME is the
+# command that runs Jest, and so every test file, since test/jest_runner.mjs
+# starts each file's process with the executable Jest runs on: Node.js, unless
+# test-bun or test-deno sets it.
 JEST ?= node_modules/.bin/jest
 JEST_ARGS ?=
-JEST_RUN = $(NODE) $(JEST) --ci $(JEST_ARGS) --selectProjects
+TEST_RUNTIME ?= $(NODE)
+JEST_RUN = $(TEST_RUNTIME) $(JEST) --ci $(JEST_ARGS) --selectProjects
 
 # The integration test's scratch broker (test-integration starts one unless
 # KAFKA_BOOTSTRAP_SERVERS is already set). Its PLAINTEXT listener listens on
@@ -99,7 +103,7 @@ HOST_PLATFORM = $(shell $(NODE) -p "process.platform + '-' + process.arch + (pro
 	test-integration-ssl test-integration-sasl security-certs test-memory test-memory-mutation test-asan \
 	grpc-image grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
 	test-verifiable-clients test-grpc-server test-stress soak check-api update-api docs format format-check \
-	typecheck-tests typecheck-examples
+	typecheck-tests typecheck-examples test-bun test-deno
 
 # The addon and the compiled library: the package cannot run without either.
 build: build-addon build-ts
@@ -276,6 +280,32 @@ test-integration: build
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
 	  exit $$status; \
 	fi
+
+# The unit and broker-backed tests on Bun and on Deno, the other runtimes that
+# load Node-API addons: CI's "verify-javascript (Linux amd64) — bun" and "—
+# deno" jobs, through the root test-javascript-bun and test-javascript-deno.
+# Node.js still builds the addon and the library (`build`); Jest and every test
+# file then run on the runtime (TEST_RUNTIME). BUN and DENO are the runtimes'
+# commands.
+#   - Bun runs with --conditions=require. jest-circus's ES module entry
+#     (build/index.mjs) reads its CommonJS build through a default import,
+#     which Bun binds to the build's `default` export, because the build sets
+#     `__esModule`, where Node binds it to the whole module; jest-light-runner's
+#     worker then finds no `run`. With the `require` condition, Bun loads the
+#     CommonJS build itself. The client has no dependencies, so the condition
+#     changes only how the test tools load. test/jest_runner.mjs passes it on
+#     to the test files' processes, as it does every flag Jest runs with.
+#   - Deno runs with -A, every permission: the addon needs --allow-ffi, and the
+#     tests read and write files, reach the broker, read the environment and
+#     start processes.
+BUN ?= bun
+DENO ?= deno
+
+test-bun:
+	$(MAKE) test-unit test-integration TEST_RUNTIME='$(BUN) --conditions=require'
+
+test-deno:
+	$(MAKE) test-unit test-integration TEST_RUNTIME='$(DENO) run -A'
 
 # The memory probes have teeth (test/memory_mutation/, Jest project
 # memory-mutation): each mutant of the addon, built with node-gyp in a scratch

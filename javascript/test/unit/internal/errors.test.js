@@ -26,6 +26,18 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
+// The own properties the engine gives every error: V8 its message and stack,
+// and JavaScriptCore (Bun) also its line, column and source URL. A client
+// error adds only `name` to them, and `cause` when it has one.
+const ENGINE_OWN = Object.getOwnPropertyNames(new Error('m'));
+/**
+ * The sorted own property names of an error with the engine's and `added`.
+ *
+ * @param {...string} added the names the client adds
+ * @returns {string[]} the names
+ */
+const ownNames = (...added) => [...new Set([...ENGINE_OWN, ...added])].sort();
+
 const root = require('@confluentinc/kafka-javascript');
 /**
  * The package of a src/ folder, by its own import path (no index re-exports another).
@@ -414,7 +426,7 @@ test('an error has no public field but name, message and cause: classify with in
       assert.ok(!(gone in e), `${cls.name}.${gone}`);
       assert.ok(!(gone in cls), `${cls.name}.${gone} (static)`);
     }
-    assert.deepEqual(Object.getOwnPropertyNames(e).sort(), ['message', 'name', 'stack'], cls.name);
+    assert.deepEqual(Object.getOwnPropertyNames(e).sort(), ownNames('name'), cls.name);
     // Java's payload getters are methods over private fields.
     const java = JAVA_OF.get(cls);
     assert.ok(java !== undefined, cls.name);
@@ -431,7 +443,7 @@ test('an error has no public field but name, message and cause: classify with in
     }
   }
   const withCause = create(KafkaError, 'm', null);
-  assert.deepEqual(Object.getOwnPropertyNames(withCause).sort(), ['cause', 'message', 'name', 'stack']);
+  assert.deepEqual(Object.getOwnPropertyNames(withCause).sort(), ownNames('cause', 'name'));
 });
 
 test("every class takes Java's message and cause forms, both ways", () => {
@@ -723,8 +735,8 @@ test("errors built without their constructor keep the caller's stack frames", as
   assertCallerFrames(closed, 'a closed producer');
   assert.match(closed.stack, /kafka_producer/);
   // The own property names are unchanged.
-  assert.deepEqual(Object.getOwnPropertyNames(core).sort(), ['message', 'name', 'stack']);
-  assert.deepEqual(Object.getOwnPropertyNames(form).sort(), ['message', 'name', 'stack']);
+  assert.deepEqual(Object.getOwnPropertyNames(core).sort(), ownNames('name'));
+  assert.deepEqual(Object.getOwnPropertyNames(form).sort(), ownNames('name'));
 });
 
 test('fromNative: an unknown id constructs the base KafkaError', () => {

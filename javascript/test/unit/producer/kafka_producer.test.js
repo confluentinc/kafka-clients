@@ -36,6 +36,7 @@ const { RecordHeader } = require('@confluentinc/kafka-javascript/common/header')
 const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { KafkaProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/kafka-javascript/producer');
 const { createFuture, settledAfterGc } = require('../../_internal');
+const { RUNTIME } = require('../../_runtime');
 // Every probe child runs with the allocator's poisoning (freed memory filled,
 // guard pages around large blocks), so a use after free or a double free in
 // the native layer, at a collection or a destroy, fails the probe.
@@ -2286,6 +2287,8 @@ test('the preview notice is one ExperimentalWarning per process, which --no-warn
     notices[0],
     /\) ExperimentalWarning: The JavaScript client is in preview and not yet recommended for production use\. The public API is not stable before the GA release and may change\. We welcome your feedback while the design is still open$/,
   );
+  // Deno does not apply Node's --no-warnings to process.emitWarning().
+  if (RUNTIME === 'deno') return;
   r = runNode(script, 30000, ['--no-warnings']);
   assert.equal(r.status, 0, r.stderr);
   assert.ok(!r.stderr.includes('ExperimentalWarning'), r.stderr);

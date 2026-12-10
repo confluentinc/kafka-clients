@@ -29,6 +29,13 @@ const {
   loadAddon,
   platformKey,
 } = require('../../../dist/internal/native_loader');
+const { RUNTIME, RUNTIME_NAME } = require('../../_runtime');
+
+// The process's shared objects come from Node's diagnostic report: Bun's
+// lists none, and Deno's has no such list.
+const NO_SHARED_OBJECTS =
+  RUNTIME === 'node' ? false : `${RUNTIME_NAME}'s process.report lists no shared objects, so the loaded addon file cannot be read`;
+if (NO_SHARED_OBJECTS) console.log(`skipping the check of the addon file this checkout loads: ${NO_SHARED_OBJECTS}`);
 
 /**
  * A process report whose header has `glibcVersionRuntime` (or not), recording excludeNetwork at the call.
@@ -204,7 +211,7 @@ test('when nothing loads, the error names the platform package, the usual causes
   );
 });
 
-test('this checkout loads its development build, as an instance of its own', () => {
+(NO_SHARED_OBJECTS ? test.skip : test)('this checkout loads its development build, as an instance of its own', () => {
   // The unit tests run against native/build/Release/ (`make -C javascript build`).
   // src/internal/native.ts loads it with process.dlopen, an addon instance of
   // this copy of the package's own, never through require(), whose cache would
