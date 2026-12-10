@@ -40,7 +40,6 @@ use crate::common::record::internal::RecordBatch;
 use crate::common::record::internal::SimpleRecord;
 use crate::common::record::internal::StagingCharge;
 use crate::common::utils::internals::ByteBufferOutputStream;
-use crate::common::utils::internals::cpu_pool;
 
 /// Estimation factor to account for compression overhead.
 const COMPRESSION_RATE_ESTIMATION_FACTOR: f32 = 1.05;
@@ -56,7 +55,7 @@ const MAX_INITIAL_STAGING_CAPACITY: usize = 64 * 1024;
 /// codec, stages the uncompressed records instead and compresses them as one block once the batch
 /// is closed for appends ([`PendingCompression`]), straight into the batch's buffer after the
 /// header slot, so the batch-level work leaves the caller of `send()`. The producer starts that
-/// compression on the CPU pool when a node's batches total at least
+/// compression on the CPU pool when the batches of a node's next request total at least
 /// `cpu_pool::MIN_COMPRESSION_JOB_BYTES` staged; otherwise `close()` compresses the records in
 /// place on its caller, the Sender task as it drains the batch. A builder over a chunked stream
 /// compresses as Java does, through the codec's writer as each record is appended
@@ -648,19 +647,12 @@ impl MemoryRecordsBuilder {
     ///
     /// # Translation notes
     ///
-    /// Staged records start compressing on the CPU pool here when they are at least
-    /// `cpu_pool::MIN_COMPRESSION_JOB_BYTES`, and `close()` takes the result; fewer are left to
-    /// `close()`, which compresses them in place on its caller. Over a chunked stream this finishes
-    /// the codec's stream, as Java.
+    /// Staged records are not compressed here: the producer starts their compression on the CPU
+    /// pool with the other batches of the node's next request, or `close()` compresses them in
+    /// place on its caller. Over a chunked stream this finishes the codec's stream, as Java.
     #[doc(alias = "org.apache.kafka.common.record.internal.MemoryRecordsBuilder#closeForRecordAppends")]
     pub fn close_for_record_appends(&mut self) {
-        if let Some(pending) = self.close_for_record_appends_deferring_compression()
-            && pending
-                .staged_size()
-                .is_some_and(|staged| staged >= cpu_pool::MIN_COMPRESSION_JOB_BYTES)
-        {
-            PendingCompression::start_group(vec![pending]);
-        }
+        let _not_started = self.close_for_record_appends_deferring_compression();
     }
 
     /// [`close_for_record_appends`](Self::close_for_record_appends) without starting the
@@ -2870,8 +2862,7 @@ mod frozen_buffer_tests {
 
 /// Rust tests for the staged compression: a compressed builder over a single buffer stages its
 /// records uncompressed and compresses them as one block once closed for appends
-/// ([`PendingCompression`]): on the CPU pool when they are at least
-/// `cpu_pool::MIN_COMPRESSION_JOB_BYTES` or when the producer starts them there, otherwise in
+/// ([`PendingCompression`]): on the CPU pool when the producer starts them there, otherwise in
 /// place by `close()`, which writes the result after the header.
 #[cfg(test)]
 mod staged_compression_tests {
@@ -2879,6 +2870,7 @@ mod staged_compression_tests {
 
     use super::*;
     use crate::common::record::internal::Record;
+    use crate::common::utils::internals::cpu_pool;
 
     const CAPACITY: usize = 4096;
 
@@ -2921,8 +2913,8 @@ mod staged_compression_tests {
         }
     }
 
-    /// Fewer staged bytes than `cpu_pool::MIN_COMPRESSION_JOB_BYTES`: closing for appends starts no
-    /// pool job and leaves the compression pending, not started; `close()` compresses the records in
+    /// A batch closed for appends with fewer staged bytes than `cpu_pool::MIN_COMPRESSION_JOB_BYTES`
+    /// starts no pool job and leaves the compression pending, not started; `close()` compresses the records in
     /// place, into the batch's own buffer, with the bytes one write through the codec gives, and the
     /// batch decodes to the records appended.
     #[test]
@@ -2958,10 +2950,11 @@ mod staged_compression_tests {
         }
     }
 
-    /// At least `cpu_pool::MIN_COMPRESSION_JOB_BYTES` staged: closing for appends starts one pool
-    /// job for the batch, and `close()` takes its result, which decodes to the records.
-    #[tokio::test]
-    async fn test_batch_of_the_minimum_starts_a_job_when_closed_for_appends() {
+    /// Even a batch staging `cpu_pool::MIN_COMPRESSION_JOB_BYTES` or more starts no pool job when
+    /// closed for appends: only the producer starts one, for the batches of a node's next request.
+    /// `close()` compresses it in place, and it decodes to the records.
+    #[test]
+    fn test_closing_for_appends_never_starts_a_job() {
         const VALUE: usize = 1000;
         let count = cpu_pool::MIN_COMPRESSION_JOB_BYTES / VALUE + 1;
         for compression in compressions() {
@@ -2972,16 +2965,15 @@ mod staged_compression_tests {
             }
             PendingCompression::take_started_groups_on_this_thread();
             builder.close_for_record_appends();
-            assert_eq!(
-                vec![1],
-                PendingCompression::take_started_groups_on_this_thread(),
+            assert!(
+                PendingCompression::take_started_groups_on_this_thread().is_empty(),
                 "{compression:?}"
             );
-            let pending = Arc::clone(builder.pending_compression().unwrap());
-            pending.wait().await;
+            let pending = builder.pending_compression().expect("closed for appends");
+            assert!(pending.staged_size().unwrap() >= cpu_pool::MIN_COMPRESSION_JOB_BYTES);
             let before = PendingCompression::inline_takes_on_this_thread();
             let records = builder.build();
-            assert_eq!(before, PendingCompression::inline_takes_on_this_thread(), "taken from the pool");
+            assert_eq!(before + 1, PendingCompression::inline_takes_on_this_thread(), "in place");
             assert_eq!(count, records.records().count(), "{compression:?}");
             assert!(records.records().all(|record| record.value() == Some(&[b'v'; VALUE][..])));
         }

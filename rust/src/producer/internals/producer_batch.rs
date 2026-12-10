@@ -289,9 +289,9 @@ impl ProducerBatch {
         // Rust-only: a compressed batch's staged records are charged against `buffer.memory`
         // (`MemoryRecordsBuilder::set_staging_charge`). Without room for them, a batch holding
         // records is full: the accumulator closes it and the record goes to a new batch, whose
-        // allocation waits for memory as any other, the accumulator first starting the
-        // compressions of the batches closed at append, which give their charge back. A new batch's first record is taken all the same, as Java always takes
-        // one, and the batch is closed for appends right after it.
+        // allocation waits for memory as any other, until the Sender drains the closed batches,
+        // whose compression gives their charge back. A new batch's first record is taken all the
+        // same, as Java always takes one, and the batch is closed for appends right after it.
         let staging_covered = self.records_builder.reserve_staging(key, value, headers);
         if !staging_covered && self.record_count > 0 {
             return Err(callback);
@@ -920,8 +920,8 @@ impl ProducerBatch {
     /// # Translation notes
     ///
     /// A compressed batch's staged records are not compressed here: the accumulator starts the
-    /// compressions of a node's closed batches on the CPU pool when they total at least 64 KiB
-    /// staged, and otherwise `close()` compresses them in place on its caller, the Sender's drain
+    /// compressions of the batches of a node's next request on the CPU pool when they total at least
+    /// 64 KiB staged, and otherwise `close()` compresses them in place on its caller, the Sender's drain
     /// (`RecordAccumulator::prepare_drain`).
     #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerBatch#closeForRecordAppends")]
     pub fn close_for_record_appends(&mut self) {
