@@ -30,6 +30,7 @@ import { liveMetrics } from '../internal/live_metrics';
 import { warnPreview } from '../internal/lifecycle';
 import { partitionInfoOf } from '../internal/metadata';
 import { checkSerde, closeSerde, isThenable, SERIALIZER, serializedBytes, serializerFailure } from '../internal/serde';
+import { sendOffsetsToTransaction, transaction, type Refusal } from '../internal/transaction_calls';
 import { ApiError } from '../common/errors/api_error';
 import { KafkaFuture } from '../common/kafka_future';
 import { KafkaError } from '../common/kafka_error';
@@ -38,6 +39,9 @@ import type { Metric } from '../common/metric';
 import type { MetricNameMap } from '../common/metric_name_map';
 import type { PartitionInfo } from '../common/partition_info';
 import { TopicPartition } from '../common/topic_partition';
+import type { TopicPartitionMap } from '../common/topic_partition_map';
+import type { ConsumerGroupMetadata } from '../consumer/consumer_group_metadata';
+import type { OffsetAndMetadata } from '../consumer/offset_and_metadata';
 import type { Serializer } from '../common/serialization/serializer';
 import type { Duration } from '../duration';
 import type { Callback } from './callback';
@@ -138,6 +142,17 @@ const PUMP_EVERY = 64;
 // Java's KafkaProducer.flush() from a delivery callback, which would wait for
 // that callback's own report.
 const FLUSH_IN_CALLBACK = 'KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.';
+
+/**
+ * Java's flush() text for a transaction call made in its producer's own send
+ * callback, which would wait for that callback's report.
+ *
+ * @param method - the call's Java name
+ * @returns the refusal's message
+ */
+function transactionInCallback(method: string): string {
+  return `KafkaProducer.${method}() invocation inside a callback is not permitted because it may lead to deadlock.`;
+}
 
 // Java's untimed close() is close(Duration.ofMillis(Long.MAX_VALUE)), the
 // timeout its warning names.
@@ -348,6 +363,12 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
   #handle: ProducerHandle;
   // The name the send callbacks' marks give this producer.
   readonly #markName = {};
+  // A transaction call in its own send callback would end the transaction and
+  // then wait for that callback's report, so it is refused at once, before
+  // the core, with Java's flush() text naming the call (javascript/CLAUDE.md,
+  // the send callback's mark).
+  readonly #refusal: Refusal = (method) =>
+    inSendCallback(this.#markName) ? new KafkaError({ message: transactionInCallback(method) }) : null;
   // The serializers given, or null: the record's bytes cross as they are.
   // (Typed over unknown: send() reads the record as ProducerRecord<unknown, unknown>.)
   readonly #keySerializer: Serializer<unknown> | null;
@@ -547,6 +568,39 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
   #closeSerializers(): void {
     closeSerde(SERIALIZER, this.#keySerializer, 'keySerializer');
     closeSerde(SERIALIZER, this.#valueSerializer, 'valueSerializer');
+  }
+
+  initTransactions(): Promise<void>;
+  initTransactions(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'init', options, arguments.length, this.#refusal);
+  }
+
+  beginTransaction(): Promise<void>;
+  beginTransaction(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'begin', options, arguments.length, this.#refusal);
+  }
+
+  sendOffsetsToTransaction(options: {
+    /**
+     * The offsets to commit: the next message your application will consume
+     * for each partition.
+     */
+    offsets: TopicPartitionMap<OffsetAndMetadata>;
+    /** The consumer group metadata, from the consumer's `groupMetadata()`. */
+    groupMetadata: ConsumerGroupMetadata;
+  }): Promise<void>;
+  sendOffsetsToTransaction(options: unknown): Promise<void> {
+    return sendOffsetsToTransaction(this.#handle, options, arguments.length, this.#refusal);
+  }
+
+  commitTransaction(): Promise<void>;
+  commitTransaction(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'commit', options, arguments.length, this.#refusal);
+  }
+
+  abortTransaction(): Promise<void>;
+  abortTransaction(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'abort', options, arguments.length, this.#refusal);
   }
 
   send(options: {
