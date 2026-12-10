@@ -165,17 +165,22 @@ function ffiId(cls) {
  * object, and an object a finalized one held is found by a later collection,
  * so each round collects, then turns the event loop ten times, until three
  * rounds in a row read the same count. Without
- * `--expose-gc`, `gc` is taken from a new context once V8's flag is set.
+ * `--expose-gc`, `gc` is taken from a new context once V8's flag is set; on
+ * Bun, whose engine is not V8, it is `Bun.gc(true)`, a full collection.
  *
  * @template T
  * @param {() => T} read the count
  * @returns {Promise<T>} the count once it is stable (at most 20 rounds)
  */
 async function settledAfterGc(read) {
+  // Bun's global, which @types/node does not declare.
+  const bun = /** @type {{ Bun?: { gc(force: boolean): void } }} */ (/** @type {unknown} */ (globalThis)).Bun;
   const gc = /** @type {() => void} */ (
     typeof globalThis.gc === 'function'
       ? globalThis.gc
-      : (require('node:v8').setFlagsFromString('--expose-gc'), require('node:vm').runInNewContext('gc'))
+      : bun !== undefined
+        ? () => bun.gc(true)
+        : (require('node:v8').setFlagsFromString('--expose-gc'), require('node:vm').runInNewContext('gc'))
   );
   const turn = () => new Promise((resolve) => setImmediate(resolve));
   let previous = '';

@@ -82,7 +82,8 @@ function checkMapSize(map, a, sameAsA, b) {
   assert.equal(map.size, 1);
   map.clear();
   assert.equal(map.size, 0);
-  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  // The engine's TypeError, whose message JavaScriptCore (Bun) adds to.
+  assert.throws(() => map.size(), { constructor: TypeError, message: /^map\.size is not a function/ });
   assert.throws(() => {
     map.size = 5;
   }, TypeError);

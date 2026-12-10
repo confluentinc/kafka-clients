@@ -47,6 +47,12 @@ const {
 } = require('@confluentinc/kafka-javascript');
 const { KafkaFuture } = require('@confluentinc/kafka-javascript/common');
 const { createFuture, internalFuture } = require('../../_internal');
+const { RUNTIME } = require('../../_runtime');
+
+// A pending timer shows in process.getActiveResourcesInfo(), whose list Bun
+// leaves empty.
+const NO_TIMER_INFO = RUNTIME === 'bun' ? "Bun's process.getActiveResourcesInfo() lists no timers" : false;
+if (NO_TIMER_INFO) console.log(`skipping the check that get(timeout) clears its timer: ${NO_TIMER_INFO}`);
 
 // Java's get(5, TimeUnit.MINUTES).
 const WAIT = 5 * 60 * 1000;
@@ -1310,7 +1316,7 @@ test('toCompletionStage settles with the future: the value, or the failure itsel
 
 // --- The timed get ------------------------------------------------------------
 
-test('get(timeout) resolves when the future completes in time, and clears its timer', async () => {
+(NO_TIMER_INFO ? test.skip : test)('get(timeout) resolves when the future completes in time, and clears its timer', async () => {
   const future = newFuture();
   const got = future.get(60_000);
   const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;

@@ -475,8 +475,8 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
     assert.ok(stdout.startsWith(`Partition ${topic}-0: 1 active producers\n  producer id `), stdout);
     const producerId = between(stdout, 'producer id ', ',');
     const producerEpoch = between(stdout, 'producer epoch ', ',');
-    // The JavaScript producer has no transactions: fencing a transactional id
-    // registers it, with no transaction open.
+    // No producer has used the transactional id: fencing it registers it, with
+    // no transaction open.
     let stderr = failed(run('describe_transactions', [transactionalId]), 1);
     assert.ok(
       stderr.includes(
