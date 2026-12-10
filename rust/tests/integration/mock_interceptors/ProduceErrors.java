@@ -21,27 +21,50 @@ import io.confluent.kafka.mockinjector.api.Interceptors;
 import io.confluent.kafka.mockinjector.api.MockInterceptor;
 import io.confluent.kafka.mockinjector.api.RegistrationId;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import net.bytebuddy.agent.builder.AgentBuilder;
 import net.bytebuddy.asm.Advice;
 import org.apache.kafka.common.protocol.Errors;
+import org.apache.kafka.network.Request;
 
 /**
- * Answers the next {@code COUNT} Produce requests a broker receives with {@code ERROR}, the
- * mocked behaviour of librdkafka's {@code rd_kafka_mock_push_request_errors}.
+ * Answers the next {@code COUNT} Produce requests a broker receives from the client
+ * {@code CLIENT_ID} with {@code ERROR}, the mocked behaviour of librdkafka's
+ * {@code rd_kafka_mock_push_request_errors}.
  *
- * <p>The test substitutes {@code COUNT} and {@code ERROR} before uploading. Each broker runs
- * its own instance, so each broker fails its own next {@code COUNT} Produce requests.
+ * <p>The test substitutes {@code CLIENT_ID}, {@code COUNT} and {@code ERROR} before uploading.
+ * Each broker runs its own instance, so each broker fails its own next {@code COUNT} Produce
+ * requests from that client. Requests from every other client, such as those of the other
+ * tests sharing a pooled cluster, are answered as usual.
  *
  * <p>The advice throws the error's exception, which {@code KafkaApis#handle} catches and
  * answers through {@code RequestHandlerHelper#handleError}: an error response for every
  * partition of the request, with the error's code.
  */
-public class ProduceErrors implements MockInterceptor, BooleanSupplier {
+public class ProduceErrors implements MockInterceptor, Predicate<String> {
+    /** The {@code client.id} whose requests fail; substituted by the test. */
+    private static final String CLIENT_ID = "mocked-client";
     /** How many Produce requests fail; substituted by the test. */
     private static final int COUNT = 3;
 
-    private final AtomicInteger remaining = new AtomicInteger(COUNT);
+    private final String clientId;
+    private final AtomicInteger remaining;
+
+    /** The instance the agent creates for an upload: {@code CLIENT_ID} and {@code COUNT}. */
+    public ProduceErrors() {
+        this(CLIENT_ID, COUNT);
+    }
+
+    /**
+     * An instance for a caller that installs the compiled class itself.
+     *
+     * @param clientId the {@code client.id} whose Produce requests fail
+     * @param count how many of them fail
+     */
+    public ProduceErrors(String clientId, int count) {
+        this.clientId = clientId;
+        this.remaining = new AtomicInteger(count);
+    }
 
     @Override
     public AgentBuilder configure(AgentBuilder builder, String registrationId) {
@@ -50,17 +73,28 @@ public class ProduceErrors implements MockInterceptor, BooleanSupplier {
                         .advice(named("handleProduceRequest"), Enter.class.getName()));
     }
 
-    /** Whether the current Produce request fails: true for the first {@code COUNT} calls. */
+    /**
+     * Whether a Produce request from {@code requestClientId} fails: true for the first
+     * {@code COUNT} requests from the mocked client, false for every other client.
+     */
     @Override
-    public boolean getAsBoolean() {
-        return remaining.getAndDecrement() > 0;
+    public boolean test(String requestClientId) {
+        return clientId.equals(requestClientId) && remaining.getAndDecrement() > 0;
     }
 
-    /** Inlined into {@code KafkaApis#handleProduceRequest(Request, RequestLocal)}. */
+    /**
+     * Inlined into {@code KafkaApis#handleProduceRequest(Request, RequestLocal)}.
+     *
+     * <p>{@code Interceptors.get} is {@code null} once the registration is deleted: a request
+     * already running the rewritten method may still get here, and must then be answered as
+     * usual, whichever client sent it.
+     */
     public static class Enter {
         @Advice.OnMethodEnter
-        static void enter(@RegistrationId String id) {
-            if (((BooleanSupplier) Interceptors.get(id)).getAsBoolean()) {
+        @SuppressWarnings("unchecked")
+        static void enter(@RegistrationId String id, @Advice.Argument(0) Request request) {
+            Predicate<String> fails = (Predicate<String>) Interceptors.get(id);
+            if (fails != null && fails.test(request.context().clientId())) {
                 throw Errors.KAFKA_STORAGE_ERROR.exception();
             }
         }

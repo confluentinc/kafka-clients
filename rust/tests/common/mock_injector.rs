@@ -23,8 +23,12 @@
 //! every node ([`super::kafka_cluster::KafkaCluster::mock_injector_all`]), for
 //! a behaviour that must not depend on which broker a request reaches.
 //!
-//! An interceptor changes the broker for every client of it: inject only on a
-//! dedicated cluster (`ClusterConfig { dedicated: true, .. }`), and delete the
+//! An interceptor changes the broker for every client of it, and pooled
+//! clusters are shared by tests running in parallel. So an interceptor acts
+//! only on the requests of the test's own clients, which it tells apart by
+//! their `client.id` (`TestContext::client_id`, read in the advice from
+//! `org.apache.kafka.network.Request#context()`), or the test runs on a
+//! dedicated cluster (`ClusterConfig { dedicated: true, .. }`). Delete the
 //! registration at the end of the test. Each registration has its own state,
 //! so a new upload starts from a fresh interceptor instance.
 

@@ -342,6 +342,13 @@ impl TestContext {
         format!("{}_{}", self.prefix, base_name)
     }
 
+    /// Generate a unique `client.id` for this test, so a broker can tell its
+    /// requests from those of the other tests sharing the cluster (a
+    /// MockInjector interceptor filters on it).
+    pub fn client_id(&self, base_name: &str) -> String {
+        format!("{}_{}", self.prefix, base_name)
+    }
+
     /// Clean up all resources created during this test.
     ///
     /// Currently a no-op since we do not have an admin client yet.

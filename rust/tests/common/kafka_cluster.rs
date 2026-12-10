@@ -1566,11 +1566,13 @@ impl KafkaCluster {
     /// The client of `node_id`'s MockInjector (a broker or a controller), to
     /// change how that one node answers; connected at its first call.
     ///
-    /// A test that injects must run on a dedicated cluster
-    /// (`ClusterConfig { dedicated: true, .. }`), never a pooled one: an
-    /// interceptor changes the broker for every test sharing it. A broker
-    /// restarted by [`Self::start_broker`] keeps its MockInjector port but
-    /// loses its registrations with its JVM.
+    /// An interceptor changes the node for every client of it, and a pooled
+    /// cluster is shared by tests running in parallel: on a pooled cluster the
+    /// interceptor must act only on the requests of the test's own clients,
+    /// for example by matching a `client.id` from
+    /// [`super::test_context::TestContext::client_id`]. A broker restarted by
+    /// [`Self::start_broker`] keeps its MockInjector port but loses its
+    /// registrations with its JVM.
     ///
     /// # Panics
     ///
@@ -1587,8 +1589,9 @@ impl KafkaCluster {
 
     /// One [`MockInjector`] per node of the cluster, controllers included, in
     /// node-id order, for an interceptor that must act whichever node a
-    /// request reaches. The same rules as [`Self::mock_injector`] apply: a
-    /// dedicated cluster only, and registrations lost on a broker restart.
+    /// request reaches. The same rules as [`Self::mock_injector`] apply: only
+    /// the test's own clients on a pooled cluster, and registrations lost on
+    /// a broker restart.
     pub fn mock_injector_all(&self) -> ClusterMockInjector {
         ClusterMockInjector::new(
             self.mock_injector_ports
