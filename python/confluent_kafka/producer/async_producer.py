@@ -86,9 +86,12 @@ from confluent_kafka._errors import from_ffi_error
 from confluent_kafka._native_copy import not_copyable
 from confluent_kafka.common.errors.timeout_error import TimeoutError as KafkaTimeoutError
 from confluent_kafka.common.kafka_error import KafkaError
-from confluent_kafka.common.kafka_future import _PENDING, AsyncKafkaFuture, _FutureState
+from confluent_kafka.common.kafka_future import _PENDING, _VALUE, AsyncKafkaFuture, _FutureState
+from confluent_kafka.common.topic_partition import TopicPartition
+from confluent_kafka.illegal_state_error import IllegalStateError
 
 from ._base import (
+    CLOSED_MESSAGE,
     FLUSH_IN_CALLBACK_MESSAGE,
     LONG_MAX_VALUE,
     _ProducerState,
@@ -106,6 +109,8 @@ from ._send import (
     MetadataTuple,
     check_callback,
     completion_to_python,
+    enter_scope,
+    leave_scope,
     run_callback,
 )
 from ._record_future import AsyncRecordFuture, complete_record
@@ -113,7 +118,7 @@ from .record_metadata import RecordMetadata
 
 if TYPE_CHECKING:
     from confluent_kafka import Duration
-    from confluent_kafka.common import MetricName, PartitionInfo, TopicPartition
+    from confluent_kafka.common import MetricName, PartitionInfo
     from confluent_kafka.common.metric import Metric
     from confluent_kafka.consumer import ConsumerGroupMetadata, OffsetAndMetadata
 
@@ -164,6 +169,9 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 # A record's handover not yet resolved (see _AsyncRecord.outcome).
 _HANDOVER_PENDING: Any = object()
+
+# What RecordMetadata._from_ffi builds an instance with (see _AsyncRecord.__call__).
+_object_new: Callable[[type[RecordMetadata]], RecordMetadata] = object.__new__
 
 
 async def _await_all(loop: asyncio.AbstractEventLoop,
@@ -327,22 +335,74 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
     def _complete_future(self) -> None:
         """Complete the record's future, on its loop, once its callback has
         returned: its dependants and the inner ``asyncio.Future`` of a waiting
-        ``get()`` are released there. Then untrack it (see
+        ``get()`` are released there, inside the producer's callback scope
+        (``_send.enter_scope``), as in its pump. Then untrack it (see
         _ProducerState._track)."""
-        complete_record(self, self._metadata, self._exception)
-        self._producer._discard_future(self)
+        producer = self._producer
+        previous = enter_scope(producer)
+        try:
+            complete_record(self, self._metadata, self._exception)
+        finally:
+            leave_scope(previous)
+        producer._discard_future(self)
 
     def __call__(self, metadata_tuple: MetadataTuple | None, error: int,
                  callback_id: int) -> bool | None:
         # The error handle is borrowed: converted during the call. Returns True
         # when the report comes later, raises the callback's exception for the C
         # extension to report (see _send).
-        metadata, exception = completion_to_python(metadata_tuple, error, self._topic,
-                                                   self._partition)
-        outcome = self._complete(metadata, exception, callback_id)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
+        producer = self._producer
+        if (error or metadata_tuple is None or self._loop is not producer._pump_loop
+                or producer._busy or self._fired):
+            metadata, exception = completion_to_python(metadata_tuple, error, self._topic,
+                                                       self._partition)
+            outcome = self._complete(metadata, exception, callback_id)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        # The common case, in one call: a delivered record completed by the
+        # pump on the record's own loop, the producer's (see AsyncProducer._pump),
+        # with no completion buffered or awaited before it on any loop. It is
+        # what the calls above do there -- _complete, _deliver's inline case,
+        # _run_inline and _complete_future -- without the locks they take:
+        # the pump is the only drainer (_drain_lock; Producer_destroy runs only
+        # after its last use), so this record cannot be completed meanwhile,
+        # and only the loop's own thread makes a loop busy while it is open.
+        # The metadata is RecordMetadata._from_ffi's, over the TopicPartition
+        # the pump run shares per partition; the callback scope is the pump's.
+        topic, partition, offset, timestamp, key_size, value_size = metadata_tuple
+        partitions = producer._pump_partitions
+        key = (topic, partition)
+        tp = partitions.get(key)
+        if tp is None:
+            tp = partitions[key] = TopicPartition._of(topic, partition)
+        metadata = _object_new(RecordMetadata)
+        metadata._offset = offset
+        metadata._timestamp = timestamp
+        metadata._serialized_key_size = key_size
+        metadata._serialized_value_size = value_size
+        metadata._topic_partition = tp
+        self._fired = True
+        failure: Exception | None = None
+        callback = self._callback
+        if callback is not None:
+            try:
+                result = callback(metadata=metadata, exception=None)
+            except Exception as exc:  # noqa: BLE001 - reported to the core
+                failure = exc
+            else:
+                # A plain callback returns None: no awaitable check for it.
+                if result is not None and inspect.isawaitable(result):
+                    self._metadata = metadata
+                    self._exception = None
+                    self._callback_id = callback_id
+                    producer._await_callback(self._loop, self, result)
+                    return True
+        self._settle(_VALUE, metadata)
+        producer._discard_future(self)
+        if failure is not None:
+            raise failure
+        return None
 
     def resolve(self, error: int) -> None:
         """The handover: the error the Rust send() returned, if any, which
@@ -447,6 +507,14 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         # still drains, the second drainer blocking in the native call with the
         # GIL held. Reentrant: a callback's own send() pumps on entry.
         self._drain_lock = threading.RLock()
+        # While the pump runs on the bound loop: that loop, whose records the
+        # pump completes in one call (see _AsyncRecord.__call__), and the
+        # TopicPartitions their metadata share, one per partition, for that
+        # run only, as Java completes a batch's records over one
+        # TopicPartition. None and an unused dict outside a pump and off the
+        # loop.
+        self._pump_loop: asyncio.AbstractEventLoop | None = None
+        self._pump_partitions: dict[tuple[str, int], TopicPartition] = {}
         # The socket pair the loop watches for the native producer's wake-ups
         # (see _install_wake), set once the loop is bound; None before, once the
         # producer is destroyed, and when the loop cannot watch a socket.
@@ -490,12 +558,29 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         """Run the producer's queued callbacks on this thread, once the native
         producer exists and until it is destroyed: on the producer's loop, or
         on the helper thread once that loop has closed (see
-        :meth:`_schedule_pump`), which also drops what the loop left."""
+        :meth:`_schedule_pump`), which also drops what the loop left.
+
+        The run is inside the producer's callback scope
+        (``_send.enter_scope``): the ``send()`` callbacks and the dependants of
+        the records' futures it runs see ``in_callback`` true for the producer,
+        as on the sync producer's completion thread. On the bound loop, its
+        records complete through :meth:`_AsyncRecord.__call__`'s fast path."""
         with self._pump_use() as counted:
             if not counted:
                 return
             with self._drain_lock:
-                _lib.Producer__execute_callbacks(self._c_producer)
+                # Restored after: a pump runs inside another when a callback's
+                # own send() pumps on entry (an eagerly started async def one).
+                outer = (self._pump_loop, self._pump_partitions)
+                running = _running_loop()
+                self._pump_loop = running if running is self._binding.loop else None
+                self._pump_partitions = {}
+                previous = enter_scope(self)
+                try:
+                    _lib.Producer__execute_callbacks(self._c_producer)
+                finally:
+                    leave_scope(previous)
+                    self._pump_loop, self._pump_partitions = outer
         loop = self._binding.loop
         if loop is not None and loop.is_closed():
             self._undelivered.free_closed()
@@ -699,7 +784,13 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         with self._pending_lock:
             self._busy.add(loop)
             self._awaiting[loop] = item
-        task = loop.create_task(run())
+        # The callback's body runs in its own task, outside the pump's callback
+        # scope, also when an eager task factory starts it right here.
+        previous = enter_scope(None)
+        try:
+            task = loop.create_task(run())
+        finally:
+            leave_scope(previous)
         self._callback_tasks.add(task)
 
         def done(task: asyncio.Task[None]) -> None:
@@ -800,7 +891,10 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         makes ``get()`` raise ``ExecutionError`` from the error. ``cancel()``
         returns ``False`` and cancels nothing, as Java's ``FutureRecordMetadata``;
         the future's ``then_apply`` functions and ``when_complete`` actions run
-        on the event loop, once the record's callback has returned. The
+        on the event loop, once the record's callback has returned, and count
+        as the producer's completions as the callback does: a
+        ``KafkaProducer.send()`` made from them hands its record over on the
+        loop's thread (see ``Producer``). The
         ``callback`` runs on the event loop, before the future completes, and
         must not block it. By rule 3 it may be an :class:`AsyncCallback` (an
         ``async def``): it is then
@@ -818,13 +912,21 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         awaited one does not finish) and its future does not complete."""
         if callback is MISSING:
             callback = None  # Java's send(record) passes null
-        self._check_not_closed()
+        if self._closed:  # _check_not_closed(), inline: it runs for every record
+            raise IllegalStateError(message=CLOSED_MESSAGE)
         if callback is not None:
             check_callback(callback)
         # Before the serializers, so a call from another loop has no effect.
         # The pump runs on every _PUMP_EVERY-th send taken at once in a row
-        # and on the first after a suspension; the others only count.
-        loop = self._enter(self._fast_path_sends % self._PUMP_EVERY == 0)
+        # and on the first after a suspension; the others only count, and on
+        # the bound loop, its socket pair given, need nothing else of _enter.
+        # The bound loop is read without LoopBinding's lock: only
+        # bind_for_close() rebinds, and only away from a closed loop, which
+        # runs no call.
+        pump = self._fast_path_sends % self._PUMP_EVERY == 0
+        loop = asyncio.get_running_loop()
+        if pump or self._binding._loop is not loop or not self._wake_tried:
+            loop = self._enter(pump)
         if self._fast_path_sends >= self._FAST_PATH_YIELD_EVERY:
             # Before the record is touched: a task cancelled here has sent
             # nothing (see _FAST_PATH_YIELD_EVERY).
@@ -844,10 +946,21 @@ class AsyncProducer(Generic[K, V], _ProducerState):
             # it: sent.resolve runs inside the call for a record taken or
             # refused at once (sent.outcome is then set before it is read),
             # from the pump otherwise.
-            raise_if_error(_lib.Producer_send_cb(c_producer, native, sent, sent.resolve))
+            error = _lib.Producer_send_cb(c_producer, native, sent, sent.resolve)
+        if error:
+            raise_if_error(error)
         outcome = sent.outcome
-        # Taken or refused at once: one more send without a suspension. Queued:
-        # the await below suspends, so the loop gets its turn anyway.
+        if outcome is None:
+            # Taken at once, the common case: one more send without a
+            # suspension, and the future tracked as _track does, inline.
+            self._fast_path_sends += 1
+            futures = self._futures
+            futures.add(sent)
+            if sent._state != _PENDING:  # completed already: untracked at once
+                futures.discard(sent)
+            return sent
+        # Refused at once: one more send without a suspension. Queued: the
+        # await below suspends, so the loop gets its turn anyway.
         self._fast_path_sends = 0 if outcome is _HANDOVER_PENDING else self._fast_path_sends + 1
         try:
             if outcome is _HANDOVER_PENDING:
