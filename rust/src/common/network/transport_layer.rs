@@ -85,6 +85,17 @@ impl ops::BitAnd for InterestOps {
     }
 }
 
+/// The result of a [`TransportLayer::try_read_append`] that appended
+/// `appended` bytes before its last read returned `result`: partial progress
+/// is reported, and the EOF or `WouldBlock` resurfaces on the next call.
+pub(crate) fn report_partial_read(result: io::Result<usize>, appended: usize) -> io::Result<usize> {
+    match result {
+        Ok(0) if appended > 0 => Ok(appended),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock && appended > 0 => Ok(appended),
+        other => other,
+    }
+}
+
 /// Transport layer for underlying network communication.
 ///
 /// Provides async read/write operations on a TCP connection along with
@@ -259,13 +270,7 @@ pub trait TransportLayer: Send + Sync {
             }
         };
         buf.truncate(filled);
-        match result {
-            // EOF or WouldBlock after partial progress: report the progress;
-            // the terminal condition resurfaces on the next call.
-            Ok(0) if filled > start => Ok(filled - start),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && filled > start => Ok(filled - start),
-            other => other,
-        }
+        report_partial_read(result, filled - start)
     }
 
     /// Writes data to this channel from the given buffer.

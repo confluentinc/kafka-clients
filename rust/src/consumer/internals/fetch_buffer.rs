@@ -37,7 +37,7 @@
 
 #![cfg_attr(not(test), expect(dead_code))]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -59,6 +59,13 @@ pub(crate) struct FetchBuffer {
     inner: Mutex<FetchBufferInner>,
     notify: Notify,
     wokenup: AtomicBool,
+    /// The partitions of the fetch request in flight to each node, published
+    /// by `AbstractFetch`.
+    ///
+    /// Rust-only (no Java field): the completion of a request in flight wakes
+    /// this buffer, so the application task need not bound its wait for these
+    /// partitions by `retry.backoff.ms`.
+    in_flight_partitions: Mutex<HashMap<i32, Vec<TopicPartition>>>,
 }
 
 #[derive(Debug, Default)]
@@ -105,7 +112,21 @@ impl FetchBuffer {
             inner: Mutex::new(FetchBufferInner::default()),
             notify: Notify::new(),
             wokenup: AtomicBool::new(false),
+            in_flight_partitions: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn set_in_flight_partitions(&self, node_id: i32, partitions: Vec<TopicPartition>) {
+        self.in_flight_partitions.lock().unwrap().insert(node_id, partitions);
+    }
+
+    pub(crate) fn clear_in_flight_partitions(&self, node_id: i32) {
+        self.in_flight_partitions.lock().unwrap().remove(&node_id);
+    }
+
+    /// The partitions some request in flight is fetching.
+    pub(crate) fn in_flight_partitions(&self) -> HashSet<TopicPartition> {
+        self.in_flight_partitions.lock().unwrap().values().flatten().cloned().collect()
     }
 
     /// Returns true if there are no completed fetches pending return to
