@@ -47,12 +47,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use confluent_kafka::admin::{AlterClientQuotasOptions, DescribeClientQuotasOptions};
+use confluent_kafka::admin::{
+    AlterClientQuotasOptions, CreateTopicsOptions, DeleteTopicsOptions, DescribeClientQuotasOptions, NewTopic,
+};
 use confluent_kafka::common::quota::{
     ClientQuotaAlteration, ClientQuotaEntity, ClientQuotaFilter, ClientQuotaFilterComponent, Op,
 };
 
-use crate::common::admin_backend::{AdminBackend, admin_for, all_of_exactly};
+use crate::common::admin_backend::{AdminBackend, admin_config_for, admin_for, all_of_exactly};
 use crate::common::backend_factory::AdminBackendFactory;
 use crate::common::test_context::TestContext;
 use crate::common::test_utils::wait_until_true_with_timeout;
@@ -67,6 +69,7 @@ const QUOTA_PROPAGATION_TIMEOUT_MS: u64 = 5_000;
 const QUOTA_PROPAGATION_PAUSE_MS: u64 = 100;
 
 const CONSUMER_BYTE_RATE: &str = "consumer_byte_rate";
+const CONTROLLER_MUTATION_RATE: &str = "controller_mutation_rate";
 const PRODUCER_BYTE_RATE: &str = "producer_byte_rate";
 
 /// Constructs a client-id quota entity.
@@ -400,6 +403,119 @@ async fn entity_type_filter_returns_only_matching_entities<F: AdminBackendFactor
     ctx.cleanup().await;
 }
 
+/// A `controller_mutation_rate` quota set for one `client.id` throttles that
+/// client's topic creations, and only that client's.
+///
+/// Java's `client.id` is what a client-id quota entity names: the broker keys
+/// the quota on the request header's client id, which the admin client sends
+/// from its `client.id` config. With `retry_on_quota_violation=false`
+/// (`CreateTopicsOptions#retryOnQuotaViolation(false)`), Java's
+/// `KafkaAdminClient#createTopics` fails a throttled topic's future with
+/// `ThrottlingQuotaExceededException` instead of retrying it. A tiny rate lets
+/// the first creation through and throttles the next ones, from that client id
+/// only: a client of another id creates its topic unthrottled.
+async fn client_id_controller_mutation_quota_throttles_only_that_client<F: AdminBackendFactory>(
+    ctx: &mut TestContext,
+    factory: &F,
+) {
+    let setup = admin_for(factory, ctx).await;
+    let backend = factory.name();
+
+    let throttled_id = ctx.group_id("quota_mutation_client");
+    let other_id = ctx.group_id("quota_mutation_other");
+    let entity = client_id_entity(&throttled_id);
+    alter(
+        &setup,
+        &entity,
+        vec![Op::new(CONTROLLER_MUTATION_RATE, Some(0.1))],
+        "alterClientQuotas setting controller_mutation_rate",
+    )
+    .await;
+    wait_for_value(&setup, &client_id_filter(&throttled_id), &entity, CONTROLLER_MUTATION_RATE, 0.1).await;
+
+    let with_client_id = |id: &str| {
+        let mut config = admin_config_for(factory, ctx);
+        config.insert("client.id".to_string(), id.to_string());
+        config
+    };
+    let throttled = factory
+        .create(with_client_id(&throttled_id))
+        .await
+        .unwrap_or_else(|e| panic!("{backend} backend: create admin client {throttled_id}: {e}"));
+    let other = factory
+        .create(with_client_id(&other_id))
+        .await
+        .unwrap_or_else(|e| panic!("{backend} backend: create admin client {other_id}: {e}"));
+    let no_retry = || CreateTopicsOptions::new().set_retry_on_quota_violation(false);
+    let mut topics = Vec::new();
+
+    // Each topic is 10 partition mutations, far over 0.1 a second: once one is
+    // created, the next one of this client id is throttled.
+    let mut throttled_error = None;
+    for i in 0..5 {
+        let topic = ctx.topic(&format!("quota_mutation_{i}"));
+        topics.push(topic.clone());
+        let created = throttled
+            .create_topics(
+                &[NewTopic::with_num_partitions_replication_factor(
+                    topic.clone(),
+                    Some(10),
+                    Some(1),
+                )],
+                no_retry(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{backend} backend: createTopics {topic}: {e}"));
+        if let Err(e) = &created[&topic] {
+            throttled_error = Some(e.clone());
+            break;
+        }
+    }
+    let error = throttled_error
+        .unwrap_or_else(|| panic!("{backend} backend: no createTopics of client id {throttled_id} was throttled"));
+    assert!(
+        error.is_throttling_quota_exceeded_error(),
+        "{backend} backend: a throttled createTopics should fail with ThrottlingQuotaExceededError, got {error:?}"
+    );
+
+    // Another client id is not throttled.
+    let unthrottled = ctx.topic("quota_mutation_other");
+    topics.push(unthrottled.clone());
+    let created = other
+        .create_topics(
+            &[NewTopic::with_num_partitions_replication_factor(
+                unthrottled.clone(),
+                Some(10),
+                Some(1),
+            )],
+            no_retry(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{backend} backend: createTopics {unthrottled}: {e}"));
+    if let Err(e) = &created[&unthrottled] {
+        panic!("{backend} backend: client id {other_id} must not be throttled, got {e:?}");
+    }
+
+    // Remove the quota and the topics this scenario made.
+    alter(
+        &setup,
+        &entity,
+        vec![Op::new(CONTROLLER_MUTATION_RATE, None)],
+        "alterClientQuotas removing controller_mutation_rate",
+    )
+    .await;
+    wait_for_absence(&setup, &client_id_filter(&throttled_id), &entity, CONTROLLER_MUTATION_RATE).await;
+    let _ = setup.delete_topics(&topics, DeleteTopicsOptions::new()).await;
+
+    for admin in [throttled, other, setup] {
+        admin
+            .close(Some(Duration::from_secs(5)))
+            .await
+            .unwrap_or_else(|e| panic!("{backend} backend: close: {e}"));
+    }
+    ctx.cleanup().await;
+}
+
 multilanguage_admin_test!(
     test_alter_then_describe_round_trips_a_byte_rate_quota,
     alter_then_describe_round_trips_a_byte_rate_quota
@@ -408,4 +524,8 @@ multilanguage_admin_test!(test_remove_is_not_a_zero_quota, remove_is_not_a_zero_
 multilanguage_admin_test!(
     test_entity_type_filter_returns_only_matching_entities,
     entity_type_filter_returns_only_matching_entities
+);
+multilanguage_admin_test!(
+    test_client_id_controller_mutation_quota_throttles_only_that_client,
+    client_id_controller_mutation_quota_throttles_only_that_client
 );
