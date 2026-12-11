@@ -51,6 +51,7 @@ mod consumer_test;
 mod consumer_topic_creation_test;
 mod integrity_test;
 mod mock_errors_test;
+mod mock_injector_test;
 #[cfg(feature = "multilanguage-tests")]
 mod multilanguage_admin_test;
 #[cfg(feature = "multilanguage-tests")]
