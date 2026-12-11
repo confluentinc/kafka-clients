@@ -195,7 +195,7 @@ static void test_null_list_reports_java_s_error(void) {
     kafka_consumer_Consumer_t *consumer = kafka_consumer_MockConsumer__as_Consumer_err(mock, &err);
     assert_ok(err);
 
-    kafka_consumer_Consumer_assign(consumer, NULL, &err);
+    kafka_consumer_Consumer_assign(consumer, NULL, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     kafka_common_Error_t *read_err = NULL;
     int32_t kind = kafka_common_Error__enum_err(err, &read_err);
@@ -210,7 +210,7 @@ static void test_null_list_reports_java_s_error(void) {
     free(blocking_message);
 
     kafka_common_Error_t *delivered = NULL;
-    kafka_consumer_Consumer_assign_cb(consumer, NULL, on_assigned, &delivered);
+    kafka_consumer_Consumer_assign_cb(consumer, NULL, NULL, on_assigned, &delivered);
     for (int i = 0; i < 1000 && delivered == NULL; i++) {
         int32_t ran = kafka_consumer_Consumer__execute_callbacks_err(consumer, &err);
         assert_ok(err);
@@ -243,7 +243,7 @@ static void test_null_handle_in_a_cb_twin_completes_inline(void) {
     kafka_List_t *partitions = kafka_List_new_err(&err);
     assert_ok(err);
     kafka_common_Error_t *delivered = NULL;
-    kafka_consumer_Consumer_assign_cb(NULL, partitions, on_assigned, &delivered);
+    kafka_consumer_Consumer_assign_cb(NULL, partitions, NULL, on_assigned, &delivered);
     assert_null_pointer(delivered, "self_ must not be null");
     kafka_List_destroy_err(partitions, &err);
     assert_ok(err);
@@ -258,10 +258,10 @@ static void on_sent(kafka_common_KafkaFuture_t *value, kafka_common_Error_t *err
  * `send_cb`, which also reports a value. */
 static void test_null_producer_handle_in_a_cb_export_completes_inline(void) {
     kafka_common_Error_t *delivered = NULL;
-    kafka_producer_KafkaProducer_init_transactions_cb(NULL, on_assigned, &delivered);
+    kafka_producer_KafkaProducer_init_transactions_cb(NULL, NULL, on_assigned, &delivered);
     assert_null_pointer(delivered, "self_ must not be null");
     delivered = NULL;
-    kafka_producer_KafkaProducer_send_cb(NULL, NULL, NULL, on_sent, &delivered);
+    kafka_producer_KafkaProducer_send_cb(NULL, NULL, NULL, NULL, on_sent, &delivered);
     assert_null_pointer(delivered, "self_ must not be null");
 }
 
@@ -309,7 +309,7 @@ static void test_cb_function_completes_through_the_callback_queue(void) {
     TEST_ASSERT_NOT_NULL(admin);
 
     atomic_int fired = 0;
-    kafka_admin_Admin_close_cb(admin, on_closed, &fired);
+    kafka_admin_Admin_close_cb(admin, NULL, on_closed, &fired);
     int32_t executed = 0;
     /* The completion is queued from a Rust task: poll for up to 10 s. */
     for (int i = 0; i < 1000 && atomic_load(&fired) == 0; i++) {
@@ -333,6 +333,127 @@ static void test_cb_function_completes_through_the_callback_queue(void) {
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&fired));
 }
 
+/* What a close completion that destroys its own client saw. */
+typedef struct {
+    kafka_admin_MockAdminClient_t *mock;
+    kafka_common_Error_t *refusal; /* owned */
+    atomic_int fired;
+} destroying_close_t;
+
+static void destroying_on_closed(void *opaque) {
+    destroying_close_t *state = (destroying_close_t *)opaque;
+    kafka_admin_MockAdminClient_destroy_err(state->mock, &state->refusal);
+    atomic_fetch_add(&state->fired, 1);
+}
+
+/* A completion `__execute_callbacks_err` runs may not destroy its client:
+ * the destroy's twin reports a LOCAL_ILLEGAL_STATE, the handle stays valid,
+ * and the client is destroyed once the drain returned. */
+static void test_destroy_inside_a_callback_of_its_client_is_refused(void) {
+    kafka_common_Error_t *err = NULL;
+    kafka_admin_MockAdminClient_Builder_t *builder = kafka_admin_MockAdminClient_create_err(&err);
+    assert_ok(err);
+    destroying_close_t state = {kafka_admin_MockAdminClient_Builder_build(builder, &err), NULL, 0};
+    assert_ok(err);
+    kafka_admin_MockAdminClient_Builder_destroy_err(builder, &err);
+    assert_ok(err);
+    const kafka_admin_Admin_t *admin = kafka_admin_MockAdminClient__as_Admin_err(state.mock, &err);
+    assert_ok(err);
+    kafka_admin_Admin_close_cb(admin, NULL, destroying_on_closed, &state);
+    for (int i = 0; i < 1000 && atomic_load(&state.fired) == 0; i++) {
+        kafka_admin_Admin__execute_callbacks_err(admin, &err);
+        assert_ok(err);
+        if (atomic_load(&state.fired) == 0) {
+            struct timespec pause = {0, 10 * 1000 * 1000};
+            nanosleep(&pause, NULL);
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(1, atomic_load(&state.fired));
+    TEST_ASSERT_NOT_NULL_MESSAGE(state.refusal, "the destroy inside the callback is refused");
+    kafka_common_Error_t *read_err = NULL;
+    TEST_ASSERT_EQUAL_INT(kafka_common_Error_LOCAL_ILLEGAL_STATE, kafka_common_Error__enum_err(state.refusal, &read_err));
+    assert_ok(read_err);
+    const char *message = kafka_common_Error_message_err(state.refusal, &read_err);
+    assert_ok(read_err);
+    TEST_ASSERT_NOT_NULL(strstr(message, "kafka_admin_MockAdminClient_destroy called from inside "
+                                         "kafka_admin_Admin__execute_callbacks_err on the same client"));
+    kafka_common_Error_destroy_err(state.refusal, &read_err);
+    assert_ok(read_err);
+    /* The handle stays valid. */
+    TEST_ASSERT_EQUAL_INT32(0, kafka_admin_Admin__execute_callbacks_err(admin, &err));
+    assert_ok(err);
+    kafka_admin_MockAdminClient_destroy_err(state.mock, &err);
+    assert_ok(err);
+}
+
+/* What a delivery callback that destroys its own producer saw. */
+typedef struct {
+    kafka_producer_MockProducer_t *mock;
+    const kafka_producer_Producer_t *view;
+    kafka_common_Error_t *refusal; /* owned */
+    atomic_int fired;
+} destroying_delivery_t;
+
+static void destroying_delivery(void *self_, const kafka_producer_RecordMetadata_t *metadata,
+                                const kafka_common_Error_t *error,
+                                int64_t callback_id) {
+    (void)metadata;
+    (void)error;
+    destroying_delivery_t *state = (destroying_delivery_t *)self_;
+    kafka_producer_MockProducer_destroy_err(state->mock, &state->refusal);
+    atomic_fetch_add(&state->fired, 1);
+    /* The handle stayed valid: the callback still reports. */
+    kafka_common_Error_t *err = NULL;
+    kafka_producer_Producer__set_callback_result_err(state->view, callback_id, NULL, NULL, &err);
+    assert_ok(err);
+}
+
+/* A callback that a blocking `kafka_common_KafkaFuture_get` of its record's
+ * future runs may not destroy its client either, although no call on the
+ * client is on the thread: the destroy's twin reports a LOCAL_ILLEGAL_STATE,
+ * the callback reports, the get returns the record's metadata, and the
+ * client is destroyed once the get returned. */
+static void test_destroy_inside_a_callback_of_a_future_get_is_refused(void) {
+    kafka_common_Error_t *err = NULL;
+    destroying_delivery_t state = {kafka_producer_MockProducer_with_auto_complete_err(1, &err), NULL, NULL, 0};
+    assert_ok(err);
+    state.view = kafka_producer_MockProducer__as_Producer_err(state.mock, &err);
+    assert_ok(err);
+    kafka_Bytes_t value = {(const uint8_t *)"v", 1};
+    kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new_err("t", &value, &err);
+    assert_ok(err);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async_err(&state, destroying_delivery, &err);
+    assert_ok(err);
+    kafka_common_KafkaFuture_t *future =
+        kafka_producer_Producer_send_with_callback(state.view, record, callback, NULL, &err);
+    assert_ok(err);
+    kafka_producer_ProducerRecord_destroy_err(record, &err);
+    assert_ok(err);
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&state.fired));
+
+    void *metadata = kafka_common_KafkaFuture_get(future, NULL, &err);
+    assert_ok(err);
+    TEST_ASSERT_NOT_NULL_MESSAGE(metadata, "the get returns the record's metadata");
+    TEST_ASSERT_EQUAL_INT(1, atomic_load(&state.fired));
+    TEST_ASSERT_NOT_NULL_MESSAGE(state.refusal, "the destroy inside the callback is refused");
+    kafka_common_Error_t *read_err = NULL;
+    TEST_ASSERT_EQUAL_INT(kafka_common_Error_LOCAL_ILLEGAL_STATE, kafka_common_Error__enum_err(state.refusal, &read_err));
+    assert_ok(read_err);
+    const char *message = kafka_common_Error_message_err(state.refusal, &read_err);
+    assert_ok(read_err);
+    TEST_ASSERT_NOT_NULL(strstr(message, "kafka_producer_MockProducer_destroy called from inside one of the "
+                                         "client's callbacks"));
+    kafka_common_Error_destroy_err(state.refusal, &read_err);
+    assert_ok(read_err);
+    /* The handle stays valid, and nothing is left to report. */
+    TEST_ASSERT_EQUAL_INT32(0, kafka_producer_Producer__pending_callbacks_err(state.view, &err));
+    assert_ok(err);
+    kafka_common_KafkaFuture_destroy_err(future, &err);
+    assert_ok(err);
+    kafka_producer_MockProducer_destroy_err(state.mock, &err);
+    assert_ok(err);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_twin_returns_the_value_and_leaves_out_err_alone);
@@ -345,5 +466,7 @@ int main(void) {
     RUN_TEST(test_null_handle_in_a_cb_twin_completes_inline);
     RUN_TEST(test_null_producer_handle_in_a_cb_export_completes_inline);
     RUN_TEST(test_null_map_in_a_mock_admin_builder_setter_is_a_null_pointer_error);
+    RUN_TEST(test_destroy_inside_a_callback_of_its_client_is_refused);
+    RUN_TEST(test_destroy_inside_a_callback_of_a_future_get_is_refused);
     return UNITY_END();
 }

@@ -23,7 +23,10 @@
 // hand from a client call (the producer's `pump`, run by send()); drains never
 // nest: a callback that calls back into the client (a send from a delivery
 // callback) finds `draining` set, and so does a drain once the client's
-// destroy began (`stopped`) or while the handle is finalized.
+// destroy began (`stopped`) or while the handle is finalized. The client's
+// `_destroy` runs no callback and drops the ones still queued, so the handle
+// object's finalizer first runs the last drain (cbq_last_drain): the client's
+// __execute_callbacks until its __pending_callbacks reads 0.
 //
 // Liveness (javascript/CLAUDE.md, "Threads and liveness"): the threadsafe
 // function is referenced, as Node-API creates it, while the client is open
@@ -35,10 +38,19 @@
 // with no call waiting lets Node exit. Node-API counts neither the reference
 // nor the unreference (a uv handle's ref is a flag), so the count is the
 // binding's own, and cbq_hold_update is the one place that changes the
-// reference. The tsfn stays alive after the close, for those answers. The
-// handle object is held by a strong reference until the close, so garbage
-// collection never finalizes an open client; once closed it is weak, and the
-// handle object's finalizer destroys the client.
+// reference. The tsfn stays alive after the close, for those answers.
+//
+// Collection: the queue's reference on the handle object is strong only while
+// one of the client's `_cb` calls waits for its completion (`pending`), and
+// weak otherwise, whether the client is closed or not. So a client nothing
+// else reaches is collected, and its handle object's finalizer destroys it
+// (after the last drain), closed or not: the core's `_destroy` never blocks,
+// and closes an open client by itself. What must keep a client alive holds
+// its handle object: a call that waits, through this reference; a KafkaFuture
+// still pending, through its own field (src/common/kafka_future.ts,
+// `#native`); a delivery callback not run yet, through its function, whose
+// closure reaches its producer. A finalizer that finds a call still waiting
+// can only be an environment teardown: the client is left to the core then.
 //
 // The notify hook and the threadsafe function's end: replacing the hook with
 // __set_callbacks_notify does not wait for a call of the old one in flight on
@@ -49,7 +61,14 @@
 // the same lock before the tsfn is released or once it is finalized: a hook
 // call in flight then either finished its tsfn call or sees it closed.
 
+#include <sched.h>
+#include <time.h>
+
 #include "util.h"
+
+// How long the last drain (cbq_last_drain) waits for the callbacks the core
+// still owes before the destroy drops them.
+#define CBQ_LAST_DRAIN_MS 250
 
 // Stops the notify hook from reaching the tsfn; once this returns, no hook
 // call is inside napi_call_threadsafe_function. JS thread.
@@ -78,10 +97,11 @@ static void tsfn_finalize(napi_env env, void* data, void* hint) {
 }
 
 int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq_execute_fn execute,
-             cbq_client_fn on_tsfn_finalize) {
+             cbq_owed_fn owed, cbq_client_fn on_tsfn_finalize) {
     q->env = env;
     q->client = client;
     q->execute = execute;
+    q->owed = owed;
     q->on_tsfn_finalize = on_tsfn_finalize;
     if (pthread_mutex_init(&q->notify_mtx, NULL) != 0) {
         napi_throw_error(env, NULL, "pthread_mutex_init failed");
@@ -99,20 +119,32 @@ int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq
     }
     q->tsfn_alive = 1;
     q->held = 1;
+    q->open_hold = 1;
     q->pending = 0;
     q->notify_open = 1;
     return 0;
 }
 
-// The one place the tsfn is referenced or unreferenced: it holds Node while
-// the client is open (`self_strong`) or while one of its `_cb` calls waits
-// for its completion (`pending`), and the reference changes only when that
-// answer does. Nothing changes once the destroy began, while the handle
-// object is finalized, or once the tsfn is gone: it is being released then.
-// JS thread.
+// The one place the tsfn is referenced or unreferenced, and the reference on
+// the handle object made strong or weak. The tsfn holds Node while the client
+// is open (`open_hold`) or while one of its `_cb` calls waits for its
+// completion (`pending`), and the reference changes only when that answer
+// does. The handle object is held strongly while a call waits, so garbage
+// collection finalizes no client whose call has not been answered. Nothing
+// changes once the destroy began or while the handle object is finalized, nor
+// for the tsfn once it is gone: it is being released then. JS thread.
 static void cbq_hold_update(napi_env env, CallbackQueue* q) {
-    if (q->stopped || q->finalizing || !q->tsfn_alive) return;
-    int hold = q->self_strong || q->pending > 0;
+    if (q->stopped || q->finalizing) return;
+    int strong = q->pending > 0;
+    if (strong != q->self_strong && q->self_ref != NULL) {
+        // A call is made through the handle object, so the reference made
+        // strong here is one of a live object.
+        napi_status held = strong ? napi_reference_ref(env, q->self_ref, NULL)
+                                  : napi_reference_unref(env, q->self_ref, NULL);
+        if (held == napi_ok) q->self_strong = strong;
+    }
+    if (!q->tsfn_alive) return;
+    int hold = q->open_hold || q->pending > 0;
     if (hold == q->held) return;
     napi_status status = hold ? napi_ref_threadsafe_function(env, q->tsfn)
                               : napi_unref_threadsafe_function(env, q->tsfn);
@@ -121,7 +153,8 @@ static void cbq_hold_update(napi_env env, CallbackQueue* q) {
 
 void cbq_call_begin(napi_env env, CallbackQueue* q) {
     q->pending++;
-    // A call made on a closed client holds Node again, until its answer.
+    // The call holds the handle object until its answer, and, made on a
+    // closed client, Node again.
     cbq_hold_update(env, q);
 }
 
@@ -131,9 +164,9 @@ void cbq_call_end(napi_env env, CallbackQueue* q) {
 }
 
 int cbq_attach(napi_env env, CallbackQueue* q, napi_value handle) {
-    // Strong until cbq_closed: an open client's handle is never collected.
-    NAPI_CHECK(env, napi_create_reference(env, handle, 1, &q->self_ref), -1);
-    q->self_strong = 1;
+    // Weak: strong only while a call of the client waits (cbq_hold_update).
+    NAPI_CHECK(env, napi_create_reference(env, handle, 0, &q->self_ref), -1);
+    q->self_strong = 0;
     return 0;
 }
 
@@ -149,10 +182,8 @@ void cbq_notify(void* opaque) {
 }
 
 int cbq_closed(napi_env env, CallbackQueue* q) {
-    if (!q->self_strong) return 0;
-    // The handle object may now be collected: its finalizer destroys the client.
-    if (q->self_ref != NULL) napi_reference_unref(env, q->self_ref, NULL);
-    q->self_strong = 0;
+    if (!q->open_hold) return 0;
+    q->open_hold = 0;
     // Node may exit once no call made on the client waits for its answer (the
     // close completion running this is one, until its cbq_call_end); the tsfn
     // itself stays, for those answers.
@@ -161,7 +192,11 @@ int cbq_closed(napi_env env, CallbackQueue* q) {
 }
 
 int cbq_is_closed(const CallbackQueue* q) {
-    return !q->self_strong;
+    return !q->open_hold;
+}
+
+int cbq_in_flight(const CallbackQueue* q) {
+    return q->pending > 0;
 }
 
 void cbq_drain(napi_env env, CallbackQueue* q) {
@@ -174,6 +209,44 @@ void cbq_drain(napi_env env, CallbackQueue* q) {
         if (ran <= 0) break;
     }
     q->draining = 0;
+}
+
+// Milliseconds since `start`, or -1 without a clock.
+static long ms_since(const struct timespec* start) {
+    struct timespec now;
+    if (timespec_get(&now, TIME_UTC) != TIME_UTC) return -1;
+    return (long)(now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
+int cbq_last_drain(napi_env env, CallbackQueue* q) {
+    if (q->draining) return -1;
+    kafka_common_Error_t* ffi_err = NULL;
+    struct timespec start;
+    int clock = timespec_get(&start, TIME_UTC) == TIME_UTC;
+    int result = -1;
+    q->draining = 1;
+    for (;;) {
+        int32_t ran = q->execute(q->client, &ffi_err);
+        error_warn(env, !q->finalizing, ffi_take(&ffi_err));
+        if (ran > 0) continue;
+        // Nothing queued now: what an operation in progress still queues, or
+        // a notify hook call in flight, is owed until this reads 0.
+        int32_t owed = q->owed(q->client, &ffi_err);
+        kafka_common_Error_t* failed = ffi_take(&ffi_err);
+        if (failed != NULL) {
+            error_warn(env, !q->finalizing, failed);
+            break;
+        }
+        if (owed == 0) {
+            result = 0;
+            break;
+        }
+        long waited = clock ? ms_since(&start) : -1;
+        if (waited < 0 || waited >= CBQ_LAST_DRAIN_MS) break;
+        sched_yield();
+    }
+    q->draining = 0;
+    return result;
 }
 
 void cbq_release(napi_env env, CallbackQueue* q) {

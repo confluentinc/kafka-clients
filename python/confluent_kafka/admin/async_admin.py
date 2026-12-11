@@ -201,6 +201,18 @@ if TYPE_CHECKING:
 
 __all__ = ["AsyncAdmin"]
 
+def _run_pump_of(ref: weakref.ReferenceType[AsyncAdmin]) -> None:
+    """The pump the notify hook schedules on the client's loop, of the client
+    ``ref`` names, if it was not collected meanwhile."""
+    client = ref()
+    if client is not None:
+        client._run_pump()
+
+
+# How often a cancelled close()'s thread looks whether the client's loop still
+# runs the pump its completion needs (see AsyncAdmin._finish_close).
+_FINISH_CLOSE_POLL_S = 0.05
+
 
 def _set_if_pending(future: asyncio.Future[None]) -> None:
     if not future.done():
@@ -221,7 +233,11 @@ class AsyncAdmin(_AdminState):
     (``kafka_admin_Admin__execute_callbacks``) there with ``call_soon_threadsafe``,
     so the futures complete, and their ``then_apply`` functions and
     ``when_complete`` actions run, on that loop. Until a loop is bound, or once it
-    has closed, a helper thread runs them instead (``_async.OffLoopPump``).
+    has closed, a helper thread runs them instead (``_async.OffLoopPump``). A
+    callback run off the loop while it is bound and not closed (the close's
+    last drain, or a cancelled close's while the loop is stopped) hands the
+    future's completion to the loop (``AsyncKafkaFuture``), which runs it when
+    it runs, a stopped loop once it runs again.
 
     Java: ``org.apache.kafka.clients.admin.Admin`` (``AutoCloseable``: an async
     context manager whose exit calls ``close()``).
@@ -263,7 +279,9 @@ class AsyncAdmin(_AdminState):
         loop = self._binding.loop
         if loop is not None and not loop.is_closed():
             try:
-                call_soon_on(loop, self._run_pump)
+                # The loop holds the client weakly: a loop that stopped without
+                # running it does not keep a dropped client.
+                call_soon_on(loop, _run_pump_of, weakref.ref(self))
                 return
             except RuntimeError:  # the loop closed since the check
                 pass
@@ -310,8 +328,8 @@ class AsyncAdmin(_AdminState):
 
     async def close(self, *, timeout: Duration = MISSING) -> None:
         """See :meth:`Admin.close`. Cancelling the awaiting task raises
-        ``CancelledError`` at once; the close goes on in the core and the handle is
-        freed when it ends."""
+        ``CancelledError`` at once; the close goes on in the core and the callbacks
+        still owed run when it ends."""
         if self._closed:
             return
         timeout_ms = close_timeout_ms(timeout)
@@ -333,15 +351,26 @@ class AsyncAdmin(_AdminState):
         try:
             await done
         except BaseException:
-            threading.Thread(target=self._finish_close, args=(closed,),
+            threading.Thread(target=self._finish_close, args=(closed, loop),
                              name="kafka-admin-client-close", daemon=True).start()
             raise
-        # Off the loop: waits for the uses still in flight, then frees the handle;
+        # Off the loop: waits for the uses still in flight, then runs what is owed;
         # a cancellation meanwhile lets it run to its end.
         await await_to_end(loop.run_in_executor(None, self._teardown))
 
-    def _finish_close(self, closed: threading.Event) -> None:
-        closed.wait()
+    def _finish_close(self, closed: threading.Event, loop: asyncio.AbstractEventLoop) -> None:
+        """The end of a cancelled ``close()``, on its own thread. The close's
+        completion is queued in the core and runs where the client's callbacks
+        run, ``loop``; the notify hook fired once, scheduling the pump there, so
+        a loop that stops (or closes) before running it leaves the completion
+        queued for good. Once ``loop`` no longer runs, this thread runs the pump
+        itself (``_drain_lock`` keeps it the only drainer). The futures'
+        completions it delivers hop to ``loop`` (``AsyncKafkaFuture``), where
+        their actions run once it runs again; once it has closed they run
+        here."""
+        while not closed.wait(_FINISH_CLOSE_POLL_S):
+            if not loop.is_running():
+                self._run_pump()
         self._teardown()
 
     async def __aenter__(self) -> AsyncAdmin:

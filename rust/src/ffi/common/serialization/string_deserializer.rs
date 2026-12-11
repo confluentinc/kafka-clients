@@ -111,6 +111,10 @@ unsafe fn handle<'a>(
 /// `value.deserializer.encoding` and `deserializer.encoding` properties are
 /// ignored.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -124,6 +128,11 @@ pub extern "C" fn kafka_common_serialization_StringDeserializer_new()
 }
 
 /// Returns the deserializer as a `Deserializer`; `*mut` because the interface mutates. The `void *` it produces is an owned `char *` freed
+/// with `kafka_string_destroy`.
+///
+/// # Returns
+///
+/// The deserializer as a `Deserializer`; `*mut` because the interface mutates. The `void *` it produces is an owned `char *` freed
 /// with `kafka_string_destroy`.
 ///
 /// # Safety

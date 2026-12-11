@@ -106,6 +106,10 @@ unsafe fn inner<'a>(self_: *const kafka_common_MetricName_t, param: &'static str
 /// - `description` - A human-readable description to include in the metric
 /// - `tags` - additional key/value attributes of the metric
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The strings must be valid NUL-terminated strings and `tags` a
@@ -143,6 +147,10 @@ pub unsafe extern "C" fn kafka_common_MetricName_new(
 
 /// Returns the name of the metric.
 ///
+/// # Returns
+///
+/// The name of the metric.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric-name handle. The returned string is borrowed, valid as long as
@@ -157,6 +165,10 @@ pub unsafe extern "C" fn kafka_common_MetricName_name(self_: *const kafka_common
 }
 
 /// Returns the logical group name of the metric.
+///
+/// # Returns
+///
+/// The logical group name of the metric.
 ///
 /// # Safety
 ///
@@ -173,6 +185,10 @@ pub unsafe extern "C" fn kafka_common_MetricName_group(self_: *const kafka_commo
 
 /// Returns the human-readable description of the metric.
 ///
+/// # Returns
+///
+/// The human-readable description of the metric.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric-name handle. The returned string is borrowed, valid as long as
@@ -188,6 +204,10 @@ pub unsafe extern "C" fn kafka_common_MetricName_description(self_: *const kafka
 
 /// Returns the tags of the metric, a map of `char *` to `char *` sorted by key.
 ///
+/// # Returns
+///
+/// The tags of the metric, a map of `char *` to `char *` sorted by key.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric-name handle. The returned map is owned, freed with
@@ -202,6 +222,10 @@ pub unsafe extern "C" fn kafka_common_MetricName_tags(self_: *const kafka_common
 }
 
 /// Returns the text form of the metric name.
+///
+/// # Returns
+///
+/// The text form of the metric name.
 ///
 /// # Safety
 ///

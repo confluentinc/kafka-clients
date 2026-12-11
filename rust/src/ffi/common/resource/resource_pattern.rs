@@ -105,6 +105,10 @@ pub(crate) fn box_resource_pattern(pattern: ResourcePattern) -> *mut kafka_commo
 /// - `pattern_type` - non-`NULL`, specific, resource pattern type, which controls how the pattern
 ///   will match resource names.
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` if `resource_type` is `ANY`, or
@@ -264,6 +268,10 @@ pub unsafe extern "C" fn kafka_common_resource_ResourcePattern_is_unknown(
 }
 
 /// Returns the text form of the pattern.
+///
+/// # Returns
+///
+/// The text form of the pattern.
 ///
 /// # Safety
 ///

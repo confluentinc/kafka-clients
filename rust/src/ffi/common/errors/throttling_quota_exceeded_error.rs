@@ -48,6 +48,11 @@ impl PayloadClass for ThrottlingQuotaExceededError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `ThrottlingQuotaExceededException` error, or `NULL` when the error is
+/// another class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -83,6 +88,10 @@ pub unsafe extern "C" fn kafka_common_Error_throttling_quota_exceeded_error(
 /// - `throttle_time_ms` - The throttle time, in milliseconds.
 /// - `message` - The detail message.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `message` must be a valid NUL-terminated string. The returned handle is owned, freed with
@@ -108,6 +117,10 @@ pub unsafe extern "C" fn kafka_common_ThrottlingQuotaExceededError_new(
 ///
 /// - `throttle_time_ms` - The throttle time, in milliseconds.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_ThrottlingQuotaExceededError_destroy`.
@@ -120,6 +133,10 @@ pub extern "C" fn kafka_common_ThrottlingQuotaExceededError_with_default_message
 }
 
 /// Returns the throttle time, in milliseconds (`throttleTimeMs()`).
+///
+/// # Returns
+///
+/// The throttle time, in milliseconds (`throttleTimeMs()`).
 ///
 /// # Safety
 ///
@@ -140,6 +157,10 @@ pub unsafe extern "C" fn kafka_common_ThrottlingQuotaExceededError_throttle_time
 
 /// Returns the detail message of the error.
 ///
+/// # Returns
+///
+/// The detail message of the error.
+///
 /// # Safety
 ///
 /// `self_` must be a valid throttling-quota-exceeded handle.
@@ -159,6 +180,10 @@ pub unsafe extern "C" fn kafka_common_ThrottlingQuotaExceededError_message(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid throttling-quota-exceeded handle.
@@ -177,6 +202,10 @@ pub unsafe extern "C" fn kafka_common_ThrottlingQuotaExceededError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

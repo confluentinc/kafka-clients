@@ -32,17 +32,42 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{self, ThreadId};
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::ffi::client_gate::{CFunction, ClientGate};
+use crate::ffi::producer::callback::DeliveryJob;
+
 /// A queued callback invocation: the C function pointer, its arguments and the
 /// ownership transfers it implies, baked into one closure so the queue holds
 /// one element type.
 pub(crate) type CallbackJob = Box<dyn FnOnce() + Send>;
+
+/// What the vector holds: a boxed [`CallbackJob`], or the invocation of a
+/// producer's delivery callback, stored inline so that queueing one, once per
+/// record, allocates nothing (CLAUDE.md §13). Dropped without being run, a
+/// job frees what it owns and calls nothing in C.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a delivery is stored inline, once per record: boxing it would allocate per record (CLAUDE.md §13)"
+)]
+pub(crate) enum Job {
+    Boxed(CallbackJob),
+    Delivery(DeliveryJob),
+}
+
+impl Job {
+    fn run(self) {
+        match self {
+            Job::Boxed(job) => job(),
+            Job::Delivery(job) => job.run(),
+        }
+    }
+}
 
 /// The shape every `kafka_<pkg>_<Client>_callbacks_notify_fn_t` typedef has.
 pub(crate) type NotifyFn = unsafe extern "C" fn(opaque: *mut c_void);
@@ -74,32 +99,71 @@ unsafe impl Sync for SendPtr {}
 
 /// The callbacks vector of one client handle.
 pub(crate) struct CallbackQueue {
-    pending: Mutex<VecDeque<CallbackJob>>,
+    pending: Mutex<VecDeque<Job>>,
     notify: Mutex<Option<(NotifyFn, SendPtr)>>,
-    /// Signalled on every push, for a client's `_destroy` that must drain
-    /// the queue while it awaits the `_cb` tasks still running (one of them
-    /// may be waiting for a queued interface invocation to be reported).
+    /// The client's gate ([`ClientGate`]): a call of the notify hook enters
+    /// it, so the client's `_destroy` fails rather than waits while one runs
+    /// on another thread, and none starts once it released the client.
+    gate: Arc<ClientGate>,
+    /// Signalled on every push, for a blocking wait that runs the queued
+    /// callbacks while it waits for one of them to report.
     pushed: Notify,
     /// Held for the whole of [`execute`](Self::execute), so two drains of one
     /// queue never run callbacks concurrently.
     running: Mutex<()>,
+    /// Signalled (to every waiter) each time a drain releases `running`, for a
+    /// wait that found another thread draining
+    /// ([`execute_unless`](Self::execute_unless)) and must not block on it.
+    idle: Notify,
     /// The thread currently inside [`execute`](Self::execute), so a nested
     /// call from within a callback returns instead of deadlocking.
     owner: Mutex<Option<ThreadId>>,
-    /// Set by [`close`](Self::close), read and written under `pending`'s
-    /// lock so a push is either queued before the close or run inline after.
-    closed: AtomicBool,
-    /// Cancelled by [`mark_client_stopping`](Self::mark_client_stopping)
-    /// before a client's `_destroy` stops its runtime, whose timers then stop
-    /// too: a blocking `KafkaFuture_get` with a timeout drops its timer and
-    /// waits on (see `ffi::kafka_future`).
-    client_stopping: CancellationToken,
+    /// Set by [`release`](Self::release), read and written under `pending`'s
+    /// lock so a push is either queued before the release, and dropped by it,
+    /// or dropped at once after.
+    released: AtomicBool,
+    /// Cancelled by [`release`](Self::release), for the tasks that would
+    /// otherwise wait to queue a callback nobody can run any more.
+    released_token: CancellationToken,
     /// Cancelled by [`mark_client_stopped`](Self::mark_client_stopped) once
-    /// the client's background work is gone, so only the queue's last
-    /// callbacks can complete a future of it: a blocking `KafkaFuture_get`
-    /// waiting on one then answers instead of waiting forever (see
-    /// `ffi::kafka_future`).
+    /// a released client's background work is gone, so nothing completes a
+    /// future of it any more: a blocking `KafkaFuture_get` waiting on one
+    /// then answers instead of waiting forever (see `ffi::kafka_future`).
     client_stopped: CancellationToken,
+    /// The callbacks the client still owes the caller: each one queued, each
+    /// one a drain is running, and one per [`Ticket`] alive (a task, or a
+    /// request on its way to one, that will queue a callback). Read by the
+    /// client's `__pending_callbacks`, so a binding knows when its last drain
+    /// before `_destroy` has run everything (see [`outstanding`](Self::outstanding)).
+    outstanding: Arc<AtomicUsize>,
+}
+
+/// A callback a client will queue later: taken where a `_cb` call, a
+/// `get_cb` or a queued `send_cb` hands its completion to a task, and dropped
+/// once that task has queued it (or has nothing to queue any more), so
+/// [`CallbackQueue::outstanding`] counts it from the call until the callback
+/// has run.
+///
+/// No Java counterpart (DoD #7): Java's completions are not queued for the
+/// caller to run.
+pub(crate) struct Ticket(Arc<AtomicUsize>);
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts one job out of [`CallbackQueue::outstanding`] once it has run, a
+/// panicking job's included.
+///
+/// No Java counterpart, as [`Ticket`].
+struct JobRan<'a>(&'a AtomicUsize);
+
+impl Drop for JobRan<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,25 +183,50 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// No Java counterpart: Java has no C callback vector (see the module docs).
 struct Executing<'a> {
     queue: &'a CallbackQueue,
-    remaining: std::vec::IntoIter<CallbackJob>,
+    remaining: std::vec::IntoIter<Job>,
 }
 
 impl Drop for Executing<'_> {
     fn drop(&mut self) {
-        let unrun: Vec<CallbackJob> = self.remaining.by_ref().collect();
+        let unrun: Vec<Job> = self.remaining.by_ref().collect();
+        // A callback that released the queue (its client's `_destroy`) leaves
+        // the rest of the snapshot to be dropped, not run.
         if !unrun.is_empty() {
-            let was_empty = {
-                let mut pending = lock(&self.queue.pending);
+            let mut pending = lock(&self.queue.pending);
+            if self.queue.released.load(Ordering::Relaxed) {
+                drop(pending);
+                self.queue.outstanding.fetch_sub(unrun.len(), Ordering::SeqCst);
+                drop(unrun);
+            } else {
                 let was_empty = pending.is_empty();
+                // The notify hook call announcing them counts as owed until it returned (see `push`).
+                self.queue.outstanding.fetch_add(usize::from(was_empty), Ordering::SeqCst);
                 for job in unrun.into_iter().rev() {
                     pending.push_front(job);
                 }
-                was_empty
-            };
-            self.queue.pushed.notify_one();
-            self.queue.notify_if(was_empty);
+                drop(pending);
+                self.queue.pushed.notify_one();
+                self.queue.notify_if(was_empty);
+            }
         }
         *lock(&self.queue.owner) = None;
+    }
+}
+
+/// The queue's `running` lock, held by a drain: on every exit, a panicking
+/// job's included, it releases the lock and then wakes the waits for the
+/// drain's end ([`CallbackQueue::idle`]).
+///
+/// No Java counterpart, as [`Executing`].
+struct Running<'a> {
+    queue: &'a CallbackQueue,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.queue.idle.notify_waiters();
     }
 }
 
@@ -149,30 +238,57 @@ impl Default for CallbackQueue {
 
 impl CallbackQueue {
     pub(crate) fn new() -> Self {
+        Self::with_gate(Arc::new(ClientGate::new()))
+    }
+
+    /// The queue of a client whose gate is `gate`, shared with the client's
+    /// C interfaces.
+    pub(crate) fn with_gate(gate: Arc<ClientGate>) -> Self {
         Self {
             pending: Mutex::new(VecDeque::new()),
             notify: Mutex::new(None),
+            gate,
             pushed: Notify::new(),
             running: Mutex::new(()),
+            idle: Notify::new(),
             owner: Mutex::new(None),
-            closed: AtomicBool::new(false),
-            client_stopping: CancellationToken::new(),
+            released: AtomicBool::new(false),
+            released_token: CancellationToken::new(),
             client_stopped: CancellationToken::new(),
+            outstanding: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Queues `job` and fires the notify hook when the vector was empty; once
-    /// the queue is [closed](Self::close), runs `job` on the calling thread
-    /// instead.
+    /// the queue is [released](Self::release), drops `job` without running it.
     pub(crate) fn push(&self, job: CallbackJob) {
+        self.push_job(Job::Boxed(job));
+    }
+
+    /// [`Self::push`] for a delivery callback's invocation, which the vector
+    /// stores as it is.
+    pub(crate) fn push_delivery(&self, job: DeliveryJob) {
+        self.push_job(Job::Delivery(job));
+    }
+
+    fn push_job(&self, mut job: Job) {
         let was_empty = {
             let mut pending = lock(&self.pending);
-            if self.closed.load(Ordering::Relaxed) {
+            // Numbered under the lock, so the numbers follow the queue's order; a job dropped
+            // below is numbered too, and its drop registers its report.
+            if let Job::Delivery(delivery) = &mut job {
+                delivery.number();
+            }
+            if self.released.load(Ordering::Relaxed) {
                 drop(pending);
-                job();
+                drop(job);
                 return;
             }
             let was_empty = pending.is_empty();
+            // The job, and on an empty-to-non-empty transition the call of the
+            // notify hook that announces it, until it returned: a drain that
+            // reads 0 then leaves no hook call running or about to start.
+            self.outstanding.fetch_add(1 + usize::from(was_empty), Ordering::SeqCst);
             pending.push_back(job);
             was_empty
         };
@@ -180,61 +296,69 @@ impl CallbackQueue {
         self.notify_if(was_empty);
     }
 
-    /// Closes the queue, for a client's `_destroy` that has stopped the
-    /// client's runtime and is about to run the last queued callbacks: no
-    /// `__execute_callbacks` can run after it, so a completion pushed later
-    /// runs on the pushing thread, as a client-less handle runs every
-    /// completion. The only such completion is a `KafkaFuture_get_cb` on a
-    /// future that outlived its client: it runs on the thread calling
-    /// `get_cb`.
-    pub(crate) fn close(&self) {
-        let _pending = lock(&self.pending);
-        self.closed.store(true, Ordering::Relaxed);
+    /// A [`Ticket`] for a callback the client will queue later.
+    pub(crate) fn ticket(&self) -> Ticket {
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
+        Ticket(Arc::clone(&self.outstanding))
     }
 
-    /// Whether [`close`](Self::close) ran.
-    pub(crate) fn is_closed(&self) -> bool {
-        let _pending = lock(&self.pending);
-        self.closed.load(Ordering::Relaxed)
+    /// How many callbacks the client still owes: queued, running in a drain,
+    /// or still to be queued by a task that holds a [`Ticket`], plus a call of
+    /// the notify hook announcing queued ones that has not returned yet. Once it reads
+    /// 0 with no call into the client in flight and the client's own
+    /// background work over (its close completed), nothing more is queued, so
+    /// a drain run then is the last one a binding needs before `_destroy`.
+    /// It never waits.
+    pub(crate) fn outstanding(&self) -> usize {
+        self.outstanding.load(Ordering::SeqCst)
     }
 
-    /// Records that a client's `_destroy` is about to stop the client's
-    /// runtime, and so its timers: a blocking `KafkaFuture_get` with a
-    /// timeout drops its timer and waits on, without one, until the client is
-    /// [stopped](Self::mark_client_stopped). Called before the runtime
-    /// stops, so the waiting thread wakes on this rather than on the timers
-    /// shutting down.
-    pub(crate) fn mark_client_stopping(&self) {
-        self.client_stopping.cancel();
+    /// The client's gate.
+    pub(crate) fn gate(&self) -> &Arc<ClientGate> {
+        &self.gate
     }
 
-    /// Records that the client's background work is gone, for a client's
-    /// `_destroy`: nothing but the queue's last callbacks completes a future
-    /// of the client any more, so a blocking `KafkaFuture_get` still waiting
-    /// on one answers what the future holds now, and a later one, a callback's
-    /// included, does not wait. Called before those last callbacks run, which
-    /// may make such a `get` themselves. Implies
-    /// [stopping](Self::mark_client_stopping).
+    /// Releases the queue, for a client's `_destroy`, which first released
+    /// the client's [gate](Self::gate), so no call of the notify hook runs on
+    /// another thread and none starts: no `__execute_callbacks` can run after
+    /// it, so the callbacks still queued are dropped without being run, each
+    /// freeing what it owns and calling nothing in C, and so is every callback
+    /// queued later. The notify hook is cleared, and a drain running on
+    /// another thread (a callback calling `_destroy`) runs nothing more once
+    /// its current callback returns. It never waits.
+    pub(crate) fn release(&self) {
+        let dropped: Vec<Job> = {
+            let mut pending = lock(&self.pending);
+            self.released.store(true, Ordering::Relaxed);
+            pending.drain(..).collect()
+        };
+        self.outstanding.fetch_sub(dropped.len(), Ordering::SeqCst);
+        *lock(&self.notify) = None;
+        self.released_token.cancel();
+        drop(dropped);
+    }
+
+    /// Whether [`release`](Self::release) ran.
+    pub(crate) fn is_released(&self) -> bool {
+        self.released_token.is_cancelled()
+    }
+
+    /// Resolves once the queue is [released](Self::release); cancellation-safe.
+    pub(crate) async fn released(&self) {
+        self.released_token.cancelled().await;
+    }
+
+    /// Records that the background work of a released client is gone, at the
+    /// end of what its `_destroy` left running: nothing completes a future of
+    /// the client any more, so a blocking `KafkaFuture_get` still waiting on
+    /// one answers what the future holds now, and a later one does not wait.
     pub(crate) fn mark_client_stopped(&self) {
-        self.client_stopping.cancel();
         self.client_stopped.cancel();
-    }
-
-    /// Whether [`mark_client_stopping`](Self::mark_client_stopping) (or
-    /// [`mark_client_stopped`](Self::mark_client_stopped)) ran.
-    pub(crate) fn is_client_stopping(&self) -> bool {
-        self.client_stopping.is_cancelled()
     }
 
     /// Whether [`mark_client_stopped`](Self::mark_client_stopped) ran.
     pub(crate) fn is_client_stopped(&self) -> bool {
         self.client_stopped.is_cancelled()
-    }
-
-    /// Resolves once the client is stopping
-    /// ([`mark_client_stopping`](Self::mark_client_stopping)); cancellation-safe.
-    pub(crate) async fn client_stopping(&self) {
-        self.client_stopping.cancelled().await;
     }
 
     /// Resolves once the client is stopped
@@ -254,15 +378,28 @@ impl CallbackQueue {
     /// calls with the GIL held. So two calls of the hook can overlap, when a
     /// drain runs between two pushes, and [`set_notify`](Self::set_notify)
     /// does not wait for a call in flight.
+    ///
+    /// On a transition, the caller counted the hook call as owed
+    /// ([`outstanding`](Self::outstanding)) under the vector's lock; this
+    /// counts it out once it returned, or once no hook was called.
     fn notify_if(&self, was_empty: bool) {
         if !was_empty {
             return;
         }
-        let registered = *lock(&self.notify);
-        if let Some((notify, opaque)) = registered {
+        let _announced = JobRan(&self.outstanding);
+        // The gate is entered under the registration's lock, so a `_destroy`
+        // that released the gate before this read sees no call start, and one
+        // after it fails until the call returned.
+        let registered = {
+            let notify = lock(&self.notify);
+            notify.and_then(|registered| self.gate.enter(CFunction::NotifyHook).map(|entered| (registered, entered)))
+        };
+        if let Some(((notify, opaque), _entered)) = registered {
             // SAFETY: the hook and its opaque pointer were registered together
             // by the C caller, who keeps the opaque alive until it destroys the
-            // client; replacing the hook does not wait for this call.
+            // client; the destroy cannot release the client while this call
+            // runs (the gate is entered); replacing the hook does not wait for
+            // it.
             unsafe { notify(opaque.0) };
         }
     }
@@ -288,20 +425,57 @@ impl CallbackQueue {
     /// owner and puts the jobs it left unrun back at the front of the vector,
     /// so the next drain runs each of them once.
     pub(crate) fn execute(&self) -> i32 {
-        let me = thread::current().id();
-        if *lock(&self.owner) == Some(me) {
+        if self.is_executing_on_current_thread() {
             return 0;
         }
-        let _running = lock(&self.running);
-        *lock(&self.owner) = Some(me);
-        let snapshot: Vec<CallbackJob> = lock(&self.pending).drain(..).collect();
-        let count = snapshot.len();
+        let _running = Running { queue: self, guard: Some(lock(&self.running)) };
+        self.run_snapshot(&|| false)
+    }
+
+    /// [`execute`](Self::execute) for a wait that a cancel stops: checks
+    /// `stop` before each callback and, once it holds, runs no further one,
+    /// leaving those not run at the front of the vector for a later drain
+    /// (each still fires once). A callback already running finishes first.
+    /// When another thread is draining, returns `None` at once instead of
+    /// waiting for it: the caller then waits for [`idle`](Self::idle), its
+    /// own stop signal, or what that thread's callbacks complete. Otherwise
+    /// returns how many callbacks ran.
+    pub(crate) fn execute_unless(&self, stop: &dyn Fn() -> bool) -> Option<i32> {
+        if self.is_executing_on_current_thread() {
+            return Some(0);
+        }
+        let guard = match self.running.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        let _running = Running { queue: self, guard: Some(guard) };
+        Some(self.run_snapshot(stop))
+    }
+
+    /// Runs the vector's current snapshot on the calling thread, which holds
+    /// `running`, until `stop` holds; returns how many callbacks ran.
+    fn run_snapshot(&self, stop: &dyn Fn() -> bool) -> i32 {
+        *lock(&self.owner) = Some(thread::current().id());
+        let snapshot: Vec<Job> = lock(&self.pending).drain(..).collect();
+        let mut count = 0_i32;
         let mut executing = Executing { queue: self, remaining: snapshot.into_iter() };
-        for job in executing.remaining.by_ref() {
-            job();
+        while !stop() && !self.is_released() {
+            let Some(job) = executing.remaining.next() else { break };
+            let _ran = JobRan(&self.outstanding);
+            job.run();
+            count = count.saturating_add(1);
         }
         drop(executing);
-        i32::try_from(count).unwrap_or(i32::MAX)
+        count
+    }
+
+    /// A wait for the end of the drain running on another thread
+    /// ([`execute_unless`](Self::execute_unless) returned `None`). Create it,
+    /// and [`enable`](tokio::sync::futures::Notified::enable) it, before
+    /// calling `execute_unless`, so a drain ending in between is not missed.
+    pub(crate) fn idle(&self) -> tokio::sync::futures::Notified<'_> {
+        self.idle.notified()
     }
 
     /// Whether the calling thread is inside [`execute`](Self::execute), that
@@ -322,6 +496,12 @@ impl CallbackQueue {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         lock(&self.pending).is_empty()
+    }
+
+    /// How many callbacks are queued.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.pending).len()
     }
 }
 
@@ -344,6 +524,41 @@ mod tests {
     }
 
     #[test]
+    fn outstanding_counts_tickets_queued_and_running_callbacks() {
+        let queue = Arc::new(CallbackQueue::new());
+        assert_eq!(queue.outstanding(), 0);
+        let ticket = queue.ticket();
+        assert_eq!(queue.outstanding(), 1, "a ticket counts before its callback is queued");
+        let seen = Arc::new(Mutex::new(None));
+        {
+            let (inner, seen) = (Arc::clone(&queue), Arc::clone(&seen));
+            queue.push(Box::new(move || *seen.lock().unwrap() = Some(inner.outstanding())));
+        }
+        drop(ticket);
+        assert_eq!(queue.outstanding(), 1, "the queued callback counts once its ticket is gone");
+        assert_eq!(queue.execute(), 1);
+        assert_eq!(*seen.lock().unwrap(), Some(1), "a running callback still counts");
+        assert_eq!(queue.outstanding(), 0);
+
+        // A panicking callback is counted out; the ones it left unrun stay counted.
+        queue.push(Box::new(|| panic!("callback boom")));
+        queue.push(Box::new(|| {}));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.execute())).is_err());
+        assert_eq!(queue.outstanding(), 1);
+        assert_eq!(queue.execute(), 1);
+        assert_eq!(queue.outstanding(), 0);
+
+        // The release drops what is queued, and a later push is not counted.
+        queue.push(Box::new(|| {}));
+        let late = queue.ticket();
+        queue.release();
+        assert_eq!(queue.outstanding(), 1, "only the ticket is left");
+        queue.push(Box::new(|| {}));
+        drop(late);
+        assert_eq!(queue.outstanding(), 0);
+    }
+
+    #[test]
     fn execute_runs_queued_callbacks_in_order_and_returns_the_count() {
         let queue = CallbackQueue::new();
         let order = Arc::new(Mutex::new(Vec::new()));
@@ -358,27 +573,164 @@ mod tests {
         assert_eq!(queue.execute(), 0);
     }
 
-    /// A job pushed before `close` stays queued for the last drain; one
-    /// pushed after runs at once, on the pushing thread.
+    /// `release` drops the jobs queued before it without running them, and so
+    /// every job pushed after it; what they own is freed.
     #[test]
-    fn a_push_after_close_runs_inline() {
+    fn release_drops_the_queued_jobs_and_the_later_ones_unrun() {
         let queue = CallbackQueue::new();
         let ran = Arc::new(Mutex::new(Vec::new()));
-        let before = ran.clone();
-        queue.push(Box::new(move || before.lock().unwrap().push("before")));
-        assert!(!queue.is_closed());
-        queue.close();
-        assert!(queue.is_closed());
-        let after = ran.clone();
-        let pusher = thread::current().id();
+        let owned = Arc::new(());
+        let (before, kept) = (ran.clone(), owned.clone());
         queue.push(Box::new(move || {
-            assert_eq!(thread::current().id(), pusher);
+            let _kept = kept;
+            before.lock().unwrap().push("before");
+        }));
+        assert!(!queue.is_released());
+        queue.release();
+        assert!(queue.is_released());
+        let (after, kept) = (ran.clone(), owned.clone());
+        queue.push(Box::new(move || {
+            let _kept = kept;
             after.lock().unwrap().push("after");
         }));
-        assert_eq!(*ran.lock().unwrap(), ["after"], "run inline, not queued");
-        assert_eq!(queue.execute(), 1);
-        assert_eq!(*ran.lock().unwrap(), ["after", "before"]);
         assert_eq!(queue.execute(), 0);
+        assert!(ran.lock().unwrap().is_empty(), "nothing ran");
+        assert_eq!(Arc::strong_count(&owned), 1, "both jobs were dropped");
+    }
+
+    static HOOK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HOOK_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    unsafe extern "C" fn slow_notify(_opaque: *mut c_void) {
+        HOOK_STARTED.store(true, Ordering::SeqCst);
+        thread::sleep(std::time::Duration::from_millis(200));
+        HOOK_ENDED.store(true, Ordering::SeqCst);
+    }
+
+    /// A call of the notify hook in flight on another thread makes the
+    /// client's release fail at once, without waiting, and the queue stays
+    /// usable; once the hook returned, the release succeeds.
+    #[test]
+    fn a_notify_hook_in_flight_fails_the_release_without_waiting() {
+        let queue = Arc::new(CallbackQueue::new());
+        queue.set_notify(Some(slow_notify), std::ptr::null_mut());
+        let pusher = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || queue.push(Box::new(|| {})))
+        };
+        while !HOOK_STARTED.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        let started = std::time::Instant::now();
+        let error = queue.gate().release("test_destroy", 0..0, false).unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "the release did not wait"
+        );
+        assert!(error.to_string().contains("(notify hook)"), "{error}");
+        assert!(!HOOK_ENDED.load(Ordering::SeqCst));
+        assert!(!queue.is_released());
+        pusher.join().unwrap();
+        assert_eq!(queue.execute(), 1, "the queue is still usable");
+        queue.gate().release("test_destroy", 0..0, false).unwrap();
+        queue.release();
+        assert!(queue.is_released());
+    }
+
+    static SLOW_HOOK_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SLOW_HOOK_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    unsafe extern "C" fn announcing_notify(_opaque: *mut c_void) {
+        SLOW_HOOK_IN.store(true, Ordering::SeqCst);
+        while !SLOW_HOOK_OUT.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+    }
+
+    /// A call of the notify hook counts as owed until it returned, even once
+    /// another thread ran the job it announces: a drain that reads 0 leaves no
+    /// hook call running, so the client's `_destroy` that follows is not
+    /// refused for one.
+    #[test]
+    fn a_notify_hook_call_counts_as_owed_until_it_returned() {
+        let queue = Arc::new(CallbackQueue::new());
+        queue.set_notify(Some(announcing_notify), std::ptr::null_mut());
+        let pusher = {
+            let queue = Arc::clone(&queue);
+            thread::spawn(move || queue.push(Box::new(|| {})))
+        };
+        while !SLOW_HOOK_IN.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        assert_eq!(queue.execute(), 1, "the job runs while the hook announcing it still runs");
+        assert_eq!(queue.outstanding(), 1, "the hook call is still owed");
+        SLOW_HOOK_OUT.store(true, Ordering::SeqCst);
+        pusher.join().unwrap();
+        assert_eq!(queue.outstanding(), 0);
+        queue.gate().release("test_destroy", 0..0, false).expect("no hook call runs");
+    }
+
+    static HOOK_CALLS_AFTER: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" fn counting_notify(_opaque: *mut c_void) {
+        HOOK_CALLS_AFTER.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Once the gate is released, the hook is not called any more, even
+    /// before the queue itself is released.
+    #[test]
+    fn no_notify_hook_starts_after_the_gate_is_released() {
+        let queue = CallbackQueue::new();
+        queue.set_notify(Some(counting_notify), std::ptr::null_mut());
+        queue.gate().release("test_destroy", 0..0, false).unwrap();
+        queue.push(Box::new(|| {}));
+        assert_eq!(HOOK_CALLS_AFTER.load(Ordering::SeqCst), 0);
+        queue.release();
+    }
+
+    static SELF_REFUSED: Mutex<Option<String>> = Mutex::new(None);
+
+    unsafe extern "C" fn destroying_notify(opaque: *mut c_void) {
+        // SAFETY: Test code: the opaque is the queue registered with this hook, alive for the call.
+        let queue = unsafe { &*(opaque as *const CallbackQueue) };
+        let refused = queue.gate().release("test_destroy", 0..0, false).unwrap_err();
+        *SELF_REFUSED.lock().unwrap() = Some(refused.to_string());
+    }
+
+    /// A notify hook that destroys its own client is refused: the client is
+    /// inside its hook, and stays as it was; the destroy succeeds once the hook
+    /// returned.
+    #[test]
+    fn a_notify_hook_may_not_release_its_own_client() {
+        let queue = Arc::new(CallbackQueue::new());
+        queue.set_notify(Some(destroying_notify), Arc::as_ptr(&queue) as *mut c_void);
+        queue.push(Box::new(|| {}));
+        let refused = SELF_REFUSED.lock().unwrap().take().expect("the hook ran");
+        assert!(
+            refused.contains("test_destroy called from inside the client's notify hook"),
+            "{refused}"
+        );
+        assert!(!queue.gate().is_released());
+        assert_eq!(queue.execute(), 1, "the queue is still usable");
+        queue.gate().release("test_destroy", 0..0, false).expect("the hook returned");
+    }
+
+    /// A callback that releases its queue (its client's `_destroy`) stops the
+    /// drain running it: the rest of the snapshot is dropped, not run.
+    #[test]
+    fn a_callback_releasing_the_queue_stops_the_drain() {
+        let queue = Arc::new(CallbackQueue::new());
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (first, q) = (ran.clone(), Arc::clone(&queue));
+        queue.push(Box::new(move || {
+            first.lock().unwrap().push("first");
+            q.release();
+        }));
+        let second = ran.clone();
+        queue.push(Box::new(move || second.lock().unwrap().push("second")));
+        assert_eq!(queue.execute(), 1);
+        assert_eq!(*ran.lock().unwrap(), ["first"]);
+        assert!(queue.is_empty());
     }
 
     #[test]

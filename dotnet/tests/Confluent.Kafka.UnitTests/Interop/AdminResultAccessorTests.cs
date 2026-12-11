@@ -125,6 +125,6 @@ public sealed class AdminResultAccessorTests
         internal int Count { get; private set; }
 
         internal SafeAdminResultHandle Handle() =>
-            new SafeAdminResultHandle(s_result, (IntPtr result, ref IntPtr outErr) => Count++);
+            new SafeAdminResultHandle(s_result, (IntPtr result, ref IntPtr outErr) => Count++, client: null);
     }
 }

@@ -25,7 +25,7 @@
 /* Runs `call`, a fallible call whose `out_err` argument is `&err`, with `err`
  * a fresh NULL slot, and fails the test with its message if the call stored
  * an error there. A value the call returns is assigned inside `call`
- * (`ASSERT_OK(future = kafka_producer_Producer_send(p, r, &err))`). */
+ * (`ASSERT_OK(future = kafka_producer_Producer_send(p, r, NULL, &err))`). */
 #define ASSERT_OK(call)                       \
     do {                                      \
         kafka_common_Error_t *err = NULL;     \
@@ -85,8 +85,10 @@ static kafka_producer_KafkaProducer_t *make_producer(const char *const *pairs) {
 static void close_and_destroy(kafka_producer_KafkaProducer_t *producer) {
     const kafka_producer_Producer_t *view = kafka_producer_KafkaProducer__as_Producer(producer);
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_close(view, &err);
+    kafka_producer_Producer_close(view, NULL, &err);
     TEST_ASSERT_NULL(err);
+    /* A notify hook may still be running; a destroy while it runs aborts. */
+    TEST_ASSERT_TRUE(wait_pending_callbacks(view, callback_pump_execute_producer, callback_pump_pending_producer, 0));
     kafka_producer_KafkaProducer_destroy(producer);
 }
 
@@ -303,7 +305,7 @@ void test_close_with_negative_timeout_is_rejected(void) {
     const kafka_producer_Producer_t *view = kafka_producer_KafkaProducer__as_Producer(producer);
 
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_close_with_timeout(view, -1, &err);
+    kafka_producer_Producer_close_with_timeout(view, -1, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_EQUAL_STRING("The timeout cannot be negative.", kafka_common_Error_message(err));
     kafka_common_Error_destroy(err);
@@ -313,13 +315,14 @@ void test_close_with_negative_timeout_is_rejected(void) {
     close_result_t result;
     atomic_init(&result.fired, 0);
     memset(result.message, 0, sizeof(result.message));
-    kafka_producer_Producer_close_with_timeout_cb(view, -1, on_close, &result);
+    kafka_producer_Producer_close_with_timeout_cb(view, -1, NULL, on_close, &result);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &result.fired, 1));
     TEST_ASSERT_EQUAL_STRING("The timeout cannot be negative.", result.message);
 
     err = NULL;
-    kafka_producer_Producer_close_with_timeout(view, 0, &err);
+    kafka_producer_Producer_close_with_timeout(view, 0, NULL, &err);
     TEST_ASSERT_NULL(err);
+    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 0));
     kafka_producer_KafkaProducer_destroy(producer);
     callback_pump_destroy(&pump);
 }
@@ -370,14 +373,16 @@ typedef struct {
     atomic_llong close_id;
 } late_close_serializer_t;
 
-static void late_close_serialize(void *self, const char *topic, const void *data, int64_t callback_id) {
+static void late_close_serialize(void *self, const char *topic, const void *data, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     (void)topic;
     (void)data;
     late_close_serializer_t *imp = self;
     kafka_common_serialization_Serializer__set_callback_result(imp->handle, callback_id, NULL, NULL);
 }
 
-static void late_close_close(void *self, int64_t callback_id) {
+static void late_close_close(void *self, const kafka_CancellationToken_t *cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     late_close_serializer_t *imp = self;
     atomic_store(&imp->close_id, callback_id);
     atomic_fetch_add(&imp->close_calls, 1);
@@ -482,7 +487,7 @@ void test_send_cb_unreachable_broker_fails_future_with_timeout(void) {
     kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new("unreachable-topic", &value);
     send_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_producer_Producer_send_cb(view, record, on_send, &result);
+    kafka_producer_Producer_send_cb(view, record, NULL, on_send, &result);
     kafka_producer_ProducerRecord_destroy(record);
 
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &result.fired, 1));
@@ -494,7 +499,7 @@ void test_send_cb_unreachable_broker_fails_future_with_timeout(void) {
 
     void *metadata = NULL;
     kafka_common_Error_t *err = NULL;
-    metadata = kafka_common_KafkaFuture_get(result.future, &err);
+    metadata = kafka_common_KafkaFuture_get(result.future, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(metadata);
     TEST_ASSERT_TRUE(kafka_common_Error_is_timeout_error(err));
@@ -531,7 +536,7 @@ void test_send_cb_unreachable_broker_returns_at_once_and_queues_the_record(void)
     memset(&result, 0, sizeof(result));
     struct timespec before, after;
     clock_gettime(CLOCK_MONOTONIC, &before);
-    kafka_producer_Producer_send_cb(view, record, on_send, &result);
+    kafka_producer_Producer_send_cb(view, record, NULL, on_send, &result);
     clock_gettime(CLOCK_MONOTONIC, &after);
     kafka_producer_ProducerRecord_destroy(record);
 
@@ -549,7 +554,7 @@ void test_send_cb_unreachable_broker_returns_at_once_and_queues_the_record(void)
 
     void *metadata = NULL;
     kafka_common_Error_t *err = NULL;
-    metadata = kafka_common_KafkaFuture_get(result.future, &err);
+    metadata = kafka_common_KafkaFuture_get(result.future, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(metadata);
     TEST_ASSERT_TRUE(kafka_common_Error_is_timeout_error(err));
@@ -597,15 +602,15 @@ static void on_reentrant_completion(void *self_, const kafka_producer_RecordMeta
     reentrant_result_t *r = (reentrant_result_t *)self_;
     r->had_record_error = error != NULL;
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_flush(r->producer, &err);
+    kafka_producer_Producer_flush(r->producer, NULL, &err);
     if (err != NULL) {
         strncpy(r->flush_message, kafka_common_Error_message(err), sizeof(r->flush_message) - 1);
         kafka_common_Error_destroy(err);
     }
-    kafka_producer_Producer_flush_cb(r->producer, on_flush_cb, r);
+    kafka_producer_Producer_flush_cb(r->producer, NULL, on_flush_cb, r);
     double start = now_seconds();
     err = NULL;
-    kafka_producer_Producer_close_with_timeout(r->producer, 60000, &err);
+    kafka_producer_Producer_close_with_timeout(r->producer, 60000, NULL, &err);
     r->close_seconds = now_seconds() - start;
     if (err != NULL) {
         r->close_failed = 1;
@@ -636,9 +641,9 @@ void test_delivery_callback_cannot_flush_and_closes_without_blocking(void) {
     reentrant_result_t result;
     memset(&result, 0, sizeof(result));
     result.producer = view;
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&result, on_reentrant_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&result, on_reentrant_completion);
     kafka_common_KafkaFuture_t *future = NULL;
-    ASSERT_OK(future = kafka_producer_Producer_send_with_callback(view, record, callback, &err));
+    ASSERT_OK(future = kafka_producer_Producer_send_with_callback(view, record, callback, NULL, &err));
     kafka_producer_ProducerRecord_destroy(record);
 
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &result.fired, 1));
@@ -656,7 +661,7 @@ void test_delivery_callback_cannot_flush_and_closes_without_blocking(void) {
     /* The future has the record's own outcome. */
     void *metadata = NULL;
     kafka_common_Error_t *err = NULL;
-    metadata = kafka_common_KafkaFuture_get(future, &err);
+    metadata = kafka_common_KafkaFuture_get(future, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(metadata);
     TEST_ASSERT_TRUE(kafka_common_Error_is_timeout_error(err));
@@ -683,7 +688,7 @@ void test_delivery_callback_cannot_flush_and_closes_without_blocking(void) {
 // ---------------------------------------------------------------------------
 
 /* Signature shared by the four no-argument transaction-control functions. */
-typedef void (*txn_control_fn)(const kafka_producer_Producer_t *, kafka_common_Error_t **);
+typedef void (*txn_control_fn)(const kafka_producer_Producer_t *, const kafka_CancellationToken_t *, kafka_common_Error_t **);
 
 /* Set once the helper thread has completed an init_transactions call that the
  * guard did *not* reject, i.e. once the overlap window has closed. */
@@ -722,7 +727,7 @@ static void *txn_init_thread(void *arg) {
     const kafka_producer_Producer_t *producer = (const kafka_producer_Producer_t *)arg;
     for (int attempt = 0; attempt < TXN_INIT_MAX_ATTEMPTS; attempt++) {
         kafka_common_Error_t *err = NULL;
-        kafka_producer_Producer_init_transactions(producer, &err);
+        kafka_producer_Producer_init_transactions(producer, NULL, &err);
         /* Classify with a local check, then publish the closed window *before*
          * freeing `err`. The Rust guard is released the instant the call above
          * returns, so anything done ahead of the store leaves the guard free
@@ -755,7 +760,7 @@ static void *txn_init_thread(void *arg) {
 static int rejected_while_init_runs(const kafka_producer_Producer_t *producer, txn_control_fn fn) {
     while (!atomic_load(&txn_init_returned)) {
         kafka_common_Error_t *err = NULL;
-        fn(producer, &err);
+        fn(producer, NULL, &err);
         int rejected = is_txn_guard_error(err);
         if (err != NULL) {
             kafka_common_Error_destroy(err);
@@ -800,7 +805,7 @@ static int cb_commit_rejected_while_init_runs(const kafka_producer_Producer_t *p
         txn_cb_probe_t probe;
         atomic_init(&probe.fired, 0);
         probe.was_guard_error = 0;
-        kafka_producer_Producer_commit_transaction_cb(producer, txn_cb_on_operation, &probe);
+        kafka_producer_Producer_commit_transaction_cb(producer, NULL, txn_cb_on_operation, &probe);
         /* Pump until the completion arrives: prompt either way, and `probe`
          * stays alive until the callback has run. */
         callback_pump_until(pump, &probe.fired, 1);
@@ -878,7 +883,7 @@ void test_transaction_control_guard_rejects_concurrent_calls(void) {
     kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new("guard-topic", &value);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    kafka_producer_Producer_send_cb(view, record, txn_guard_on_send, NULL);
+    kafka_producer_Producer_send_cb(view, record, NULL, txn_guard_on_send, NULL);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     kafka_producer_ProducerRecord_destroy(record);
     double send_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0
@@ -893,15 +898,15 @@ void test_transaction_control_guard_rejects_concurrent_calls(void) {
      * commit hands the send_cb above to the producer before failing on the
      * timed-out init. */
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_commit_transaction(view, &err);
+    kafka_producer_Producer_commit_transaction(view, NULL, &err);
     int after_join_was_guard_error = is_txn_guard_error(err);
     if (err != NULL) {
         kafka_common_Error_destroy(err);
     }
     /* Pump, don't sample: the completion is only *queued*, so it is observed
-     * by running the vector on this thread. destroy() also joins the submission
-     * task and runs anything still pending, so nothing is left in flight at
-     * teardown. */
+     * by running the vector on this thread. destroy() runs nothing, so what
+     * is still queued after the close runs here first (`callback_pump_settle`),
+     * and the producer's event loop ends by itself. */
     int send_completion_fired = callback_pump_until(&pump, &txn_guard_sends_fired, 1);
 
     /* Bounded close, not `close()`: after a timed-out init_transactions and a
@@ -912,11 +917,13 @@ void test_transaction_control_guard_rejects_concurrent_calls(void) {
      * without the send closes at once). The bound keeps the suite from hanging
      * and is what Java's `close(Duration)` does once the timeout elapses. */
     kafka_common_Error_t *close_err = NULL;
-    kafka_producer_Producer_close_with_timeout(view, 2000, &close_err);
+    kafka_producer_Producer_close_with_timeout(view, 2000, NULL, &close_err);
+    int settled = callback_pump_settle(&pump, 0);
     kafka_producer_KafkaProducer_destroy(producer);
     callback_pump_destroy(&pump);
 
     TEST_ASSERT_NULL(close_err);
+    TEST_ASSERT_TRUE(settled);
 
     TEST_ASSERT_EQUAL_INT(0, join_rc);
     /* Assert this first: if the helper never won the guard there was no overlap
@@ -956,7 +963,7 @@ void test_transaction_methods_on_non_transactional_producer(void) {
     static const char FRAGMENT[] = "non-transactional producer";
 
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_init_transactions(view, &err);
+    kafka_producer_Producer_init_transactions(view, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_FALSE(is_txn_guard_error(err));
     TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(err));
@@ -964,7 +971,7 @@ void test_transaction_methods_on_non_transactional_producer(void) {
     kafka_common_Error_destroy(err);
 
     err = NULL;
-    kafka_producer_Producer_begin_transaction(view, &err);
+    kafka_producer_Producer_begin_transaction(view, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_FALSE(is_txn_guard_error(err));
     TEST_ASSERT_FALSE(kafka_common_Error_is_transaction_abortable_error(err));
@@ -998,7 +1005,7 @@ void test_transaction_methods_on_non_transactional_producer(void) {
     kafka_Map_t *offsets = kafka_Map_new();
     kafka_Map_put(offsets, tp, oam);
     err = NULL;
-    kafka_producer_Producer_send_offsets_to_transaction(view, offsets, group_metadata, &err);
+    kafka_producer_Producer_send_offsets_to_transaction(view, offsets, group_metadata, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_FALSE(is_txn_guard_error(err));
     const char *send_offsets_message = kafka_common_Error_message(err);
@@ -1011,14 +1018,14 @@ void test_transaction_methods_on_non_transactional_producer(void) {
     kafka_common_TopicPartition_destroy(tp);
 
     err = NULL;
-    kafka_producer_Producer_commit_transaction(view, &err);
+    kafka_producer_Producer_commit_transaction(view, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_FALSE(is_txn_guard_error(err));
     TEST_ASSERT_NOT_NULL(strstr(kafka_common_Error_message(err), FRAGMENT));
     kafka_common_Error_destroy(err);
 
     err = NULL;
-    kafka_producer_Producer_abort_transaction(view, &err);
+    kafka_producer_Producer_abort_transaction(view, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_FALSE(is_txn_guard_error(err));
     TEST_ASSERT_NOT_NULL(strstr(kafka_common_Error_message(err), FRAGMENT));

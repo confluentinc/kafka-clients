@@ -76,6 +76,10 @@ pub(crate) unsafe fn topic_metadata_and_config_ref<'a>(
 /// - `replication_factor` - the replication factor of the topic
 /// - `config` - the topic config, copied during the call
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `topic_id` must be a valid uuid handle and `config` a valid config
@@ -108,6 +112,10 @@ pub unsafe extern "C" fn kafka_admin_CreateTopicsResult_TopicMetadataAndConfig_n
 /// - `error` - the error every accessor returns; `NULL` stands for an error matching
 ///   `kafka_common_Error_is_local_illegal_argument_error`
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `error` must be `NULL` or an owned error handle not yet destroyed; it is
@@ -127,6 +135,10 @@ pub unsafe extern "C" fn kafka_admin_CreateTopicsResult_TopicMetadataAndConfig_w
 }
 
 /// Returns the topic id, or `NULL` with the stored error in `*out_err`.
+///
+/// # Returns
+///
+/// The topic id, or `NULL` with the stored error in `*out_err`.
 ///
 /// # Errors
 ///
@@ -151,6 +163,10 @@ pub unsafe extern "C" fn kafka_admin_CreateTopicsResult_TopicMetadataAndConfig_t
 
 /// Returns the number of partitions, or -1 with the stored error in `*out_err`.
 ///
+/// # Returns
+///
+/// The number of partitions, or -1 with the stored error in `*out_err`.
+///
 /// # Errors
 ///
 /// - the error the holder was created with: the one the topic creation failed with
@@ -172,6 +188,10 @@ pub unsafe extern "C" fn kafka_admin_CreateTopicsResult_TopicMetadataAndConfig_n
 }
 
 /// Returns the replication factor, or -1 with the stored error in `*out_err`.
+///
+/// # Returns
+///
+/// The replication factor, or -1 with the stored error in `*out_err`.
 ///
 /// # Errors
 ///
@@ -200,6 +220,10 @@ pub unsafe extern "C" fn kafka_admin_CreateTopicsResult_TopicMetadataAndConfig_r
 }
 
 /// Returns the topic config, or `NULL` with the stored error in `*out_err`.
+///
+/// # Returns
+///
+/// The topic config, or `NULL` with the stored error in `*out_err`.
 ///
 /// # Errors
 ///

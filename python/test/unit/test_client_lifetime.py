@@ -1,0 +1,594 @@
+# Copyright 2026 Confluent Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The garbage collector destroys a native client, never ``close()``
+(``confluent_kafka._lifetime``).
+
+- an idle client, closed or not, is collected once nothing refers to it, its
+  native handle destroyed exactly once, without blocking, and its threads end;
+- ``close()`` alone destroys nothing, and a call after it raises the closed
+  error it always raised;
+- the keep-alive rule: a record future not yet done, a delivery callback not
+  yet fired and an admin future not yet done keep the client alive, so a
+  client dropped with them pending still completes them; so does a record
+  ``send()`` rethrew, whose callback may still fire, until the close completed;
+- a client is in no reference cycle: dropped, it is freed and destroyed at
+  once, without a cyclic collection, and its native threads end.
+
+The extension counts the client structs it allocated, the clients it destroyed
+and the structs it freed (``_lifetime_counters``). The broker-backed cases
+(records delivered after the collection, a consumer's records outliving it)
+are in ``test/integration/test_client_lifetime_broker.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import os
+import sys
+import threading
+import time
+import weakref
+from collections.abc import Callable
+from typing import Any
+
+import _confluentkafka as _lib  # type: ignore[import-not-found]
+import pytest
+
+from confluent_kafka import ExecutionError, IllegalStateError
+from confluent_kafka.admin import Admin, AsyncAdmin, ListTopicsOptions
+from confluent_kafka.common.errors import TimeoutError as KafkaTimeoutError
+from confluent_kafka.consumer import AsyncKafkaConsumer, KafkaConsumer
+from confluent_kafka.producer import (
+    AsyncKafkaProducer, KafkaProducer, ProducerRecord, RecordMetadata,
+)
+
+from .test_producer_send_path import ACKNOWLEDGED, NOT_IN_A_TRANSACTION, FakeSendCb
+
+UNREACHABLE = {"bootstrap.servers": "127.0.0.1:59999", "max.block.ms": 100}
+CONSUMER = {**UNREACHABLE, "group.id": "g", "group.protocol": "consumer"}
+RECORD = ProducerRecord(topic="topic", key=b"k", value=b"v")
+# How long a collection may take: it destroys without waiting.
+COLLECT_S = 0.25
+WAIT = 10.0
+
+
+def _counters() -> tuple[int, int, int]:
+    created, destroyed, freed = _lib._lifetime_counters()  # noqa: SLF001
+    return int(created), int(destroyed), int(freed)
+
+
+@pytest.fixture(autouse=True)
+def _quiet_counters() -> None:
+    """Start once the clients earlier tests dropped are collected and
+    destroyed, so the counters move only with this test's clients."""
+    deadline = time.monotonic() + WAIT
+    previous = None
+    while True:
+        gc.collect()
+        now = _counters()
+        if now == previous and now[1] == now[2]:
+            return
+        assert time.monotonic() < deadline
+        previous = now
+        time.sleep(0.05)
+
+
+def _collect() -> float:
+    """``gc.collect()``, timed."""
+    started = time.monotonic()
+    gc.collect()
+    return time.monotonic() - started
+
+
+def _wait_for(check: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + WAIT
+    while not check():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _os_threads() -> int:
+    """The process's threads, the native runtime's included. Counted on Linux
+    only, from ``/proc``: elsewhere 0, so a check that the threads ended
+    passes without looking."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    return len(os.listdir("/proc/self/task"))
+
+
+def _client_threads() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if t is not threading.main_thread()
+            and t.name.startswith(("confluent-kafka", "kafka-admin-client"))}
+
+
+def _sync_clients() -> list[tuple[str, Callable[[], Any], Callable[[Any], None]]]:
+    return [
+        ("KafkaProducer", lambda: KafkaProducer(configs=UNREACHABLE),
+         lambda c: c.close(timeout=0)),
+        ("KafkaConsumer", lambda: KafkaConsumer(configs=CONSUMER), lambda c: c.close()),
+        ("KafkaAdminClient", lambda: Admin.create(configs=UNREACHABLE),
+         lambda c: c.close(timeout=0)),
+    ]
+
+
+SYNC = _sync_clients()
+
+
+async def _async_close(client: Any) -> None:
+    if isinstance(client, AsyncKafkaConsumer):
+        await client.close()
+    else:
+        await client.close(timeout=0)
+
+
+def _async_make(name: str) -> Any:
+    if name == "AsyncKafkaProducer":
+        return AsyncKafkaProducer(configs=UNREACHABLE)
+    if name == "AsyncKafkaConsumer":
+        return AsyncKafkaConsumer(configs=CONSUMER)
+    return AsyncAdmin.create(configs=UNREACHABLE)
+
+
+ASYNC = ["AsyncKafkaProducer", "AsyncKafkaConsumer", "AsyncKafkaAdminClient"]
+
+
+# ===========================================================================
+# Idle clients
+# ===========================================================================
+
+
+@pytest.mark.parametrize(("name", "make", "close"), SYNC, ids=[c[0] for c in SYNC])
+@pytest.mark.parametrize("closed", [False, True], ids=["not-closed", "closed"])
+def test_an_idle_client_is_destroyed_once_when_collected(
+        name: str, make: Callable[[], Any], close: Callable[[Any], None], closed: bool) -> None:
+    # Nothing refers to it any more (its threads and notify hook hold it
+    # weakly): the collection destroys it, once, without waiting, and its
+    # threads end; close() alone destroys nothing.
+    threads = _client_threads()
+    gc.collect()
+    created, destroyed, freed = _counters()
+    client = make()
+    assert _counters()[0] == created + 1
+    if closed:
+        close(client)
+        assert _counters()[1:] == (destroyed, freed)
+    ref = weakref.ref(client)
+    del client
+    elapsed = _collect()
+    assert ref() is None
+    assert elapsed < COLLECT_S
+    _wait_for(lambda: _counters() == (created + 1, destroyed + 1, freed + 1))
+    _wait_for(lambda: _client_threads() <= threads)
+    gc.collect()
+    assert _counters() == (created + 1, destroyed + 1, freed + 1)
+
+
+@pytest.mark.parametrize("name", ASYNC)
+@pytest.mark.parametrize("closed", [False, True], ids=["not-closed", "closed"])
+def test_an_idle_asyncio_client_bound_to_its_loop_is_destroyed_once_when_collected(
+        name: str, closed: bool) -> None:
+    # Bound to a running loop, which watches its wake-up socket and runs its
+    # pump, the client is still collected once nothing refers to it: the loop
+    # holds it weakly.
+    gc.collect()
+    created, destroyed, freed = _counters()
+
+    async def body() -> float:
+        client = _async_make(name)
+        if isinstance(client, AsyncKafkaProducer):
+            await client.flush()  # binds the loop and installs the wake-up
+        elif isinstance(client, AsyncKafkaConsumer):
+            await client.subscribe(topics=["topic"])
+            await client.poll(timeout=0)
+        else:
+            client.list_topics(options=ListTopicsOptions(timeout_ms=50))
+        if closed:
+            await _async_close(client)
+            assert _counters()[1:] == (destroyed, freed)
+        ref = weakref.ref(client)
+        del client
+        for _ in range(3):  # let the loop run what the client scheduled
+            await asyncio.sleep(0.1)
+        elapsed = _collect()
+        assert ref() is None
+        return elapsed
+
+    assert asyncio.run(body()) < COLLECT_S
+    _wait_for(lambda: _counters() == (created + 1, destroyed + 1, freed + 1))
+
+
+@pytest.mark.parametrize("name", ASYNC)
+def test_an_asyncio_client_outliving_its_loop_is_destroyed_once_when_collected(
+        name: str) -> None:
+    # Its loop closes while the client is still referenced: nothing breaks,
+    # and the later collection destroys it once.
+    gc.collect()
+    created, destroyed, freed = _counters()
+
+    async def body() -> Any:
+        client = _async_make(name)
+        if isinstance(client, AsyncKafkaProducer):
+            await client.flush()
+        elif isinstance(client, AsyncKafkaConsumer):
+            await client.subscribe(topics=["topic"])
+            await client.poll(timeout=0)
+        return client
+
+    client = asyncio.run(body())
+    gc.collect()
+    assert _counters()[1:] == (destroyed, freed)
+    ref = weakref.ref(client)
+    del client
+    assert _collect() < COLLECT_S
+    assert ref() is None
+    _wait_for(lambda: _counters() == (created + 1, destroyed + 1, freed + 1))
+
+
+# ===========================================================================
+# After close()
+# ===========================================================================
+
+
+def test_a_call_after_close_raises_the_closed_error_before_the_collection() -> None:
+    # The handle lives on until the collection, but close() still closes the
+    # client: every call raises the error it always raised.
+    producer = KafkaProducer(configs=UNREACHABLE)
+    producer.close(timeout=0)
+    with pytest.raises(IllegalStateError) as raised:
+        producer.send(record=RECORD)
+    assert str(raised.value) == "Cannot perform operation after producer has been closed"
+    consumer = KafkaConsumer(configs=CONSUMER)
+    consumer.close()
+    with pytest.raises(IllegalStateError) as raised:
+        consumer.poll(timeout=0)
+    assert str(raised.value) == "This consumer has already been closed."
+    admin = Admin.create(configs=UNREACHABLE)
+    admin.close(timeout=0)
+    with pytest.raises(IllegalStateError) as raised:
+        admin.list_topics()
+    assert str(raised.value) == "Cannot accept new calls when AdminClient is closing."
+
+
+# ===========================================================================
+# The keep-alive rule: KafkaProducer / AsyncKafkaProducer
+# ===========================================================================
+
+
+def test_a_dropped_producer_with_a_record_future_pending_lives_until_it_completed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The fake send keeps the record's completion as the extension's delivery
+    # context does, until the core fires it.
+    fake = FakeSendCb(monkeypatch, "taken")
+    gc.collect()
+    _, destroyed, _ = _counters()
+    p = KafkaProducer(configs=UNREACHABLE)
+    future = p.send(record=RECORD)
+    ref = weakref.ref(p)
+    del p
+    gc.collect()
+    assert ref() is not None
+    assert _counters()[1] == destroyed
+    fake.calls[0]["on_completion"](ACKNOWLEDGED, 0, 0)
+    assert future.get(timeout=5).offset() == 7
+    fake.calls.clear()
+    gc.collect()
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_a_dropped_producer_runs_a_pending_delivery_callback(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # No future kept: the callback alone keeps the producer, and fires.
+    fake = FakeSendCb(monkeypatch, "taken")
+    gc.collect()
+    _, destroyed, _ = _counters()
+    seen: list[RecordMetadata] = []
+
+    def callback(*, metadata: RecordMetadata, exception: Exception | None, **kwargs: Any) -> None:
+        seen.append(metadata)
+
+    p = KafkaProducer(configs=UNREACHABLE)
+    p.send(record=RECORD, callback=callback)
+    ref = weakref.ref(p)
+    del p
+    gc.collect()
+    assert ref() is not None
+    assert _counters()[1] == destroyed
+    fake.calls[0]["on_completion"](ACKNOWLEDGED, 0, 0)
+    assert [m.offset() for m in seen] == [7]
+    fake.calls.clear()
+    gc.collect()
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+# Java's maybeAddPartition refusal, thrown after the append: the core still owes
+# the record's callback.
+OWED = (IllegalStateError, NOT_IN_A_TRANSACTION)
+
+
+def test_a_rethrown_record_keeps_the_producer_alive_until_its_callback_fired(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # send() raised the record's error, but its callback is still owed (the
+    # record had reached the accumulator): the completion the core still holds
+    # keeps the producer, as Java's I/O thread does, until it fired.
+    fake = FakeSendCb(monkeypatch, "refused", OWED)
+    gc.collect()
+    _, destroyed, _ = _counters()
+    fired: list[Exception | None] = []
+
+    def callback(*, metadata: RecordMetadata, exception: Exception | None, **kwargs: Any) -> None:
+        fired.append(exception)
+
+    p = KafkaProducer(configs=UNREACHABLE)
+    try:
+        p.send(record=RECORD, callback=callback)
+    except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
+        refused.__traceback__ = None
+    else:
+        pytest.fail("send() did not raise")
+    ref = weakref.ref(p)
+    del p
+    gc.collect()
+    assert ref() is not None
+    assert _counters()[1] == destroyed
+    fake.calls[0]["on_completion"](ACKNOWLEDGED, 0, 0)
+    assert fired == [None]
+    fake.calls.clear()
+    gc.collect()
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_a_rethrown_record_whose_callback_is_never_owed_does_not_hold_the_producer(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # A record rejected before the append (here a close racing the metadata
+    # wait, "Producer closed while send in progress") never fires its callback,
+    # as Java's doSend: it does not hold the producer, closed or not.
+    fake = FakeSendCb(monkeypatch, "refused")
+    gc.collect()
+    _, destroyed, _ = _counters()
+    p = KafkaProducer(configs=UNREACHABLE)
+    try:
+        p.send(record=RECORD, callback=lambda **kwargs: None)
+    except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
+        refused.__traceback__ = None
+    else:
+        pytest.fail("send() did not raise")
+    ref = weakref.ref(p)
+    del p
+    gc.collect()
+    assert fake.calls  # the completion is still held, as by the core
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_a_rethrown_async_record_holds_the_producer_only_while_its_callback_is_owed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The asyncio producer follows the same rule: an owed callback keeps the
+    # producer until it fired, a never-owed one does not.
+    for refusal, owed in ((OWED, True), (None, False)):
+        fake = FakeSendCb(monkeypatch, "refused", *([refusal] if refusal else []))
+        gc.collect()
+        fired: list[Exception | None] = []
+
+        def callback(*, metadata: RecordMetadata, exception: Exception | None,
+                     **kwargs: Any) -> None:
+            fired.append(exception)
+
+        async def body() -> weakref.ReferenceType[Any]:
+            p = AsyncKafkaProducer(configs=UNREACHABLE)
+            try:
+                await p.send(record=RECORD, callback=callback)
+            except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
+                refused.__traceback__ = None
+            else:
+                pytest.fail("send() did not raise")
+            return weakref.ref(p)
+
+        loop = asyncio.new_event_loop()
+        try:
+            ref = loop.run_until_complete(body())
+            gc.collect()
+            assert (ref() is not None) is owed
+            if owed:
+                fake.calls[0]["on_completion"](ACKNOWLEDGED, 0, 0)
+                loop.run_until_complete(asyncio.sleep(0.05))
+                assert fired == [None]
+            fake.calls.clear()
+            gc.collect()
+            _wait_for(lambda: ref() is None)
+        finally:
+            loop.close()
+        monkeypatch.undo()
+
+
+def test_a_send_from_a_callback_rejected_before_the_append_lets_go_of_its_producer() -> None:
+    # The blocking C send a callback's send() uses: a record its producer
+    # rejects before the append (an unresolvable bootstrap) never fires its
+    # callback, so it does not hold the producer, whose native threads end once
+    # it is closed and dropped (Critic 139 pass 11, Issue 2).
+    gc.collect()
+    _, destroyed, _ = _counters()
+    native = _os_threads()
+    rejecting = KafkaProducer(configs={
+        "bootstrap.servers": "nonexistent.invalid:9092",
+        "bootstrap.resolve.timeout.ms": 100,
+        "max.block.ms": 3000,
+    })
+    holder = {"producer": rejecting}
+    raised: list[str] = []
+    done = threading.Event()
+
+    def callback(*, metadata: RecordMetadata, exception: Exception | None, **kwargs: Any) -> None:
+        try:
+            holder["producer"].send(record=RECORD, callback=lambda **kw: None)
+        except Exception as error:  # noqa: BLE001 - only its class is kept
+            raised.append(type(error).__name__)
+        finally:
+            done.set()
+
+    # The metadata wait of this producer's record times out after 200 ms: its
+    # callback runs on its completion thread, where send() is the blocking one.
+    sending = KafkaProducer(configs={"bootstrap.servers": "127.0.0.1:1", "max.block.ms": 200})
+    sending.send(record=RECORD, callback=callback)
+    assert done.wait(WAIT)
+    assert raised == ["BootstrapResolutionError"]
+    rejecting.close()
+    ref = weakref.ref(rejecting)
+    del rejecting
+    holder.clear()
+    gc.collect()
+    _wait_for(lambda: ref() is None)
+    sending.close()
+    del sending
+    gc.collect()
+    _wait_for(lambda: _counters()[1] == destroyed + 2)
+    _wait_for(lambda: _os_threads() <= native)
+
+
+def test_a_rethrown_record_lets_go_of_the_producer_once_the_close_completed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Once close() completed no callback can fire, so a rethrown record whose
+    # owed callback never fired lets go.
+    fake = FakeSendCb(monkeypatch, "refused", OWED)
+    gc.collect()
+    _, destroyed, _ = _counters()
+    p = KafkaProducer(configs=UNREACHABLE)
+    try:
+        p.send(record=RECORD, callback=lambda **kwargs: None)
+    except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
+        refused.__traceback__ = None
+    else:
+        pytest.fail("send() did not raise")
+    p.close(timeout=0)
+    ref = weakref.ref(p)
+    del p
+    gc.collect()
+    assert fake.calls  # the completion is still held, as by the core
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+@pytest.mark.parametrize("name", [c[0] for c in SYNC] + ASYNC)
+def test_a_closed_client_is_destroyed_when_its_last_reference_goes(name: str) -> None:
+    # No reference cycle holds a client: dropped after its close, it is freed
+    # and destroyed at once, with no cyclic collection, and its native threads
+    # end, as Java's close() ends its threads.
+    gc.collect()
+    created, destroyed, freed = _counters()
+    native = _os_threads()
+    gc.disable()
+    try:
+        if name in ASYNC:
+            async def body() -> weakref.ReferenceType[Any]:
+                client = _async_make(name)
+                async with client:
+                    pass
+                return weakref.ref(client)
+
+            ref = asyncio.run(body())
+        else:
+            make = dict((c[0], c[1]) for c in SYNC)[name]
+            client = make()
+            with client:
+                pass
+            ref = weakref.ref(client)
+            del client
+        _wait_for(lambda: ref() is None)
+        _wait_for(lambda: _counters() == (created + 1, destroyed + 1, freed + 1))
+    finally:
+        gc.enable()
+    _wait_for(lambda: _os_threads() <= native)
+
+
+def test_a_dropped_asyncio_producer_completes_its_pending_record(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeSendCb(monkeypatch, "taken")
+    gc.collect()
+    _, destroyed, _ = _counters()
+    seen: list[RecordMetadata] = []
+
+    async def body() -> weakref.ReferenceType[Any]:
+        def callback(*, metadata: RecordMetadata, exception: Exception | None,
+                     **kwargs: Any) -> None:
+            seen.append(metadata)
+
+        p = AsyncKafkaProducer(configs=UNREACHABLE)
+        future = await p.send(record=RECORD, callback=callback)
+        ref = weakref.ref(p)
+        del p
+        gc.collect()
+        assert ref() is not None
+        assert _counters()[1] == destroyed
+        fake.calls[0]["on_completion"](ACKNOWLEDGED, 0, 0)
+        assert (await future.get()).offset() == 7
+        assert [m.offset() for m in seen] == [7]
+        fake.calls.clear()
+        del future
+        gc.collect()
+        return ref
+
+    ref = asyncio.run(body())
+    gc.collect()
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+# ===========================================================================
+# The keep-alive rule: KafkaAdminClient / AsyncKafkaAdminClient
+# ===========================================================================
+
+
+def test_a_dropped_admin_client_with_a_future_pending_lives_until_it_completed() -> None:
+    gc.collect()
+    _, destroyed, _ = _counters()
+    admin = Admin.create(configs=UNREACHABLE)
+    names = admin.list_topics(options=ListTopicsOptions(timeout_ms=300)).names()
+    ref = weakref.ref(admin)
+    del admin
+    gc.collect()
+    assert ref() is not None
+    assert _counters()[1] == destroyed
+    with pytest.raises(ExecutionError) as raised:
+        names.get(timeout=WAIT)
+    assert type(raised.value.__cause__) is KafkaTimeoutError
+    del names
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_a_dropped_asyncio_admin_client_with_a_future_pending_lives_until_it_completed() -> None:
+    gc.collect()
+    _, destroyed, _ = _counters()
+
+    async def body() -> weakref.ReferenceType[Any]:
+        admin = AsyncAdmin.create(configs=UNREACHABLE)
+        names = admin.list_topics(options=ListTopicsOptions(timeout_ms=300)).names()
+        ref = weakref.ref(admin)
+        del admin
+        gc.collect()
+        assert ref() is not None
+        assert _counters()[1] == destroyed
+        with pytest.raises(ExecutionError) as raised:
+            await names.get()
+        assert type(raised.value.__cause__) is KafkaTimeoutError
+        del names
+        return ref
+
+    ref = asyncio.run(body())
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
+    _wait_for(lambda: _counters()[1] == destroyed + 1)

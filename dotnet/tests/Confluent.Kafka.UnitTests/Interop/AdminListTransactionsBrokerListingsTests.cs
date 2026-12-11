@@ -39,7 +39,7 @@ public sealed class AdminListTransactionsBrokerListingsTests
         using ByBrokerIdValue value = new ByBrokerIdValue();
         SafeKafkaFutureHandle outer = SafeKafkaFutureHandle.Owned(value.Outer);
         NativeFutureSource<IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>>> source =
-            NativeAdminClient.BrokerListings.Create(outer, AdminFlavour.Sync);
+            NativeAdminClient.BrokerListings.Create(outer, AdminFlavour.Sync, client: null);
 
         IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>> early = source.Future.GetNowUnwrapped(null!);
 
@@ -61,7 +61,7 @@ public sealed class AdminListTransactionsBrokerListingsTests
         using ByBrokerIdValue value = new ByBrokerIdValue();
         SafeKafkaFutureHandle outer = SafeKafkaFutureHandle.Owned(value.Outer);
         NativeFutureSource<IReadOnlyDictionary<int, IKafkaFutureImpl<IReadOnlyCollection<TransactionListing>>>> source =
-            NativeAdminClient.BrokerListings.Create(outer, AdminFlavour.Sync);
+            NativeAdminClient.BrokerListings.Create(outer, AdminFlavour.Sync, client: null);
 
         source.Issue();
 

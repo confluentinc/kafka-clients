@@ -92,6 +92,10 @@ pub(crate) unsafe fn metric_name_template_ref<'a>(
 /// - `tag_names` - the set of metric tag names, a list of `const char *` whose order is kept;
 ///   must not be `NULL`
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The strings must be valid NUL-terminated strings and `tag_names` a valid list of
@@ -215,6 +219,10 @@ pub unsafe extern "C" fn kafka_common_MetricNameTemplate_tags(
 }
 
 /// Returns the text form of the template.
+///
+/// # Returns
+///
+/// The text form of the template.
 ///
 /// # Safety
 ///

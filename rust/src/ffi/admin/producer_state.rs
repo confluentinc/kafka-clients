@@ -106,6 +106,10 @@ pub extern "C" fn kafka_admin_ProducerState_new(
 
 /// Returns the producer id.
 ///
+/// # Returns
+///
+/// The producer id.
+///
 /// # Safety
 ///
 /// `self_` must be a valid producer-state handle.
@@ -118,6 +122,10 @@ pub unsafe extern "C" fn kafka_admin_ProducerState_producer_id(self_: *const kaf
 }
 
 /// Returns the producer epoch.
+///
+/// # Returns
+///
+/// The producer epoch.
 ///
 /// # Safety
 ///
@@ -132,6 +140,10 @@ pub unsafe extern "C" fn kafka_admin_ProducerState_producer_epoch(self_: *const 
 
 /// Returns the last sequence number written by the producer.
 ///
+/// # Returns
+///
+/// The last sequence number written by the producer.
+///
 /// # Safety
 ///
 /// `self_` must be a valid producer-state handle.
@@ -144,6 +156,10 @@ pub unsafe extern "C" fn kafka_admin_ProducerState_last_sequence(self_: *const k
 }
 
 /// Returns the timestamp of the producer's last write.
+///
+/// # Returns
+///
+/// The timestamp of the producer's last write.
 ///
 /// # Safety
 ///
@@ -158,6 +174,10 @@ pub unsafe extern "C" fn kafka_admin_ProducerState_last_timestamp(self_: *const 
 
 /// Returns the epoch of the transaction coordinator, or `-1` for `OptionalInt.empty()`.
 ///
+/// # Returns
+///
+/// The epoch of the transaction coordinator, or `-1` for `OptionalInt.empty()`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid producer-state handle.
@@ -170,6 +190,11 @@ pub unsafe extern "C" fn kafka_admin_ProducerState_coordinator_epoch(self_: *con
 }
 
 /// Returns the start offset of the producer's ongoing transaction, or `-1` for
+/// `OptionalLong.empty()`.
+///
+/// # Returns
+///
+/// The start offset of the producer's ongoing transaction, or `-1` for
 /// `OptionalLong.empty()`.
 ///
 /// # Safety
@@ -188,6 +213,10 @@ pub unsafe extern "C" fn kafka_admin_ProducerState_current_transaction_start_off
 }
 
 /// Returns the text form of the producer state.
+///
+/// # Returns
+///
+/// The text form of the producer state.
 ///
 /// # Safety
 ///

@@ -191,6 +191,8 @@ pub unsafe extern "C" fn kafka_common_quota_ClientQuotaFilter_strict(
     i8::from(unsafe { client_quota_filter_ref(self_, "self_") }.strict())
 }
 
+/// Returns the string form of this client-quota-filter.
+///
 /// # Returns
 ///
 /// the string form of this client-quota-filter.

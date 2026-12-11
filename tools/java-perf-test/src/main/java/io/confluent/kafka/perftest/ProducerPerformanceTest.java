@@ -49,12 +49,9 @@ import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -84,6 +81,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *   ACKS                    all / -1 / 1 / 0 (default all)
  *   USE_DEFAULTS            True / False (default False); omit all tuning knobs, use client defaults
  *   MAX_IN_FLIGHT           max.in.flight.requests.per.connection
+ *   SOCKET_BUFFER_BYTES     send.buffer.bytes and receive.buffer.bytes (-1 = OS default;
+ *                           default unset)
  *   WARMUP_SECONDS          warmup duration (default 120)
  *   TEST_DURATION_SECONDS   measured interval (default 600)
  *   DO_VERIFY               verify RecordMetadata fields (default True)
@@ -110,10 +109,16 @@ public class ProducerPerformanceTest {
     private static final int SHUTDOWN_WAIT_SECONDS = 25;
     private static long warmupSent = 0;
     private static long measuredSent = 0;
-    private static long completedMessages = 0;
-    private static long verified = 0;
+    // Written by the delivery callbacks: on the producer's I/O thread, or on
+    // the sending thread for a record `send` fails synchronously.
+    private static final AtomicLong completedMessages = new AtomicLong();
+    private static final AtomicLong verified = new AtomicLong();
+    // Records sent whose delivery callback has not run yet.
+    private static final AtomicLong inFlight = new AtomicLong();
     // Exact per-record latency statistics in ns (System.nanoTime stamps), kept
-    // outside the 1 ms histogram so avg/min/max are not bucket indices.
+    // outside the 1 ms histogram so avg/min/max are not bucket indices. Written
+    // only for delivered records, whose callbacks all run on the I/O thread,
+    // and read by the main thread once it has seen every record completed.
     private static long latencySamples = 0;
     private static long totalLatencyNs = 0;
     private static long minLatencyNs = Long.MAX_VALUE;
@@ -151,8 +156,8 @@ public class ProducerPerformanceTest {
     // Seconds to keep sampling after the measured interval, so the JSONL
     // captures cooldown windows (carry measurement_end_ms). Matches C/Rust.
     private static final int POST_TEST_AWAIT_SECONDS = 10;
-    // Latency histogram (ms) for the p99 computation; written only by the
-    // single recorder thread and read after it is joined, so no locking needed.
+    // Latency histogram (ms) for the p99 computation; written and read as the
+    // latency statistics above, so no locking needed.
     private static final long[] latencyHist = new long[MAX_LATENCY_MS + 2];
     private static boolean latencyBudgetExceeded = false;
     // Set when results.json could not be written; fails the run.
@@ -191,7 +196,6 @@ public class ProducerPerformanceTest {
 
         // Pre-generate messages, just like the Python test.
         List<KeyValue> generated = generateMessages(10_000, KEY_SIZE, VALUE_SIZE);
-        long messageSize = MESSAGE_SIZE;
 
         // Pre-test baseline offsets for the (optional) consumer verification.
         Map<Integer, Long> baselineEndOffsets = null;
@@ -231,18 +235,16 @@ public class ProducerPerformanceTest {
                     i++;
                 }
             }
-            verified = 0;
+            verified.set(0);
 
             // === MEASURED INTERVAL ===
-            // Produced messages whose ack we haven't yet processed go into a
-            // bounded queue; a worker thread drains it and records latency.
-            BlockingQueue<PendingProduce> pending = new LinkedBlockingQueue<>(
-                Math.max(1, (int) ((1L << 31) - 1) / Math.max(1, MESSAGE_SIZE / 4)));
-
-            AtomicBoolean recording = new AtomicBoolean(true);
-            // Sample the handoff-queue depth each measured window (Little's Law check).
-            metrics.setQueueSizeSupplier(pending::size);
-            Thread recorder = startRecorder(pending, recording, metrics, messageSize);
+            // Completion runs in each record's delivery callback, fired at ack
+            // time on the producer's I/O thread, as the C harness's `test_v3_dr`
+            // and the Rust test's `Completion`: it verifies the metadata, stamps
+            // the latency, records the throughput metrics and counts the record.
+            // There is no completion thread; the future `send` returns is dropped.
+            // Sample the in-flight depth each measured window (Little's Law check).
+            metrics.setQueueSizeSupplier(() -> (int) Math.min(inFlight.get(), Integer.MAX_VALUE));
 
             long beforeMs = System.currentTimeMillis();
             long firstMessageNs = System.nanoTime();
@@ -262,14 +264,20 @@ public class ProducerPerformanceTest {
 
             long messagesSent = 0;
             boolean continueSending = NUM_MESSAGES > 0 ? messagesSent < NUM_MESSAGES : !terminating;
+            // Duration bound, checked before every send as in the C harness: a
+            // counted run is capped at TEST_DURATION_SECONDS + the grace, a
+            // time-based run ends at TEST_DURATION_SECONDS + 1 s.
             long countedCapNs = (TEST_DURATION_SECONDS + COUNTED_RUN_GRACE_SECONDS) * 1_000_000_000L;
+            long timedCapNs = (TEST_DURATION_SECONDS + 1) * 1_000_000_000L;
 
             while (continueSending) {
-                // A counted run stops at the time cap, checked before every
-                // send; reaching it is reported (`capped:`) and does not fail
-                // the run.
+                // Monotonic ns stamp: a wall-clock ms difference would both
+                // quantize the latency and jump with clock adjustments.
+                long startNs = System.nanoTime();
+                long elapsedNs = startNs - firstMessageNs;
+                // A counted run stops at the time cap; reaching it is reported
+                // (`capped:`) and does not fail the run.
                 if (NUM_MESSAGES > 0) {
-                    long elapsedNs = System.nanoTime() - firstMessageNs;
                     if (elapsedNs >= countedCapNs) {
                         timeCapped = true;
                         System.out.println(String.format(Locale.ROOT,
@@ -277,19 +285,17 @@ public class ProducerPerformanceTest {
                             messagesSent, NUM_MESSAGES, elapsedNs / 1e9, COUNTED_RUN_GRACE_SECONDS));
                         break;
                     }
+                } else if (elapsedNs >= timedCapNs) {
+                    System.out.println("Test duration reached, "
+                        + (elapsedNs / 1e9) + " seconds. Interrupting...");
+                    break;
                 }
                 KeyValue m = generated.get((int) (messagesSent % generated.size()));
-                // Monotonic ns stamps: a wall-clock ms difference would both
-                // quantize the latency and jump with clock adjustments.
-                PendingProduce pp = new PendingProduce(System.nanoTime());
-                // Stamp per-record latency at ack time in the delivery callback —
-                // the Java analog of the C harness's `test_v2_dr` done_ns. Runs on
-                // the producer's I/O thread when the record is acknowledged.
-                Callback cb = (metadata, exception) -> pp.completionNs = System.nanoTime();
-                Future<RecordMetadata> f = producer.send(
-                    new ProducerRecord<>(TOPIC_NAME, m.key, m.value), cb);
-                pp.future = f;
-                pending.put(pp);
+                // Counted before the send: the record's callback may complete it
+                // before the send returns.
+                inFlight.incrementAndGet();
+                producer.send(new ProducerRecord<>(TOPIC_NAME, m.key, m.value),
+                    new Completion(startNs, metrics));
                 messagesSent++;
 
                 if (LIMIT_RPS > 0 && messagesSent % rateCheckpoint == 0) {
@@ -298,17 +304,6 @@ public class ProducerPerformanceTest {
                     if (now < deadlineNs) {
                         long sleepNs = deadlineNs - now;
                         Thread.sleep(sleepNs / 1_000_000L, (int) (sleepNs % 1_000_000L));
-                    }
-                }
-
-                // A time-based run (no message target) ends here; a counted
-                // run's time cap is checked before every send above.
-                if (NUM_MESSAGES == 0 && messagesSent % 10_000 == 0) {
-                    long durationNs = System.nanoTime() - firstMessageNs;
-                    if (durationNs > (TEST_DURATION_SECONDS + 1) * 1_000_000_000L) {
-                        System.out.println("Test duration reached, "
-                            + (durationNs / 1e9) + " seconds. Interrupting...");
-                        break;
                     }
                 }
 
@@ -330,10 +325,14 @@ public class ProducerPerformanceTest {
                 }
             }
 
-            // Drain any in-flight before tearing down.
-            recording.set(false);
-            recorder.join();
+            // Wait for every sent record's delivery callback, as the C harness
+            // and the Rust test do; delivery.timeout.ms bounds the wait.
+            while (completedMessages.get() < messagesSent) {
+                Thread.sleep(1);
+            }
             measuredSent = messagesSent;
+            final long completed = completedMessages.get();
+            final long verifiedCount = verified.get();
 
             long afterMs = System.currentTimeMillis();
             long elapsedNs = System.nanoTime() - firstMessageNs;
@@ -345,12 +344,12 @@ public class ProducerPerformanceTest {
             // against NUM_MESSAGES is reported by `capped:`, not failed.
             if (!terminating) {
                 long expected = timeCapped ? messagesSent : NUM_MESSAGES;
-                if (verified != completedMessages) {
-                    System.err.println("Verified messages " + verified
-                        + " does not match completed messages " + completedMessages);
+                if (verifiedCount != completed) {
+                    System.err.println("Verified messages " + verifiedCount
+                        + " does not match completed messages " + completed);
                     countMismatch = true;
-                } else if (NUM_MESSAGES > 0 && completedMessages != expected) {
-                    System.err.println("Completed messages " + completedMessages
+                } else if (NUM_MESSAGES > 0 && completed != expected) {
+                    System.err.println("Completed messages " + completed
                         + " does not match produced messages " + expected);
                     countMismatch = true;
                 }
@@ -359,8 +358,8 @@ public class ProducerPerformanceTest {
             // Elapsed time from the monotonic clock; the wall-clock stamps only
             // mark the measured windows in metrics.jsonl.
             double durationS = elapsedNs / 1e9;
-            double rate = completedMessages / durationS;
-            double mibRate = (completedMessages * (double) MESSAGE_SIZE) / (1024.0 * 1024.0) / durationS;
+            double rate = completed / durationS;
+            double mibRate = (completed * (double) MESSAGE_SIZE) / (1024.0 * 1024.0) / durationS;
             // Exact avg / min / max from the ns totals (never bucket indices).
             double avgLatencyMs = latencySamples == 0 ? 0 : totalLatencyNs / 1e6 / latencySamples;
             double minLatencyMs = latencySamples == 0 ? 0 : minLatencyNs / 1e6;
@@ -410,7 +409,7 @@ public class ProducerPerformanceTest {
             results.put("test", "producer");
             results.put("client", "java");
             results.put("topic", TOPIC_NAME);
-            results.put("messages_measured", completedMessages);
+            results.put("messages_measured", completed);
             results.put("duration_s", Math.round(durationS * 100.0) / 100.0);
             results.put("throughput_msg_s", Math.round(rate * 100.0) / 100.0);
             results.put("throughput_mib_s", Math.round(mibRate * 100.0) / 100.0);
@@ -540,6 +539,13 @@ public class ProducerPerformanceTest {
                 conf.put(ProducerConfig.BUFFER_MEMORY_ALLOCATION_STRATEGY_CONFIG,
                     System.getenv("BUFFER_MEMORY_ALLOCATION_STRATEGY"));
             }
+            // SOCKET_BUFFER_BYTES: both socket buffers, -1 for the OS default
+            // (matches the C and Rust perf tests).
+            if (System.getenv("SOCKET_BUFFER_BYTES") != null) {
+                String socketBufferBytes = Integer.toString(envInt("SOCKET_BUFFER_BYTES", -1));
+                conf.put(ProducerConfig.SEND_BUFFER_CONFIG, socketBufferBytes);
+                conf.put(ProducerConfig.RECEIVE_BUFFER_CONFIG, socketBufferBytes);
+            }
             // linger.ms: default 5 (matches the C and Rust perf tests).
             conf.put(ProducerConfig.LINGER_MS_CONFIG, envOr("LINGER_MS", "5"));
         } else {
@@ -622,80 +628,63 @@ public class ProducerPerformanceTest {
         return result;
     }
 
-    // === Completion recorder =================================================
+    // === Completion ==========================================================
 
-    static class PendingProduce {
-        // Assigned right after producer.send() returns; the delivery callback
-        // that stamps completionNs only fires at ack (strictly after send
-        // returns), so the field is set before it can be read via future.get().
-        Future<RecordMetadata> future;
+    /**
+     * A record's delivery callback: accounts the completed record at ack time.
+     * A failed or unverified record still completes but adds no latency or
+     * throughput, as in the C harness and the Rust test; {@code verified ==
+     * completed} then fails the run.
+     */
+    static final class Completion implements Callback {
         // System.nanoTime() just before producer.send().
-        final long startTimeNs;
-        // Stamped (System.nanoTime) in the delivery callback at ack time
-        // (onCompletion), the Java analog of the C harness's `test_v2_dr`
-        // done_ns. Kafka fires callbacks before completing the future, so a
-        // returned future.get() guarantees this is set and visible (volatile)
-        // to the recorder thread. Measuring latency here — rather than when
-        // the recorder reaches the future — keeps the recorder's own drain
-        // backlog out of the reported latency.
-        volatile long completionNs;
-        PendingProduce(long s) { this.startTimeNs = s; }
+        private final long startTimeNs;
+        private final Metrics metrics;
+
+        Completion(long startTimeNs, Metrics metrics) {
+            this.startTimeNs = startTimeNs;
+            this.metrics = metrics;
+        }
+
+        @Override
+        public void onCompletion(RecordMetadata metadata, Exception exception) {
+            long latencyNs = System.nanoTime() - startTimeNs;
+            boolean ok;
+            if (exception != null) {
+                System.out.println("Produce call resulted in exception: " + exception.getMessage());
+                ok = false;
+            } else {
+                ok = !DO_VERIFY || isValid(metadata);
+            }
+            if (ok) {
+                verified.incrementAndGet();
+                metrics.latency.addMeasurement(latencyNs / 1e6);
+                metrics.messages.addMeasurement(1);
+                metrics.bytes.addMeasurement(MESSAGE_SIZE);
+                latencySamples++;
+                totalLatencyNs += latencyNs;
+                if (latencyNs < minLatencyNs) minLatencyNs = latencyNs;
+                if (latencyNs > maxLatencyNs) maxLatencyNs = latencyNs;
+                // Percentile bucket: floor(latency_ns / 1 ms), clamped to
+                // the top (overflow) bucket.
+                int ms = (int) Math.min(Math.max(latencyNs / 1_000_000L, 0), MAX_LATENCY_MS + 1);
+                latencyHist[ms]++;
+            }
+            inFlight.decrementAndGet();
+            // Last, so the main thread that sees every record completed also
+            // sees their statistics.
+            completedMessages.incrementAndGet();
+        }
     }
 
-    private static Thread startRecorder(BlockingQueue<PendingProduce> q, AtomicBoolean recording,
-                                        Metrics metrics, long messageSize) {
-        Thread t = new Thread(() -> {
-            while (recording.get() || !q.isEmpty()) {
-                try {
-                    PendingProduce p = q.poll(1, java.util.concurrent.TimeUnit.SECONDS);
-                    if (p == null) continue;
-                    try {
-                        RecordMetadata r = p.future.get();
-                        verifyRecordMetadata(r);
-                    } catch (Exception e) {
-                        System.out.println("Produce call resulted in exception: " + e.getMessage());
-                        // A failed record still completes, but contributes no
-                        // latency — like the C and Rust harnesses, which only
-                        // record latency for acknowledged records.
-                        completedMessages++;
-                        continue;
-                    }
-                    completedMessages++;
-                    // Latency is stamped at ack in the delivery callback
-                    // (p.completionNs), NOT read from this thread's clock, so the
-                    // recorder's own drain backlog cannot inflate it. Mirrors the
-                    // C harness computing done_ns - start_time.
-                    long latencyNs = p.completionNs - p.startTimeNs;
-                    metrics.latency.addMeasurement(latencyNs / 1e6);
-                    metrics.messages.addMeasurement(1);
-                    metrics.bytes.addMeasurement(messageSize);
-                    latencySamples++;
-                    totalLatencyNs += latencyNs;
-                    if (latencyNs < minLatencyNs) minLatencyNs = latencyNs;
-                    if (latencyNs > maxLatencyNs) maxLatencyNs = latencyNs;
-                    // Percentile bucket: floor(latency_ns / 1 ms), clamped to
-                    // the top (overflow) bucket.
-                    int ms = (int) Math.min(Math.max(latencyNs / 1_000_000L, 0), MAX_LATENCY_MS + 1);
-                    latencyHist[ms]++;
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-            }
-        }, "completion-recorder");
-        t.setDaemon(true);
-        t.start();
-        return t;
+    private static boolean isValid(RecordMetadata r) {
+        return r != null && r.offset() >= 0 && r.partition() >= 0
+            && r.topic().equals(TOPIC_NAME) && r.timestamp() >= 0;
     }
 
     private static void verifyRecordMetadata(RecordMetadata r) {
-        if (!DO_VERIFY) {
-            verified++;
-            return;
-        }
-        if (r.offset() >= 0 && r.partition() >= 0
-            && r.topic().equals(TOPIC_NAME) && r.timestamp() >= 0) {
-            verified++;
+        if (!DO_VERIFY || isValid(r)) {
+            verified.incrementAndGet();
         }
     }
 

@@ -32,8 +32,8 @@
 //!   in ([`ffi_guard_or`], the `deliver_panic*` family), so a body's failure
 //!   value and a panic's cannot diverge. Completions go through the per-client
 //!   callbacks vector in [`callback_queue`](crate::ffi::callback_queue).
-//! - The `destroy` hand-off off a runtime thread ([`in_tokio_runtime`],
-//!   [`spawn_teardown`]), since `Runtime::block_on` panics there.
+//! - The runtime a client handle runs on ([`ClientRuntime`]), which stops by
+//!   itself once the client and its futures are gone.
 //! - The default logger initialization helper ([`init_default_logger`]).
 //!
 //! # Feature Gate
@@ -77,7 +77,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
 use std::panic::AssertUnwindSafe;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::FutureExt;
 
@@ -118,13 +118,17 @@ pub(crate) fn init_default_logger() {
 ///
 /// This is the runtime half of [`ffi_guard`](crate::ffi::ffi_guard) for a
 /// fallible entry point, an `_err` twin and a `_cb` entry point: the attribute
-/// rewrites each body into `ffi_guard_or("<name>", <on-panic closure>, move ||
-/// <body>)`. The panic is caught, turned into an [`Error`] by [`panic_error`]
+/// rewrites each body into `ffi_guard_or("<name>", <handle>, <on-panic closure>,
+/// move || <body>)`, `<handle>` being the address of its `self_` (0 without
+/// one), which the client gate reads ([`in_call`](crate::ffi::client_gate::in_call)).
+/// The panic is caught, turned into an [`Error`] by [`panic_error`]
 /// and handed to `on_panic`, which stores it in `*out_err` or delivers it
 /// through the completion, and whose value the entry point returns. A type
 /// precondition ([`precondition`](crate::ffi::precondition)) arrives as the
-/// error it carries; any other panic is a bug of this crate, and the default
-/// panic hook has already printed its "thread … panicked at …" line.
+/// error it carries, and so does the error a C method reported where Java's
+/// throw leaves the call ([`CallbackThrow`]); any other panic is a bug of this
+/// crate, and the default panic hook has already printed its
+/// "thread … panicked at …" line.
 ///
 /// An entry point without an error channel runs under [`ffi_guard_abort`]
 /// instead.
@@ -142,17 +146,44 @@ pub(crate) fn init_default_logger() {
 /// `on_panic` must not panic itself: nothing is left to catch it.
 ///
 /// No Java counterpart: Java has no C boundary.
-pub(crate) fn ffi_guard_or<R>(fn_name: &'static str, on_panic: impl FnOnce(Error) -> R, body: impl FnOnce() -> R) -> R {
-    match std::panic::catch_unwind(AssertUnwindSafe(body)) {
+pub(crate) fn ffi_guard_or<R>(
+    fn_name: &'static str,
+    handle: usize,
+    on_panic: impl FnOnce(Error) -> R,
+    body: impl FnOnce() -> R,
+) -> R {
+    // A call on `handle` for the client gate: the client's `_destroy` fails inside it.
+    crate::ffi::client_gate::in_call(fn_name, handle, || match std::panic::catch_unwind(AssertUnwindSafe(body)) {
         Ok(value) => value,
         Err(payload) => on_panic(caught_panic_error(fn_name, payload)),
-    }
+    })
+}
+
+/// The payload of the unwind that carries the error a C interface method
+/// reported out of the call that ran it, where Java's method, called with no
+/// `try`, throws out of that call (a delivery callback inside `send` or inside
+/// a `MockProducer` completion). It unwinds through the core as a Rust
+/// callback's panic does, so the core stops where Java's does, and the guard
+/// of the export, or of its task, reports the error unchanged
+/// ([`panic_error`]); the try a `_cb` send makes on the calling thread catches
+/// it itself and hands the error to `cb` inside the call.
+///
+/// No Java counterpart: the core's callback traits return nothing, as Java's
+/// methods do, and Rust has no throw.
+pub(crate) struct CallbackThrow(pub(crate) Error);
+
+/// Unwinds with `error` as what a C interface method reported
+/// ([`CallbackThrow`]). It skips the panic hook
+/// ([`std::panic::resume_unwind`]), so nothing is printed for it.
+pub(crate) fn throw_from_callback(error: Error) -> ! {
+    std::panic::resume_unwind(Box::new(CallbackThrow(error)))
 }
 
 /// The [`Error`] a panic caught by [`ffi_guard_or`] is reported as.
 ///
-/// A type precondition's [`PreconditionPanic`] is reported as the error it
-/// carries, unchanged. Any other panic is an [`Error::LocalIllegalState`] whose
+/// A type precondition's [`PreconditionPanic`] and a C method's
+/// [`CallbackThrow`] are reported as the error they carry, unchanged. Any
+/// other panic is an [`Error::LocalIllegalState`] whose
 /// message is
 /// `Rust panic caught at the FFI boundary in <fn_name>: <panic message>`. The
 /// panic message is the payload when it is a `&str` or a `String`, which is
@@ -161,6 +192,9 @@ pub(crate) fn ffi_guard_or<R>(fn_name: &'static str, on_panic: impl FnOnce(Error
 pub(crate) fn panic_error(fn_name: &str, payload: &(dyn Any + Send)) -> Error {
     if let Some(precondition) = payload.downcast_ref::<PreconditionPanic>() {
         return precondition.0.clone();
+    }
+    if let Some(thrown) = payload.downcast_ref::<CallbackThrow>() {
+        return thrown.0.clone();
     }
     let message = if let Some(message) = payload.downcast_ref::<&'static str>() {
         message
@@ -184,16 +218,19 @@ pub(crate) fn panic_error(fn_name: &str, payload: &(dyn Any + Send)) -> Error {
 /// `_err` twin, which stores the same error in `*out_err` instead.
 ///
 /// No Java counterpart: Java has no C boundary.
-pub(crate) fn ffi_guard_abort<R>(fn_name: &'static str, body: impl FnOnce() -> R) -> R {
-    match std::panic::catch_unwind(AssertUnwindSafe(body)) {
-        Ok(value) => value,
-        // The payload is not dropped: nothing runs after the abort.
-        Err(payload) => abort_without_error_channel(
-            fn_name,
-            &panic_error(fn_name, &*payload),
-            "the functions of confluent_kafka.h have no error channel, language bindings call the _err twin",
-        ),
-    }
+pub(crate) fn ffi_guard_abort<R>(fn_name: &'static str, handle: usize, body: impl FnOnce() -> R) -> R {
+    // A call on `handle` for the client gate, as in `ffi_guard_or`.
+    crate::ffi::client_gate::in_call(fn_name, handle, || {
+        match std::panic::catch_unwind(AssertUnwindSafe(body)) {
+            Ok(value) => value,
+            // The payload is not dropped: nothing runs after the abort.
+            Err(payload) => abort_without_error_channel(
+                fn_name,
+                &panic_error(fn_name, &*payload),
+                "the functions of confluent_kafka.h have no error channel, language bindings call the _err twin",
+            ),
+        }
+    })
 }
 
 /// Prints and logs `error`, raised in `fn_name` where nothing can carry it to
@@ -298,13 +335,15 @@ pub(crate) unsafe fn deliver_panic(
     error: Error,
 ) {
     let cb = require_completion(cb.into(), &error);
-    let error = SendPtr(box_error(error) as *mut c_void);
     let opaque = SendPtr(opaque);
+    // The error is boxed inside the job, so a job a released client drops
+    // unrun frees it with the job.
     complete(Box::new(move || {
+        let error = SendPtr(box_error(error) as *mut c_void);
         // SAFETY: Per this function's `# Safety`, `cb` and `opaque` are the pair the C caller
         // passed to the entry point, which has not fired `cb`, so calling `cb` with `opaque`
         // is the completion the caller is waiting for. `error` is the fresh `box_error` handle
-        // above, owned by no one else, so handing it to `cb` transfers its ownership; the job
+        // just made, owned by no one else, so handing it to `cb` transfers its ownership; the job
         // is a `FnOnce`, so `cb` fires exactly once.
         unsafe { cb(error.get() as *mut kafka_common_Error_t, opaque.get()) }
     }));
@@ -323,13 +362,15 @@ pub(crate) unsafe fn deliver_panic_value<P: 'static>(
     error: Error,
 ) {
     let cb = require_completion(cb.into(), &error);
-    let error = SendPtr(box_error(error) as *mut c_void);
     let opaque = SendPtr(opaque);
+    // The error is boxed inside the job, so a job a released client drops
+    // unrun frees it with the job.
     complete(Box::new(move || {
+        let error = SendPtr(box_error(error) as *mut c_void);
         // SAFETY: Per this function's `# Safety`, `cb` and `opaque` are the pair the C caller
         // passed to the entry point, which has not fired `cb`, so calling `cb` with `opaque`
         // is the completion the caller is waiting for. `error` is the fresh `box_error` handle
-        // above, owned by no one else, so handing it to `cb` transfers its ownership; the job
+        // just made, owned by no one else, so handing it to `cb` transfers its ownership; the job
         // is a `FnOnce`, so `cb` fires exactly once.
         unsafe { cb(std::ptr::null_mut(), error.get() as *mut kafka_common_Error_t, opaque.get()) }
     }));
@@ -348,13 +389,15 @@ pub(crate) unsafe fn deliver_panic_i64(
     error: Error,
 ) {
     let cb = require_completion(cb.into(), &error);
-    let error = SendPtr(box_error(error) as *mut c_void);
     let opaque = SendPtr(opaque);
+    // The error is boxed inside the job, so a job a released client drops
+    // unrun frees it with the job.
     complete(Box::new(move || {
+        let error = SendPtr(box_error(error) as *mut c_void);
         // SAFETY: Per this function's `# Safety`, `cb` and `opaque` are the pair the C caller
         // passed to the entry point, which has not fired `cb`, so calling `cb` with `opaque`
         // is the completion the caller is waiting for. `error` is the fresh `box_error` handle
-        // above, owned by no one else, so handing it to `cb` transfers its ownership; the job
+        // just made, owned by no one else, so handing it to `cb` transfers its ownership; the job
         // is a `FnOnce`, so `cb` fires exactly once.
         unsafe { cb(-1, error.get() as *mut kafka_common_Error_t, opaque.get()) }
     }));
@@ -373,13 +416,15 @@ pub(crate) unsafe fn deliver_panic_optional_i64(
     error: Error,
 ) {
     let cb = require_completion(cb.into(), &error);
-    let error = SendPtr(box_error(error) as *mut c_void);
     let opaque = SendPtr(opaque);
+    // The error is boxed inside the job, so a job a released client drops
+    // unrun frees it with the job.
     complete(Box::new(move || {
+        let error = SendPtr(box_error(error) as *mut c_void);
         // SAFETY: Per this function's `# Safety`, `cb` and `opaque` are the pair the C caller
         // passed to the entry point, which has not fired `cb`, so calling `cb` with `opaque`
         // is the completion the caller is waiting for. `error` is the fresh `box_error` handle
-        // above, owned by no one else, so handing it to `cb` transfers its ownership; the job
+        // just made, owned by no one else, so handing it to `cb` transfers its ownership; the job
         // is a `FnOnce`, so `cb` fires exactly once.
         unsafe { cb(0, 0, error.get() as *mut kafka_common_Error_t, opaque.get()) }
     }));
@@ -427,61 +472,53 @@ pub(crate) fn run_inline(job: CallbackJob) {
     job();
 }
 
-/// Whether the calling thread is inside a tokio runtime: a worker thread, or a
-/// thread inside some runtime's `block_on`. A `destroy` that must wait for a
-/// handle's tasks cannot do it there, since `Runtime::block_on` panics. The
-/// check is conservative: it is also true on a blocking-pool thread, where
-/// waiting would be allowed, and handing off there only costs a thread.
+/// The tokio runtime a client handle runs on (a `KafkaProducer`, a
+/// `KafkaConsumer`, an admin client, or one of their mocks), shared through an
+/// `Arc` by everything that still needs it: the client's state, which its own
+/// background work holds until it has finished, and every
+/// `kafka_common_KafkaFuture_t` the client handed out. The last reference
+/// gone, the runtime stops without waiting
+/// ([`Runtime::shutdown_background`](tokio::runtime::Runtime::shutdown_background)),
+/// so it may go on any thread, one of the runtime's own workers included,
+/// where dropping a `Runtime` would panic.
 ///
-/// No Java counterpart: Java has no C boundary.
-pub(crate) fn in_tokio_runtime() -> bool {
-    tokio::runtime::Handle::try_current().is_ok()
+/// So a client's `_destroy` only releases its handle, and the runtime keeps
+/// running while the client finishes on its own and while a future of it is
+/// still held, as Java's I/O thread outlives a collected client.
+///
+/// No Java counterpart (DoD #7): Java's I/O thread is a thread the JVM runs
+/// until it ends, which a tokio runtime is not.
+pub(crate) struct ClientRuntime {
+    runtime: Option<tokio::runtime::Runtime>,
+    handle: tokio::runtime::Handle,
 }
 
-/// Runs `teardown(handle)` on a new thread named `name`, for a `destroy` called
-/// where it must not wait: inside a tokio runtime ([`in_tokio_runtime`]).
-/// `destroy` then returns at once, and the wait and the free happen on that
-/// thread.
-///
-/// The handle travels as an address, so a failed spawn drops nothing. It is
-/// logged and the handle is leaked: still in use by its tasks, leaking it is
-/// safe where freeing it would not be.
-///
-/// No Java counterpart: Java has no C boundary.
-///
-/// # Safety
-///
-/// Calling `teardown(handle)` once, on a newly spawned thread, must be sound, and
-/// this must be the handle's only teardown.
-pub(crate) unsafe fn spawn_teardown(name: &str, handle: usize, teardown: unsafe fn(usize)) {
-    // SAFETY: this function's `# Safety` is the one `spawn_teardown_with` requires, and
-    // `Builder::spawn` either runs the body once on the thread it starts or returns an
-    // error without running it. Dropping the `JoinHandle` detaches that thread.
-    unsafe { spawn_teardown_with(name, handle, teardown, |builder, body| builder.spawn(body).map(drop)) }
+impl ClientRuntime {
+    /// A fresh multi-thread runtime whose threads are named `name`.
+    pub(crate) fn new(name: &str) -> Arc<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name(name)
+            .build()
+            .expect("tokio runtime");
+        let handle = runtime.handle().clone();
+        Arc::new(Self { runtime: Some(runtime), handle })
+    }
 }
 
-/// [`spawn_teardown`] with the thread start passed in as `spawn`, so a test can
-/// make it fail.
-///
-/// # Safety
-///
-/// As for [`spawn_teardown`]. `spawn` must either run the body it is given once,
-/// on the thread it starts from the builder it is given, or return an error
-/// without running it.
-unsafe fn spawn_teardown_with(
-    name: &str,
-    handle: usize,
-    teardown: unsafe fn(usize),
-    spawn: impl FnOnce(std::thread::Builder, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
-) {
-    let body: Box<dyn FnOnce() + Send> = Box::new(move || {
-        // SAFETY: per this function's `# Safety`, `teardown(handle)` is sound to call
-        // once on a newly spawned thread, and this is its only call: the closure is
-        // `FnOnce`, and `spawn` runs it at most once, on the thread it starts.
-        unsafe { teardown(handle) }
-    });
-    if let Err(e) = spawn(std::thread::Builder::new().name(name.to_string()), body) {
-        log::error!("leaking a destroyed handle: could not spawn the {name} thread to free it: {e}");
+impl std::ops::Deref for ClientRuntime {
+    type Target = tokio::runtime::Handle;
+
+    fn deref(&self) -> &tokio::runtime::Handle {
+        &self.handle
+    }
+}
+
+impl Drop for ClientRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -506,19 +543,21 @@ where
 }
 
 /// The [`panic_error`] for a caught `payload`, logged at `error` level (at
-/// `debug` for a type precondition, which the caller receives as its error), with
+/// `debug` for a type precondition or a C method's [`CallbackThrow`], which the
+/// caller receives as its error), with
 /// the payload dropped under a second guard: a payload's destructor is
 /// arbitrary code, and one that panicked would unwind out of the catching
 /// frame after all, so whatever that second panic carries is leaked.
 pub(crate) fn caught_panic_error(fn_name: &'static str, payload: Box<dyn Any + Send>) -> Error {
-    let precondition = payload.is::<PreconditionPanic>();
+    let reported = payload.is::<PreconditionPanic>() || payload.is::<CallbackThrow>();
     let error = panic_error(fn_name, &*payload);
     if let Err(nested) = std::panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(nested);
     }
-    // A precondition is the caller's mistake, reported to it as an error; any
-    // other panic is a bug of this crate.
-    if precondition {
+    // A precondition is the caller's mistake and a callback's error the
+    // caller's own, both reported to it as an error; any other panic is a bug
+    // of this crate.
+    if reported {
         log::debug!("{fn_name}: {}", error.message());
     } else {
         log::error!("{}", error.message());
@@ -565,49 +604,55 @@ pub(crate) mod fail_point {
     }
 }
 
-/// The test side of [`spawn_teardown`]: an `(error, opaque)` completion that
-/// reports which thread fired it, so a test can tell a destroy run inline from
-/// one handed off to its teardown thread.
+/// The test side of a client's `_destroy`: a completion that counts its
+/// firings, which a destroy must never cause, and a wait for the client's
+/// runtime to stop once the destroyed client's background work is gone.
 #[cfg(test)]
-pub(crate) mod teardown_probe {
+pub(crate) mod release_probe {
     use std::ffi::c_void;
-    use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::time::Duration;
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
-    use super::kafka_common_Error_t;
+    use super::{ClientRuntime, kafka_common_Error_destroy, kafka_common_Error_t};
 
-    /// Where the completion reports its firing thread's name, and whether it
-    /// carried no error.
-    pub(crate) struct Fired {
-        tx: Sender<(Option<String>, bool)>,
-        rx: Receiver<(Option<String>, bool)>,
-    }
+    /// How many times the completion fired.
+    #[derive(Default)]
+    pub(crate) struct Fired(AtomicUsize);
 
     impl Fired {
-        pub(crate) fn new() -> Self {
-            let (tx, rx) = channel();
-            Self { tx, rx }
-        }
-
         pub(crate) fn as_opaque(&self) -> *mut c_void {
             self as *const Self as *mut c_void
         }
 
-        /// The one firing, waited for up to a few seconds.
-        pub(crate) fn wait(&self) -> (Option<String>, bool) {
-            let fired = self.rx.recv_timeout(Duration::from_secs(10)).expect("the completion fired");
-            assert!(self.rx.try_recv().is_err(), "the completion fired once");
-            fired
+        pub(crate) fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
         }
     }
 
-    /// An `(error, opaque)` completion; the error, if any, is leaked.
+    /// An `(error, opaque)` completion; the error, if any, is freed.
     pub(crate) unsafe extern "C" fn on_fired(error: *mut kafka_common_Error_t, opaque: *mut c_void) {
         // SAFETY: Test code: every test registering this completion passes `Fired::as_opaque` of
-        // a `Fired` it keeps alive until it has waited for the firing.
-        let fired = unsafe { &*(opaque as *const Fired) };
-        let name = std::thread::current().name().map(str::to_string);
-        let _ = fired.tx.send((name, error.is_null()));
+        // a `Fired` it keeps alive until the client's runtime stopped; `error` is null or owned.
+        unsafe {
+            (*(opaque as *const Fired)).0.fetch_add(1, Ordering::SeqCst);
+            kafka_common_Error_destroy(error);
+        }
+    }
+
+    /// An `(opaque)` completion.
+    pub(crate) unsafe extern "C" fn on_fired_opaque(opaque: *mut c_void) {
+        // SAFETY: Test code: as for `on_fired`.
+        unsafe { (*(opaque as *const Fired)).0.fetch_add(1, Ordering::SeqCst) };
+    }
+
+    /// Waits, up to ten seconds, until the runtime is gone.
+    pub(crate) fn wait_stopped(runtime: Weak<ClientRuntime>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runtime.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "the destroyed client's runtime stops");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -1796,6 +1841,33 @@ pub unsafe extern "C" fn kafka_common_Error_wakeup(message: *const c_char) -> *m
     box_error(Error::wakeup(unsafe { c_str_to_string(message) }))
 }
 
+/// `new InterruptException(String message)`: what a C interface method
+/// that sees its call's cancellation token cancelled reports to stop itself,
+/// as a Java listener throws `InterruptException` (see
+/// `kafka_CancellationToken_t`).
+///
+/// # Parameters
+///
+/// - `message` - The detail message, or `NULL`.
+///
+/// # Returns
+///
+/// The new error.
+///
+/// # Safety
+///
+/// `message` must be null or a valid NUL-terminated C string.
+///
+/// The returned error is owned by the caller, freed with `kafka_common_Error_destroy`.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_common_Error_interrupt(message: *const c_char) -> *mut kafka_common_Error_t {
+    // SAFETY: Per this function's `# Safety`, `message` is null or a valid NUL-terminated C
+    // string, as `c_str_to_string` requires. `message` is only read here, into owned values, so
+    // nothing borrows it after this call.
+    box_error(Error::interrupt(unsafe { c_str_to_string(message) }))
+}
+
 /// `new ConcurrentModificationException(String message)`.
 ///
 /// # Parameters
@@ -2015,8 +2087,8 @@ pub(crate) unsafe fn take_error(error: *mut kafka_common_Error_t) -> Option<Erro
 /// *family*; this enum names the *class*.
 ///
 /// It is needed because Java's `Errors` deliberately carries no code for a
-/// class that only the client raises — *"Do not add exceptions that occur only
-/// on the client or only on the server here"* (`protocol/Errors.java`) — so all
+/// class that only the client raises — "Do not add exceptions that occur only
+/// on the client or only on the server here" (`protocol/Errors.java`) — so all
 /// of those classes report `UNKNOWN_SERVER_ERROR` (-1), and to C they are
 /// indistinguishable from each other and from a genuine unknown server error.
 ///
@@ -2517,7 +2589,7 @@ pub(crate) fn error_code_of(error: &Error) -> kafka_common_Error_e {
 ///
 /// # Parameters
 ///
-/// - `error`: Non-null error handle.
+/// - `error` - Non-null error handle.
 ///
 /// # Returns
 ///
@@ -2548,7 +2620,7 @@ pub unsafe extern "C" fn kafka_common_Error__enum(error: *const kafka_common_Err
 ///
 /// # Parameters
 ///
-/// - `error`: Non-null error handle.
+/// - `error` - Non-null error handle.
 ///
 /// # Returns
 ///
@@ -2579,6 +2651,33 @@ pub unsafe extern "C" fn kafka_common_Error_message(error: *const kafka_common_E
     unsafe { error_ref(error, "error") }.message_cstring.as_ptr()
 }
 
+/// Returns the text form of the error, as Java's `Throwable.toString()` renders
+/// it: the class name, `": "` and the message
+/// (`ElectionNotNeededError: Leader election not needed for topic partition.`),
+/// only the message for a bare `KafkaException`.
+///
+/// # Parameters
+///
+/// - `error` - The error handle.
+///
+/// # Returns
+///
+/// The text form of the error.
+///
+/// # Safety
+///
+/// `error` must be a valid handle from a function that returned an error, or one
+/// borrowed from such a handle (`kafka_common_Error_source`) whose owner is alive.
+/// The returned string is owned, freed with `kafka_string_destroy`.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_common_Error_to_string(error: *const kafka_common_Error_t) -> *mut c_char {
+    // SAFETY: Per this function's `# Safety`, `error` is a valid error handle, owned and not
+    // yet destroyed or borrowed from a live owner, as `error_ref` requires. The borrow lasts
+    // for this call only: `into_c_string` copies the text into an owned string.
+    crate::ffi::util::into_c_string(&unsafe { error_ref(error, "error") }.error.to_string())
+}
+
 /// Returns the error's cause (`Throwable.getCause()`), or null when it has
 /// none.
 ///
@@ -2587,6 +2686,11 @@ pub unsafe extern "C" fn kafka_common_Error_message(error: *const kafka_common_E
 /// # Parameters
 ///
 /// - `error` - The error handle, or `NULL`.
+///
+/// # Returns
+///
+/// The error's cause (`Throwable.getCause()`), or null when it has
+/// none.
 ///
 /// # Safety
 ///
@@ -2616,6 +2720,12 @@ pub unsafe extern "C" fn kafka_common_Error_source(error: *const kafka_common_Er
 /// # Parameters
 ///
 /// - `error` - The error handle, or `NULL`.
+///
+/// # Returns
+///
+/// The throttle time the broker reported with this error
+/// (`ThrottlingQuotaExceededException.throttleTimeMs()`), or `-1` when the
+/// error carries none.
 ///
 /// # Safety
 ///
@@ -3874,41 +3984,24 @@ mod tests {
         }
     }
 
-    /// A teardown thread that cannot be started leaks the handle rather than freeing
-    /// it: `teardown` runs neither on that thread nor inline on the caller's, which
-    /// handed it off because waiting there is not allowed.
+    /// The last reference to a client's runtime stops it without waiting, also
+    /// from one of the runtime's own workers, where dropping a `Runtime` panics.
     #[test]
-    fn spawn_teardown_leaks_the_handle_when_the_thread_cannot_start() {
-        static TEARDOWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        unsafe fn count_teardown(_: usize) {
-            TEARDOWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    fn client_runtime_stops_when_its_last_reference_goes_on_its_own_worker() {
+        let runtime = ClientRuntime::new("kafka-test-runtime");
+        let weak = Arc::downgrade(&runtime);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = tokio::runtime::Handle::clone(&runtime);
+        handle.spawn(async move {
+            let _ = tx.send(());
+            drop(runtime);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the task ran");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while weak.upgrade().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the runtime was released");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // SAFETY: Test code: `count_teardown` only counts its calls and never reads the
-        // address, so any number of calls on any thread would be sound.
-        unsafe {
-            spawn_teardown_with("kafka-test-destroy", 0x10, count_teardown, |_, _| {
-                Err(std::io::Error::other("thread limit reached"))
-            })
-        };
-        assert_eq!(
-            TEARDOWNS.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a failed spawn must free nothing"
-        );
-    }
-
-    /// `in_tokio_runtime` is what routes a `destroy` to its teardown thread: true on
-    /// a runtime's worker and inside its `block_on`, false on a plain thread.
-    #[test]
-    fn in_tokio_runtime_tells_a_runtime_thread_from_a_plain_one() {
-        assert!(!in_tokio_runtime());
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        assert!(runtime.block_on(async { in_tokio_runtime() }));
-        assert!(
-            runtime
-                .block_on(runtime.spawn(async { in_tokio_runtime() }))
-                .expect("the task ran")
-        );
     }
 
     #[test]
@@ -3972,6 +4065,7 @@ mod tests {
         let mut seen = None;
         let value = ffi_guard_or(
             "formatted",
+            0,
             |err| {
                 seen = Some(err.message().to_owned());
                 -1
@@ -3999,6 +4093,7 @@ mod tests {
         let mut seen = None;
         ffi_guard_or(
             "unwrap",
+            0,
             |err| seen = Some(err.message().to_owned()),
             || std::hint::black_box(None::<()>).unwrap(),
         );
@@ -4087,6 +4182,31 @@ mod tests {
             let mut err = std::ptr::null_mut();
             assert!(!guarded_new(false, false, &mut err).is_null(), "success returns the value");
             assert!(err.is_null(), "and stores no error");
+        }
+    }
+
+    /// `kafka_common_Error_to_string` renders `Display`, Java's `Throwable.toString()`:
+    /// the class name and the message, or only the message for a bare `KafkaException`,
+    /// where `kafka_common_Error_message` gives only the message.
+    #[test]
+    fn error_to_string_renders_display() {
+        for (error, expected) in [
+            (
+                box_error(Error::local_illegal_argument("bad value")),
+                "LocalIllegalArgumentError: bad value",
+            ),
+            (box_error(Error::kafka_message("plain")), "plain"),
+        ] {
+            // SAFETY: Test: `error` is a fresh `box_error` handle, valid as the `# Safety`
+            // of `kafka_common_Error_to_string` requires; the owned string it returns is
+            // copied out, then freed once with `kafka_string_destroy`, and the handle is
+            // freed once with `kafka_common_Error_destroy`.
+            unsafe {
+                let text = kafka_common_Error_to_string(error);
+                assert_eq!(CStr::from_ptr(text).to_str().unwrap(), expected);
+                crate::ffi::util::kafka_string_destroy(text);
+                kafka_common_Error_destroy(error);
+            }
         }
     }
 }

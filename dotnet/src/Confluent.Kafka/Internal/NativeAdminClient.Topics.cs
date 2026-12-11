@@ -376,7 +376,7 @@ internal sealed partial class NativeAdminClient
                 KafkaException.ThrowIfFfiFailed(ref outErr);
                 IntPtr future = NativeMethods.MapValue(map.DangerousGetHandle(), i, ref outErr);
                 KafkaException.ThrowIfFfiFailed(ref outErr);
-                futures[readKey(key)] = NativeFutureSource<TValue>.Start(SafeKafkaFutureHandle.Borrowed(future, map), convert, _flavour);
+                futures[readKey(key)] = NativeFutureSource<TValue>.Start(SafeKafkaFutureHandle.Borrowed(future, map), convert, _flavour, _handle);
             }
 
             return futures;
@@ -911,7 +911,7 @@ internal sealed partial class NativeAdminClient
         try
         {
             IntPtr future = CallAccessor(result, accessor);
-            return NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Owned(future), convert, _flavour);
+            return NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Owned(future), convert, _flavour, _handle);
         }
         catch
         {
@@ -926,7 +926,7 @@ internal sealed partial class NativeAdminClient
         try
         {
             IntPtr future = CallAccessor(result, accessor);
-            return NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Borrowed(future, result), convert, _flavour);
+            return NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Borrowed(future, result), convert, _flavour, _handle);
         }
         catch
         {
@@ -992,6 +992,6 @@ internal sealed partial class NativeAdminClient
             AdminOptionsMarshal.Free(options, destroyOptions);
         }
 
-        return new SafeAdminResultHandle(result, destroyResult);
+        return new SafeAdminResultHandle(result, destroyResult, _handle);
     }
 }

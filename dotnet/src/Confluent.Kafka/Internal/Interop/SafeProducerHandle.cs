@@ -17,31 +17,12 @@ using System;
 namespace Confluent.Kafka.Internal.Interop;
 
 /// <summary>
-/// A producer's owned handle over its <c>kafka_producer_Producer_t</c> view, which every producer operation takes;
-/// the action given to <see cref="ReleaseAfterDestroy"/> runs only once the class's destroy has returned.
+/// A producer's owned handle over its <c>kafka_producer_Producer_t</c> view, which every producer operation takes.
 /// </summary>
 internal abstract class SafeProducerHandle : SafeClientHandle
 {
-    private Action? _afterDestroy;
-
     private protected SafeProducerHandle(IntPtr view, IntPtr classPointer)
         : base(view, classPointer)
     {
     }
-
-    internal void ReleaseAfterDestroy(Action release) => _afterDestroy = release;
-
-    protected sealed override void Destroy(IntPtr classPointer)
-    {
-        try
-        {
-            DestroyClass(classPointer);
-        }
-        finally
-        {
-            _afterDestroy?.Invoke();
-        }
-    }
-
-    private protected abstract void DestroyClass(IntPtr classPointer);
 }

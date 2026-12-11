@@ -124,6 +124,10 @@ fn boxed(options: RemoveMembersFromConsumerGroupOptions) -> *mut kafka_admin_Rem
 /// `new RemoveMembersFromConsumerGroupOptions()`: options removing every member of the group
 /// (`remove_all()` is true).
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

@@ -151,6 +151,20 @@ impl<T: ?Sized> Interface<T> {
         unsafe { require_ref::<_, Self>(ptr, param) }
     }
 
+    /// Whether `ptr` is a handle the C caller owns (see [`Self::owned`]), as
+    /// opposed to a class handle's view.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be NULL or a valid handle of this interface; NULL panics
+    /// with Java's `NullPointerException` text naming `param`.
+    pub(crate) unsafe fn is_owned(ptr: *const Self, param: &'static str) -> bool {
+        // SAFETY: Per this function's `# Safety`, a non-NULL `ptr` is a valid handle of this
+        // interface, as `from_ptr` requires; the reference only reads `owned` and ends with this
+        // expression.
+        unsafe { Self::from_ptr(ptr, param) }.owned
+    }
+
     /// Takes the implementation a `*mut` parameter received: an owned
     /// handle is freed and its implementation moved out, a view shares its
     /// implementation and stays with its class handle.

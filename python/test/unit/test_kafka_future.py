@@ -932,7 +932,9 @@ def test_a_native_void_future_delivers_none(kind: Kind) -> None:
 def test_get_now_on_a_done_but_undelivered_native_future_answers_at_once(kind: Kind) -> None:
     """Java's ``getNow`` never blocks: a done handle whose ``get_cb`` delivery
     has not reached Python (simulated by a pending state, as a registration
-    queued on a client's callback thread leaves it) is read at once."""
+    queued on a client's callback thread leaves it) is read at once. The read
+    runs no action: the late delivery runs it, where the completion runs, with
+    the value the read settled."""
     native = _lib.KafkaFuture.completed_future(42)
     future = native_future(kind, native)
     pending: _KafkaFutureImpl[Any] = _KafkaFutureImpl()
@@ -943,8 +945,10 @@ def test_get_now_on_a_done_but_undelivered_native_future_answers_at_once(kind: K
     assert future.get_now(value_if_absent=-1) == 42
     assert time.monotonic() - start < 1.0
     assert pending.is_done()
+    assert seen == [], "the read ran the action"
+    pending._deliver_from_c(43, None)  # the late delivery
     assert seen == [42]
-    assert not pending.complete(43)  # the late delivery finds the state complete
+    assert not pending.complete(44)
     assert future.get_now(value_if_absent=-1) == 42
 
 

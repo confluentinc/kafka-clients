@@ -656,10 +656,14 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
 
       assert.equal(await alter(admin, brokerDefault, [op(KEY, '1073741824000', 'SET')]).get(), null);
       assert.equal(await alter(admin, broker, [op(KEY, '1073741824001', 'SET')]).get(), null);
+      // The broker reads an entry's value before its synonyms, without one
+      // lock over both, so an answer taken while the broker's own value
+      // arrives has the three synonyms beside the default's value: wait for
+      // the value too.
       const synonyms = await configOf(
         admin,
         broker,
-        (c) => c.get(KEY)?.synonyms()?.length === 3,
+        (c) => c.get(KEY)?.value() === '1073741824001' && c.get(KEY)?.synonyms()?.length === 3,
         new DescribeConfigsOptions({ includeSynonyms: true }),
       );
       const entry = present(synonyms.get(KEY));

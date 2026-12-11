@@ -74,15 +74,15 @@ public sealed class PublicDeserializerDisposalTests
     [InlineData(AsyncFlavor, CloseWithOptionsHow)]
     [InlineData(AsyncFlavor, DisposeHow)]
     [InlineData(AsyncFlavor, DisposeAsyncHow)]
-    public async Task TestKafkaConsumer_test_given_deserializers_are_closed_at_close_but_not_configured_EachCloseDisposesOnce_AfterTheDestroy(
+    public async Task TestKafkaConsumer_test_given_deserializers_are_closed_at_close_but_not_configured_EachCloseDisposesOnce_AfterTheTeardown(
         string flavor,
         string how)
     {
         DisposableDeserializer key = new DisposableDeserializer("key");
         DisposableDeserializer value = new DisposableDeserializer("value");
         IConsumerCommon consumer = await Consumer(flavor, Unreachable(), key, value);
-        DestroyLog destroys = WatchDestroy(consumer);
-        key.OnDispose = () => key.DestroysSeen = destroys.Destroys().Count;
+        TeardownLog teardowns = WatchTeardown(consumer);
+        key.OnDispose = () => key.TeardownsSeen = teardowns.Teardowns().Count;
         try
         {
             Assert.Equal(0, key.Disposals);
@@ -92,8 +92,8 @@ public sealed class PublicDeserializerDisposalTests
 
             Assert.Equal(1, key.Disposals);
             Assert.Equal(1, value.Disposals);
-            Assert.Equal(1, key.DestroysSeen);
-            (int destroyThread, string? _) = Assert.Single(destroys.Destroys());
+            Assert.Equal(1, key.TeardownsSeen);
+            (int destroyThread, string? _) = Assert.Single(teardowns.Teardowns());
             Assert.Equal(destroyThread, key.ThreadId);
             Assert.Equal(destroyThread, value.ThreadId);
             if (closingThread != -1)
@@ -328,8 +328,8 @@ public sealed class PublicDeserializerDisposalTests
         DisposableDeserializer key = new DisposableDeserializer("key");
         DisposableDeserializer value = new DisposableDeserializer("value");
         IConsumerCommon consumer = await Consumer(flavor, Unreachable(), key, value);
-        DestroyLog destroys = WatchDestroy(consumer);
-        key.OnDispose = () => key.DestroysSeen = destroys.Destroys().Count;
+        TeardownLog teardowns = WatchTeardown(consumer);
+        key.OnDispose = () => key.TeardownsSeen = teardowns.Teardowns().Count;
         using ManualResetEventSlim release = new ManualResetEventSlim(false);
         RunningPoll? poll = null;
         try
@@ -343,8 +343,8 @@ public sealed class PublicDeserializerDisposalTests
             Assert.Equal(WakeupCode, Assert.IsType<WakeupException>(await poll.Outcome()).Code);
             Assert.Equal(1, key.Disposals);
             Assert.Equal(1, value.Disposals);
-            Assert.Equal(1, key.DestroysSeen);
-            (int destroyThread, string? _) = Assert.Single(destroys.Destroys());
+            Assert.Equal(1, key.TeardownsSeen);
+            (int destroyThread, string? _) = Assert.Single(teardowns.Teardowns());
             Assert.Equal(destroyThread, key.ThreadId);
             Assert.Equal(destroyThread, value.ThreadId);
             if (disposingThread != -1)
@@ -383,7 +383,7 @@ public sealed class PublicDeserializerDisposalTests
             _ = release.Wait(Deadline);
         };
         IConsumerCommon consumer = OverTheMock(flavor, key, value);
-        DestroyLog destroys = WatchDestroy(consumer);
+        TeardownLog teardowns = WatchTeardown(consumer);
         try
         {
             await ReadyWithARecord(consumer);
@@ -392,7 +392,7 @@ public sealed class PublicDeserializerDisposalTests
 
             _ = await CloseBy(consumer, how);
 
-            Assert.Single(destroys.Destroys());
+            Assert.Single(teardowns.Teardowns());
             Assert.Equal(0, key.Disposals);
             Assert.Equal(0, value.Disposals);
             release.Set();
@@ -420,7 +420,7 @@ public sealed class PublicDeserializerDisposalTests
     [InlineData(AsyncFlavor, CloseHow)]
     [InlineData(AsyncFlavor, DisposeHow)]
     [InlineData(AsyncFlavor, DisposeAsyncHow)]
-    public async Task ATeardownAfterThePollsHaveDeserialized_DisposesAtOnce_OnTheThreadThatDestroyed(
+    public async Task ATeardownAfterThePollsHaveDeserialized_DisposesAtOnce_OnTheThreadThatToreItDown(
         string flavor,
         string how)
     {
@@ -428,7 +428,7 @@ public sealed class PublicDeserializerDisposalTests
         DisposableDeserializer key = new DisposableDeserializer("key", log);
         DisposableDeserializer value = new DisposableDeserializer("value", log);
         IConsumerCommon consumer = OverTheMock(flavor, key, value);
-        DestroyLog destroys = WatchDestroy(consumer);
+        TeardownLog teardowns = WatchTeardown(consumer);
         try
         {
             await ReadyWithARecord(consumer);
@@ -439,7 +439,7 @@ public sealed class PublicDeserializerDisposalTests
             Assert.Equal(1, key.Disposals);
             Assert.Equal(1, value.Disposals);
             Assert.Equal(new[] { "key", "value" }, log);
-            (int destroyThread, string? _) = Assert.Single(destroys.Destroys());
+            (int destroyThread, string? _) = Assert.Single(teardowns.Teardowns());
             Assert.Equal(destroyThread, key.ThreadId);
             Assert.Equal(destroyThread, value.ThreadId);
             if (closingThread != -1)
@@ -480,7 +480,7 @@ public sealed class PublicDeserializerDisposalTests
                 ((IDisposable)consumer).Dispose();
             }
         });
-        DestroyLog destroys = WatchDestroy(consumer);
+        TeardownLog teardowns = WatchTeardown(consumer);
         try
         {
             await ReadyWithARecord(consumer);
@@ -488,7 +488,7 @@ public sealed class PublicDeserializerDisposalTests
             Assert.Equal(1, await TestTimeout.Run(() => StartAPollOfItsOwn(consumer), Deadline));
 
             Assert.Null(nested);
-            (int destroyThread, string? _) = Assert.Single(destroys.Destroys());
+            (int destroyThread, string? _) = Assert.Single(teardowns.Teardowns());
             Assert.Equal(value.DeserializeThreadId, destroyThread);
             Assert.Equal(1, key.Disposals);
             Assert.Equal(1, value.Disposals);
@@ -573,12 +573,12 @@ public sealed class PublicDeserializerDisposalTests
         DisposableDeserializer key = new DisposableDeserializer("key", log);
         DisposableDeserializer value = new DisposableDeserializer("value", log);
         AsyncKafkaConsumer<byte[], byte[]> consumer = await AsyncKafkaConsumer<byte[], byte[]>.Create(Unreachable(), key.AsAsync(), value.AsAsync());
-        DestroyLog destroys = WatchDestroy(consumer);
+        TeardownLog teardowns = WatchTeardown(consumer);
         Thread? drain = null;
         bool drainAliveAtDisposal = true;
         key.OnDispose = () =>
         {
-            key.DestroysSeen = destroys.Destroys().Count;
+            key.TeardownsSeen = teardowns.Teardowns().Count;
             drainAliveAtDisposal = drain!.IsAlive;
         };
         Task? disposing = null;
@@ -616,8 +616,8 @@ public sealed class PublicDeserializerDisposalTests
         Assert.NotEqual(NativeConsumer.PumpThreadName, key.ThreadName);
         Assert.NotEqual(drain.ManagedThreadId, key.ThreadId);
         Assert.False(drainAliveAtDisposal, "a deserializer was disposed before the drain thread was joined");
-        Assert.Equal(1, key.DestroysSeen);
-        (int destroyThread, string? _) = Assert.Single(destroys.Destroys());
+        Assert.Equal(1, key.TeardownsSeen);
+        (int destroyThread, string? _) = Assert.Single(teardowns.Teardowns());
         Assert.Equal(destroyThread, key.ThreadId);
         Assert.Equal(destroyThread, value.ThreadId);
         Assert.Equal(1, value.Disposals);
@@ -744,7 +744,7 @@ public sealed class PublicDeserializerDisposalTests
     [InlineData(AsyncFlavor, CloseHow)]
     [InlineData(AsyncFlavor, DisposeHow)]
     [InlineData(AsyncFlavor, DisposeAsyncHow)]
-    public async Task AfterTheDestroy_ACloseOrDisposeFromAnotherThread_DoesNotWaitForTheCloseGate(string flavor, string how)
+    public async Task AfterTheTeardown_ACloseOrDisposeFromAnotherThread_DoesNotWaitForTheCloseGate(string flavor, string how)
     {
         DisposableDeserializer key = new DisposableDeserializer("key");
         DisposableDeserializer value = new DisposableDeserializer("value");
@@ -955,20 +955,21 @@ public sealed class PublicDeserializerDisposalTests
     private static string NullDeserializer(string key) =>
         "Invalid value null for configuration " + key + ": must be non-null.";
 
-    private static DestroyLog WatchDestroy(IConsumerCommon consumer)
+    private static TeardownLog WatchTeardown(IConsumerCommon consumer)
     {
         NativeConsumer native = (NativeConsumer)consumer.GetType()
             .GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetValue(consumer)!;
-        FieldInfo afterDestroy = typeof(SafeConsumerHandle)
-            .GetField("_afterDestroy", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        Action release = (Action)afterDestroy.GetValue(native.Handle)!;
-        DestroyLog log = new DestroyLog();
-        afterDestroy.SetValue(native.Handle, new Action(() =>
+        // The teardown closes the consumer and runs every callback it owes; the collector destroys it later.
+        Action? previous = (Action?)typeof(NativeConsumer)
+            .GetField("_onTornDown", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(native);
+        TeardownLog log = new TeardownLog();
+        native.OnTornDown(() =>
         {
             log.Add(Thread.CurrentThread);
-            release();
-        }));
+            previous?.Invoke();
+        });
         return log;
     }
 
@@ -1362,7 +1363,7 @@ public sealed class PublicDeserializerDisposalTests
 
         internal Action? OnDispose { get; set; }
 
-        internal int DestroysSeen { get; set; } = -1;
+        internal int TeardownsSeen { get; set; } = -1;
 
         internal Action? OnDeserialize { get; set; }
 

@@ -133,6 +133,10 @@ fn optional_c_str(s: Option<&CString>) -> *const c_char {
 /// - `upgraded` - 1 if the member uses the consumer protocol, 0 if it does not, `-1` if
 ///   unknown.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The strings must be `NULL` or valid NUL-terminated strings, and
@@ -194,6 +198,10 @@ pub unsafe extern "C" fn kafka_admin_MemberDescription_new(
 }
 
 /// Returns the consumer id of the group member.
+///
+/// # Returns
+///
+/// The consumer id of the group member.
 ///
 /// # Safety
 ///
@@ -257,6 +265,10 @@ pub unsafe extern "C" fn kafka_admin_MemberDescription_rack_id(
 
 /// Returns the client id of the group member.
 ///
+/// # Returns
+///
+/// The client id of the group member.
+///
 /// # Safety
 ///
 /// `self_` must be a valid member-description handle. The returned string is borrowed, valid as
@@ -274,6 +286,10 @@ pub unsafe extern "C" fn kafka_admin_MemberDescription_client_id(
 
 /// Returns the host where the group member is running.
 ///
+/// # Returns
+///
+/// The host where the group member is running.
+///
 /// # Safety
 ///
 /// `self_` must be a valid member-description handle. The returned string is borrowed, valid as
@@ -290,6 +306,11 @@ pub unsafe extern "C" fn kafka_admin_MemberDescription_host(
 }
 
 /// Returns the assignment of the group member. Provided for both classic group and consumer
+/// group.
+///
+/// # Returns
+///
+/// The assignment of the group member. Provided for both classic group and consumer
 /// group.
 ///
 /// # Safety
@@ -374,6 +395,10 @@ pub unsafe extern "C" fn kafka_admin_MemberDescription_upgraded(self_: *const ka
 }
 
 /// Returns the text form of the description.
+///
+/// # Returns
+///
+/// The text form of the description.
 ///
 /// # Safety
 ///

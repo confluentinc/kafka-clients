@@ -27,7 +27,7 @@ use crate::common::requests::TxnOffsetCommitRequest;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -42,11 +42,12 @@ use crate::common::KafkaFuture;
 use crate::common::PartitionInfo;
 use crate::common::TopicPartition;
 use crate::common::compress::Compression;
-use crate::common::errors::TimeoutError;
+use crate::common::errors::{InterruptError, TimeoutError};
 use crate::common::header::Headers;
 use crate::common::header::RecordHeader;
 use crate::common::header::RecordHeaders;
 use crate::common::internals::ClusterResourceListeners;
+use crate::common::internals::thread_interrupt;
 use crate::common::metrics::{MetricConfig, Metrics, MetricsView, RecordingLevel};
 use crate::common::network::ChannelBuilders;
 use crate::common::network::Selector;
@@ -65,6 +66,7 @@ use crate::producer::Producer;
 use crate::producer::ProducerConfig;
 use crate::producer::ProducerRecord;
 use crate::producer::RecordMetadata;
+use crate::producer::callback::{PropagatingCallback, RecordCallback};
 use crate::producer::internals::BufferPool;
 use crate::producer::internals::Caller;
 use crate::producer::internals::ChunkedRecordAccumulator;
@@ -77,8 +79,10 @@ use crate::producer::internals::Sender;
 use crate::producer::internals::SenderMetricsRegistry;
 use crate::producer::internals::SenderStatics;
 use crate::producer::internals::TransactionManager;
+use crate::producer::internals::TransactionalRequestResult;
 use crate::producer::internals::buffer_pool::AllocationMode;
 use crate::producer::internals::{BuiltInPartitioner, KeyHasher, PartitionerConfig, RecordAccumulator};
+use crate::producer::producer_record::RecordTopic;
 use crate::{ApiVersions, DefaultHostResolver};
 use crate::{kafka_debug, kafka_error, kafka_info, kafka_trace, kafka_warn};
 use futures_util::FutureExt;
@@ -111,6 +115,52 @@ enum SendWait {
     Never,
 }
 
+/// A `commitTransaction` / `abortTransaction` whose
+/// `TransactionalRequestResult` completed and is not acknowledged yet
+/// ([`KafkaProducer::end_transaction_completed`]).
+///
+/// No Java counterpart (DoD #7): Java's `await` completes and acknowledges in
+/// one step. The C FFI acknowledges only once the C delivery callbacks of the
+/// transaction's batches reported, which Java runs inside that `await`, so
+/// until then a cancel leaves the result unacknowledged, as Java's interrupt
+/// does, and a retry of the operation picks it up.
+pub(crate) struct EndTransactionWait {
+    result: Arc<TransactionalRequestResult>,
+    committed: bool,
+    /// `time.nanoseconds()` at the start, for the operation's metric.
+    start: i64,
+    /// When the operation's `max.block.ms` expires.
+    deadline: Instant,
+    timeout: Duration,
+    reason: &'static str,
+}
+
+// The C FFI is the only caller.
+#[cfg_attr(not(feature = "ffi"), expect(dead_code))]
+impl EndTransactionWait {
+    /// Whether the operation completed without an error.
+    pub(crate) fn is_successful(&self) -> bool {
+        self.result.error().is_none()
+    }
+
+    /// When the operation's `max.block.ms`, which bounds Java's `await`,
+    /// expires.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// The `InterruptException` of Java's `await`, which leaves the result
+    /// unacknowledged.
+    pub(crate) fn interrupt_error(&self) -> Error {
+        self.result.interrupt_error()
+    }
+
+    /// The `TimeoutException` of Java's `await` once `max.block.ms` expired.
+    pub(crate) fn timeout_error(&self) -> Error {
+        self.result.timeout_error(self.timeout, self.reason)
+    }
+}
+
 /// The outcome of a non-blocking [`KafkaProducer::try_send`].
 ///
 /// There is no Java counterpart (DoD #7). Java's `KafkaProducer.send` always
@@ -134,7 +184,7 @@ pub(crate) enum TrySendOutcome {
     /// created and the callback was **not** invoked. The callback is handed back
     /// so the caller can retry the record with `send` once it can afford to
     /// wait.
-    WouldBlock(Option<Box<dyn Callback>>),
+    WouldBlock(Option<RecordCallback>),
 }
 
 impl TrySendOutcome {
@@ -164,6 +214,31 @@ impl std::fmt::Debug for TrySendOutcome {
                 .finish(),
         }
     }
+}
+
+tokio::task_local! {
+    /// Whether the close running is invoked from a delivery callback: Java's
+    /// `Thread.currentThread() == this.ioThread` (`KafkaProducer#close`).
+    /// Rust's own callbacks are synchronous and cannot close the producer; the
+    /// C binding, whose callbacks can, sets it ([`with_invoked_from_callback`]).
+    static INVOKED_FROM_CALLBACK: bool;
+}
+
+/// Runs `op` with `invoked_from_callback` as the answer a `close` inside it
+/// reads to Java's `invokedFromCallback` (`KafkaProducer#close`): when true it
+/// closes without joining the I/O task.
+#[cfg_attr(
+    not(any(feature = "ffi", test)),
+    expect(dead_code, reason = "only the C binding's callbacks can close")
+)]
+pub(crate) async fn with_invoked_from_callback<F: Future>(invoked_from_callback: bool, op: F) -> F::Output {
+    INVOKED_FROM_CALLBACK.scope(invoked_from_callback, op).await
+}
+
+/// Whether the running task is inside [`with_invoked_from_callback`] with
+/// `true`.
+pub(crate) fn is_invoked_from_callback() -> bool {
+    INVOKED_FROM_CALLBACK.try_with(|invoked| *invoked).unwrap_or(false)
 }
 
 /// A Kafka client that publishes records to the Kafka cluster.
@@ -1859,8 +1934,9 @@ impl<K, V> KafkaProducer<K, V> {
     ///
     /// [`Error::Timeout`] (`"Failed to update metadata after <max.block.ms> ms."`)
     /// if no update arrives in time, [`Error::BootstrapResolution`] once bootstrap
-    /// resolution has failed for good, or the fatal metadata error /
-    /// closed-metadata error `await_update` reports.
+    /// resolution has failed for good, the fatal metadata error /
+    /// closed-metadata error `await_update` reports, or an `InterruptError`
+    /// when the call is interrupted while it waits (`thread_interrupt`).
     #[doc(alias = "org.apache.kafka.clients.producer.KafkaProducer#awaitTopicMetadata")]
     async fn await_topic_metadata(&self, topics: &HashSet<&str>) -> Result<i64, Error> {
         let start_nanos = self.time.nanoseconds();
@@ -1871,7 +1947,14 @@ impl<K, V> KafkaProducer<K, V> {
             return Ok(0);
         };
         self.wakeup.notify_one();
-        self.metadata.await_update(version, self.max_block_ms).await?;
+        // Java: `catch (InterruptedException e) { throw new InterruptException(e); }`
+        // (`KafkaProducer#awaitTopicMetadata`): an interrupt point, before the manager enqueues
+        // the AddOffsetsToTxn request.
+        thread_interrupt::interruptible(
+            self.metadata.await_update(version, self.max_block_ms),
+            thread_interrupt::cause_message,
+        )
+        .await??;
         let elapsed_nanos = self.time.nanoseconds() - start_nanos;
         self.producer_metrics.record_metadata_wait(elapsed_nanos);
         Ok(elapsed_nanos / 1_000_000)
@@ -1927,22 +2010,8 @@ impl<K, V> KafkaProducer<K, V> {
     #[doc(alias = "org.apache.kafka.clients.producer.KafkaProducer#commitTransaction")]
     pub fn commit_transaction(&self) -> impl Future<Output = Result<(), Error>> + Send {
         async move {
-            let transaction_manager = self.transaction_manager_or_error()?;
-            self.ensure_not_closed()?;
-            // Java: `long commitStart = time.nanoseconds()` (`KafkaProducer`),
-            // recorded after a successful await (`KafkaProducer`).
-            let start = self.time.nanoseconds();
-            let result = {
-                // `pending_requests` before the manager, per the field docs.
-                let mut pending_requests = self.pending_requests.lock().unwrap();
-                transaction_manager.lock().unwrap().begin_commit(&mut pending_requests)?
-            };
-            self.wakeup.notify_one();
-            result
-                .await_result_timeout(self.max_block_timeout(), Self::COMMIT_TXN_TIMEOUT_MSG)
-                .await?;
-            self.producer_metrics.record_commit_txn(self.time.nanoseconds() - start);
-            Ok(())
+            let completed = self.end_transaction_completed(true).await?;
+            self.acknowledge_end_transaction(&completed)
         }
     }
 
@@ -1986,28 +2055,62 @@ impl<K, V> KafkaProducer<K, V> {
     #[doc(alias = "org.apache.kafka.clients.producer.KafkaProducer#abortTransaction")]
     pub fn abort_transaction(&self) -> impl Future<Output = Result<(), Error>> + Send {
         async move {
-            let transaction_manager = self.transaction_manager_or_error()?;
-            self.ensure_not_closed()?;
-            kafka_info!(self.log_context, "Aborting incomplete transaction");
-            // Java: `long abortStart = time.nanoseconds()` (`KafkaProducer`),
-            // taken after the log line, recorded after a successful await (`KafkaProducer`).
-            let start = self.time.nanoseconds();
-            let result = {
-                // `pending_requests` before the manager, per the field docs.
-                let mut pending_requests = self.pending_requests.lock().unwrap();
-                // `Caller::App`: this runs on the application task (rules §1).
-                transaction_manager
-                    .lock()
-                    .unwrap()
-                    .begin_abort(&mut pending_requests, Caller::App)?
-            };
-            self.wakeup.notify_one();
-            result
-                .await_result_timeout(self.max_block_timeout(), Self::ABORT_TXN_TIMEOUT_MSG)
-                .await?;
-            self.producer_metrics.record_abort_txn(self.time.nanoseconds() - start);
-            Ok(())
+            let completed = self.end_transaction_completed(false).await?;
+            self.acknowledge_end_transaction(&completed)
         }
+    }
+
+    /// `commitTransaction` (`committed`) or `abortTransaction` up to the end of
+    /// its `TransactionalRequestResult#await`, the result not acknowledged yet:
+    /// [`Self::acknowledge_end_transaction`] does the rest. The two are one
+    /// call for a Rust caller; the C FFI acknowledges only once the C delivery
+    /// callbacks of the transaction's batches reported, as Java's wait spans
+    /// those callbacks (its EndTxn waits for the batches, which complete after
+    /// their callbacks ran).
+    pub(crate) async fn end_transaction_completed(&self, committed: bool) -> Result<EndTransactionWait, Error> {
+        let transaction_manager = self.transaction_manager_or_error()?;
+        self.ensure_not_closed()?;
+        if !committed {
+            kafka_info!(self.log_context, "Aborting incomplete transaction");
+        }
+        // Java: `long commitStart = time.nanoseconds()` / `long abortStart = time.nanoseconds()`
+        // (`KafkaProducer`), the latter taken after the log line, recorded after a successful
+        // await (`KafkaProducer`).
+        let start = self.time.nanoseconds();
+        let result = {
+            // `pending_requests` before the manager, per the field docs.
+            let mut pending_requests = self.pending_requests.lock().unwrap();
+            let mut transaction_manager = transaction_manager.lock().unwrap();
+            if committed {
+                transaction_manager.begin_commit(&mut pending_requests)?
+            } else {
+                // `Caller::App`: this runs on the application task (rules §1).
+                transaction_manager.begin_abort(&mut pending_requests, Caller::App)?
+            }
+        };
+        self.wakeup.notify_one();
+        let timeout = self.max_block_timeout();
+        let started = Instant::now();
+        let reason = if committed {
+            Self::COMMIT_TXN_TIMEOUT_MSG
+        } else {
+            Self::ABORT_TXN_TIMEOUT_MSG
+        };
+        result.await_completion_timeout(timeout, reason).await?;
+        Ok(EndTransactionWait { result, committed, start, deadline: started + timeout, timeout, reason })
+    }
+
+    /// The end of `commitTransaction` / `abortTransaction` after
+    /// [`Self::end_transaction_completed`]: acknowledges the result, surfacing
+    /// its error, and records the operation's time on success.
+    pub(crate) fn acknowledge_end_transaction(&self, completed: &EndTransactionWait) -> Result<(), Error> {
+        completed.result.acknowledge()?;
+        let duration = self.time.nanoseconds() - completed.start;
+        match completed.committed {
+            true => self.producer_metrics.record_commit_txn(duration),
+            false => self.producer_metrics.record_abort_txn(duration),
+        }
+        Ok(())
     }
 
     /// The shared [`TransactionManager`], or the error Java's
@@ -2102,7 +2205,7 @@ impl<K, V> KafkaProducer<K, V> {
     async fn do_send(
         &self,
         record: ProducerRecord<K, V>,
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         wait: SendWait,
     ) -> Result<TrySendOutcome, Error> {
         self.ensure_not_closed()?;
@@ -2285,7 +2388,7 @@ impl<K, V> KafkaProducer<K, V> {
     pub(crate) async fn try_send(
         &self,
         record: ProducerRecord<K, V>,
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
     ) -> Result<TrySendOutcome, Error> {
         self.do_send(record, callback, SendWait::Never).await
     }
@@ -2312,7 +2415,7 @@ impl<K, V> KafkaProducer<K, V> {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         now_ms: i64,
         remaining_wait_ms: i64,
         cluster: &Cluster,
@@ -2365,8 +2468,10 @@ impl<K, V> KafkaProducer<K, V> {
                     .await
             },
             None => {
+                // `try_send` probes: it is refused wherever `send` with time would wait, also for
+                // the staging step a compressed batch waits for beside a free buffer.
                 self.accumulator
-                    .append(
+                    .append_with_probe(
                         topic,
                         partition,
                         timestamp,
@@ -2377,6 +2482,7 @@ impl<K, V> KafkaProducer<K, V> {
                         remaining_wait_ms,
                         now_ms,
                         cluster,
+                        wait == SendWait::Never,
                     )
                     .await
             },
@@ -2473,12 +2579,15 @@ impl<K, V> KafkaProducer<K, V> {
                     );
                     self.wakeup.notify_one();
                 }
-                Ok(TrySendOutcome::Accepted(KafkaFuture::new(future)))
+                Ok(TrySendOutcome::Accepted(future.into_kafka_future()))
             },
             // The non-blocking path's second would-block point. `remaining_wait_ms`
             // is zero here, so the pool gave up at once with `BufferExhaustedException`
             // (`BufferPool.allocate`, or `try_allocate_chunks` on the incremental
-            // strategy) — on `send` with `max.block.ms = 0` that is an `ApiException`
+            // strategy), or, for a compressed batch, refused the probe because the buffer is free
+            // but not the staging step a `send` with time would wait for beside it
+            // (`BufferPool::allocate_with_staging`, which a `send` with `max.block.ms = 0` serves
+            // there). On `send` an exhaustion is an `ApiException`
             // and takes the arm below; `try_send` instead hands the record (and its
             // still un-invoked callback) back so the caller can retry it with `send`
             // when it can afford to block. The pool is untouched: a failed allocation
@@ -2574,17 +2683,21 @@ impl<K, V> KafkaProducer<K, V> {
         error: Error,
         topic: &str,
         partition: i32,
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
     ) -> Result<KafkaFuture<RecordMetadata>, Error> {
         kafka_debug!(self.log_context, "Error occurred during message send: {}", error);
-        self.maybe_transition_to_error_state(&error);
         if let Some(cb) = callback {
             let tp = TopicPartition::new(topic.to_string(), partition);
             let null_metadata = RecordMetadata::new(tp, -1, -1, RecordBatch::NO_TIMESTAMP, -1, -1);
+            // Java calls it here with no `try`: what it throws leaves `send`, before the
+            // transition below.
+            let _propagating = PropagatingCallback::enter();
             cb.on_completion(Some(&null_metadata), Some(&error));
         }
+        // After the callback, as in Java's block: the callback sees the state before it.
+        self.maybe_transition_to_error_state(&error);
         let tp = TopicPartition::new(topic.to_string(), partition);
-        Ok(KafkaFuture::new(Arc::new(FutureRecordMetadata::failed(tp, error))))
+        Ok(FutureRecordMetadata::failed(tp, error).into_kafka_future())
     }
 
     /// Wait for cluster metadata including partitions for the given topic to be available.
@@ -2637,6 +2750,9 @@ impl<K, V> KafkaProducer<K, V> {
             return Ok(ClusterAndWaitTime { cluster, waited_on_metadata_ms: 0 });
         }
 
+        // The metadata is not cached: the send waits from here on.
+        crate::common::internals::first_poll::before_wait().await;
+
         let mut remaining_wait_ms = max_wait_ms;
         let mut elapsed: i64 = 0;
         let mut partitions_count = partitions_count;
@@ -2665,7 +2781,15 @@ impl<K, V> KafkaProducer<K, V> {
             let version = self.metadata.request_update_for_topic(topic);
             self.wakeup.notify_one();
 
-            match self.metadata.await_update(version, remaining_wait_ms).await {
+            // Java's `metadata.awaitUpdate` throws `InterruptedException`, which `doSend` and
+            // `partitionsFor` turn into `new InterruptException(e)` (`KafkaProducer#waitOnMetadata`):
+            // an interrupt point.
+            let updated = thread_interrupt::interruptible(
+                self.metadata.await_update(version, remaining_wait_ms),
+                thread_interrupt::cause_message,
+            )
+            .await?;
+            match updated {
                 Ok(()) => {},
                 // A fatal metadata error (an authentication failure, say) must
                 // reach the caller as itself. Java's `awaitUpdate` throws it from
@@ -2911,16 +3035,24 @@ impl<K, V> KafkaProducer<K, V> {
     /// `close` would return while the Sender task was still running, which CLAUDE.md
     /// §11.4 forbids. `JoinHandle` is `Unpin`, so `&mut` is enough to await it without
     /// giving it away.
-    async fn await_sender_handle(&self, timeout: Duration) -> bool {
+    ///
+    /// Java's join throws `InterruptedException`: an interrupt point, the
+    /// `InterruptError` returned with the handle put back.
+    async fn await_sender_handle(&self, timeout: Duration) -> Result<bool, Error> {
         let handle = self.sender_handle.lock().unwrap().take();
         match handle {
-            None => true,
+            None => Ok(true),
             Some(mut join_handle) => {
-                let completed = tokio::time::timeout(timeout, &mut join_handle).await.is_ok();
+                let joined = thread_interrupt::interruptible(
+                    tokio::time::timeout(timeout, &mut join_handle),
+                    thread_interrupt::cause_message,
+                )
+                .await;
+                let completed = matches!(joined, Ok(Ok(_)));
                 if !completed {
                     *self.sender_handle.lock().unwrap() = Some(join_handle);
                 }
-                completed
+                joined.map(|_| completed)
             },
         }
     }
@@ -2928,8 +3060,29 @@ impl<K, V> KafkaProducer<K, V> {
     /// Await the sender task handle indefinitely.
     ///
     /// Called after force-close to ensure the sender task has exited.
-    /// Corresponds to Java's `ioThread.join()` (no timeout).
-    async fn await_sender_handle_indefinitely(&self) {
+    /// Corresponds to Java's `ioThread.join()` (no timeout), an interrupt
+    /// point: interrupted, it returns the `InterruptError` and puts the handle
+    /// back, so a later close joins the task, which aborts its batches on its
+    /// own meanwhile, as Java's force-closed I/O thread does.
+    async fn await_sender_handle_indefinitely(&self) -> Result<(), Error> {
+        let handle = self.sender_handle.lock().unwrap().take();
+        let Some(mut join_handle) = handle else {
+            return Ok(());
+        };
+        let joined = thread_interrupt::interruptible(&mut join_handle, thread_interrupt::cause_message).await;
+        if joined.is_err() {
+            *self.sender_handle.lock().unwrap() = Some(join_handle);
+        }
+        joined.map(|_| ())
+    }
+
+    /// Awaits the sender task a close left unjoined (one stopped at its join
+    /// by an interrupt, or a close from a delivery callback, which does not
+    /// join), so the batches it aborts complete first; returns at once when no
+    /// close left one. No interrupt point: what the C binding's `destroy`
+    /// leaves running calls it before it reports the client stopped.
+    #[cfg(feature = "ffi")]
+    pub(crate) async fn join_unjoined_sender(&self) {
         let handle = self.sender_handle.lock().unwrap().take();
         if let Some(join_handle) = handle {
             let _ = join_handle.await;
@@ -2977,54 +3130,145 @@ impl KafkaProducer<Vec<u8>, Vec<u8>> {
         record: ProducerRecord<&[u8], &[u8]>,
         callback: Option<Box<dyn Callback>>,
     ) -> impl Future<Output = Result<KafkaFuture<RecordMetadata>, Error>> + Send {
-        async move {
-            self.ensure_not_closed()?;
+        let (topic, partition, timestamp, headers, key, value) = record.into_parts();
+        self.send_serialized(
+            topic,
+            partition,
+            timestamp,
+            headers,
+            key,
+            value,
+            |key| Some(key),
+            |value| Some(value),
+            callback.map(RecordCallback::Boxed),
+        )
+    }
+}
 
-            let now_ms = self.now_ms();
-            let cluster_and_wait_time = match self
-                .wait_on_metadata(record.topic(), record.partition(), now_ms, self.max_block_ms)
-                .await
-            {
-                Ok(cwt) => cwt,
-                Err(e) => {
-                    // `KafkaProducer#doSend`'s relabel, as in `do_send`.
-                    let e = self.relabel_if_closed_while_sending(e);
-                    if e.is_api_error() {
-                        // Java's `AppendCallbacks.topicPartition()` (`KafkaProducer`):
-                        // no partition is computed yet, so the record's own, if it names one.
-                        let partition = record.partition().unwrap_or(RecordMetadata::UNKNOWN_PARTITION);
-                        return self.handle_api_error(e, record.topic(), partition, callback);
-                    }
-                    return Err(e);
-                },
-            };
-            let now_ms = now_ms + cluster_and_wait_time.waited_on_metadata_ms;
-            let remaining_wait_ms = 0i64.max(self.max_block_ms - cluster_and_wait_time.waited_on_metadata_ms);
-            let cluster = cluster_and_wait_time.cluster;
+impl<K, V> KafkaProducer<K, V> {
+    /// The body of the byte-slice [`send`](KafkaProducer::<Vec<u8>, Vec<u8>>::send),
+    /// for a record already split into its parts and whatever `K` / `V` the
+    /// producer has: `key_bytes` and `value_bytes` read the key and the value
+    /// as their serialized bytes, so no serializer runs. They are read where
+    /// `do_send` serializes, after the wait for metadata.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn send_serialized<KB, VB>(
+        &self,
+        topic: RecordTopic,
+        partition: Option<i32>,
+        timestamp: Option<i64>,
+        mut headers: RecordHeaders,
+        key: Option<KB>,
+        value: Option<VB>,
+        key_bytes: impl for<'x> Fn(&'x KB) -> Option<&'x [u8]>,
+        value_bytes: impl for<'x> Fn(&'x VB) -> Option<&'x [u8]>,
+        callback: Option<RecordCallback>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error> {
+        // Java's `doSend` makes the headers read-only (`KafkaProducer#doSend`). The record was
+        // moved in, so nothing reads them between here and the append.
+        Self::set_read_only(&mut headers);
+        self.send_serialized_parts(
+            &topic,
+            partition,
+            timestamp,
+            headers.to_array(),
+            key.as_ref(),
+            value.as_ref(),
+            key_bytes,
+            value_bytes,
+            callback,
+        )
+        .await
+    }
 
-            let (record_topic, partition, timestamp, mut record_headers, key, value) = record.into_parts();
+    /// [`Self::send_serialized`] for a record the caller keeps: its parts are
+    /// only read, so nothing of it is cloned. Its headers stay as they are:
+    /// the C binding, which sends this way when both of its serializers are
+    /// the `NULL` pass-through and no partitioner is set, keeps the record of
+    /// a C handle writable after a send.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn send_serialized_record<'r, KB, VB>(
+        &'r self,
+        record: &'r ProducerRecord<KB, VB>,
+        key_bytes: impl for<'x> Fn(&'x KB) -> Option<&'x [u8]> + 'r,
+        value_bytes: impl for<'x> Fn(&'x VB) -> Option<&'x [u8]> + 'r,
+        callback: Option<RecordCallback>,
+    ) -> impl Future<Output = Result<KafkaFuture<RecordMetadata>, Error>> + 'r {
+        self.send_serialized_parts(
+            record.topic(),
+            record.partition(),
+            record.timestamp(),
+            record.headers().to_array(),
+            record.key(),
+            record.value(),
+            key_bytes,
+            value_bytes,
+            callback,
+        )
+    }
 
-            // Java's `doSend` makes the headers read-only and appends
-            // `record.headers().toArray()` (`KafkaProducer#doSend`,
-            // `KafkaProducer#doSend`); the header bytes are written straight into the
-            // batch buffer, as on the typed path.
-            Self::set_read_only(&mut record_headers);
-            self.do_send_bytes(
-                &record_topic,
-                partition,
-                timestamp,
-                key,
-                value,
-                record_headers.to_array(),
-                callback,
-                now_ms,
-                remaining_wait_ms,
-                &cluster,
-                SendWait::MaxBlock,
-            )
-            .await?
-            .into_accepted_future()
-        }
+    /// The send of a record whose key and value are read as their serialized
+    /// bytes, over borrowed parts: `do_send` without its serializers.
+    #[expect(clippy::too_many_arguments)]
+    async fn send_serialized_parts<KB, VB>(
+        &self,
+        topic: &str,
+        partition: Option<i32>,
+        timestamp: Option<i64>,
+        headers: &[RecordHeader],
+        key: Option<&KB>,
+        value: Option<&VB>,
+        key_bytes: impl for<'x> Fn(&'x KB) -> Option<&'x [u8]>,
+        value_bytes: impl for<'x> Fn(&'x VB) -> Option<&'x [u8]>,
+        callback: Option<RecordCallback>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error> {
+        self.ensure_not_closed()?;
+
+        let now_ms = self.now_ms();
+        let cluster_and_wait_time = match self.wait_on_metadata(topic, partition, now_ms, self.max_block_ms).await {
+            Ok(cwt) => cwt,
+            Err(e) => {
+                // `KafkaProducer#doSend`'s relabel, as in `do_send`.
+                let e = self.relabel_if_closed_while_sending(e);
+                if e.is_api_error() {
+                    // Java's `AppendCallbacks.topicPartition()` (`KafkaProducer`):
+                    // no partition is computed yet, so the record's own, if it names one.
+                    let partition = partition.unwrap_or(RecordMetadata::UNKNOWN_PARTITION);
+                    return self.handle_api_error(e, topic, partition, callback);
+                }
+                return Err(e);
+            },
+        };
+        let now_ms = now_ms + cluster_and_wait_time.waited_on_metadata_ms;
+        let remaining_wait_ms = 0i64.max(self.max_block_ms - cluster_and_wait_time.waited_on_metadata_ms);
+        let cluster = cluster_and_wait_time.cluster;
+
+        // Java's `doSend` appends `record.headers().toArray()` (`KafkaProducer#doSend`); the
+        // header bytes are written straight into the batch buffer, as on the typed path.
+        let key = key.and_then(key_bytes);
+        let value = value.and_then(value_bytes);
+        self.do_send_bytes(
+            topic,
+            partition,
+            timestamp,
+            key,
+            value,
+            headers,
+            callback,
+            now_ms,
+            remaining_wait_ms,
+            &cluster,
+            SendWait::MaxBlock,
+        )
+        .await?
+        .into_accepted_future()
+    }
+
+    /// Whether a custom partitioner is set: it takes the typed key and value,
+    /// so [`Self::send_serialized`] cannot stand in for the typed send.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn has_partitioner(&self) -> bool {
+        self.partitioner.is_some()
     }
 }
 
@@ -3078,7 +3322,9 @@ where
         record: ProducerRecord<K, V>,
         callback: Option<Box<dyn Callback>>,
     ) -> Result<KafkaFuture<RecordMetadata>, Error> {
-        self.do_send(record, callback, SendWait::MaxBlock).await?.into_accepted_future()
+        self.do_send(record, callback.map(RecordCallback::Boxed), SendWait::MaxBlock)
+            .await?
+            .into_accepted_future()
     }
 
     // Invoking this method makes all buffered records immediately available to
@@ -3090,15 +3336,20 @@ where
         kafka_trace!(self.log_context, "Flushing accumulated records in producer.");
         // Java: `long start = time.nanoseconds()` then a try/finally recording
         // `producerMetrics.recordFlush(time.nanoseconds() - start)`
-        // (`KafkaProducer`). `await_flush_completion` returns
-        // `()` (no error channel), so the finally reduces to recording after
-        // the await.
+        // (`KafkaProducer`): recorded after the await, whatever its outcome.
         let start = self.time.nanoseconds();
         self.accumulator.begin_flush();
         self.wakeup.notify_one();
-        self.accumulator.await_flush_completion().await;
+        // Java: `catch (InterruptedException e) { throw new InterruptException("Flush interrupted.", e); }`,
+        // the `finally` recording the flush time either way (`KafkaProducer#flush`); the accumulator's
+        // only error is that interrupt.
+        let flushed = self
+            .accumulator
+            .await_flush_completion()
+            .await
+            .map_err(|_| Error::Interrupt(InterruptError::new("Flush interrupted.")));
         self.producer_metrics.record_flush(self.time.nanoseconds() - start);
-        Ok(())
+        flushed
     }
 
     // Get the full set of producer metrics maintained by this producer.
@@ -3159,13 +3410,34 @@ where
 
         // Track whether the sender is still alive after the graceful close attempt.
         let mut sender_still_alive = false;
+        // Java's `firstException`: the interrupt of a join is recorded first.
+        let mut first_error = None;
+        let invoked_from_callback = is_invoked_from_callback();
 
-        if timeout_ms > 0 {
+        if timeout_ms > 0 && invoked_from_callback {
+            kafka_warn!(
+                self.log_context,
+                "Overriding close timeout {} ms to 0 ms in order to prevent useless blocking due to self-join. \
+                 This means you have incorrectly invoked close with a non-zero timeout from the producer call-back.",
+                timeout_ms
+            );
+            // Java skips the graceful close; its I/O thread, still alive, is force-closed below.
+            sender_still_alive = true;
+        } else if timeout_ms > 0 {
             // Try to close gracefully: close accumulator, set running=false, wake sender.
             self.initiate_close();
 
-            // Await the sender task with the remaining timeout.
-            sender_still_alive = !self.await_sender_handle(timeout).await;
+            // Await the sender task with the remaining timeout. Java's `ioThread.join(timeoutMs)`
+            // is an interrupt point: `firstException.compareAndSet(null, new InterruptException(t))`,
+            // then the close goes on (`KafkaProducer#close`).
+            match self.await_sender_handle(timeout).await {
+                Ok(completed) => sender_still_alive = !completed,
+                Err(interrupt) => {
+                    kafka_error!(self.log_context, "Interrupted while joining ioThread: {}", interrupt);
+                    first_error = Some(interrupt);
+                    sender_still_alive = true;
+                },
+            }
         }
 
         if timeout_ms == 0 || sender_still_alive {
@@ -3178,8 +3450,15 @@ where
             );
             self.force_close();
 
-            // Await the sender task indefinitely after force close.
-            self.await_sender_handle_indefinitely().await;
+            // Await the sender task indefinitely after force close, only when not invoked from a
+            // callback, as Java joins the sender thread only then. Java's `ioThread.join()` is an
+            // interrupt point: it throws at once when the thread is interrupted (the first join's
+            // `InterruptException` interrupted it again), recording the interrupt, and the close
+            // goes on without waiting; the force-closed sender aborts its batches on its own, and
+            // its handle stays for a later close to join.
+            if !invoked_from_callback && let Err(interrupt) = self.await_sender_handle_indefinitely().await {
+                first_error.get_or_insert(interrupt);
+            }
         }
 
         // Java `close`'s `Utils.closeQuietly(...)` chain, in order:
@@ -3187,14 +3466,19 @@ where
         // `partitioner` (`KafkaProducer#close`).
         self.producer_metrics.close();
         self.metrics.close();
-        let first_error = self.close_serializers().await;
+        if let Some(error) = self.close_serializers().await {
+            first_error.get_or_insert(error);
+        }
         if let Some(partitioner) = &self.partitioner {
             partitioner.close();
         }
 
         // `KafkaProducer`: the first failure `closeQuietly`
-        // recorded is raised once everything is closed.
+        // recorded is raised once everything is closed, an `InterruptException` as itself.
         if let Some(error) = first_error {
+            if error.is_interrupt_error() {
+                return Err(error);
+            }
             return Err(Error::kafka_message_source("Failed to close kafka producer", error));
         }
         kafka_debug!(self.log_context, "Kafka producer has been closed");
@@ -3330,6 +3614,12 @@ impl<K: 'static, V: 'static> Drop for CloseSerializersOnError<K, V> {
 /// Java has no counterpart: its I/O thread is a daemon (built in the `KafkaProducer` constructor),
 /// which keeps sending the records of a producer nothing references any more. The
 /// sender task here does the same for as long as its runtime runs.
+///
+/// A producer closed from a delivery callback of the C binding left its force-closed
+/// sender task unjoined, as Java's close leaves its I/O thread there. Dropping it
+/// detaches the task, which then aborts the batches it holds and invokes their
+/// callbacks, for as long as its runtime runs. What the C binding's `destroy`
+/// leaves running joins it before it reports the client stopped.
 impl<K, V> Drop for KafkaProducer<K, V> {
     fn drop(&mut self) {
         if self.is_running() {
@@ -4231,7 +4521,7 @@ mod tests {
         let (callback, invocations) = recording_callback();
 
         let outcome = producer
-            .try_send(string_record(Some(0), "first"), Some(callback))
+            .try_send(string_record(Some(0), "first"), Some(callback.into()))
             .await
             .expect("a ready producer accepts the record");
 
@@ -4262,7 +4552,7 @@ mod tests {
         // The second record targets partition 1, so its append has to allocate.
         let (callback, invocations) = recording_callback();
         let outcome = producer
-            .try_send(string_record(Some(1), "second"), Some(callback))
+            .try_send(string_record(Some(1), "second"), Some(callback.into()))
             .await
             .expect("would-block is an outcome, not an error");
 
@@ -4315,6 +4605,111 @@ mod tests {
         assert!(matches!(error, Error::ProducerBufferExhausted(_)), "got {error:?}");
     }
 
+    /// A gzip producer whose pool holds three 1024-byte batch buffers, returned with the pool so
+    /// a test can hold and give back buffers itself.
+    #[cfg(feature = "gzip")]
+    fn create_compressed_producer(max_block_ms: i64) -> (KafkaProducer<String, String>, Arc<BufferPool>) {
+        const BATCH_SIZE: usize = 1024;
+        crate::common::record::internal::CompressionRatioEstimator::set_estimation(TOPIC, CompressionType::Gzip, 0.1);
+        let config = ProducerConfig {
+            batch_size: BATCH_SIZE as i32,
+            buffer_memory: 3 * BATCH_SIZE as i64,
+            max_block_ms,
+            linger_ms: 0,
+            ..ProducerConfig::defaults()
+        };
+        let pool = Arc::new(BufferPool::new_for_test(3 * BATCH_SIZE as i64, BATCH_SIZE));
+        let accumulator = Arc::new(RecordAccumulator::new(
+            BATCH_SIZE as i32,
+            Compression::gzip().build(),
+            0,
+            100,
+            1000,
+            120_000,
+            PartitionerConfig::new(true, 0, false, "").unwrap(),
+            Arc::new(Metrics::new()),
+            KafkaProducer::<String, String>::PRODUCER_METRIC_GROUP_NAME,
+            Arc::new(crate::common::utils::SystemTime),
+            Arc::clone(&pool),
+            None,
+        ));
+        let producer = create_producer_with_config(config, create_metadata_with_topic(TOPIC, 2), accumulator);
+        (producer, pool)
+    }
+
+    /// On a compressed producer with exactly one buffer free, `try_send` is refused where `send`
+    /// with time waits for the staging step beside the buffer: `WouldBlock`, no batch created,
+    /// the pool untouched. The `send` that follows waits for the step and gets a batch that
+    /// takes more than one record.
+    ///
+    /// Not a translation of a Java test: `try_send` and the staging step are Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn try_send_would_block_where_a_compressed_send_waits_for_its_step() {
+        let (producer, pool) = create_compressed_producer(10_000);
+        let mut held = vec![
+            pool.allocate(1024, 0).await.unwrap(),
+            pool.allocate(1024, 0).await.unwrap(),
+        ];
+        assert_eq!(1024, pool.available_memory());
+
+        let (callback, invocations) = recording_callback();
+        let outcome = producer
+            .try_send(string_record(Some(1), "first"), Some(callback.into()))
+            .await
+            .expect("would-block is an outcome");
+        assert!(matches!(outcome, TrySendOutcome::WouldBlock(Some(_))), "got {outcome:?}");
+        assert!(invocations.lock().unwrap().is_empty());
+        let tp = TopicPartition::new(TOPIC.to_string(), 1);
+        assert_eq!(0, producer.accumulator.deque_size(&tp), "no batch created");
+        assert_eq!(1024, pool.available_memory());
+        assert_eq!(0, pool.queued());
+
+        // `send` waits for the step; giving back a held buffer serves it.
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            pool.deallocate(held.pop().unwrap());
+        };
+        let (sent, ()) = tokio::join!(producer.send(string_record(Some(1), "first")), release);
+        sent.expect("served once the step is free");
+        producer
+            .send(string_record(Some(1), "second"))
+            .await
+            .expect("appended to the same batch");
+        assert_eq!(1, producer.accumulator.deque_size(&tp));
+        producer.accumulator.with_deque_for_test(&tp, |deque| {
+            assert_eq!(2, deque.back().unwrap().record_count, "a batch holding more than one record");
+        });
+        drop(held);
+    }
+
+    /// A compressed `send` with no time to block (`max.block.ms = 0`) and exactly one buffer free
+    /// is still served, as Java's is, where `try_send` would block.
+    ///
+    /// Not a translation of a Java test: the staging step is Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn compressed_send_without_time_to_block_is_served_with_one_buffer_free() {
+        let (producer, pool) = create_compressed_producer(0);
+        let held = vec![
+            pool.allocate(1024, 0).await.unwrap(),
+            pool.allocate(1024, 0).await.unwrap(),
+        ];
+        assert_eq!(1024, pool.available_memory());
+
+        let (callback, invocations) = recording_callback();
+        let future = producer
+            .send_with_callback(string_record(Some(1), "first"), Some(callback))
+            .await
+            .expect("served");
+        assert!(!future.is_done(), "appended, not failed");
+        assert!(invocations.lock().unwrap().is_empty());
+        let tp = TopicPartition::new(TOPIC.to_string(), 1);
+        assert_eq!(1, producer.accumulator.deque_size(&tp));
+        assert_eq!(0, pool.available_memory());
+        drop(held);
+    }
+
     /// The metadata would-block point. An unknown topic makes `send` wait for a
     /// metadata response; `try_send` reports `WouldBlock` with the callback
     /// un-invoked — and has still asked for the metadata, so the attempt is not
@@ -4331,7 +4726,7 @@ mod tests {
         let record =
             ProducerRecord::with_partition_key(UNKNOWN_TOPIC.to_string(), None, None, Some("v".to_string())).unwrap();
         let outcome = producer
-            .try_send(record, Some(callback))
+            .try_send(record, Some(callback.into()))
             .await
             .expect("would-block is an outcome");
 
@@ -4360,7 +4755,7 @@ mod tests {
 
         let (callback, invocations) = recording_callback();
         let outcome = producer
-            .try_send(string_record(Some(0), &"x".repeat(1024)), Some(callback))
+            .try_send(string_record(Some(0), &"x".repeat(1024)), Some(callback.into()))
             .await
             .expect("an ApiException becomes a failed future, not an Err");
 
@@ -4390,7 +4785,7 @@ mod tests {
 
         let (callback, invocations) = recording_callback();
         let error = producer
-            .try_send(string_record(Some(0), "v"), Some(callback))
+            .try_send(string_record(Some(0), "v"), Some(callback.into()))
             .await
             .expect_err("a closed producer rejects the send");
 
@@ -6436,8 +6831,10 @@ mod tests {
             );
             let cluster = metadata.fetch();
 
-            // Warm up: create the topic info, the deque and the batch.
-            for _ in 0..4 {
+            // Warm up: create the topic info, the deque and the batch. Ten records, so the
+            // measured one (the 11th) does not land on a doubling of the batch's per-record
+            // vectors.
+            for _ in 0..10 {
                 producer
                     .do_send_bytes(
                         TOPIC,
@@ -6475,14 +6872,18 @@ mod tests {
                     )
                     .await
                     .expect("append should succeed");
-                let count = crate::AllocTrackingGuard::count();
-                assert!(count > 0, "the tracker must actually be measuring");
-                count
+                crate::AllocTrackingGuard::count()
             }
         }
 
         let without = steady_state_send_allocations(false).await;
         let with = steady_state_send_allocations(true).await;
+        // A steady-state append may allocate nothing, so the proof that the tracker is on is an
+        // allocation of its own.
+        assert!(
+            crate::AllocTrackingGuard::is_measuring(),
+            "the tracker must actually be measuring"
+        );
         assert_eq!(
             without, with,
             "enabling idempotence must add no per-record allocation to the send path; \
@@ -6544,8 +6945,10 @@ mod tests {
             let cluster = metadata.fetch();
 
             // Warm up: create the topic info, the deque and the batch, and (for the
-            // partitioner case) the RoundRobinPartitioner's per-topic counter entry.
-            for _ in 0..4 {
+            // partitioner case) the RoundRobinPartitioner's per-topic counter entry. Ten records,
+            // so the measured one (the 11th) does not land on a doubling of the batch's
+            // per-record vectors.
+            for _ in 0..10 {
                 producer
                     .do_send_bytes(
                         TOPIC,
@@ -6583,14 +6986,18 @@ mod tests {
                     )
                     .await
                     .expect("append should succeed");
-                let count = crate::AllocTrackingGuard::count();
-                assert!(count > 0, "the tracker must actually be measuring");
-                count
+                crate::AllocTrackingGuard::count()
             }
         }
 
         let without = steady_state_send_allocations(false).await;
         let with = steady_state_send_allocations(true).await;
+        // A steady-state append may allocate nothing, so the proof that the tracker is on is an
+        // allocation of its own.
+        assert!(
+            crate::AllocTrackingGuard::is_measuring(),
+            "the tracker must actually be measuring"
+        );
         assert_eq!(
             without, with,
             "dispatching through a custom Partitioner must add no per-record allocation \
@@ -6695,7 +7102,12 @@ mod tests {
                 .expect("the metadata is cached");
             crate::AllocTrackingGuard::count()
         };
-        assert!(bytes_only > 0, "the tracker must actually be measuring");
+        // Appending the bytes may allocate nothing, so the proof that the
+        // tracker is on is an allocation of its own.
+        assert!(
+            crate::AllocTrackingGuard::is_measuring(),
+            "the tracker must actually be measuring"
+        );
         assert_eq!(
             bytes_only + metadata_wait,
             through_serializers,
@@ -7739,6 +8151,71 @@ mod tests {
             "the API-error block runs maybeTransitionToErrorState, which moves a fenced \
              producer from ABORTABLE_ERROR to FATAL_ERROR; the rethrow path would not"
         );
+    }
+
+    /// `KafkaProducer#doSend`'s `catch (ApiException e)` calls the callback first,
+    /// with no `try`, and only then runs `maybeTransitionToErrorState(e)`: the
+    /// callback of a record that fails inside `send` sees the transaction
+    /// manager before the transition and runs marked as one whose failure leaves
+    /// the `send` ([`PropagatingCallback`]), and a callback that panics, Java's
+    /// throwing one, leaves the `send` before the transition.
+    #[test]
+    fn test_send_failure_callback_runs_before_the_error_state_transition() {
+        use crate::producer::callback::callback_failure_propagates;
+
+        /// A record over the default `max.request.size`: a `RecordTooLargeException`,
+        /// which is an `ApiException`.
+        fn too_large_record() -> ProducerRecord<String, String> {
+            ProducerRecord::with_key(TOPIC.to_string(), Some("key".to_string()), Some("v".repeat(1024 * 1024 + 1)))
+        }
+
+        let (seen, error_after, unwound, error_after_panic) =
+            bounded_block_on("send failing with a callback", || async {
+                let mut ctx = TxnProducerContext::transactional();
+                init_transactions(&mut ctx).await;
+                ctx.producer.begin_transaction().expect("beginTransaction");
+
+                let seen: Arc<Mutex<Vec<(bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+                let sink = Arc::clone(&seen);
+                let manager = Arc::clone(&ctx.transaction_manager);
+                let callback: Box<dyn Callback> = Box::new(crate::producer::callback::new(move |_metadata, error| {
+                    assert!(error.is_some_and(Error::is_record_too_large_error), "{error:?}");
+                    sink.lock()
+                        .unwrap()
+                        .push((manager.lock().unwrap().has_error(), callback_failure_propagates()));
+                }));
+                let future = ctx
+                    .producer
+                    .send_with_callback(too_large_record(), Some(callback))
+                    .await
+                    .expect("an API error is reported through the future, not the call");
+                future.get().await.expect_err("the record is too large");
+                let error_after = ctx.transaction_manager.lock().unwrap().has_error();
+
+                // A second producer, so the state starts clean again.
+                let mut ctx = TxnProducerContext::transactional();
+                init_transactions(&mut ctx).await;
+                ctx.producer.begin_transaction().expect("beginTransaction");
+                let panicking: Box<dyn Callback> = Box::new(crate::producer::callback::new(|_metadata, _error| {
+                    std::panic::resume_unwind(Box::new("the callback failed"));
+                }));
+                let send =
+                    std::panic::AssertUnwindSafe(ctx.producer.send_with_callback(too_large_record(), Some(panicking)));
+                let unwound = futures_util::FutureExt::catch_unwind(send).await.is_err();
+                let error_after_panic = ctx.transaction_manager.lock().unwrap().has_error();
+                let seen = seen.lock().unwrap().clone();
+                (seen, error_after, unwound, error_after_panic)
+            });
+
+        assert_eq!(
+            seen,
+            vec![(false, true)],
+            "called once, before the transition, marked as propagating"
+        );
+        assert!(error_after, "the transition runs after the callback returned");
+        assert!(unwound, "what the callback throws leaves `send`");
+        assert!(!error_after_panic, "and skips the transition, as Java's throw does");
+        assert!(!callback_failure_propagates());
     }
 
     /// The `maybeAddPartition` `ApiException` arm of `do_send_bytes` passes `None`
@@ -8906,7 +9383,11 @@ mod tests {
         let handle = tokio::task::spawn(async { tokio::time::sleep(Duration::from_secs(30)).await });
         *ctx.producer.sender_handle.lock().unwrap() = Some(handle);
 
-        let completed = ctx.producer.await_sender_handle(Duration::from_millis(50)).await;
+        let completed = ctx
+            .producer
+            .await_sender_handle(Duration::from_millis(50))
+            .await
+            .expect("no interrupt");
         assert!(!completed, "the task outlives the wait, so it cannot have completed");
         assert!(
             ctx.producer.sender_handle.lock().unwrap().is_some(),
@@ -8918,7 +9399,10 @@ mod tests {
         // again resolves against it, rather than short-circuiting on `None`.
         ctx.producer.sender_handle.lock().unwrap().as_ref().expect("retained").abort();
         assert!(
-            ctx.producer.await_sender_handle(Duration::from_secs(5)).await,
+            ctx.producer
+                .await_sender_handle(Duration::from_secs(5))
+                .await
+                .expect("no interrupt"),
             "the retained handle must be awaitable, not a husk"
         );
     }
@@ -9902,6 +10386,243 @@ mod tests {
             assert_eq!(expected_leader, seen[1], "leader connection, check = {check}");
             producer.close_with_timeout(Duration::ZERO).await.expect("close");
         }
+    }
+
+    /// Java's interrupt points of `send` (`KafkaProducer#waitOnMetadata`), `flush` and
+    /// `close` (the `ioThread` join): each stops with an `InterruptError` once the call's
+    /// interrupt is cancelled; the close goes on, force-closes the sender it stopped waiting
+    /// for, and throws the interrupt it recorded first, unwrapped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupt_stops_send_flush_and_close_at_their_waits() {
+        use crate::common::internals::thread_interrupt;
+        use crate::producer::Producer;
+        use crate::test_fake_broker::FakeBroker;
+        use tokio_util::sync::CancellationToken;
+
+        /// Runs `op` with an interrupt cancelled 100 ms in, and how long it took.
+        async fn interrupted<F: std::future::Future>(op: F) -> (F::Output, Duration) {
+            let token = CancellationToken::new();
+            let cancel = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.cancel();
+            });
+            let started = std::time::Instant::now();
+            let output = thread_interrupt::scope(token, "interrupted", op).await;
+            (output, started.elapsed())
+        }
+
+        const TOPIC: &str = "interrupted-topic";
+        let broker = FakeBroker::start("fake-cluster", TOPIC).await;
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), broker.bootstrap()),
+            ("enable.idempotence".to_string(), "false".to_string()),
+            ("max.block.ms".to_string(), "60000".to_string()),
+        ]);
+        let config = ProducerConfig::new(&props).expect("valid config");
+        let producer = KafkaProducer::<String, String>::new(config, StringSerializer, StringSerializer)
+            .expect("constructs against the fake broker");
+
+        // The fake broker knows no other topic: the send waits on its metadata.
+        let (sent, took) =
+            interrupted(producer.send(ProducerRecord::new("unknown-topic".to_string(), Some("v".to_string())))).await;
+        let error = sent.expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "interrupted");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+
+        // The fake broker never answers a Produce: the flush waits for the record.
+        let _pending = producer
+            .send(ProducerRecord::new(TOPIC.to_string(), Some("value".to_string())))
+            .await
+            .expect("metadata arrives from the fake broker");
+        let (flushed, took) = interrupted(producer.flush()).await;
+        let error = flushed.expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "Flush interrupted.");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+
+        let (closed, took) = interrupted(producer.close_with_timeout(Duration::from_secs(60))).await;
+        let error = closed.expect_err("the recorded interrupt");
+        assert!(error.is_interrupt_error(), "unwrapped, as Java's close throws it: {error:?}");
+        assert_eq!(error.message(), "interrupted");
+        assert!(took < Duration::from_secs(10), "the close stopped waiting: {took:?}");
+        // The force-closed sender may have ended already; if not, its handle stays for a later
+        // close, which joins it.
+        producer.close().await.expect("a later close joins the sender");
+        assert!(producer.sender_handle.lock().unwrap().is_none(), "the sender was joined");
+    }
+
+    /// Java's `KafkaProducer#awaitTopicMetadata`, the wait `sendOffsetsToTransaction` makes
+    /// before the AddOffsetsToTxn request is enqueued, is an interrupt point: with no metadata
+    /// ever arriving it stops at the interrupt, not at `max.block.ms`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupt_stops_the_send_offsets_metadata_wait() {
+        use crate::common::internals::thread_interrupt;
+        use tokio_util::sync::CancellationToken;
+
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
+            ("max.block.ms".to_string(), "60000".to_string()),
+        ]);
+        let config = ProducerConfig::new(&props).expect("valid config");
+        let producer = KafkaProducer::<String, String>::new(config, StringSerializer, StringSerializer)
+            .expect("the producer constructs");
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        });
+        let topics = std::collections::HashSet::from(["consumed-topic"]);
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            thread_interrupt::scope(token, "interrupted", producer.await_topic_metadata(&topics)),
+        )
+        .await
+        .expect("stopped at the interrupt, not at max.block.ms");
+        let error = waited.expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "interrupted");
+        producer.close_with_timeout(Duration::ZERO).await.expect("close");
+    }
+
+    /// A producer closed from a delivery callback, then dropped, still invokes the callback of
+    /// every record it held: the close does not join the force-closed sender task (Java's
+    /// `KafkaProducer#close` with `invokedFromCallback`), and the drop detaches it, so the task
+    /// aborts the batches on its own, as Java's I/O thread does, while the runtime runs. The
+    /// sender is held in a wait the force close does not end ([`shutdown_hold`]).
+    ///
+    /// [`shutdown_hold`]: crate::producer::internals::shutdown_hold
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_producer_dropped_after_a_close_from_a_callback_invokes_every_callback() {
+        use crate::test_fake_broker::FakeBroker;
+        use std::sync::atomic::AtomicUsize;
+
+        const RECORDS: usize = 5;
+        const CLIENT_ID: &str = "dropped-after-a-close-from-a-callback";
+        crate::producer::internals::shutdown_hold::register(CLIENT_ID, Duration::from_millis(500));
+        // The fake broker never answers a Produce: every record stays in flight.
+        let broker = FakeBroker::start("fake-cluster", TOPIC).await;
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), broker.bootstrap()),
+            ("enable.idempotence".to_string(), "false".to_string()),
+            ("client.id".to_string(), CLIENT_ID.to_string()),
+        ]);
+        let config = ProducerConfig::new(&props).expect("valid config");
+        let producer = KafkaProducer::<String, String>::new(config, StringSerializer, StringSerializer)
+            .expect("constructs against the fake broker");
+        let fired = Arc::new(AtomicUsize::new(0));
+        for _ in 0..RECORDS {
+            let fired = Arc::clone(&fired);
+            let callback = move |_: Option<&RecordMetadata>, error: Option<&Error>| {
+                assert!(error.is_some(), "aborted");
+                fired.fetch_add(1, Ordering::SeqCst);
+            };
+            let _pending = producer
+                .send_with_callback(
+                    ProducerRecord::new(TOPIC.to_string(), Some("value".to_string())),
+                    Some(Box::new(callback)),
+                )
+                .await
+                .expect("metadata arrives from the fake broker");
+        }
+        with_invoked_from_callback(true, producer.close_with_timeout(Duration::ZERO))
+            .await
+            .expect("close");
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "the close did not wait for the sender");
+        drop(producer);
+        let started = std::time::Instant::now();
+        while fired.load(Ordering::SeqCst) < RECORDS {
+            assert!(started.elapsed() < Duration::from_secs(10), "every callback fired");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fired.load(Ordering::SeqCst), RECORDS, "exactly once");
+    }
+
+    /// A close invoked from a delivery callback does not join the force-closed I/O task, as
+    /// Java's `KafkaProducer#close` does not when `invokedFromCallback`: it has no interrupt
+    /// point there, so an interrupt already set leaves its outcome. Invoked elsewhere, the same
+    /// close records the interrupt at that join and stops waiting; a later close joins it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_invoked_from_a_callback_does_not_join_the_io_task() {
+        use crate::common::internals::thread_interrupt;
+        use tokio_util::sync::CancellationToken;
+
+        for invoked_from_callback in [true, false] {
+            let props = HashMap::from([("bootstrap.servers".to_string(), "127.0.0.1:1".to_string())]);
+            let config = ProducerConfig::new(&props).expect("valid config");
+            let producer = KafkaProducer::<String, String>::new(config, StringSerializer, StringSerializer)
+                .expect("the producer constructs");
+            let token = CancellationToken::new();
+            token.cancel();
+            let closed = thread_interrupt::scope(
+                token,
+                "interrupted",
+                with_invoked_from_callback(invoked_from_callback, producer.close_with_timeout(Duration::ZERO)),
+            )
+            .await;
+            if invoked_from_callback {
+                assert!(producer.sender_handle.lock().unwrap().is_some(), "no join was attempted");
+                closed.expect("no interrupt point");
+            } else {
+                // The join stopped at the interrupt, leaving the handle unless the sender had
+                // already ended.
+                let error = closed.expect_err("the join's interrupt");
+                assert!(error.is_interrupt_error(), "{error:?}");
+                assert_eq!(error.message(), "interrupted");
+            }
+            // The sender, force-closed, ends on its own; a later close joins it.
+            producer.close_with_timeout(Duration::ZERO).await.expect("close");
+            assert!(producer.sender_handle.lock().unwrap().is_none(), "the later close joined it");
+        }
+    }
+
+    /// An interrupted close does not wait for the force-closed sender, as Java's second
+    /// `ioThread.join()` throws at once on the interrupted thread (`KafkaProducer#close`): the
+    /// sender is held past the interrupt ([`shutdown_hold`]), the close returns the interrupt
+    /// before the hold ends, and a later close joins the sender.
+    ///
+    /// [`shutdown_hold`]: crate::producer::internals::shutdown_hold
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_close_does_not_wait_for_the_force_closed_sender() {
+        use crate::common::internals::thread_interrupt;
+        use tokio_util::sync::CancellationToken;
+
+        const CLIENT_ID: &str = "interrupted-close-held-sender";
+        const HOLD: Duration = Duration::from_secs(3);
+        crate::producer::internals::shutdown_hold::register(CLIENT_ID, HOLD);
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
+            ("client.id".to_string(), CLIENT_ID.to_string()),
+        ]);
+        let config = ProducerConfig::new(&props).expect("valid config");
+        let producer = KafkaProducer::<String, String>::new(config, StringSerializer, StringSerializer)
+            .expect("the producer constructs");
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        });
+        let started = std::time::Instant::now();
+        let closed =
+            thread_interrupt::scope(token, "interrupted", producer.close_with_timeout(Duration::from_secs(60))).await;
+        let took = started.elapsed();
+        let error = closed.expect_err("the recorded interrupt");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert!(
+            took < HOLD - Duration::from_secs(1),
+            "returned without waiting for the sender: {took:?}"
+        );
+        assert!(
+            producer.sender_handle.lock().unwrap().is_some(),
+            "the held sender is left to join"
+        );
+        producer.close().await.expect("a later close joins the sender");
+        assert!(producer.sender_handle.lock().unwrap().is_none(), "joined");
+        assert!(started.elapsed() >= HOLD, "the later close waited for the hold");
     }
 
     /// A closed and dropped producer frees its buffer pool and metadata. The

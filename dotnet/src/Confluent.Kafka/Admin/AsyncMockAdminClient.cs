@@ -33,7 +33,7 @@ namespace Confluent.Kafka.Admin;
 /// <para>
 /// Every RPC runs through the same marshalling and teardown as the real client. Build one with <see cref="Create"/>
 /// and its <see cref="Builder"/>, or with Java's two constructors. <c>Close</c> does nothing, as Java's mock does;
-/// <c>Dispose</c> frees the mock.
+/// <c>Dispose</c> closes the mock, which the garbage collector then destroys.
 /// </para>
 /// <para>
 /// A null options is taken as the default options, except in
@@ -645,10 +645,10 @@ public sealed class AsyncMockAdminClient : IAsyncAdmin
         AsyncTerminateTransactionResult.OfClient(
             _native.ForceTerminateTransaction(transactionalId, options ?? new TerminateTransactionOptions()));
 
-    /// <summary>Does nothing, as Java's mock; <see cref="DisposeAsync"/> frees the mock.</summary>
+    /// <summary>Does nothing, as Java's mock; <see cref="DisposeAsync"/> closes the mock, which the garbage collector then destroys.</summary>
     public Task Close(CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-    /// <summary>Does nothing and reads no timeout, as Java's mock; <see cref="DisposeAsync"/> frees the mock.</summary>
+    /// <summary>Does nothing and reads no timeout, as Java's mock; <see cref="DisposeAsync"/> closes the mock, which the garbage collector then destroys.</summary>
     public Task Close(TimeSpan timeout, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
     /// <inheritdoc/>

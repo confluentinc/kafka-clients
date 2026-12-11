@@ -327,7 +327,7 @@ public sealed class PublicProducerAsyncDeliveryCallbackTests
         await WithProducer(async producer =>
         {
             AsyncProbe? callback = null;
-            DestroyLog destroys = WatchDestroy(producer, () => endedAtTheDestroy = callback!.Ended);
+            TeardownLog teardowns = WatchTeardown(producer, () => endedAtTheDestroy = callback!.Ended);
             callback = new AsyncProbe(async _ =>
             {
                 if (when == AfterAnAwait)
@@ -353,13 +353,13 @@ public sealed class PublicProducerAsyncDeliveryCallbackTests
 
                 closeMs = elapsed.ElapsedMilliseconds;
                 await Task.Delay(Settle);
-                destroysBeforeTheEnd = destroys.Destroys().Count;
+                destroysBeforeTheEnd = teardowns.Teardowns().Count;
             });
             _ = await FirstStage(producer.Send(Record(Topic("async-in-callback-close")), callback));
 
-            Assert.True(destroys.WaitForADestroy(Deadline), "the teardown never ran after the callback");
+            Assert.True(teardowns.WaitForATeardown(Deadline), "the teardown never ran after the callback");
             await Within(callback.WhenEnded);
-            (int _, string? destroyThread) = Assert.Single(destroys.Destroys());
+            (int _, string? destroyThread) = Assert.Single(teardowns.Teardowns());
             Assert.Equal(NativeProducer.PumpThreadName, destroyThread);
             Assert.Throws<IllegalStateException>(() => { _ = producer.Send(Record(Topic("async-after-close"))); });
         });
@@ -383,7 +383,7 @@ public sealed class PublicProducerAsyncDeliveryCallbackTests
         await WithProducer(
             async producer =>
             {
-                DestroyLog destroys = WatchDestroy(producer, () => endedAtTheDestroy = callback.Ended);
+                TeardownLog teardowns = WatchTeardown(producer, () => endedAtTheDestroy = callback.Ended);
                 AsyncKafkaFuture<RecordMetadata> future =
                     await FirstStage(producer.Send(Record(Topic("async-close-waits")), callback));
                 Task closing = how == Close
@@ -399,12 +399,12 @@ public sealed class PublicProducerAsyncDeliveryCallbackTests
                 await Task.Delay(Settle);
                 Assert.False(closing.IsCompleted, $"{how} returned while the async callback ran");
                 Assert.False(future.IsDone());
-                Assert.Empty(destroys.Destroys());
+                Assert.Empty(teardowns.Teardowns());
 
                 gate.SetResult(true);
                 await Within(closing);
                 Assert.True(future.IsDone(), $"{how} returned before the async callback's record completed");
-                Assert.Single(destroys.Destroys());
+                Assert.Single(teardowns.Teardowns());
                 Assert.True(endedAtTheDestroy, "the teardown ran before the callback's task ended");
             },
             gate);

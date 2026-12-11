@@ -19,15 +19,20 @@
 //! In Java, `FutureRecordMetadata` implements `Future<RecordMetadata>`. In Rust, we provide
 //! async methods that return `Result<RecordMetadata, Error>`.
 //!
-//! Each `FutureRecordMetadata` holds an `Arc<ProduceRequestResult>` (shared per batch) and
-//! its own record-specific metadata (batch index, timestamp, sizes). It waits for the
-//! `ProduceRequestResult` to complete, then constructs the `RecordMetadata`.
+//! Java allocates one `FutureRecordMetadata` per record, holding the batch's
+//! `ProduceRequestResult` and the record's own fields (batch index, timestamp,
+//! sizes, chained future). Here the record's fields live in the batch's
+//! [`ProduceRequestResult`] ([`RecordSlot`]), and a `FutureRecordMetadata` is
+//! that shared result plus the record's index: creating one allocates
+//! nothing, and the memory is freed with the batch's result, by whichever
+//! thread drops it last, instead of once per record by the sender (DoD #7).
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::Error;
+use crate::common::KafkaFuture;
 use crate::common::TopicPartition;
 use crate::common::record::internal::RecordBatch;
 use crate::common::utils::SystemTime;
@@ -35,6 +40,10 @@ use crate::common::utils::Time;
 use crate::common::{CompletionCallback, KafkaFutureOps};
 use crate::producer::RecordMetadata;
 use crate::producer::internals::ProduceRequestResult;
+use crate::producer::internals::produce_request_result::RecordSlot;
+
+/// The boxed future the `get` methods return.
+type RecordFuture<'a> = Pin<Box<dyn std::future::Future<Output = Result<RecordMetadata, Error>> + Send + 'a>>;
 
 /// The future result of a record send.
 ///
@@ -44,30 +53,13 @@ use crate::producer::internals::ProduceRequestResult;
 /// When a batch is split into smaller batches, the [`chain`](Self::chain) method redirects
 /// this future to wait on the new split batch's result instead.
 #[doc(alias = "org.apache.kafka.clients.producer.internals.FutureRecordMetadata")]
+#[derive(Clone)]
 pub struct FutureRecordMetadata {
-    /// The produce request result shared across all records in the batch.
+    /// The produce request result shared across all records in the batch,
+    /// which also holds this record's fields.
     result: Arc<ProduceRequestResult>,
     /// The index of this record within the batch.
     batch_index: i32,
-    /// The create timestamp provided by the user or assigned by the producer.
-    create_timestamp: i64,
-    /// The size of the serialized key in bytes. -1 if null.
-    serialized_key_size: i32,
-    /// The size of the serialized value in bytes. -1 if null.
-    serialized_value_size: i32,
-    /// The clock used to compute the deadline in
-    /// [`get_with_timeout`](Self::get_with_timeout), Java's `time` field.
-    ///
-    /// A `'static` reference rather than an `Arc`: one `FutureRecordMetadata` is
-    /// created per record on the send path, and Java's callers all pass the
-    /// `Time.SYSTEM` singleton, which `&SystemTime` reproduces at no per-record cost.
-    time: &'static dyn Time,
-    /// Chained future for when a batch is split. Protected by a mutex because
-    /// `chain()` can be called from a different task than `get()`.
-    ///
-    /// Uses `Arc` so the chain pointer can be cloned out of the lock and awaited
-    /// without holding the `MutexGuard` across `.await` points.
-    next_record_metadata: Mutex<Option<Arc<FutureRecordMetadata>>>,
 }
 
 impl FutureRecordMetadata {
@@ -90,15 +82,23 @@ impl FutureRecordMetadata {
         serialized_value_size: i32,
         time: &'static dyn Time,
     ) -> Self {
-        Self {
-            result,
+        result.add_record(
             batch_index,
-            create_timestamp,
-            serialized_key_size,
-            serialized_value_size,
-            time,
-            next_record_metadata: Mutex::new(None),
-        }
+            RecordSlot {
+                create_timestamp,
+                serialized_key_size,
+                serialized_value_size,
+                time,
+                next_record_metadata: None,
+            },
+        );
+        Self { result, batch_index }
+    }
+
+    /// The future of the record at `batch_index` of the batch whose result is
+    /// `result`, created earlier by [`new`](Self::new).
+    pub(crate) fn of(result: Arc<ProduceRequestResult>, batch_index: i32) -> Self {
+        Self { result, batch_index }
     }
 
     /// Create a `FutureRecordMetadata` that is already completed with an error.
@@ -112,15 +112,13 @@ impl FutureRecordMetadata {
         let error_fn: Arc<dyn Fn(i32) -> Option<Error> + Send + Sync> = Arc::new(move |_| Some(error_clone.clone()));
         result.set(-1, RecordBatch::NO_TIMESTAMP, Some(error_fn));
         result.done();
-        Self {
-            result,
-            batch_index: 0,
-            create_timestamp: RecordBatch::NO_TIMESTAMP,
-            serialized_key_size: -1,
-            serialized_value_size: -1,
-            time: &SystemTime,
-            next_record_metadata: Mutex::new(None),
-        }
+        Self::new(result, 0, RecordBatch::NO_TIMESTAMP, -1, -1, &SystemTime)
+    }
+
+    /// The public [`KafkaFuture`] view of this future: the batch's shared
+    /// result with this record's index as its slot, so no allocation.
+    pub(crate) fn into_kafka_future(self) -> KafkaFuture<RecordMetadata> {
+        KafkaFuture::with_slot(self.result as Arc<dyn KafkaFutureOps<RecordMetadata>>, self.batch_index as u32)
     }
 
     /// Await the completion of this record's produce request and return the metadata.
@@ -137,29 +135,8 @@ impl FutureRecordMetadata {
     ///
     /// Returns the error from the produce response if the record failed.
     #[doc(alias = "org.apache.kafka.clients.producer.internals.FutureRecordMetadata#get")]
-    pub fn get(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RecordMetadata, Error>> + Send + '_>> {
-        Box::pin(async move {
-            // Step 1: Await THIS node's result (no lock held across await)
-            self.result.await_completion().await;
-
-            // Step 2: AFTER awaiting, check if there's a chained future.
-            // This read-after-await ordering matches Java's volatile read of
-            // `nextRecordMetadata` after `this.result.await()`.
-            // Clone the Arc out of the lock so we don't hold the MutexGuard across await.
-            let next = {
-                let guard = self.next_record_metadata.lock().unwrap();
-                guard.as_ref().map(Arc::clone)
-            };
-
-            if let Some(chained) = next {
-                // Delegate to the chained future (recursive, matching Java's pattern)
-                return chained.get().await;
-            }
-
-            self.value_or_error()
-        })
+    pub fn get(&self) -> RecordFuture<'_> {
+        record_get(&self.result, self.batch_index)
     }
 
     /// Await the completion of this record's produce request with a timeout.
@@ -179,74 +156,8 @@ impl FutureRecordMetadata {
     /// Returns [`Error::LocalTimeout`] if the timeout elapses before the result is available.
     /// Returns the error from the produce response if the record failed.
     #[doc(alias = "org.apache.kafka.clients.producer.internals.FutureRecordMetadata#get")]
-    pub fn get_with_timeout(
-        &self,
-        timeout: std::time::Duration,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RecordMetadata, Error>> + Send + '_>> {
-        Box::pin(async move {
-            // Handle overflow, as Java does. `TimeUnit.toMillis` saturates at
-            // `Long.MAX_VALUE`, and the deadline saturates there too.
-            let now = self.time.milliseconds();
-            let timeout_millis = timeout.as_millis().min(i64::MAX as u128) as i64;
-            let deadline = if i64::MAX - timeout_millis < now {
-                i64::MAX
-            } else {
-                now + timeout_millis
-            };
-
-            // Step 1: Await THIS node's result with timeout
-            //
-            // Java throws `java.util.concurrent.TimeoutException` here
-            // (`org.apache.kafka.clients.producer.internals.FutureRecordMetadata#get(long,TimeUnit)`),
-            // which is what `Future.get(timeout, unit)` declares — NOT
-            // `org.apache.kafka.common.errors.TimeoutException`. The two share a
-            // simple name but are unrelated: the Kafka one is a
-            // `RetriableException` with wire code 7, so spelling this
-            // `Error::timeout` would make a local await deadline look like a
-            // broker-reported retriable failure.
-            let occurred = self.result.await_timeout(timeout).await;
-            if !occurred {
-                return Err(Error::local_timeout(format!(
-                    "Timeout after waiting for {} ms.",
-                    timeout_millis
-                )));
-            }
-
-            // Step 2: AFTER awaiting, check for chained future (read-after-await)
-            // Clone the Arc out of the lock so we don't hold the MutexGuard across await.
-            let next = {
-                let guard = self.next_record_metadata.lock().unwrap();
-                guard.as_ref().map(Arc::clone)
-            };
-
-            if let Some(chained) = next {
-                // Java passes `deadline - time.milliseconds()` even when it is
-                // negative, and `await` with a non-positive timeout does not wait.
-                // A `Duration` cannot be negative, so the remainder floors at 0.
-                let remaining_ms = deadline - self.time.milliseconds();
-                return chained
-                    .get_with_timeout(Duration::from_millis(remaining_ms.max(0) as u64))
-                    .await;
-            }
-
-            self.value_or_error()
-        })
-    }
-
-    /// Check for errors and return metadata or error.
-    ///
-    /// Returns the typed [`Error`] directly from the produce result, so the
-    /// caller keeps the error code and its `extends` chain (`is_retriable_error`
-    /// and the rest) rather than a stringified copy. This matches Java's
-    /// `valueOrError()`, which wraps the `RuntimeException` in an
-    /// `ExecutionException`.
-    #[doc(alias = "org.apache.kafka.clients.producer.internals.FutureRecordMetadata#valueOrError")]
-    fn value_or_error(&self) -> Result<RecordMetadata, Error> {
-        if let Some(error) = self.result.error(self.batch_index) {
-            Err(error)
-        } else {
-            Ok(self.to_metadata())
-        }
+    pub fn get_with_timeout(&self, timeout: Duration) -> RecordFuture<'_> {
+        record_get_with_timeout(&self.result, self.batch_index, timeout)
     }
 
     /// Construct `RecordMetadata` from this node's data.
@@ -254,27 +165,18 @@ impl FutureRecordMetadata {
     /// This is the synchronous equivalent of Java's `FutureRecordMetadata.value()`.
     /// It returns the metadata based on the current state of the result.
     /// Should only be called after the result has been set (via `set()`).
+    // The batch reads its records' metadata through `value_at`, which needs no
+    // future; kept because it translates a Java method (DoD #2).
+    #[expect(dead_code)]
     #[doc(alias = "org.apache.kafka.clients.producer.internals.FutureRecordMetadata#value")]
     pub fn value(&self) -> RecordMetadata {
-        self.to_metadata()
+        to_metadata(&self.result, self.batch_index)
     }
 
-    /// Construct `RecordMetadata` from this node's data after its result has completed.
-    fn to_metadata(&self) -> RecordMetadata {
-        let timestamp = if self.result.has_log_append_time() {
-            self.result.log_append_time()
-        } else {
-            self.create_timestamp
-        };
-
-        RecordMetadata::new(
-            self.result.topic_partition().clone(),
-            self.result.base_offset().unwrap_or(-1),
-            self.batch_index,
-            timestamp,
-            self.serialized_key_size,
-            self.serialized_value_size,
-        )
+    /// [`value`](Self::value) of the record at `batch_index` of the batch
+    /// whose result is `result`, without cloning the result.
+    pub(crate) fn value_at(result: &ProduceRequestResult, batch_index: i32) -> RecordMetadata {
+        to_metadata(result, batch_index)
     }
 
     /// Chain this future to wait on a different `FutureRecordMetadata`.
@@ -283,23 +185,20 @@ impl FutureRecordMetadata {
     /// A chained metadata will allow the future that has already been returned to the
     /// users to wait on the newly created split batches even after the old big batch
     /// has been deemed as done.
-    // No Rust caller today (outside tests). Kept because it translates a Java
-    // method and DoD #2 requires the translated class to carry all of them; the
-    // `dead_code` lint only became visible once `KafkaProducer::with_options`
-    // stopped leaking this type through a `pub` signature.
-    #[cfg_attr(not(test), expect(dead_code))]
     #[doc(alias = "org.apache.kafka.clients.producer.internals.FutureRecordMetadata#chain")]
     pub fn chain(&self, future_record_metadata: FutureRecordMetadata) {
-        self.chain_arc(Arc::new(future_record_metadata));
-    }
-
-    /// Chain this future to wait on an `Arc<FutureRecordMetadata>`.
-    pub fn chain_arc(&self, future_record_metadata: Arc<FutureRecordMetadata>) {
-        let mut next = self.next_record_metadata.lock().unwrap();
-        if next.is_none() {
-            *next = Some(future_record_metadata);
-        } else {
-            next.as_ref().unwrap().chain_arc(future_record_metadata);
+        let pending = self
+            .result
+            .with_record(self.batch_index, move |slot| match &slot.next_record_metadata {
+                Some(next) => Some((next.clone(), future_record_metadata)),
+                None => {
+                    slot.next_record_metadata = Some(future_record_metadata);
+                    None
+                },
+            });
+        // Delegated outside the lock: the chained future's slot is another batch's.
+        if let Some((next, future_record_metadata)) = pending {
+            next.chain(future_record_metadata);
         }
     }
 
@@ -310,52 +209,161 @@ impl FutureRecordMetadata {
     /// Matches Java's pattern of reading `nextRecordMetadata` and delegating.
     #[doc(alias = "org.apache.kafka.clients.producer.internals.FutureRecordMetadata#isDone")]
     pub fn is_done(&self) -> bool {
-        let guard = self.next_record_metadata.lock().unwrap();
-        if let Some(next) = guard.as_ref() {
-            next.is_done()
-        } else {
-            self.result.completed()
-        }
+        record_is_done(&self.result, self.batch_index)
     }
 }
 
-impl KafkaFutureOps<RecordMetadata> for FutureRecordMetadata {
-    fn get(&self) -> Pin<Box<dyn std::future::Future<Output = Result<RecordMetadata, Error>> + Send + '_>> {
-        FutureRecordMetadata::get(self)
+/// The chained future of the record at `batch_index`, if its batch was split.
+fn next_record_metadata(result: &ProduceRequestResult, batch_index: i32) -> Option<FutureRecordMetadata> {
+    result.with_record(batch_index, |slot| slot.next_record_metadata.clone())
+}
+
+/// [`FutureRecordMetadata::get`] of the record at `batch_index`.
+fn record_get(result: &ProduceRequestResult, batch_index: i32) -> RecordFuture<'_> {
+    Box::pin(async move {
+        // Step 1: Await THIS node's result (no lock held across await)
+        result.await_completion().await;
+
+        // Step 2: AFTER awaiting, check if there's a chained future.
+        // This read-after-await ordering matches Java's volatile read of
+        // `nextRecordMetadata` after `this.result.await()`.
+        if let Some(chained) = next_record_metadata(result, batch_index) {
+            // Delegate to the chained future (recursive, matching Java's pattern)
+            return chained.get().await;
+        }
+
+        value_or_error(result, batch_index)
+    })
+}
+
+/// [`FutureRecordMetadata::get_with_timeout`] of the record at `batch_index`.
+fn record_get_with_timeout(result: &ProduceRequestResult, batch_index: i32, timeout: Duration) -> RecordFuture<'_> {
+    Box::pin(async move {
+        let time = result.with_record(batch_index, |slot| slot.time);
+        // Handle overflow, as Java does. `TimeUnit.toMillis` saturates at
+        // `Long.MAX_VALUE`, and the deadline saturates there too.
+        let now = time.milliseconds();
+        let timeout_millis = timeout.as_millis().min(i64::MAX as u128) as i64;
+        let deadline = if i64::MAX - timeout_millis < now {
+            i64::MAX
+        } else {
+            now + timeout_millis
+        };
+
+        // Step 1: Await THIS node's result with timeout
+        //
+        // Java throws `java.util.concurrent.TimeoutException` here
+        // (`org.apache.kafka.clients.producer.internals.FutureRecordMetadata#get(long,TimeUnit)`),
+        // which is what `Future.get(timeout, unit)` declares — NOT
+        // `org.apache.kafka.common.errors.TimeoutException`. The two share a
+        // simple name but are unrelated: the Kafka one is a
+        // `RetriableException` with wire code 7, so spelling this
+        // `Error::timeout` would make a local await deadline look like a
+        // broker-reported retriable failure.
+        let occurred = result.await_timeout(timeout).await;
+        if !occurred {
+            return Err(Error::local_timeout(format!(
+                "Timeout after waiting for {} ms.",
+                timeout_millis
+            )));
+        }
+
+        // Step 2: AFTER awaiting, check for chained future (read-after-await)
+        if let Some(chained) = next_record_metadata(result, batch_index) {
+            // Java passes `deadline - time.milliseconds()` even when it is
+            // negative, and `await` with a non-positive timeout does not wait.
+            // A `Duration` cannot be negative, so the remainder floors at 0.
+            let remaining_ms = deadline - time.milliseconds();
+            return chained
+                .get_with_timeout(Duration::from_millis(remaining_ms.max(0) as u64))
+                .await;
+        }
+
+        value_or_error(result, batch_index)
+    })
+}
+
+/// [`FutureRecordMetadata::is_done`] of the record at `batch_index`.
+fn record_is_done(result: &ProduceRequestResult, batch_index: i32) -> bool {
+    match next_record_metadata(result, batch_index) {
+        Some(next) => next.is_done(),
+        None => result.completed(),
+    }
+}
+
+/// Check for errors and return metadata or error.
+///
+/// Returns the typed [`Error`] directly from the produce result, so the
+/// caller keeps the error code and its `extends` chain (`is_retriable_error`
+/// and the rest) rather than a stringified copy. This matches Java's
+/// `valueOrError()`, which wraps the `RuntimeException` in an
+/// `ExecutionException`.
+fn value_or_error(result: &ProduceRequestResult, batch_index: i32) -> Result<RecordMetadata, Error> {
+    if let Some(error) = result.error(batch_index) {
+        Err(error)
+    } else {
+        Ok(to_metadata(result, batch_index))
+    }
+}
+
+/// Construct `RecordMetadata` from the record's data after its result has completed.
+fn to_metadata(result: &ProduceRequestResult, batch_index: i32) -> RecordMetadata {
+    let (create_timestamp, serialized_key_size, serialized_value_size) = result.with_record(batch_index, |slot| {
+        (slot.create_timestamp, slot.serialized_key_size, slot.serialized_value_size)
+    });
+    let timestamp = if result.has_log_append_time() {
+        result.log_append_time()
+    } else {
+        create_timestamp
+    };
+
+    RecordMetadata::new(
+        result.topic_partition().clone(),
+        result.base_offset().unwrap_or(-1),
+        batch_index,
+        timestamp,
+        serialized_key_size,
+        serialized_value_size,
+    )
+}
+
+/// The record futures of a batch: the slot is the record's batch index.
+impl KafkaFutureOps<RecordMetadata> for ProduceRequestResult {
+    fn get(&self, slot: u32) -> RecordFuture<'_> {
+        record_get(self, slot as i32)
     }
 
-    fn get_with_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<RecordMetadata, Error>> + Send + '_>> {
-        FutureRecordMetadata::get_with_timeout(self, timeout)
+    fn get_with_timeout(&self, slot: u32, timeout: Duration) -> RecordFuture<'_> {
+        record_get_with_timeout(self, slot as i32, timeout)
     }
 
-    fn is_done(&self) -> bool {
-        FutureRecordMetadata::is_done(self)
+    fn is_done(&self, slot: u32) -> bool {
+        record_is_done(self, slot as i32)
     }
 
     /// Follows [`get`](FutureRecordMetadata::get): once this node's result is
     /// done, the chained future set by a batch split, if any, answers instead.
-    fn on_complete(self: Arc<Self>, callback: CompletionCallback<RecordMetadata>) {
-        let result = Arc::clone(&self.result);
-        result.on_done(Box::new(move || {
-            let next = self.next_record_metadata.lock().unwrap().as_ref().map(Arc::clone);
-            match next {
-                Some(chained) => chained.on_complete(callback),
-                None => callback(&self.value_or_error()),
-            }
+    fn on_complete(self: Arc<Self>, slot: u32, callback: CompletionCallback<RecordMetadata>) {
+        let batch_index = slot as i32;
+        let result = Arc::clone(&self);
+        result.on_done(Box::new(move || match next_record_metadata(&self, batch_index) {
+            Some(chained) => chained.result.on_complete(chained.batch_index as u32, callback),
+            None => callback(&value_or_error(&self, batch_index)),
         }));
     }
 }
 
 impl std::fmt::Debug for FutureRecordMetadata {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (create_timestamp, serialized_key_size, serialized_value_size) =
+            self.result.with_record(self.batch_index, |slot| {
+                (slot.create_timestamp, slot.serialized_key_size, slot.serialized_value_size)
+            });
         f.debug_struct("FutureRecordMetadata")
             .field("batch_index", &self.batch_index)
-            .field("create_timestamp", &self.create_timestamp)
-            .field("serialized_key_size", &self.serialized_key_size)
-            .field("serialized_value_size", &self.serialized_value_size)
+            .field("create_timestamp", &create_timestamp)
+            .field("serialized_key_size", &serialized_key_size)
+            .field("serialized_value_size", &serialized_value_size)
             .field("is_done", &self.is_done())
             .finish()
     }
@@ -418,15 +426,14 @@ mod tests {
         let time = mock_time();
         let tp = TopicPartition::new("test".to_string(), 0);
         let produce_request_result = make_result(tp.clone());
-        let future = Arc::new(future_record_metadata(&produce_request_result, time));
+        let future = future_record_metadata(&produce_request_result, time);
         let chained_produce_request_result = make_result(tp);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
-        let offset = crate::common::KafkaFuture::new(Arc::clone(&future) as Arc<dyn KafkaFutureOps<RecordMetadata>>)
-            .then_apply(move |metadata: RecordMetadata| {
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(metadata.offset())
-            });
+        let offset = future.clone().into_kafka_future().then_apply(move |metadata: RecordMetadata| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(metadata.offset())
+        });
         future.chain(future_record_metadata(&chained_produce_request_result, time));
 
         produce_request_result.set(0, RecordBatch::NO_TIMESTAMP, None);

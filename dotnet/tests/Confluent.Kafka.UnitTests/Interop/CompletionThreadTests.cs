@@ -300,7 +300,7 @@ public sealed class CompletionThreadTests
     }
 
     [Fact]
-    public void ATeardownRequestedFromACallback_EndsTheDrainLoop_WhileEveryDrainCallStillRunsCallbacks()
+    public void ATeardownRequestedFromACallback_DrainsWhatIsLeft_ThenTearsDown()
     {
         var log = new ConcurrentQueue<string>();
         int calls = 0;
@@ -324,8 +324,11 @@ public sealed class CompletionThreadTests
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref drainThread) != null, s_deadline));
             Assert.True(drainThread!.Join(s_deadline));
 
-            Assert.Equal(1, Volatile.Read(ref calls));
-            Assert.Equal(new[] { "drain 1", "teardown" }, log);
+            // The steady loop ends at the request; the final drain then runs until a call runs nothing (the
+            // client's _destroy runs no callback), and the teardown follows.
+            Assert.Equal(SteadyArrivalCalls, Volatile.Read(ref calls));
+            Assert.Equal("teardown", log.Last());
+            Assert.Equal(SteadyArrivalCalls + 1, log.Count);
         }
         finally
         {
@@ -335,7 +338,7 @@ public sealed class CompletionThreadTests
     }
 
     [Fact]
-    public void ADisposeFromACallback_EndsTheDrainLoop_WhileEveryDrainCallStillRunsCallbacks()
+    public void ADisposeFromACallback_DrainsWhatIsLeft_ThenEnds()
     {
         int calls = 0;
         Thread? drainThread = null;
@@ -357,7 +360,8 @@ public sealed class CompletionThreadTests
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref drainThread) != null, s_deadline));
             Assert.True(drainThread!.Join(s_deadline));
 
-            Assert.Equal(1, Volatile.Read(ref calls));
+            // The final drain runs until a call runs nothing: the client's _destroy runs no callback.
+            Assert.Equal(SteadyArrivalCalls, Volatile.Read(ref calls));
         }
         finally
         {
@@ -513,6 +517,41 @@ public sealed class CompletionThreadTests
         {
             thread.ReleaseNotifyOpaque();
         }
+    }
+
+    // The client's _destroy runs no callback, so the last drain before the thread ends runs until the client owes
+    // nothing: a callback queued after a drain that ran nothing (one still on its way from a task) runs too.
+    [Fact]
+    public void TheLastDrain_RunsUntilNothingIsOwed_ACallbackQueuedAfterAnEmptyDrainIncluded()
+    {
+        int queued = 0;
+        int owed = 1;
+        int ran = 0;
+        int emptyDrains = 0;
+        var thread = new CompletionThread(
+            UniqueName(),
+            () =>
+            {
+                if (Interlocked.Exchange(ref queued, 0) == 1)
+                {
+                    Interlocked.Increment(ref ran);
+                    Interlocked.Exchange(ref owed, 0);
+                    return 1;
+                }
+
+                // The callback is queued only after the stop's first drains ran nothing.
+                if (Interlocked.Increment(ref emptyDrains) == 3)
+                {
+                    Interlocked.Exchange(ref queued, 1);
+                }
+
+                return 0;
+            },
+            () => Volatile.Read(ref owed));
+        thread.Dispose();
+        thread.ReleaseNotifyOpaque();
+        Assert.Equal(1, Volatile.Read(ref ran));
+        Assert.Equal(0, Volatile.Read(ref owed));
     }
 
     private static string UniqueName() => "completion-thread-test-" + Guid.NewGuid().ToString("N");

@@ -159,6 +159,10 @@ unsafe fn user_data_of(user_data: kafka_Bytes_t) -> Option<Vec<u8>> {
 ///
 /// - `topics` - The list of topics to subscribe to
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `topics` is `NULL`
@@ -190,6 +194,10 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerPartitionAssignor_Subscription_n
 ///
 /// - `topics` - The list of topics to subscribe to
 /// - `user_data` - Nullable user data to include in the subscription
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -231,6 +239,10 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerPartitionAssignor_Subscription_w
 /// - `topics` - The list of topics to subscribe to
 /// - `user_data` - Nullable user data to include in the subscription
 /// - `owned_partitions` - The partitions currently owned by this consumer
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -274,6 +286,10 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerPartitionAssignor_Subscription_w
 /// # Parameters
 ///
 /// - `options` - the constructor's parameters, which stay the caller's
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -509,6 +525,10 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerPartitionAssignor_Subscription_d
 ///
 /// - `partitions` - The list of partitions assigned to the consumer
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `partitions` is `NULL`
@@ -542,6 +562,10 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerPartitionAssignor_Assignment_new
 ///
 /// - `partitions` - The list of partitions assigned to the consumer
 /// - `user_data` - Nullable user data to include in the assignment
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
