@@ -380,6 +380,35 @@ static bool load_client_config(const char *path, char *error, size_t size) {
 // Backends
 // --------------------------------------------------------------------------
 
+// DO_VERIFY=True (the default, on only for exactly `True`): each polled
+// record's key and value are read, counting the bits set, and its partition
+// is checked not to be negative, as the Rust harness's PolledRecordVerifier
+// does; every polled record is verified, the warmup's included.
+static bool do_verify = true;
+static uint64_t verify_records = 0;
+static uint64_t verify_ones = 0;
+static uint64_t verify_failed = 0;
+
+static uint64_t count_ones(const uint8_t *data, size_t len) {
+    uint64_t ones = 0;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t word;
+        memcpy(&word, data + i, 8);
+        ones += (uint64_t)__builtin_popcountll(word);
+    }
+    for (; i < len; i++) ones += (uint64_t)__builtin_popcount(data[i]);
+    return ones;
+}
+
+static void verify_record(int32_t partition, const uint8_t *key, size_t key_len, const uint8_t *value,
+                          size_t value_len) {
+    verify_records++;
+    if (partition < 0) verify_failed++;
+    if (key != NULL) verify_ones += count_ones(key, key_len);
+    if (value != NULL) verify_ones += count_ones(value, value_len);
+}
+
 // The record timestamps of one poll, reused across polls.
 typedef struct {
     int64_t *timestamps;
@@ -490,7 +519,17 @@ static long v3_poll(uint64_t timeout_ms, batch_t *b, char *error, size_t size) {
             kafka_List_t *partition_records =
                 kafka_consumer_ConsumerRecords_records_with_partition(records, kafka_List_get(partitions, i));
             for (int32_t j = 0; j < kafka_List_size(partition_records) && at < n; j++) {
-                b->timestamps[at++] = kafka_consumer_ConsumerRecord_timestamp(kafka_List_get(partition_records, j));
+                const kafka_consumer_ConsumerRecord_t *record = kafka_List_get(partition_records, j);
+                if (do_verify) {
+                    // A NULL deserializer: the key and value are `kafka_Bytes_t *`
+                    // views of the fetch buffer, never copies.
+                    const kafka_Bytes_t *key = kafka_consumer_ConsumerRecord_key(record);
+                    const kafka_Bytes_t *value = kafka_consumer_ConsumerRecord_value(record);
+                    verify_record(kafka_consumer_ConsumerRecord_partition(record), key ? key->data : NULL,
+                                  key ? (size_t)key->len : 0, value ? value->data : NULL,
+                                  value ? (size_t)value->len : 0);
+                }
+                b->timestamps[at++] = kafka_consumer_ConsumerRecord_timestamp(record);
             }
             kafka_List_destroy(partition_records);
         }
@@ -715,6 +754,7 @@ static long v2_poll(uint64_t timeout_ms, batch_t *b, char *error, size_t size) {
         rd_kafka_message_t *m = v2_messages[i];
         // A partition EOF or another event: not a record.
         if (!m->err) {
+            if (do_verify) verify_record(m->partition, m->key, m->key_len, m->payload, m->len);
             b->timestamps[at++] = rd_kafka_message_timestamp(m, NULL);
         }
         rd_kafka_message_destroy(m);
@@ -1027,6 +1067,11 @@ static bool write_summary(FILE *jsonl, const char *run_dir, const args_t *a, con
            avg, stddev, p50, p90, p95, p99, p999, max);
     printf("CPU (%% one core):  avg=%.1f min=%.1f max=%.1f\n", r->cpu_avg, r->cpu_min, r->cpu_max);
     printf("RSS (MB, current): avg=%.1f min=%.1f max=%.1f\n", r->rss_avg, r->rss_min, r->rss_max);
+    // Every record polled, the warmup's included.
+    if (do_verify) {
+        printf("Verified records:  %" PRIu64 " polled  (bits set: %" PRIu64 ", failed: %" PRIu64 ")\n", verify_records,
+               verify_ones, verify_failed);
+    }
     printf("%s\n", rule);
 
     fprintf(jsonl,
@@ -1187,6 +1232,7 @@ static int run(const args_t *a) {
     }
 
     printf("Offset reset: %s\n", a->offset_reset);
+    printf("Verify:       %s\n", do_verify ? "on (DO_VERIFY=True)" : "off");
     if (a->client_config) {
         printf("Client config: loaded %s (SASL/SSL etc.)\n", a->client_config);
     }
@@ -1435,7 +1481,9 @@ static int run(const args_t *a) {
     }
     printf("\nResults written to: %s\n", run_dir);
 
-    if (overall.count == 0) {
+    if (do_verify && verify_failed > 0) {
+        status = fail("%" PRIu64 " polled records had a negative partition", verify_failed);
+    } else if (overall.count == 0) {
         status = fail("no records measured");
     } else if (a->p99_limit_ms > 0 && (uint64_t)perf_histogram_percentile(&overall, 99.0) > a->p99_limit_ms) {
         status = fail("p99 latency %ld ms exceeds %" PRIu64 " ms budget", perf_histogram_percentile(&overall, 99.0),
@@ -1475,6 +1523,9 @@ int main(int argc, char **argv) {
         return load_only(&args);
     }
     self_path = argv[0];
+
+    const char *verify = perf_env_opt("DO_VERIFY");
+    do_verify = verify == NULL || strcmp(verify, "True") == 0;
 
     const char *client_version = perf_env_opt("CLIENT_VERSION");
     if (client_version != NULL && strcmp(client_version, "2") == 0) {
