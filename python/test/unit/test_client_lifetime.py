@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import sys
 import threading
 import time
 import weakref
@@ -100,7 +101,11 @@ def _wait_for(check: Callable[[], bool]) -> None:
 
 
 def _os_threads() -> int:
-    """The process's threads, the native runtime's included (Linux)."""
+    """The process's threads, the native runtime's included. Counted on Linux
+    only, from ``/proc``: elsewhere 0, so a check that the threads ended
+    passes without looking."""
+    if not sys.platform.startswith("linux"):
+        return 0
     return len(os.listdir("/proc/self/task"))
 
 
