@@ -434,7 +434,9 @@ fn inline_lines(lines: &[String], links: &BTreeMap<String, String>) -> Vec<Strin
 /// a key of `links` as `@ref`, and Doxygen's special characters escaped
 /// outside code spans. Between two quotes of the text, any other code span is
 /// written `<tt>...</tt>`, since Doxygen leaves its backticks literal next to
-/// an escaped quote.
+/// an escaped quote. So is a code span that holds a `'`: Doxygen 1.9 reads a
+/// backtick and a later `'` as a pair of quotes, which ends the span there
+/// and leaves the rest of it, an `<unknown tag>` included, as plain text.
 fn inline(text: &str, links: &BTreeMap<String, String>) -> String {
     let text = reduce_links(text);
     let mut out = String::with_capacity(text.len());
@@ -459,7 +461,7 @@ fn inline(text: &str, links: &BTreeMap<String, String>) -> String {
                     Some(target) => {
                         out.push_str(&format!("@ref {target} \"{name}\""));
                     },
-                    None if quoted => {
+                    None if quoted || content.contains('\'') => {
                         out.push_str("<tt>");
                         out.push_str(&escape(&span[ticks..span.len() - ticks]));
                         out.push_str("</tt>");
@@ -787,6 +789,14 @@ mod tests {
         assert_eq!(
             translate("\"flush in `on<Revoked>`\" and `x`.", &[]),
             r#" @brief \"flush in <tt>on\<Revoked\></tt>\" and `x`."#
+        );
+    }
+
+    #[test]
+    fn test_code_span_holding_a_single_quote_becomes_tt() {
+        assert_eq!(
+            translate("Fails (`Unknown configuration '<key>'`) or `x`.", &[]),
+            r" @brief Fails (<tt>Unknown configuration '\<key\>'</tt>) or `x`."
         );
     }
 

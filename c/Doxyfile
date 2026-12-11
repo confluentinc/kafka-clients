@@ -22,5 +22,8 @@ WARN_NO_PARAMDOC       = YES
 WARN_AS_ERROR          = $(DOXYGEN_WARN_AS_ERROR)
 GENERATE_HTML          = YES
 GENERATE_LATEX         = NO
+# No graphs: some builds of Doxygen (Ubuntu's) default to YES and then need
+# Graphviz's `dot`.
+HAVE_DOT               = NO
 QUIET                  = YES
 FULL_PATH_NAMES        = NO
