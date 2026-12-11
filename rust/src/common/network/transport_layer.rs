@@ -233,8 +233,9 @@ pub trait TransportLayer: Send + Sync {
     /// The default implementation drains via [`try_read`](Self::try_read)
     /// into zero-initialized chunks (bounded re-zeroing), preserving exact
     /// `try_read` semantics for transports without a cheaper override.
-    /// `SslTransportLayer` overrides this to append straight out of the
-    /// rustls plaintext buffer with no zeroing at all.
+    /// `PlaintextTransportLayer` overrides this to read straight into the
+    /// spare capacity, with no zeroing; `SslTransportLayer` overrides it to
+    /// append out of the rustls plaintext buffer.
     fn try_read_append(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
         /// Zero at most this much spare space per inner read — bounds the
         /// re-zeroing a `WouldBlock`-heavy connection pays per call.

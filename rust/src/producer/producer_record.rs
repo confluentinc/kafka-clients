@@ -19,6 +19,8 @@
 use crate::common::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::common::LocalIllegalArgumentError;
 use crate::common::header::RecordHeaders;
@@ -46,7 +48,7 @@ use crate::common::header::RecordHeaders;
 #[derive(Clone, Debug)]
 #[doc(alias = "org.apache.kafka.clients.producer.ProducerRecord")]
 pub struct ProducerRecord<K, V> {
-    topic: String,
+    topic: RecordTopic,
     partition: Option<i32>,
     headers: RecordHeaders,
     key: Option<K>,
@@ -288,7 +290,14 @@ impl<K, V> ProducerRecord<K, V> {
                 "Invalid partition: {p}. Partition number should always be non-negative or null."
             )));
         }
-        Ok(Self { topic, partition, key, value, timestamp, headers: headers.unwrap_or_default() })
+        Ok(Self {
+            topic: RecordTopic::Owned(topic),
+            partition,
+            key,
+            value,
+            timestamp,
+            headers: headers.unwrap_or_default(),
+        })
     }
 
     /// Creates a record with a specified timestamp to be sent to a specified topic and
@@ -479,8 +488,54 @@ impl<K, V> ProducerRecord<K, V> {
     /// Consume this record and return its parts, moving the fields out
     /// without copying them (CLAUDE.md §14). Crate-private: a fixed tuple would
     /// have to change shape whenever Java adds a field to `ProducerRecord`.
-    pub(crate) fn into_parts(self) -> (String, Option<i32>, Option<i64>, RecordHeaders, Option<K>, Option<V>) {
+    pub(crate) fn into_parts(self) -> (RecordTopic, Option<i32>, Option<i64>, RecordHeaders, Option<K>, Option<V>) {
         (self.topic, self.partition, self.timestamp, self.headers, self.key, self.value)
+    }
+
+    /// Replaces the topic with a name shared with other records, so that cloning
+    /// this record copies no string. The C binding builds its records this way,
+    /// since its send clones the record the caller keeps.
+    #[cfg_attr(not(any(feature = "ffi", test)), expect(dead_code))]
+    pub(crate) fn set_shared_topic(&mut self, topic: Arc<str>) {
+        self.topic = RecordTopic::Shared(topic);
+    }
+}
+
+/// The topic of a [`ProducerRecord`]: the `String` the caller gave, or a name
+/// shared with other records through an `Arc<str>` (CLAUDE.md §13), which the C
+/// binding interns so that cloning a record allocates nothing for its topic.
+///
+/// Rust-only, with no Java counterpart: Java shares the `String` object by
+/// reference. Crate-private; the public surface takes `String` and returns `&str`.
+#[derive(Clone)]
+pub(crate) enum RecordTopic {
+    /// The caller's own `String`, moved in by a public constructor.
+    Owned(String),
+    /// A name shared with other records.
+    #[cfg_attr(not(any(feature = "ffi", test)), expect(dead_code))]
+    Shared(Arc<str>),
+}
+
+impl Deref for RecordTopic {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            RecordTopic::Owned(topic) => topic,
+            RecordTopic::Shared(topic) => topic,
+        }
+    }
+}
+
+impl fmt::Debug for RecordTopic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl fmt::Display for RecordTopic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self)
     }
 }
 
@@ -488,7 +543,7 @@ impl<K: PartialEq, V: PartialEq> PartialEq for ProducerRecord<K, V> {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key
             && self.partition == other.partition
-            && self.topic == other.topic
+            && *self.topic == *other.topic
             && self.headers == other.headers
             && self.value == other.value
             && self.timestamp == other.timestamp
@@ -499,7 +554,7 @@ impl<K: Eq, V: Eq> Eq for ProducerRecord<K, V> {}
 
 impl<K: Hash, V: Hash> Hash for ProducerRecord<K, V> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.topic.hash(state);
+        (*self.topic).hash(state);
         self.partition.hash(state);
         self.headers.hash(state);
         self.key.hash(state);
@@ -634,5 +689,23 @@ mod tests {
             error.message(),
             "ProducerRecordOptionsBuilder::build: mandatory parameter `value` was not set"
         );
+    }
+
+    #[test]
+    fn test_shared_topic_is_the_same_record() {
+        let owned = ProducerRecord::with_key("topic".to_string(), Some(1), Some(2));
+        let mut shared = ProducerRecord::with_key(String::new(), Some(1), Some(2));
+        shared.set_shared_topic(Arc::from("topic"));
+        assert_eq!(shared.topic(), "topic");
+        assert_eq!(owned, shared);
+        let hash = |record: &ProducerRecord<i32, i32>| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            record.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&owned), hash(&shared));
+        assert_eq!(owned.to_string(), shared.to_string());
+        assert_eq!(format!("{owned:?}"), format!("{shared:?}"));
+        assert!(format!("{shared:?}").contains("topic: \"topic\""));
     }
 }

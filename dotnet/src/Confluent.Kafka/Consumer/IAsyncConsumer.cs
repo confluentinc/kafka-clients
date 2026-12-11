@@ -57,7 +57,7 @@ namespace Confluent.Kafka.Consumer;
 /// ending cancelled, as Java's mock has delivered it.
 /// </para>
 /// <para>
-/// <see cref="IAsyncDisposable.DisposeAsync"/> closes and then frees the consumer;
+/// <see cref="IAsyncDisposable.DisposeAsync"/> closes the consumer, which the garbage collector then destroys;
 /// <see cref="IDisposable.Dispose"/> is its blocking form, so <c>await using</c> or <c>DisposeAsync</c> is the
 /// form to prefer. Both swallow a close error and are idempotent.
 /// An <see cref="AsyncKafkaConsumer{TKey, TValue}"/> disposes its deserializers, given or built from its
@@ -1237,8 +1237,8 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Closes the consumer (Java <c>close()</c>), then frees it. Unlike
-    /// <see cref="IAsyncDisposable.DisposeAsync"/>, it reports a close failure. A later
+    /// Closes the consumer (Java <c>close()</c>). The native consumer is destroyed when the garbage collector
+    /// collects the consumer. Unlike <see cref="IAsyncDisposable.DisposeAsync"/>, it reports a close failure. A later
     /// <see cref="IDisposable.Dispose"/> or <see cref="IAsyncDisposable.DisposeAsync"/> does nothing.
     /// </summary>
     /// <remarks>
@@ -1260,8 +1260,8 @@ public interface IAsyncConsumer<TKey, TValue> : IConsumerCommon, IAsyncDisposabl
     Task Close(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Closes the consumer as <paramref name="option"/> says (Java <c>close(CloseOptions)</c>), then releases
-    /// native resources.
+    /// Closes the consumer as <paramref name="option"/> says (Java <c>close(CloseOptions)</c>). The native consumer is
+    /// destroyed when the garbage collector collects the consumer.
     /// </summary>
     /// <param name="option">The close timeout and group membership operation.</param>
     /// <param name="cancellationToken">

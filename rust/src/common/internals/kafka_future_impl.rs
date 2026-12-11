@@ -89,7 +89,7 @@ impl<T: Clone + Send + Sync + 'static> Completable<T> {
 }
 
 impl<T: Clone + Send + Sync + 'static> KafkaFutureOps<T> for Completable<T> {
-    fn get(&self) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>> {
+    fn get(&self, _slot: u32) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>> {
         Box::pin(async move {
             loop {
                 // Register interest before checking so a completion racing with
@@ -105,10 +105,11 @@ impl<T: Clone + Send + Sync + 'static> KafkaFutureOps<T> for Completable<T> {
 
     fn get_with_timeout(
         &self,
+        slot: u32,
         timeout: Duration,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>> {
         Box::pin(async move {
-            match tokio::time::timeout(timeout, self.get()).await {
+            match tokio::time::timeout(timeout, self.get(slot)).await {
                 Ok(result) => result,
                 // `java.util.concurrent.TimeoutException`, which is what
                 // `Future.get(timeout, unit)` declares and what
@@ -122,11 +123,15 @@ impl<T: Clone + Send + Sync + 'static> KafkaFutureOps<T> for Completable<T> {
         })
     }
 
-    fn is_done(&self) -> bool {
+    fn is_done(&self, _slot: u32) -> bool {
         self.inner.lock().unwrap().result.is_some()
     }
 
-    fn on_complete(self: Arc<Self>, callback: CompletionCallback<T>) {
+    fn result_if_done(&self, _slot: u32) -> Option<Result<T, Error>> {
+        self.inner.lock().unwrap().result.clone()
+    }
+
+    fn on_complete(self: Arc<Self>, _slot: u32, callback: CompletionCallback<T>) {
         self.register(callback);
     }
 }
@@ -187,7 +192,7 @@ impl<T: Clone + Send + Sync + 'static> KafkaFutureImpl<T> {
     /// Whether this future is complete.
     #[doc(alias = "org.apache.kafka.common.internals.KafkaFutureImpl#isDone")]
     pub(crate) fn is_done(&self) -> bool {
-        self.state.is_done()
+        self.state.is_done(0)
     }
 
     /// Register an action to run when this future completes (with a reference

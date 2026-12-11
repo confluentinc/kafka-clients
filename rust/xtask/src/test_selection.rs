@@ -39,7 +39,10 @@
 //!   workspace package) -> libtest name filters;
 //! - `c.unit`: ctest names, or `<name>:<function>` for one test function of a
 //!   program (`c/tests/test_filter.h`); `c.integration`: filters of the
-//!   `__grpc_c` tests;
+//!   `__grpc_c` tests; `c.examples`: filters of the `admin_examples_test`
+//!   tests, run against the C admin examples; `c.performance`: the C
+//!   performance tests (`producer_perf_test`, `consumer_perf_test`), whose
+//!   smoke runs `make -C c test-performance` runs against a compose broker;
 //! - `python.<suite>`: pytest paths or node ids, relative to `python/`;
 //!   `python.typecheck`: `[]` runs mypy; `python.grpc`: filters of the
 //!   `__grpc_python` tests;
@@ -556,6 +559,9 @@ struct Inventory {
     /// The ctest names of `c/CMakeLists.txt`, each with the test functions its
     /// program passes to `RUN_TEST`.
     ctests: BTreeMap<String, BTreeSet<String>>,
+    /// The C performance tests of `c/CMakeLists.txt`, the `c.performance`
+    /// entries.
+    c_performance: BTreeSet<String>,
     /// The `python/` directory, which pytest entries are relative to.
     python_dir: PathBuf,
 }
@@ -628,17 +634,30 @@ fn inventory() -> anyhow::Result<Inventory> {
     }
 
     let c_dir = Path::new(REPO_ROOT).join("c");
-    let ctests = ctests(&fs::read_to_string(c_dir.join("CMakeLists.txt"))?, |source| {
+    let cmake = fs::read_to_string(c_dir.join("CMakeLists.txt"))?;
+    let ctests = ctests(&cmake, |source| {
         fs::read_to_string(c_dir.join(source)).with_context(|| format!("reading c/{source}"))
     })?;
+    let c_performance = perf_tests(&cmake);
 
     Ok(Inventory {
         packages,
         rust_units,
         doctest_packages,
         ctests,
+        c_performance,
         python_dir: Path::new(REPO_ROOT).join("python"),
     })
+}
+
+/// The performance tests of a `CMakeLists.txt`: the programs its
+/// `foreach(perf_test <name>...)` builds.
+fn perf_tests(cmake: &str) -> BTreeSet<String> {
+    cmake
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("foreach(perf_test")?.split(')').next())
+        .flat_map(|names| names.split_whitespace().map(str::to_string))
+        .collect()
 }
 
 /// The ctests of a `CMakeLists.txt`, each with the functions its program's
@@ -1070,6 +1089,7 @@ fn prompt(base: &str, merge_base: &str, head: &str, changes: &[String], inventor
         })
         .collect();
     let ctest_names = inventory.ctests.keys().cloned().collect::<Vec<_>>().join(", ");
+    let c_performance = inventory.c_performance.iter().cloned().collect::<Vec<_>>().join(", ");
     let dotnet_suites: String = DOTNET_SUITES
         .iter()
         .map(|(name, what, namespaces)| {
@@ -1088,7 +1108,8 @@ Rules:
          P/Invoke declarations of dotnet/src/Confluent.Kafka and the FFI. The gRPC arms (c.integration, python.grpc, \
          dotnet.grpc) run the Rust integration harness (rust/tests/integration) against the C, Python and .NET bindings \
          (the .NET gRPC server is dotnet/grpc-server). dotnet.examples runs the harness's admin examples test against \
-         dotnet/examples/AdminApis, so through the .NET binding and the FFI.
+         dotnet/examples/AdminApis, so through the .NET binding and the FFI, and c.examples against c/examples/admin, \
+         so through the FFI.
 - When in doubt, include the test. A change to build files (Cargo.toml, Cargo.lock, build.rs, Makefiles, CMakeLists.txt, \
          pyproject.toml, setup.py, *.csproj, *.sln, Directory.Build.props), the code generator, shared test support, or anything you cannot trace includes every \
          suite it can reach.
@@ -1109,6 +1130,10 @@ Answer with one JSON object in a ```json block, and nothing after it. Every memb
   - \"unit\": ctest names, among: {ctest_names}; an entry `<name>:<function>` runs only that test function of \
          the program, one passed to `RUN_TEST` in c/tests/test_<name>.c
   - \"integration\": filters of the `__grpc_c` tests of the `integration` unit (names such as `producer::<case>__grpc_c`)
+  - \"examples\": filters of the `admin_examples_test::` tests of the `integration` unit, run against the C admin \
+         examples (c/examples/admin) instead of the Rust ones (rust/examples/admin)
+  - \"performance\": the C performance tests (c/tests/<name>.c, sharing c/tests/perf_common.c), among: \
+         {c_performance}; each runs a short latency smoke run of the Rust client through the C FFI against a broker
 - \"python\": an object with
   - \"typecheck\": `[]` to run mypy --strict over python/confluent_kafka
 {python_suites}  - \"grpc\": filters of the `__grpc_python` tests of the `integration` unit
@@ -1215,7 +1240,13 @@ fn validate(answer: &Value, inventory: &Inventory) -> anyhow::Result<Map<String,
                                 }
                             }
                         },
-                        "integration" => {},
+                        // libtest filters of the `integration` unit.
+                        "integration" | "examples" => {},
+                        "performance" => {
+                            if let Some(name) = entries.iter().find(|e| !inventory.c_performance.contains(*e)) {
+                                bail!("c.performance: unknown performance test {name:?}");
+                            }
+                        },
                         other => bail!("c: unknown suite {other:?}"),
                     }
                 }
@@ -2319,6 +2350,25 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
     }
 
     #[test]
+    fn test_perf_tests() {
+        assert_eq!(
+            perf_tests(
+                "x\n  foreach(perf_test a_perf_test b_perf_test)\n    add_executable(${perf_test})\nendforeach()"
+            ),
+            ["a_perf_test".to_string(), "b_perf_test".to_string()].into()
+        );
+        assert!(perf_tests("add_executable(x x.c)").is_empty());
+        // The repository's, which c/Makefile's test-performance runs.
+        let c_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../c");
+        assert_eq!(
+            perf_tests(&fs::read_to_string(c_dir.join("CMakeLists.txt")).unwrap()),
+            ["consumer_perf_test".to_string(), "producer_perf_test".to_string()].into()
+        );
+        let makefile = fs::read_to_string(c_dir.join("Makefile")).unwrap();
+        assert!(makefile.contains("--section c.performance --default producer_perf_test --default consumer_perf_test"));
+    }
+
+    #[test]
     fn test_dotnet_filter() {
         assert!(dotnet_filter("", None).is_empty());
         assert!(dotnet_filter("  ", None).is_empty());
@@ -2346,6 +2396,7 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
                 .collect(),
             doctest_packages: BTreeSet::new(),
             ctests: [("mock_producer".to_string(), ["test_a".to_string()].into())].into(),
+            c_performance: ["producer_perf_test".to_string(), "consumer_perf_test".to_string()].into(),
             python_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python"),
         }
     }
@@ -2355,7 +2406,12 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
         let inventory = inventory_fixture();
         let answer = json!({
             "rust": {"lib": ["producer::"], "admin": []},
-            "c": {"unit": ["mock_producer", "mock_producer:test_a"], "integration": []},
+            "c": {
+                "unit": ["mock_producer", "mock_producer:test_a"],
+                "integration": [],
+                "examples": ["admin_examples_test::"],
+                "performance": ["consumer_perf_test"],
+            },
             "python": {"typecheck": [], "unit": ["test/unit"], "grpc": ["producer::"]},
             "dotnet": {
                 "solution": ["Confluent.Kafka.UnitTests.ProducerRecordTests", "Confluent.Kafka.IntegrationTests"],
@@ -2382,6 +2438,11 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
             error(json!({"c": {"unit": ["mock_producer:test_b"]}})),
             "c.unit: ctest \"mock_producer\" has no test \"test_b\""
         );
+        assert_eq!(
+            error(json!({"c": {"performance": ["producer_perf_test", "mock_producer"]}})),
+            "c.performance: unknown performance test \"mock_producer\""
+        );
+        assert!(validate(&json!({"c": {"performance": []}}), &inventory).is_ok());
         let from_root =
             json!({"python": {"unit": ["python/test/unit", "test/unit/conftest.py"], "grpc": ["python/x"]}});
         assert_eq!(

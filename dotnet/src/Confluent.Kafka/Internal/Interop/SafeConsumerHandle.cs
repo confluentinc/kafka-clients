@@ -17,31 +17,12 @@ using System;
 namespace Confluent.Kafka.Internal.Interop;
 
 /// <summary>
-/// A consumer's owned handle over its <c>kafka_consumer_Consumer_t</c> view, which every consumer operation takes;
-/// the action given to <see cref="ReleaseAfterDestroy"/> runs only once the class's destroy has returned.
+/// A consumer's owned handle over its <c>kafka_consumer_Consumer_t</c> view, which every consumer operation takes.
 /// </summary>
 internal abstract class SafeConsumerHandle : SafeClientHandle
 {
-    private Action? _afterDestroy;
-
     private protected SafeConsumerHandle(IntPtr view, IntPtr classPointer)
         : base(view, classPointer)
     {
     }
-
-    internal void ReleaseAfterDestroy(Action release) => _afterDestroy = release;
-
-    protected sealed override void Destroy(IntPtr classPointer)
-    {
-        try
-        {
-            DestroyClass(classPointer);
-        }
-        finally
-        {
-            _afterDestroy?.Invoke();
-        }
-    }
-
-    private protected abstract void DestroyClass(IntPtr classPointer);
 }

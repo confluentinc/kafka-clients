@@ -48,9 +48,9 @@ pub struct kafka_admin_UserScramCredentialAlteration_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_UserScramCredentialAlteration_e {
     /// A `UserScramCredentialUpsertion`.
-    kafka_admin_UserScramCredentialAlteration_UPSERTION,
+    kafka_admin_UserScramCredentialAlteration_UPSERTION = 0,
     /// A `UserScramCredentialDeletion`.
-    kafka_admin_UserScramCredentialAlteration_DELETION,
+    kafka_admin_UserScramCredentialAlteration_DELETION = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_UserScramCredentialAlteration_e`] returns beside the error it
@@ -117,6 +117,10 @@ pub(crate) unsafe fn user_scram_credential_alteration_ref<'a>(
 
 /// Returns which subclass the alteration is, for a `switch`.
 ///
+/// # Returns
+///
+/// Which subclass the alteration is, for a `switch`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid alteration handle.
@@ -144,6 +148,11 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialAlteration__enum(
 ///
 /// - `value` - the upsertion; copied, the caller keeps its handle.
 ///
+/// # Returns
+///
+/// The alteration standing for a `UserScramCredentialUpsertion`, the subclass viewed as
+/// its `UserScramCredentialAlteration` base.
+///
 /// # Safety
 ///
 /// `value` must be a valid upsertion handle. The returned handle is owned, freed with
@@ -168,6 +177,11 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialAlteration_upsertion(
 ///
 /// - `value` - the deletion; copied, the caller keeps its handle.
 ///
+/// # Returns
+///
+/// The alteration standing for a `UserScramCredentialDeletion`, the subclass viewed as
+/// its `UserScramCredentialAlteration` base.
+///
 /// # Safety
 ///
 /// `value` must be a valid deletion handle. The returned handle is owned, freed with
@@ -185,9 +199,11 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialAlteration_deletion(
     ))
 }
 
+/// Returns the user.
+///
 /// # Returns
 ///
-/// the always non-`NULL` user
+/// The user, never `NULL`.
 ///
 /// # Safety
 ///

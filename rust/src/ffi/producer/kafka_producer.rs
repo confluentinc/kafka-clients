@@ -31,7 +31,7 @@
 
 #![expect(non_camel_case_types)]
 
-use crate::ffi::precondition::require_ref;
+use crate::ffi::precondition::{self, require_ref};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -40,9 +40,11 @@ use std::sync::Arc;
 use crate::common::Error;
 use crate::common::header::RecordHeaders;
 use crate::common::serialization::{DynSerializer, Serializer};
+use crate::ffi::cancellation_token::kafka_CancellationToken_t;
+use crate::ffi::client_gate::{CFunction, CallInside, ClientGate};
 use crate::ffi::common::fail_with;
 use crate::ffi::common::serialization::serializer::{
-    SerializerInner, kafka_common_serialization_Serializer_t, take_serializer,
+    FfiSerializer, SerializerInner, kafka_common_serialization_Serializer_t, take_serializer,
 };
 use crate::ffi::common::{deliver_panic, deliver_panic_value, kafka_common_Error_t};
 use crate::ffi::consumer::kafka_consumer_ConsumerGroupMetadata_t;
@@ -108,32 +110,70 @@ impl Serializer<GenericValue> for BytesPassthrough {
         _topic: &'a str,
         data: Option<&'a GenericValue>,
     ) -> Result<Option<Cow<'a, [u8]>>, Error> {
-        Ok(data.and_then(|v| {
-            let bytes = v.as_ptr() as *const kafka_Bytes_t;
-            if bytes.is_null() {
-                return None;
-            }
-            // SAFETY: by contract a `void *` key or value of a producer built without a serializer
-            // points at a live `kafka_Bytes_t` whose bytes stay unchanged while the record is
-            // borrowed (`kafka_producer_Producer_send_cb`: during the call, or until `cb` fires),
-            // which covers `'a`, the borrow of the value itself.
-            unsafe { (*bytes).as_slice() }.map(Cow::Borrowed)
-        }))
+        Ok(data.and_then(passthrough_bytes).map(Cow::Borrowed))
     }
+}
+
+/// The bytes of a key or value of a producer built without a serializer: its
+/// `void *` is a `kafka_Bytes_t *` (`data == NULL` and a `NULL` pointer are
+/// Java's `null`).
+pub(crate) fn passthrough_bytes(value: &GenericValue) -> Option<&[u8]> {
+    let bytes = value.as_ptr() as *const kafka_Bytes_t;
+    if bytes.is_null() {
+        return None;
+    }
+    // SAFETY: by contract a `void *` key or value of a producer built without a serializer points
+    // at a live `kafka_Bytes_t` whose bytes stay unchanged while the record is borrowed
+    // (`kafka_producer_Producer_send_cb`: during the call, or until `cb` fires), which covers the
+    // borrow of the value itself.
+    unsafe { (*bytes).as_slice() }
 }
 
 /// A C serializer shared with its registration: the producer's
 /// `Box<dyn DynSerializer>` forwarding to the `Arc` the handle hands out,
 /// which also keeps the handle pointer valid for an asynchronous
 /// implementation's reports.
-pub(crate) struct ArcSerializer(pub(crate) Arc<SerializerInner>);
+///
+/// The second field is the producer's gate ([`ClientGate`]), for a C
+/// implementation only: the poll of a call that calls the C function enters
+/// it, so the producer's `_destroy` fails while one runs on another thread;
+/// once the producer's handle is destroyed, the C implementation is no longer
+/// called (its caller may free it once no call is pending), so a record still
+/// to be serialized fails and `close` does nothing.
+pub(crate) struct ArcSerializer(pub(crate) Arc<SerializerInner>, pub(crate) Option<Arc<ClientGate>>);
+
+impl ArcSerializer {
+    /// The adapter a producer whose gate is `gate` holds: the gate is kept
+    /// for a C implementation only.
+    pub(crate) fn for_producer(serializer: &Arc<SerializerInner>, gate: &Arc<ClientGate>) -> Self {
+        Self(Arc::clone(serializer), serializer.is_c().then(|| Arc::clone(gate)))
+    }
+}
+
+/// The error of a C interface method that is not called because its client
+/// was destroyed.
+pub(crate) fn destroyed_error() -> Error {
+    Error::local_illegal_state("Cannot perform operation after producer has been destroyed")
+}
 
 impl Serializer<GenericValue> for ArcSerializer {
+    // A C implementation is called inside the producer's gate (see the
+    // type's docs), directly rather than through `FfiSerializer`, so the
+    // future stays within `InlineFuture`'s buffer.
     async fn serialize<'a>(
         &'a self,
         topic: &'a str,
         data: Option<&'a GenericValue>,
     ) -> Result<Option<Cow<'a, [u8]>>, Error> {
+        if let (Some(gate), FfiSerializer::C(c)) = (&self.1, self.0.get()) {
+            return CallInside::new(
+                Some(gate),
+                CFunction::Serializer,
+                move || Serializer::serialize(&**c, topic, data),
+                || Err(destroyed_error()),
+            )
+            .await;
+        }
         Serializer::serialize(self.0.get(), topic, data).await
     }
 
@@ -146,6 +186,14 @@ impl Serializer<GenericValue> for ArcSerializer {
     where
         'a: 'h,
     {
+        if let (Some(gate), FfiSerializer::C(c)) = (&self.1, self.0.get()) {
+            let call = move || {
+                // Moved in, so the closure is `FnOnce` and the future keeps the borrow.
+                let headers = headers;
+                Serializer::serialize_with_headers(&**c, topic, headers, data)
+            };
+            return CallInside::new(Some(gate), CFunction::Serializer, call, || Err(destroyed_error())).await;
+        }
         Serializer::serialize_with_headers(self.0.get(), topic, headers, data).await
     }
 
@@ -156,13 +204,20 @@ impl Serializer<GenericValue> for ArcSerializer {
     }
 
     async fn close(&self) -> Result<(), Error> {
-        Serializer::close(self.0.get()).await
+        CallInside::new(
+            self.1.as_deref(),
+            CFunction::Serializer,
+            || Serializer::close(self.0.get()),
+            || Ok(()),
+        )
+        .await
     }
 }
 
 /// The Rust serializer a `*mut kafka_common_serialization_Serializer_t`
 /// parameter stands for (see the module docs), and whether it is a C
-/// implementation ([`SerializerInner::is_c`]).
+/// implementation ([`SerializerInner::is_c`]); `released` is the producer's
+/// gate (see [`ArcSerializer`]).
 ///
 /// # Safety
 ///
@@ -170,6 +225,7 @@ impl Serializer<GenericValue> for ArcSerializer {
 /// again by the caller.
 pub(crate) unsafe fn serializer_from(
     serializer: *mut kafka_common_serialization_Serializer_t,
+    gate: &Arc<ClientGate>,
 ) -> (Box<dyn DynSerializer<GenericValue>>, bool) {
     if serializer.is_null() {
         (Box::new(BytesPassthrough), false)
@@ -179,7 +235,7 @@ pub(crate) unsafe fn serializer_from(
         // the `# Safety` states.
         let serializer = unsafe { take_serializer(serializer, "serializer") };
         let is_c = serializer.is_c();
-        (Box::new(ArcSerializer(serializer)), is_c)
+        (Box::new(ArcSerializer::for_producer(&serializer, gate)), is_c)
     }
 }
 
@@ -237,6 +293,10 @@ unsafe fn producer_view(self_: *const kafka_producer_KafkaProducer_t) -> *const 
 /// - `value_serializer` - The serializer for value that implements `Serializer`. The configure()
 ///   method won't be called in the producer when the serializer is passed in directly.
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_kafka_error` if the producer cannot be constructed; the cause is its
@@ -265,19 +325,23 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_new(
     value_serializer: *mut kafka_common_serialization_Serializer_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_producer_KafkaProducer_t {
+    // The producer's gate: its C interfaces enter it, and are not called once the handle is
+    // destroyed.
+    let gate = Arc::new(ClientGate::new());
+    let sends_serialized = key_serializer.is_null() && value_serializer.is_null();
     // The serializers are taken first, so that a configuration error below
     // drops (and so frees) the owned ones the caller handed over.
     // SAFETY: Per this function's `# Safety`, `key_serializer` is null or a live handle, not used
     // again by the caller when owned, as `serializer_from` requires.
-    let (key_serializer, key_is_c) = unsafe { serializer_from(key_serializer) };
+    let (key_serializer, key_is_c) = unsafe { serializer_from(key_serializer, &gate) };
     // SAFETY: Per this function's `# Safety`, `value_serializer` is null or a live handle, not used
     // again by the caller when owned, as `serializer_from` requires.
-    let (value_serializer, value_is_c) = unsafe { serializer_from(value_serializer) };
+    let (value_serializer, value_is_c) = unsafe { serializer_from(value_serializer, &gate) };
     // SAFETY: Per this function's `# Safety`, `config` is a live handle; no
     // `kafka_producer_ProducerConfig_set_partitioner` call can run on it meanwhile, since that
     // function's `# Safety` excludes any other call using the handle at the same time, so
     // `producer_config_ref`'s requirement holds for this statement, the only use of the reference.
-    let config = match unsafe { producer_config_ref(config, "config") }.build() {
+    let config = match unsafe { producer_config_ref(config, "config") }.build(&gate) {
         Ok(config) => config,
         // SAFETY: Per this function's `# Safety`, `out_err` is as `fail_with` requires.
         Err(error) => return unsafe { fail_with(out_err, error) },
@@ -289,6 +353,8 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_new(
         || KafkaProducer::with_boxed_serializers(config, key_serializer, value_serializer),
         true,
         tries_send_inline,
+        sends_serialized,
+        gate,
     ) {
         Ok(handle) => Box::into_raw(handle) as *mut kafka_producer_KafkaProducer_t,
         // SAFETY: Per this function's `# Safety`, `out_err` is as `fail_with` requires.
@@ -334,6 +400,9 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer__as_Producer(
 ///   surpassed `max.block.ms`.
 /// - `kafka_common_Error_is_interrupt_error` if the thread is interrupted while blocked
 ///
+/// No callback runs on the calling thread during the call, so none destroys the producer
+/// meanwhile.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle. `out_err` must be a valid slot pointing at
@@ -342,12 +411,13 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer__as_Producer(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_init_transactions(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, and `out_err` as it requires, which is what
     // `kafka_producer_Producer_init_transactions`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_init_transactions(producer(self_), out_err) }
+    unsafe { kafka_producer_Producer_init_transactions(producer(self_), cancellation_token, out_err) }
 }
 
 /// `KafkaProducer.initTransactions()`, completion queued.
@@ -387,13 +457,14 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_init_transactions(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_init_transactions_cb(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_KafkaProducer_init_transactions_cb_t,
     opaque: *mut c_void,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, and `out_err` as it requires, which is what
     // `kafka_producer_Producer_init_transactions_cb`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_init_transactions_cb(producer(self_), cb, opaque) }
+    unsafe { kafka_producer_Producer_init_transactions_cb(producer(self_), cancellation_token, cb, opaque) }
 }
 
 /// `KafkaProducer.beginTransaction()`: see
@@ -414,6 +485,9 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_init_transactions_cb(
 /// - `kafka_common_Error_is_kafka_error` if the producer has encountered a previous fatal error or
 ///   for any other unexpected error
 ///
+/// No callback runs on the calling thread during the call, so none destroys the producer
+/// meanwhile.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle. `out_err` must be a valid slot pointing at
@@ -422,12 +496,13 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_init_transactions_cb(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_begin_transaction(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, which is what
     // `kafka_producer_Producer_begin_transaction`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_begin_transaction(producer(self_), out_err) }
+    unsafe { kafka_producer_Producer_begin_transaction(producer(self_), cancellation_token, out_err) }
 }
 
 /// `KafkaProducer.beginTransaction()`, completion queued.
@@ -468,13 +543,14 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_begin_transaction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_begin_transaction_cb(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_KafkaProducer_begin_transaction_cb_t,
     opaque: *mut c_void,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, which is what
     // `kafka_producer_Producer_begin_transaction_cb`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_begin_transaction_cb(producer(self_), cb, opaque) }
+    unsafe { kafka_producer_Producer_begin_transaction_cb(producer(self_), cancellation_token, cb, opaque) }
 }
 
 /// `KafkaProducer.sendOffsetsToTransaction(...)`: see
@@ -516,6 +592,9 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_begin_transaction_cb(
 /// - `kafka_common_Error_is_bootstrap_resolution_error` if DNS resolution of the bootstrap servers
 ///   fails within `bootstrap.resolve.timeout.ms`
 ///
+/// No callback runs on the calling thread during the call, so none destroys the producer
+/// meanwhile.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle, `offsets` a live map of
@@ -528,6 +607,7 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_offsets_to_transactio
     self_: *const kafka_producer_KafkaProducer_t,
     offsets: *const kafka_Map_t,
     group_metadata: *const kafka_consumer_ConsumerGroupMetadata_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
@@ -535,7 +615,15 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_offsets_to_transactio
     // to offset-and-metadata handles that no other call mutates meanwhile and `group_metadata` a
     // live handle, which is what
     // `kafka_producer_Producer_send_offsets_to_transaction`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_send_offsets_to_transaction(producer(self_), offsets, group_metadata, out_err) }
+    unsafe {
+        kafka_producer_Producer_send_offsets_to_transaction(
+            producer(self_),
+            offsets,
+            group_metadata,
+            cancellation_token,
+            out_err,
+        )
+    }
 }
 
 /// `KafkaProducer.sendOffsetsToTransaction(...)`, completion queued.
@@ -599,6 +687,7 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_offsets_to_transactio
     self_: *const kafka_producer_KafkaProducer_t,
     offsets: *const kafka_Map_t,
     group_metadata: *const kafka_consumer_ConsumerGroupMetadata_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_KafkaProducer_send_offsets_to_transaction_cb_t,
     opaque: *mut c_void,
 ) {
@@ -608,7 +697,14 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_offsets_to_transactio
     // live handle, which is what
     // `kafka_producer_Producer_send_offsets_to_transaction_cb`'s `# Safety` asks for.
     unsafe {
-        kafka_producer_Producer_send_offsets_to_transaction_cb(producer(self_), offsets, group_metadata, cb, opaque)
+        kafka_producer_Producer_send_offsets_to_transaction_cb(
+            producer(self_),
+            offsets,
+            group_metadata,
+            cancellation_token,
+            cb,
+            opaque,
+        )
     }
 }
 
@@ -633,6 +729,9 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_offsets_to_transactio
 ///   surpassed `max.block.ms`.
 /// - `kafka_common_Error_is_interrupt_error` if the thread is interrupted while blocked
 ///
+/// A delivery callback the call runs on the calling thread may destroy the producer: the call
+/// still returns the transaction's outcome, known before those callbacks run.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle. `out_err` must be a valid slot pointing at
@@ -641,12 +740,13 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_offsets_to_transactio
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_commit_transaction(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, which is what
     // `kafka_producer_Producer_commit_transaction`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_commit_transaction(producer(self_), out_err) }
+    unsafe { kafka_producer_Producer_commit_transaction(producer(self_), cancellation_token, out_err) }
 }
 
 /// `KafkaProducer.commitTransaction()`, completion queued.
@@ -690,13 +790,14 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_commit_transaction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_commit_transaction_cb(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_KafkaProducer_commit_transaction_cb_t,
     opaque: *mut c_void,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, which is what
     // `kafka_producer_Producer_commit_transaction_cb`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_commit_transaction_cb(producer(self_), cb, opaque) }
+    unsafe { kafka_producer_Producer_commit_transaction_cb(producer(self_), cancellation_token, cb, opaque) }
 }
 
 /// `KafkaProducer.abortTransaction()`: see
@@ -720,6 +821,9 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_commit_transaction_cb(
 ///   surpassed `max.block.ms`.
 /// - `kafka_common_Error_is_interrupt_error` if the thread is interrupted while blocked
 ///
+/// A delivery callback the call runs on the calling thread may destroy the producer: the call
+/// still returns the transaction's outcome, known before those callbacks run.
+///
 /// # Safety
 ///
 /// `self_` must be a live handle. `out_err` must be a valid slot pointing at
@@ -728,12 +832,13 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_commit_transaction_cb(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_abort_transaction(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, which is what
     // `kafka_producer_Producer_abort_transaction`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_abort_transaction(producer(self_), out_err) }
+    unsafe { kafka_producer_Producer_abort_transaction(producer(self_), cancellation_token, out_err) }
 }
 
 /// `KafkaProducer.abortTransaction()`, completion queued.
@@ -777,13 +882,14 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_abort_transaction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_abort_transaction_cb(
     self_: *const kafka_producer_KafkaProducer_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_KafkaProducer_abort_transaction_cb_t,
     opaque: *mut c_void,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, which is what
     // `kafka_producer_Producer_abort_transaction_cb`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_abort_transaction_cb(producer(self_), cb, opaque) }
+    unsafe { kafka_producer_Producer_abort_transaction_cb(producer(self_), cancellation_token, cb, opaque) }
 }
 
 /// `KafkaProducer.send(ProducerRecord, Callback)`: see
@@ -814,8 +920,11 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_abort_transaction_cb(
 ///
 /// # Safety
 ///
-/// `self_` and `record` must be live handles, `callback` null or a live handle
-/// (consumed), `out_err` a valid slot pointing at null.
+/// `self_` and `record` must be live handles, `callback` null or a live
+/// handle, `out_err` a valid slot pointing at null. A `callback` from
+/// `kafka_producer_Callback_new` stays the caller's, reusable and freed with
+/// `kafka_producer_Callback_destroy`; an asynchronous one, which only the
+/// bindings header declares, is consumed by the call.
 ///
 /// The returned future is owned by the caller, freed with `kafka_common_KafkaFuture_destroy`; the
 /// `kafka_producer_RecordMetadata_t *` it resolves to is borrowed from the future, valid until the
@@ -826,13 +935,16 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send(
     self_: *const kafka_producer_KafkaProducer_t,
     record: *const kafka_producer_ProducerRecord_t,
     callback: *mut kafka_producer_Callback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) -> *mut kafka_common_KafkaFuture_t {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `producer` requires, so
     // `producer(self_)` is its live `__as_Producer` view, `record` a live handle, `callback` null
     // or a live handle and `out_err` a valid slot, which is what
     // `kafka_producer_Producer_send_with_callback`'s `# Safety` asks for.
-    unsafe { kafka_producer_Producer_send_with_callback(producer(self_), record, callback, out_err) }
+    unsafe {
+        kafka_producer_Producer_send_with_callback(producer(self_), record, callback, cancellation_token, out_err)
+    }
 }
 
 /// `KafkaProducer.send(ProducerRecord, Callback)`, completed through `cb`:
@@ -862,10 +974,31 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send(
 /// - `kafka_common_Error_is_kafka_error` If a Kafka related error occurs that does not belong to
 ///   the public API errors.
 ///
+/// # Translation notes
+///
+/// WARNING: a queued record runs its C serializers, its C partitioner and,
+/// when it fails inside its send, a synchronous `callback` on a task of the
+/// producer's, where Java's `send` runs them on the caller's thread. When
+/// that is the submission task, a blocking transaction call made from them,
+/// or a blocking `flush` made from the serializers or the partitioner, fails
+/// with a `kafka_common_Error_is_local_illegal_state_error` error, and a
+/// blocking `close` closes without the records queued behind it; Java's
+/// calls complete, its `close` after the earlier sends. The `_cb` forms work
+/// there.
+///
+/// WARNING: that synchronous `callback` counts as one called on the I/O
+/// thread: both forms of `flush` fail there with
+/// `kafka_common_Error_is_kafka_error`, a `close` closes with a zero timeout,
+/// aborting the records still buffered, and a blocking commit or abort returns
+/// without waiting for the transaction's asynchronous callbacks; Java
+/// flushes, keeps the timeout and returns after the callbacks.
+///
 /// # Safety
 ///
 /// `self_` and `record` must be live handles, `callback` null or a live
-/// handle (consumed).
+/// handle. A `callback` from `kafka_producer_Callback_new` stays the caller's,
+/// reusable and freed with `kafka_producer_Callback_destroy`; one from
+/// `kafka_producer_Callback_new_async` is consumed by the call.
 #[ffi_guard(on_panic = |err| {
     // SAFETY: `self_` is a live handle per this function's `# Safety`, or NULL, which the body
     // reports by panicking (C header boundary rule), so `producer_view(self_)` is NULL or its live
@@ -881,6 +1014,7 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_cb(
     self_: *const kafka_producer_KafkaProducer_t,
     record: *const kafka_producer_ProducerRecord_t,
     callback: *mut kafka_producer_Callback_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_producer_KafkaProducer_send_cb_t,
     opaque: *mut c_void,
 ) {
@@ -888,39 +1022,52 @@ pub unsafe extern "C" fn kafka_producer_KafkaProducer_send_cb(
     // `producer(self_)` is its live `__as_Producer` view, `record` a live handle and `callback`
     // null or a live handle, which is what `kafka_producer_Producer_send_with_callback_cb`'s
     // `# Safety` asks for.
-    unsafe { kafka_producer_Producer_send_with_callback_cb(producer(self_), record, callback, cb, opaque) }
+    unsafe {
+        kafka_producer_Producer_send_with_callback_cb(producer(self_), record, callback, cancellation_token, cb, opaque)
+    }
 }
 
 /// Frees the handle; `NULL` is a no-op. Every `__as_Producer` view of it is
 /// invalid afterwards.
 ///
-/// It waits for the tasks spawned by `_cb` calls, then stops the submission
-/// task and waits for it and for the records it left waiting on tasks of their
-/// own, runs the still-pending callbacks so each fires exactly once, and drops
-/// the producer; the `kafka_common_KafkaFuture_get_cb` calls still waiting on
-/// its futures fire last, once each. The delivery callbacks it runs may report
-/// inline; once it ran them it completes the ones still unreported as if each
-/// had reported success, so nothing waits forever, and
-/// `kafka_producer_Producer__set_callback_result` must not be called for it
-/// from elsewhere once this call began. It does not close the producer: one
-/// destroyed without `close` is force-closed with a warning, so a caller that
-/// wants a graceful shutdown calls `close` first. Called inside a tokio
-/// runtime, where it cannot wait, it returns at once and does all of this on a
-/// new thread, the pending callbacks included.
+/// It never blocks and never runs a callback: a delivery callback the
+/// producer has not called yet never fires (the header preamble, on
+/// `_destroy`), so a caller that wants them calls `close` first. Nothing may
+/// be called on the handle afterwards. The producer's
+/// event loop then finishes by itself: a producer not closed yet is closed as
+/// `kafka_producer_Producer_close` closes it, so the records it holds are sent,
+/// each within `delivery.timeout.ms`, and an open transaction is aborted; its
+/// C serializers and partitioner are not called any more. The futures
+/// handed out stay valid (see the module docs, "Destroy").
 ///
-/// A producer not closed yet is closed first, as
-/// [`kafka_producer_Producer_close`](crate::ffi::producer::kafka_producer_Producer_close)
-/// closes it: the records it holds are
-/// sent, and their delivery callbacks fire with the outcome before this
-/// returns. With no broker reachable that waits up to `delivery.timeout.ms`.
+/// # Panics
+///
+/// - `LocalIllegalStateError` if the calling thread is inside a call on the same producer: a
+///   callback or another function of the caller that the producer runs on that thread (a C
+///   serializer or partitioner), or any other function called on its handle; or if one of the
+///   caller's functions (a delivery callback, a C serializer or partitioner) runs on one of
+///   the producer's threads. `_destroy` does not wait, and the handle stays valid, to be destroyed
+///   once that call or function returned. Once `_destroy` returned, none of the caller's functions
+///   runs on a producer thread and none starts.
 ///
 /// # Safety
 ///
-/// `self_` must be null or a handle not yet destroyed.
+/// `self_` must be null or a handle not yet destroyed, which no call on another
+/// thread uses at the same time (one on the calling thread makes the destroy
+/// fail, see `# Panics`).
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_producer_KafkaProducer_destroy(self_: *mut kafka_producer_KafkaProducer_t) {
     if !self_.is_null() {
+        // SAFETY: Per this function's `# Safety`, `self_` (non-null, checked above) is a handle not
+        // yet destroyed, alive for this statement, as `handle` requires.
+        if let Err(error) = unsafe { handle(self_, "self_") }.release("kafka_producer_KafkaProducer_destroy") {
+            // The calling thread is inside a call, callback or C function of the
+            // client, or a C function of the caller's runs on one of the client's
+            // threads: a type precondition, reported without waiting; the handle
+            // stays valid.
+            precondition::fail(error);
+        }
         // SAFETY: `self_` is non-null (checked above) and, per this function's `# Safety`, a handle
         // not yet destroyed, i.e. the `Box::into_raw` of `kafka_producer_KafkaProducer_new`, so
         // `Box::from_raw` reclaims it exactly once; its `__as_Producer` views, addresses inside it,
@@ -947,16 +1094,27 @@ mod tests {
         let void_cbs: [unsafe fn(*mut c_void); 5] = [
             // SAFETY: Test code: a NULL handle, the recorder and a live `Delivered`.
             |o| unsafe {
-                kafka_producer_KafkaProducer_init_transactions_cb(std::ptr::null(), Some(record_delivery), o)
+                kafka_producer_KafkaProducer_init_transactions_cb(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(record_delivery),
+                    o,
+                )
             },
             // SAFETY: as above.
             |o| unsafe {
-                kafka_producer_KafkaProducer_begin_transaction_cb(std::ptr::null(), Some(record_delivery), o)
+                kafka_producer_KafkaProducer_begin_transaction_cb(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(record_delivery),
+                    o,
+                )
             },
             |o| {
                 // SAFETY: as above; the NULL handle is checked first.
                 unsafe {
                     kafka_producer_KafkaProducer_send_offsets_to_transaction_cb(
+                        std::ptr::null(),
                         std::ptr::null(),
                         std::ptr::null(),
                         std::ptr::null(),
@@ -967,11 +1125,21 @@ mod tests {
             },
             // SAFETY: as above.
             |o| unsafe {
-                kafka_producer_KafkaProducer_commit_transaction_cb(std::ptr::null(), Some(record_delivery), o)
+                kafka_producer_KafkaProducer_commit_transaction_cb(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(record_delivery),
+                    o,
+                )
             },
             // SAFETY: as above.
             |o| unsafe {
-                kafka_producer_KafkaProducer_abort_transaction_cb(std::ptr::null(), Some(record_delivery), o)
+                kafka_producer_KafkaProducer_abort_transaction_cb(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(record_delivery),
+                    o,
+                )
             },
         ];
         for call in void_cbs {
@@ -997,6 +1165,7 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null_mut(),
+                std::ptr::null(),
                 Some(record_send),
                 &delivered as *const Delivered as *mut c_void,
             )
@@ -1018,18 +1187,35 @@ mod tests {
         use crate::ffi::common::serialization::string_serializer::GenericStringSerializer;
 
         // Never called: the futures are only built.
-        unsafe extern "C" fn async_fn(_: *mut c_void, _: *const std::ffi::c_char, _: *const c_void, _: i64) {}
+        unsafe extern "C" fn async_fn(
+            _: *mut c_void,
+            _: *const std::ffi::c_char,
+            _: *const c_void,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            _: i64,
+        ) {
+        }
 
-        let built_in = ArcSerializer(SerializerInner::view(Arc::new(FfiSerializer::String(
-            GenericStringSerializer::default(),
-        ))));
+        let built_in = ArcSerializer(
+            SerializerInner::view(Arc::new(FfiSerializer::String(GenericStringSerializer::default()))),
+            None,
+        );
         // SAFETY: Test code: each handle comes from its constructor and is consumed once, here; the
         // producer's `Arc` frees it.
         let asynchronous = unsafe {
-            ArcSerializer(take_serializer(
-                kafka_common_serialization_Serializer_new_async(std::ptr::null_mut(), Some(async_fn), None, None, None),
-                "serializer",
-            ))
+            ArcSerializer(
+                take_serializer(
+                    kafka_common_serialization_Serializer_new_async(
+                        std::ptr::null_mut(),
+                        Some(async_fn),
+                        None,
+                        None,
+                        None,
+                    ),
+                    "serializer",
+                ),
+                Some(Arc::new(ClientGate::new())),
+            )
         };
         let mut headers = RecordHeaders::new();
         for (kind, serializer) in [("built-in", &built_in), ("C", &asynchronous)] {
@@ -1102,7 +1288,14 @@ mod tests {
         };
 
         // Never called: no record is sent.
-        unsafe extern "C" fn async_fn(_: *mut c_void, _: *const std::ffi::c_char, _: *const c_void, _: i64) {}
+        unsafe extern "C" fn async_fn(
+            _: *mut c_void,
+            _: *const std::ffi::c_char,
+            _: *const c_void,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            _: i64,
+        ) {
+        }
 
         let props = box_string_map([("bootstrap.servers", "127.0.0.1:1")]);
         // SAFETY: Test code: `err` is a valid slot pointing at null for each call (no call fails),
@@ -1306,7 +1499,7 @@ mod tests {
                     kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
                 let gate = client.submission_gate.try_lock().expect("the gate is free");
                 for _ in 0..3 {
-                    kafka_producer_Producer_send_cb(view, record, Some(record_send), sends_opaque);
+                    kafka_producer_Producer_send_cb(view, record, std::ptr::null(), Some(record_send), sends_opaque);
                 }
                 let start = std::time::Instant::now();
                 if queued {
@@ -1314,6 +1507,7 @@ mod tests {
                     kafka_producer_Producer_close_with_timeout_cb(
                         view,
                         500,
+                        std::ptr::null(),
                         Some(record_void),
                         &closed as *const std::sync::Mutex<Vec<Option<String>>> as *mut c_void,
                     );
@@ -1325,7 +1519,7 @@ mod tests {
                     assert_eq!(*closed.lock().unwrap(), [None]);
                 } else {
                     let mut err = std::ptr::null_mut();
-                    kafka_producer_Producer_close_with_timeout(view, 500, &raw mut err);
+                    kafka_producer_Producer_close_with_timeout(view, 500, std::ptr::null(), &raw mut err);
                     assert!(err.is_null());
                 }
                 let elapsed = start.elapsed();
@@ -1403,7 +1597,13 @@ mod tests {
                 kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
             let started = Instant::now();
             for _ in 0..2 {
-                kafka_producer_Producer_send_cb(view, record, Some(record_send), &sends as *const _ as *mut c_void);
+                kafka_producer_Producer_send_cb(
+                    view,
+                    record,
+                    std::ptr::null(),
+                    Some(record_send),
+                    &sends as *const _ as *mut c_void,
+                );
             }
             while sends.lock().unwrap().len() < 2 {
                 assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
@@ -1422,7 +1622,7 @@ mod tests {
             assert_eq!(*sends.lock().unwrap(), [None, None], "each got its future");
 
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_close(view, &raw mut err);
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             kafka_producer_KafkaProducer_destroy(producer);
             kafka_producer_ProducerRecord_destroy(record);
@@ -1448,21 +1648,27 @@ mod tests {
             let view = kafka_producer_KafkaProducer__as_Producer(producer);
             let record =
                 kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
-            kafka_producer_Producer_send_cb(view, record, Some(record_send), &sends as *const _ as *mut c_void);
+            kafka_producer_Producer_send_cb(
+                view,
+                record,
+                std::ptr::null(),
+                Some(record_send),
+                &sends as *const _ as *mut c_void,
+            );
             wait_until("the record waits on a task of its own", || live_tasks(view) == 1);
             // Inside its `send`, waiting for the topic's metadata.
             std::thread::sleep(Duration::from_millis(100));
 
             let started = Instant::now();
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_flush(view, &raw mut err);
+            kafka_producer_Producer_flush(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             let elapsed = started.elapsed();
             assert!(elapsed < Duration::from_secs(5), "flush waited for the record: {elapsed:?}");
             assert!(sends.lock().unwrap().is_empty(), "the record is still waiting");
             assert_eq!(live_tasks(view), 1);
 
-            kafka_producer_Producer_close(view, &raw mut err);
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             wait_until("the close failed the record", || {
                 kafka_producer_Producer__execute_callbacks(view);
@@ -1479,88 +1685,250 @@ mod tests {
         }
     }
 
-    /// `_destroy` waits for the records the submission task leaves waiting on
-    /// tasks of their own while it hands over the last ones queued, after
-    /// `_destroy` stopped it, so each still reports, once. The task is parked
-    /// (`Client::submission_gate`) when `_destroy` starts, so the record
-    /// reaches the producer only once the queue is closed: without that last
-    /// wait the runtime's shutdown would drop its task and `cb` never fired.
+    /// The error message and the opaque of each invocation of a synchronous
+    /// delivery callback.
+    #[derive(Default)]
+    struct SyncDeliveries(std::sync::Mutex<Vec<(Option<String>, usize)>>);
+
+    unsafe extern "C" fn record_sync_delivery(
+        self_: *mut c_void,
+        metadata: *const crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_t,
+        error: *const crate::ffi::common::kafka_common_Error_t,
+        _out_err: *mut *mut crate::ffi::common::kafka_common_Error_t,
+    ) {
+        // SAFETY: Test code: `self_` is the test's `SyncDeliveries`, which outlives every
+        // invocation; `metadata` is the live metadata lent for this call and `error` null or a
+        // live error lent for it, whose message is copied here.
+        unsafe {
+            let deliveries = &*(self_ as *const SyncDeliveries);
+            let opaque = crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata__opaque(metadata);
+            let message = (!error.is_null()).then(|| c_str_to_string(kafka_common_Error_message(error)));
+            deliveries.0.lock().unwrap().push((message, opaque as usize));
+        }
+    }
+
+    /// A blocking send is polled first outside the runtime
+    /// (`first_poll::poll_once`). One that has to wait, here for the topic's
+    /// metadata, stops before that wait and goes on inside the runtime: it
+    /// waits out `max.block.ms`, fails the record as Java's `doSend` does and
+    /// calls the synchronous callback with the record's opaque inside the
+    /// `send`, on the calling thread.
     #[test]
-    fn destroy_waits_for_a_record_left_waiting_as_the_submission_task_stops() {
+    fn a_blocking_send_that_has_to_wait_goes_on_inside_the_runtime() {
+        let topic = CString::new("topic").unwrap();
+        let bytes = kafka_Bytes_t::from_slice(b"v");
+        let deliveries = SyncDeliveries::default();
+        // SAFETY: Test code: `err` is a valid slot pointing at null before each call, the
+        // producer, `record` and `callback` are live from their constructor to their single
+        // destroy below, `view` is used only before the producer is destroyed, each future is
+        // destroyed once, and `deliveries` outlives the callback runs that write it.
+        unsafe {
+            let producer = unreachable_producer("300");
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let record =
+                kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+            let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+                &deliveries as *const SyncDeliveries as *mut c_void,
+                Some(record_sync_delivery),
+            );
+            let mut err = std::ptr::null_mut();
+            // Without a callback, then with the synchronous one: both take the first poll.
+            for (callback, opaque) in [(std::ptr::null_mut(), 0_usize), (callback, 5)] {
+                crate::ffi::producer::producer_record::kafka_producer_ProducerRecord__set_opaque(
+                    record,
+                    opaque as *mut c_void,
+                );
+                let started = Instant::now();
+                let future = crate::ffi::producer::kafka_producer_Producer_send_with_callback(
+                    view,
+                    record,
+                    callback,
+                    std::ptr::null(),
+                    &raw mut err,
+                );
+                let elapsed = started.elapsed();
+                assert!(err.is_null(), "a metadata timeout fails the future, not the send");
+                assert!(elapsed >= Duration::from_millis(250), "the send did not wait: {elapsed:?}");
+                assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+                let value =
+                    crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, std::ptr::null(), &raw mut err);
+                assert!(value.is_null());
+                assert!(!err.is_null(), "the record's own failure");
+                let text = c_str_to_string(kafka_common_Error_message(err));
+                assert!(text.contains("not present in metadata after 300 ms"), "{text}");
+                kafka_common_Error_destroy(err);
+                err = std::ptr::null_mut();
+                kafka_common_KafkaFuture_destroy(future);
+                // Called inside the send, as Java's `doSend` calls it: nothing to pump.
+                assert_eq!(deliveries.0.lock().unwrap().len(), usize::from(opaque != 0));
+            }
+            assert_eq!(kafka_producer_Producer__execute_callbacks(view), 0, "nothing was queued");
+            let deliveries = deliveries.0.lock().unwrap().clone();
+            assert_eq!(deliveries.len(), 1, "once, for the record sent with it");
+            assert_eq!(deliveries[0].1, 5);
+            let message = deliveries[0].0.clone().expect("the record failed");
+            assert!(message.contains("not present in metadata after 300 ms"), "{message}");
+
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            crate::ffi::producer::callback::kafka_producer_Callback_destroy(callback);
+            kafka_producer_KafkaProducer_destroy(producer);
+            kafka_producer_ProducerRecord_destroy(record);
+        }
+    }
+
+    /// The runtime of the producer behind `producer`.
+    ///
+    /// # Safety
+    ///
+    /// `producer` must be a live handle.
+    unsafe fn runtime_of(
+        producer: *mut kafka_producer_KafkaProducer_t,
+    ) -> std::sync::Weak<crate::ffi::common::ClientRuntime> {
+        // SAFETY: Per this function's `# Safety`, `producer` is a live handle, as `handle` requires.
+        unsafe { handle(producer, "producer") }.runtime_for_test()
+    }
+
+    /// `_destroy` returns at once while the submission task is parked with a
+    /// record dequeued (`Client::submission_gate`), and the record's `cb`
+    /// never fires: what `_destroy` left running hands the record over, it
+    /// fails on the metadata timeout, and the runtime then stops.
+    #[test]
+    fn destroy_returns_at_once_with_a_record_queued_and_fires_nothing() {
+        use crate::ffi::common::release_probe::wait_stopped;
         let topic = CString::new("topic").unwrap();
         let bytes = kafka_Bytes_t::from_slice(b"v");
         let sends = std::sync::Mutex::new(Vec::<Option<String>>::new());
         // SAFETY: Test code: the producer and `record` are live from their constructor to their
-        // single destroy below, on the helper thread, which is joined before `record` is
-        // destroyed; `view` is used only before that destroy starts; the gate guard borrows the
-        // test's own `client` clone, which keeps the client alive; and `sends` outlives the
-        // destroy that runs its callback.
+        // single destroy below; `view` is used only before the producer is destroyed; the gate guard
+        // borrows the test's own `client` clone, dropped right after; and `sends` outlives the
+        // client's runtime.
         unsafe {
             let producer = unreachable_producer("500");
+            let stopped = runtime_of(producer);
             let view = kafka_producer_KafkaProducer__as_Producer(producer);
             let client = Arc::clone(client_ref(view, "view"));
             let record =
                 kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
             let gate = client.submission_gate.try_lock().expect("the gate is free");
-            kafka_producer_Producer_send_cb(view, record, Some(record_send), &sends as *const _ as *mut c_void);
-            let handle = producer as usize;
-            std::thread::scope(|scope| {
-                let destroy = scope.spawn(move || kafka_producer_KafkaProducer_destroy(handle as *mut _));
-                // `_destroy` found no task to wait for and joins the parked submission task.
-                std::thread::sleep(Duration::from_millis(100));
-                assert!(!destroy.is_finished());
-                drop(gate);
-                destroy.join().unwrap();
-            });
-            assert_eq!(
-                *sends.lock().unwrap(),
-                [None],
-                "`cb` fired once, with the future failed on the metadata timeout"
+            kafka_producer_Producer_send_cb(
+                view,
+                record,
+                std::ptr::null(),
+                Some(record_send),
+                &sends as *const _ as *mut c_void,
             );
+            let start = Instant::now();
+            kafka_producer_KafkaProducer_destroy(producer);
+            assert!(start.elapsed() < Duration::from_secs(1), "destroy took {:?}", start.elapsed());
+            drop(gate);
+            drop(client);
+            wait_stopped(stopped);
+            assert!(sends.lock().unwrap().is_empty(), "`cb` never fires after the destroy");
             kafka_producer_ProducerRecord_destroy(record);
         }
     }
 
     /// A forced `close_with_timeout_cb(0)` queued behind an untimed
     /// `close_cb`, with `_destroy` right after it (what Python's cancelled
-    /// async `close()` does): the record waiting for metadata fails with the
-    /// close and `_destroy` returns promptly, each completion firing once.
-    /// `_destroy` used to close the submission queue first, which failed the
-    /// forced close's drain before it closed the producer, so while the
-    /// untimed close waited for that record's handover, `_destroy` waited out
-    /// `max.block.ms` (60 s here). The record now waits on a task of its own,
-    /// which neither close waits for.
+    /// async `close()` does): `_destroy` returns at once, no completion fires
+    /// after it, and the runtime stops promptly, the record waiting for
+    /// metadata failing with the close.
     #[test]
     fn destroy_right_after_a_forced_close_behind_an_untimed_one_returns_promptly() {
+        use crate::ffi::common::release_probe::wait_stopped;
         let topic = CString::new("topic").unwrap();
         let bytes = kafka_Bytes_t::from_slice(b"v");
         let sends = std::sync::Mutex::new(Vec::<Option<String>>::new());
         let closes = std::sync::Mutex::new(Vec::<Option<String>>::new());
         // SAFETY: Test code: the producer and `record` are live from their constructor to their
         // single destroy below, `view` is used only before the producer is destroyed, and `sends`
-        // and `closes` outlive the destroy that runs their callbacks.
+        // and `closes` outlive the client's runtime.
         unsafe {
             let producer = unreachable_producer("60000");
+            let stopped = runtime_of(producer);
             let view = kafka_producer_KafkaProducer__as_Producer(producer);
             let record =
                 kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
-            kafka_producer_Producer_send_cb(view, record, Some(record_send), &sends as *const _ as *mut c_void);
-            kafka_producer_Producer_close_cb(view, Some(record_void), &closes as *const _ as *mut c_void);
+            kafka_producer_Producer_send_cb(
+                view,
+                record,
+                std::ptr::null(),
+                Some(record_send),
+                &sends as *const _ as *mut c_void,
+            );
+            kafka_producer_Producer_close_cb(
+                view,
+                std::ptr::null(),
+                Some(record_void),
+                &closes as *const _ as *mut c_void,
+            );
             // The send waits for the topic's metadata, on a task of its own.
             std::thread::sleep(std::time::Duration::from_millis(100));
             let start = std::time::Instant::now();
             kafka_producer_Producer_close_with_timeout_cb(
                 view,
                 0,
+                std::ptr::null(),
                 Some(record_void),
                 &closes as *const _ as *mut c_void,
             );
             kafka_producer_KafkaProducer_destroy(producer);
-            let elapsed = start.elapsed();
-            assert!(elapsed < std::time::Duration::from_secs(10), "destroy took {elapsed:?}");
-            assert_eq!(*closes.lock().unwrap(), vec![None, None]);
-            assert_eq!(sends.lock().unwrap().len(), 1);
+            assert!(start.elapsed() < Duration::from_secs(1), "destroy took {:?}", start.elapsed());
+            wait_stopped(stopped);
+            assert!(closes.lock().unwrap().is_empty(), "no completion fires after the destroy");
+            assert!(sends.lock().unwrap().is_empty(), "no completion fires after the destroy");
             kafka_producer_ProducerRecord_destroy(record);
+        }
+    }
+
+    /// `_destroy` returns at once with a record waiting for a broker nobody
+    /// answers (it used to wait up to `delivery.timeout.ms`), whatever the
+    /// calling thread: a plain one or one inside a tokio runtime. Nothing
+    /// fires after it, and the runtime stops once the record failed on the
+    /// metadata timeout.
+    #[test]
+    fn destroy_returns_at_once_with_records_pending_and_no_broker() {
+        use crate::ffi::common::release_probe::wait_stopped;
+        let topic = CString::new("topic").unwrap();
+        let bytes = kafka_Bytes_t::from_slice(b"v");
+        for mode in ["a plain thread", "a tokio runtime"] {
+            let sends = std::sync::Mutex::new(Vec::<Option<String>>::new());
+            // SAFETY: Test code: the producer and `record` are live from their constructor to their
+            // single destroy below; `view` is used only before the producer is destroyed; `sends`
+            // outlives the client's runtime.
+            unsafe {
+                let producer = unreachable_producer("1000");
+                let stopped = runtime_of(producer);
+                let view = kafka_producer_KafkaProducer__as_Producer(producer);
+                let record =
+                    kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+                kafka_producer_Producer_send_cb(
+                    view,
+                    record,
+                    std::ptr::null(),
+                    Some(record_send),
+                    &sends as *const _ as *mut c_void,
+                );
+                std::thread::sleep(Duration::from_millis(50));
+                let start = Instant::now();
+                if mode == "a plain thread" {
+                    kafka_producer_KafkaProducer_destroy(producer);
+                } else {
+                    let handle = producer as usize;
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(async move { kafka_producer_KafkaProducer_destroy(handle as *mut _) });
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "{mode}: destroy took {:?}",
+                    start.elapsed()
+                );
+                wait_stopped(stopped);
+                assert!(sends.lock().unwrap().is_empty(), "{mode}: nothing fires after the destroy");
+                kafka_producer_ProducerRecord_destroy(record);
+            }
         }
     }
 
@@ -1588,15 +1956,16 @@ mod tests {
             .push(outcome);
     }
 
-    /// `_destroy` of a `KafkaProducer` the caller did not close closes it as
-    /// `close()` does, so the records it holds are delivered, and their delivery
-    /// callbacks fire with the broker's answer before `_destroy` returns. The
-    /// records stay in the accumulator (`linger.ms`) until `_destroy`. It used to
-    /// drop the producer, which force-closed it, and then stop the runtime, so a
-    /// record failed with "Producer is closed forcefully." or its callback never
-    /// fired.
+    /// `_destroy` of a `KafkaProducer` the caller did not close returns at
+    /// once and runs no callback, while what it leaves running closes the
+    /// producer as `close()` does: the records it holds reach the broker, the
+    /// one sent with no callback and no future kept included, and a blocking
+    /// `get` on a future kept after the destroy returns the record's metadata,
+    /// the future keeping the runtime running. The records stay in the
+    /// accumulator (`linger.ms`) until `_destroy`.
     #[test]
     fn destroy_without_close_delivers_the_records_the_producer_holds() {
+        use crate::ffi::common::release_probe::wait_stopped;
         use crate::test_fake_broker::FakeBroker;
 
         const SENDS: i64 = 5;
@@ -1616,9 +1985,9 @@ mod tests {
         // SAFETY: Test code: `err` is a valid slot pointing at null before each call (no call
         // fails), `props`, `config`, `record` and the producer are live from their constructor to
         // their single destroy below, each callback is consumed by the send it is passed to, each
-        // future is read and destroyed once, the
-        // value `get` returns is the future's own record-metadata handle, read before the future is
-        // destroyed, and `delivered` outlives the destroy that runs the callbacks writing it.
+        // future is read and destroyed once, the value `get` returns is the future's own
+        // record-metadata handle, read before the future is destroyed, and `delivered` outlives the
+        // client's runtime.
         unsafe {
             let mut err = std::ptr::null_mut();
             let config = kafka_producer_ProducerConfig_new(props, &raw mut err);
@@ -1628,28 +1997,43 @@ mod tests {
                 kafka_producer_KafkaProducer_new(config, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut err);
             assert!(err.is_null());
             kafka_producer_ProducerConfig_destroy(config);
+            let stopped = runtime_of(producer);
             let record =
                 kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
             let mut futures = Vec::new();
             for _ in 0..SENDS {
-                let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+                let callback = crate::ffi::producer::callback::kafka_producer_Callback_new_async(
                     &delivered as *const std::sync::Mutex<Vec<Result<i64, String>>> as *mut c_void,
                     Some(record_delivery),
                 );
-                futures.push(kafka_producer_KafkaProducer_send(producer, record, callback, &raw mut err));
+                futures.push(kafka_producer_KafkaProducer_send(
+                    producer,
+                    record,
+                    callback,
+                    std::ptr::null(),
+                    &raw mut err,
+                ));
                 assert!(err.is_null());
             }
-            assert!(delivered.lock().unwrap().is_empty(), "the records are still held");
-
-            kafka_producer_KafkaProducer_destroy(producer);
-
-            assert_eq!(
-                *delivered.lock().unwrap(),
-                (0..SENDS).map(Ok).collect::<Vec<_>>(),
-                "each callback fired with its record's offset before destroy returned"
+            // A record sent with no callback, its future dropped at once.
+            let unkept = kafka_producer_KafkaProducer_send(
+                producer,
+                record,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &raw mut err,
             );
+            assert!(err.is_null());
+            kafka_common_KafkaFuture_destroy(unkept);
+            assert_eq!(broker.produced_records(), 0, "the records are still held");
+
+            let start = Instant::now();
+            kafka_producer_KafkaProducer_destroy(producer);
+            assert!(start.elapsed() < Duration::from_secs(1), "destroy took {:?}", start.elapsed());
+
             for (offset, future) in (0..SENDS).zip(futures) {
-                let value = crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, &raw mut err);
+                let value =
+                    crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, std::ptr::null(), &raw mut err);
                 assert!(err.is_null(), "the record was delivered");
                 assert_eq!(
                     crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_offset(value as *const _),
@@ -1657,6 +2041,486 @@ mod tests {
                 );
                 kafka_common_KafkaFuture_destroy(future);
             }
+            wait_stopped(stopped);
+            assert_eq!(broker.produced_records(), SENDS as usize + 1, "every record reached the broker");
+            assert!(
+                delivered.lock().unwrap().is_empty(),
+                "no delivery callback fires after the destroy"
+            );
+            kafka_producer_ProducerRecord_destroy(record);
+        }
+    }
+
+    /// What the synchronous callback of the tests below reads and writes.
+    struct OnIoTask {
+        view: *const kafka_producer_Producer_t,
+        /// A record the callback sends from inside its call.
+        chained: *const kafka_producer_ProducerRecord_t,
+        /// The futures of the records sent, by opaque - 1.
+        futures: std::sync::Mutex<Vec<usize>>,
+        seen: std::sync::Mutex<Vec<SeenOnIoTask>>,
+    }
+
+    /// One invocation: the record's opaque, the name of the thread, whether
+    /// the record's future was done, and, for the first record, the error of
+    /// a blocking flush, whether a blocking send was taken and how a timed
+    /// close ended (its error, how long it took).
+    #[derive(Clone, Debug)]
+    struct SeenOnIoTask {
+        opaque: usize,
+        thread: Option<String>,
+        future_done: Option<i8>,
+        flush: Option<String>,
+        sent: bool,
+        close: Option<(Option<String>, Duration)>,
+    }
+
+    /// Records what it sees; called for the first record it also flushes,
+    /// sends and, when `self_.chained` is null, closes its producer.
+    unsafe extern "C" fn act_on_the_io_task(
+        self_: *mut c_void,
+        metadata: *const crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_t,
+        _error: *const kafka_common_Error_t,
+        _out_err: *mut *mut kafka_common_Error_t,
+    ) {
+        // SAFETY: Test code: `self_` is the test's `OnIoTask`, alive until the producer is
+        // destroyed, whose view and record are live; `metadata` is lent for this call; each `err`
+        // is a valid slot pointing at null, and an error it gets is read, then freed once; the
+        // future of the chained send is destroyed once.
+        unsafe {
+            let ctx = &*(self_ as *const OnIoTask);
+            let opaque =
+                crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata__opaque(metadata) as usize;
+            let future_done = ctx.futures.lock().unwrap().get(opaque.wrapping_sub(1)).map(|future| {
+                crate::ffi::kafka_future::kafka_common_KafkaFuture_is_done(*future as *const kafka_common_KafkaFuture_t)
+            });
+            let take = |err: *mut kafka_common_Error_t| {
+                (!err.is_null()).then(|| {
+                    let message = c_str_to_string(kafka_common_Error_message(err));
+                    kafka_common_Error_destroy(err);
+                    message
+                })
+            };
+            let (mut flush, mut sent, mut close) = (None, false, None);
+            if opaque == 1 {
+                let mut err = std::ptr::null_mut();
+                crate::ffi::producer::kafka_producer_Producer_flush(ctx.view, std::ptr::null(), &raw mut err);
+                flush = take(err);
+                if ctx.chained.is_null() {
+                    let started = Instant::now();
+                    let mut err = std::ptr::null_mut();
+                    kafka_producer_Producer_close_with_timeout(ctx.view, 60_000, std::ptr::null(), &raw mut err);
+                    close = Some((take(err), started.elapsed()));
+                } else {
+                    let mut err = std::ptr::null_mut();
+                    let future = crate::ffi::producer::kafka_producer_Producer_send(
+                        ctx.view,
+                        ctx.chained,
+                        std::ptr::null(),
+                        &raw mut err,
+                    );
+                    sent = take(err).is_none() && !future.is_null();
+                    crate::ffi::kafka_future::kafka_common_KafkaFuture_destroy(future);
+                }
+            }
+            let thread = std::thread::current().name().map(str::to_owned);
+            ctx.seen
+                .lock()
+                .unwrap()
+                .push(SeenOnIoTask { opaque, thread, future_done, flush, sent, close });
+        }
+    }
+
+    /// A producer on `broker` that holds its records until a flush or a close.
+    fn held_producer(broker: &crate::test_fake_broker::FakeBroker) -> *mut kafka_producer_KafkaProducer_t {
+        let bootstrap = broker.bootstrap();
+        let props = box_string_map([
+            ("bootstrap.servers", bootstrap.as_str()),
+            // Non-idempotent, as the fake never answers InitProducerId.
+            ("enable.idempotence", "false"),
+            ("linger.ms", "60000"),
+        ]);
+        // SAFETY: Test code: `err` is a valid slot pointing at null for each call (no call fails),
+        // `props` and `config` are live from their constructor to their single destroy below; the
+        // producer is handed to the caller, who destroys it.
+        unsafe {
+            let mut err = std::ptr::null_mut();
+            let config = kafka_producer_ProducerConfig_new(props, &raw mut err);
+            assert!(err.is_null());
+            kafka_Map_destroy(props);
+            let producer =
+                kafka_producer_KafkaProducer_new(config, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut err);
+            assert!(err.is_null());
+            kafka_producer_ProducerConfig_destroy(config);
+            producer
+        }
+    }
+
+    /// Java's refusal of a flush made on the I/O thread.
+    const FLUSH_INSIDE_A_CALLBACK: &str =
+        "KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.";
+
+    /// A synchronous delivery callback is Java's `onCompletion`: the producer
+    /// calls it on its I/O task, before the record's future completes, so a
+    /// `flush` returns after the callbacks of its records with nothing queued
+    /// and nothing pumped. From inside it, on that task, a blocking `flush`
+    /// fails as Java's does and a blocking `send` is taken.
+    #[test]
+    fn a_synchronous_callback_runs_on_the_io_task_before_the_flush_returns() {
+        use crate::test_fake_broker::FakeBroker;
+
+        // The fake broker runs on a runtime of its own.
+        let broker_runtime = tokio::runtime::Runtime::new().unwrap();
+        let broker = broker_runtime.block_on(FakeBroker::start_acknowledging_produce("fake-cluster", "topic"));
+        let topic = CString::new("topic").unwrap();
+        let bytes = kafka_Bytes_t::from_slice(b"v");
+        // SAFETY: Test code: `err` is a valid slot pointing at null before each call (no call
+        // fails), the producer, both records and `callback` are live from their constructor to
+        // their single destroy below, `view` is used only before the producer is destroyed, each
+        // future is read and destroyed once, the value `get` returns is the future's own
+        // record-metadata handle, read before the future is destroyed, and `ctx` outlives the
+        // producer's runtime threads that read it, which the close ends.
+        unsafe {
+            let producer = held_producer(&broker);
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let record =
+                kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+            let chained =
+                kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+            let ctx = OnIoTask {
+                view,
+                chained,
+                futures: std::sync::Mutex::new(Vec::new()),
+                seen: std::sync::Mutex::new(Vec::new()),
+            };
+            let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+                &ctx as *const OnIoTask as *mut c_void,
+                Some(act_on_the_io_task),
+            );
+            let mut err = std::ptr::null_mut();
+            for opaque in 1..=3_usize {
+                crate::ffi::producer::producer_record::kafka_producer_ProducerRecord__set_opaque(
+                    record,
+                    opaque as *mut c_void,
+                );
+                let future = crate::ffi::producer::kafka_producer_Producer_send_with_callback(
+                    view,
+                    record,
+                    callback,
+                    std::ptr::null(),
+                    &raw mut err,
+                );
+                assert!(err.is_null());
+                ctx.futures.lock().unwrap().push(future as usize);
+            }
+            assert!(ctx.seen.lock().unwrap().is_empty(), "the records are still held");
+
+            crate::ffi::producer::kafka_producer_Producer_flush(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            // Read at once: the flush returned after the callbacks, which nothing here pumped.
+            let seen = ctx.seen.lock().unwrap().clone();
+            assert_eq!(
+                seen.iter().map(|seen| seen.opaque).collect::<Vec<_>>(),
+                vec![1, 2, 3],
+                "{seen:?}"
+            );
+            assert_eq!(kafka_producer_Producer__execute_callbacks(view), 0, "nothing was queued");
+            for call in &seen {
+                assert_eq!(
+                    call.thread.as_deref(),
+                    Some("kafka-producer-ffi"),
+                    "one of the producer's threads"
+                );
+                assert_eq!(call.future_done, Some(0), "the future completes after the callback: {call:?}");
+            }
+            assert_eq!(seen[0].flush.as_deref(), Some(FLUSH_INSIDE_A_CALLBACK));
+            assert!(seen[0].sent, "a blocking send from the I/O task is taken");
+
+            let futures = ctx.futures.lock().unwrap().clone();
+            for (offset, future) in (0..).zip(futures) {
+                let future = future as *mut kafka_common_KafkaFuture_t;
+                assert_eq!(crate::ffi::kafka_future::kafka_common_KafkaFuture_is_done(future), 1);
+                let value =
+                    crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, std::ptr::null(), &raw mut err);
+                assert!(err.is_null());
+                assert_eq!(
+                    crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_offset(value as *const _),
+                    offset
+                );
+                crate::ffi::kafka_future::kafka_common_KafkaFuture_destroy(future);
+            }
+
+            // The close delivers the record sent from inside the callback.
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            assert_eq!(broker.produced_records(), 4);
+            assert_eq!(ctx.seen.lock().unwrap().len(), 3, "the chained record had no callback");
+            crate::ffi::producer::callback::kafka_producer_Callback_destroy(callback);
+            kafka_producer_KafkaProducer_destroy(producer);
+            kafka_producer_ProducerRecord_destroy(record);
+            kafka_producer_ProducerRecord_destroy(chained);
+        }
+    }
+
+    /// A synchronous delivery callback that counts its calls and stores an
+    /// error in its `out_err`: Java's `onCompletion` throwing.
+    unsafe extern "C" fn count_and_fail(
+        self_: *mut c_void,
+        _metadata: *const crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_t,
+        _error: *const crate::ffi::common::kafka_common_Error_t,
+        out_err: *mut *mut crate::ffi::common::kafka_common_Error_t,
+    ) {
+        // SAFETY: Test code: `self_` is the test's counter, which outlives the producer, and
+        // `out_err` the valid slot pointing at null the producer passes.
+        unsafe {
+            assert!((*out_err).is_null(), "the slot points at NULL on entry");
+            (*(self_ as *const std::sync::atomic::AtomicUsize)).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *out_err = crate::ffi::common::box_error(Error::local_illegal_state("the callback failed"));
+        }
+    }
+
+    /// Asserts that `*err` is the error [`count_and_fail`] stored, unchanged,
+    /// and frees it.
+    ///
+    /// # Safety
+    ///
+    /// Test code: `*err` is null or an owned error.
+    unsafe fn assert_callback_error(err: &mut *mut crate::ffi::common::kafka_common_Error_t, call: &str) {
+        assert!(!err.is_null(), "{call} fails with the callback's error");
+        // SAFETY: Per this function's `# Safety`, `*err` is an owned error, taken once.
+        let error = unsafe { crate::ffi::common::take_error(std::mem::replace(err, std::ptr::null_mut())) }.unwrap();
+        assert!(error.is_local_illegal_state_error(), "{call}: {error}");
+        assert_eq!(error.message(), "the callback failed", "{call}");
+    }
+
+    /// What a synchronous callback stores in its `out_err` is Java's
+    /// `onCompletion` throwing. For a record that fails inside `send`,
+    /// `KafkaProducer#doSend`'s `catch (ApiException e)` calls it with no
+    /// `try`, so the `send` fails with the callback's error and returns no
+    /// future: a blocking send at its first poll (a record too large), one
+    /// that waited inside the runtime (no metadata), and a queued one, whose
+    /// completion receives it.
+    #[test]
+    fn a_synchronous_callback_that_fails_inside_send_fails_the_send() {
+        use crate::test_fake_broker::FakeBroker;
+
+        let broker_runtime = tokio::runtime::Runtime::new().unwrap();
+        let broker = broker_runtime.block_on(FakeBroker::start_acknowledging_produce("fake-cluster", "topic"));
+        let topic = CString::new("topic").unwrap();
+        let bytes = kafka_Bytes_t::from_slice(b"v");
+        // One byte more than the default `max.request.size`.
+        let large = vec![0_u8; 1024 * 1024 + 1];
+        let large_bytes = kafka_Bytes_t::from_slice(&large);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let sent = std::sync::Mutex::new(Vec::new());
+        // SAFETY: Test code: `err` is a valid slot pointing at null before each call (an error a
+        // call stores is taken before the next one), both producers, both records and `callback`
+        // are live from their constructor to their single destroy below, each view is used only
+        // before its producer is destroyed, the one future is destroyed once, and `calls`, `sent`
+        // and the values outlive both producers.
+        unsafe {
+            let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+                &calls as *const std::sync::atomic::AtomicUsize as *mut c_void,
+                Some(count_and_fail),
+            );
+            let record =
+                kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+            let too_large = kafka_producer_ProducerRecord_new(
+                topic.as_ptr(),
+                &large_bytes as *const kafka_Bytes_t as *const c_void,
+            );
+            let mut err = std::ptr::null_mut();
+
+            // With the topic's metadata known, the size check fails at the send's first poll.
+            let producer = held_producer(&broker);
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let held = crate::ffi::producer::kafka_producer_Producer_send(view, record, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            let future = crate::ffi::producer::kafka_producer_Producer_send_with_callback(
+                view,
+                too_large,
+                callback,
+                std::ptr::null(),
+                &raw mut err,
+            );
+            assert!(future.is_null(), "Java's `send` throws: it returns no future");
+            assert_callback_error(&mut err, "a send failing at its first poll");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // The producer goes on: the record it holds is delivered.
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            assert_eq!(broker.produced_records(), 1);
+            kafka_common_KafkaFuture_destroy(held);
+            kafka_producer_KafkaProducer_destroy(producer);
+
+            // Without metadata the send waits inside the runtime, then fails the same way.
+            let producer = unreachable_producer("100");
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let future = crate::ffi::producer::kafka_producer_Producer_send_with_callback(
+                view,
+                record,
+                callback,
+                std::ptr::null(),
+                &raw mut err,
+            );
+            assert!(future.is_null());
+            assert_callback_error(&mut err, "a send failing after its wait");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            // A queued send fails through its completion, on the task that waited for it.
+            crate::ffi::producer::kafka_producer_Producer_send_with_callback_cb(
+                view,
+                record,
+                callback,
+                std::ptr::null(),
+                Some(record_send),
+                &sent as *const std::sync::Mutex<Vec<Option<String>>> as *mut c_void,
+            );
+            while sent.lock().unwrap().is_empty() {
+                kafka_producer_Producer__execute_callbacks(view);
+                std::thread::yield_now();
+            }
+            assert_eq!(*sent.lock().unwrap(), [Some("the callback failed".to_owned())]);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+            // The submission task goes on after it: a record without a callback is taken.
+            kafka_producer_Producer_send_cb(
+                view,
+                record,
+                std::ptr::null(),
+                Some(record_send),
+                &sent as *const std::sync::Mutex<Vec<Option<String>>> as *mut c_void,
+            );
+            while sent.lock().unwrap().len() < 2 {
+                kafka_producer_Producer__execute_callbacks(view);
+                std::thread::yield_now();
+            }
+            assert_eq!(sent.lock().unwrap()[1], None, "a future, failed on the metadata timeout");
+
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            kafka_producer_KafkaProducer_destroy(producer);
+            crate::ffi::producer::callback::kafka_producer_Callback_destroy(callback);
+            kafka_producer_ProducerRecord_destroy(record);
+            kafka_producer_ProducerRecord_destroy(too_large);
+        }
+    }
+
+    /// On the I/O task Java catches what `onCompletion` throws and logs it
+    /// (`ProducerBatch#completeFutureAndFireCallbacks`): the error a
+    /// synchronous callback stores there fails nothing. The flush succeeds,
+    /// each record's future completes with the record's own outcome and the
+    /// next record's callback still runs.
+    #[test]
+    fn a_synchronous_callback_that_fails_on_the_io_task_fails_nothing() {
+        use crate::test_fake_broker::FakeBroker;
+
+        let broker_runtime = tokio::runtime::Runtime::new().unwrap();
+        let broker = broker_runtime.block_on(FakeBroker::start_acknowledging_produce("fake-cluster", "topic"));
+        let topic = CString::new("topic").unwrap();
+        let bytes = kafka_Bytes_t::from_slice(b"v");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        // SAFETY: Test code: `err` is a valid slot pointing at null before each call (no call
+        // fails), the producer, `record` and `callback` are live from their constructor to their
+        // single destroy below, `view` is used only before the producer is destroyed, each future
+        // is read and destroyed once, and `calls` outlives the producer's threads that write it.
+        unsafe {
+            let producer = held_producer(&broker);
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let record =
+                kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+            let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+                &calls as *const std::sync::atomic::AtomicUsize as *mut c_void,
+                Some(count_and_fail),
+            );
+            let mut err = std::ptr::null_mut();
+            let mut futures = Vec::new();
+            for _ in 0..2 {
+                futures.push(crate::ffi::producer::kafka_producer_Producer_send_with_callback(
+                    view,
+                    record,
+                    callback,
+                    std::ptr::null(),
+                    &raw mut err,
+                ));
+                assert!(err.is_null());
+            }
+            crate::ffi::producer::kafka_producer_Producer_flush(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null(), "the callback's error is logged, not the flush's");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "both callbacks ran");
+            for (offset, future) in (0..).zip(futures) {
+                let value =
+                    crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, std::ptr::null(), &raw mut err);
+                assert!(err.is_null(), "the record succeeded: its future does too");
+                assert_eq!(
+                    crate::ffi::producer::record_metadata::kafka_producer_RecordMetadata_offset(value as *const _),
+                    offset
+                );
+                kafka_common_KafkaFuture_destroy(future);
+            }
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            crate::ffi::producer::callback::kafka_producer_Callback_destroy(callback);
+            kafka_producer_KafkaProducer_destroy(producer);
+            kafka_producer_ProducerRecord_destroy(record);
+        }
+    }
+
+    /// From inside a synchronous callback on the I/O task, `close(Duration)`
+    /// closes as for a zero timeout and returns without waiting for that
+    /// task, which is the one calling it (`KafkaProducer#close(Duration)`).
+    #[test]
+    fn a_synchronous_callback_on_the_io_task_closes_without_blocking() {
+        use crate::test_fake_broker::FakeBroker;
+
+        let broker_runtime = tokio::runtime::Runtime::new().unwrap();
+        let broker = broker_runtime.block_on(FakeBroker::start_acknowledging_produce("fake-cluster", "topic"));
+        let topic = CString::new("topic").unwrap();
+        let bytes = kafka_Bytes_t::from_slice(b"v");
+        // SAFETY: Test code: as in the test above; no record is sent from inside the callback.
+        unsafe {
+            let producer = held_producer(&broker);
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let record =
+                kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+            let ctx = OnIoTask {
+                view,
+                chained: std::ptr::null(),
+                futures: std::sync::Mutex::new(Vec::new()),
+                seen: std::sync::Mutex::new(Vec::new()),
+            };
+            let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+                &ctx as *const OnIoTask as *mut c_void,
+                Some(act_on_the_io_task),
+            );
+            let mut err = std::ptr::null_mut();
+            crate::ffi::producer::producer_record::kafka_producer_ProducerRecord__set_opaque(
+                record,
+                std::ptr::dangling_mut::<c_void>(),
+            );
+            let future = crate::ffi::producer::kafka_producer_Producer_send_with_callback(
+                view,
+                record,
+                callback,
+                std::ptr::null(),
+                &raw mut err,
+            );
+            assert!(err.is_null());
+            ctx.futures.lock().unwrap().push(future as usize);
+
+            crate::ffi::producer::kafka_producer_Producer_flush(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            let seen = ctx.seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let (close_error, took) = seen[0].close.clone().expect("the callback closed the producer");
+            assert_eq!(close_error, None, "the close succeeded");
+            assert!(took < Duration::from_secs(10), "the close timeout was not overridden: {took:?}");
+
+            // An ordinary close then joins the I/O task.
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
+            assert!(err.is_null());
+            crate::ffi::kafka_future::kafka_common_KafkaFuture_destroy(future);
+            crate::ffi::producer::callback::kafka_producer_Callback_destroy(callback);
+            kafka_producer_KafkaProducer_destroy(producer);
             kafka_producer_ProducerRecord_destroy(record);
         }
     }
@@ -1685,12 +2549,17 @@ mod tests {
         // freed once, by `record_void`.
         unsafe {
             let mut err = std::ptr::null_mut();
-            crate::ffi::producer::kafka_producer_Producer_flush(ctx.view, &raw mut err);
+            crate::ffi::producer::kafka_producer_Producer_flush(ctx.view, std::ptr::null(), &raw mut err);
             record_void(err, opaque);
-            crate::ffi::producer::kafka_producer_Producer_flush_cb(ctx.view, Some(record_void), opaque);
+            crate::ffi::producer::kafka_producer_Producer_flush_cb(
+                ctx.view,
+                std::ptr::null(),
+                Some(record_void),
+                opaque,
+            );
             let start = std::time::Instant::now();
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_close_with_timeout(ctx.view, 60_000, &raw mut err);
+            kafka_producer_Producer_close_with_timeout(ctx.view, 60_000, std::ptr::null(), &raw mut err);
             record_void(err, opaque);
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(10),
@@ -1730,7 +2599,7 @@ mod tests {
             kafka_producer_ProducerConfig_destroy(config);
             let view = kafka_producer_KafkaProducer__as_Producer(producer);
             let ctx = InCallback { view, outcomes: std::sync::Mutex::new(Vec::new()) };
-            let callback = crate::ffi::producer::callback::kafka_producer_Callback_new(
+            let callback = crate::ffi::producer::callback::kafka_producer_Callback_new_async(
                 &ctx as *const InCallback as *mut c_void,
                 Some(flush_and_close_from_the_callback),
             );
@@ -1738,8 +2607,13 @@ mod tests {
                 kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
             // The metadata wait times out after `max.block.ms`, an `ApiException`, so the callback
             // is invoked and the send hands back a future.
-            let future =
-                crate::ffi::producer::kafka_producer_Producer_send_with_callback(view, record, callback, &raw mut err);
+            let future = crate::ffi::producer::kafka_producer_Producer_send_with_callback(
+                view,
+                record,
+                callback,
+                std::ptr::null(),
+                &raw mut err,
+            );
             assert!(err.is_null());
             assert_eq!(crate::ffi::kafka_future::kafka_common_KafkaFuture_is_done(future), 0);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1765,7 +2639,7 @@ mod tests {
                 1,
                 "reported"
             );
-            let value = crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, &raw mut err);
+            let value = crate::ffi::kafka_future::kafka_common_KafkaFuture_get(future, std::ptr::null(), &raw mut err);
             assert!(!err.is_null(), "the record's own failure");
             assert!(value.is_null());
             kafka_common_Error_destroy(err);
@@ -1841,7 +2715,13 @@ mod tests {
             // the error slot and the future handle.
             let record =
                 kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
-            let future = kafka_producer_KafkaProducer_send(producer, record, std::ptr::null_mut(), &raw mut err);
+            let future = kafka_producer_KafkaProducer_send(
+                producer,
+                record,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &raw mut err,
+            );
             if err.is_null() {
                 assert!(!future.is_null());
                 kafka_common_KafkaFuture_destroy(future);
@@ -1859,19 +2739,20 @@ mod tests {
             kafka_producer_Producer_close_with_timeout_cb(
                 view,
                 -1,
+                std::ptr::null(),
                 Some(record_rejection),
                 &rejected as *const std::sync::Mutex<Option<String>> as *mut c_void,
             );
             assert_eq!(kafka_producer_Producer__execute_callbacks(view), 1);
             assert_eq!(rejected.lock().unwrap().as_deref(), Some("The timeout cannot be negative."));
-            kafka_producer_Producer_close_with_timeout(view, -1, &raw mut err);
+            kafka_producer_Producer_close_with_timeout(view, -1, std::ptr::null(), &raw mut err);
             assert_eq!(
                 c_str_to_string(kafka_common_Error_message(err)),
                 "The timeout cannot be negative."
             );
             kafka_common_Error_destroy(err);
             err = std::ptr::null_mut();
-            kafka_producer_Producer_close_with_timeout(view, 1_000, &raw mut err);
+            kafka_producer_Producer_close_with_timeout(view, 1_000, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             assert_eq!(kafka_producer_Producer__execute_callbacks(view), 0);
             kafka_producer_KafkaProducer_destroy(producer);
@@ -1902,6 +2783,7 @@ mod tests {
             kafka_producer_Producer_send_cb(
                 view,
                 record,
+                std::ptr::null(),
                 Some(record_send),
                 &seen as *const std::sync::Mutex<Vec<Option<String>>> as *mut c_void,
             );
@@ -1922,7 +2804,7 @@ mod tests {
             wait_until("the waiter ended", || live_tasks(view) == 0);
             kafka_producer_ProducerRecord_destroy(record);
 
-            kafka_producer_Producer_close(view, &raw mut err);
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             kafka_producer_KafkaProducer_destroy(producer);
             assert_eq!(seen.lock().unwrap().len(), 1, "`cb` fired once");
@@ -1954,6 +2836,7 @@ mod tests {
             kafka_producer_Producer_send_cb(
                 view,
                 record,
+                std::ptr::null(),
                 Some(record_send),
                 &seen as *const std::sync::Mutex<Vec<Option<String>>> as *mut c_void,
             );
@@ -1968,10 +2851,93 @@ mod tests {
             kafka_producer_ProducerRecord_destroy(record);
 
             let mut err = std::ptr::null_mut();
-            kafka_producer_Producer_close(view, &raw mut err);
+            kafka_producer_Producer_close(view, std::ptr::null(), &raw mut err);
             assert!(err.is_null());
             kafka_producer_KafkaProducer_destroy(producer);
             assert_eq!(seen.lock().unwrap().len(), 1, "not a second time on destroy");
+        }
+    }
+
+    /// The interrupt points of `send` (its wait on metadata) and of `initTransactions` (its
+    /// `TransactionalRequestResult` wait), on a producer that never reaches a broker: a
+    /// cancel from another thread stops the blocking call with an `InterruptError` carrying
+    /// Java's message, long before `max.block.ms`.
+    #[test]
+    fn a_cancel_stops_send_and_init_transactions_at_their_waits() {
+        use crate::ffi::cancellation_token::{
+            INTERRUPTED, kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        use crate::ffi::error_predicates::kafka_common_Error_is_interrupt_error;
+        use crate::ffi::producer::{kafka_producer_Producer_init_transactions, kafka_producer_Producer_send};
+
+        /// Cancels a new token 200 ms after `call` starts; the error the call stored and how
+        /// long it took.
+        unsafe fn cancelled(
+            call: impl FnOnce(
+                *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+                *mut *mut kafka_common_Error_t,
+            ),
+        ) -> (String, std::time::Duration) {
+            let token = kafka_CancellationToken_new();
+            let token_ptr = crate::ffi::callback_queue::SendPtr(token as *mut c_void);
+            let canceller = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let token_ptr = token_ptr;
+                // SAFETY: Test code: the token outlives this thread, joined before it is destroyed.
+                unsafe { kafka_CancellationToken_cancel(token_ptr.get() as *const _) };
+            });
+            let mut err = std::ptr::null_mut();
+            let started = std::time::Instant::now();
+            call(token, &raw mut err);
+            let took = started.elapsed();
+            canceller.join().unwrap();
+            assert!(!err.is_null(), "the call was interrupted");
+            // SAFETY: Test code: `err` is the owned error the call stored, freed once.
+            let message = unsafe {
+                assert_eq!(kafka_common_Error_is_interrupt_error(err), 1);
+                let message = c_str_to_string(kafka_common_Error_message(err));
+                kafka_common_Error_destroy(err);
+                kafka_CancellationToken_destroy(token);
+                message
+            };
+            (message, took)
+        }
+
+        let topic = CString::new("topic").unwrap();
+        let bytes = kafka_Bytes_t::from_slice(b"v");
+        // SAFETY: Test code: every handle is live from its constructor to its single destroy.
+        unsafe {
+            let producer = unreachable_producer("60000");
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let record =
+                kafka_producer_ProducerRecord_new(topic.as_ptr(), &bytes as *const kafka_Bytes_t as *const c_void);
+            let (message, took) = cancelled(|token, err| {
+                let future = kafka_producer_Producer_send(view, record, token, err);
+                assert!(future.is_null());
+            });
+            assert_eq!(message, INTERRUPTED, "Java's new InterruptException(e) on waitOnMetadata");
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+            kafka_producer_ProducerRecord_destroy(record);
+            kafka_producer_KafkaProducer_destroy(producer);
+
+            let props = box_string_map([
+                ("bootstrap.servers", "127.0.0.1:1"),
+                ("max.block.ms", "60000"),
+                ("transactional.id", "interrupted-txn"),
+            ]);
+            let mut err = std::ptr::null_mut();
+            let config = kafka_producer_ProducerConfig_new(props, &raw mut err);
+            assert!(err.is_null());
+            kafka_Map_destroy(props);
+            let producer =
+                kafka_producer_KafkaProducer_new(config, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut err);
+            assert!(err.is_null());
+            kafka_producer_ProducerConfig_destroy(config);
+            let view = kafka_producer_KafkaProducer__as_Producer(producer);
+            let (message, took) = cancelled(|token, err| kafka_producer_Producer_init_transactions(view, token, err));
+            assert_eq!(message, "Received interrupt while awaiting InitProducerId");
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+            kafka_producer_KafkaProducer_destroy(producer);
         }
     }
 }

@@ -182,6 +182,10 @@ pub(crate) unsafe fn list_record_headers(list: *const kafka_List_t, param: &'sta
 /// - `key` - the header's key, copied
 /// - `value` - the header's value, copied; `value.data == NULL` is a `NULL` value
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("Null header keys are not permitted") if `key` is `NULL`.
@@ -212,6 +216,10 @@ pub unsafe extern "C" fn kafka_common_header_internals_RecordHeader_new(
 
 /// Returns `toString()`, as a string.
 ///
+/// # Returns
+///
+/// `toString()`, as a string.
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-header handle.
@@ -229,6 +237,10 @@ pub unsafe extern "C" fn kafka_common_header_internals_RecordHeader_to_string(
 }
 
 /// Returns the handle as the `Header` interface it implements.
+///
+/// # Returns
+///
+/// The handle as the `Header` interface it implements.
 ///
 /// # Safety
 ///

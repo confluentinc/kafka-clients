@@ -21,8 +21,15 @@
 //!      reflects produce→consume delay, not the age of a disk backlog.
 //!   2. Wait until the consumer has joined the group and been assigned
 //!      partitions (KIP-848 cold-join can take tens of seconds).
-//!   3. *Then* launch `kafka-producer-perf-test.sh` at a **fixed** throughput
-//!      (not `--throughput -1`) so latency reflects steady state.
+//!   3. *Then* start the load: a child process, this binary run again with
+//!      the hidden `--load-only` flag, producing with the Rust client's
+//!      `KafkaProducer` at a **fixed** throughput (not `--peak`) so latency
+//!      reflects steady state. The load runs outside the measured process, so
+//!      the CPU and RSS samples, and `--peak`, are the consumer's alone. The
+//!      child exits when the parent stops it (SIGTERM, SIGKILL after a grace
+//!      period) or dies (its stdin, a pipe from the parent, reaches end of
+//!      file; on Linux also `PR_SET_PDEATHSIG`). The topic is created
+//!      beforehand with the admin client.
 //!   4. Poll in a tight loop, recording each record's e2e latency into a
 //!      fixed-bucket streaming histogram (O(1) memory, no per-record alloc).
 //!   5. Every `--interval` seconds, sample the consumer process's CPU% and RSS
@@ -30,9 +37,13 @@
 //!   6. Stop after `--duration` seconds of measurement and print + persist a
 //!      final summary (overall percentiles).
 //!
-//! The value/key bytes are never copied: the deserializer returns the byte
-//! *length* (`usize`), so the poll loop only touches a counter and the record
-//! timestamp.
+//! The key and value reach the application as the client's zero-copy
+//! `BytesDeserializer` output: each `Bytes` is the record's slice of the fetch
+//! buffer, never a copy. With `DO_VERIFY=True` (the default) the per-record
+//! loop also reads every byte of the key and value, counting the bits set, and
+//! checks the partition is not negative, as the .NET harness's
+//! `PolledRecordVerifier` does; every polled record is verified, warmup
+//! included. A record with a negative partition fails the run.
 //!
 //! Run, e.g.:
 //!
@@ -41,25 +52,58 @@
 //!     --topic consumer-perf-bench --throughput 50000 --duration 120
 //! ```
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use confluent_kafka::common::Error;
-use confluent_kafka::common::serialization::Deserializer;
+use bytes::Bytes;
+use confluent_kafka::admin::{AdminClient, AdminClientConfig, CreateTopicsOptions, NewTopic};
+use confluent_kafka::common::serialization::{ByteArraySerializer, BytesDeserializer};
 use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
+use confluent_kafka::producer::{KafkaProducer, ProducerConfig, ProducerRecord};
 #[cfg(not(target_os = "linux"))]
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessesToUpdate, System};
 
-/// Zero-copy deserializer: returns the byte length instead of the bytes, so the
-/// poll loop never allocates per record. Used for both key and value.
-struct LenDeserializer;
+/// The bits set in `data`, reading each of its bytes once: eight bytes at a
+/// time, then the remainder. The same count as the .NET harness's
+/// `PolledRecordVerifier.CountOnes`.
+fn count_ones(data: &[u8]) -> u64 {
+    let (words, remainder) = data.as_chunks::<8>();
+    let mut ones: u64 = 0;
+    for &word in words {
+        ones += u64::from(u64::from_ne_bytes(word).count_ones());
+    }
+    for &rest in remainder {
+        ones += u64::from(rest.count_ones());
+    }
+    ones
+}
 
-impl Deserializer<usize> for LenDeserializer {
-    async fn deserialize(&self, _topic: &str, data: &[u8]) -> Result<usize, Error> {
-        Ok(data.len())
+/// What the harness does with each polled record under `DO_VERIFY=True`, the
+/// same for every client: it reads every byte of the key and of the value,
+/// counting the bits set, and checks that the partition is not negative. It
+/// covers every record polled, the warmup's included.
+#[derive(Default)]
+struct PolledRecordVerifier {
+    /// The records verified.
+    records: u64,
+    /// The bits set in the keys and values of the records verified.
+    ones: u64,
+    /// The records verified whose partition was negative.
+    failed: u64,
+}
+
+impl PolledRecordVerifier {
+    /// Verifies one polled record; a missing key or value counts as no bytes.
+    fn verify(&mut self, partition: i32, key: Option<&Bytes>, value: Option<&Bytes>) {
+        self.records += 1;
+        self.ones += key.map_or(0, |k| count_ones(k)) + value.map_or(0, |v| count_ones(v));
+        if partition < 0 {
+            self.failed += 1;
+        }
     }
 }
 
@@ -409,16 +453,15 @@ struct Args {
     poll_timeout_ms: u64,
     join_timeout_s: u64,
     offset_reset: String,
-    kafka_bin: String,
     results_dir: String,
     produce: bool,
     create_topic: bool,
     verbose: bool,
-    /// Run the producer at unbounded peak rate (`--throughput -1`).
+    /// Run the producer at unbounded peak rate.
     peak: bool,
     /// Topic `retention.ms` used at create time (bounds disk under peak load).
     retention_ms: i64,
-    /// Override the producer's `--num-records` (else derived from throughput×duration).
+    /// Override the producer's record count (else derived from throughput×duration).
     num_records: Option<u64>,
     /// Fetch-config overrides injected into the consumer via
     /// `ConsumerConfig::new`. `None` => use the client default.
@@ -428,18 +471,26 @@ struct Args {
     fetch_max_bytes: Option<i64>,
     max_poll_records: Option<i64>,
     /// Kafka client properties file (e.g. SASL_SSL creds for Confluent Cloud).
-    /// Merged into the consumer props AND passed to the producer via `--producer.config`.
+    /// Merged into the consumer, admin client and load producer props.
     client_config: Option<String>,
-    /// `compression.type` of the spawned load generator. `None` => its default.
+    /// `compression.type` of the load producer. `None` => its default.
     compression_type: Option<String>,
     /// Where to also write the run's summary in the shape the producer
     /// harnesses' `results.json` has (read by `cargo xtask perf-cloud`).
     results_file: Option<String>,
+    /// Fail the run when the measured p99 latency exceeds it (ms); 0 = off.
+    p99_limit_ms: u64,
+    /// The hidden `--load-only`: run only the load producer (the child
+    /// process the measuring parent starts).
+    load_only: bool,
+    /// `DO_VERIFY` from the environment: on (the default) only for exactly
+    /// `True`, as the producer perf test reads it. Reads every polled key and
+    /// value and checks the partitions.
+    do_verify: bool,
 }
 
 impl Args {
     fn parse() -> Result<Self, String> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let ts = now_millis();
         let mut a = Args {
             bootstrap: "localhost:9092".to_string(),
@@ -454,7 +505,6 @@ impl Args {
             poll_timeout_ms: 500,
             join_timeout_s: 120,
             offset_reset: "latest".to_string(),
-            kafka_bin: format!("{home}/dev/opensource/kafka/bin"),
             results_dir: "consumer-perf/results".to_string(),
             produce: true,
             create_topic: true,
@@ -470,6 +520,9 @@ impl Args {
             client_config: None,
             compression_type: None,
             results_file: None,
+            p99_limit_ms: 0,
+            load_only: false,
+            do_verify: std::env::var("DO_VERIFY").unwrap_or_else(|_| "True".to_string()) == "True",
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -487,7 +540,6 @@ impl Args {
                 "--poll-timeout-ms" => a.poll_timeout_ms = parse_value(&arg, next()?)?,
                 "--join-timeout" => a.join_timeout_s = parse_value(&arg, next()?)?,
                 "--offset-reset" => a.offset_reset = next()?,
-                "--kafka-bin" => a.kafka_bin = next()?,
                 "--results-dir" => a.results_dir = next()?,
                 "--no-produce" => a.produce = false,
                 "--no-create-topic" => a.create_topic = false,
@@ -503,7 +555,7 @@ impl Args {
                 "--client-config" => a.client_config = Some(next()?),
                 "--compression-type" => {
                     let codec = next()?;
-                    // The load generator's output is discarded, so reject a typo here.
+                    // Rejected here rather than by the load producer's config.
                     if !matches!(codec.as_str(), "none" | "gzip" | "snappy" | "lz4" | "zstd") {
                         return Err(format!(
                             "invalid --compression-type '{codec}' (expected one of: none, gzip, snappy, lz4, zstd)"
@@ -512,6 +564,8 @@ impl Args {
                     a.compression_type = Some(codec);
                 },
                 "--results-file" => a.results_file = Some(next()?),
+                "--p99-limit-ms" => a.p99_limit_ms = parse_value(&arg, next()?)?,
+                "--load-only" => a.load_only = true,
                 "--help" | "-h" => return Err("help".to_string()),
                 other => return Err(format!("unknown argument: {other}")),
             }
@@ -545,13 +599,12 @@ fn print_usage() {
                --poll-timeout-ms <MS>    poll() timeout (default: 500)\n  \
                --join-timeout <SECONDS>  Max wait for partition assignment (default: 120)\n  \
                --offset-reset <latest|earliest>  auto.offset.reset (default: latest)\n  \
-               --kafka-bin <DIR>         Kafka bin dir (default: ~/dev/opensource/kafka/bin)\n  \
                --results-dir <DIR>       Output dir (default: consumer-perf/results)\n  \
                --no-produce              Don't launch a producer (drive it externally)\n  \
                --no-create-topic         Don't create/verify the topic\n  \
-               --peak                    Run the producer unbounded (--throughput -1); saturates the consumer\n  \
+               --peak                    Run the producer unbounded; saturates the consumer\n  \
                --retention-ms <MS>       Topic retention.ms at create time (default: 3600000; lower bounds disk under peak)\n  \
-               --num-records <N>         Override producer --num-records (default: throughput×(duration+30)+warmup)\n  \
+               --num-records <N>         Override the producer's record count (default: throughput×(duration+30)+warmup)\n  \
                --fetch-min-bytes <N>     fetch.min.bytes (client default 1)\n  \
                --fetch-max-wait-ms <N>   fetch.max.wait.ms (client default 500)\n  \
                --max-partition-fetch-bytes <N>  max.partition.fetch.bytes (client default 1MB)\n  \
@@ -560,111 +613,235 @@ fn print_usage() {
                --compression-type <CODEC>  Producer compression.type: none|gzip|snappy|lz4|zstd (default: producer default)\n  \
                --client-config <FILE>    Client properties file (e.g. SASL), also given to the producer\n  \
                --results-file <FILE>     Also write the summary as results.json (perf-cloud's shape)\n  \
-           -v, --verbose                 Log every poll (record counts / heartbeats)\n"
+               --p99-limit-ms <MS>       Fail when the p99 latency exceeds it, 0 for no limit (default: 0)\n  \
+           -v, --verbose                 Log every poll (record counts / heartbeats)\n\n\
+         ENVIRONMENT:\n  \
+           DO_VERIFY=<True|...>          Read every polled key and value, check partitions; on only for True (default: True)\n"
     );
 }
 
-/// Creates (or verifies) the topic via `kafka-topics.sh`. Best-effort: a
+/// Reads `--client-config`: `key=value` lines, `#` comments and blank lines
+/// skipped, both sides trimmed.
+fn load_client_config(path: &str) -> Result<Vec<(String, String)>, String> {
+    let content = std::fs::read_to_string(path).map_err(|e| format!("failed to read --client-config {path}: {e}"))?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect())
+}
+
+/// Creates (or verifies) the topic with the admin client. Best-effort: a
 /// failure here is non-fatal (the topic may already exist, or auto-create may
 /// be on); we log and continue.
-fn ensure_topic(args: &Args) {
-    let bin = format!("{}/kafka-topics.sh", args.kafka_bin);
+async fn ensure_topic(args: &Args, client_config: &[(String, String)]) {
     println!(">>> Ensuring topic '{}' ({} partitions)...", args.topic, args.partitions);
+    // The client config authenticates topic creation as the consumer and the
+    // load producer.
+    let mut props = HashMap::from([("bootstrap.servers".to_string(), args.bootstrap.clone())]);
+    props.extend(client_config.iter().cloned());
+    let admin = match AdminClientConfig::new(&props).and_then(AdminClient::create) {
+        Ok(admin) => admin,
+        Err(e) => {
+            println!("    WARN: could not create the admin client: {e} (continuing)");
+            return;
+        },
+    };
     // Roll segments at 512 MB so retention can actually purge old data during a
-    // long high-throughput run (bounds disk under --peak).
-    let retention_cfg = format!("retention.ms={}", args.retention_ms);
-    // Replication factor is left to the broker default (a hardcoded RF=1 is
-    // rejected by Confluent Cloud), matching the librdkafka/Java arms and the
-    // Python harness's recreate_topic.
-    let mut topic_args: Vec<String> = vec![
-        "--bootstrap-server".into(),
-        args.bootstrap.clone(),
-        "--create".into(),
-        "--topic".into(),
-        args.topic.clone(),
-        "--partitions".into(),
-        args.partitions.to_string(),
-        "--config".into(),
-        retention_cfg,
-        "--config".into(),
-        "segment.bytes=536870912".into(),
-        "--if-not-exists".into(),
-    ];
-    // Forward the client config so topic creation authenticates like the
-    // consumer and the spawned load generator already do.
-    if let Some(cfg) = &args.client_config {
-        topic_args.push("--command-config".into());
-        topic_args.push(cfg.clone());
+    // long high-throughput run (bounds disk under --peak). The replication
+    // factor is left to the broker default (a hardcoded RF=1 is rejected by
+    // Confluent Cloud), matching the librdkafka/Java arms and the Python
+    // harness's recreate_topic.
+    let configs = BTreeMap::from([
+        ("retention.ms".to_string(), args.retention_ms.to_string()),
+        ("segment.bytes".to_string(), "536870912".to_string()),
+    ]);
+    let partitions = i32::try_from(args.partitions).unwrap_or(i32::MAX);
+    let topic = NewTopic::with_num_partitions_replication_factor(args.topic.clone(), Some(partitions), None)
+        .set_configs(Some(configs));
+    let result = admin.create_topics_with_options(&[topic], CreateTopicsOptions::new());
+    match result.all().get().await {
+        Ok(()) => println!("    topic ready"),
+        Err(e) if e.is_topic_exists_error() => println!("    (topic already exists)"),
+        Err(e) => println!("    WARN: could not create the topic: {e} (continuing)"),
     }
-    let status = Command::new(&bin)
-        .args(&topic_args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match status {
-        Ok(s) if s.success() => println!("    topic ready"),
-        Ok(_) => println!("    (topic create returned non-zero; assuming it already exists)"),
-        Err(e) => println!("    WARN: could not run {bin}: {e} (continuing)"),
+    admin.close().await;
+}
+
+/// The load child, as the measuring parent sees it: this binary run again with
+/// `--load-only`, producing with the Rust client's `KafkaProducer` at a fixed
+/// throughput (`--peak`: unbounded), `acks=1`, `--message-size` values and
+/// `--compression-type`. It produces enough records to cover warmup + the full
+/// measurement window plus slack, so the stream never dries up
+/// mid-measurement. Dropping it stops the child, on an error return too.
+struct Load {
+    child: Option<Child>,
+}
+
+impl Load {
+    fn start(args: &Args) -> Result<Self, String> {
+        // Records must outlast warmup + the measurement window. For a fixed rate,
+        // derive from throughput×duration + slack (override with --num-records).
+        let total_records = args
+            .num_records
+            .unwrap_or_else(|| args.throughput * (args.duration_s + 30) + args.warmup_messages);
+        // `-1` = unbounded peak (kafka-producer-perf-test's convention).
+        let throughput_arg = if args.peak {
+            "-1".to_string()
+        } else {
+            args.throughput.to_string()
+        };
+        println!(
+            ">>> Launching producer: throughput={} ({}), {} bytes, ~{} records, compression={}",
+            throughput_arg,
+            if args.peak { "PEAK/unbounded" } else { "fixed msg/s" },
+            args.message_size,
+            total_records,
+            args.compression_type.as_deref().unwrap_or("default")
+        );
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
+        let mut command = Command::new(exe);
+        command
+            .arg("--load-only")
+            .args(["--bootstrap", &args.bootstrap, "--topic", &args.topic])
+            .args(["--throughput", &args.throughput.to_string()])
+            .args(["--message-size", &args.message_size.to_string()])
+            .args(["--num-records", &total_records.to_string()]);
+        if args.peak {
+            command.arg("--peak");
+        }
+        if let Some(codec) = &args.compression_type {
+            command.args(["--compression-type", codec]);
+        }
+        if let Some(path) = &args.client_config {
+            command.args(["--client-config", path]);
+        }
+        // The child's stdin is a pipe whose write end only this process
+        // holds, so its end of file tells the child this process ended.
+        let child = command
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start the load process: {e}"))?;
+        Ok(Self { child: Some(child) })
+    }
+
+    /// Whether the child has exited on its own, which it does only on a
+    /// failure: how it exited.
+    fn exited(&mut self) -> Option<String> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                Some(format!("the load process exited: {status}"))
+            },
+            _ => None,
+        }
+    }
+
+    /// Stops the child, dropping what it still has queued, as killing the load
+    /// generator did: SIGTERM, then SIGKILL if it has not exited within 5 s.
+    fn stop(&mut self) {
+        let Some(mut child) = self.child.take() else { return };
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: kill(2) on our own unreaped child; no memory is involved.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                _ => return,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
-/// Spawns `kafka-producer-perf-test.sh` at a fixed throughput. Produces enough
-/// records to cover warmup + the full measurement window plus slack, so the
-/// stream never dries up mid-measurement.
-fn spawn_producer(args: &Args) -> std::io::Result<Child> {
-    let bin = format!("{}/kafka-producer-perf-test.sh", args.kafka_bin);
-    // Records must outlast warmup + the measurement window. For --peak the rate
-    // is unbounded, so size num-records to a large count that won't be exhausted
-    // within the window (override with --num-records). For a fixed rate, derive
-    // from throughput×duration + slack.
-    let total_records = args
-        .num_records
-        .unwrap_or_else(|| args.throughput * (args.duration_s + 30) + args.warmup_messages);
-    // `-1` = unbounded peak (kafka-producer-perf-test convention).
-    let throughput_arg = if args.peak {
-        "-1".to_string()
-    } else {
-        args.throughput.to_string()
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The `--load-only` child: produces `--num-records` records to `--topic` at
+/// `--throughput` records/s (`--peak`: unbounded), then keeps the producer,
+/// delivering what it queued, until the parent stops it. SIGTERM keeps its
+/// default action, so the parent's stop ends the child at once.
+async fn load_only(args: Args) -> Result<(), String> {
+    // The end of stdin, a pipe from the parent: the parent closed it or died.
+    std::thread::spawn(|| {
+        let mut byte = [0u8; 1];
+        loop {
+            match std::io::stdin().read(&mut byte) {
+                Ok(0) => std::process::exit(0),
+                Err(e) if e.kind() != std::io::ErrorKind::Interrupted => std::process::exit(0),
+                _ => {},
+            }
+        }
+    });
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl(2) with integer arguments only.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+    }
+    let client_config = match &args.client_config {
+        Some(path) => load_client_config(path)?,
+        None => Vec::new(),
     };
-    println!(
-        ">>> Launching producer: throughput={} ({}), {} bytes, ~{} records, compression={}",
-        throughput_arg,
-        if args.peak { "PEAK/unbounded" } else { "fixed msg/s" },
-        args.message_size,
-        total_records,
-        args.compression_type.as_deref().unwrap_or("default")
-    );
-    let mut pargs: Vec<String> = vec![
-        "--topic".into(),
-        args.topic.clone(),
-        "--num-records".into(),
-        total_records.to_string(),
-        "--record-size".into(),
-        args.message_size.to_string(),
-        "--throughput".into(),
-        throughput_arg.clone(),
-    ];
-    if let Some(ref path) = args.client_config {
-        // SASL_SSL (or other) client properties for the producer; bootstrap +
-        // security come from the file. acks via --producer-props.
-        pargs.push("--producer.config".into());
-        pargs.push(path.clone());
-        pargs.push("--producer-props".into());
-        pargs.push("acks=1".into());
-    } else {
-        pargs.push("--producer-props".into());
-        pargs.push(format!("bootstrap.servers={}", args.bootstrap));
-        pargs.push("acks=1".into());
+    // Bootstrap, then the client config (SASL_SSL etc.), then acks=1 and the
+    // compression.
+    let mut props = HashMap::from([
+        ("bootstrap.servers".to_string(), args.bootstrap.clone()),
+        ("client.id".to_string(), "consumer-perf-load".to_string()),
+    ]);
+    props.extend(client_config);
+    props.insert("acks".to_string(), "1".to_string());
+    if let Some(codec) = &args.compression_type {
+        props.insert("compression.type".to_string(), codec.clone());
     }
-    // Both branches end with `--producer-props`, which takes every k=v after it.
-    if let Some(ref codec) = args.compression_type {
-        pargs.push(format!("compression.type={codec}"));
+    let producer = ProducerConfig::new(&props)
+        .and_then(|config| {
+            KafkaProducer::<Vec<u8>, Vec<u8>>::new(config, ByteArraySerializer::new(), ByteArraySerializer::new())
+        })
+        .map_err(|e| format!("failed to create the producer: {e}"))?;
+    let value: Vec<u8> = (0..args.message_size)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    let total_records = args.num_records.unwrap_or(0);
+    let start = Instant::now();
+    // The rate is checked every `step` records: often enough for a smooth
+    // rate, rarely enough to cost nothing at a high one.
+    let step = (args.throughput / 1000).max(1);
+    let mut errors = 0u64;
+    for sent in 1..=total_records {
+        let record: ProducerRecord<&[u8], &[u8]> = ProducerRecord::new(args.topic.clone(), Some(value.as_slice()));
+        // The delivery is not waited for: the record's future is dropped.
+        if let Err(e) = producer.send(record, None).await {
+            if errors == 0 {
+                eprintln!("load: send failed: {e}");
+            }
+            errors += 1;
+        }
+        if !args.peak && args.throughput > 0 && sent % step == 0 {
+            let due = start + Duration::from_secs_f64(sent as f64 / args.throughput as f64);
+            tokio::time::sleep_until(due.into()).await;
+        }
     }
-    Command::new(&bin)
-        .args(&pargs)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    if errors > 1 {
+        eprintln!("load: {errors} sends failed");
+    }
+    // The records sent are delivered while the parent measures; the parent
+    // ends this process.
+    std::future::pending::<()>().await;
+    drop(producer);
+    Ok(())
 }
 
 #[tokio::main]
@@ -694,6 +871,13 @@ async fn main() {
         },
     };
 
+    if args.load_only {
+        if let Err(e) = load_only(args).await {
+            eprintln!("load: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(e) = run(args).await {
         eprintln!("benchmark failed: {e}");
         std::process::exit(1);
@@ -712,10 +896,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     println!("Msg size:    {} bytes", args.message_size);
     println!("Warmup:      {} messages", args.warmup_messages);
     println!("Interval:    {} s", args.interval_s);
+    println!("Verify:      {}", if args.do_verify { "on (DO_VERIFY=True)" } else { "off" });
     println!("{}", "=".repeat(70));
 
+    let client_config = match &args.client_config {
+        Some(path) => load_client_config(path)?,
+        None => Vec::new(),
+    };
     if args.create_topic {
-        ensure_topic(&args);
+        ensure_topic(&args, &client_config).await;
     }
 
     // KIP-848 ("consumer") protocol only. `latest` (default) so we measure live
@@ -726,7 +915,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // The config is built from one properties map: bootstrap, the fetch flags
     // given (a fetch setting left unset keeps the client default), the
     // --client-config file, then the fixed keys below.
-    let mut props: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut props: HashMap<String, String> = HashMap::new();
     props.insert("bootstrap.servers".to_string(), args.bootstrap.clone());
     if let Some(v) = args.fetch_min_bytes {
         props.insert("fetch.min.bytes".to_string(), v.to_string());
@@ -744,17 +933,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         props.insert("max.poll.records".to_string(), v.to_string());
     }
     if let Some(ref path) = args.client_config {
-        let content =
-            std::fs::read_to_string(path).map_err(|e| format!("failed to read --client-config {path}: {e}"))?;
-        for line in content.lines() {
-            let l = line.trim();
-            if l.is_empty() || l.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = l.split_once('=') {
-                props.insert(k.trim().to_string(), v.trim().to_string());
-            }
-        }
+        props.extend(client_config.iter().cloned());
         println!("Client config: loaded {path} (SASL/SSL etc.)");
     }
     println!(
@@ -788,7 +967,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // count of one poll() that returned >=1 record.
     let mut rpp = RecordsPerPoll::new();
 
-    let mut consumer = KafkaConsumer::<usize, usize>::new(config, LenDeserializer, LenDeserializer)?;
+    let mut consumer = KafkaConsumer::<Bytes, Bytes>::new(config, BytesDeserializer::new(), BytesDeserializer::new())?;
+    // DO_VERIFY=True: the per-record loop reads each polled key and value and
+    // checks its partition.
+    let mut verifier = args.do_verify.then(PolledRecordVerifier::default);
 
     consumer.subscribe_with_topics(vec![args.topic.clone()]).await?;
     println!("\n>>> Subscribed; waiting for partition assignment (KIP-848 join)...");
@@ -857,10 +1039,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Start the live producer now that the consumer is polling at the live edge.
-    let mut producer: Option<Child> = if args.produce {
-        match spawn_producer(&args) {
-            Ok(child) => Some(child),
-            Err(e) => return Err(format!("failed to launch producer ({e}); is --kafka-bin correct?").into()),
+    let mut load: Option<Load> = if args.produce {
+        match Load::start(&args) {
+            Ok(load) => Some(load),
+            Err(e) => return Err(format!("failed to launch producer ({e})").into()),
         }
     } else {
         println!(">>> --no-produce: drive the producer externally now.");
@@ -913,6 +1095,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         polls += 1;
 
         if records.is_empty() {
+            if let Some(message) = load.as_mut().and_then(Load::exited) {
+                return Err(message.into());
+            }
             if Instant::now() >= no_data_deadline && messages_consumed == 0 {
                 return Err("no records received within 120s (producer not running?)".into());
             }
@@ -929,9 +1114,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        // Tight per-record loop: count, skip warmup, record e2e latency. No key/
-        // value decode or assignment lookups — the LenDeserializer already ran in
-        // the client, and bytes are derived from the fixed record size at summary.
+        // Tight per-record loop: verify (DO_VERIFY), count, skip warmup, record
+        // e2e latency. No assignment lookups; the BytesDeserializer already ran
+        // in the client, and bytes are derived from the fixed record size at
+        // summary.
         // Track the records-per-poll distribution over the measurement window
         // (post-warmup, non-empty polls only).
         if warmup_complete {
@@ -941,6 +1127,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let q0 = Instant::now();
         let poll_now = now_millis();
         for record in &records {
+            // Every polled record, the warmup's included.
+            if let Some(v) = verifier.as_mut() {
+                v.verify(record.partition(), record.key(), record.value());
+            }
             messages_consumed += 1;
             if messages_consumed <= args.warmup_messages {
                 if messages_consumed == args.warmup_messages {
@@ -1010,14 +1200,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let measured_duration_s = measure_start.elapsed().as_secs_f64();
 
     // Stop the producer (it may still be producing its slack records).
-    if let Some(child) = producer.as_mut() {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(mut load) = load.take() {
+        load.stop();
     }
 
-    // Bytes derived from the fixed producer record size (kafka-producer-perf-test
-    // emits exactly --record-size payloads), so the per-record loop never reads
-    // key/value at all.
+    // Bytes derived from the fixed producer record size (the load produces
+    // exactly --message-size payloads), whether or not DO_VERIFY reads the
+    // key and value.
     let total_bytes = overall.count as u128 * args.message_size as u128;
 
     // Bottleneck localization: share of wall time in poll() vs. our processing.
@@ -1062,6 +1251,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         measured_duration_s,
         args.warmup_messages,
         &rpp,
+        verifier.as_ref(),
         cpu_avg,
         cpu_min_out,
         cpu_max,
@@ -1078,8 +1268,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = consumer.close().await {
         eprintln!("warning: closing the consumer failed: {e}");
     }
+    if let Some(v) = verifier.as_ref().filter(|v| v.failed > 0) {
+        eprintln!("FAIL: {} polled records had a negative partition", v.failed);
+        std::process::exit(1);
+    }
     if overall.count == 0 {
         return Err("no records measured".into());
+    }
+    let p99 = overall.percentile(99.0);
+    if args.p99_limit_ms > 0 && p99 > args.p99_limit_ms as i64 {
+        return Err(format!("p99 latency {p99} ms exceeds {} ms budget", args.p99_limit_ms).into());
     }
     Ok(())
 }
@@ -1126,6 +1324,7 @@ fn write_summary(
     duration_s: f64,
     warmup: u64,
     rpp: &RecordsPerPoll,
+    verifier: Option<&PolledRecordVerifier>,
     cpu_avg: f64,
     cpu_min: f64,
     cpu_max: f64,
@@ -1163,6 +1362,13 @@ fn write_summary(
     );
     println!("CPU (% one core):  avg={cpu_avg:.1} min={cpu_min:.1} max={cpu_max:.1}");
     println!("RSS (MB, current): avg={rss_avg:.1} min={rss_min:.1} max={rss_max:.1}");
+    // Every record polled, the warmup's included.
+    if let Some(v) = verifier {
+        println!(
+            "Verified records:  {} polled  (bits set: {}, failed: {})",
+            v.records, v.ones, v.failed
+        );
+    }
     println!("{}", "=".repeat(70));
 
     let rpp_n = rpp.count;
@@ -1205,7 +1411,7 @@ fn write_summary(
                     "\"p90\": {p90}, \"p95\": {p95}, \"p99\": {p99}, \"p999\": {p999}, ",
                     "\"max\": {max}}},\n",
                     "  \"cpu_avg_pct\": {cpu_avg:.2},\n",
-                    "  \"rss_avg_kib\": {rss_avg_kib:.2}\n",
+                    "  \"rss_avg_kib\": {rss_avg_kib:.2}{verify}\n",
                     "}}\n"
                 ),
                 topic = topic,
@@ -1223,6 +1429,10 @@ fn write_summary(
                 max = max,
                 cpu_avg = cpu_avg,
                 rss_avg_kib = rss_avg_kib,
+                verify = verifier.map_or(String::new(), |v| format!(
+                    ",\n  \"verify\": {{\n    \"records\": {},\n    \"ones\": {},\n    \"failed\": {}\n  }}",
+                    v.records, v.ones, v.failed
+                )),
             ),
         )?;
     }
@@ -1269,4 +1479,47 @@ fn write_config(run_dir: &Path, args: &Args) -> std::io::Result<()> {
             .as_deref()
             .map_or("null".to_string(), |c| format!("\"{c}\"")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bits set over the slow per-byte path, as the reference.
+    fn count_ones_bytewise(data: &[u8]) -> u64 {
+        data.iter().map(|b| u64::from(b.count_ones())).sum()
+    }
+
+    #[test]
+    fn count_ones_empty() {
+        assert_eq!(count_ones(&[]), 0);
+    }
+
+    #[test]
+    fn count_ones_shorter_than_a_word() {
+        assert_eq!(count_ones(&[0xff, 0x01, 0x80]), 10);
+    }
+
+    #[test]
+    fn count_ones_exact_words() {
+        assert_eq!(count_ones(&[0xff; 16]), 128);
+        let data: Vec<u8> = (0..64u8).collect();
+        assert_eq!(count_ones(&data), count_ones_bytewise(&data));
+    }
+
+    #[test]
+    fn count_ones_words_and_remainder() {
+        assert_eq!(count_ones(&[0xff; 11]), 88);
+        let data: Vec<u8> = (0..=255u8).cycle().take(1027).collect();
+        assert_eq!(count_ones(&data), count_ones_bytewise(&data));
+    }
+
+    #[test]
+    fn verifier_counts_missing_key_as_empty_and_negative_partitions() {
+        let mut v = PolledRecordVerifier::default();
+        let value = Bytes::from_static(&[0x0f, 0xf0, 0xff]);
+        v.verify(0, None, Some(&value));
+        v.verify(-1, Some(&Bytes::from_static(&[0x01])), None);
+        assert_eq!((v.records, v.ones, v.failed), (2, 17, 1));
+    }
 }

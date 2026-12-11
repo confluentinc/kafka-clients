@@ -39,8 +39,8 @@ pub struct kafka_consumer_GroupProtocol_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_consumer_GroupProtocol_e {
-    kafka_consumer_GroupProtocol_CLASSIC,
-    kafka_consumer_GroupProtocol_CONSUMER,
+    kafka_consumer_GroupProtocol_CLASSIC = 0,
+    kafka_consumer_GroupProtocol_CONSUMER = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_consumer_GroupProtocol_e`] returns beside the error it
@@ -84,6 +84,10 @@ pub(crate) unsafe fn value_of(protocol: *const kafka_consumer_GroupProtocol_t, p
 }
 
 /// Returns `GroupProtocol.CLASSIC`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupProtocol.CLASSIC`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_consumer_GroupProtocol_classic() -> *const kafka_consumer_GroupProtocol_t {
@@ -91,6 +95,10 @@ pub extern "C" fn kafka_consumer_GroupProtocol_classic() -> *const kafka_consume
 }
 
 /// Returns `GroupProtocol.CONSUMER`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupProtocol.CONSUMER`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_consumer_GroupProtocol_consumer() -> *const kafka_consumer_GroupProtocol_t {
@@ -98,6 +106,10 @@ pub extern "C" fn kafka_consumer_GroupProtocol_consumer() -> *const kafka_consum
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///

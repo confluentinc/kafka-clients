@@ -125,7 +125,7 @@ public sealed class PublicAdminListGroupsResultTests
 
     private static KafkaException Error(string message) => new KafkaException(message);
 
-    private static SafeAdminResultHandle NoResult() => new SafeAdminResultHandle(IntPtr.Zero, NoDestroy);
+    private static SafeAdminResultHandle NoResult() => new SafeAdminResultHandle(IntPtr.Zero, NoDestroy, client: null);
 
     private static void NoDestroy(IntPtr result, ref IntPtr outErr)
     {

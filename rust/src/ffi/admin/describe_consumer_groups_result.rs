@@ -152,6 +152,10 @@ pub unsafe extern "C" fn kafka_admin_DescribeConsumerGroupsResult_all(
 /// - `futures` - a map of `const char *` group ids to `const kafka_common_KafkaFuture_t *` whose
 ///   value is a `kafka_admin_ConsumerGroupDescription_t *`, copied during the call
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `futures` is `NULL`

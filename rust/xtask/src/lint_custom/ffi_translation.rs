@@ -109,17 +109,21 @@
 //!     the default), a bare `unsafe extern "C" fn(..)` otherwise, and the
 //!     `_new` parameter is always the bare typedef name (cbindgen does not
 //!     see through `Option<alias>` in a signature); an async method's
-//!     `_fn_t` returns nothing and takes a trailing `int64_t callback_id`,
+//!     `_fn_t` returns nothing and takes a trailing
+//!     `const kafka_CancellationToken_t *cancellation_token, int64_t callback_id`,
 //!     except on an async-only interface ([`ASYNC_ONLY_INTERFACES`]), which
 //!     has no `_new` and no `_fn_t`s but `_new_async` with one reported-form
 //!     `_async_fn_t` per method, `__is_async` and its own
-//!     `__set_callback_result`;
+//!     `__set_callback_result`, and on an interface with both forms
+//!     ([`SYNC_AND_ASYNC_INTERFACES`]), which has `_new` with synchronous
+//!     `_fn_t`s and `_new_async` with reported-form `_async_fn_t`s;
 //!   - a client trait ([`CLIENT_TRAITS`]): `__execute_callbacks`,
-//!     `__set_callbacks_notify` with its `_callbacks_notify_fn_t`, and
+//!     `__pending_callbacks`, `__set_callbacks_notify` with its
+//!     `_callbacks_notify_fn_t`, and
 //!     `__set_callback_result(self, callback_id, result, error)` when it
 //!     accepts an interface with an async method or runs a reported
 //!     interface ([`REPORTED_INTERFACES`]) (the double
-//!     underscore on all three: derived by convention, no Java counterpart);
+//!     underscore on all four: derived by convention, no Java counterpart);
 //!   - `impl Trait for Struct`, both with a handle:
 //!     `<struct prefix>__as_<Trait>` returning the borrowed interface view,
 //!     `*mut` on both sides when a trait method takes `&mut self` (a view
@@ -145,7 +149,9 @@
 //! queued twins of sync methods whose C form drains the submission queue
 //! ([`C_ONLY_DRAINING_CB_TWINS`]) have no async Rust method behind them; the
 //! consumer state reads the C handle's single-owner guard can refuse
-//! ([`C_GUARDED_READS`]) are fallible in C only; an `Option<i64>` whose
+//! ([`C_GUARDED_READS`]) are fallible in C only, and so are the mock's
+//! methods that complete a record, whose C form reports what the record's
+//! synchronous callback stored ([`C_CALLBACK_RUNNERS`]); an `Option<i64>` whose
 //! values include `-1` ([`C_PRESENCE_FLAG_OPTIONALS`]) crosses as a presence
 //! flag and an out-parameter instead of a `-1` sentinel; a live map's
 //! snapshot ([`C_SNAPSHOT_ITERATORS`]) crosses as an iterator over it; the factories of an error
@@ -157,9 +163,12 @@
 //! struct generic over a closure (`ClosureMeasurable<F>`, a Java lambda's
 //! stand-in) expects nothing, since C implements the trait's interface
 //! instead; a reported interface ([`REPORTED_INTERFACES`], Java's
-//! `Callback`) has each `_fn_t` take a trailing `callback_id` instead of
-//! returning, adds the client's `__set_callback_result` to the expected
-//! surface and gives each invoker a `_cb` twin and `_cb_t`.
+//! `Callback`) adds the client's `__set_callback_result` to the expected
+//! surface and gives each invoker a `_cb` twin and `_cb_t`; an interface with
+//! both forms ([`SYNC_AND_ASYNC_INTERFACES`]) has a synchronous `_new` beside
+//! the queued `_new_async`, whose `_async_fn_t`s take a trailing `callback_id`
+//! and no cancellation token; the per-record context of a synchronous delivery
+//! callback ([`C_ONLY_RECORD_OPAQUE`]) has no Rust item behind it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -239,6 +248,42 @@ fn is_async_only(prefix: &str) -> bool {
     ASYNC_ONLY_INTERFACES.contains(&prefix)
 }
 
+/// Interfaces a C implementation registers in either form: `<prefix>_new`
+/// takes one synchronous `_fn_t` per method, complete when it returns and
+/// called where the client or the future completes, and `<prefix>_new_async`
+/// one reported-form `_async_fn_t` per method, queued on the client's
+/// callback queue with a `callback_id`. `confluent_kafka.h` declares the
+/// first, for C programs, `confluent_kafka_bindings.h` both
+/// (`check-c-header-callback-queue`).
+///
+/// No call runs their methods, which fire when a record or a future
+/// completes, so neither form takes a cancellation token: the synchronous
+/// form is the plain one (the value returned, the error stored in `out_err`,
+/// which it always takes, as a C implementation reports Java's method
+/// throwing there also when the Rust method returns no `Result`) and the
+/// asynchronous form takes the same parameters and a trailing `callback_id`. A reported interface among them ([`REPORTED_INTERFACES`],
+/// Java's `Callback`) reports through its client's `__set_callback_result`;
+/// the other (`KafkaFuture.BaseFunction`) belongs to no client and reports
+/// through its own `<prefix>__set_callback_result(callback_id, result, error)`,
+/// which takes no handle.
+const SYNC_AND_ASYNC_INTERFACES: &[&str] = &["kafka_producer_Callback", "kafka_common_KafkaFuture_BaseFunction"];
+
+/// Whether the interface with C prefix `prefix` has both forms.
+fn is_sync_and_async(prefix: &str) -> bool {
+    SYNC_AND_ASYNC_INTERFACES.contains(&prefix)
+}
+
+/// The per-record context of a synchronous delivery callback: one handle
+/// serves every record (as one Java `Callback` object may be passed to many
+/// sends), so C attaches each record's context to the record and reads it
+/// back from the metadata the callback receives. Rust and Java capture it in
+/// the callback instead, so no Rust item is behind them (the double
+/// underscore: derived by convention, no Java counterpart).
+const C_ONLY_RECORD_OPAQUE: &[&str] = &[
+    "kafka_producer_ProducerRecord__set_opaque",
+    "kafka_producer_RecordMetadata__opaque",
+];
+
 /// C items with no Rust item behind them that CLAUDE.md §4 presupposes: a C
 /// caller classifies an error "beyond its numeric code" through the
 /// predicates, so the numeric code itself — `kafka_common_Error__enum` and the
@@ -270,6 +315,54 @@ const C_SNAPSHOT_ITERATORS: &[(&str, &str)] = &[(
     "kafka_common_metrics_MetricsView_iterator",
 )];
 
+/// The functions of the package-less `kafka_CancellationToken_t` (CLAUDE.md
+/// §4, "Cancellation token"), which no Rust item derives: `_new`, `_cancel`,
+/// `_is_cancelled`, `_on_cancel` with its `_on_cancel_fn_t`,
+/// `_remove_on_cancel` and `_destroy`.
+fn cancellation_token_functions(items: &mut BTreeMap<String, Expected>, file: &str) {
+    const TOKEN: &str = "kafka_CancellationToken";
+    let this = |mutable: bool| Param::new("self", format!("{} {TOKEN}_t", if mutable { "*mut" } else { "*const" }));
+    let functions = [
+        ("new", Sig { params: vec![], ret: Some(format!("*mut {TOKEN}_t")) }),
+        ("cancel", Sig { params: vec![this(false)], ret: None }),
+        ("is_cancelled", Sig { params: vec![this(false)], ret: Some("i8".to_string()) }),
+        (
+            "on_cancel",
+            Sig {
+                params: vec![
+                    this(false),
+                    Param::new(
+                        "fn",
+                        CType::FnPtr { name: format!("{TOKEN}_on_cancel_fn_t"), nullable: true }.render(),
+                    ),
+                    Param::new("opaque", "*mut c_void".to_string()),
+                ],
+                ret: Some("i64".to_string()),
+            },
+        ),
+        (
+            "remove_on_cancel",
+            Sig { params: vec![this(false), Param::new("id", "i64".to_string())], ret: None },
+        ),
+        ("destroy", Sig { params: vec![this(true)], ret: None }),
+    ];
+    for (name, sig) in functions {
+        items.insert(
+            format!("{TOKEN}_{name}"),
+            Expected { shape: Shape::Fn(sig), file: file.to_string() },
+        );
+    }
+    items.insert(
+        format!("{TOKEN}_on_cancel_fn_t"),
+        Expected {
+            shape: Shape::FnPtr {
+                sig: Sig { params: vec![Param::new("opaque", "*mut c_void".to_string())], ret: None },
+            },
+            file: file.to_string(),
+        },
+    );
+}
+
 /// Replaces each expected snapshot method of [`C_SNAPSHOT_ITERATORS`] with its
 /// iterator export: same parameters, returning an owned `kafka_Iterator_t`.
 fn snapshot_iterators(items: &mut BTreeMap<String, Expected>) {
@@ -294,6 +387,19 @@ const C_GUARDED_READS: &[&str] = &[
     "kafka_consumer_Consumer_group_metadata",
     "kafka_consumer_Consumer_paused",
     "kafka_consumer_Consumer_subscription",
+];
+
+/// `MockProducer` methods that are infallible in Rust and declare no throw in
+/// Java, but run a record's delivery callback with no `try`
+/// (`MockProducer.Completion#complete`), so Java's method throws what the
+/// callback throws and a Rust callback's panic unwinds out of the Rust one. A
+/// synchronous C callback reports its failure through its `out_err`, so the C
+/// form is fallible: it takes `out_err`, where it stores that error, and
+/// returns the value. The mock's `flush`, `send` and transaction ends are
+/// fallible already.
+const C_CALLBACK_RUNNERS: &[&str] = &[
+    "kafka_producer_MockProducer_complete_next",
+    "kafka_producer_MockProducer_error_next",
 ];
 
 /// Methods returning `Option<i64>` whose value domain includes `-1`, so the
@@ -712,6 +818,14 @@ impl Mapper<'_> {
     }
 }
 
+/// Whether `attr` is `#[delegate(Display)]`, which generates `impl Display`.
+fn delegates_display(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident("delegate")
+        && attr
+            .parse_args::<syn::Path>()
+            .is_ok_and(|path| path.segments.last().is_some_and(|s| s.ident == "Display"))
+}
+
 /// Whether `bound` is a marker or utility trait that says nothing about the
 /// value's shape.
 fn is_marker_bound(bound: &syn::TypeParamBound) -> bool {
@@ -804,6 +918,17 @@ struct Param {
 impl Param {
     fn new(name: &str, ty: String) -> Self {
         Param { name: name.to_string(), required_name: None, ty }
+    }
+
+    /// The `cancellation_token` of a blocking function and its `_cb` twin
+    /// (CLAUDE.md §4, "Cancellation token"): a nullable, borrowed
+    /// `const kafka_CancellationToken_t *`, its name fixed.
+    fn cancellation_token() -> Self {
+        Self {
+            name: "cancellation_token".to_string(),
+            required_name: Some("cancellation_token"),
+            ty: "*const kafka_CancellationToken_t".to_string(),
+        }
     }
 
     /// The trailing `out_err` of a fallible function, where it stores an owned
@@ -1149,7 +1274,8 @@ fn map_param(mapper: &Mapper<'_>, name: &str, ty: &syn::Type) -> Result<Vec<Para
 
 /// The name of a typed parameter, without a `mut` binding.
 fn param_name(pt: &syn::PatType) -> String {
-    compact(&pt.pat).trim_start_matches("mut ").to_string()
+    // A raw identifier (`r#fn`) is its C name.
+    compact(&pt.pat).trim_start_matches("mut ").trim_start_matches("r#").to_string()
 }
 
 /// Whether `ty` is `Self` or the owner type itself (a fluent setter's output).
@@ -1195,6 +1321,14 @@ impl FfiTranslation {
         let surface = self.rust_surface(krate);
         let mut expectations = self.expectations(&surface);
         snapshot_iterators(&mut expectations.items);
+        // The token's own functions, once an expected function takes one.
+        let takes_token = expectations.items.values().any(|e| match &e.shape {
+            Shape::Fn(sig) => sig.params.iter().any(|p| p.required_name == Some("cancellation_token")),
+            _ => false,
+        });
+        if takes_token {
+            cancellation_token_functions(&mut expectations.items, "src/ffi/cancellation_token.rs");
+        }
         let actual = CSurface::load(krate);
         let mut findings = expectations.findings;
         let checked = expectations.items.len() + actual.fns.len() + actual.types.len();
@@ -1359,6 +1493,14 @@ impl FfiTranslation {
                         if let Some(def) = super::error_macro_type_def(mac) {
                             surface.error_types.insert(def.name);
                         }
+                    },
+                    // `#[delegate(Display)]` (the `ambassador` crate) generates
+                    // the `impl Display` that `Error` forwards to its payloads.
+                    syn::Item::Enum(e)
+                        if public.contains(&(module.clone(), e.ident.to_string()))
+                            && e.attrs.iter().any(delegates_display) =>
+                    {
+                        surface.display.insert(e.ident.to_string());
                     },
                     syn::Item::Impl(i) => {
                         let Some((_, trait_path, _)) = &i.trait_ else { continue };
@@ -1783,7 +1925,10 @@ impl FfiTranslation {
                     markers: m.markers.clone(),
                     rust_only: m.rust_only,
                 });
-                expect_method(&mut out, &mapper, prefix, m, self_param, file);
+                // An interface C implements waits on the implementation's own
+                // method, so its invokers take no cancellation token.
+                let cancellable = !(matches!(ty.kind, Kind::Trait { .. }) && accepted.contains(&ty.name));
+                expect_method(&mut out, &mapper, prefix, m, self_param, cancellable, file);
                 out.origin = None;
             }
 
@@ -1793,14 +1938,16 @@ impl FfiTranslation {
                 }
                 if CLIENT_TRAITS.contains(&ty.name.as_str()) {
                     let self_ty = format!("*const {prefix}_t");
-                    out.add(
-                        format!("{prefix}__execute_callbacks"),
-                        Shape::Fn(Sig {
-                            params: vec![Param::new("self", self_ty.clone())],
-                            ret: Some("i32".to_string()),
-                        }),
-                        file,
-                    );
+                    for convention in ["__execute_callbacks", "__pending_callbacks"] {
+                        out.add(
+                            format!("{prefix}{convention}"),
+                            Shape::Fn(Sig {
+                                params: vec![Param::new("self", self_ty.clone())],
+                                ret: Some("i32".to_string()),
+                            }),
+                            file,
+                        );
+                    }
                     let notify = format!("{prefix}_callbacks_notify_fn_t");
                     out.add(
                         notify.clone(),
@@ -2192,19 +2339,29 @@ fn returns_owned_trait(sig: &syn::Signature, name: &str) -> bool {
 
 /// Adds the expected C functions of method `m` of the type with `prefix`:
 /// the blocking form, and for an async method its `_cb` twin and `_cb_t`.
+///
+/// A blocking form with a `_cb` twin, and the twin, take the
+/// `cancellation_token` ([`Param::cancellation_token`]) when `cancellable`:
+/// the blocking form before `out_err` (last without one), the twin before
+/// `cb`. An invoker of an interface C implements is not cancellable.
 fn expect_method(
     out: &mut Expectations,
     mapper: &Mapper<'_>,
     prefix: &str,
     m: &RustMethod,
     self_param: Option<Param>,
+    cancellable: bool,
     file: &str,
 ) {
     let name = format!("{prefix}_{}", m.name);
     let (is_async, output) = method_output(&m.sig, mapper);
     // A reported interface's invoker waits for the report, as an async
     // method waits for its result.
-    let is_async = is_async || is_reported(prefix);
+    // A queued twin of a sync method ([`C_ONLY_DRAINING_CB_TWINS`]) is
+    // shaped as an async method's.
+    let is_async = is_async || is_reported(prefix) || C_ONLY_DRAINING_CB_TWINS.contains(&format!("{name}_cb").as_str());
+    // A blocking function: one with a `_cb` twin.
+    let takes_token = cancellable && is_async;
 
     let mut params: Vec<Param> = self_param.into_iter().collect();
     let mut unmapped: Vec<String> = Vec::new();
@@ -2250,7 +2407,8 @@ fn expect_method(
     let output = output.unwrap_or(Output::Unit);
 
     let mut blocking = Sig { params: params.clone(), ret: None };
-    let guarded_read = C_GUARDED_READS.contains(&name.as_str());
+    // Fallible in C only: a guarded read, or a method reporting a C callback's error.
+    let guarded_read = C_GUARDED_READS.contains(&name.as_str()) || C_CALLBACK_RUNNERS.contains(&name.as_str());
     // A listed `Option<i64>` keeps its presence apart from its value
     // ([`C_PRESENCE_FLAG_OPTIONALS`]).
     let presence_flag = match &output {
@@ -2281,6 +2439,13 @@ fn expect_method(
         (Output::Value(_), Some(v), _) => blocking.ret = Some(v.render()),
         _ => {},
     }
+    if takes_token {
+        let at = match blocking.params.last() {
+            Some(last) if last.required_name == Some("out_err") => blocking.params.len() - 1,
+            _ => blocking.params.len(),
+        };
+        blocking.params.insert(at, Param::cancellation_token());
+    }
     if let Some((_, hook)) = C_RELEASE_HOOKS.iter().find(|(f, _)| *f == name) {
         blocking.params.push(Param::new("release", (*hook).to_string()));
         let sig = Sig { params: vec![Param::new("opaque", "*mut c_void".to_string())], ret: None };
@@ -2291,6 +2456,9 @@ fn expect_method(
     if is_async {
         let cb_t = format!("{name}_cb_t");
         let mut cb_params = params;
+        if takes_token {
+            cb_params.push(Param::cancellation_token());
+        }
         cb_params.push(Param::new("cb", cb_t.clone()));
         cb_params.push(Param::new("opaque", "*mut c_void".to_string()));
         out.add(format!("{name}_cb"), Shape::Fn(Sig { params: cb_params, ret: None }), file);
@@ -2313,7 +2481,8 @@ fn expect_method(
 /// method (CLAUDE.md §4 rule 3). An async-only interface
 /// ([`ASYNC_ONLY_INTERFACES`]) has instead `_new_async` taking one
 /// reported-form `_async_fn_t` per method, async in Rust or not,
-/// `__is_async` and `__set_callback_result`.
+/// `__is_async` and `__set_callback_result`; an interface with both forms
+/// ([`SYNC_AND_ASYNC_INTERFACES`]) has both constructors and both typedefs.
 fn expect_interface<'a>(
     out: &mut Expectations,
     mapper_for: &dyn Fn(&syn::Signature) -> Mapper<'a>,
@@ -2322,6 +2491,7 @@ fn expect_interface<'a>(
     file: &str,
 ) {
     let async_only = is_async_only(prefix);
+    let both_forms = is_sync_and_async(prefix);
     let mut new_params = vec![Param::new("self", "*mut c_void".to_string())];
     let mut new_async_params = new_params.clone();
     for m in methods {
@@ -2376,11 +2546,26 @@ fn expect_interface<'a>(
             (Ok(Output::Value(_)), Some(v)) => sync_sig.ret = Some(v.render()),
             _ => {},
         }
-        // The reported form: the result reported through `__set_callback_result`.
-        let mut reported_sig = Sig { params, ret: None };
+        // The reported form: the result reported through `__set_callback_result`,
+        // after the token of the call that triggered the method (CLAUDE.md §4,
+        // cancellation token).
+        let mut reported_sig = Sig { params: params.clone(), ret: None };
+        reported_sig.params.push(Param::cancellation_token());
         reported_sig.params.push(Param::new("callback_id", "i64".to_string()));
         if async_only {
             out.add(async_fn_t, Shape::FnPtr { sig: reported_sig }, file);
+        } else if both_forms {
+            // A synchronous C implementation reports Java's method throwing through `out_err`,
+            // as the queued form reports it through `__set_callback_result`: also when the Rust
+            // method returns no `Result` (`Callback::on_completion`).
+            if !matches!(output, Ok(Output::Fallible(_))) {
+                sync_sig.params.push(Param::out_err());
+            }
+            // Run by no call: no token.
+            let mut queued_sig = Sig { params, ret: None };
+            queued_sig.params.push(Param::new("callback_id", "i64".to_string()));
+            out.add(fn_t, Shape::FnPtr { sig: sync_sig }, file);
+            out.add(async_fn_t, Shape::FnPtr { sig: queued_sig }, file);
         } else if is_async || is_reported(prefix) {
             out.add(fn_t, Shape::FnPtr { sig: reported_sig }, file);
         } else {
@@ -2388,7 +2573,32 @@ fn expect_interface<'a>(
         }
     }
     let handle = format!("*mut {prefix}_t");
-    if !async_only {
+    if both_forms {
+        out.add(
+            format!("{prefix}_new"),
+            Shape::Fn(Sig { params: new_params, ret: Some(handle.clone()) }),
+            file,
+        );
+        out.add(
+            format!("{prefix}_new_async"),
+            Shape::Fn(Sig { params: new_async_params, ret: Some(handle) }),
+            file,
+        );
+        if !is_reported(prefix) {
+            out.add(
+                format!("{prefix}__set_callback_result"),
+                Shape::Fn(Sig {
+                    params: vec![
+                        Param::new("callback_id", "i64".to_string()),
+                        Param::new("result", "*mut c_void".to_string()),
+                        Param::new("error", "*mut kafka_common_Error_t".to_string()),
+                    ],
+                    ret: None,
+                }),
+                file,
+            );
+        }
+    } else if !async_only {
         out.add(
             format!("{prefix}_new"),
             Shape::Fn(Sig { params: new_params, ret: Some(handle) }),
@@ -2609,6 +2819,7 @@ fn compare(expected: &BTreeMap<String, Expected>, actual: &CSurface, findings: &
             || C_ONLY_FREE_FUNCTIONS.contains(&name)
             || C_ONLY_ERROR_CODE.contains(&name)
             || C_ONLY_DRAINING_CB_TWINS.contains(&name)
+            || C_ONLY_RECORD_OPAQUE.contains(&name)
     };
 
     for (name, exp) in expected {
@@ -3228,6 +3439,7 @@ mod tests {
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer_flush(this: *const kafka_producer_Producer_t, out_err: *mut *mut kafka_common_Error_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer_destroy(this: *mut kafka_producer_Producer_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__execute_callbacks(this: *const kafka_producer_Producer_t) -> i32 { 0 }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__pending_callbacks(this: *const kafka_producer_Producer_t) -> i32 { 0 }
             pub type kafka_producer_Producer_callbacks_notify_fn_t = Option<unsafe extern "C" fn(opaque: *mut c_void)>;
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__set_callbacks_notify(this: *const kafka_producer_Producer_t, notify: kafka_producer_Producer_callbacks_notify_fn_t, opaque: *mut c_void) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__set_callback_result(this: *const kafka_producer_Producer_t, callback_id: i64, result: *mut c_void, error: *mut kafka_common_Error_t) {}
@@ -3312,14 +3524,28 @@ mod tests {
         #[repr(C)] pub struct kafka_common_Cluster_t { _p: [u8; 0] }
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Cluster_destroy(this: *mut kafka_common_Cluster_t) {}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Cluster_id(this: *const kafka_common_Cluster_t) -> i32 { 0 }
-        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Cluster_refresh(this: *const kafka_common_Cluster_t, timeout: i64, out_err: *mut *mut kafka_common_Error_t) -> i64 { 0 }
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Cluster_refresh(this: *const kafka_common_Cluster_t, timeout: i64, cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t) -> i64 { 0 }
         pub type kafka_common_Cluster_refresh_cb_t = Option<unsafe extern "C" fn(value: i64, error: *mut kafka_common_Error_t, opaque: *mut c_void)>;
-        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Cluster_refresh_cb(this: *const kafka_common_Cluster_t, timeout: i64, cb: kafka_common_Cluster_refresh_cb_t, opaque: *mut c_void) {}
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Cluster_refresh_cb(this: *const kafka_common_Cluster_t, timeout: i64, cancellation_token: *const kafka_CancellationToken_t, cb: kafka_common_Cluster_refresh_cb_t, opaque: *mut c_void) {}
+    "#;
+
+    /// The package-less cancellation token a blocking function and its `_cb`
+    /// twin take, with its six functions and the hook typedef.
+    const TOKEN_FFI: &str = r#"
+        #[doc(alias = "rust-only")]
+        #[repr(C)] pub struct kafka_CancellationToken_t { _p: [u8; 0] }
+        #[unsafe(no_mangle)] pub extern "C" fn kafka_CancellationToken_new() -> *mut kafka_CancellationToken_t { std::ptr::null_mut() }
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_CancellationToken_cancel(self_: *const kafka_CancellationToken_t) {}
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_CancellationToken_is_cancelled(self_: *const kafka_CancellationToken_t) -> i8 { 0 }
+        pub type kafka_CancellationToken_on_cancel_fn_t = Option<unsafe extern "C" fn(opaque: *mut c_void)>;
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_CancellationToken_on_cancel(self_: *const kafka_CancellationToken_t, r#fn: kafka_CancellationToken_on_cancel_fn_t, opaque: *mut c_void) -> i64 { 0 }
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_CancellationToken_remove_on_cancel(self_: *const kafka_CancellationToken_t, id: i64) {}
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_CancellationToken_destroy(self_: *mut kafka_CancellationToken_t) {}
     "#;
 
     #[test]
     fn test_async_method_has_blocking_form_cb_twin_and_typedef() {
-        let findings = run("async-ok", ASYNC_RUST, ASYNC_FFI);
+        let findings = run("async-ok", ASYNC_RUST, &format!("{ASYNC_FFI}{TOKEN_FFI}"));
         assert!(findings.is_empty(), "{findings:?}");
     }
 
@@ -3327,6 +3553,7 @@ mod tests {
     fn test_missing_cb_typedef_and_cb_on_a_sync_method() {
         let ffi = ASYNC_FFI
             .replace("pub type kafka_common_Cluster_refresh_cb_t", "type _unused")
+            + TOKEN_FFI
             + "#[unsafe(no_mangle)] pub unsafe extern \"C\" fn kafka_common_Cluster_id_cb(this: *const kafka_common_Cluster_t, cb: *mut c_void, opaque: *mut c_void) {}";
         let findings = run("async-bad", ASYNC_RUST, &ffi);
         assert_eq!(
@@ -3369,8 +3596,16 @@ mod tests {
         );
         assert_eq!(
             detail(&findings, "missing kafka_common_Cluster_refresh"),
-            "expected `fn(self: *const kafka_common_Cluster_t, out_err: *mut *mut kafka_common_Error_t)`"
+            "expected `fn(self: *const kafka_common_Cluster_t, cancellation_token: *const kafka_CancellationToken_t, \
+             out_err: *mut *mut kafka_common_Error_t)`"
         );
+        assert_eq!(
+            detail(&findings, "missing kafka_common_Cluster_refresh_cb"),
+            "expected `fn(self: *const kafka_common_Cluster_t, cancellation_token: *const kafka_CancellationToken_t, \
+             cb: kafka_common_Cluster_refresh_cb_t, opaque: *mut c_void)`"
+        );
+        // Once a function takes the token, its own functions are expected.
+        assert!(keys(&findings).contains(&"missing kafka_CancellationToken_new"), "{findings:?}");
     }
 
     const ENUM_RUST: &str = r#"
@@ -3715,6 +3950,32 @@ mod tests {
         );
     }
 
+    /// `#[delegate(Display)]` implements `Display` as an `impl` does, so the
+    /// type's `_to_string` is expected (the `Error` enum's is).
+    #[test]
+    fn test_delegated_display_expects_to_string() {
+        let rust = r#"
+            pub mod common {
+                #[doc(alias = "rust-only")]
+                #[delegate(Display)]
+                pub enum Shape { Round(Round) }
+                impl Shape { pub fn new() -> Self { Shape::Round(Round) } }
+                #[doc(alias = "rust-only")]
+                pub struct Round;
+            }
+        "#;
+        let ffi = r#"
+            #[repr(C)] pub struct kafka_common_Shape_t { _p: [u8; 0] }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Shape_destroy(this: *mut kafka_common_Shape_t) {}
+        "#;
+        let findings = run("delegated_display", rust, ffi);
+        assert!(
+            keys(&findings).contains(&"missing kafka_common_Shape_to_string"),
+            "{:?}",
+            keys(&findings)
+        );
+    }
+
     #[test]
     fn test_returns_owned_trait_matches_the_whole_trait_name() {
         let returns = |sig: &str, name: &str| returns_owned_trait(&syn::parse_str(sig).unwrap(), name);
@@ -3761,7 +4022,8 @@ mod tests {
                 "missing kafka_consumer_ConsumerRebalanceListener_on_partitions_revoked_fn_t"
             ),
             "expected `type kafka_consumer_ConsumerRebalanceListener_on_partitions_revoked_fn_t = Option<unsafe extern \"C\" \
-             fn(self: *mut c_void, partitions: *const kafka_List_t, callback_id: i64)>`"
+             fn(self: *mut c_void, partitions: *const kafka_List_t, cancellation_token: *const kafka_CancellationToken_t, \
+             callback_id: i64)>`"
         );
         assert_eq!(
             detail(&findings, "missing kafka_consumer_Consumer__set_callback_result"),
@@ -3771,7 +4033,8 @@ mod tests {
         assert_eq!(
             detail(&findings, "missing kafka_consumer_Consumer_subscribe"),
             "expected `fn(self: *mut kafka_consumer_Consumer_t, topics: *const kafka_List_t, \
-             listener: *mut kafka_consumer_ConsumerRebalanceListener_t, out_err: *mut *mut kafka_common_Error_t)`"
+             listener: *mut kafka_consumer_ConsumerRebalanceListener_t, cancellation_token: *const kafka_CancellationToken_t, \
+             out_err: *mut *mut kafka_common_Error_t)`"
         );
         // The listener is never returned owned, so the interface's destroy comes
         // from `_new` alone; the client has no `_new` and no constructor returns
@@ -3817,12 +4080,16 @@ mod tests {
             detail(&findings, &format!("missing {prefix}_deserialize_async_fn_t")),
             format!(
                 "expected `type {prefix}_deserialize_async_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, topic: \
-                 *const c_char, data: kafka_Bytes_t, callback_id: i64)>`"
+                 *const c_char, data: kafka_Bytes_t, cancellation_token: *const kafka_CancellationToken_t, \
+                 callback_id: i64)>`"
             )
         );
         assert_eq!(
             detail(&findings, &format!("missing {prefix}_close_async_fn_t")),
-            format!("expected `type {prefix}_close_async_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, callback_id: i64)>`")
+            format!(
+                "expected `type {prefix}_close_async_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
+                 cancellation_token: *const kafka_CancellationToken_t, callback_id: i64)>`"
+            )
         );
         assert_eq!(
             detail(&findings, &format!("missing {prefix}_new_async")),
@@ -4061,7 +4328,9 @@ mod tests {
         // `then_apply` takes Java's `KafkaFuture.BaseFunction` as a trait bound:
         // the function crosses as a consumed `*mut` handle, the generic argument
         // as a borrowed `void *`, the result as an owned one; an item the trait
-        // does not stand behind is unexpected.
+        // does not stand behind is unexpected. The interface has both forms
+        // (`SYNC_AND_ASYNC_INTERFACES`): the synchronous `_new` and the queued
+        // `_new_async`, which reports through a reporter taking no handle.
         let rust = r#"
             pub mod common {
                 pub mod error { pub enum Error { Timeout(TimeoutError) } pub struct TimeoutError; }
@@ -4087,7 +4356,10 @@ mod tests {
             #[repr(C)] pub struct kafka_common_KafkaFuture_BaseFunction_t { _p: [u8; 0] }
             #[repr(C)] pub struct kafka_common_Error_t { _p: [u8; 0] }
             pub type kafka_common_KafkaFuture_BaseFunction_apply_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, a: *const c_void, out_err: *mut *mut kafka_common_Error_t) -> *mut c_void>;
+            pub type kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, a: *const c_void, callback_id: i64)>;
             #[unsafe(no_mangle)] pub extern "C" fn kafka_common_KafkaFuture_BaseFunction_new(self_: *mut c_void, apply: kafka_common_KafkaFuture_BaseFunction_apply_fn_t) -> *mut kafka_common_KafkaFuture_BaseFunction_t { std::ptr::null_mut() }
+            #[unsafe(no_mangle)] pub extern "C" fn kafka_common_KafkaFuture_BaseFunction_new_async(self_: *mut c_void, apply: kafka_common_KafkaFuture_BaseFunction_apply_async_fn_t) -> *mut kafka_common_KafkaFuture_BaseFunction_t { std::ptr::null_mut() }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction__set_callback_result(callback_id: i64, result: *mut c_void, error: *mut kafka_common_Error_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_apply(self_: *const kafka_common_KafkaFuture_BaseFunction_t, a: *const c_void, out_err: *mut *mut kafka_common_Error_t) -> *mut c_void { std::ptr::null_mut() }
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_destroy(self_: *mut kafka_common_KafkaFuture_BaseFunction_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_KafkaFuture_BaseFunction_stray(self_: *mut kafka_common_KafkaFuture_BaseFunction_t) {}
@@ -4116,8 +4388,9 @@ mod tests {
     #[test]
     fn test_reported_interface_matches_its_c_surface() {
         // `Producer::send_with_callback` takes Java's `Callback`, a reported
-        // interface: its `_fn_t` takes a trailing `callback_id`, its invoker has
-        // a `_cb` twin, and nothing else is admitted.
+        // interface with both forms: its `_async_fn_t` takes a trailing
+        // `callback_id`, its synchronous `_fn_t` does not, its invoker has a
+        // `_cb` twin, and nothing else is admitted.
         let findings = run("callback-interface", PRODUCER_CALLBACK_RUST, PRODUCER_CALLBACK_FFI);
         let keys: Vec<&str> = keys(&findings)
             .into_iter()
@@ -4131,10 +4404,57 @@ mod tests {
         let ffi = PRODUCER_CALLBACK_FFI.replace(", callback_id: i64)>;", ")>;");
         let findings = run("callback-fn-t", PRODUCER_CALLBACK_RUST, &ffi);
         assert_eq!(
-            detail(&findings, "shape kafka_producer_Callback_on_completion_fn_t"),
-            "expected `type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
+            detail(&findings, "shape kafka_producer_Callback_on_completion_async_fn_t"),
+            "expected `type kafka_producer_Callback_on_completion_async_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
              offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>`, found `Option<fn(self_: *mut c_void, \
              offset: i64, error: *const kafka_common_Error_t)>`"
+        );
+    }
+
+    /// No call runs a delivery callback, which fires when its record
+    /// completes, so neither of its forms takes a cancellation token: a
+    /// typedef with one is a shape finding.
+    #[test]
+    fn test_delivery_callback_fn_t_takes_no_cancellation_token() {
+        let ffi = PRODUCER_CALLBACK_FFI.replace(
+            ", callback_id: i64)>;",
+            ", cancellation_token: *const kafka_CancellationToken_t, callback_id: i64)>;",
+        );
+        let findings = run("callback-fn-t-token", PRODUCER_CALLBACK_RUST, &ffi);
+        assert_eq!(
+            detail(&findings, "shape kafka_producer_Callback_on_completion_async_fn_t"),
+            "expected `type kafka_producer_Callback_on_completion_async_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
+             offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>`, found `Option<fn(self_: *mut c_void, \
+             offset: i64, error: *const kafka_common_Error_t, cancellation_token: *const kafka_CancellationToken_t, \
+             callback_id: i64)>`"
+        );
+    }
+
+    /// An interface with both forms expects each constructor and each
+    /// typedef: the synchronous form takes `out_err` and no `callback_id`, the
+    /// queued form the same parameters and `callback_id`.
+    #[test]
+    fn test_sync_and_async_interface_expects_both_forms() {
+        let ffi = PRODUCER_CALLBACK_FFI
+            .lines()
+            .filter(|l| !l.contains("fn kafka_producer_Callback_new("))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(
+                "offset: i64, error: *const kafka_common_Error_t, out_err: *mut *mut kafka_common_Error_t)>;",
+                "offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>;",
+            );
+        let findings = run("callback-both-forms", PRODUCER_CALLBACK_RUST, &ffi);
+        assert_eq!(
+            detail(&findings, "missing kafka_producer_Callback_new"),
+            "expected `fn(self: *mut c_void, on_completion: kafka_producer_Callback_on_completion_fn_t) -> \
+             *mut kafka_producer_Callback_t`"
+        );
+        assert_eq!(
+            detail(&findings, "shape kafka_producer_Callback_on_completion_fn_t"),
+            "expected `type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern \"C\" fn(self: *mut c_void, \
+             offset: i64, error: *const kafka_common_Error_t, out_err: *mut *mut kafka_common_Error_t)>`, found \
+             `Option<fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>`"
         );
     }
 
@@ -4232,9 +4552,11 @@ mod tests {
         #[repr(C)] pub struct kafka_producer_Producer_t { _p: [u8; 0] }
         #[repr(C)] pub struct kafka_producer_Callback_t { _p: [u8; 0] }
         #[repr(C)] pub struct kafka_common_Error_t { _p: [u8; 0] }
-        pub type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>;
+        pub type kafka_producer_Callback_on_completion_async_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, callback_id: i64)>;
+        pub type kafka_producer_Callback_on_completion_fn_t = Option<unsafe extern "C" fn(self_: *mut c_void, offset: i64, error: *const kafka_common_Error_t, out_err: *mut *mut kafka_common_Error_t)>;
         pub type kafka_producer_Callback_on_completion_cb_t = Option<unsafe extern "C" fn(opaque: *mut c_void)>;
         #[unsafe(no_mangle)] pub extern "C" fn kafka_producer_Callback_new(self_: *mut c_void, on_completion: kafka_producer_Callback_on_completion_fn_t) -> *mut kafka_producer_Callback_t { std::ptr::null_mut() }
+        #[unsafe(no_mangle)] pub extern "C" fn kafka_producer_Callback_new_async(self_: *mut c_void, on_completion: kafka_producer_Callback_on_completion_async_fn_t) -> *mut kafka_producer_Callback_t { std::ptr::null_mut() }
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Callback_on_completion(self_: *mut kafka_producer_Callback_t, offset: i64, error: *const kafka_common_Error_t) {}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Callback_on_completion_cb(self_: *mut kafka_producer_Callback_t, offset: i64, error: *const kafka_common_Error_t, cb: kafka_producer_Callback_on_completion_cb_t, opaque: *mut c_void) {}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Callback_destroy(self_: *mut kafka_producer_Callback_t) {}
@@ -4795,6 +5117,42 @@ mod tests {
         );
     }
 
+    /// A `MockProducer` method listed in `C_CALLBACK_RUNNERS` is expected in
+    /// its fallible C form (it reports what the record's synchronous callback
+    /// stored); any other infallible method of the mock keeps the plain form.
+    #[test]
+    fn test_mock_completions_are_fallible_in_c() {
+        let rust = r#"
+            pub mod producer {
+                #[doc(alias = "org.apache.kafka.clients.producer.MockProducer")]
+                pub struct MockProducer;
+                impl MockProducer {
+                    pub fn complete_next(&self) -> bool { true }
+                    pub fn flushed(&self) -> bool { true }
+                }
+            }
+        "#;
+        let ffi = r#"
+            #[repr(C)] pub struct kafka_common_Error_t { _p: [u8; 0] }
+            #[repr(C)] pub struct kafka_producer_MockProducer_t { _p: [u8; 0] }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_MockProducer_destroy(self_: *mut kafka_producer_MockProducer_t) {}
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_MockProducer_complete_next(self_: *const kafka_producer_MockProducer_t) -> i8 { 0 }
+            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_MockProducer_flushed(self_: *const kafka_producer_MockProducer_t, out_err: *mut *mut kafka_common_Error_t) -> i8 { 0 }
+        "#;
+        let findings = run("callback-runners", rust, ffi);
+        assert_eq!(
+            detail(&findings, "shape kafka_producer_MockProducer_complete_next"),
+            "expected `fn(self: *const kafka_producer_MockProducer_t, \
+             out_err: *mut *mut kafka_common_Error_t) -> i8`, found `fn(self_: *const kafka_producer_MockProducer_t) -> i8`"
+        );
+        assert_eq!(
+            detail(&findings, "shape kafka_producer_MockProducer_flushed"),
+            "expected `fn(self: *const kafka_producer_MockProducer_t) -> i8`, \
+             found `fn(self_: *const kafka_producer_MockProducer_t, \
+             out_err: *mut *mut kafka_common_Error_t) -> i8`"
+        );
+    }
+
     const PRESENCE_RUST: &str = r#"
         pub mod common {
             pub mod error { pub enum Error { Timeout(TimeoutError) } pub struct TimeoutError; }
@@ -4816,13 +5174,14 @@ mod tests {
         #[repr(C)] pub struct kafka_common_Error_t { _p: [u8; 0] }
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_common_Error_destroy(this: *mut kafka_common_Error_t) {}
         #[repr(C)] pub struct kafka_consumer_Consumer_t { _p: [u8; 0] }
-        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_current_lag(self_: *mut kafka_consumer_Consumer_t, partition: i32, out_lag: *mut i64, out_err: *mut *mut kafka_common_Error_t) -> i8 { 0 }
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_current_lag(self_: *mut kafka_consumer_Consumer_t, partition: i32, out_lag: *mut i64, cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t) -> i8 { 0 }
         pub type kafka_consumer_Consumer_current_lag_cb_t = Option<unsafe extern "C" fn(present: i8, lag: i64, error: *mut kafka_common_Error_t, opaque: *mut c_void)>;
-        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_current_lag_cb(self_: *mut kafka_consumer_Consumer_t, partition: i32, cb: kafka_consumer_Consumer_current_lag_cb_t, opaque: *mut c_void) {}
-        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_client_lag(self_: *mut kafka_consumer_Consumer_t, partition: i32, out_err: *mut *mut kafka_common_Error_t) -> i64 { 0 }
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_current_lag_cb(self_: *mut kafka_consumer_Consumer_t, partition: i32, cancellation_token: *const kafka_CancellationToken_t, cb: kafka_consumer_Consumer_current_lag_cb_t, opaque: *mut c_void) {}
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_client_lag(self_: *mut kafka_consumer_Consumer_t, partition: i32, cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t) -> i64 { 0 }
         pub type kafka_consumer_Consumer_client_lag_cb_t = Option<unsafe extern "C" fn(value: i64, error: *mut kafka_common_Error_t, opaque: *mut c_void)>;
-        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_client_lag_cb(self_: *mut kafka_consumer_Consumer_t, partition: i32, cb: kafka_consumer_Consumer_client_lag_cb_t, opaque: *mut c_void) {}
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_client_lag_cb(self_: *mut kafka_consumer_Consumer_t, partition: i32, cancellation_token: *const kafka_CancellationToken_t, cb: kafka_consumer_Consumer_client_lag_cb_t, opaque: *mut c_void) {}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer__execute_callbacks(self_: *const kafka_consumer_Consumer_t) -> i32 { 0 }
+        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer__pending_callbacks(self_: *const kafka_consumer_Consumer_t) -> i32 { 0 }
         pub type kafka_consumer_Consumer_callbacks_notify_fn_t = Option<unsafe extern "C" fn(opaque: *mut c_void)>;
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer__set_callbacks_notify(self_: *const kafka_consumer_Consumer_t, notify: kafka_consumer_Consumer_callbacks_notify_fn_t, opaque: *mut c_void) {}
     "#;
@@ -4833,13 +5192,16 @@ mod tests {
     /// listed keeps the `-1`-for-`None` scalar form.
     #[test]
     fn test_presence_flag_optional_crosses_as_flag_and_out_parameter() {
-        let findings = run("presence-ok", PRESENCE_RUST, PRESENCE_FFI);
+        let ffi = format!("{PRESENCE_FFI}{TOKEN_FFI}");
+        let findings = run("presence-ok", PRESENCE_RUST, &ffi);
         assert!(findings.is_empty(), "{findings:?}");
 
-        let sentinel = PRESENCE_FFI
+        let sentinel = ffi
             .replace(
-                "partition: i32, out_lag: *mut i64, out_err: *mut *mut kafka_common_Error_t) -> i8",
-                "partition: i32, out_err: *mut *mut kafka_common_Error_t) -> i64",
+                "partition: i32, out_lag: *mut i64, cancellation_token: *const kafka_CancellationToken_t, \
+                 out_err: *mut *mut kafka_common_Error_t) -> i8",
+                "partition: i32, cancellation_token: *const kafka_CancellationToken_t, \
+                 out_err: *mut *mut kafka_common_Error_t) -> i64",
             )
             .replace("fn(present: i8, lag: i64, error:", "fn(value: i64, error:");
         let findings = run("presence-sentinel", PRESENCE_RUST, &sentinel);
@@ -4854,8 +5216,119 @@ mod tests {
         assert_eq!(
             detail(&findings, "shape kafka_consumer_Consumer_current_lag"),
             "expected `fn(self: *mut kafka_consumer_Consumer_t, partition: i32, out_lag: *mut i64, \
-             out_err: *mut *mut kafka_common_Error_t) -> i8`, found `fn(self_: *mut kafka_consumer_Consumer_t, \
-             partition: i32, out_err: *mut *mut kafka_common_Error_t) -> i64`"
+             cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t) -> i8`, \
+             found `fn(self_: *mut kafka_consumer_Consumer_t, partition: i32, \
+             cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t) -> i64`"
+        );
+    }
+
+    /// A blocking function and its `_cb` twin take the cancellation token,
+    /// the blocking form before `out_err` and the twin before `cb`, under its
+    /// fixed name; an export without it fails.
+    #[test]
+    fn test_a_blocking_function_and_its_cb_twin_take_the_cancellation_token() {
+        let ok = format!("{ASYNC_FFI}{TOKEN_FFI}");
+        let without = ok
+            .replace(
+                "timeout: i64, cancellation_token: *const kafka_CancellationToken_t, out_err",
+                "timeout: i64, out_err",
+            )
+            .replace(
+                "timeout: i64, cancellation_token: *const kafka_CancellationToken_t, cb",
+                "timeout: i64, cb",
+            );
+        let findings = run("token-missing", ASYNC_RUST, &without);
+        assert_eq!(
+            keys(&findings),
+            [
+                "shape kafka_common_Cluster_refresh",
+                "shape kafka_common_Cluster_refresh_cb"
+            ],
+            "{findings:?}"
+        );
+        assert_eq!(
+            detail(&findings, "shape kafka_common_Cluster_refresh"),
+            "expected `fn(self: *const kafka_common_Cluster_t, timeout: i64, \
+             cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t) -> i64`, \
+             found `fn(this: *const kafka_common_Cluster_t, timeout: i64, out_err: *mut *mut kafka_common_Error_t) -> i64`"
+        );
+
+        // After `out_err`, or after `cb`, the token is in the wrong place.
+        let misplaced = ok
+            .replace(
+                "cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t",
+                "out_err: *mut *mut kafka_common_Error_t, cancellation_token: *const kafka_CancellationToken_t",
+            )
+            .replace(
+                "cancellation_token: *const kafka_CancellationToken_t, cb: kafka_common_Cluster_refresh_cb_t, \
+                 opaque: *mut c_void",
+                "cb: kafka_common_Cluster_refresh_cb_t, opaque: *mut c_void, \
+                 cancellation_token: *const kafka_CancellationToken_t",
+            );
+        let findings = run("token-misplaced", ASYNC_RUST, &misplaced);
+        assert_eq!(
+            keys(&findings),
+            [
+                "shape kafka_common_Cluster_refresh",
+                "shape kafka_common_Cluster_refresh_cb"
+            ],
+            "{findings:?}"
+        );
+
+        // Another name is refused too.
+        let renamed = ok.replace(
+            "cancellation_token: *const kafka_CancellationToken_t, out_err",
+            "token: *const kafka_CancellationToken_t, out_err",
+        );
+        let findings = run("token-renamed", ASYNC_RUST, &renamed);
+        assert_eq!(keys(&findings), ["shape kafka_common_Cluster_refresh"], "{findings:?}");
+
+        // The token's own functions are expected with their shapes.
+        let no_cancel = ok.replace(
+            "fn kafka_CancellationToken_cancel(self_: *const",
+            "fn kafka_CancellationToken_cancel(self_: *mut",
+        );
+        let findings = run("token-functions", ASYNC_RUST, &no_cancel);
+        assert_eq!(keys(&findings), ["shape kafka_CancellationToken_cancel"], "{findings:?}");
+    }
+
+    /// An interface C implements waits on the implementation's own method, so
+    /// its invoker and the invoker's `_cb` twin take no token, while a client
+    /// trait's blocking method does.
+    #[test]
+    fn test_an_interface_invoker_takes_no_cancellation_token() {
+        let rust = r#"
+            pub mod common {
+                pub mod error { pub enum Error { Timeout(TimeoutError) } pub struct TimeoutError; }
+                pub use error::Error;
+            }
+            pub mod consumer {
+                use crate::common::Error;
+                #[doc(alias = "rust-only")]
+                pub trait OffsetCommitCallback: Send + Sync {
+                    async fn on_complete(&self, offset: i64) -> Result<(), Error>;
+                }
+                #[doc(alias = "rust-only")]
+                pub trait Consumer: Send {
+                    async fn commit(&mut self, callback: Box<dyn OffsetCommitCallback>) -> Result<(), Error>;
+                }
+            }
+        "#;
+        let findings = run("token-interface", rust, "");
+        assert_eq!(
+            detail(&findings, "missing kafka_consumer_OffsetCommitCallback_on_complete"),
+            "expected `fn(self: *const kafka_consumer_OffsetCommitCallback_t, offset: i64, \
+             out_err: *mut *mut kafka_common_Error_t)`"
+        );
+        assert_eq!(
+            detail(&findings, "missing kafka_consumer_OffsetCommitCallback_on_complete_cb"),
+            "expected `fn(self: *const kafka_consumer_OffsetCommitCallback_t, offset: i64, \
+             cb: kafka_consumer_OffsetCommitCallback_on_complete_cb_t, opaque: *mut c_void)`"
+        );
+        assert_eq!(
+            detail(&findings, "missing kafka_consumer_Consumer_commit"),
+            "expected `fn(self: *mut kafka_consumer_Consumer_t, callback: *mut kafka_consumer_OffsetCommitCallback_t, \
+             cancellation_token: *const kafka_CancellationToken_t, out_err: *mut *mut kafka_common_Error_t)`"
         );
     }
 

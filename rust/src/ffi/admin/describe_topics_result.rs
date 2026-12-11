@@ -191,6 +191,8 @@ pub unsafe extern "C" fn kafka_admin_DescribeTopicsResult_topic_name_values(
     }
 }
 
+/// Returns the future of all descriptions by topic name.
+///
 /// # Returns
 ///
 /// A future map from topic names to descriptions which can be used to check the status of
@@ -222,6 +224,8 @@ pub unsafe extern "C" fn kafka_admin_DescribeTopicsResult_all_topic_names(
     }
 }
 
+/// Returns the future of all descriptions by topic id.
+///
 /// # Returns
 ///
 /// A future map from topic ids to descriptions which can be used to check the status of individual

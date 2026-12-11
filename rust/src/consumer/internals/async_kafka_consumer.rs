@@ -66,6 +66,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::common::internals::thread_interrupt;
 use crate::common::metrics::{MetricConfig, Metrics, MetricsView, RecordingLevel};
 use crate::common::utils::Time;
 use crate::common::utils::Utils;
@@ -1374,7 +1375,8 @@ impl AsyncConsumerHandleState {
             return Err(err);
         }
         let now_ms = self.time.milliseconds();
-        self.application_event_handler.add(event, now_ms)?;
+        // Java's `addAndGet`: an interrupt checked after the `add`.
+        self.application_event_handler.add_and_check_interrupt(event, now_ms)?;
         self.await_completion_inner(receiver, deadline_ms, timeout_msg, enable_wakeup, false)
             .await
     }
@@ -2141,7 +2143,7 @@ impl NetworkThreadCloseHandle {
 ///     `rebalance_listener_invoker`,
 ///     `offset_commit_callback_invoker`,
 ///     `interceptors`, `auto_commit_enabled`, `default_api_timeout_ms`,
-///     `closed`, `rebalance_listener`.
+///     `closed`.
 ///
 /// The `current_thread` / `ref_count` Java fields are NOT translated —
 /// `&mut self` on the trait already enforces single-caller exclusivity
@@ -2283,11 +2285,6 @@ where
     /// `Error::local_illegal_state`. Shared with every [`ConsumerHandle`],
     /// whose calls check it as the consumer's own do.
     closed: Arc<AtomicBool>,
-    /// Listener registered via `subscribe_with_topics_listener` /
-    /// `subscribe_with_pattern_listener`. Wrapped in `Mutex<Option<…>>`
-    /// so it can be swapped without invalidating
-    /// `&self.rebalance_listener_invoker` references.
-    rebalance_listener: Mutex<Option<Arc<dyn ConsumerRebalanceListener>>>,
     /// Java: `private AsyncPollEvent inflightPoll`.
     ///
     /// Stores the `Arc<AsyncPollState>` of the currently-inflight
@@ -2448,6 +2445,9 @@ fn try_take_completion<T>(receiver: &mut tokio::sync::oneshot::Receiver<Result<T
     }
 }
 
+/// The message of the `InterruptException` Java's `FetchBuffer#awaitWakeup` throws.
+const FETCH_INTERRUPTED: &str = "Interrupted waiting for results from fetching records";
+
 /// Waits for an already-submitted event's result: Java's
 /// `ConsumerUtils.getResult(future, timer)` behind
 /// `applicationEventHandler.addAndGet(event)`, with
@@ -2471,6 +2471,34 @@ fn try_take_completion<T>(receiver: &mut tokio::sync::oneshot::Receiver<Result<T
 /// `setActiveTask` before `addAndGet`): a wakeup seen afterwards found the
 /// event's future pending, so it wins.
 async fn await_event_completion<T: Send + 'static>(
+    wakeup_trigger: &WakeupTrigger,
+    time: &dyn Time,
+    receiver: tokio::sync::oneshot::Receiver<Result<T, Error>>,
+    deadline_ms: i64,
+    timeout_msg: impl AsRef<str>,
+    enable_wakeup: bool,
+    result_first_on_entry: bool,
+) -> Result<T, Error> {
+    // Java's `getResult` catches the `InterruptedException` of `future.get` and throws
+    // `new InterruptException(e)` (`ConsumerUtils#getResult`): an interrupt point.
+    thread_interrupt::interruptible(
+        await_event_completion_uninterrupted(
+            wakeup_trigger,
+            time,
+            receiver,
+            deadline_ms,
+            timeout_msg,
+            enable_wakeup,
+            result_first_on_entry,
+        ),
+        thread_interrupt::cause_message,
+    )
+    .await
+    .and_then(|result| result)
+}
+
+/// [`await_event_completion`] without its interrupt point.
+async fn await_event_completion_uninterrupted<T: Send + 'static>(
     wakeup_trigger: &WakeupTrigger,
     time: &dyn Time,
     mut receiver: tokio::sync::oneshot::Receiver<Result<T, Error>>,
@@ -2869,60 +2897,70 @@ impl AsyncCommitState {
         let awaited = self.lock_pending().last.clone();
         if let Some(mut pending_commit) = awaited.clone() {
             // A deadline-bounded await in short `tokio::time::timeout` slices,
-            // so the deadline is driven by the mock-clock-safe `time`.
-            let mut entering = true;
-            loop {
-                // Java's `whenComplete` completes `futureToAwait` at once for a
-                // commit already done, before `setActiveTask(futureToAwait)`,
-                // which then keeps the result and leaves a pending wakeup
-                // armed for the next call (`WakeupTrigger.java`): on entry a
-                // done commit wins over the wakeup.
-                if entering && pending_commit.is_done() {
-                    break;
-                }
-                entering = false;
-                // §11: observe a pending wakeup at the top of each iteration
-                // when wakeups are enabled (Java's
-                // `wakeupTrigger.setActiveTask(futureToAwait)`): a wakeup that
-                // came while the commit was pending fails the wait.
-                if enable_wakeup && let Err(err) = wakeup_trigger.maybe_trigger_wakeup() {
-                    wakeup_trigger.rotate();
-                    return Err(err);
-                }
+            // so the deadline is driven by the mock-clock-safe `time`. Java's
+            // `getResult(futureToAwait, timer)` is an interrupt point
+            // (`ConsumerUtils#getResult`).
+            let waited = thread_interrupt::interruptible(
+                async {
+                    let mut entering = true;
+                    loop {
+                        // Java's `whenComplete` completes `futureToAwait` at once for a
+                        // commit already done, before `setActiveTask(futureToAwait)`,
+                        // which then keeps the result and leaves a pending wakeup
+                        // armed for the next call (`WakeupTrigger.java`): on entry a
+                        // done commit wins over the wakeup.
+                        if entering && pending_commit.is_done() {
+                            break;
+                        }
+                        entering = false;
+                        // §11: observe a pending wakeup at the top of each iteration
+                        // when wakeups are enabled (Java's
+                        // `wakeupTrigger.setActiveTask(futureToAwait)`): a wakeup that
+                        // came while the commit was pending fails the wait.
+                        if enable_wakeup && let Err(err) = wakeup_trigger.maybe_trigger_wakeup() {
+                            wakeup_trigger.rotate();
+                            return Err(err);
+                        }
 
-                // Java's `getResult(future, timer)` is `future.get(remainingMs)`,
-                // which returns a completed future's result even once the timer
-                // has expired: check completion before the deadline.
-                if pending_commit.is_done() {
-                    break;
-                }
-                let remaining = deadline_ms.saturating_sub(time.milliseconds()).max(0);
-                if remaining <= 0 {
-                    return Err(Error::timeout(PENDING_ASYNC_COMMIT_TIMEOUT_MSG.to_string()));
-                }
-                let wait = std::cmp::min(remaining, 100) as u64;
+                        // Java's `getResult(future, timer)` is `future.get(remainingMs)`,
+                        // which returns a completed future's result even once the timer
+                        // has expired: check completion before the deadline.
+                        if pending_commit.is_done() {
+                            break;
+                        }
+                        let remaining = deadline_ms.saturating_sub(time.milliseconds()).max(0);
+                        if remaining <= 0 {
+                            return Err(Error::timeout(PENDING_ASYNC_COMMIT_TIMEOUT_MSG.to_string()));
+                        }
+                        let wait = std::cmp::min(remaining, 100) as u64;
 
-                // §11: race the wait against the wakeup token's cancellation so
-                // `wakeup()` from another task interrupts it immediately.
-                let wait_fut = pending_commit.wait();
-                if enable_wakeup {
-                    let tok = wakeup_trigger.current_token();
-                    tokio::select! {
-                        biased;
-                        _ = tok.cancelled() => {
-                            // Loop top surfaces Error::Wakeup via
-                            // maybe_trigger_wakeup + rotate.
-                        },
-                        res = tokio::time::timeout(Duration::from_millis(wait), wait_fut) => {
-                            if res.is_ok() {
-                                break;
+                        // §11: race the wait against the wakeup token's cancellation so
+                        // `wakeup()` from another task interrupts it immediately.
+                        let wait_fut = pending_commit.wait();
+                        if enable_wakeup {
+                            let tok = wakeup_trigger.current_token();
+                            tokio::select! {
+                                biased;
+                                _ = tok.cancelled() => {
+                                    // Loop top surfaces Error::Wakeup via
+                                    // maybe_trigger_wakeup + rotate.
+                                },
+                                res = tokio::time::timeout(Duration::from_millis(wait), wait_fut) => {
+                                    if res.is_ok() {
+                                        break;
+                                    }
+                                },
                             }
-                        },
+                        } else if tokio::time::timeout(Duration::from_millis(wait), wait_fut).await.is_ok() {
+                            break;
+                        }
                     }
-                } else if tokio::time::timeout(Duration::from_millis(wait), wait_fut).await.is_ok() {
-                    break;
-                }
-            }
+                    Ok(())
+                },
+                thread_interrupt::cause_message,
+            )
+            .await;
+            waited.and_then(|waited| waited)?;
             // Java: `lastPendingAsyncCommit = null`.
             let mut pending = self.lock_pending();
             if let (Some(last), Some(awaited)) = (pending.last.as_ref(), awaited.as_ref())
@@ -4505,7 +4543,6 @@ where
             retry_backoff_ms,
             isolation_level: components.isolation_level,
             closed: Arc::new(AtomicBool::new(false)),
-            rebalance_listener: Mutex::new(None),
             inflight_poll: None,
             config: components.config,
             time: components.time,
@@ -4899,26 +4936,11 @@ where
         let topics_set: std::collections::HashSet<String> = topics.into_iter().collect();
         let deadline_ms = self.default_api_timeout_deadline_ms();
         let (handle, receiver, _erased) = CompletableEvent::make_completable_event::<()>(deadline_ms);
-        // Java passes the listener INSIDE the event so the bg task owns
-        // installation — the app side never registers the listener until
-        // the event has been accepted. Mirror this by sending the
-        // listener through the event AND only mirroring it into the
-        // app-side `rebalance_listener` slot AFTER the submit resolves
-        // `Ok(())` (so a failed submission does not leave the app-side
-        // slot pointing at a listener that never landed in
-        // `SubscriptionState`).
-        //
-        // The mirror is written UNCONDITIONALLY, including with `None`:
-        // Java has a single slot (`SubscriptionState.rebalanceListener`)
-        // and `subscribe(topics)` without a listener calls
-        // `registerRebalanceListener(Optional.empty())`
-        // (`org.apache.kafka.clients.consumer.internals.SubscriptionState#subscribe(Set,Optional)`), so a listener-less
-        // subscribe must CLEAR the previous registration. Skipping the write for
-        // `None` would leave the app-side mirror pointing at the replaced
-        // listener, which `leave_group_on_close` would then wrongly invoke
-        // (and which would keep the listener alive past its release
-        // point).
-        let listener_for_app_side = listener.as_ref().map(Arc::clone);
+        // Java passes the listener INSIDE the event, and the bg task installs
+        // it in `SubscriptionState` (`SubscriptionState#subscribe(Set,Optional)`,
+        // which also clears it for a listener-less subscribe); the callbacks
+        // read it from there (`current_rebalance_listener`), so the app side
+        // keeps no copy that a failed or dropped subscribe could leave stale.
         // Java's `subscribe(...)` does NOT call `setActiveTask` — match
         // by passing `enable_wakeup=false`.
         self.submit_and_await::<()>(
@@ -4928,9 +4950,27 @@ where
             "Timeout expired while waiting for the subscribe event to complete",
             false,
         )
-        .await?;
-        *self.rebalance_listener.lock().unwrap() = listener_for_app_side;
-        Ok(())
+        .await
+    }
+
+    /// The listener the callbacks go to: Java's
+    /// `SubscriptionState#rebalanceListener`, which the background task sets
+    /// from the subscription event (`ConsumerRebalanceListenerInvoker` reads it
+    /// there). The guard is dropped before the listener is invoked (§16).
+    fn current_rebalance_listener(&self) -> Option<Arc<dyn ConsumerRebalanceListener>> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rebalance_listener()
+    }
+
+    /// Test-only: registers `listener` as a subscribe event would.
+    #[cfg(test)]
+    fn set_rebalance_listener_for_test(&self, listener: Option<Arc<dyn ConsumerRebalanceListener>>) {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_rebalance_listener(listener);
     }
 
     /// Translates Java's `subscribeToRegex(SubscriptionPattern, Optional<ConsumerRebalanceListener>)`.
@@ -4949,9 +4989,7 @@ where
 
         let deadline_ms = self.default_api_timeout_deadline_ms();
         let (handle, receiver, _erased) = CompletableEvent::make_completable_event::<()>(deadline_ms);
-        // See `subscribe_internal_topics` for why we store the listener
-        // only after the submit resolves Ok.
-        let listener_for_app_side = listener.as_ref().map(Arc::clone);
+        // The bg task installs the listener, as for a topic subscription.
         self.submit_and_await::<()>(
             ApplicationEvent::TopicRe2JPatternSubscriptionChange { handle, pattern, listener },
             receiver,
@@ -4959,9 +4997,7 @@ where
             "Timeout expired while waiting for the subscribe-regex event to complete",
             false,
         )
-        .await?;
-        *self.rebalance_listener.lock().unwrap() = listener_for_app_side;
-        Ok(())
+        .await
     }
 
     /// Java: `void unsubscribe()`.
@@ -4992,20 +5028,18 @@ where
         // the `try`, and is skipped when the `try` throws).
         let result = self.unsubscribe_inner().await;
 
-        // NOTE: the app-side `rebalance_listener` mirror is deliberately NOT
-        // cleared here. Java's `SubscriptionState.unsubscribe()`
+        // NOTE: the rebalance listener is deliberately NOT cleared here. Java's `SubscriptionState.unsubscribe()`
         // (`org.apache.kafka.clients.consumer.internals.SubscriptionState#unsubscribe`) clears the subscription, the
         // assignment, the pattern and the subscription type but leaves
         // `rebalanceListener` alone — `registerRebalanceListener` is only ever
         // called from the three `subscribe(...)` overloads — and
         // `AsyncKafkaConsumer#unsubscribe` does not touch it
-        // either. Since Java has ONE slot and the mirror is what
-        // `process_background_events` reads to invoke the callback, clearing it
-        // here would silently skip a `PartitionsRemoved` event that the bg task
-        // enqueued while the registration was still live but the app drains
-        // after `unsubscribe()` returns. The retained listener is released by
-        // the next `subscribe(...)` (which writes the mirror unconditionally,
-        // `None` included) or when the consumer is dropped.
+        // either. Since the slot is what `process_background_events` reads to
+        // invoke the callback, clearing it here would silently skip a
+        // `PartitionsRemoved` event that the bg task enqueued while the
+        // registration was still live but the app drains after `unsubscribe()`
+        // returns. The retained listener is released by the next
+        // `subscribe(...)` (`None` included) or when the consumer is dropped.
 
         match result {
             Ok(()) => {
@@ -5240,10 +5274,8 @@ where
                     // `ON_PARTITIONS_LOST` (assign is a separate event now).
                     //
                     // Read the currently-registered listener and drop the
-                    // guard before invoking (§16 / §31). The
-                    // `rebalance_listener` lock is separate from
-                    // `SubscriptionState`, so no recursive lock concern.
-                    let listener = self.rebalance_listener.lock().unwrap().clone();
+                    // guard before invoking (§16 / §31).
+                    let listener = self.current_rebalance_listener();
 
                     // Holds the ack across the listener `.await`, so a leave's
                     // ack still goes back behind the listener's ops if this
@@ -5355,8 +5387,6 @@ where
                     // 2. If a listener is registered, run `on_partitions_assigned`.
                     // 3. Reply on the ack (the `PartitionsAssignedEvent.future()`)
                     //    so the bg reconciliation resumes.
-                    let assigned_set: HashSet<TopicPartition> = assigned_partitions.iter().cloned().collect();
-
                     // Step 1 — applyNewAssignment: enqueue + await the
                     // ApplyAssignmentEvent. Java `addAndGet(applyEvent)`.
                     let apply_result = {
@@ -5368,7 +5398,7 @@ where
                             .add_and_get::<()>(
                                 ApplicationEvent::ApplyAssignment {
                                     handle: apply_handle,
-                                    assigned_partitions: assigned_set,
+                                    assigned_partitions,
                                     added_partitions: added_partitions.clone(),
                                 },
                                 apply_rx,
@@ -5393,7 +5423,7 @@ where
 
                     // Steps 2 + 3 — run `on_partitions_assigned` if a listener
                     // exists, else complete the future with success.
-                    let listener = self.rebalance_listener.lock().unwrap().clone();
+                    let listener = self.current_rebalance_listener();
                     // Admits the listener's `ConsumerHandle` calls (see the
                     // `PartitionsRemoved` arm above).
                     let _in_callback = self.offset_commit_callback_invoker.enter_callback();
@@ -5510,7 +5540,13 @@ where
                     return Err(Error::timeout(timeout_msg.as_ref().to_string()));
                 }
                 let wait = std::cmp::min(remaining, 100) as u64;
-                match tokio::time::timeout(Duration::from_millis(wait), &mut receiver).await {
+                // Java's `getResult(future, timeout)`, an interrupt point (`ConsumerUtils#getResult`).
+                let waited = thread_interrupt::interruptible(
+                    tokio::time::timeout(Duration::from_millis(wait), &mut receiver),
+                    thread_interrupt::cause_message,
+                )
+                .await?;
+                match waited {
                     Ok(Ok(result)) => return result,
                     Ok(Err(_recv_err)) => {
                         return Err(Error::local_illegal_state(
@@ -5565,7 +5601,8 @@ where
             return Err(err);
         }
         let now_ms = self.time.milliseconds();
-        self.application_event_handler.add(event, now_ms)?;
+        // Java's `addAndGet`: an interrupt checked after the `add`.
+        self.application_event_handler.add_and_check_interrupt(event, now_ms)?;
         await_event_completion(
             &self.wakeup_trigger,
             self.time.as_ref(),
@@ -5648,7 +5685,8 @@ where
         const MIN_BACKSTOP_GRACE_MS: i64 = 100;
 
         let now_ms = self.time.milliseconds();
-        self.application_event_handler.add(event, now_ms)?;
+        // Java's `addAndGet`: an interrupt checked after the `add`, so the leave still goes out.
+        self.application_event_handler.add_and_check_interrupt(event, now_ms)?;
         // The event keeps `deadline_ms` (the reaper expires it there, as
         // Java's does); only the backstop is measured from the submission, so
         // it is never already expired when the steps before this one (a
@@ -5668,7 +5706,13 @@ where
             // Wait in slices of at most 100 ms, so the backstop is measured on
             // the consumer's `Time`.
             let wait = Duration::from_millis(std::cmp::min(remaining, 100) as u64);
-            match tokio::time::timeout(wait, &mut receiver).await {
+            // Java's `addAndGet`, whose `getResult` is an interrupt point (`ConsumerUtils#getResult`).
+            let waited = thread_interrupt::interruptible(
+                tokio::time::timeout(wait, &mut receiver),
+                thread_interrupt::cause_message,
+            )
+            .await?;
+            match waited {
                 Ok(Ok(result)) => return result.map(Some),
                 Ok(Err(_recv_err)) => return Ok(None),
                 Err(_elapsed) => {},
@@ -6076,11 +6120,22 @@ where
             // pending for the poll() loop top, which surfaces `Error::Wakeup`
             // and rotates the token.
             let token = self.wakeup_trigger.current_token();
-            tokio::select! {
-                biased;
-                _ = token.cancelled() => {}
-                _ = self.fetch_buffer.await_wakeup(Duration::from_millis(poll_timeout_ms as u64)) => {}
-            }
+            // Java's `awaitWakeup` is an interrupt point (`FetchBuffer#awaitWakeup`).
+            thread_interrupt::interruptible(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {}
+                        _ = self.fetch_buffer.await_wakeup(Duration::from_millis(poll_timeout_ms as u64)) => {}
+                    }
+                },
+                |_| FETCH_INTERRUPTED.to_owned(),
+            )
+            .await?;
+        } else if let Some(error) = thread_interrupt::check_interrupt(|_| FETCH_INTERRUPTED.to_owned()) {
+            // Java's `awaitWakeup` with an expired timer checks `Thread.interrupted()` instead of
+            // waiting (`FetchBuffer#awaitWakeup`).
+            return Err(error);
         }
 
         // Java's second `collectFetch()` — may still be empty on a timeout or
@@ -6211,26 +6266,35 @@ where
             return Ok(true);
         }
         let token = self.wakeup_trigger.current_token();
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => {
-                // Java: `setActiveTask` completes the future with a
-                // `WakeupException`, which `getResult` throws out of
-                // `collectFetch()`. Raise it here and rotate the token, as
-                // the poll loop top does (§11). A trigger disabled by close()
-                // reports no wakeup: then this is an empty fetch.
-                if let Err(err) = self.wakeup_trigger.maybe_trigger_wakeup() {
-                    self.wakeup_trigger.rotate();
-                    return Err(err);
+        // Java's `ConsumerUtils.getResult(reconciliationCheckFuture, timeoutMs)`, an interrupt point
+        // (`ConsumerUtils#getResult`).
+        let waited = thread_interrupt::interruptible(
+            async {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        // Java: `setActiveTask` completes the future with a
+                        // `WakeupException`, which `getResult` throws out of
+                        // `collectFetch()`. Raise it here and rotate the token, as
+                        // the poll loop top does (§11). A trigger disabled by close()
+                        // reports no wakeup: then this is an empty fetch.
+                        if let Err(err) = self.wakeup_trigger.maybe_trigger_wakeup() {
+                            self.wakeup_trigger.rotate();
+                            return Err(err);
+                        }
+                        Ok(false)
+                    }
+                    _ = notified => Ok(true),
+                    _ = tokio::time::sleep(Duration::from_millis(timeout_ms as u64)) => {
+                        // Java: TimeoutException -> return Fetch.empty().
+                        Ok(false)
+                    }
                 }
-                Ok(false)
-            }
-            _ = notified => Ok(true),
-            _ = tokio::time::sleep(Duration::from_millis(timeout_ms as u64)) => {
-                // Java: TimeoutException -> return Fetch.empty().
-                Ok(false)
-            }
-        }
+            },
+            thread_interrupt::cause_message,
+        )
+        .await;
+        waited.and_then(|waited| waited)
     }
 
     /// Java: `private Fetch<K, V> collectFetch()`
@@ -7380,8 +7444,15 @@ where
         self.network_thread_close
             .signal_close(Duration::from_millis(remaining_ms as u64));
         self.network_thread_close.wakeup();
-        if let Err(err) = self.network_thread_close.await_join().await {
-            record(&mut first_error, "Failed shutting down network thread", err);
+        // Java's `ConsumerNetworkThread#closeInternal` joins the thread and only logs an
+        // `InterruptedException`, which clears the interrupt status: the one clearing point
+        // (`thread_interrupt`). Interrupted, the close stops waiting and goes on; the background
+        // task finishes its cleanup on its own within the close timeout, as Java's thread does.
+        // Nothing it runs is the application's, and it shares nothing the steps below close.
+        match thread_interrupt::interruptible_clearing(self.network_thread_close.await_join()).await {
+            Some(Err(err)) => record(&mut first_error, "Failed shutting down network thread", err),
+            Some(Ok(())) => {},
+            None => log::error!("Interrupted while waiting for consumer network thread to complete"),
         }
 
         // Final reaper pass (Java `backgroundEventReaper.reap(backgroundEventQueue)`) — drain any background events
@@ -7441,10 +7512,6 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .register_rebalance_listener(None);
-        *self
-            .rebalance_listener
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
         self.closed.store(true, Ordering::Release);
         log::debug!("Kafka consumer has been closed");
@@ -7471,10 +7538,10 @@ where
         // running." raised through
         // `await_pending_async_commits_and_execute_commit_callbacks`.
         //
-        // Java's `InterruptException` pass-through has no counterpart: Rust
-        // tasks have no thread-interruption mechanism, so no step can record
-        // that error.
+        // The `InterruptException` pass-through: an interrupt point of the close
+        // (`thread_interrupt`) recorded the interrupt first.
         match first_error {
+            Some(err) if !swallow_error && err.is_interrupt_error() => Err(err),
             Some(err) if !swallow_error => Err(Error::kafka_message_source("Failed to close kafka consumer", err)),
             _ => Ok(()),
         }
@@ -7553,6 +7620,11 @@ where
         if assigned.is_empty() {
             return Ok(());
         }
+        // Java's `droppedPartitions`, a `SortedSet` ordered by `TOPIC_PARTITION_COMPARATOR`: the
+        // listener receives them in that order.
+        let mut assigned = assigned;
+        let comparator = crate::consumer::internals::AbstractMembershipManager::TOPIC_PARTITION_COMPARATOR;
+        assigned.sort_by(|a, b| comparator.compare(a, b));
 
         // Java reads `generationId` from the cached `groupMetadata`.
         // The Rust translation reads the cached value the same way.
@@ -7561,7 +7633,7 @@ where
             guard.as_ref().map(|gm| gm.generation_id()).unwrap_or(-1)
         };
 
-        let listener_opt = self.rebalance_listener.lock().unwrap().clone();
+        let listener_opt = self.current_rebalance_listener();
         let listener = match listener_opt {
             Some(l) => l,
             // Java's `rebalanceListenerInvoker.invokePartitions*` is a
@@ -8649,8 +8721,7 @@ mod tests {
         let ConsumerTestHandles { app_event_rx, bg_event_tx, .. } = handles;
         let handle = consumer.handle();
         let listener = Arc::new(PausingListener { handle: handle.clone(), outcome: std::sync::Mutex::new(None) });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
         let completer = spawn_pause_resume_completer(app_event_rx);
         let tp = TopicPartition::new("t".to_string(), 0);
 
@@ -8712,8 +8783,7 @@ mod tests {
         let isolation_level = consumer.isolation_level;
         let handle = consumer.handle();
         let listener = Arc::new(LagListener { handle: handle.clone(), lags: std::sync::Mutex::new(Vec::new()) });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
         let known = TopicPartition::new("t".to_string(), 0);
         let unknown = TopicPartition::new("t".to_string(), 1);
         let completer = {
@@ -8793,7 +8863,7 @@ mod tests {
         let (mut consumer, handles) = make_test_consumer_with_channels();
         let ConsumerTestHandles { mut app_event_rx, bg_event_tx, .. } = handles;
         let listener = Arc::new(AbandoningListener { handle: consumer.handle() });
-        *consumer.rebalance_listener.lock().unwrap() = Some(listener as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(listener as Arc<dyn ConsumerRebalanceListener>));
         let tp = TopicPartition::new("t".to_string(), 0);
 
         let send_callback = |ack_through_application_events: bool| {
@@ -8854,6 +8924,67 @@ mod tests {
         assert!(app_event_rx.try_recv().is_err(), "no callback-completed event for a direct ack");
     }
 
+    /// Java's `processBackgroundEvents` keeps the first error (`firstError.compareAndSet`):
+    /// a fatal error queued ahead of an `onPartitionsLost` whose listener stops for an
+    /// interrupt (Java's `InterruptException`, a C listener reporting
+    /// `kafka_common_Error_interrupt`) is the one the call throws, and the interrupt is only
+    /// logged; alone, the interrupt is thrown as itself (`maybeWrapAsKafkaException` leaves a
+    /// `KafkaException` as it is).
+    #[tokio::test]
+    async fn the_first_background_error_wins_over_a_listener_interrupt() {
+        use crate::consumer::internals::ConsumerRebalanceListenerMethodName;
+        use async_trait::async_trait;
+        use tokio::sync::oneshot;
+
+        struct InterruptedListener;
+        #[async_trait]
+        impl ConsumerRebalanceListener for InterruptedListener {
+            async fn on_partitions_revoked(&self, _: &[TopicPartition]) -> Result<(), Error> {
+                Err(Error::Interrupt(crate::common::errors::InterruptError::new(
+                    "stopped for the cancel",
+                )))
+            }
+            async fn on_partitions_assigned(&self, _: &[TopicPartition]) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        for with_fatal_error in [true, false] {
+            let (mut consumer, handles) = make_test_consumer_with_channels();
+            let ConsumerTestHandles { bg_event_tx, .. } = handles;
+            consumer.set_rebalance_listener_for_test(Some(
+                Arc::new(InterruptedListener) as Arc<dyn ConsumerRebalanceListener>
+            ));
+            if with_fatal_error {
+                bg_event_tx
+                    .send(BackgroundEventEnvelope {
+                        event: BackgroundEvent::Error { error: Error::group_authorization("g") },
+                        enqueued_ms: 0,
+                    })
+                    .expect("bg event sent");
+            }
+            let (ack_tx, _ack_rx) = oneshot::channel::<Result<(), Error>>();
+            bg_event_tx
+                .send(BackgroundEventEnvelope {
+                    event: BackgroundEvent::PartitionsRemoved {
+                        method_name: ConsumerRebalanceListenerMethodName::OnPartitionsLost,
+                        partitions: vec![TopicPartition::new("t".to_string(), 0)],
+                        ack: ack_tx,
+                        ack_through_application_events: false,
+                    },
+                    enqueued_ms: 0,
+                })
+                .expect("bg event sent");
+            let error = consumer.process_background_events().await.expect_err("an error");
+            if with_fatal_error {
+                assert!(error.is_group_authorization_error(), "the first error wins: {error:?}");
+            } else {
+                assert!(error.is_interrupt_error(), "{error:?}");
+                assert_eq!(error.message(), "stopped for the cancel");
+            }
+        }
+    }
+
     /// PR #263 review (Critic pr2-c2 finding 1): when the caller's future is
     /// dropped while a leave's `on_partitions_revoked` is still running, the
     /// ack is not dropped unsent: the callback-completed event is still
@@ -8890,7 +9021,7 @@ mod tests {
         let (mut consumer, handles) = make_test_consumer_with_channels();
         let ConsumerTestHandles { mut app_event_rx, bg_event_tx, .. } = handles;
         let listener = Arc::new(SeekingListener { handle: consumer.handle() });
-        *consumer.rebalance_listener.lock().unwrap() = Some(listener as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(listener as Arc<dyn ConsumerRebalanceListener>));
         let tp = TopicPartition::new("t".to_string(), 0);
         let (ack_tx, mut ack_rx) = oneshot::channel::<Result<(), Error>>();
         bg_event_tx
@@ -10060,8 +10191,25 @@ mod tests {
         assert!(matches!(err, Error::LocalIllegalArgument(_)));
     }
 
-    /// Sanity check: subscribe stores the listener app-side so
-    /// `process_background_events` can pick it up.
+    /// Completes every event as `auto_complete_all_events` does, installing a
+    /// subscription's listener in `subscriptions` first, as the background
+    /// task's `SubscriptionState#subscribe` does.
+    fn auto_complete_installing_listeners(
+        mut rx: mpsc::UnboundedReceiver<ApplicationEventEnvelope>,
+        subscriptions: Arc<Mutex<SubscriptionState>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(env) = rx.recv().await {
+                if let ApplicationEvent::TopicSubscriptionChange { listener, .. } = &env.event {
+                    subscriptions.lock().unwrap().register_rebalance_listener(listener.clone());
+                }
+                complete_event(&env);
+            }
+        })
+    }
+
+    /// Sanity check: the listener a subscribe sends reaches
+    /// `process_background_events` through `SubscriptionState`.
     #[tokio::test]
     async fn subscribe_topics_listener_stores_listener() {
         use async_trait::async_trait;
@@ -10079,28 +10227,74 @@ mod tests {
             }
         }
         let (mut consumer, handles) = make_test_consumer_with_channels();
-        let completer = auto_complete_all_events(handles.app_event_rx);
+        let completer = auto_complete_installing_listeners(handles.app_event_rx, Arc::clone(&handles.subscriptions));
         let listener: Arc<dyn ConsumerRebalanceListener> = Arc::new(DummyListener);
         consumer
             .subscribe_with_topics_listener(vec!["t".to_string()], Arc::clone(&listener))
             .await
             .expect("ok");
-        let stored = consumer.rebalance_listener.lock().unwrap().clone();
+        let stored = consumer.current_rebalance_listener();
         assert!(stored.is_some(), "listener must be stored on subscribe_with_topics_listener");
 
         // Java keeps ONE slot: a listener-less `subscribe(topics)` calls
         // `registerRebalanceListener(Optional.empty())`
         // (`org.apache.kafka.clients.consumer.internals.SubscriptionState#subscribe(Set,Optional)`), so it must CLEAR
-        // the app-side mirror too — otherwise `leave_group_on_close` would invoke the
+        // the listener — otherwise `leave_group_on_close` would invoke the
         // replaced listener, and (through the C FFI) its `user_data_destroy`
         // hook would be withheld until the consumer is dropped.
         consumer.subscribe_with_topics(vec!["t2".to_string()]).await.expect("ok");
-        let stored = consumer.rebalance_listener.lock().unwrap().clone();
+        let stored = consumer.current_rebalance_listener();
         assert!(
             stored.is_none(),
             "a listener-less subscribe must clear the previously stored listener"
         );
         completer.abort();
+    }
+
+    /// A subscribe dropped while it waits for its event (a C caller's
+    /// cancellation) leaves the callbacks going to the listener the background
+    /// task installed, never to the one it replaced.
+    #[tokio::test]
+    async fn a_dropped_subscribe_leaves_the_listener_the_background_task_installed() {
+        use async_trait::async_trait;
+        struct DummyListener;
+        #[async_trait]
+        impl ConsumerRebalanceListener for DummyListener {
+            async fn on_partitions_revoked(&self, _: &[TopicPartition]) -> Result<(), Error> {
+                Ok(())
+            }
+            async fn on_partitions_assigned(&self, _: &[TopicPartition]) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        let (mut consumer, mut handles) = make_test_consumer_with_channels();
+        let first: Arc<dyn ConsumerRebalanceListener> = Arc::new(DummyListener);
+        let second: Arc<dyn ConsumerRebalanceListener> = Arc::new(DummyListener);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&first)));
+        {
+            let subscribe = consumer.subscribe_with_topics_listener(vec!["t".to_string()], Arc::clone(&second));
+            tokio::pin!(subscribe);
+            // The background task installs the subscription, then the caller stops waiting
+            // before the event's completion reaches it.
+            let installed = async {
+                let env = handles.app_event_rx.recv().await.expect("the subscribe event");
+                if let ApplicationEvent::TopicSubscriptionChange { listener, .. } = &env.event {
+                    handles
+                        .subscriptions
+                        .lock()
+                        .unwrap()
+                        .register_rebalance_listener(listener.clone());
+                }
+                env
+            };
+            tokio::select! {
+                biased;
+                _ = &mut subscribe => panic!("the subscribe must still wait"),
+                env = installed => drop(env),
+            }
+        }
+        let current = consumer.current_rebalance_listener().expect("a listener");
+        assert!(Arc::ptr_eq(&current, &second), "the callbacks go to the installed listener");
     }
 
     /// The other half of the single-slot invariant: `unsubscribe()` must
@@ -10201,7 +10395,7 @@ mod tests {
             "SubscriptionState::unsubscribe must not clear the listener (Java parity)"
         );
         assert!(
-            consumer.rebalance_listener.lock().unwrap().is_some(),
+            consumer.current_rebalance_listener().is_some(),
             "the app-side mirror must track SubscriptionState's slot across unsubscribe()"
         );
 
@@ -10231,7 +10425,7 @@ mod tests {
             "a listener-less subscribe clears SubscriptionState's slot"
         );
         assert!(
-            consumer.rebalance_listener.lock().unwrap().is_none(),
+            consumer.current_rebalance_listener().is_none(),
             "...and the app-side mirror with it"
         );
         assert!(drive_revoked_callback(&mut consumer, &handles.bg_event_tx).await.is_ok());
@@ -10867,8 +11061,7 @@ mod tests {
             callback: Arc::new(CountingCallback(Arc::clone(&invoked))),
             results: Mutex::new(Vec::new()),
         });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
         // An assigned member with a live epoch, so `close()` runs
         // `on_partitions_revoked` (see
         // `run_rebalance_callbacks_on_close_invokes_revoked_on_live_epoch`).
@@ -11195,8 +11388,7 @@ mod tests {
 
         let (mut consumer, handles) = make_test_consumer_with_channels();
         let listener: Arc<RecordingListener> = Arc::new(RecordingListener { count: AtomicUsize::new(0) });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
 
         let (ack_tx, ack_rx) = oneshot::channel::<Result<(), Error>>();
         let env = BackgroundEventEnvelope {
@@ -11262,8 +11454,7 @@ mod tests {
         }
 
         let (mut consumer, handles) = make_test_consumer_with_channels();
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::new(NoopListener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::new(NoopListener) as Arc<dyn ConsumerRebalanceListener>));
 
         // Nothing must have fired before the callback is processed.
         assert!(
@@ -12439,8 +12630,7 @@ mod tests {
             .assign_from_user(HashSet::from([tp.clone()]))
             .unwrap();
         let listener = Arc::new(CommittingListener { handle: consumer.handle(), outcome: std::sync::Mutex::new(None) });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
         let commits = Arc::new(AtomicUsize::new(0));
         let completer = {
             let commits = Arc::clone(&commits);
@@ -12532,7 +12722,7 @@ mod tests {
             release_rx: tokio::sync::Mutex::new(Some(release_rx)),
             invoked: Arc::clone(&invoked),
         });
-        *consumer.rebalance_listener.lock().unwrap() = Some(listener as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(listener as Arc<dyn ConsumerRebalanceListener>));
 
         // Post a `RebalanceListenerCallbackNeeded` event mimicking
         // the bg task's `enqueue_rebalance_callback`.
@@ -14238,8 +14428,7 @@ mod tests {
         let (mut consumer, _handles) = make_test_consumer_with_channels();
         let listener: Arc<CountingListener> =
             Arc::new(CountingListener { revoked: AtomicUsize::new(0), lost: AtomicUsize::new(0) });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
 
         // Populate SubscriptionState as if the user called assign(...).
         let tp = TopicPartition::new("t".to_string(), 0);
@@ -14263,6 +14452,51 @@ mod tests {
             0,
             "no listener call when snapshot is empty"
         );
+    }
+
+    /// `run_rebalance_callbacks_on_close` hands the listener Java's `droppedPartitions`, a
+    /// `SortedSet` ordered by `TOPIC_PARTITION_COMPARATOR` (topic, then partition), to
+    /// `on_partitions_revoked` at a live epoch and to `on_partitions_lost` otherwise
+    /// (`AsyncKafkaConsumer#runRebalanceCallbacksOnClose`).
+    #[tokio::test]
+    async fn run_rebalance_callbacks_on_close_orders_partitions_by_topic_then_partition() {
+        use async_trait::async_trait;
+
+        #[derive(Default)]
+        struct RecordingListener {
+            calls: Mutex<Vec<(&'static str, Vec<TopicPartition>)>>,
+        }
+        #[async_trait]
+        impl ConsumerRebalanceListener for RecordingListener {
+            async fn on_partitions_assigned(&self, _: &[TopicPartition]) -> Result<(), Error> {
+                Ok(())
+            }
+            async fn on_partitions_revoked(&self, partitions: &[TopicPartition]) -> Result<(), Error> {
+                self.calls.lock().unwrap().push(("revoked", partitions.to_vec()));
+                Ok(())
+            }
+            async fn on_partitions_lost(&self, partitions: &[TopicPartition]) -> Result<(), Error> {
+                self.calls.lock().unwrap().push(("lost", partitions.to_vec()));
+                Ok(())
+            }
+        }
+
+        let tp = |topic: &str, partition| TopicPartition::new(topic.to_string(), partition);
+        let snapshot: HashSet<TopicPartition> =
+            [tp("b", 9), tp("a", 11), tp("b", 3), tp("a", 2), tp("c", 1), tp("a", 0)]
+                .into_iter()
+                .collect();
+        let expected = vec![tp("a", 0), tp("a", 2), tp("a", 11), tp("b", 3), tp("b", 9), tp("c", 1)];
+        for (epoch, method) in [(5, "revoked"), (0, "lost")] {
+            let (mut consumer, _handles) = make_test_consumer_with_channels();
+            let listener = Arc::new(RecordingListener::default());
+            consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
+            let notifier = consumer.state_notifier();
+            notifier.on_group_assignment_updated(&snapshot);
+            notifier.on_member_epoch_updated(Some(epoch), "member-1");
+            consumer.run_rebalance_callbacks_on_close().await.expect("ok");
+            assert_eq!(*listener.calls.lock().unwrap(), [(method, expected.clone())], "epoch {epoch}");
+        }
     }
 
     /// Issue 12/13 regression: `run_rebalance_callbacks_on_close`
@@ -14297,8 +14531,7 @@ mod tests {
         let (mut consumer, _handles) = make_test_consumer_with_channels();
         let listener: Arc<CountingListener> =
             Arc::new(CountingListener { revoked: AtomicUsize::new(0), lost: AtomicUsize::new(0) });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
 
         // The state notifier captures both the snapshot and the epoch
         // — mirrors what the bg-task reconciliation step would do.
@@ -14348,8 +14581,7 @@ mod tests {
         let (mut consumer, _handles) = make_test_consumer_with_channels();
         let listener: Arc<CountingListener> =
             Arc::new(CountingListener { revoked: AtomicUsize::new(0), lost: AtomicUsize::new(0) });
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer.set_rebalance_listener_for_test(Some(Arc::clone(&listener) as Arc<dyn ConsumerRebalanceListener>));
 
         // Populate snapshot but do NOT update epoch — generation_id
         // stays at -1, so `on_partitions_lost` is invoked.
@@ -14996,8 +15228,8 @@ mod tests {
 
         let (mut consumer, handles) = make_test_consumer_with_channels();
         consumer.config.request_timeout_ms = 300;
-        *consumer.rebalance_listener.lock().unwrap() =
-            Some(Arc::new(SlowRevokeListener) as Arc<dyn ConsumerRebalanceListener>);
+        consumer
+            .set_rebalance_listener_for_test(Some(Arc::new(SlowRevokeListener) as Arc<dyn ConsumerRebalanceListener>));
         let notifier = consumer.state_notifier();
         notifier.on_group_assignment_updated(&HashSet::from([TopicPartition::new("t".to_string(), 0)]));
         notifier.on_member_epoch_updated(Some(5), "member-1");
@@ -17431,10 +17663,10 @@ mod tests {
     ) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let revoked = Arc::new(AtomicUsize::new(0));
         let assigned = Arc::new(AtomicUsize::new(0));
-        *consumer.rebalance_listener.lock().unwrap() = Some(Arc::new(QueuedEventCountingListener {
+        consumer.set_rebalance_listener_for_test(Some(Arc::new(QueuedEventCountingListener {
             revoked: Arc::clone(&revoked),
             assigned: Arc::clone(&assigned),
-        }) as Arc<dyn ConsumerRebalanceListener>);
+        }) as Arc<dyn ConsumerRebalanceListener>));
         (revoked, assigned)
     }
 

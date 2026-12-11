@@ -271,7 +271,7 @@ internal static partial class NativeMethods
     internal static extern void ClusterDestroy(IntPtr self, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_common_KafkaFuture_get_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void KafkaFutureGetCb(SafeKafkaFutureHandle self, KafkaFutureGetCallback cb, IntPtr opaque);
+    internal static extern void KafkaFutureGetCb(SafeKafkaFutureHandle self, IntPtr cancellationToken, KafkaFutureGetCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_common_KafkaFuture_destroy_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void KafkaFutureDestroy(IntPtr self, ref IntPtr outErr);
@@ -302,124 +302,127 @@ internal static partial class NativeMethods
     internal static extern void MockConsumerDestroy(IntPtr self, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_close", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerClose(SafeConsumerHandle self, ref IntPtr outErr);
+    internal static extern void ConsumerClose(SafeConsumerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer__execute_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ConsumerExecuteCallbacks(SafeConsumerHandle self, ref IntPtr outErr);
 
+    [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer__pending_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ConsumerPendingCallbacks(SafeConsumerHandle self, ref IntPtr outErr);
+
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_topics", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerSubscribeWithTopics(SafeConsumerHandle self, IntPtr topics, ref IntPtr outErr);
+    internal static extern void ConsumerSubscribeWithTopics(SafeConsumerHandle self, IntPtr topics, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_pattern", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerSubscribeWithPattern(SafeConsumerHandle self, IntPtr pattern, ref IntPtr outErr);
+    internal static extern void ConsumerSubscribeWithPattern(SafeConsumerHandle self, IntPtr pattern, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_unsubscribe", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerUnsubscribe(SafeConsumerHandle self, ref IntPtr outErr);
+    internal static extern void ConsumerUnsubscribe(SafeConsumerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_assign", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerAssign(SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerAssign(SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_pause", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerPause(SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerPause(SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_resume", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerResume(SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerResume(SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_with_offset", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSeekWithOffset(
-        SafeConsumerHandle self, IntPtr partition, long offset, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr partition, long offset, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_with_offset_and_metadata", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSeekWithOffsetAndMetadata(
-        SafeConsumerHandle self, IntPtr partition, IntPtr offsetAndMetadata, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr partition, IntPtr offsetAndMetadata, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_to_beginning", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerSeekToBeginning(SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerSeekToBeginning(SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_to_end", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerSeekToEnd(SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerSeekToEnd(SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_position", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern long ConsumerPosition(SafeConsumerHandle self, IntPtr partition, ref IntPtr outErr);
+    internal static extern long ConsumerPosition(SafeConsumerHandle self, IntPtr partition, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_position_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern long ConsumerPositionWithTimeout(
-        SafeConsumerHandle self, IntPtr partition, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr partition, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerCommitSync(SafeConsumerHandle self, ref IntPtr outErr);
+    internal static extern void ConsumerCommitSync(SafeConsumerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync_with_timeout", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerCommitSyncWithTimeout(SafeConsumerHandle self, long timeout, ref IntPtr outErr);
+    internal static extern void ConsumerCommitSyncWithTimeout(SafeConsumerHandle self, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync_with_offsets", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitSyncWithOffsets(
-        SafeConsumerHandle self, IntPtr offsets, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr offsets, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync_with_offsets_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitSyncWithOffsetsTimeout(
-        SafeConsumerHandle self, IntPtr offsets, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr offsets, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_async", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerCommitAsync(SafeConsumerHandle self, ref IntPtr outErr);
+    internal static extern void ConsumerCommitAsync(SafeConsumerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_committed", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerCommitted(SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerCommitted(SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_committed_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerCommittedWithTimeout(
-        SafeConsumerHandle self, IntPtr partitions, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_offsets_for_times", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerOffsetsForTimes(
-        SafeConsumerHandle self, IntPtr timestampsToSearch, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr timestampsToSearch, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_offsets_for_times_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerOffsetsForTimesWithTimeout(
-        SafeConsumerHandle self, IntPtr timestampsToSearch, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr timestampsToSearch, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_beginning_offsets", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerBeginningOffsets(
-        SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_beginning_offsets_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerBeginningOffsetsWithTimeout(
-        SafeConsumerHandle self, IntPtr partitions, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_end_offsets", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerEndOffsets(SafeConsumerHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerEndOffsets(SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_end_offsets_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerEndOffsetsWithTimeout(
-        SafeConsumerHandle self, IntPtr partitions, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_partitions_for", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerPartitionsFor(SafeConsumerHandle self, IntPtr topic, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerPartitionsFor(SafeConsumerHandle self, IntPtr topic, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_partitions_for_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerPartitionsForWithTimeout(
-        SafeConsumerHandle self, IntPtr topic, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr topic, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_list_topics", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerListTopics(SafeConsumerHandle self, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerListTopics(SafeConsumerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_list_topics_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerListTopicsWithTimeout(
-        SafeConsumerHandle self, long timeout, ref IntPtr outErr);
+        SafeConsumerHandle self, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_enforce_rebalance", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerEnforceRebalance(SafeConsumerHandle self, ref IntPtr outErr);
+    internal static extern void ConsumerEnforceRebalance(SafeConsumerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_enforce_rebalance_with_reason", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerEnforceRebalanceWithReason(
-        SafeConsumerHandle self, IntPtr reason, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr reason, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_close_with_options", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerCloseWithOptions(SafeConsumerHandle self, IntPtr options, ref IntPtr outErr);
+    internal static extern void ConsumerCloseWithOptions(SafeConsumerHandle self, IntPtr options, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_current_lag", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte ConsumerCurrentLag(
-        SafeConsumerHandle self, IntPtr topicPartition, out long outLag, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr topicPartition, out long outLag, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_metrics_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerMetrics(SafeConsumerHandle self, ref IntPtr outErr);
@@ -442,130 +445,130 @@ internal static partial class NativeMethods
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_topics_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSubscribeWithTopicsCb(
-        SafeConsumerHandle self, IntPtr topics, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr topics, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_pattern_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSubscribeWithPatternCb(
-        SafeConsumerHandle self, IntPtr pattern, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr pattern, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_unsubscribe_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerUnsubscribeCb(SafeConsumerHandle self, ConsumerVoidCallback cb, IntPtr opaque);
+    internal static extern void ConsumerUnsubscribeCb(SafeConsumerHandle self, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_assign_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerAssignCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_pause_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerPauseCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_resume_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerResumeCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_to_beginning_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSeekToBeginningCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_to_end_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSeekToEndCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_with_offset_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSeekWithOffsetCb(
-        SafeConsumerHandle self, IntPtr partition, long offset, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partition, long offset, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_poll_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerPollCb(
-        SafeConsumerHandle self, long timeout, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, long timeout, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_position_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerPositionCb(
-        SafeConsumerHandle self, IntPtr partition, ConsumerScalarCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partition, IntPtr cancellationToken, ConsumerScalarCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerCommitSyncCb(SafeConsumerHandle self, ConsumerVoidCallback cb, IntPtr opaque);
+    internal static extern void ConsumerCommitSyncCb(SafeConsumerHandle self, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync_with_offsets_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitSyncWithOffsetsCb(
-        SafeConsumerHandle self, IntPtr offsets, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr offsets, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_committed_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommittedCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_offsets_for_times_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerOffsetsForTimesCb(
-        SafeConsumerHandle self, IntPtr timestampsToSearch, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr timestampsToSearch, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_beginning_offsets_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerBeginningOffsetsCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_end_offsets_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerEndOffsetsCb(
-        SafeConsumerHandle self, IntPtr partitions, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_partitions_for_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerPartitionsForCb(
-        SafeConsumerHandle self, IntPtr topic, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr topic, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_list_topics_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerListTopicsCb(SafeConsumerHandle self, ConsumerPointerCallback cb, IntPtr opaque);
+    internal static extern void ConsumerListTopicsCb(SafeConsumerHandle self, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_close_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerCloseCb(SafeConsumerHandle self, ConsumerVoidCallback cb, IntPtr opaque);
+    internal static extern void ConsumerCloseCb(SafeConsumerHandle self, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_close_with_options_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCloseWithOptionsCb(
-        SafeConsumerHandle self, IntPtr options, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr options, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_seek_with_offset_and_metadata_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSeekWithOffsetAndMetadataCb(
-        SafeConsumerHandle self, IntPtr partition, IntPtr offsetAndMetadata, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partition, IntPtr offsetAndMetadata, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_current_lag_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCurrentLagCb(
-        SafeConsumerHandle self, IntPtr topicPartition, ConsumerOptionalScalarCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr topicPartition, IntPtr cancellationToken, ConsumerOptionalScalarCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_async_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerCommitAsyncCb(SafeConsumerHandle self, ConsumerVoidCallback cb, IntPtr opaque);
+    internal static extern void ConsumerCommitAsyncCb(SafeConsumerHandle self, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitSyncWithTimeoutCb(
-        SafeConsumerHandle self, long timeout, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, long timeout, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_sync_with_offsets_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitSyncWithOffsetsTimeoutCb(
-        SafeConsumerHandle self, IntPtr offsets, long timeout, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr offsets, long timeout, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_position_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerPositionWithTimeoutCb(
-        SafeConsumerHandle self, IntPtr partition, long timeout, ConsumerScalarCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partition, long timeout, IntPtr cancellationToken, ConsumerScalarCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_committed_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommittedWithTimeoutCb(
-        SafeConsumerHandle self, IntPtr partitions, long timeout, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_partitions_for_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerPartitionsForWithTimeoutCb(
-        SafeConsumerHandle self, IntPtr topic, long timeout, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr topic, long timeout, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_list_topics_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerListTopicsWithTimeoutCb(
-        SafeConsumerHandle self, long timeout, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, long timeout, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_offsets_for_times_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerOffsetsForTimesWithTimeoutCb(
-        SafeConsumerHandle self, IntPtr timestampsToSearch, long timeout, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr timestampsToSearch, long timeout, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_beginning_offsets_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerBeginningOffsetsWithTimeoutCb(
-        SafeConsumerHandle self, IntPtr partitions, long timeout, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_end_offsets_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerEndOffsetsWithTimeoutCb(
-        SafeConsumerHandle self, IntPtr partitions, long timeout, ConsumerPointerCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ConsumerPointerCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_common_TopicPartition_new_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr TopicPartitionNew(IntPtr topic, int partition, ref IntPtr outErr);
@@ -837,21 +840,21 @@ internal static partial class NativeMethods
     internal static extern sbyte MockConsumerClosed(IntPtr self, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_MockConsumer_rebalance", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void MockConsumerRebalance(IntPtr self, IntPtr newAssignment, ref IntPtr outErr);
+    internal static extern void MockConsumerRebalance(IntPtr self, IntPtr newAssignment, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_MockConsumer_rebalance_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void MockConsumerRebalanceCb(
-        IntPtr self, IntPtr newAssignment, ConsumerVoidCallback cb, IntPtr opaque);
+        IntPtr self, IntPtr newAssignment, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_MockConsumer_lose_partitions", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void MockConsumerLosePartitions(IntPtr self, IntPtr partitionsLost, ref IntPtr outErr);
+    internal static extern void MockConsumerLosePartitions(IntPtr self, IntPtr partitionsLost, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_MockConsumer_lose_partitions_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void MockConsumerLosePartitionsCb(
-        IntPtr self, IntPtr partitionsLost, ConsumerVoidCallback cb, IntPtr opaque);
+        IntPtr self, IntPtr partitionsLost, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void ConsumerRebalanceListenerMethod(IntPtr self, IntPtr partitions, long callbackId);
+    internal delegate void ConsumerRebalanceListenerMethod(IntPtr self, IntPtr partitions, IntPtr cancellationToken, long callbackId);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerRebalanceListener_new_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerRebalanceListenerNew(
@@ -878,26 +881,26 @@ internal static partial class NativeMethods
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_topics_listener", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSubscribeWithTopicsListener(
-        SafeConsumerHandle self, IntPtr topics, IntPtr listener, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr topics, IntPtr listener, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_topics_listener_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSubscribeWithTopicsListenerCb(
-        SafeConsumerHandle self, IntPtr topics, IntPtr listener, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr topics, IntPtr listener, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_pattern_listener", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSubscribeWithPatternListener(
-        SafeConsumerHandle self, IntPtr pattern, IntPtr listener, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr pattern, IntPtr listener, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_subscribe_with_pattern_listener_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSubscribeWithPatternListenerCb(
-        SafeConsumerHandle self, IntPtr pattern, IntPtr listener, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr pattern, IntPtr listener, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer__set_callback_result_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerSetCallbackResult(
         IntPtr self, long callbackId, IntPtr result, IntPtr error, ref IntPtr outErr);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void OffsetCommitCallbackOnComplete(IntPtr self, IntPtr offsets, IntPtr error, long callbackId);
+    internal delegate void OffsetCommitCallbackOnComplete(IntPtr self, IntPtr offsets, IntPtr error, IntPtr cancellationToken, long callbackId);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_OffsetCommitCallback_new_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr OffsetCommitCallbackNew(
@@ -912,19 +915,19 @@ internal static partial class NativeMethods
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_async_with_callback", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitAsyncWithCallback(
-        SafeConsumerHandle self, IntPtr callback, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr callback, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_async_with_callback_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitAsyncWithCallbackCb(
-        SafeConsumerHandle self, IntPtr callback, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr callback, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_async_with_offsets_callback", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitAsyncWithOffsetsCallback(
-        SafeConsumerHandle self, IntPtr offsets, IntPtr callback, ref IntPtr outErr);
+        SafeConsumerHandle self, IntPtr offsets, IntPtr callback, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_commit_async_with_offsets_callback_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerCommitAsyncWithOffsetsCallbackCb(
-        SafeConsumerHandle self, IntPtr offsets, IntPtr callback, ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle self, IntPtr offsets, IntPtr callback, IntPtr cancellationToken, ConsumerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_assignment", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerAssignment(SafeConsumerHandle self, ref IntPtr outErr);
@@ -936,7 +939,7 @@ internal static partial class NativeMethods
     internal static extern IntPtr ConsumerPaused(SafeConsumerHandle self, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_Consumer_poll", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerPoll(SafeConsumerHandle self, long timeout, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerPoll(SafeConsumerHandle self, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_common_TopicPartition_topic_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr TopicPartitionTopic(IntPtr self, ref IntPtr outErr);
@@ -969,6 +972,9 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer__execute_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ProducerExecuteCallbacks(SafeProducerHandle self, ref IntPtr outErr);
 
+    [DllImport(DllName, EntryPoint = "kafka_producer_Producer__pending_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ProducerPendingCallbacks(SafeProducerHandle self, ref IntPtr outErr);
+
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer__set_callbacks_notify_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerSetCallbacksNotify(
         SafeProducerHandle self, CompletionThread.NotifyCallback notify, IntPtr opaque, ref IntPtr outErr);
@@ -977,63 +983,63 @@ internal static partial class NativeMethods
     internal delegate void ProducerVoidCallback(IntPtr error, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_close_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerCloseCb(SafeProducerHandle self, ProducerVoidCallback cb, IntPtr opaque);
+    internal static extern void ProducerCloseCb(SafeProducerHandle self, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_close_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerCloseWithTimeoutCb(
-        SafeProducerHandle self, long timeout, ProducerVoidCallback cb, IntPtr opaque);
+        SafeProducerHandle self, long timeout, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_flush_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerFlushCb(SafeProducerHandle self, ProducerVoidCallback cb, IntPtr opaque);
+    internal static extern void ProducerFlushCb(SafeProducerHandle self, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_flush", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerFlush(SafeProducerHandle self, ref IntPtr outErr);
+    internal static extern void ProducerFlush(SafeProducerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     // The five transaction operations: each `_cb` form queues its completion on the producer. The blocking form serves
     // only a mock's call from a delivery callback: any of the five from a sync callback the drain runs, and
     // InitTransactions, BeginTransaction or SendOffsetsToTransaction from a callback the core cannot see, which can run
     // on a pool thread (ffi-marshalling.md §A7).
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_init_transactions_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerInitTransactionsCb(SafeProducerHandle self, ProducerVoidCallback cb, IntPtr opaque);
+    internal static extern void ProducerInitTransactionsCb(SafeProducerHandle self, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_init_transactions", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerInitTransactions(SafeProducerHandle self, ref IntPtr outErr);
+    internal static extern void ProducerInitTransactions(SafeProducerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_begin_transaction_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerBeginTransactionCb(SafeProducerHandle self, ProducerVoidCallback cb, IntPtr opaque);
+    internal static extern void ProducerBeginTransactionCb(SafeProducerHandle self, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_begin_transaction", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerBeginTransaction(SafeProducerHandle self, ref IntPtr outErr);
+    internal static extern void ProducerBeginTransaction(SafeProducerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_send_offsets_to_transaction_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerSendOffsetsToTransactionCb(
-        SafeProducerHandle self, IntPtr offsets, IntPtr groupMetadata, ProducerVoidCallback cb, IntPtr opaque);
+        SafeProducerHandle self, IntPtr offsets, IntPtr groupMetadata, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_send_offsets_to_transaction", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerSendOffsetsToTransaction(
-        SafeProducerHandle self, IntPtr offsets, IntPtr groupMetadata, ref IntPtr outErr);
+        SafeProducerHandle self, IntPtr offsets, IntPtr groupMetadata, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_commit_transaction_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerCommitTransactionCb(SafeProducerHandle self, ProducerVoidCallback cb, IntPtr opaque);
+    internal static extern void ProducerCommitTransactionCb(SafeProducerHandle self, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_commit_transaction", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerCommitTransaction(SafeProducerHandle self, ref IntPtr outErr);
+    internal static extern void ProducerCommitTransaction(SafeProducerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_abort_transaction_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerAbortTransactionCb(SafeProducerHandle self, ProducerVoidCallback cb, IntPtr opaque);
+    internal static extern void ProducerAbortTransactionCb(SafeProducerHandle self, IntPtr cancellationToken, ProducerVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_abort_transaction", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ProducerAbortTransaction(SafeProducerHandle self, ref IntPtr outErr);
+    internal static extern void ProducerAbortTransaction(SafeProducerHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void ProducerListCallback(IntPtr value, IntPtr error, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_partitions_for_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerPartitionsForCb(
-        SafeProducerHandle self, IntPtr topic, ProducerListCallback cb, IntPtr opaque);
+        SafeProducerHandle self, IntPtr topic, IntPtr cancellationToken, ProducerListCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_partitions_for", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ProducerPartitionsFor(SafeProducerHandle self, IntPtr topic, ref IntPtr outErr);
+    internal static extern IntPtr ProducerPartitionsFor(SafeProducerHandle self, IntPtr topic, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_metrics_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ProducerMetrics(SafeProducerHandle self, ref IntPtr outErr);
@@ -1077,7 +1083,7 @@ internal static partial class NativeMethods
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void CallbackOnCompletion(IntPtr self, IntPtr metadata, IntPtr error, long callbackId);
 
-    [DllImport(DllName, EntryPoint = "kafka_producer_Callback_new_err", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport(DllName, EntryPoint = "kafka_producer_Callback_new_async_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr CallbackNew(IntPtr self, CallbackOnCompletion onCompletion, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer__set_callback_result_err", CallingConvention = CallingConvention.Cdecl)]
@@ -1086,14 +1092,14 @@ internal static partial class NativeMethods
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_send_with_callback", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ProducerSendWithCallback(
-        SafeProducerHandle self, IntPtr record, IntPtr callback, ref IntPtr outErr);
+        SafeProducerHandle self, IntPtr record, IntPtr callback, IntPtr cancellationToken, ref IntPtr outErr);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void ProducerSendCallback(IntPtr future, IntPtr error, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer_send_with_callback_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerSendWithCallbackCb(
-        SafeProducerHandle self, IntPtr record, IntPtr callback, ProducerSendCallback cb, IntPtr opaque);
+        SafeProducerHandle self, IntPtr record, IntPtr callback, IntPtr cancellationToken, ProducerSendCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_RecordMetadata_offset_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern long RecordMetadataOffset(IntPtr metadata, ref IntPtr outErr);
@@ -1134,10 +1140,10 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_flushed_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte MockProducerFlushed(IntPtr self, ref IntPtr outErr);
 
-    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_complete_next_err", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_complete_next", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte MockProducerCompleteNext(IntPtr self, ref IntPtr outErr);
 
-    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_error_next_err", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_error_next", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte MockProducerErrorNext(IntPtr self, IntPtr error, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_MockProducer_fence_producer", CallingConvention = CallingConvention.Cdecl)]
@@ -1208,106 +1214,106 @@ internal static partial class NativeMethods
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_seek_with_offset", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleSeekWithOffset(
-        SafeConsumerReentrancyHandle self, IntPtr partition, long offset, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partition, long offset, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleSeekWithOffsetAndMetadata(
-        SafeConsumerReentrancyHandle self, IntPtr partition, IntPtr offsetAndMetadata, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partition, IntPtr offsetAndMetadata, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_seek_to_beginning", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleSeekToBeginning(
-        SafeConsumerReentrancyHandle self, IntPtr partitions, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_seek_to_end", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerHandleSeekToEnd(SafeConsumerReentrancyHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerHandleSeekToEnd(SafeConsumerReentrancyHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_pause", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerHandlePause(SafeConsumerReentrancyHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerHandlePause(SafeConsumerReentrancyHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_resume", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerHandleResume(SafeConsumerReentrancyHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern void ConsumerHandleResume(SafeConsumerReentrancyHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_position", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern long ConsumerHandlePosition(SafeConsumerReentrancyHandle self, IntPtr partition, ref IntPtr outErr);
+    internal static extern long ConsumerHandlePosition(SafeConsumerReentrancyHandle self, IntPtr partition, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_position_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern long ConsumerHandlePositionWithTimeout(
-        SafeConsumerReentrancyHandle self, IntPtr partition, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partition, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_committed", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerHandleCommitted(SafeConsumerReentrancyHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerHandleCommitted(SafeConsumerReentrancyHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_committed_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleCommittedWithTimeout(
-        SafeConsumerReentrancyHandle self, IntPtr partitions, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_partitions_for", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerHandlePartitionsFor(SafeConsumerReentrancyHandle self, IntPtr topic, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerHandlePartitionsFor(SafeConsumerReentrancyHandle self, IntPtr topic, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_partitions_for_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandlePartitionsForWithTimeout(
-        SafeConsumerReentrancyHandle self, IntPtr topic, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr topic, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_list_topics", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerHandleListTopics(SafeConsumerReentrancyHandle self, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerHandleListTopics(SafeConsumerReentrancyHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_list_topics_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleListTopicsWithTimeout(
-        SafeConsumerReentrancyHandle self, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_beginning_offsets", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleBeginningOffsets(
-        SafeConsumerReentrancyHandle self, IntPtr partitions, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleBeginningOffsetsWithTimeout(
-        SafeConsumerReentrancyHandle self, IntPtr partitions, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_end_offsets", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr ConsumerHandleEndOffsets(SafeConsumerReentrancyHandle self, IntPtr partitions, ref IntPtr outErr);
+    internal static extern IntPtr ConsumerHandleEndOffsets(SafeConsumerReentrancyHandle self, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_end_offsets_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleEndOffsetsWithTimeout(
-        SafeConsumerReentrancyHandle self, IntPtr partitions, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr partitions, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_offsets_for_times", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleOffsetsForTimes(
-        SafeConsumerReentrancyHandle self, IntPtr timestampsToSearch, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr timestampsToSearch, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleOffsetsForTimesWithTimeout(
-        SafeConsumerReentrancyHandle self, IntPtr timestampsToSearch, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr timestampsToSearch, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_commit_sync", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerHandleCommitSync(SafeConsumerReentrancyHandle self, ref IntPtr outErr);
+    internal static extern void ConsumerHandleCommitSync(SafeConsumerReentrancyHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_commit_sync_with_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleCommitSyncWithTimeout(
-        SafeConsumerReentrancyHandle self, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_commit_sync_with_offsets", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleCommitSyncWithOffsets(
-        SafeConsumerReentrancyHandle self, IntPtr offsets, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr offsets, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleCommitSyncWithOffsetsTimeout(
-        SafeConsumerReentrancyHandle self, IntPtr offsets, long timeout, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr offsets, long timeout, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_group_metadata_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ConsumerHandleGroupMetadata(SafeConsumerReentrancyHandle self, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_commit_async", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void ConsumerHandleCommitAsync(SafeConsumerReentrancyHandle self, ref IntPtr outErr);
+    internal static extern void ConsumerHandleCommitAsync(SafeConsumerReentrancyHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_commit_async_with_callback", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleCommitAsyncWithCallback(
-        SafeConsumerReentrancyHandle self, IntPtr callback, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr callback, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ConsumerHandleCommitAsyncWithOffsetsCallback(
-        SafeConsumerReentrancyHandle self, IntPtr offsets, IntPtr callback, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr offsets, IntPtr callback, IntPtr cancellationToken, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_consumer_ConsumerHandle_current_lag", CallingConvention = CallingConvention.Cdecl)]
     internal static extern sbyte ConsumerHandleCurrentLag(
-        SafeConsumerReentrancyHandle self, IntPtr topicPartition, out long outLag, ref IntPtr outErr);
+        SafeConsumerReentrancyHandle self, IntPtr topicPartition, out long outLag, IntPtr cancellationToken, ref IntPtr outErr);
 }

@@ -96,6 +96,10 @@ pub(crate) unsafe fn destroy_member_to_remove_element(element: *mut c_void) {
 ///
 /// - `group_instance_id` - the group instance id of the static member; copied.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `group_instance_id` is `NULL`
@@ -117,6 +121,10 @@ pub unsafe extern "C" fn kafka_admin_MemberToRemove_new(
 }
 
 /// Returns the group instance id of the member.
+///
+/// # Returns
+///
+/// The group instance id of the member.
 ///
 /// # Safety
 ///

@@ -48,9 +48,10 @@ consumer raises ``ConcurrentModificationError``, ``wakeup()`` and ``metrics()``
 excepted, as Java leaves both outside ``acquire()`` — refused by
 the per-thread use count, as Java's ``acquire()``, before it reaches the FFI's
 single-owner guard (which still rejects a call from another task of the same
-thread). Every native call runs inside a counted use of the handle,
-and ``close()`` frees it only once no use is left, so a call racing ``close()``
-never touches a freed handle.
+thread). Every native call runs inside a counted use of the handle, and
+``close()`` waits until no use is left; ``close()`` frees nothing: the handle is
+destroyed by the consumer's finalizer once the consumer is collected, so no
+call can run on a freed handle.
 """
 
 from __future__ import annotations
@@ -62,6 +63,7 @@ import inspect
 import logging
 import math
 import threading
+import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sized
 from datetime import timedelta
@@ -74,6 +76,7 @@ from confluent_kafka._kwargs import DESERIALIZER_NAMES, require_kwargs, serde_ca
 from confluent_kafka._async import Undelivered, call_soon_on
 from confluent_kafka._config import duration_to_ms, prepare
 from confluent_kafka._errors import from_ffi_error
+from confluent_kafka._lifetime import attach_destroy
 from confluent_kafka._preview import log_preview_warning
 from confluent_kafka.common.errors.invalid_group_id_error import InvalidGroupIdError
 from confluent_kafka.common.errors.wakeup_error import WakeupError
@@ -215,6 +218,10 @@ _IN_CALLBACK: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
 # call whose event loop has closed meanwhile (_finish_close).
 _ABANDONED_RECHECK_S = 0.1
 
+# How long the close's last drain sleeps when nothing is queued yet but the
+# consumer still owes a callback (one on its way from a task).
+_SETTLE_WAIT_S = 0.001
+
 # How long close() waits at most, once it reported a coroutine callback left on
 # a closed loop, for the core to end the call that delivered it
 # (AsyncConsumer._a_close, abandoned_call_wait_s, capped by the close's own
@@ -276,6 +283,46 @@ def _parse_class_key(originals: dict[str, Any], key: str) -> None:
         resolve_class(key, value)
         return
     raise ConfigError(name=key, value=value, message="Expected a Class instance or class name.")
+
+
+def _weak_notify(ref: weakref.ReferenceType[_ConsumerState]) -> Callable[[], None]:
+    """The notify hook the native consumer keeps until it is destroyed: it
+    wakes the consumer's waiting calls (``_on_pending_notify``) while the
+    consumer is alive, holding it weakly."""
+
+    def notify() -> None:
+        state = ref()
+        if state is not None:
+            state._on_pending_notify()
+
+    return notify
+
+
+class _NativeConsumer:
+    """The native consumer and its ``ConsumerHandle``, for the consumer's
+    finalizer (``_lifetime``), which must not refer to the consumer: once the
+    consumer is collected, closed or not, it destroys the ``ConsumerHandle``,
+    then the consumer (``Consumer_destroy``, which never blocks, runs no
+    callback and drops what is queued: consumer callbacks keep nothing alive;
+    a consumer not closed closes in the background). The records already
+    polled stay valid: each batch owns its buffers."""
+
+    __slots__ = ("h", "reentrant")
+
+    def __init__(self) -> None:
+        self.h = 0
+        self.reentrant = 0
+
+    def destroy(self) -> bool:
+        reentrant, self.reentrant = self.reentrant, 0
+        if reentrant:
+            _lib.ConsumerHandle_destroy(reentrant)
+        if not self.h:
+            return True
+        if _lib.Consumer_destroy(self.h) is False:
+            return False
+        self.h = 0
+        return True
 
 
 class _ListenerAdapter:
@@ -455,7 +502,7 @@ def _concurrent_error() -> ConcurrentModificationError:
 
 class _Use(Protocol):
     """One use of the native consumer handle (the extension's ``Use``): while
-    it runs, ``close()`` does not free the handle (see ``_ConsumerState``).
+    it runs, ``close()`` does not end (see ``_ConsumerState``).
     ``_use()`` counts it per thread, as Java's ``acquire()``: a use while
     another thread holds one raises ``ConcurrentModificationError`` (the same
     thread may nest), so a call is refused before it reaches the FFI's
@@ -476,7 +523,10 @@ class _ConsumerState:
     """The native consumer handle, its deserializers, its listener and its
     lifecycle.
 
-    The handle lives until ``close()`` frees it. Every native call runs inside
+    The handle lives until the consumer is collected: its ``weakref.finalize``
+    destroys it then (``_NativeConsumer``, ``_lifetime``), never ``close()``.
+    Nothing the consumer hands out keeps it alive (its callbacks and its
+    records hold it weakly or not at all). Every native call runs inside
     ``_use()``, which counts it per thread under ``_lifecycle_lock`` and refuses to
     start once the consumer is closed (``IllegalStateError``), while another
     thread holds a use, or, on another thread, while it is closing
@@ -486,7 +536,7 @@ class _ConsumerState:
     from another thread raises ``ConcurrentModificationError`` and leaves the
     consumer as it was (and when its FFI close still fails because another thread
     is inside the consumer, the consumer stays open, as in Java). Once closed, it
-    waits for the uses still counted before it frees the handle. A waiting call is
+    waits for the uses still counted before it runs the callbacks still owed. A waiting call is
     one use, covering its submission, its wait and its callbacks; an awaiting call
     whose event loop has closed can never resume, so its use is ended by the next
     call that meets it, by the next awaiting call and in ``close()``
@@ -513,6 +563,9 @@ class _ConsumerState:
         self._key_deserialize = serde_caller(self._key_deserializer, DESERIALIZER_NAMES)
         self._value_deserialize = serde_caller(self._value_deserializer, DESERIALIZER_NAMES)
         self._reentrant_handle = 0
+        # The native handles, for the consumer's finalizer, which must not
+        # refer to the consumer (see _native_destroy).
+        self._native = _NativeConsumer()
         # The wakeup the consumer sent itself to end a wakeable call sooner on
         # Ctrl+C or cancellation (_run_sync, _wait_on_loop), left armed because
         # the call ended without consuming it (_own_wake_outcome). The next
@@ -617,6 +670,8 @@ class _ConsumerState:
                     close_if_defined(built)
             _lib.Consumer_destroy(handle)
             raise
+        self._native.h = handle
+        attach_destroy(self, self._native.destroy)
         self._key_deserializer = key
         self._value_deserializer = value
         self._key_deserialize = serde_caller(key, DESERIALIZER_NAMES)
@@ -624,8 +679,10 @@ class _ConsumerState:
         self._h = handle
         self._group_id_defined = configs.get(_GROUP_ID) is not None
         # Registered once, before any operation can queue a callback
-        # (kafka_consumer_Consumer__set_callbacks_notify).
-        self._pending_notify_ref = self._on_pending_notify
+        # (kafka_consumer_Consumer__set_callbacks_notify). The native consumer
+        # keeps the hook until it is destroyed, so it holds the consumer
+        # weakly: an idle consumer, closed or not, is collected.
+        self._pending_notify_ref = _weak_notify(weakref.ref(self))
         _lib.Consumer__set_callbacks_notify(self._h, self._pending_notify_ref)
         log_preview_warning(_LOG)
 
@@ -693,9 +750,13 @@ class _ConsumerState:
             self._closing_thread = None
 
     def _finish_close(self) -> None:
-        """Closed: wait until no use is left (none can start), then free the
-        native handle, release every callback the consumer holds, and close the
-        deserializers (Java closes them last, ``AsyncKafkaConsumer.close``)."""
+        """Closed: wait until no use is left (none can start), run every
+        callback the consumer still owes, release every callback the consumer
+        holds, and close the deserializers (Java closes them last,
+        ``AsyncKafkaConsumer.close``). The native handle is not destroyed here:
+        the consumer's finalizer destroys it once the consumer is collected
+        (``_lifetime``); calls after ``close()`` raise the closed error before
+        reaching it."""
         with self._lifecycle_lock:
             self._state = _CLOSED
             self._release_abandoned()
@@ -708,10 +769,22 @@ class _ConsumerState:
             reentrant, self._reentrant_handle = self._reentrant_handle, 0
         # What is left for an event loop that has closed is freed.
         self._undelivered.free_closed()
-        if reentrant:
-            _lib.ConsumerHandle_destroy(reentrant)
+        del reentrant  # the finalizer destroys it, with the consumer
         if handle:
-            _lib.Consumer_destroy(handle)
+            # The finalizer's Consumer_destroy runs no callback (CLAUDE.md §4):
+            # every one the consumer still owes runs here, on the closing
+            # thread, a completion still on its way included (no use is left,
+            # so once Consumer__pending_callbacks reads 0 nothing more is
+            # queued).
+            while True:
+                if _lib.Consumer__execute_callbacks(handle) > 0:
+                    continue
+                if _lib.Consumer__pending_callbacks(handle) == 0:
+                    break
+                time.sleep(_SETTLE_WAIT_S)
+            # Java's close() releases the listener: the core's references to
+            # it go with the handle, which lives until the collection.
+            _lib.Consumer__release_callbacks(handle)
         self._listener = None
         self._pending_notify_ref = None
         close_if_defined(self._key_deserializer)
@@ -770,6 +843,7 @@ class _ConsumerState:
         with self._lifecycle_lock:
             if not self._reentrant_handle:
                 self._reentrant_handle = _lib.Consumer_handle(self._h)
+                self._native.reentrant = self._reentrant_handle
             return self._reentrant_handle
 
     @contextlib.contextmanager
@@ -988,26 +1062,32 @@ class _ConsumerState:
         if not callable(callback):
             raise TypeError("callback must be callable")
         require_kwargs(callback, "callback")
+        # The C context owns the adapter until the callback fires, so it holds
+        # the consumer weakly: consumer callbacks keep nothing alive.
+        ref = weakref.ref(self)
 
         def adapter(raw_offsets: dict[Any, Any], error_handle: int,
                     callback_id: int) -> bool | None:
+            state = ref()
+            if state is None:  # the consumer is gone: nothing waits for it
+                return None
             offsets: dict[TopicPartition, OffsetAndMetadata] | None = None
             if not error_handle and not empty_offsets:
                 offsets = {tp: oam for tp, oam in to_offset_map(raw_offsets).items()
                            if oam is not None}
             exception = from_ffi_error(error_handle, owned=False) if error_handle else None
-            token = self._enter_callback()
+            token = state._enter_callback()
             try:
                 result: object = callback(offsets=offsets, exception=cast(Exception, exception))
                 if inspect.isawaitable(result):
-                    if self._defer_callback(cast("Awaitable[object]", result), callback_id):
+                    if state._defer_callback(cast("Awaitable[object]", result), callback_id):
                         return True
                     close = getattr(result, "close", None)
                     if callable(close):
                         close()
                     raise TypeError("a coroutine OffsetCommitCallback requires an AsyncConsumer")
             finally:
-                self._exit_callback(token)
+                state._exit_callback(token)
             return None
 
         return adapter

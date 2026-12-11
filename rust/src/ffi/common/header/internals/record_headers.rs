@@ -271,6 +271,10 @@ pub(crate) unsafe fn record_headers_mut<'a>(
 
 /// `new RecordHeaders()`: empty, mutable.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -288,6 +292,10 @@ pub extern "C" fn kafka_common_header_internals_RecordHeaders_new() -> *mut kafk
 ///
 /// - `headers` - a `kafka_List_t` of
 ///   `const kafka_common_header_internals_RecordHeader_t *`, copied
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -319,6 +327,10 @@ pub unsafe extern "C" fn kafka_common_header_internals_RecordHeaders_with_header
 /// - `headers` - a `kafka_List_t` of
 ///   `const kafka_common_header_internals_RecordHeader_t *`, copied
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `headers` must be null or a valid list of record-header handles.
@@ -347,6 +359,10 @@ pub unsafe extern "C" fn kafka_common_header_internals_RecordHeaders_with_header
 /// # Parameters
 ///
 /// - `other` - the headers to copy
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -391,6 +407,10 @@ pub unsafe extern "C" fn kafka_common_header_internals_RecordHeaders_set_read_on
 
 /// Returns `isReadOnly()`, as `0` / `1`.
 ///
+/// # Returns
+///
+/// `isReadOnly()`, as `0` / `1`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-headers handle.
@@ -405,6 +425,10 @@ pub unsafe extern "C" fn kafka_common_header_internals_RecordHeaders_is_read_onl
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///
@@ -423,6 +447,14 @@ pub unsafe extern "C" fn kafka_common_header_internals_RecordHeaders_to_string(
 }
 
 /// Returns the handle as the `Headers` interface it implements. It takes a `const` handle, so the read-only
+/// handles (a record's `headers()` getter) need no
+/// cast; the view is non-`const` because `Headers` mutates, and the mutating
+/// `Headers_*` functions may be called on it only when the handle was
+/// received non-`const`.
+///
+/// # Returns
+///
+/// The handle as the `Headers` interface it implements. It takes a `const` handle, so the read-only
 /// handles (a record's `headers()` getter) need no
 /// cast; the view is non-`const` because `Headers` mutates, and the mutating
 /// `Headers_*` functions may be called on it only when the handle was

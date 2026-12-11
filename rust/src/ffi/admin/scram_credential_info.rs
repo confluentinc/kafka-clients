@@ -84,6 +84,10 @@ pub(crate) unsafe fn destroy_scram_credential_info_element(element: *mut c_void)
 /// - `mechanism` - the required mechanism
 /// - `iterations` - the number of iterations used when creating the credential
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `mechanism` must be a `kafka_admin_ScramMechanism_t` singleton. The returned handle is owned,
@@ -103,7 +107,11 @@ pub unsafe extern "C" fn kafka_admin_ScramCredentialInfo_new(
     ))
 }
 
-/// Returns the mechanism.
+/// `ScramCredentialInfo.mechanism()`.
+///
+/// # Returns
+///
+/// The mechanism.
 ///
 /// # Safety
 ///
@@ -119,7 +127,11 @@ pub unsafe extern "C" fn kafka_admin_ScramCredentialInfo_mechanism(
     scram_mechanism_singleton(unsafe { scram_credential_info_ref(self_, "self_") }.mechanism())
 }
 
-/// Returns the number of iterations used when creating the credential.
+/// Returns the iteration count.
+///
+/// # Returns
+///
+/// The number of iterations used when creating the credential.
 ///
 /// # Safety
 ///
@@ -135,6 +147,10 @@ pub unsafe extern "C" fn kafka_admin_ScramCredentialInfo_iterations(
 }
 
 /// Returns the text form of the credential info.
+///
+/// # Returns
+///
+/// The text form of the credential info.
 ///
 /// # Safety
 ///

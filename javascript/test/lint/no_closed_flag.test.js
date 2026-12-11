@@ -28,8 +28,8 @@ const CLEAN = {
     'export class Client {\n  #handle = 1;\n  #readOnly = false;\n  close(): void { void this.#handle; void this.#readOnly; }\n}\n' +
     "export const READ_ONLY = 'RecordHeaders has been closed.';\n",
   'native/queue.c':
-    '// p->closed in a comment is no code.\ntypedef struct { int self_strong; int closed_now; } Q;\n' +
-    'int cbq_closed(Q* q) { q->self_strong = 0; return 1; }\nint cbq_is_closed(const Q* q) { return !q->self_strong; }\n',
+    '// p->closed in a comment is no code.\ntypedef struct { int open_hold; int closed_now; } Q;\n' +
+    'int cbq_closed(Q* q) { q->open_hold = 0; return 1; }\nint cbq_is_closed(const Q* q) { return !q->open_hold; }\n',
 };
 
 test("a client with no closed state and no closed message passes: the queue's record of the core's answer is none", () => {

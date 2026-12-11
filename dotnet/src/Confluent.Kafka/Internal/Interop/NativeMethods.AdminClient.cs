@@ -37,16 +37,19 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_admin_Admin__execute_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int AdminExecuteCallbacks(SafeAdminClientHandle self, ref IntPtr outErr);
 
+    [DllImport(DllName, EntryPoint = "kafka_admin_Admin__pending_callbacks_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int AdminPendingCallbacks(SafeAdminClientHandle self, ref IntPtr outErr);
+
     [DllImport(DllName, EntryPoint = "kafka_admin_Admin__set_callbacks_notify_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void AdminSetCallbacksNotify(
         SafeAdminClientHandle self, CompletionThread.NotifyCallback notify, IntPtr opaque, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_admin_Admin_close_cb", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void AdminCloseCb(SafeAdminClientHandle self, AdminVoidCallback cb, IntPtr opaque);
+    internal static extern void AdminCloseCb(SafeAdminClientHandle self, IntPtr cancellationToken, AdminVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_admin_Admin_close_with_timeout_cb", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void AdminCloseWithTimeoutCb(
-        SafeAdminClientHandle self, long timeout, AdminVoidCallback cb, IntPtr opaque);
+        SafeAdminClientHandle self, long timeout, IntPtr cancellationToken, AdminVoidCallback cb, IntPtr opaque);
 
     [DllImport(DllName, EntryPoint = "kafka_common_KafkaFuture_completed_future_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr KafkaFutureCompletedFuture(IntPtr result, IntPtr resultError, ref IntPtr outErr);
@@ -55,5 +58,5 @@ internal static partial class NativeMethods
     internal static extern sbyte KafkaFutureIsDone(SafeKafkaFutureHandle self, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_common_KafkaFuture_get", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr KafkaFutureGet(SafeKafkaFutureHandle self, ref IntPtr outErr);
+    internal static extern IntPtr KafkaFutureGet(SafeKafkaFutureHandle self, IntPtr cancellationToken, ref IntPtr outErr);
 }

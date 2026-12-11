@@ -89,6 +89,10 @@ pub(crate) fn sorted_entries(entity: &ClientQuotaEntity) -> Vec<(&str, Option<&s
 ///
 /// - `entries` - maps entity type to its name
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `entries` is `NULL`
@@ -133,6 +137,10 @@ pub unsafe extern "C" fn kafka_common_quota_ClientQuotaEntity_new(
 ///
 /// - `entity_type` - the entity type to check
 ///
+/// # Returns
+///
+/// 1 if `entity_type` is one of `user`, `client-id` or `ip`, else 0.
+///
 /// # Safety
 ///
 /// `entity_type` must be a valid NUL-terminated string.
@@ -172,6 +180,8 @@ pub unsafe extern "C" fn kafka_common_quota_ClientQuotaEntity_entries(
     box_string_keyed_map(entries, Some(destroy_string_element))
 }
 
+/// Returns the string form of this client-quota-entity.
+///
 /// # Returns
 ///
 /// the string form of this client-quota-entity.

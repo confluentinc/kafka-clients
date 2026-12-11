@@ -56,7 +56,7 @@ use crate::common::protocol::Errors;
 
 use std::future::Future;
 use std::io;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::pin::Pin;
 
@@ -678,17 +678,20 @@ impl TransportLayer for SslTransportLayer {
     /// Zero-free appending read (Phase 28): identical to
     /// [`try_read`](Self::try_read) steps 1–2 (non-blocking `read_tls` +
     /// `process_new_packets`), but step 3 appends the decrypted plaintext
-    /// onto `buf` via `Read::take(limit).read_to_end(...)` — `read_to_end`
-    /// writes into the `Vec`'s spare capacity without pre-zeroing it, so the
-    /// receive buffer never pays the `vec![0u8; n]` memset of the whole
-    /// payload. Error/EOF mapping matches `try_read` exactly:
+    /// onto `buf` chunk by chunk through `BufRead::fill_buf` and
+    /// `extend_from_slice`, which copies into the `Vec`'s spare capacity
+    /// without zeroing it first, so the receive buffer never pays a memset of
+    /// the payload. (`Read::read_to_end` would zero the spare capacity: std
+    /// skips that only for a reader implementing `read_buf`, which rustls'
+    /// `Reader` does only on nightly.) Error/EOF mapping matches `try_read`
+    /// exactly:
     /// - appended > 0 → `Ok(appended)` (progress; terminal conditions
     ///   resurface on the next call),
     /// - nothing appended + socket closed → `Ok(0)` (EOF),
     /// - nothing appended + socket open → `Err(WouldBlock)`.
     ///
-    /// (`read_to_end`'s documented contract: on error, all bytes read so far
-    /// have already been appended to `buf`.)
+    /// On an error other than `WouldBlock`, the bytes appended before it stay
+    /// in `buf`.
     fn try_read_append(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
         let c = match &mut self.state {
             SslState::Ready(c) => c,
@@ -716,10 +719,27 @@ impl TransportLayer for SslTransportLayer {
             Ok(io_state) => Self::maybe_close_post_handshake_window(c, io_state.plaintext_bytes_to_read()),
         }
 
-        // Step 3: append buffered plaintext (no zeroing).
+        // Step 3: append buffered plaintext, up to `limit` bytes (no zeroing).
+        // An empty chunk is the clean `close_notify`, as `read`'s `Ok(0)`.
         let start = buf.len();
-        match c.conn.reader().take(limit as u64).read_to_end(buf) {
-            Ok(_) => {
+        let mut reader = c.conn.reader();
+        let drained = loop {
+            let remaining = limit - (buf.len() - start);
+            if remaining == 0 {
+                break Ok(());
+            }
+            match reader.fill_buf() {
+                Ok([]) => break Ok(()),
+                Ok(chunk) => {
+                    let n = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..n]);
+                    reader.consume(n);
+                },
+                Err(e) => break Err(e),
+            }
+        };
+        match drained {
+            Ok(()) => {
                 let appended = buf.len() - start;
                 if appended > 0 {
                     Ok(appended)
@@ -1325,6 +1345,63 @@ pub(crate) mod tests {
             }
         }
         assert!(saw_eof, "expected Ok(0) (EOF) after server closed and plaintext drained");
+
+        let _ = transport.close().await;
+        let _ = server_task.await;
+    }
+
+    /// The decrypted plaintext is copied into the spare capacity and nothing
+    /// past it is written: each call asks for the whole capacity, more than
+    /// the server sends, as the receive path asks for the rest of a response.
+    /// `Read::read_to_end` would zero up to `limit` bytes of spare capacity on
+    /// every call.
+    #[tokio::test]
+    async fn test_try_read_append_leaves_the_unread_spare_capacity_untouched() {
+        const CAPACITY: usize = 1024;
+        const SENTINEL: u8 = 0xAA;
+        let (factory, server_config) = build_paired_factory_and_server_config();
+        let (client_stream, server_stream) = make_localhost_pair().await;
+        let domain = SslFactory::create_server_name("localhost").unwrap();
+        let conn = make_client_conn(&factory);
+        let mut transport = SslTransportLayer::new(client_stream, conn, domain);
+
+        let server_task =
+            tokio::spawn(async move { drive_server_send(server_stream, server_config, b"hello-tls").await });
+
+        complete_handshake(&mut transport).await.expect("handshake failed");
+
+        let mut buf = vec![SENTINEL; CAPACITY];
+        buf.clear();
+        let mut saw_eof = false;
+        for _ in 0..200 {
+            let before = buf.len();
+            match transport.try_read_append(&mut buf, CAPACITY - before) {
+                Ok(0) => {
+                    assert_eq!(buf.len(), before, "EOF must append nothing");
+                    saw_eof = true;
+                    break;
+                },
+                Ok(n) => assert_eq!(buf.len(), before + n, "Ok(n) must equal the bytes appended"),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert_eq!(buf.len(), before, "WouldBlock must append nothing");
+                    transport.readable().await.unwrap();
+                },
+                Err(e) => panic!("try_read_append failed: {e}"),
+            }
+        }
+        assert!(saw_eof, "expected Ok(0) (EOF) after the server closed");
+        assert_eq!(&buf[..], b"hello-tls", "appended plaintext must match");
+        assert_eq!(buf.capacity(), CAPACITY, "the buffer must not be reallocated");
+
+        let spare = &buf.spare_capacity_mut()[..CAPACITY - b"hello-tls".len()];
+        // SAFETY: `vec![SENTINEL; CAPACITY]` initialized every byte of the
+        // allocation; `clear` and the appends write only below the length, so
+        // these bytes are still initialized.
+        let spare: Vec<u8> = spare.iter().map(|b| unsafe { b.assume_init() }).collect();
+        assert!(
+            spare.iter().all(|&b| b == SENTINEL),
+            "spare capacity was written past the read bytes"
+        );
 
         let _ = transport.close().await;
         let _ = server_task.await;

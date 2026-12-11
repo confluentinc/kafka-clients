@@ -41,6 +41,8 @@ use crate::consumer::ConsumerGroupMetadata;
 use crate::consumer::OffsetAndMetadata;
 use crate::producer::Callback;
 #[cfg(feature = "ffi")]
+use crate::producer::EndTransactionWait;
+#[cfg(feature = "ffi")]
 use crate::producer::KafkaProducer;
 #[cfg(feature = "ffi")]
 use crate::producer::MockProducer;
@@ -49,8 +51,16 @@ use crate::producer::ProducerRecord;
 use crate::producer::RecordMetadata;
 #[cfg(feature = "ffi")]
 use crate::producer::TrySendOutcome;
+#[cfg(feature = "ffi")]
+use crate::producer::callback::RecordCallback;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A `send_with_callback` future pinned in place, as
+/// [`DynTrySend::drive_send_with_callback`] hands it to its driver.
+#[cfg(feature = "ffi")]
+pub(crate) type PinnedSend<'a> =
+    Pin<&'a mut (dyn Future<Output = Result<KafkaFuture<RecordMetadata>, Error>> + Send + 'a)>;
 
 mod private {
     // Deliberately unnameable: it seals `DynProducer` to `Producer` implementors.
@@ -440,10 +450,77 @@ pub(crate) trait DynTrySend<K, V>: DynProducer<K, V> {
         K: 'a,
         V: 'a;
 
+    /// [`Producer::send_with_callback`], its future pinned on this method's
+    /// stack frame and handed to `drive`, which runs it to completion: a
+    /// caller that blocks on the send (the C binding's blocking send) reaches
+    /// the producer's own future through the `dyn` handle without the box of
+    /// [`DynProducer::send_with_callback`], one allocation fewer per record.
+    fn drive_send_with_callback<'a>(
+        &'a self,
+        record: ProducerRecord<K, V>,
+        callback: Option<Box<dyn Callback>>,
+        drive: &mut dyn FnMut(PinnedSend<'_>) -> Result<KafkaFuture<RecordMetadata>, Error>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error>
+    where
+        K: 'a,
+        V: 'a;
+
+    /// [`Self::drive_send_with_callback`] for a producer whose key and value
+    /// serializers both pass the bytes through unchanged: `key_bytes` and
+    /// `value_bytes` read the key and the value as their serialized bytes, so the send runs no serializer
+    /// (`KafkaProducer::send_serialized_record`). The record is the caller's,
+    /// only read. A producer with a custom partitioner, which takes the typed
+    /// key and value, and the mock send a clone of it through
+    /// [`Self::drive_send_with_callback`].
+    fn drive_send_serialized_with_callback<'a>(
+        &'a self,
+        record: &ProducerRecord<K, V>,
+        key_bytes: for<'x> fn(&'x K) -> Option<&'x [u8]>,
+        value_bytes: for<'x> fn(&'x V) -> Option<&'x [u8]>,
+        callback: Option<RecordCallback>,
+        drive: &mut dyn FnMut(PinnedSend<'_>) -> Result<KafkaFuture<RecordMetadata>, Error>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error>
+    where
+        K: Clone + 'a,
+        V: Clone + 'a;
+
+    /// Whether [`Self::drive_send_serialized_with_callback`] hands its driver
+    /// the future of `KafkaProducer::send_serialized_record`: a `KafkaProducer` with
+    /// no custom partitioner. That future calls no serializer or partitioner
+    /// and waits only behind `first_poll::before_wait`, so its driver may
+    /// poll it first outside the runtime (`first_poll::poll_once`).
+    fn sends_serialized_directly(&self) -> bool;
+
     /// Whether this producer has a sender task that no close has stopped: a
-    /// `KafkaProducer` not closed yet. The C binding's `destroy` closes such a
-    /// producer before dropping it. The mock has no sender.
+    /// `KafkaProducer` not closed yet. What the C binding's `destroy` leaves
+    /// running closes such a producer before dropping it. The mock has no
+    /// sender.
     fn has_unclosed_sender(&self) -> bool;
+
+    /// See [`KafkaProducer::join_unjoined_sender`]; the mock has no sender.
+    fn join_unjoined_sender(&self) -> BoxFuture<'_, ()>;
+
+    /// `commitTransaction` (`committed`) or `abortTransaction`, up to the
+    /// completion of its EndTxn result: for a `KafkaProducer`
+    /// [`KafkaProducer::end_transaction_completed`], whose result the C binding
+    /// acknowledges with [`Self::acknowledge_end_transaction`] once the C
+    /// delivery callbacks reported; the mock's operation, which has no such
+    /// wait, ends here.
+    fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>>;
+
+    /// See [`KafkaProducer::acknowledge_end_transaction`].
+    fn acknowledge_end_transaction(&self, completed: &EndTransactionWait) -> Result<(), Error>;
+}
+
+/// How far [`DynTrySend::end_transaction`] went.
+///
+/// No Java counterpart (DoD #7), as [`EndTransactionWait`].
+#[cfg(feature = "ffi")]
+pub(crate) enum EndTransaction {
+    /// The operation is over (the mock's).
+    Ended,
+    /// The result completed and waits to be acknowledged.
+    Completed(EndTransactionWait),
 }
 
 #[cfg(feature = "ffi")]
@@ -461,11 +538,68 @@ where
         K: 'a,
         V: 'a,
     {
-        Box::pin(KafkaProducer::try_send(self, record, callback))
+        Box::pin(KafkaProducer::try_send(self, record, callback.map(RecordCallback::Boxed)))
+    }
+
+    fn drive_send_with_callback<'a>(
+        &'a self,
+        record: ProducerRecord<K, V>,
+        callback: Option<Box<dyn Callback>>,
+        drive: &mut dyn FnMut(PinnedSend<'_>) -> Result<KafkaFuture<RecordMetadata>, Error>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error>
+    where
+        K: 'a,
+        V: 'a,
+    {
+        drive(std::pin::pin!(Producer::send_with_callback(self, record, callback)))
+    }
+
+    fn drive_send_serialized_with_callback<'a>(
+        &'a self,
+        record: &ProducerRecord<K, V>,
+        key_bytes: for<'x> fn(&'x K) -> Option<&'x [u8]>,
+        value_bytes: for<'x> fn(&'x V) -> Option<&'x [u8]>,
+        callback: Option<RecordCallback>,
+        drive: &mut dyn FnMut(PinnedSend<'_>) -> Result<KafkaFuture<RecordMetadata>, Error>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error>
+    where
+        K: Clone + 'a,
+        V: Clone + 'a,
+    {
+        if self.has_partitioner() {
+            return DynTrySend::drive_send_with_callback(
+                self,
+                record.clone(),
+                callback.map(RecordCallback::into_boxed),
+                drive,
+            );
+        }
+        drive(std::pin::pin!(self.send_serialized_record(
+            record,
+            key_bytes,
+            value_bytes,
+            callback
+        )))
+    }
+
+    fn sends_serialized_directly(&self) -> bool {
+        !self.has_partitioner()
     }
 
     fn has_unclosed_sender(&self) -> bool {
         self.is_running()
+    }
+
+    fn join_unjoined_sender(&self) -> BoxFuture<'_, ()> {
+        Box::pin(KafkaProducer::join_unjoined_sender(self))
+    }
+
+    fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {
+        Box::pin(async move { self.end_transaction_completed(committed).await.map(EndTransaction::Completed) })
+    }
+
+    fn acknowledge_end_transaction(&self, completed: &EndTransactionWait) -> Result<(), Error> {
+        KafkaProducer::acknowledge_end_transaction(self, completed)
     }
 }
 
@@ -494,8 +628,59 @@ where
         })
     }
 
+    fn drive_send_with_callback<'a>(
+        &'a self,
+        record: ProducerRecord<K, V>,
+        callback: Option<Box<dyn Callback>>,
+        drive: &mut dyn FnMut(PinnedSend<'_>) -> Result<KafkaFuture<RecordMetadata>, Error>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error>
+    where
+        K: 'a,
+        V: 'a,
+    {
+        drive(std::pin::pin!(Producer::send_with_callback(self, record, callback)))
+    }
+
+    fn drive_send_serialized_with_callback<'a>(
+        &'a self,
+        record: &ProducerRecord<K, V>,
+        _key_bytes: for<'x> fn(&'x K) -> Option<&'x [u8]>,
+        _value_bytes: for<'x> fn(&'x V) -> Option<&'x [u8]>,
+        callback: Option<RecordCallback>,
+        drive: &mut dyn FnMut(PinnedSend<'_>) -> Result<KafkaFuture<RecordMetadata>, Error>,
+    ) -> Result<KafkaFuture<RecordMetadata>, Error>
+    where
+        K: Clone + 'a,
+        V: Clone + 'a,
+    {
+        DynTrySend::drive_send_with_callback(self, record.clone(), callback.map(RecordCallback::into_boxed), drive)
+    }
+
+    fn sends_serialized_directly(&self) -> bool {
+        false
+    }
+
     fn has_unclosed_sender(&self) -> bool {
         false
+    }
+
+    fn join_unjoined_sender(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {
+        Box::pin(async move {
+            match committed {
+                true => Producer::commit_transaction(self).await,
+                false => Producer::abort_transaction(self).await,
+            }
+            .map(|()| EndTransaction::Ended)
+        })
+    }
+
+    /// Never called: the mock's [`Self::end_transaction`] ends the operation.
+    fn acknowledge_end_transaction(&self, _completed: &EndTransactionWait) -> Result<(), Error> {
+        Ok(())
     }
 }
 

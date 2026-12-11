@@ -73,7 +73,7 @@ internal static unsafe class ProducerSendMarshal
                 {
                     IntPtr callback = state.Register();
                     sent = true;
-                    return NativeMethods.ProducerSendWithCallback(producer, nativeRecord, callback, ref outErr);
+                    return NativeMethods.ProducerSendWithCallback(producer, nativeRecord, callback, IntPtr.Zero, ref outErr);
                 }
                 finally
                 {
@@ -116,7 +116,7 @@ internal static unsafe class ProducerSendMarshal
         try
         {
             IntPtr callback = state.Register();
-            NativeMethods.ProducerSendWithCallbackCb(producer, nativeRecord, callback, handOver, opaque);
+            NativeMethods.ProducerSendWithCallbackCb(producer, nativeRecord, callback, IntPtr.Zero, handOver, opaque);
         }
         finally
         {
