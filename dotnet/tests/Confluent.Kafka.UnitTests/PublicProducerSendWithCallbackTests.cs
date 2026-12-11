@@ -137,6 +137,9 @@ public sealed class PublicProducerSendWithCallbackTests
         }
 
         AssertAlive(callback, "the state of a refused send was released by the Dispose, before the destroy");
+        // Reachable until here: the Dispose above is the producer's last use, after which optimised code
+        // (.NET Framework compiles this method optimised at once) lets the collector destroy it.
+        GC.KeepAlive(producer);
         return callback;
     }
 
