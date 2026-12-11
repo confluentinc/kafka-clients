@@ -972,13 +972,13 @@ MUTATIONS.push(
   },
   {
     rule: 'check-single-drainer',
-    what: 'the finalizer destroying a producer without asking whether it is closed',
+    what: 'the finalizer destroying a producer without asking whether one of its calls still waits',
     apply: (root) =>
       edit(
         root,
         'native/producer.c',
-        '    int open = producer_alive(p) && !cbq_is_closed(&p->queue);\n    if (producer_alive(p) && cbq_is_closed(&p->queue)) producer_destroy(env, p);\n',
-        '    int open = 0;\n    if (p->kp != NULL) producer_destroy(env, p);\n',
+        '    int left = producer_alive(p) && cbq_in_flight(&p->queue);\n    if (producer_alive(p) && !cbq_in_flight(&p->queue)) producer_destroy(env, p);\n',
+        '    int left = 0;\n    if (p->kp != NULL) producer_destroy(env, p);\n',
       ),
   },
   {
@@ -1080,8 +1080,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/callback_queue.c',
-        '    q->self_strong = 0;\n',
-        '    q->self_strong = 0;\n    if (q->tsfn_alive) napi_unref_threadsafe_function(env, q->tsfn);\n',
+        '    q->open_hold = 0;\n',
+        '    q->open_hold = 0;\n    if (q->tsfn_alive) napi_unref_threadsafe_function(env, q->tsfn);\n',
       ),
   },
   {

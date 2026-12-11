@@ -130,16 +130,16 @@ test("a client's destroy is reached only from the handle object's finalizer, for
       '    cbq_init(q, p, producer_execute);\n',
       '    cbq_init(q, p, producer_execute);\n    napi_wrap(0, 0, p, producer_finalize, NULL, NULL);\n',
     );
-  // Asked first: the destroy of a closed client, from the finalizer.
+  // Asked first: the destroy of a client no call of which waits, from the finalizer.
   let r = runN(RULE, {
     'confluent_kafka_bindings.h': header,
-    'native/producer.c': wrapped(finalizer('    if (cbq_is_closed(data)) producer_destroy(data);\n')),
+    'native/producer.c': wrapped(finalizer('    if (!cbq_in_flight(data)) producer_destroy(data);\n')),
   });
   assert.deepEqual(findings(r), [], r.text);
-  // Not asked: the finalizer would destroy an open client.
+  // Not asked: the finalizer would destroy a client whose call still waits.
   r = runN(RULE, { 'confluent_kafka_bindings.h': header, 'native/producer.c': wrapped(finalizer('    producer_destroy(data);\n')) });
   assert.deepEqual(findings(r), [
-    'producer_finalize: reaches kafka_x_K_destroy_err (native/producer.c:49) without asking cbq_is_closed: a finalizer destroys a closed client only, never an open one',
+    'producer_finalize: reaches kafka_x_K_destroy_err (native/producer.c:49) without asking cbq_in_flight: a finalizer destroys no client one of whose calls still waits for its answer',
   ]);
   // Destroyed from a call, not the finalizer.
   r = runN(RULE, {
@@ -172,7 +172,7 @@ test("the last drain runs only before a client's destroy, and calls none", () =>
   const destroy = (/** @type {string} */ body) =>
     `static void producer_destroy(CallbackQueue* q, void* k) {\n    kafka_common_Error_t* ffi_err = NULL;\n${body}}\n\n`;
   const finalizer =
-    'static void producer_finalize(void* env, void* data, void* hint) {\n    if (cbq_is_closed(data)) producer_destroy(data, data);\n}\n\n';
+    'static void producer_finalize(void* env, void* data, void* hint) {\n    if (!cbq_in_flight(data)) producer_destroy(data, data);\n}\n\n';
   const wrapped = (/** @type {string} */ body) =>
     PRODUCER_C.replace('void js_create(', `${destroy(body)}${finalizer}void js_create(`).replace(
       '    cbq_init(q, p, producer_execute);\n',

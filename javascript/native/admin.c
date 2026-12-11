@@ -41,10 +41,12 @@
 // future_on_timed_wait), so an open admin client keeps Node running and a
 // call made on a closed one holds Node until its answer. There is no closed
 // flag: an RPC after close() goes to the FFI, whose futures fail with the
-// core's error. close() does not free the handle; its completion makes the
-// queue's reference on the handle object weak (cbq_closed), and the handle
-// object's finalizer then destroys the closed client, running no JS. No
-// finalizer closes or destroys an open client.
+// core's error. close() does not free the handle: the handle object's
+// finalizer destroys the client, closed or not, running no JS, once nothing
+// reaches it. A call that waits holds the handle object (the queue's
+// reference), and so does a KafkaFuture still pending
+// (src/common/kafka_future.ts), so a client is collected only when nobody
+// waits for one of its answers.
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -699,7 +701,7 @@ typedef struct {
     napi_ref done;
 } CloseCtx;
 
-// Destroys the class handle of a closed client, on the JS thread, from the
+// Destroys the class handle of a client, closed or not, on the JS thread, from the
 // handle object's finalizer. The core's destroy runs no callback and drops
 // the completions still queued, so the last drain runs the waits still
 // pending first, running no JS (cbq_last_drain). Then releases the tsfn.
@@ -823,17 +825,18 @@ static void admin_tsfn_finalized(napi_env env, void* client) {
     admin_release(a);
 }
 
-// The handle object's finalizer: a closed client is destroyed here, running no
-// JS. An open one is never closed or destroyed by a finalizer: only an
-// environment teardown finalizes one, and it is left to the core.
+// The handle object's finalizer: a client nothing reaches any more, closed or
+// not, is destroyed here, running no JS. One with a call still waiting is
+// not: a call that waits holds the handle object, so only an environment
+// teardown finalizes it then, and the client is left to the core.
 static void admin_finalize(napi_env env, void* data, void* hint) {
     (void)hint;
     Admin* a = (Admin*)data;
     a->queue.finalizing = 1;
-    int open = admin_alive(a) && !cbq_is_closed(&a->queue);
-    if (admin_alive(a) && cbq_is_closed(&a->queue)) admin_destroy(env, a);
+    int left = admin_alive(a) && cbq_in_flight(&a->queue);
+    if (admin_alive(a) && !cbq_in_flight(&a->queue)) admin_destroy(env, a);
     cbq_detach(env, &a->queue);
-    if (!open) admin_release(a);
+    if (!left) admin_release(a);
 }
 
 // ---- construction -------------------------------------------------------------

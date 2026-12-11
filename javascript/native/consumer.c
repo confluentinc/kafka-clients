@@ -43,9 +43,11 @@
 // Closed state and teardown (javascript/CLAUDE.md, rules 1 and 10): the
 // binding keeps no closed flag; a call after close() goes to the FFI. close()
 // does not free the native handle: its completion lets Node exit once no call
-// waits and lets the handle object be collected (cbq_closed). The handle
-// object's finalizer destroys only a closed consumer, outside any drain,
-// running no JS.
+// waits (cbq_closed). The handle object's finalizer destroys the consumer,
+// closed or not, outside any drain, running no JS: the core's destroy never
+// blocks, and a consumer still open leaves its group by itself. A call that
+// waits holds the handle object (the queue's reference), so a consumer is
+// collected only once every call made on it was answered.
 //
 // The listeners, the commit callbacks and the window: a rebalance listener's
 // methods (Listener) and an OffsetCommitCallback (CommitCallback) run inside
@@ -2473,7 +2475,7 @@ static int32_t consumer_owed(void* client, kafka_common_Error_t** out_err) {
     return kafka_consumer_Consumer__pending_callbacks_err(((Consumer*)client)->view, out_err);
 }
 
-// Destroys the class handle of a closed consumer, on the JS thread, from the
+// Destroys the class handle of a consumer, closed or not, on the JS thread, from the
 // handle object's finalizer, outside any drain. The core's destroy runs no
 // callback and drops the completions still queued, so the last drain runs
 // them first, once each, running no JS (cbq_last_drain). Then releases the
@@ -2522,18 +2524,19 @@ static void consumer_tsfn_finalized(napi_env env, void* client) {
     consumer_release(c);
 }
 
-// The handle object's finalizer: a closed consumer is destroyed here, running
-// no JS. An open one is never closed or destroyed by a finalizer
-// (javascript/CLAUDE.md, rule 10): only an environment teardown finalizes
-// one, and it is left to the core, with this struct.
+// The handle object's finalizer: a consumer nothing reaches any more, closed
+// or not, is destroyed here, running no JS. One with a call still waiting is
+// not: a call that waits holds the handle object, so only an environment
+// teardown finalizes it then, and the consumer is left to the core, with this
+// struct.
 static void consumer_finalize(napi_env env, void* data, void* hint) {
     (void)hint;
     Consumer* c = (Consumer*)data;
     c->queue.finalizing = 1;
-    int open = consumer_alive(c) && !cbq_is_closed(&c->queue);
-    if (consumer_alive(c) && cbq_is_closed(&c->queue)) consumer_destroy(env, c);
+    int left = consumer_alive(c) && cbq_in_flight(&c->queue);
+    if (consumer_alive(c) && !cbq_in_flight(&c->queue)) consumer_destroy(env, c);
     cbq_detach(env, &c->queue);
-    if (!open) consumer_release(c);
+    if (!left) consumer_release(c);
 }
 
 // ---- construction -----------------------------------------------------------

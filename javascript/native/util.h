@@ -257,8 +257,9 @@ typedef struct {
     int tsfn_alive;                     // not released or finalized yet
     pthread_mutex_t notify_mtx;         // guards notify_open and the hook's tsfn call
     int notify_open;                    // the hook may call the tsfn
-    napi_ref self_ref;                  // the client's handle object; strong until the core reports it closed
-    int self_strong;                    // self_ref is strong: no close the core reported yet
+    napi_ref self_ref;                  // the client's handle object; strong while a `_cb` call waits
+    int self_strong;                    // self_ref is strong now: pending > 0
+    int open_hold;                      // the client holds Node as an open one: until the core reports it closed
     int pending;                        // the client's `_cb` calls whose completion has not run yet
     int held;                           // the tsfn is referenced now (Node-API creates it referenced)
     int draining;                       // a drain loop is running
@@ -274,9 +275,11 @@ typedef struct {
 int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq_execute_fn execute,
              cbq_owed_fn owed, cbq_client_fn on_tsfn_finalize);
 
-// Takes a strong reference on the client's handle object, made weak by
-// cbq_closed, so garbage collection never finalizes an open client. Returns
-// 0, or -1 with a JS exception pending.
+// Takes a weak reference on the client's handle object, strong only while
+// one of the client's `_cb` calls waits for its completion, so garbage
+// collection finalizes a client nothing else reaches, open or closed, and
+// never one whose call has not been answered. Returns 0, or -1 with a JS
+// exception pending.
 int cbq_attach(napi_env env, CallbackQueue* q, napi_value handle);
 
 // A notify hook that does nothing, which a client installs, with a NULL
@@ -292,9 +295,8 @@ void cbq_notify(void* opaque);
 
 // The core reported the client closed (a close completion without error, or
 // with any error but a rejected timeout): Node may exit once no call made on
-// the client waits for its answer (the tsfn stays alive for those answers),
-// and the reference on the handle object becomes weak, so its finalizer may
-// destroy the client. Returns 1 the first time, 0 for a client already
+// the client waits for its answer (the tsfn stays alive for those answers).
+// Returns 1 the first time, 0 for a client already
 // closed. JS thread. This records the core's answer: no call is refused on
 // it (javascript/CLAUDE.md, rule 1).
 int cbq_closed(napi_env env, CallbackQueue* q);
@@ -302,7 +304,8 @@ int cbq_closed(napi_env env, CallbackQueue* q);
 // Counts one `_cb` call of the client, made right after this returns (after
 // every early return of the function making it): until its completion runs
 // cbq_call_end, the call holds Node, so a call made on a closed client gets
-// its answer. JS thread.
+// its answer, and the client's handle object, so garbage collection destroys
+// no client before its calls were answered. JS thread.
 void cbq_call_begin(napi_env env, CallbackQueue* q);
 
 // The last statement of the completion of a `_cb` call cbq_call_begin
@@ -313,22 +316,27 @@ void cbq_call_begin(napi_env env, CallbackQueue* q);
 // thread.
 void cbq_call_end(napi_env env, CallbackQueue* q);
 
-// Whether the core reported the client closed (cbq_closed ran): what the
-// handle object's finalizer asks before it destroys the client.
+// Whether the core reported the client closed (cbq_closed ran).
 int cbq_is_closed(const CallbackQueue* q);
+
+// Whether one of the client's `_cb` calls still waits for its completion:
+// what the handle object's finalizer asks before it destroys the client. A
+// call that waits holds the handle object, so a finalizer that finds one is
+// an environment teardown, and leaves the client to the core.
+int cbq_in_flight(const CallbackQueue* q);
 
 // The drain: the client's __execute_callbacks while it returns > 0. A no-op
 // inside a drain, once stopped, or while finalizing.
 void cbq_drain(napi_env env, CallbackQueue* q);
 
-// The last drain of a closed client, from its handle object's finalizer,
+// The last drain of a client, closed or not, from its handle object's finalizer,
 // before its `_destroy`, which runs no callback and drops the ones still
 // queued: the client's __execute_callbacks until its __pending_callbacks
 // reads 0, so each completion fires once and no notify hook call is in flight
 // to make the destroy fail. The completions it runs run no JS (`finalizing`)
 // and report at once. It gives up after CBQ_LAST_DRAIN_MS, since a finalizer
-// must not hang on a completion that never comes (a wait on a future nothing
-// completes): the destroy then drops what is left. Returns 0 once nothing is
+// must not hang on a callback that does not come (at a teardown, the delivery
+// of a record still on its way): the destroy then drops what is left. Returns 0 once nothing is
 // owed, -1 when it gave up, inside a drain, or when the core failed the
 // count. JS thread.
 int cbq_last_drain(napi_env env, CallbackQueue* q);

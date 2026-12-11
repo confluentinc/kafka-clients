@@ -17,7 +17,8 @@
 // The consumer's native handle with no broker, read through the addon's
 // test-only counts (consumerStats(), native/consumer.c): a consumer made and
 // closed is destroyed once collected, a failed construction frees its struct,
-// and an open consumer is never destroyed by a collection. Each probe runs in
+// and an open consumer nothing reaches is destroyed once collected too, but
+// never while one of its calls waits for its answer. Each probe runs in
 // a child with --expose-gc and the allocator's poisoning, so a struct freed
 // twice crashes it. The batches a poll fetches need a broker:
 // test/integration/memory_probes.test.js holds them.
@@ -95,39 +96,71 @@ test('a consumer whose construction fails frees its native struct once collected
   assert.equal(out.stats.consumersMade, 2);
 });
 
-test('an open consumer is never destroyed by a collection', () => {
+test('an open consumer nothing reaches is destroyed once collected, and holds Node no more', () => {
   const out = probe(`
     const { KafkaConsumer } = require(D + '/consumer');
     (async () => {
+      const hold = setInterval(() => {}, 1000);
       (() => {
         new KafkaConsumer({ configs: ${CONFIGS} });
       })();
       await settle();
-      console.log(JSON.stringify({ stats: native.consumerStats() }));
-      // The open consumer keeps Node running: the probe ends it.
-      process.exit(0);
+      console.log(JSON.stringify({ leaks: leaks(), stats: native.consumerStats() }));
+      // Destroyed, the consumer holds Node no more: the probe ends by itself.
+      clearInterval(hold);
     })();
   `);
   assert.equal(out.stats.consumersMade, 1);
-  assert.equal(out.stats.consumersFreed, 0);
+  assert.equal(out.stats.consumersFreed, 1);
+  assert.deepEqual(out.leaks, NO_LEAKS);
 });
 
-test('a consumer whose close the FFI refused is still open: a collection never destroys it', () => {
+test('a consumer whose close the FFI refused is still open: a collection destroys it as any open one', () => {
   const out = probe(`
     const { KafkaConsumer } = require(D + '/consumer');
     (async () => {
+      const hold = setInterval(() => {}, 1000);
       await (async () => {
         const c = new KafkaConsumer({ configs: ${CONFIGS} });
         await c.close({ option: null }).catch(() => {});
       })();
       await settle();
-      console.log(JSON.stringify({ stats: native.consumerStats() }));
-      // The open consumer keeps Node running: the probe ends it.
-      process.exit(0);
+      console.log(JSON.stringify({ leaks: leaks(), stats: native.consumerStats() }));
+      clearInterval(hold);
     })();
   `);
   assert.equal(out.stats.consumersMade, 1);
-  assert.equal(out.stats.consumersFreed, 0);
+  assert.equal(out.stats.consumersFreed, 1);
+  assert.deepEqual(out.leaks, NO_LEAKS);
+});
+
+test('an open consumer whose poll waits is not destroyed by a collection until the poll answered', () => {
+  const out = probe(`
+    const { KafkaConsumer } = require(D + '/consumer');
+    const { TopicPartition } = require(D + '/common');
+    (async () => {
+      const hold = setInterval(() => {}, 1000);
+      let polling;
+      await (async () => {
+        const c = new KafkaConsumer({ configs: ${CONFIGS} });
+        await c.assign([new TopicPartition({ topic: 't', partition: 0 })]);
+        // Only the Promise is kept: the call that waits holds the consumer.
+        polling = c.poll(600).then(() => 'answered', (e) => e.name);
+      })();
+      await settle();
+      const waiting = native.consumerStats();
+      const answer = await polling;
+      polling = null;
+      await settle();
+      console.log(JSON.stringify({ waiting, answer, leaks: leaks(), stats: native.consumerStats() }));
+      clearInterval(hold);
+    })();
+  `);
+  assert.equal(out.waiting.consumersFreed, 0);
+  assert.equal(out.answer, 'answered');
+  assert.equal(out.stats.consumersMade, 1);
+  assert.equal(out.stats.consumersFreed, 1);
+  assert.deepEqual(out.leaks, NO_LEAKS);
 });
 
 test('the test-only switch of the copy path arms and disarms, and a poll with no records makes no batch hold', () => {

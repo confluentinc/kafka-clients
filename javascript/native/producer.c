@@ -66,13 +66,17 @@
 // handle: its completion only lets Node exit once no call made on the
 // producer waits for its answer, and lets the handle object be collected
 // (cbq_closed). The handle object's finalizer then destroys the
-// closed producer (outside any drain, running no JS), and releases the
-// threadsafe function, whose finalizer frees this struct together with the
-// handle object's finalizer (two owners). `KafkaProducer_destroy_err` runs the
-// callbacks still pending, inline, exactly once each. No finalizer closes or
-// destroys a producer still open: one finalized open (only an environment
-// teardown can, as the handle object is held strongly until the close) is
-// left to the core, and its memory to the process.
+// producer (outside any drain, running no JS), closed or not, and releases
+// the threadsafe function, whose finalizer frees this struct together with
+// the handle object's finalizer (two owners): the core's destroy never
+// blocks, and closes by itself a producer still open, sending the records it
+// holds. What a collected producer must not lose keeps it reachable: a call
+// that waits holds the handle object (the queue's reference), a record's
+// future still pending holds it too (src/common/kafka_future.ts), and a
+// delivery callback not run yet is held strongly, its closure reaching its
+// KafkaProducer. A finalizer that finds a call still waiting can only be an
+// environment teardown: that producer is left to the core, and its memory to
+// the process.
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -96,6 +100,7 @@ typedef struct {
     SendCtx* run_tail;
     int running_queue;                         // send_run_queued's loop runs
     int owners;                                // the handle object, the tsfn, each awaited callback's function
+    uint32_t held_next;                        // the next key of the handle object's `orphans` object
     // The send contexts whose record's future JS may wait on, by the slot
     // number JS holds (a small integer, so no object is made per record).
     SlotTable slots;
@@ -124,6 +129,8 @@ struct SendCtx {
     int handover_failed;
     int delivered;
     int orphaned;                              // on p->orphans: freed after destroy
+    int held;                                  // on_complete is weak, its function an element of the handle object's `orphans`
+    uint32_t held_key;                         // its key there, while `held`
     SendCtx* next;
     int64_t callback_id;                       // the report's id while the callback's Promise is awaited
     int awaiting;                              // on p->awaiting: the report waits for the Promise
@@ -280,6 +287,61 @@ static void send_ctx_maybe_destroy_future(napi_env env, SendCtx* ctx) {
     if (ctx->delivered && ctx->waits == 0 && (ctx->js_settled || !ctx->js_holds)) send_ctx_destroy_future(env, ctx);
 }
 
+// The handle object's `orphans` object, where a refused send's delivery
+// callback is held (orphan_hold): made on first use when `create`. NULL
+// without one, or while the handle object is finalized.
+static napi_value orphans_object(napi_env env, Producer* p, int create) {
+    napi_value obj = NULL;
+    napi_value held = NULL;
+    napi_valuetype type = napi_undefined;
+    if (p->queue.finalizing || p->queue.self_ref == NULL || napi_get_reference_value(env, p->queue.self_ref, &obj) != napi_ok
+        || obj == NULL || napi_get_named_property(env, obj, "orphans", &held) != napi_ok || napi_typeof(env, held, &type) != napi_ok)
+        return NULL;
+    if (type == napi_object) return held;
+    if (!create || napi_create_object(env, &held) != napi_ok || napi_set_named_property(env, obj, "orphans", held) != napi_ok)
+        return NULL;
+    return held;
+}
+
+// A refused send's delivery callback may still fire (send_on_handover), so
+// its function is kept until the destroy; but its closure reaches its
+// KafkaProducer, and a strong native reference is a GC root: kept that way,
+// one refused send would keep a producer nobody closes alive for good. From
+// the refusal on, the function is held through the handle object, as an
+// element of its `orphans` object, and read through the reference, made
+// weak: the GC collects them together once nothing else reaches the
+// producer. One that cannot be held that way stays strong.
+static void orphan_hold(napi_env env, Producer* p, SendCtx* ctx) {
+    napi_value fn = NULL;
+    if (ctx->held || ctx->on_complete == NULL || napi_get_reference_value(env, ctx->on_complete, &fn) != napi_ok || fn == NULL)
+        return;
+    napi_value held = orphans_object(env, p, 1);
+    uint32_t key = p->held_next;
+    if (held == NULL || napi_set_element(env, held, key, fn) != napi_ok) return;
+    if (napi_reference_unref(env, ctx->on_complete, NULL) != napi_ok) {
+        bool deleted = false;
+        napi_delete_element(env, held, key, &deleted);
+        return;
+    }
+    p->held_next++;
+    ctx->held = 1;
+    ctx->held_key = key;
+}
+
+// Lets go of a send's delivery callback, wherever it is held; a no-op for
+// none.
+static void on_complete_drop(napi_env env, SendCtx* ctx) {
+    if (ctx->held) {
+        napi_value held = orphans_object(env, ctx->p, 0);
+        if (held != NULL) {
+            bool deleted = false;
+            napi_delete_element(env, held, ctx->held_key, &deleted);
+        }
+        ctx->held = 0;
+    }
+    delete_ref(env, &ctx->on_complete);
+}
+
 // Takes a mock's send off p->mock_pending, once.
 static void mock_pending_unlink(SendCtx* ctx) {
     if (!ctx->mock_pending) return;
@@ -299,7 +361,7 @@ static void send_ctx_free(napi_env env, SendCtx* ctx) {
         ctx->mock_record = NULL;
     }
     delete_ref(env, &ctx->on_handover);
-    delete_ref(env, &ctx->on_complete);
+    on_complete_drop(env, ctx);
     delete_ref(env, &ctx->q_args);
     // A future JS still holds and never recorded the delivery of (its
     // callback reached no JS: an environment teardown) stays readable through
@@ -544,11 +606,14 @@ static void send_on_handover(kafka_common_KafkaFuture_t* value, kafka_common_Err
             p->orphans = ctx;
             // Refused once the core reported the close: no delivery callback
             // can fire for it any more, so its JS function is dropped now, as
-            // close_on_complete drops the others'. Its closure holds the
-            // KafkaProducer, which would otherwise never be collected, nor
-            // the closed producer destroyed. One that fired and waits for its
-            // turn keeps it: it still runs.
-            if (cbq_is_closed(&p->queue) && !ctx->queued) delete_ref(env, &ctx->on_complete);
+            // close_on_complete drops the others'. On an open producer it may
+            // still fire, and is held through the handle object from now on
+            // (orphan_hold): either way its closure, which holds the
+            // KafkaProducer, keeps no producer from being collected and
+            // destroyed. One that fired and waits for its turn keeps its
+            // function, strongly: it still runs.
+            if (cbq_is_closed(&p->queue) && !ctx->queued) on_complete_drop(env, ctx);
+            else if (!ctx->queued) orphan_hold(env, p, ctx);
         } else if (ctx->handover_failed) {
             send_ctx_free(env, ctx);
         } else {
@@ -747,7 +812,7 @@ static int send_enqueue(napi_env env, SendCtx* ctx, size_t argc, napi_value* arg
     for (size_t i = 0; i < argc; i++)
         if (napi_set_element(env, args, (uint32_t)i, argv[i]) != napi_ok) return -1;
     if (napi_create_reference(env, args, 1, &ctx->q_args) != napi_ok) return -1;
-    if (p->mock != NULL && napi_reference_ref(env, ctx->on_complete, NULL) != napi_ok) {
+    if ((p->mock != NULL || ctx->held) && napi_reference_ref(env, ctx->on_complete, NULL) != napi_ok) {
         delete_ref(env, &ctx->q_args);
         return -1;
     }
@@ -863,9 +928,9 @@ static void send_on_completion(void* self_, const kafka_producer_RecordMetadata_
     int turn = ctx->turn;
     ctx->turn = 0;
     mock_pending_unlink(ctx);
-    // A mock's function is held weakly (SendCtx.mock_pending), until it
-    // waits for its turn (send_enqueue): once its MockProducer is gone,
-    // nothing runs.
+    // A mock's function is held weakly (SendCtx.mock_pending), and so is a
+    // refused send's (orphan_hold), until it waits for its turn
+    // (send_enqueue): once its producer is gone, nothing runs.
     napi_value on_complete_fn = NULL;
     if (ctx->on_complete != NULL && napi_get_reference_value(env, ctx->on_complete, &on_complete_fn) != napi_ok) on_complete_fn = NULL;
     if (!p->queue.finalizing && on_complete_fn != NULL) {
@@ -920,7 +985,7 @@ static void send_on_completion(void* self_, const kafka_producer_RecordMetadata_
             js_warn_thrown(env);
         }
     }
-    delete_ref(env, &ctx->on_complete);
+    on_complete_drop(env, ctx);
     // A turn that ran no JS (its function dropped) leaves its values unread.
     delete_ref(env, &ctx->q_args);
     // An awaited callback reports once its Promise settled (send_on_settled);
@@ -1391,8 +1456,8 @@ static void free_orphans(napi_env env, Producer* p) {
     }
 }
 
-// Destroys the class handle of a closed producer, on the JS thread, from the
-// handle object's finalizer, outside any drain. The core's destroy runs no
+// Destroys the class handle of a producer, closed or not, on the JS thread,
+// from the handle object's finalizer, outside any drain. The core's destroy runs no
 // callback and drops the ones still queued, so the last drain runs them
 // first, once each, running no JS (cbq_last_drain). Then releases the tsfn.
 static void producer_destroy(napi_env env, Producer* p) {
@@ -1472,7 +1537,7 @@ static void close_on_complete(kafka_common_Error_t* error, void* opaque) {
     // destroy.
     if (closed_now)
         for (SendCtx* o = p->orphans; o != NULL; o = o->next)
-            if (!o->queued) delete_ref(env, &o->on_complete);
+            if (!o->queued) on_complete_drop(env, o);
     if (!p->queue.finalizing) {
         napi_value argv[2];
         argv[0] = error_take_to_js(env, error);
@@ -1593,21 +1658,21 @@ static void producer_tsfn_finalized(napi_env env, void* client) {
     producer_release(p);
 }
 
-// The handle object's finalizer: the garbage collection of a closed
-// producer, or the environment's teardown (a worker ending, the process
-// exiting its event loop). A closed producer is destroyed here, running no
-// JS. An open one is never closed or destroyed by a finalizer
-// (javascript/CLAUDE.md, rule 10): only a teardown finalizes one, since the
-// handle object is held strongly until the close, and it is left to the core,
-// with this struct, which the core's callbacks may still reach.
+// The handle object's finalizer: the garbage collection of a producer
+// nothing reaches any more, closed or not, or the environment's teardown (a
+// worker ending, the process exiting its event loop). The producer is
+// destroyed here, running no JS: the core closes by itself one still open.
+// One with a call still waiting is not: a call that waits holds the handle
+// object, so only a teardown finalizes it then, and the producer is left to
+// the core, with this struct, which the call's completion may still reach.
 static void producer_finalize(napi_env env, void* data, void* hint) {
     (void)hint;
     Producer* p = (Producer*)data;
     p->queue.finalizing = 1;
-    int open = producer_alive(p) && !cbq_is_closed(&p->queue);
-    if (producer_alive(p) && cbq_is_closed(&p->queue)) producer_destroy(env, p);
+    int left = producer_alive(p) && cbq_in_flight(&p->queue);
+    if (producer_alive(p) && !cbq_in_flight(&p->queue)) producer_destroy(env, p);
     cbq_detach(env, &p->queue);
-    if (!open) producer_release(p);
+    if (!left) producer_release(p);
 }
 
 // ---- construction -----------------------------------------------------------
