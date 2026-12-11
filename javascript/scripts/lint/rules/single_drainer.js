@@ -19,7 +19,11 @@
 // handle object's finalizer, and only for a closed client):
 //   - a client's `__execute_callbacks_err` is called only from the queue's
 //     executor, the `cbq_execute_fn` a client hands to `cbq_init`, which only
-//     `cbq_drain` calls (`q->execute(...)`);
+//     `cbq_drain` and `cbq_last_drain` call (`q->execute(...)`);
+//   - `cbq_last_drain`, the last drain of a closed client (root CLAUDE.md §4:
+//     a client's `_destroy` runs no callback and drops the ones still queued),
+//     is called only by a function that calls a client's destroy after it,
+//     and calls no destroy itself;
 //   - `cbq_drain` is called only from the threadsafe function's `call_js` and
 //     from the producer's pump;
 //   - no `_destroy` call sits lexically inside `cbq_drain`'s loop, whatever
@@ -100,6 +104,7 @@ module.exports = {
     'destroy-in-completion',
     'destroy-outside-finalizer',
     'destroy-of-open-client',
+    'last-drain-caller',
     'drain-missing',
     'drain-unused-allowance',
   ],
@@ -108,8 +113,9 @@ module.exports = {
   DRAIN_CALLERS,
   DESTROY_CALLERS,
   hint:
-    "Run a client's __execute_callbacks only through cbq_drain, from call_js or the pump, and destroy a closed " +
-    "client only from its handle object's finalizer (javascript/CLAUDE.md boundary rules 3 and 10).",
+    "Run a client's __execute_callbacks only through cbq_drain, from call_js or the pump, or through cbq_last_drain " +
+    "before its destroy, and destroy a closed client only from its handle object's finalizer (javascript/CLAUDE.md " +
+    'boundary rules 3 and 10).',
   check(ctx) {
     const { calls, header, resolve } = cModel(ctx);
     const raw = [];
@@ -138,11 +144,18 @@ module.exports = {
           allow: c.function,
           list: 'drain',
         });
-      } else if (c.name === 'execute' && c.function !== 'cbq_drain') {
+      } else if (c.name === 'execute' && c.function !== 'cbq_drain' && c.function !== 'cbq_last_drain') {
         raw.push({
           kind: 'executor-called',
           subject: `${c.file}:${c.line}`,
-          message: `${c.function} calls a queue's execute outside cbq_drain`,
+          message: `${c.function} calls a queue's execute outside cbq_drain and cbq_last_drain`,
+        });
+      } else if (c.function === 'cbq_last_drain' && c.file === drain.file && /_destroy(_err)?$/.test(c.name) && header.has(c.name)) {
+        checked += 1;
+        raw.push({
+          kind: 'destroy-in-drain',
+          subject: `${c.file}:${c.line}`,
+          message: `cbq_last_drain calls ${c.name}: destroy after the last drain`,
         });
       }
     }
@@ -222,7 +235,7 @@ module.exports = {
       proto.params.forEach((p, i) => {
         const body = resolve(c.args[i], c.file);
         if (!body) return;
-        if (c.name.endsWith('_cb') || (/_new(_err)?$/.test(c.name) && /_fn_t$/.test(p.type)))
+        if (c.name.endsWith('_cb') || (/_new(_async)?(_err)?$/.test(c.name) && /_fn_t$/.test(p.type)))
           roots.set(bodyKey(body), { body, via: c.name });
       });
     }
@@ -268,6 +281,22 @@ module.exports = {
             work.push(bodyKey(callee));
           }
         }
+      }
+    }
+    // The last drain runs only before a client's destroy, in the function that
+    // destroys it, which the checks below tie to the handle object's
+    // finalizer: no call, completion or close runs it.
+    for (const c of calls.filter((x) => x.name === 'cbq_last_drain' && !x.directive)) {
+      checked += 1;
+      const destroyed = calls.some(
+        (d) => !d.directive && d.file === c.file && d.function === c.function && d.start > c.start && clientDestroys.has(d.name),
+      );
+      if (!destroyed) {
+        raw.push({
+          kind: 'last-drain-caller',
+          subject: `${c.file}:${c.line}`,
+          message: `${c.function} calls cbq_last_drain without a client's destroy after it: only the function destroying a closed client runs its last drain`,
+        });
       }
     }
     // Every destroy of a client: the functions that reach one, through the C

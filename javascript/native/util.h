@@ -240,6 +240,10 @@ napi_value js_take_failure(napi_env env, const char* what);
 
 // The client's `__execute_callbacks_err` over `client`: how many callbacks ran.
 typedef int32_t (*cbq_execute_fn)(void* client, kafka_common_Error_t** out_err);
+// The client's `__pending_callbacks_err` over `client`: how many callbacks the
+// core still owes (queued, running, or still to be queued by an operation in
+// progress). It never waits.
+typedef int32_t (*cbq_owed_fn)(void* client, kafka_common_Error_t** out_err);
 // A client hook run on the JS thread.
 typedef void (*cbq_client_fn)(napi_env env, void* client);
 
@@ -247,6 +251,7 @@ typedef struct {
     napi_env env;                       // the environment that created it (JS thread)
     void* client;                       // what the hooks receive
     cbq_execute_fn execute;             // the client's __execute_callbacks
+    cbq_owed_fn owed;                   // the client's __pending_callbacks
     cbq_client_fn on_tsfn_finalize;     // the tsfn's finalizer: drops the tsfn's ownership of client
     napi_threadsafe_function tsfn;
     int tsfn_alive;                     // not released or finalized yet
@@ -267,7 +272,7 @@ typedef struct {
 // then on the tsfn is one owner of `client`: its finalizer calls
 // `on_tsfn_finalize`.
 int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq_execute_fn execute,
-             cbq_client_fn on_tsfn_finalize);
+             cbq_owed_fn owed, cbq_client_fn on_tsfn_finalize);
 
 // Takes a strong reference on the client's handle object, made weak by
 // cbq_closed, so garbage collection never finalizes an open client. Returns
@@ -302,8 +307,8 @@ void cbq_call_begin(napi_env env, CallbackQueue* q);
 
 // The last statement of the completion of a `_cb` call cbq_call_begin
 // counted, on every path: run by the drain, inline inside the call, or by the
-// destroy. Only the release of the client struct holding the queue, which may
-// free it, comes after. Once no call waits and the client is closed, Node may
+// last drain (cbq_last_drain). Only the release of the client struct holding
+// the queue, which may free it, comes after. Once no call waits and the client is closed, Node may
 // exit: after the JS callback ran, so the code awaiting it runs first. JS
 // thread.
 void cbq_call_end(napi_env env, CallbackQueue* q);
@@ -316,7 +321,19 @@ int cbq_is_closed(const CallbackQueue* q);
 // inside a drain, once stopped, or while finalizing.
 void cbq_drain(napi_env env, CallbackQueue* q);
 
-// Ends the queue once the client is destroyed (no callback can fire any
+// The last drain of a closed client, from its handle object's finalizer,
+// before its `_destroy`, which runs no callback and drops the ones still
+// queued: the client's __execute_callbacks until its __pending_callbacks
+// reads 0, so each completion fires once and no notify hook call is in flight
+// to make the destroy fail. The completions it runs run no JS (`finalizing`)
+// and report at once. It gives up after CBQ_LAST_DRAIN_MS, since a finalizer
+// must not hang on a completion that never comes (a wait on a future nothing
+// completes): the destroy then drops what is left. Returns 0 once nothing is
+// owed, -1 when it gave up, inside a drain, or when the core failed the
+// count. JS thread.
+int cbq_last_drain(napi_env env, CallbackQueue* q);
+
+// Ends the queue once the client is destroyed (no callback fires any
 // more): closes the hook's way to the tsfn and releases the tsfn, whose
 // finalizer then drops its ownership of the client.
 void cbq_release(napi_env env, CallbackQueue* q);

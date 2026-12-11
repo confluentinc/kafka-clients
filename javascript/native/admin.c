@@ -232,13 +232,13 @@ typedef struct {
 } FutureWait;
 
 // Whether a completion may run JS: not while the handle object's finalizer
-// destroys the client (inline, inside the destroy).
+// destroys the client (one its last drain runs, before the destroy).
 static int may_run_js(const Admin* a) {
     return !(a->queue.finalizing && admin_alive(a));
 }
 
 // The completion of the untimed wait (kafka_common_KafkaFuture_get_cb_t): run
-// by the client's drain, or by its destroy; on the JS thread. `value` is
+// by the client's drain, or by its finalizer's last drain; on the JS thread. `value` is
 // borrowed from the future until this returns, so it is converted here.
 // `done(value | null, error | null, failed)`: an answer that can't be built
 // (`failed`, the value or the core's error) comes as the failure (the pending
@@ -370,7 +370,7 @@ napi_value js_admin_future_wait(napi_env env, napi_callback_info info) {
     a->owners++;
     atomic_fetch_add(&stat_waits_started, 1);
     cbq_call_begin(env, &a->queue);
-    kafka_common_KafkaFuture_get_cb(f->future, future_on_wait, w);
+    kafka_common_KafkaFuture_get_cb(f->future, NULL, future_on_wait, w);
     return NULL;
 }
 
@@ -407,7 +407,7 @@ napi_value js_admin_future_get(napi_env env, napi_callback_info info) {
     a->owners++;
     atomic_fetch_add(&stat_waits_started, 1);
     cbq_call_begin(env, &a->queue);
-    kafka_common_KafkaFuture_get_with_timeout_cb(f->future, timeout, future_on_timed_wait, w);
+    kafka_common_KafkaFuture_get_with_timeout_cb(f->future, timeout, NULL, future_on_timed_wait, w);
     return NULL;
 }
 
@@ -700,14 +700,22 @@ typedef struct {
 } CloseCtx;
 
 // Destroys the class handle of a closed client, on the JS thread, from the
-// handle object's finalizer: the core fires the waits still pending here,
-// inline, running no JS. Then releases the tsfn.
+// handle object's finalizer. The core's destroy runs no callback and drops
+// the completions still queued, so the last drain runs the waits still
+// pending first, running no JS (cbq_last_drain). Then releases the tsfn.
 static void admin_destroy(napi_env env, Admin* a) {
     kafka_common_Error_t* ffi_err = NULL;
     a->queue.stopped = 1;
+    (void)cbq_last_drain(env, &a->queue);
     a->destroying = 1;
-    if (a->owned != NULL) error_warn(env, !a->queue.finalizing, FFI_ERR(kafka_admin_Admin_destroy_err(a->owned, &ffi_err)));
-    else error_warn(env, !a->queue.finalizing, FFI_ERR(kafka_admin_MockAdminClient_destroy_err(a->mock, &ffi_err)));
+    kafka_common_Error_t* refused = a->owned != NULL ? FFI_ERR(kafka_admin_Admin_destroy_err(a->owned, &ffi_err))
+                                                     : FFI_ERR(kafka_admin_MockAdminClient_destroy_err(a->mock, &ffi_err));
+    if (refused != NULL) {
+        // The handle stays valid and its client goes on: it is left to the
+        // core, as an open one is at a teardown, its hook off this queue.
+        FFI_DISCARD(kafka_admin_Admin__set_callbacks_notify_err(a->view, cbq_noop_notify, NULL, &ffi_err));
+        error_warn(env, !a->queue.finalizing, refused);
+    }
     a->owned = NULL;
     a->mock = NULL;
     a->view = NULL;
@@ -783,10 +791,10 @@ napi_value js_admin_close(napi_env env, napi_callback_info info) {
     }
     if (!timed) {
         cbq_call_begin(env, &a->queue);
-        kafka_admin_Admin_close_cb(a->view, close_on_complete, ctx);
+        kafka_admin_Admin_close_cb(a->view, NULL, close_on_complete, ctx);
     } else {
         cbq_call_begin(env, &a->queue);
-        kafka_admin_Admin_close_with_timeout_cb(a->view, timeout, close_on_complete, ctx);
+        kafka_admin_Admin_close_with_timeout_cb(a->view, timeout, NULL, close_on_complete, ctx);
     }
     return NULL;
 }
@@ -796,6 +804,11 @@ napi_value js_admin_close(napi_env env, napi_callback_info info) {
 // The queue's execute: the admin client's __execute_callbacks.
 static int32_t admin_execute(void* client, kafka_common_Error_t** out_err) {
     return kafka_admin_Admin__execute_callbacks_err(((Admin*)client)->view, out_err);
+}
+
+// The queue's owed: the admin client's __pending_callbacks.
+static int32_t admin_owed(void* client, kafka_common_Error_t** out_err) {
+    return kafka_admin_Admin__pending_callbacks_err(((Admin*)client)->view, out_err);
 }
 
 // The queue's on_tsfn_finalize: the tsfn's ownership of the struct ends.
@@ -850,7 +863,8 @@ static napi_value admin_handle_new(napi_env env, kafka_admin_Admin_t* owned, kaf
     if (owned != NULL) a->view = owned;
     else err = FFI_SET(a->view, kafka_admin_MockAdminClient__as_Admin_err(mock, &ffi_err));
     if (err == NULL
-        && cbq_init(env, &a->queue, "confluent-kafka admin client callbacks", a, admin_execute, admin_tsfn_finalized)
+        && cbq_init(env, &a->queue, "confluent-kafka admin client callbacks", a, admin_execute, admin_owed,
+                    admin_tsfn_finalized)
                != 0) {
         class_destroy(env, owned, mock);
         free(a);

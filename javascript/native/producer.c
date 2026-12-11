@@ -345,9 +345,10 @@ typedef struct {
 // The completion of a wait (kafka_common_KafkaFuture_get_cb_t and
 // kafka_common_KafkaFuture_get_with_timeout_cb_t): run by the producer's
 // drain, inline inside the wait's call once the producer is destroyed, or by
-// its destroy, on the JS thread. `value` is the record's metadata, borrowed;
-// `error` is owned. A completion the destroy runs, from the handle object's
-// finalizer, reaches no JS, and its JS wait never settles: nothing in the FFI
+// its finalizer's last drain, on the JS thread. `value` is the record's
+// metadata, borrowed; `error` is owned. A completion the last drain runs,
+// from the handle object's finalizer, reaches no JS, and its JS wait never
+// settles: nothing in the FFI
 // orders it before the close's completion, and no other wait is known to
 // stay pending past a completed close. An answer that can't be built
 // (`failed`) fails the future only while it is still pending: the core
@@ -456,17 +457,17 @@ napi_value js_record_future_get(napi_env env, napi_callback_info info) {
     atomic_fetch_add(&stat_owner_units_taken, 1);
     if (!w->timed) {
         cbq_call_begin(env, &p->queue);
-        kafka_common_KafkaFuture_get_cb(ctx->future, future_on_wait, w);
+        kafka_common_KafkaFuture_get_cb(ctx->future, NULL, future_on_wait, w);
     } else {
         cbq_call_begin(env, &p->queue);
-        kafka_common_KafkaFuture_get_with_timeout_cb(ctx->future, timeout, future_on_wait, w);
+        kafka_common_KafkaFuture_get_with_timeout_cb(ctx->future, timeout, NULL, future_on_wait, w);
     }
     return NULL;
 }
 
 // The send's hand-over completion (kafka_producer_Producer_send_with_callback_cb_t):
 // inside send_with_callback_cb for a record taken or refused at once, else from
-// the drain, or from destroy; always on the JS thread. `value`, the record's
+// the drain, or from the finalizer's last drain; always on the JS thread. `value`, the record's
 // future, is kept on the context, and JS gets the context's slot number to
 // wait on it with (the record's future section above).
 static void send_on_handover(kafka_common_KafkaFuture_t* value, kafka_common_Error_t* error, void* opaque) {
@@ -596,8 +597,8 @@ static void await_unlink(SendCtx* ctx) {
 
 // The one report of an awaited callback, once its Promise settled (or for
 // the producer's end, below): `thrown` NULL, or the text of its rejection. A
-// no-op once reported. No report once destroy has begun (the destroy
-// completes the unreported callbacks itself).
+// no-op once reported. No report once destroy has begun (the core drops the
+// unreported callbacks then).
 static void send_awaited_report(napi_env env, SendCtx* ctx, const char* thrown) {
     if (!ctx->awaiting) return;
     Producer* p = ctx->p;
@@ -625,11 +626,11 @@ static void send_awaited_report(napi_env env, SendCtx* ctx, const char* thrown) 
 
 // Reports every awaited callback as returned, before the producer is
 // destroyed (producer_destroy, from the handle object's finalizer): no JS
-// will settle them, and destroy refuses a report once it began. Nor does JS
-// hold their futures any more: a KafkaFuture holding a slot holds the handle
-// object, which is being finalized. So each future is destroyed, and its slot
-// given back, as a recorded one is, once its last wait completed; kept, it
-// would stay with its context and slot for good.
+// will settle them, and no report may be made once the destroy began. Nor
+// does JS hold their futures any more: a KafkaFuture holding a slot holds the
+// handle object, which is being finalized. So each future is destroyed, and
+// its slot given back, as a recorded one is, once its last wait completed;
+// kept, it would stay with its context and slot for good.
 static void send_report_awaiting(napi_env env, Producer* p) {
     while (p->awaiting != NULL) {
         SendCtx* ctx = p->awaiting;
@@ -930,7 +931,7 @@ static void send_on_completion(void* self_, const kafka_producer_RecordMetadata_
     if (!p->destroying) {
         error_warn(env, !p->queue.finalizing, FFI_ERR(kafka_producer_Producer__set_callback_result_err(p->view, callback_id, NULL, report, &ffi_err)));
     } else {
-        // Destroy completes the unreported callbacks itself.
+        // The destroy drops the unreported callbacks.
         error_discard(report);
     }
     ctx->delivered = 1;
@@ -956,8 +957,8 @@ static void send_run_queued(Producer* p) {
 
 // Reports every callback still waiting for its turn as returned, before the
 // producer is destroyed (producer_destroy, after send_report_awaiting): the
-// finalizer runs no JS, so they never run, and destroy refuses a report once
-// it began. JS holds none of their futures any more, as for the awaited ones.
+// finalizer runs no JS, so they never run, and no report may be made once
+// the destroy began. JS holds none of their futures any more, as for the awaited ones.
 static void send_report_queued(napi_env env, Producer* p) {
     while (p->run_head != NULL) {
         SendCtx* ctx = send_dequeue(p);
@@ -1071,7 +1072,7 @@ static void send_hand_over(napi_env env, Producer* p, SendCtx* ctx, kafka_produc
         return;
     }
     kafka_producer_Callback_t* callback = NULL;
-    kafka_common_Error_t* err = FFI_SET(callback, kafka_producer_Callback_new_err(ctx, send_on_completion, &ffi_err));
+    kafka_common_Error_t* err = FFI_SET(callback, kafka_producer_Callback_new_async_err(ctx, send_on_completion, &ffi_err));
     if (err != NULL) {
         // Never registered: neither completion can fire.
         error_warn(env, 1, FFI_ERR(kafka_producer_ProducerRecord_destroy_err(record, &ffi_err)));
@@ -1082,7 +1083,7 @@ static void send_hand_over(napi_env env, Producer* p, SendCtx* ctx, kafka_produc
     // Everything the completions read is in place: the hand-over completion can
     // fire inside this call.
     cbq_call_begin(env, &p->queue);
-    kafka_producer_Producer_send_with_callback_cb(p->view, record, callback, send_on_handover, ctx);
+    kafka_producer_Producer_send_with_callback_cb(p->view, record, callback, NULL, send_on_handover, ctx);
     // The call consumed the callback and copied the record; the key and value
     // stay borrowed until the hand-over completion (send_on_handover).
     error_warn(env, 1, FFI_ERR(kafka_producer_ProducerRecord_destroy_err(record, &ffi_err)));
@@ -1134,7 +1135,7 @@ napi_value js_producer_flush(napi_env env, napi_callback_info info) {
         return NULL;
     }
     cbq_call_begin(env, &p->queue);
-    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);
+    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);
     return NULL;
 }
 
@@ -1346,7 +1347,7 @@ napi_value js_producer_partitions_for(napi_env env, napi_callback_info info) {
         return NULL;
     }
     cbq_call_begin(env, &p->queue);
-    kafka_producer_Producer_partitions_for_cb(p->view, topic, partitions_for_on_complete, ctx);
+    kafka_producer_Producer_partitions_for_cb(p->view, topic, NULL, partitions_for_on_complete, ctx);
     free(topic);
     return NULL;
 }
@@ -1391,20 +1392,31 @@ static void free_orphans(napi_env env, Producer* p) {
 }
 
 // Destroys the class handle of a closed producer, on the JS thread, from the
-// handle object's finalizer, outside any drain: the core runs the
-// still-pending callbacks here, inline, once each, running no JS. Then
-// releases the tsfn.
+// handle object's finalizer, outside any drain. The core's destroy runs no
+// callback and drops the ones still queued, so the last drain runs them
+// first, once each, running no JS (cbq_last_drain). Then releases the tsfn.
 static void producer_destroy(napi_env env, Producer* p) {
     kafka_common_Error_t* ffi_err = NULL;
     p->queue.stopped = 1;
-    // A callback's Promise still pending is reported as returned before
-    // destroy begins, after which no report may be made: no JS will settle it.
-    // So are the callbacks waiting behind it for their turn, which never run.
+    // A callback's Promise still pending is reported as returned before the
+    // last drain, which waits for what the core still owes: no JS will settle
+    // it. So are the callbacks waiting behind it for their turn, which never
+    // run.
     send_report_awaiting(env, p);
     send_report_queued(env, p);
+    // What the core queues after those reports (the callbacks that waited for
+    // them, in completion order) runs here, reporting at once.
+    (void)cbq_last_drain(env, &p->queue);
+    // No report may be made once the destroy began.
     p->destroying = 1;
-    if (p->kp != NULL) error_warn(env, !p->queue.finalizing, FFI_ERR(kafka_producer_KafkaProducer_destroy_err(p->kp, &ffi_err)));
-    else error_warn(env, !p->queue.finalizing, FFI_ERR(kafka_producer_MockProducer_destroy_err(p->mock, &ffi_err)));
+    kafka_common_Error_t* refused = p->kp != NULL ? FFI_ERR(kafka_producer_KafkaProducer_destroy_err(p->kp, &ffi_err))
+                                                  : FFI_ERR(kafka_producer_MockProducer_destroy_err(p->mock, &ffi_err));
+    if (refused != NULL) {
+        // The handle stays valid and its producer goes on: it is left to the
+        // core, as an open one is at a teardown, its hook off this queue.
+        FFI_DISCARD(kafka_producer_Producer__set_callbacks_notify_err(p->view, cbq_noop_notify, NULL, &ffi_err));
+        error_warn(env, !p->queue.finalizing, refused);
+    }
     p->kp = NULL;
     p->mock = NULL;
     p->view = NULL;
@@ -1528,10 +1540,10 @@ napi_value js_producer_close(napi_env env, napi_callback_info info) {
     }
     if (!timed) {
         cbq_call_begin(env, &p->queue);
-        kafka_producer_Producer_close_cb(p->view, close_on_complete, ctx);
+        kafka_producer_Producer_close_cb(p->view, NULL, close_on_complete, ctx);
     } else {
         cbq_call_begin(env, &p->queue);
-        kafka_producer_Producer_close_with_timeout_cb(p->view, timeout, close_on_complete, ctx);
+        kafka_producer_Producer_close_with_timeout_cb(p->view, timeout, NULL, close_on_complete, ctx);
     }
     return NULL;
 }
@@ -1541,6 +1553,11 @@ napi_value js_producer_close(napi_env env, napi_callback_info info) {
 // The queue's execute: the producer's __execute_callbacks.
 static int32_t producer_execute(void* client, kafka_common_Error_t** out_err) {
     return kafka_producer_Producer__execute_callbacks_err(((Producer*)client)->view, out_err);
+}
+
+// The queue's owed: the producer's __pending_callbacks.
+static int32_t producer_owed(void* client, kafka_common_Error_t** out_err) {
+    return kafka_producer_Producer__pending_callbacks_err(((Producer*)client)->view, out_err);
 }
 
 // producerPump(handle): the queue's drain, run by send() on entry every so
@@ -1644,7 +1661,8 @@ static napi_value producer_handle_new(napi_env env, kafka_producer_KafkaProducer
         ? FFI_SET(p->view, kafka_producer_KafkaProducer__as_Producer_err(kp, &ffi_err))
         : FFI_SET(p->view, kafka_producer_MockProducer__as_Producer_err(mock, &ffi_err));
     if (err == NULL
-        && cbq_init(env, &p->queue, "confluent-kafka producer callbacks", p, producer_execute, producer_tsfn_finalized)
+        && cbq_init(env, &p->queue, "confluent-kafka producer callbacks", p, producer_execute, producer_owed,
+                    producer_tsfn_finalized)
                != 0) {
         class_destroy(env, kp, mock);
         free(p);
@@ -1949,7 +1967,7 @@ napi_value js_mock_producer_complete_next(napi_env env, napi_callback_info info)
     kafka_common_Error_t* ffi_err = NULL;
     int8_t completed = 0;
     error_stat_given(error);
-    kafka_common_Error_t* err = FFI_SET(completed, kafka_producer_MockProducer_error_next_err(p->mock, error, &ffi_err));
+    kafka_common_Error_t* err = FFI_SET(completed, kafka_producer_MockProducer_error_next(p->mock, error, &ffi_err));
     if (err != NULL) {
         error_throw_owned(env, err);
         return NULL;

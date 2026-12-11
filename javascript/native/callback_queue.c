@@ -23,7 +23,10 @@
 // hand from a client call (the producer's `pump`, run by send()); drains never
 // nest: a callback that calls back into the client (a send from a delivery
 // callback) finds `draining` set, and so does a drain once the client's
-// destroy began (`stopped`) or while the handle is finalized.
+// destroy began (`stopped`) or while the handle is finalized. The client's
+// `_destroy` runs no callback and drops the ones still queued, so the handle
+// object's finalizer first runs the last drain (cbq_last_drain): the client's
+// __execute_callbacks until its __pending_callbacks reads 0.
 //
 // Liveness (javascript/CLAUDE.md, "Threads and liveness"): the threadsafe
 // function is referenced, as Node-API creates it, while the client is open
@@ -49,7 +52,14 @@
 // the same lock before the tsfn is released or once it is finalized: a hook
 // call in flight then either finished its tsfn call or sees it closed.
 
+#include <sched.h>
+#include <time.h>
+
 #include "util.h"
+
+// How long the last drain (cbq_last_drain) waits for the callbacks the core
+// still owes before the destroy drops them.
+#define CBQ_LAST_DRAIN_MS 250
 
 // Stops the notify hook from reaching the tsfn; once this returns, no hook
 // call is inside napi_call_threadsafe_function. JS thread.
@@ -78,10 +88,11 @@ static void tsfn_finalize(napi_env env, void* data, void* hint) {
 }
 
 int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq_execute_fn execute,
-             cbq_client_fn on_tsfn_finalize) {
+             cbq_owed_fn owed, cbq_client_fn on_tsfn_finalize) {
     q->env = env;
     q->client = client;
     q->execute = execute;
+    q->owed = owed;
     q->on_tsfn_finalize = on_tsfn_finalize;
     if (pthread_mutex_init(&q->notify_mtx, NULL) != 0) {
         napi_throw_error(env, NULL, "pthread_mutex_init failed");
@@ -174,6 +185,44 @@ void cbq_drain(napi_env env, CallbackQueue* q) {
         if (ran <= 0) break;
     }
     q->draining = 0;
+}
+
+// Milliseconds since `start`, or -1 without a clock.
+static long ms_since(const struct timespec* start) {
+    struct timespec now;
+    if (timespec_get(&now, TIME_UTC) != TIME_UTC) return -1;
+    return (long)(now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
+int cbq_last_drain(napi_env env, CallbackQueue* q) {
+    if (q->draining) return -1;
+    kafka_common_Error_t* ffi_err = NULL;
+    struct timespec start;
+    int clock = timespec_get(&start, TIME_UTC) == TIME_UTC;
+    int result = -1;
+    q->draining = 1;
+    for (;;) {
+        int32_t ran = q->execute(q->client, &ffi_err);
+        error_warn(env, !q->finalizing, ffi_take(&ffi_err));
+        if (ran > 0) continue;
+        // Nothing queued now: what an operation in progress still queues, or
+        // a notify hook call in flight, is owed until this reads 0.
+        int32_t owed = q->owed(q->client, &ffi_err);
+        kafka_common_Error_t* failed = ffi_take(&ffi_err);
+        if (failed != NULL) {
+            error_warn(env, !q->finalizing, failed);
+            break;
+        }
+        if (owed == 0) {
+            result = 0;
+            break;
+        }
+        long waited = clock ? ms_since(&start) : -1;
+        if (waited < 0 || waited >= CBQ_LAST_DRAIN_MS) break;
+        sched_yield();
+    }
+    q->draining = 0;
+    return result;
 }
 
 void cbq_release(napi_env env, CallbackQueue* q) {

@@ -164,6 +164,55 @@ test("a client's destroy is reached only from the handle object's finalizer, for
   assert.deepEqual(findings(r), [], r.text);
 });
 
+test("the last drain runs only before a client's destroy, and calls none", () => {
+  const { HEADER } = require('./_c_fixture');
+  const header = `${HEADER}\nvoid kafka_x_K_destroy_err(kafka_x_K_t *self_, kafka_common_Error_t **out_err);\n\nconst kafka_x_P_t *kafka_x_K__as_P_err(kafka_x_K_t *self_, kafka_common_Error_t **out_err);\n`;
+  const lastDrain = (/** @type {string} */ extra) =>
+    `${QUEUE_C}\nint cbq_last_drain(CallbackQueue* q) {\n    kafka_common_Error_t* ffi_err = NULL;\n    for (;;) {\n        int32_t ran = q->execute(q->client, &ffi_err);\n        error_discard(ffi_take(&ffi_err));\n        if (ran <= 0) break;\n    }\n${extra}    return 0;\n}\n`;
+  const destroy = (/** @type {string} */ body) =>
+    `static void producer_destroy(CallbackQueue* q, void* k) {\n    kafka_common_Error_t* ffi_err = NULL;\n${body}}\n\n`;
+  const finalizer =
+    'static void producer_finalize(void* env, void* data, void* hint) {\n    if (cbq_is_closed(data)) producer_destroy(data, data);\n}\n\n';
+  const wrapped = (/** @type {string} */ body) =>
+    PRODUCER_C.replace('void js_create(', `${destroy(body)}${finalizer}void js_create(`).replace(
+      '    cbq_init(q, p, producer_execute);\n',
+      '    cbq_init(q, p, producer_execute);\n    napi_wrap(0, 0, p, producer_finalize, NULL, NULL);\n',
+    );
+  const drainThenDestroy = '    cbq_last_drain(q);\n    FFI_DISCARD(kafka_x_K_destroy_err(k, &ffi_err));\n';
+  // The last drain, then the destroy, from the finalizer: the queue's execute has its second caller.
+  let r = runN(RULE, {
+    'confluent_kafka_bindings.h': header,
+    'native/callback_queue.c': lastDrain(''),
+    'native/producer.c': wrapped(drainThenDestroy),
+  });
+  assert.deepEqual(findings(r), [], r.text);
+  // After the destroy, and from a call that destroys nothing.
+  r = runN(RULE, {
+    'confluent_kafka_bindings.h': header,
+    'native/callback_queue.c': lastDrain(''),
+    'native/producer.c': wrapped('    FFI_DISCARD(kafka_x_K_destroy_err(k, &ffi_err));\n    cbq_last_drain(q);\n').replace(
+      'void js_pump(CallbackQueue* q) {\n    cbq_drain(q);\n}',
+      'void js_pump(CallbackQueue* q) {\n    cbq_drain(q);\n    cbq_last_drain(q);\n}',
+    ),
+  });
+  assert.deepEqual(findings(r), [
+    "native/producer.c:40: js_pump calls cbq_last_drain without a client's destroy after it: only the function destroying a closed client runs its last drain",
+    "native/producer.c:51: producer_destroy calls cbq_last_drain without a client's destroy after it: only the function destroying a closed client runs its last drain",
+  ]);
+  // A destroy inside the last drain.
+  r = runN(RULE, {
+    'confluent_kafka_bindings.h': header,
+    'native/callback_queue.c': lastDrain('    FFI_DISCARD(kafka_x_Thing_destroy_err(q->client, &ffi_err));\n'),
+    'native/producer.c': wrapped(drainThenDestroy),
+  });
+  assert.deepEqual(findings(r), ['native/callback_queue.c:43: cbq_last_drain calls kafka_x_Thing_destroy_err: destroy after the last drain']);
+  // Any other function calling the queue's execute is still a finding.
+  r = runN(RULE, {
+    'native/callback_queue.c': `${QUEUE_C}\nint cbq_other(CallbackQueue* q) {\n    kafka_common_Error_t* ffi_err = NULL;\n    return q->execute(q->client, &ffi_err);\n}\n`,
+  });
+  assert.deepEqual(findings(r), ["native/callback_queue.c:38: cbq_other calls a queue's execute outside cbq_drain and cbq_last_drain"]);
+});
+
 test('an allowlist entry that matches nothing is a finding', () => {
   const lists = { ...LISTS[RULE], DRAIN_CALLERS: [...LISTS[RULE].DRAIN_CALLERS, { key: 'js_gone', reason: 'the test' }] };
   const r = runN(RULE, {}, lists);
