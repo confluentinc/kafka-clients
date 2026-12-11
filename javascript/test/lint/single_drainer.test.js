@@ -205,7 +205,9 @@ test("the last drain runs only before a client's destroy, and calls none", () =>
     'native/callback_queue.c': lastDrain('    FFI_DISCARD(kafka_x_Thing_destroy_err(q->client, &ffi_err));\n'),
     'native/producer.c': wrapped(drainThenDestroy),
   });
-  assert.deepEqual(findings(r), ['native/callback_queue.c:43: cbq_last_drain calls kafka_x_Thing_destroy_err: destroy after the last drain']);
+  assert.deepEqual(findings(r), [
+    'native/callback_queue.c:43: cbq_last_drain calls kafka_x_Thing_destroy_err: destroy after the last drain',
+  ]);
   // Any other function calling the queue's execute is still a finding.
   r = runN(RULE, {
     'native/callback_queue.c': `${QUEUE_C}\nint cbq_other(CallbackQueue* q) {\n    kafka_common_Error_t* ffi_err = NULL;\n    return q->execute(q->client, &ffi_err);\n}\n`,

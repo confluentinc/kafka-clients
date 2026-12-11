@@ -643,7 +643,8 @@ test('an open admin client keeps the process running until close() closes it, an
   r = runNode(
     `
     const { Admin } = require('@confluentinc/kafka-javascript/admin');
-    Admin.create({ 'bootstrap.servers': '${UNREACHABLE}' });
+    // Held: an open client nothing holds is destroyed once collected, and the process then ends.
+    globalThis.admin = Admin.create({ 'bootstrap.servers': '${UNREACHABLE}' });
     console.log('created');
   `,
     3000,

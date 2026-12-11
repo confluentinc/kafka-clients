@@ -1891,13 +1891,15 @@ test('an open producer keeps the process running until close() closes it', () =>
   assert.ok(r.ms >= 900, `exited after ${r.ms} ms`);
 });
 
-test('a producer never closed keeps the process running', () => {
+test('a producer never closed keeps the process running while the script holds it', () => {
   // As KafkaJS and 1.x from connect() to disconnect(): a script that forgets
-  // close() never exits on its own (javascript/CLAUDE.md, "Threads and liveness").
+  // close() on a producer it still holds never exits on its own. One nothing
+  // holds is destroyed once collected, and the process then ends
+  // (test/memory/native_counts.test.js).
   const r = runNode(
     `
     const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
-    new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1' } });
+    globalThis.producer = new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1' } });
     console.log('created');
   `,
     3000,
