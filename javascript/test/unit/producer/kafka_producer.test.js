@@ -57,6 +57,7 @@ const UNREACHABLE = {
 /** @param {string} topic */
 const TIMEOUT_MESSAGE = (topic) => `Topic ${topic} not present in metadata after ${MAX_BLOCK_MS} ms.`;
 const CLOSED_MESSAGE = 'Cannot perform operation after producer has been closed';
+const CLOSING_MESSAGE = 'Producer closed while send in progress';
 const BOOTSTRAP_MESSAGE =
   'Failed to resolve bootstrap servers after 1000ms. Please check your bootstrap.servers configuration and DNS settings.';
 /**
@@ -644,12 +645,16 @@ test("close() and close({ timeout }) after the callback's first await resolve at
       [['Warning', CLOSE_OVERRIDE(shown)]],
       label,
     );
-    // The producer closes a moment later, on the core's task.
+    // The producer closes a moment later, on the core's task. A send that
+    // close catches waiting for its metadata fails as Java's doSend does
+    // there; the sends after it find the producer closed.
     await within(
       (async () => {
         for (;;) {
           const r = await outcome(producer.send(new ProducerRecord({ topic: 't', value: Buffer.from('v') })), 'send()');
-          if (r !== 'resolved') return assert.equal(r, `IllegalStateError: ${CLOSED_MESSAGE}`, label);
+          if (r !== 'resolved' && r !== `KafkaError: ${CLOSING_MESSAGE}`) {
+            return assert.equal(r, `IllegalStateError: ${CLOSED_MESSAGE}`, label);
+          }
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
       })(),
