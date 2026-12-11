@@ -50,8 +50,8 @@ Examples (paths shown relative to the repo root):
   # WARMUP_MESSAGES, INTERVAL_SECONDS, GROUP_ID (optional) in the .env;
   # COMPRESSION_TYPE (optional: none/gzip/snappy/lz4/zstd) compresses the
   # generated load, for python-consumer too; DO_VERIFY (default True; any
-  # other value turns it off) makes rust-consumer and librdkafka-consumer read
-  # every polled key and value and check its partition;
+  # other value turns it off) makes rust-consumer, librdkafka-consumer and
+  # java-consumer read every polled key and value and check its partition;
   # EXTRA_CONSUMER_ARGS passes harness-specific flags through verbatim:
   python3 tools/deploy_and_run_perf/deploy_and_run_perf.py admin@host \\
       --test rust-consumer --env-file ../consumer.env --results-dir ./perf-results

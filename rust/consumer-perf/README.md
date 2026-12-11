@@ -33,8 +33,8 @@ process's **CPU and RSS** at a regular interval.
    inside the timed loop: it counts the bits set in every byte of the key and
    value (a missing key or value counts as no bytes) and checks the partition
    is not negative, for every polled record, warmup included — the same work
-   the .NET harness's `PolledRecordVerifier` and
-   `compare/librdkafka_e2e.c` do. The summary then prints
+   the .NET harness's `PolledRecordVerifier`, `compare/librdkafka_e2e.c` and
+   `compare/JavaE2E.java` do. The summary then prints
    `Verified records:  <n> polled  (bits set: <ones>, failed: <failed>)`, the
    `--results-file` JSON gains a `verify` object (`records`, `ones`,
    `failed`), and a negative partition prints a `FAIL:` line and exits
@@ -136,7 +136,7 @@ Environment:
 
 | variable | default | meaning |
 |---|---|---|
-| `DO_VERIFY` | `True` | read every polled key and value (bits set) and check its partition; on only for exactly `True` (also read by `compare/librdkafka_e2e.c`) |
+| `DO_VERIFY` | `True` | read every polled key and value (bits set) and check its partition; on only for exactly `True` (also read by `compare/librdkafka_e2e.c` and `compare/JavaE2E.java`) |
 
 `--selftest-cpu` runs a standalone CPU/RSS sampler check (burns CPU, prints
 readings) and exits — useful to confirm the `sysinfo` sampler works on your
@@ -240,6 +240,9 @@ Key targets for the slow/stuck-join investigation:
   librdkafka C consumer) and `compare/JavaE2E.java` (the Java kafka-clients
   consumer) use the same methodology, print a summary line in the same shape
   (`client` `librdkafka-c` / `java`) and, with `--results-file`, write the
-  same `results.json`. `deploy_and_run_perf.py` (`--test librdkafka-consumer` /
+  same `results.json`. Both read `DO_VERIFY` as this harness does and verify
+  every polled record the same way; the Java arm takes each key and value as a
+  `ByteBuffer` over the fetch buffer (`ByteBufferDeserializer`), never a copy.
+  `deploy_and_run_perf.py` (`--test librdkafka-consumer` /
   `java-consumer`) and `cargo xtask perf-cloud` build and run them next to this
   harness.
