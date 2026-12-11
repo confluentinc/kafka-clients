@@ -75,6 +75,7 @@ gradle run
 | `ENABLE_IDEMPOTENCE` | `false` | |
 | `ACKS` | `all` | `all` / `-1` / `1` / `0`. Matches the C/Rust/Python tests. |
 | `MAX_IN_FLIGHT` | unset | maps to `max.in.flight.requests.per.connection` |
+| `SOCKET_BUFFER_BYTES` | unset | `send.buffer.bytes` and `receive.buffer.bytes`; `-1` = OS default. Matches the C/Rust tests. |
 | `USE_DEFAULTS` | `False` | `True`: set only the bootstrap servers, serializers and security settings, leaving every tuning knob above at the client default. |
 | `WARMUP_SECONDS` | `120` | Matches the C/Rust tests. |
 | `TEST_DURATION_SECONDS` | `600` | |

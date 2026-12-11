@@ -146,7 +146,7 @@ public sealed class CommittedNullEntryTests
     {
         using NativeCallArguments arguments = new NativeCallArguments();
         IntPtr outErr = IntPtr.Zero;
-        IntPtr map = NativeMethods.ConsumerCommitted(mock.Handle, arguments.TopicPartitionList(s_requested), ref outErr);
+        IntPtr map = NativeMethods.ConsumerCommitted(mock.Handle, arguments.TopicPartitionList(s_requested), IntPtr.Zero, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
         return map;
     }

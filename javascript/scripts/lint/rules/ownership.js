@@ -25,8 +25,9 @@
 //     `<Type>_destroy` / `_destroy_err`, called, or named as a value, taken by
 //     address into a descriptor table the code calls it through: the admin
 //     client's results and options), or handed to a header function whose
-//     documentation says it consumes that parameter ("(consumed)"). A
-//     set-level check;
+//     documentation says it consumes that parameter ("(consumed)"), or the
+//     handle of each constructor native/ gets the type from, where the
+//     constructors differ ("<constructor> is consumed"). A set-level check;
 //   - a delivery completion (an interface method native/ implements, an
 //     `_fn_t`) never passes a `const` (borrowed) parameter to a destroy: a
 //     header `_destroy`, or a native/ function that destroys its parameter,
@@ -58,6 +59,7 @@ module.exports = {
     let checked = 0;
     const owned = new Map(); // type -> where first received
     const firstAt = new Map(); // type -> the call that first received it
+    const constructors = new Map(); // type -> the header functions native/ gets it from, as a return value
     const receive = (type, where, c) => {
       if (!owned.has(type)) {
         owned.set(type, where);
@@ -68,7 +70,11 @@ module.exports = {
       const proto = header.get(c.name);
       if (!proto) continue;
       const ret = HANDLE.exec(proto.returnType);
-      if (ret && !ret[1] && !c.name.includes('__as_')) receive(ret[2], `from ${c.name}, ${c.file}:${c.line}`, c);
+      if (ret && !ret[1] && !c.name.includes('__as_')) {
+        receive(ret[2], `from ${c.name}, ${c.file}:${c.line}`, c);
+        if (!constructors.has(ret[2])) constructors.set(ret[2], new Set());
+        constructors.get(ret[2]).add(c.name);
+      }
       const last = proto.params[proto.params.length - 1];
       if (last && last.name === 'out_err') receive('kafka_common_Error_t', `through the out_err of ${c.name}, ${c.file}:${c.line}`, c);
       // A completion of a _cb twin: its non-const handle parameters are owned.
@@ -103,7 +109,10 @@ module.exports = {
             (p) =>
               HANDLE.test(p.type.replace(/\s*\*$/, ' *')) &&
               HANDLE.exec(p.type.replace(/\s*\*$/, ' *'))[2] === type &&
-              new RegExp(`\`${p.name}\`[^.;]*\\(consumed\\)|\`${p.name}\` is consumed`).test(proto.doc),
+              (new RegExp(`\`${p.name}\`[^.;]*\\(consumed\\)|\`${p.name}\` is consumed`).test(proto.doc) ||
+                // A doc that tells the constructors apart: the handle of each one native/ calls is consumed.
+                ((constructors.get(type) || new Set()).size > 0 &&
+                  [...constructors.get(type)].every((from) => new RegExp(`\\b${from}\\b\`?\\s+is consumed`).test(proto.doc)))),
           )
         );
       });
@@ -142,7 +151,7 @@ module.exports = {
     const methods = new Map();
     for (const c of calls) {
       const proto = header.get(c.name);
-      if (!proto || !/_new(_err)?$/.test(c.name)) continue;
+      if (!proto || !/_new(_async)?(_err)?$/.test(c.name)) continue;
       proto.params.forEach((p, i) => {
         const fn = /_fn_t$/.test(p.type) ? resolve(c.args[i], c.file) : undefined;
         if (fn) methods.set(bodyKey(fn), fn);

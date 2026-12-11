@@ -92,6 +92,10 @@ pub(crate) unsafe fn user_scram_credential_deletion_ref<'a>(
 /// - `user` - the mandatory user
 /// - `mechanism` - the mandatory mechanism
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `user` must be a valid NUL-terminated string and `mechanism` a
@@ -111,9 +115,11 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialDeletion_new(
     }))
 }
 
+/// Returns the user.
+///
 /// # Returns
 ///
-/// the always non-`NULL` user
+/// The user, never `NULL`.
 ///
 /// # Safety
 ///
@@ -130,9 +136,11 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialDeletion_user(
     unsafe { inner_ref(self_, "self_") }.user_c.as_ptr()
 }
 
+/// Returns the mechanism.
+///
 /// # Returns
 ///
-/// the always non-`NULL` mechanism
+/// The mechanism, never `NULL`.
 ///
 /// # Safety
 ///

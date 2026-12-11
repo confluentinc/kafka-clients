@@ -260,8 +260,9 @@ pub(crate) enum ApplicationEvent {
     /// with `deadlineMs = Long.MAX_VALUE`.
     ApplyAssignment {
         handle: CompletableEventHandle<()>,
-        /// Full assignment to apply in the subscription state.
-        assigned_partitions: HashSet<TopicPartition>,
+        /// Full assignment to apply in the subscription state, in the
+        /// order of Java's `SortedSet` (`TOPIC_PARTITION_COMPARATOR`).
+        assigned_partitions: Vec<TopicPartition>,
         /// Newly added partitions — marked as awaiting callback so no
         /// fetching / position init happens for them while the callback runs.
         added_partitions: Vec<TopicPartition>,
@@ -451,12 +452,230 @@ impl std::fmt::Debug for ApplicationEvent {
 }
 
 impl std::fmt::Display for ApplicationEvent {
+    /// Java's `ApplicationEvent#toString` of an event not enqueued yet, whose
+    /// `enqueuedMs` is still `0` (see [`ApplicationEvent::fmt_java`]).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Java prints `ClassName{type=X, enqueuedMs=Y}` — the class name
-        // and the `Type` enum are conceptually distinct. In Rust the
-        // variant name plays both roles, so we drop the redundant
-        // `type=` field. The envelope's `Display` adds `enqueued_ms`.
-        write!(f, "{}{{}}", self.type_name())
+        self.fmt_java(f, 0)
+    }
+}
+
+/// Writes `items` as Java's `AbstractCollection#toString` does: `[a, b]`.
+fn fmt_collection<T: std::fmt::Display>(
+    f: &mut std::fmt::Formatter<'_>,
+    items: impl IntoIterator<Item = T>,
+) -> std::fmt::Result {
+    f.write_str("[")?;
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{item}")?;
+    }
+    f.write_str("]")
+}
+
+/// Writes `map` as Java's `AbstractMap#toString` does: `{k=v, k2=v2}`.
+fn fmt_map<K: std::fmt::Display, V: std::fmt::Display>(
+    f: &mut std::fmt::Formatter<'_>,
+    map: &HashMap<K, V>,
+) -> std::fmt::Result {
+    f.write_str("{")?;
+    for (i, (key, value)) in map.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{key}={value}")?;
+    }
+    f.write_str("}")
+}
+
+/// Writes `SubscriptionChangeEvent`'s `, listener=Optional[..]`. Java prints
+/// the listener's own `toString`, by default its class name and identity hash,
+/// which Rust has no equivalent of: the trait's name stands for it.
+fn fmt_listener(
+    f: &mut std::fmt::Formatter<'_>,
+    listener: &Option<Arc<dyn ConsumerRebalanceListener>>,
+) -> std::fmt::Result {
+    match listener {
+        Some(_) => f.write_str(", listener=Optional[ConsumerRebalanceListener]"),
+        None => f.write_str(", listener=Optional.empty"),
+    }
+}
+
+impl ApplicationEvent {
+    /// Java's class name and `Type` constant of the event: `getClass().getSimpleName()`
+    /// and `type()`.
+    fn java_class_and_type(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::AssignmentChange { .. } => ("AssignmentChangeEvent", "ASSIGNMENT_CHANGE"),
+            Self::CommitOnClose => ("CommitOnCloseEvent", "COMMIT_ON_CLOSE"),
+            Self::LeaveGroupOnClose { .. } => ("LeaveGroupOnCloseEvent", "LEAVE_GROUP_ON_CLOSE"),
+            Self::StopFindCoordinatorOnClose => ("StopFindCoordinatorOnCloseEvent", "STOP_FIND_COORDINATOR_ON_CLOSE"),
+            Self::NewTopicsMetadataUpdate => ("NewTopicsMetadataUpdateRequestEvent", "NEW_TOPICS_METADATA_UPDATE"),
+            Self::ConsumerRebalanceListenerCallbackCompleted { .. } => (
+                "ConsumerRebalanceListenerCallbackCompletedEvent",
+                "CONSUMER_REBALANCE_LISTENER_CALLBACK_COMPLETED",
+            ),
+            Self::UpdatePatternSubscription { .. } => {
+                ("UpdatePatternSubscriptionEvent", "UPDATE_SUBSCRIPTION_METADATA")
+            },
+            Self::CommitAsync { .. } => ("AsyncCommitEvent", "COMMIT_ASYNC"),
+            Self::CommitSync { .. } => ("SyncCommitEvent", "COMMIT_SYNC"),
+            Self::AsyncPoll { .. } => ("AsyncPollEvent", "ASYNC_POLL"),
+            Self::FetchCommittedOffsets { .. } => ("FetchCommittedOffsetsEvent", "FETCH_COMMITTED_OFFSETS"),
+            Self::ListOffsets { .. } => ("ListOffsetsEvent", "LIST_OFFSETS"),
+            Self::CheckAndUpdatePositions { .. } => ("CheckAndUpdatePositionsEvent", "CHECK_AND_UPDATE_POSITIONS"),
+            Self::ResetOffset { .. } => ("ResetOffsetEvent", "RESET_OFFSET"),
+            Self::TopicMetadata { .. } => ("TopicMetadataEvent", "TOPIC_METADATA"),
+            Self::AllTopicsMetadata { .. } => ("AllTopicsMetadataEvent", "ALL_TOPICS_METADATA"),
+            Self::TopicSubscriptionChange { .. } => ("TopicSubscriptionChangeEvent", "TOPIC_SUBSCRIPTION_CHANGE"),
+            Self::TopicPatternSubscriptionChange { .. } => {
+                ("TopicPatternSubscriptionChangeEvent", "TOPIC_PATTERN_SUBSCRIPTION_CHANGE")
+            },
+            Self::TopicRe2JPatternSubscriptionChange { .. } => (
+                "TopicRe2JPatternSubscriptionChangeEvent",
+                "TOPIC_RE2J_PATTERN_SUBSCRIPTION_CHANGE",
+            ),
+            Self::Unsubscribe { .. } => ("UnsubscribeEvent", "UNSUBSCRIBE"),
+            Self::CreateFetchRequests { .. } => ("CreateFetchRequestsEvent", "CREATE_FETCH_REQUESTS"),
+            Self::PausePartitions { .. } => ("PausePartitionsEvent", "PAUSE_PARTITIONS"),
+            Self::ResumePartitions { .. } => ("ResumePartitionsEvent", "RESUME_PARTITIONS"),
+            Self::CurrentLag { .. } => ("CurrentLagEvent", "CURRENT_LAG"),
+            Self::SeekUnvalidated { .. } => ("SeekUnvalidatedEvent", "SEEK_UNVALIDATED"),
+            Self::ApplyAssignment { .. } => ("ApplyAssignmentEvent", "APPLY_ASSIGNMENT"),
+        }
+    }
+
+    /// The `deadlineMs` of a completable event (`CompletableApplicationEvent`).
+    fn deadline_ms(&self) -> Option<i64> {
+        self.erased_handle().map(|handle| handle.deadline_ms())
+    }
+
+    /// Writes Java's `ApplicationEvent#toString` of the event enqueued at
+    /// `enqueued_ms`: `<Class>{type=<TYPE>, enqueuedMs=<ms>` then the fields
+    /// each subclass's `toStringBase` appends, in Java's order and spelling.
+    ///
+    /// `CompletableApplicationEvent#toStringBase` prints `future=` before
+    /// `deadlineMs`, the `CompletableFuture`'s identity `toString`
+    /// (`java.util.concurrent.CompletableFuture@<hash>[Incomplete]`), and
+    /// `ConsumerRebalanceListenerCallbackCompletedEvent` prints its own
+    /// `future=` the same way; Rust has no identity hash to print, so both are
+    /// left out.
+    pub(crate) fn fmt_java(&self, f: &mut std::fmt::Formatter<'_>, enqueued_ms: i64) -> std::fmt::Result {
+        let (class, type_) = self.java_class_and_type();
+        write!(f, "{class}{{type={type_}, enqueuedMs={enqueued_ms}")?;
+        if let Some(deadline_ms) = self.deadline_ms() {
+            write!(f, ", deadlineMs={deadline_ms}")?;
+        }
+        match self {
+            Self::CommitOnClose
+            | Self::StopFindCoordinatorOnClose
+            | Self::NewTopicsMetadataUpdate
+            | Self::LeaveGroupOnClose { .. }
+            | Self::UpdatePatternSubscription { .. }
+            | Self::CheckAndUpdatePositions { .. }
+            | Self::AllTopicsMetadata { .. }
+            | Self::Unsubscribe { .. }
+            | Self::CreateFetchRequests { .. } => {},
+            Self::ConsumerRebalanceListenerCallbackCompleted { method_name, error, .. } => {
+                // Java's enum `toString` is the constant's name.
+                let method_name = match method_name {
+                    ConsumerRebalanceListenerMethodName::OnPartitionsRevoked => "ON_PARTITIONS_REVOKED",
+                    ConsumerRebalanceListenerMethodName::OnPartitionsAssigned => "ON_PARTITIONS_ASSIGNED",
+                    ConsumerRebalanceListenerMethodName::OnPartitionsLost => "ON_PARTITIONS_LOST",
+                };
+                write!(f, ", methodName={method_name}")?;
+                match error {
+                    Some(error) => write!(f, ", error=Optional[{error}]")?,
+                    None => f.write_str(", error=Optional.empty")?,
+                }
+            },
+            Self::AsyncPoll { deadline_ms, poll_time_ms, state } => {
+                write!(f, ", deadlineMs={deadline_ms}, pollTimeMs={poll_time_ms}")?;
+                match state.error() {
+                    Some(error) => write!(f, ", error={error}")?,
+                    None => f.write_str(", error=null")?,
+                }
+                write!(
+                    f,
+                    ", isComplete={}, isValidatePositionsComplete={}, isReconciliationCheckComplete={}",
+                    state.is_complete(),
+                    state.is_validate_positions_complete(),
+                    state.is_reconciliation_check_complete()
+                )?;
+            },
+            Self::AssignmentChange { current_time_ms, partitions, .. } => {
+                write!(f, ", currentTimeMs={current_time_ms}, partitions=")?;
+                fmt_collection(f, partitions)?;
+            },
+            Self::CommitAsync { offsets, .. } | Self::CommitSync { offsets, .. } => match offsets {
+                Some(offsets) => {
+                    f.write_str(", offsets=Optional[")?;
+                    fmt_map(f, offsets)?;
+                    f.write_str("]")?;
+                },
+                None => f.write_str(", offsets=Optional.empty")?,
+            },
+            Self::FetchCommittedOffsets { partitions, .. }
+            | Self::PausePartitions { partitions, .. }
+            | Self::ResumePartitions { partitions, .. } => {
+                f.write_str(", partitions=")?;
+                fmt_collection(f, partitions)?;
+            },
+            Self::ListOffsets { timestamps_to_search, require_timestamps, .. } => {
+                f.write_str(", timestampsToSearch=")?;
+                fmt_map(f, timestamps_to_search)?;
+                write!(f, ", requireTimestamps={require_timestamps}")?;
+            },
+            Self::ResetOffset { partitions, offset_reset_strategy, .. } => {
+                f.write_str(", topicPartitions=")?;
+                fmt_collection(f, partitions)?;
+                write!(f, ", offsetStrategy={offset_reset_strategy}")?;
+            },
+            Self::TopicMetadata { topic, .. } => write!(f, ", topic={topic}")?,
+            Self::TopicSubscriptionChange { topics, listener, .. } => {
+                fmt_listener(f, listener)?;
+                f.write_str(", topics=")?;
+                fmt_collection(f, topics)?;
+            },
+            Self::TopicPatternSubscriptionChange { pattern, listener, .. } => {
+                fmt_listener(f, listener)?;
+                write!(f, ", pattern={}", pattern.as_str())?;
+            },
+            Self::TopicRe2JPatternSubscriptionChange { pattern, listener, .. } => {
+                fmt_listener(f, listener)?;
+                write!(f, ", subscriptionPattern={pattern}")?;
+            },
+            Self::CurrentLag { partition, isolation_level, .. } => {
+                write!(f, ", partition={partition}, isolationLevel={isolation_level}")?;
+            },
+            Self::SeekUnvalidated { partition, offset, offset_epoch, .. } => {
+                write!(f, ", partition={partition}, offset={offset}")?;
+                if let Some(epoch) = offset_epoch {
+                    write!(f, ", offsetEpoch={epoch}")?;
+                }
+            },
+            Self::ApplyAssignment { assigned_partitions, added_partitions, .. } => {
+                f.write_str(", assignedPartitions=")?;
+                fmt_collection(f, assigned_partitions)?;
+                f.write_str(", addedPartitions=")?;
+                fmt_collection(f, added_partitions)?;
+            },
+        }
+        f.write_str("}")
+    }
+
+    /// Java's `toString()` of the event enqueued at `enqueued_ms`, as
+    /// `ApplicationEventHandler#addAndGet` prints it once `add` set the
+    /// event's `enqueuedMs` (see [`Self::fmt_java`]).
+    pub(crate) fn to_java_string(&self, enqueued_ms: i64) -> String {
+        struct Java<'a>(&'a ApplicationEvent, i64);
+        impl std::fmt::Display for Java<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt_java(f, self.1)
+            }
+        }
+        Java(self, enqueued_ms).to_string()
     }
 }
 
@@ -626,11 +845,10 @@ impl std::fmt::Debug for ApplicationEventEnvelope {
 }
 
 impl std::fmt::Display for ApplicationEventEnvelope {
+    /// Java's `ApplicationEvent#toString` of the enqueued event (see
+    /// [`ApplicationEvent::fmt_java`]).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Java: `ClassName{type=X, enqueuedMs=Y}` — see
-        // `ApplicationEvent.toString()`. We emit `<variant>{enqueued_ms=Y}`
-        // (no redundant `type=` since the variant name plays both roles).
-        write!(f, "{}{{enqueued_ms={}}}", self.event.type_name(), self.enqueued_ms)
+        self.event.fmt_java(f, self.enqueued_ms)
     }
 }
 
@@ -663,15 +881,149 @@ mod tests {
     }
 
     #[test]
-    fn display_emits_variant_name() {
+    fn display_is_java_to_string_before_the_event_is_enqueued() {
         let ev = ApplicationEvent::CommitOnClose;
-        assert_eq!(format!("{}", ev), "CommitOnClose{}");
+        assert_eq!(format!("{}", ev), "CommitOnCloseEvent{type=COMMIT_ON_CLOSE, enqueuedMs=0}");
+    }
+
+    /// Java's `toString` of each event `ApplicationEventHandler#addAndGet`
+    /// prints in its interrupt message, measured with the Kafka 4.4.0 client,
+    /// `future=` left out (see [`ApplicationEvent::fmt_java`]).
+    #[test]
+    fn to_java_string_matches_java_for_every_add_and_get_event() {
+        fn h<T: Send + 'static>(deadline_ms: i64) -> CompletableEventHandle<T> {
+            CompletableEvent::make_completable_event::<T>(deadline_ms).0
+        }
+        let tp = || TopicPartition::new("t".to_string(), 0);
+        let listener: Arc<dyn ConsumerRebalanceListener> = Arc::new(NoopListener);
+        let cases: Vec<(ApplicationEvent, &str)> = vec![
+            (
+                ApplicationEvent::TopicSubscriptionChange {
+                    handle: h(9),
+                    topics: HashSet::from(["t".to_string()]),
+                    listener: Some(Arc::clone(&listener)),
+                },
+                "TopicSubscriptionChangeEvent{type=TOPIC_SUBSCRIPTION_CHANGE, enqueuedMs=5, deadlineMs=9, \
+                 listener=Optional[ConsumerRebalanceListener], topics=[t]}",
+            ),
+            (
+                ApplicationEvent::TopicRe2JPatternSubscriptionChange {
+                    handle: h(9),
+                    pattern: SubscriptionPattern::new("t.*"),
+                    listener: None,
+                },
+                "TopicRe2JPatternSubscriptionChangeEvent{type=TOPIC_RE2J_PATTERN_SUBSCRIPTION_CHANGE, enqueuedMs=5, \
+                 deadlineMs=9, listener=Optional.empty, subscriptionPattern=t.*}",
+            ),
+            (
+                ApplicationEvent::AssignmentChange {
+                    handle: h(9),
+                    current_time_ms: 4,
+                    partitions: HashSet::from([tp()]),
+                },
+                "AssignmentChangeEvent{type=ASSIGNMENT_CHANGE, enqueuedMs=5, deadlineMs=9, currentTimeMs=4, \
+                 partitions=[t-0]}",
+            ),
+            (
+                ApplicationEvent::SeekUnvalidated { handle: h(9), partition: tp(), offset: 0, offset_epoch: None },
+                "SeekUnvalidatedEvent{type=SEEK_UNVALIDATED, enqueuedMs=5, deadlineMs=9, partition=t-0, offset=0}",
+            ),
+            (
+                ApplicationEvent::SeekUnvalidated { handle: h(9), partition: tp(), offset: 0, offset_epoch: Some(3) },
+                "SeekUnvalidatedEvent{type=SEEK_UNVALIDATED, enqueuedMs=5, deadlineMs=9, partition=t-0, offset=0, \
+                 offsetEpoch=3}",
+            ),
+            (
+                ApplicationEvent::ResetOffset {
+                    handle: h(9),
+                    partitions: HashSet::from([tp()]),
+                    offset_reset_strategy: AutoOffsetResetStrategy::EARLIEST,
+                },
+                "ResetOffsetEvent{type=RESET_OFFSET, enqueuedMs=5, deadlineMs=9, topicPartitions=[t-0], \
+                 offsetStrategy=AutoOffsetResetStrategy{type=earliest}}",
+            ),
+            (
+                ApplicationEvent::CheckAndUpdatePositions { handle: h(9) },
+                "CheckAndUpdatePositionsEvent{type=CHECK_AND_UPDATE_POSITIONS, enqueuedMs=5, deadlineMs=9}",
+            ),
+            (
+                ApplicationEvent::FetchCommittedOffsets { handle: h(9), partitions: HashSet::from([tp()]) },
+                "FetchCommittedOffsetsEvent{type=FETCH_COMMITTED_OFFSETS, enqueuedMs=5, deadlineMs=9, \
+                 partitions=[t-0]}",
+            ),
+            (
+                ApplicationEvent::CurrentLag {
+                    handle: h(9),
+                    partition: tp(),
+                    isolation_level: IsolationLevel::ReadUncommitted,
+                },
+                "CurrentLagEvent{type=CURRENT_LAG, enqueuedMs=5, deadlineMs=9, partition=t-0, \
+                 isolationLevel=read_uncommitted}",
+            ),
+            (
+                ApplicationEvent::ListOffsets {
+                    handle: h(9),
+                    timestamps_to_search: HashMap::from([(tp(), 0)]),
+                    require_timestamps: true,
+                },
+                "ListOffsetsEvent{type=LIST_OFFSETS, enqueuedMs=5, deadlineMs=9, timestampsToSearch={t-0=0}, \
+                 requireTimestamps=true}",
+            ),
+            (
+                ApplicationEvent::TopicMetadata { handle: h(9), topic: "t".to_string() },
+                "TopicMetadataEvent{type=TOPIC_METADATA, enqueuedMs=5, deadlineMs=9, topic=t}",
+            ),
+            (
+                ApplicationEvent::AllTopicsMetadata { handle: h(9) },
+                "AllTopicsMetadataEvent{type=ALL_TOPICS_METADATA, enqueuedMs=5, deadlineMs=9}",
+            ),
+            (
+                ApplicationEvent::PausePartitions { handle: h(9), partitions: HashSet::from([tp()]) },
+                "PausePartitionsEvent{type=PAUSE_PARTITIONS, enqueuedMs=5, deadlineMs=9, partitions=[t-0]}",
+            ),
+            (
+                ApplicationEvent::ResumePartitions { handle: h(9), partitions: HashSet::from([tp()]) },
+                "ResumePartitionsEvent{type=RESUME_PARTITIONS, enqueuedMs=5, deadlineMs=9, partitions=[t-0]}",
+            ),
+            (
+                ApplicationEvent::LeaveGroupOnClose {
+                    handle: h(9),
+                    membership_operation: GroupMembershipOperation::LeaveGroup,
+                },
+                "LeaveGroupOnCloseEvent{type=LEAVE_GROUP_ON_CLOSE, enqueuedMs=5, deadlineMs=9}",
+            ),
+            (
+                ApplicationEvent::ApplyAssignment {
+                    handle: h(i64::MAX),
+                    assigned_partitions: vec![tp()],
+                    added_partitions: vec![tp()],
+                },
+                "ApplyAssignmentEvent{type=APPLY_ASSIGNMENT, enqueuedMs=5, deadlineMs=9223372036854775807, \
+                 assignedPartitions=[t-0], addedPartitions=[t-0]}",
+            ),
+        ];
+        for (event, java) in cases {
+            assert_eq!(event.to_java_string(5), java);
+        }
+    }
+
+    struct NoopListener;
+
+    #[async_trait::async_trait]
+    impl ConsumerRebalanceListener for NoopListener {
+        async fn on_partitions_revoked(&self, _partitions: &[TopicPartition]) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn on_partitions_assigned(&self, _partitions: &[TopicPartition]) -> Result<(), Error> {
+            Ok(())
+        }
     }
 
     #[test]
     fn envelope_display_includes_enqueued_ms() {
         let env = ApplicationEventEnvelope { event: ApplicationEvent::CommitOnClose, enqueued_ms: 7 };
-        assert_eq!(format!("{}", env), "CommitOnClose{enqueued_ms=7}");
+        assert_eq!(format!("{}", env), "CommitOnCloseEvent{type=COMMIT_ON_CLOSE, enqueuedMs=7}");
     }
 
     #[test]

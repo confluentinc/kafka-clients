@@ -38,10 +38,10 @@ pub struct kafka_common_security_auth_SecurityProtocol_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_security_auth_SecurityProtocol_e {
-    kafka_common_security_auth_SecurityProtocol_PLAINTEXT,
-    kafka_common_security_auth_SecurityProtocol_SSL,
-    kafka_common_security_auth_SecurityProtocol_SASL_PLAINTEXT,
-    kafka_common_security_auth_SecurityProtocol_SASL_SSL,
+    kafka_common_security_auth_SecurityProtocol_PLAINTEXT = 0,
+    kafka_common_security_auth_SecurityProtocol_SSL = 1,
+    kafka_common_security_auth_SecurityProtocol_SASL_PLAINTEXT = 2,
+    kafka_common_security_auth_SecurityProtocol_SASL_SSL = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_common_security_auth_SecurityProtocol_e`] returns beside the error it
@@ -157,6 +157,10 @@ pub extern "C" fn kafka_common_security_auth_SecurityProtocol_sasl_ssl()
 
 /// Returns the C enumerator of the value behind `self_`.
 ///
+/// # Returns
+///
+/// The C enumerator of the value behind `self_`.
+///
 /// # Safety
 ///
 /// `self_` must be one of the singletons.
@@ -253,6 +257,10 @@ pub unsafe extern "C" fn kafka_common_security_auth_SecurityProtocol_for_name(
 
 /// Returns the names of all security protocols, in id order.
 ///
+/// # Returns
+///
+/// The names of all security protocols, in id order.
+///
 /// # Safety
 ///
 /// The returned list is owned, freed with `kafka_List_destroy`, which also frees the strings.
@@ -263,6 +271,10 @@ pub extern "C" fn kafka_common_security_auth_SecurityProtocol_names() -> *mut ka
 }
 
 /// Returns the same text as `kafka_common_security_auth_SecurityProtocol_name`.
+///
+/// # Returns
+///
+/// The same text as `kafka_common_security_auth_SecurityProtocol_name`.
 ///
 /// # Safety
 ///

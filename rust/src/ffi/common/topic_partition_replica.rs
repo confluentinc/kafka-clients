@@ -74,6 +74,10 @@ pub(crate) unsafe fn topic_partition_replica_ref<'a>(
 /// - `partition` - the partition number
 /// - `broker_id` - the id of the broker holding the replica
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `topic` must be a valid NUL-terminated string. The returned handle is owned, freed with
@@ -96,6 +100,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartitionReplica_new(
 
 /// Returns the topic name.
 ///
+/// # Returns
+///
+/// The topic name.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-partition-replica handle. The string is borrowed from the
@@ -113,6 +121,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartitionReplica_topic(
 
 /// Returns the partition number.
 ///
+/// # Returns
+///
+/// The partition number.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-partition-replica handle.
@@ -128,6 +140,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartitionReplica_partition(
 
 /// Returns the id of the broker holding the replica.
 ///
+/// # Returns
+///
+/// The id of the broker holding the replica.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-partition-replica handle.
@@ -142,6 +158,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartitionReplica_broker_id(
 }
 
 /// Returns `topic-partition-brokerId`.
+///
+/// # Returns
+///
+/// `topic-partition-brokerId`.
 ///
 /// # Safety
 ///

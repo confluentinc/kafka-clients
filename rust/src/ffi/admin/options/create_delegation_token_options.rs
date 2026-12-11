@@ -131,6 +131,10 @@ unsafe fn destroy_kafka_principal_element(element: *mut c_void) {
 /// `new CreateDelegationTokenOptions()`: the server-default lifetime, no renewers, the request
 /// principal as owner, the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

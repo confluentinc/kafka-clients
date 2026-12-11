@@ -38,7 +38,7 @@
 //! Java's `build()` does, so one builder can build several mocks.
 
 use crate::ffi::precondition::{
-    require_element, require_element_ref, require_list, require_map, require_mut, require_ref, require_str,
+    self, require_element, require_element_ref, require_list, require_map, require_mut, require_ref, require_str,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_char;
@@ -123,6 +123,10 @@ pub extern "C" fn kafka_admin_MockAdminClient_create() -> *mut kafka_admin_MockA
 /// `new MockAdminClient()`: a mock with one broker, `Node.noNode()`, which is
 /// also the controller.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with [`kafka_admin_MockAdminClient_destroy`].
@@ -177,6 +181,10 @@ fn box_mock(mock: MockAdminClient) -> *mut kafka_admin_MockAdminClient_t {
 }
 
 /// Returns the `Admin` view of the mock.
+///
+/// # Returns
+///
+/// The `Admin` view of the mock.
 ///
 /// # Safety
 ///
@@ -466,29 +474,44 @@ pub unsafe extern "C" fn kafka_admin_MockAdminClient_set_fetches_remaining_until
 /// Frees the mock; `NULL` is a no-op. Views from
 /// [`kafka_admin_MockAdminClient__as_Admin`] become invalid.
 ///
-/// It waits for the tasks spawned by `_cb` calls, closes the client, runs the
-/// still-pending callbacks, each exactly once, drops the client and shuts its
-/// runtime down; the `kafka_common_KafkaFuture_get_cb` calls still waiting on
-/// its futures fire last, once each, failing with
-/// `kafka_common_Error_is_local_illegal_state_error` when the future never
-/// completed. Called inside a tokio runtime, where it cannot wait, it returns
-/// at once and does all of this on a new thread, the pending callbacks included.
+/// It never blocks and never runs a callback, as `kafka_admin_Admin_destroy`:
+/// what the client has not called yet never fires, and the client is then
+/// closed and dropped by itself.
+///
+/// # Panics
+///
+/// - `LocalIllegalStateError` if the calling thread is inside a call on the same client: a callback
+///   or another function of the caller that the client runs on that thread, or any other function
+///   called on its handle; or if one of the caller's functions runs on one of the client's threads
+///   (the header preamble lists them). `_destroy` does not wait, and the handle
+///   stays valid, to be destroyed once that call or function returned. Once `_destroy` returned,
+///   none of the caller's functions runs on a client thread and none starts.
 ///
 /// # Safety
 ///
-/// `self_` must be `NULL` or a handle not yet destroyed, that no other call
-/// uses at the same time, directly or through a view; neither it nor its
-/// views are used afterwards, by the callbacks this call runs included.
+/// `self_` must be `NULL` or a handle not yet destroyed, that no call on
+/// another thread uses at the same time, directly or through a view (one on the
+/// calling thread makes the destroy fail, see `# Panics`); neither it nor its
+/// views are used afterwards.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_admin_MockAdminClient_destroy(self_: *mut kafka_admin_MockAdminClient_t) {
     if !self_.is_null() {
         // SAFETY: Per this function's `# Safety`, `self_` (non-null, checked above) is a handle not
-        // yet destroyed, i.e. the `Box<AdminClassHandle>` `box_mock` delivered, that no other call uses at the same time, directly or through a view, so
-        // taking it back frees it exactly once, through `destroy`, which awaits the tasks still
-        // holding the client. Neither it nor its views are used afterwards, by the callbacks
-        // `destroy` runs included, as the doc requires.
-        unsafe { Box::from_raw(self_ as *mut AdminClassHandle) }.destroy();
+        // yet destroyed, i.e. the `Box<AdminClassHandle>` `box_mock` delivered, that no other call
+        // uses at the same time, directly or through a view, so taking it back frees it exactly
+        // once, through `destroy`. Neither it nor its views are used afterwards, as the doc
+        // requires.
+        let handle = unsafe { Box::from_raw(self_ as *mut AdminClassHandle) };
+        if let Err(error) = handle.release("kafka_admin_MockAdminClient_destroy") {
+            // The calling thread is inside a call, callback or C function of the
+            // client, or a C function of the caller's runs on one of the client's
+            // threads: a type precondition, reported without waiting; the handle
+            // stays valid.
+            let _ = Box::into_raw(handle);
+            precondition::fail(error);
+        }
+        handle.destroy();
     }
 }
 
@@ -554,6 +577,10 @@ unsafe fn try_update(
 
 /// `new MockAdminClient.Builder()`: a builder with one broker,
 /// `Node(0, "localhost", 1000)`, and [`MockAdminClient::DEFAULT_LOG_DIRS`].
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///

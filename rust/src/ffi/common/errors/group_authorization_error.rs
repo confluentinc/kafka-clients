@@ -52,6 +52,11 @@ impl PayloadClass for GroupAuthorizationError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `GroupAuthorizationException` error, or `NULL` when the error is
+/// another class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -84,6 +89,11 @@ pub unsafe extern "C" fn kafka_common_Error_group_authorization_error(
 ///
 /// - `group_id` - The group ID that failed authorization.
 ///
+/// # Returns
+///
+/// A `GroupAuthorizationException.forGroupId(String groupId)` error: Java's default
+/// message for the group.
+///
 /// # Safety
 ///
 /// `group_id` must be a valid NUL-terminated string. The returned handle is owned, freed with
@@ -104,6 +114,10 @@ pub unsafe extern "C" fn kafka_common_GroupAuthorizationError_for_group_id(
 /// # Parameters
 ///
 /// - `message` - The detail message.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -127,6 +141,10 @@ pub unsafe extern "C" fn kafka_common_GroupAuthorizationError_new(
 /// - `group_id` - The group ID that failed authorization.
 /// - `message` - The detail message.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `group_id` and `message` must be valid NUL-terminated strings. The returned handle is owned,
@@ -148,6 +166,10 @@ pub unsafe extern "C" fn kafka_common_GroupAuthorizationError_with_group_id(
 
 /// `new GroupAuthorizationException(String message)` with Java's default
 /// message and no group id.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -185,6 +207,10 @@ pub unsafe extern "C" fn kafka_common_GroupAuthorizationError_group_id(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid group-authorization handle.
@@ -203,6 +229,10 @@ pub unsafe extern "C" fn kafka_common_GroupAuthorizationError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

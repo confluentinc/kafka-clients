@@ -47,6 +47,7 @@
 //! | `BUFFER_MEMORY_ALLOCATION_STRATEGY` | `full` | `buffer.memory.allocation.strategy`: `full`/`incremental` |
 //! | `LINGER_MS`            | `5`                | `linger.ms`                                |
 //! | `MAX_IN_FLIGHT`        | (client default)   | `max.in.flight.requests.per.connection`    |
+//! | `SOCKET_BUFFER_BYTES`  | (client default)   | `send.buffer.bytes` and `receive.buffer.bytes` (-1 = OS default) |
 //! | `COMPRESSION_TYPE`     | `none`             | Compression: none/gzip/snappy/lz4/zstd     |
 //! | `ENABLE_IDEMPOTENCE`   | `false`            | `enable.idempotence`                       |
 //! | `ACKS`                 | (client default)   | `acks`: `all`/`-1`/`1`/`0` (default all)   |
@@ -148,6 +149,7 @@ struct PerfTestConfig {
     buffer_memory_allocation_strategy: Option<String>,
     linger_ms: Option<String>,
     max_in_flight: Option<String>,
+    socket_buffer_bytes: Option<i32>,
     compression_type: String,
     enable_idempotence: String,
     acks: Option<String>,
@@ -201,6 +203,7 @@ impl PerfTestConfig {
             buffer_memory_allocation_strategy: env_opt("BUFFER_MEMORY_ALLOCATION_STRATEGY"),
             linger_ms: Some(env_or("LINGER_MS", "5")),
             max_in_flight: env_opt("MAX_IN_FLIGHT"),
+            socket_buffer_bytes: env_parse_opt("SOCKET_BUFFER_BYTES"),
             compression_type: env_or("COMPRESSION_TYPE", "none"),
             enable_idempotence: env_or("ENABLE_IDEMPOTENCE", "false"),
             acks: env_opt("ACKS"),
@@ -265,6 +268,12 @@ impl PerfTestConfig {
             }
             if let Some(v) = &self.max_in_flight {
                 props.insert("max.in.flight.requests.per.connection".to_string(), v.clone());
+            }
+            // The C performance test's `SOCKET_BUFFER_BYTES`: both socket buffers, `-1` for the
+            // OS default.
+            if let Some(v) = self.socket_buffer_bytes {
+                props.insert("send.buffer.bytes".to_string(), v.to_string());
+                props.insert("receive.buffer.bytes".to_string(), v.to_string());
             }
         }
         // SASL: only when the security protocol is a SASL one and all
@@ -902,57 +911,22 @@ async fn producer_perf_test() {
     let rate = config.limit_rps as f64;
     let rate_checkpoint = ((rate / 10.0).floor() as u64).max(1);
 
-    // Single completion task consuming futures over a channel (avoids per-message
-    // tokio::spawn cost): resolves each future, verifies metadata, and tracks
-    // in-flight / completed counts. Latency is NOT measured here — it is stamped
-    // in the delivery callback at ack time (see the send loop below), mirroring
-    // the C harness's `test_v2_dr` delivery-report callback. Measuring latency
-    // here would fold this task's own drain backlog into the reported number.
-    use confluent_kafka::common::KafkaFuture;
-    use confluent_kafka::producer::RecordMetadata;
-    type FutureType = KafkaFuture<RecordMetadata>;
-    let (produce_calls_tx, mut produce_calls_rx) = tokio::sync::mpsc::unbounded_channel::<FutureType>();
-    let completed_messages_for_completion = Arc::clone(&completed_messages);
-    let in_flight_for_completion = Arc::clone(&in_flight);
-    let verified_for_completion = Arc::clone(&verified);
-    let topic_for_completion = topic.clone();
-    let do_verify = config.do_verify;
-    let meas_end_completion = Arc::clone(&meas_end);
-    let record_completed_calls_loop = tokio::spawn(async move {
-        let record_completed_calls = |result: Result<RecordMetadata, _>| {
-            match result {
-                Ok(md) => {
-                    // verify_record_metadata: !do_verify counts all; do_verify
-                    // counts only when metadata is valid. On error neither branch
-                    // increments `verified`, so `verified == completed` fails.
-                    if !do_verify || verify_record_metadata(&md, &topic_for_completion) {
-                        verified_for_completion.fetch_add(1, Ordering::Relaxed);
-                    }
-                },
-                Err(e) => {
-                    eprintln!("Produce call resulted in an error: {e:?}");
-                },
-            }
-            completed_messages_for_completion.fetch_add(1, Ordering::Relaxed);
-            in_flight_for_completion.fetch_sub(1, Ordering::Relaxed);
-        };
-
-        // Process completions in send order, one future at a time — mirrors the
-        // C performance test's single blocking-`get` consumer. Awaiting a single
-        // future keeps the in-flight backlog passive in the channel (cheap
-        // handles) rather than activating the whole set in a `FuturesUnordered`,
-        // whose per-poll cost grows with the set size and collapses throughput
-        // at max rate. This keeps pace with the producer, so the unbounded
-        // channel never deeply fills.
-        // No timeout of our own, as in warmup: the producer's
-        // delivery.timeout.ms bounds the wait.
-        while let Some(produce_call) = produce_calls_rx.recv().await {
-            let result = produce_call.get().await;
-            record_completed_calls(result);
-        }
-        // The channel is closed and drained: the response for the last message
-        // sent has just been received, so mark the end of the measured interval.
-        meas_end_completion.store(now_ms() as u64, Ordering::Relaxed);
+    // Completion runs in each record's delivery callback, fired at ack time by
+    // `complete_future_and_fire_callbacks` on the producer's own task, as the C
+    // harness's `test_v2_dr` / `test_v3_dr`: it verifies the metadata, stamps
+    // the latency, records the throughput metrics and counts the record. There
+    // is no completion task; the future `send` returns is dropped. Every
+    // callback shares one `Completion`, so a record captures one `Arc` and its
+    // start time.
+    let completion = Arc::new(Completion {
+        metrics: Arc::clone(&metrics),
+        latency: Arc::clone(&latency),
+        completed_messages: Arc::clone(&completed_messages),
+        in_flight: Arc::clone(&in_flight),
+        verified: Arc::clone(&verified),
+        topic: topic.clone(),
+        do_verify: config.do_verify,
+        message_size,
     });
 
     // A counted run that has not reached `num_messages` by this point of the
@@ -984,36 +958,21 @@ async fn producer_perf_test() {
         let record: ProducerRecord<&[u8], &[u8]> =
             ProducerRecord::with_key(topic.clone(), key.as_deref(), Some(value.as_slice()));
 
-        // Stamp per-record latency in the delivery callback, fired at ack time by
-        // `complete_future_and_fire_callbacks` — the Rust analog of the C
-        // harness's `test_v2_dr` delivery-report callback. Latency is
-        // `start_time.elapsed()` measured at ack, so the completion task's own
-        // drain backlog can never inflate it. `record_success` (which also feeds
-        // the per-window messages_sent/bytes_sent throughput counters) and the
-        // cumulative summary series therefore run exactly once per record,
-        // here — NOT in the completion task.
         let start_time = Instant::now();
-        let metrics_cb = Arc::clone(&metrics);
-        let latency_cb = Arc::clone(&latency);
-        let callback: Box<dyn Callback> = Box::new(callback::new(move |_md, err| {
-            // Success is `err` being None: on failure the client still passes
-            // metadata (every field -1) along with the error. A failed record
-            // adds no latency or throughput, matching the completion task's
-            // Ok-only path, which counts it as completed but not verified.
-            if err.is_none() {
-                let latency_us = start_time.elapsed().as_micros() as u64;
-                metrics_cb.record_success(latency_us, message_size);
-                latency_cb.record(latency_us);
-            }
+        let completion_cb = Arc::clone(&completion);
+        let callback: Box<dyn Callback> = Box::new(callback::new(move |md, err| {
+            completion_cb.record(start_time, md, err);
         }));
+        // Counted before the send: the record's callback may complete it
+        // before the send returns.
+        in_flight.fetch_add(1, Ordering::Relaxed);
         match producer.send(record, Some(callback)).await {
-            Ok(produce_call) => {
+            Ok(_) => {
                 consecutive_rejections = 0;
                 messages_sent.fetch_add(1, Ordering::Relaxed);
-                in_flight.fetch_add(1, Ordering::Relaxed);
-                let _ = produce_calls_tx.send(produce_call);
             },
             Err(e) => {
+                in_flight.fetch_sub(1, Ordering::Relaxed);
                 eprintln!("Send error: {e:?}");
                 send_rejections += 1;
                 consecutive_rejections += 1;
@@ -1051,15 +1010,16 @@ async fn producer_perf_test() {
 
     // === COOLDOWN ===
     println!("Stopping after {sent_messages} messages sent, waiting for in-flight ...");
-    // Closing the channel ends the completion task once it has resolved every
-    // queued future, so awaiting it waits for all in-flight records.
-    drop(produce_calls_tx);
-    let _ = record_completed_calls_loop.await;
+    // Wait for every sent record's delivery callback, then mark the end of the
+    // measured interval, as the C harness does.
+    while completed_messages.load(Ordering::Acquire) < sent_messages {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    meas_end.store(now_ms() as u64, Ordering::Relaxed);
     if send_rejections > 0 {
         eprintln!("Send rejections: {send_rejections}");
     }
     // Measured time spans the send loop + drain, captured before the cooldown.
-    // (`meas_end` was set inside the completion task on the last response.)
     let measured_secs = test_start.elapsed().as_secs_f64();
     if capped {
         println!(
@@ -1238,6 +1198,49 @@ async fn producer_perf_test() {
             "p99 latency {p99_ms} ms exceeds {} ms budget",
             config.p99_limit_ms
         );
+    }
+}
+
+/// What every delivery callback updates, shared by all records of a run.
+struct Completion {
+    metrics: Arc<Metrics>,
+    latency: Arc<LatencySeries>,
+    completed_messages: Arc<AtomicU64>,
+    in_flight: Arc<AtomicU64>,
+    verified: Arc<AtomicU64>,
+    topic: String,
+    do_verify: bool,
+    message_size: u64,
+}
+
+impl Completion {
+    /// Accounts one completed record from its delivery callback. A failed or
+    /// unverified record still completes but adds no latency or throughput,
+    /// as in the C harness; `verified == completed` then fails the run.
+    fn record(
+        &self,
+        start_time: Instant,
+        md: Option<&confluent_kafka::producer::RecordMetadata>,
+        err: Option<&confluent_kafka::common::Error>,
+    ) {
+        let latency_us = start_time.elapsed().as_micros() as u64;
+        let ok = match (md, err) {
+            (_, Some(e)) => {
+                eprintln!("Produce call resulted in an error: {e:?}");
+                false
+            },
+            (Some(md), None) => !self.do_verify || verify_record_metadata(md, &self.topic),
+            (None, None) => !self.do_verify,
+        };
+        if ok {
+            self.verified.fetch_add(1, Ordering::Relaxed);
+            self.metrics.record_success(latency_us, self.message_size);
+            self.latency.record(latency_us);
+        }
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        // Last, so the main task that sees every record completed also sees
+        // their statistics.
+        self.completed_messages.fetch_add(1, Ordering::Release);
     }
 }
 

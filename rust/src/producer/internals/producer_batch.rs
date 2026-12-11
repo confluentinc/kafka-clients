@@ -37,10 +37,12 @@ use crate::common::record::internal::CompressionRatioEstimator;
 use crate::common::record::internal::CompressionType;
 use crate::common::record::internal::MemoryRecords;
 use crate::common::record::internal::MemoryRecordsBuilder;
+use crate::common::record::internal::PendingCompression;
 use crate::common::record::internal::Record;
 use crate::common::record::internal::RecordBatch;
 use crate::common::utils::SystemTime;
 use crate::producer::Callback;
+use crate::producer::callback::{InlineCallbackData, InlineCallbackTarget, RecordCallback};
 use crate::producer::internals::BufferPool;
 use crate::producer::internals::FutureRecordMetadata;
 use crate::producer::internals::ProduceRequestResult;
@@ -79,10 +81,23 @@ fn from_final_state(state: FinalState) -> u8 {
 }
 
 /// A callback and the associated FutureRecordMetadata argument to pass to it.
+///
+/// Java's `Thunk` holds the record's `FutureRecordMetadata`; here the record's
+/// fields live in the batch's `ProduceRequestResult`, so the index locates them.
 #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerBatch$Thunk")]
 pub(crate) struct Thunk {
-    pub callback: Option<Box<dyn Callback>>,
-    pub future: Arc<FutureRecordMetadata>,
+    pub callback: ThunkCallback,
+    pub batch_index: i32,
+}
+
+/// A record's delivery callback as its thunk keeps it. The inline form keeps
+/// only the record's words: their target is the batch's
+/// (`ProducerBatch::inline_target`), so such a record adds no allocation and
+/// nothing that another thread has to free.
+pub(crate) enum ThunkCallback {
+    None,
+    Boxed(Box<dyn Callback>),
+    Inline(InlineCallbackData),
 }
 
 /// A batch of records that is or will be sent.
@@ -106,6 +121,9 @@ pub struct ProducerBatch {
     /// Wrapped in a `Mutex` to allow `complete_future_and_fire_callbacks` (which takes
     /// `&self` due to the atomic state machine) to take ownership of the callbacks.
     thunks: Mutex<Vec<Thunk>>,
+    /// The target of the batch's [`ThunkCallback::Inline`] thunks, set by the
+    /// first record that has one.
+    inline_target: Option<Arc<dyn InlineCallbackTarget>>,
     pub(crate) records_builder: MemoryRecordsBuilder,
     attempts: AtomicI32,
     is_split_batch: bool,
@@ -164,6 +182,7 @@ impl ProducerBatch {
             current_leader_epoch: None,
             attempts_when_leader_last_changed: 0,
             thunks: Mutex::new(Vec::new()),
+            inline_target: None,
             attempts: AtomicI32::new(0),
             final_state: AtomicU8::new(FINAL_STATE_NONE),
             buffer_deallocated: false,
@@ -238,9 +257,9 @@ impl ProducerBatch {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         now: i64,
-    ) -> Result<Arc<FutureRecordMetadata>, Option<Box<dyn Callback>>> {
+    ) -> Result<FutureRecordMetadata, Option<RecordCallback>> {
         // `ChunkedProducerBatch.tryAppend`'s override, folded in (PLAN §2.3). A chunked batch never
         // acquires memory itself: the capacity is arranged before the append, by the accumulator
         // attaching chunks (see `extension_bytes_needed` and `add_buffers`). The capacity is
@@ -267,7 +286,23 @@ impl ProducerBatch {
             return Err(callback);
         }
 
+        // Rust-only: a compressed batch's staged records are charged against `buffer.memory`
+        // (`MemoryRecordsBuilder::set_staging_charge`). Without room for them, a batch holding
+        // records is full: the accumulator closes it and the record goes to a new batch, whose
+        // allocation waits for memory as any other, the accumulator first starting the
+        // compressions of the batches closed at append, which give their charge back. A new batch's first record is taken all the same, as Java always takes
+        // one, and the batch is closed for appends right after it.
+        let staging_covered = self.records_builder.reserve_staging(key, value, headers);
+        if !staging_covered && self.record_count > 0 {
+            return Err(callback);
+        }
+
         self.records_builder.append(timestamp, key, value, headers);
+        if !staging_covered {
+            // The accumulator finds the batch closed and starts its compression with others
+            // (`RecordAccumulator::prepare_drain`).
+            let _not_started = self.records_builder.close_for_record_appends_deferring_compression();
+        }
         // `KafkaProducer` rejected any record larger than `max.request.size`, an `i32`,
         // so the estimate fits.
         self.max_record_size = self.max_record_size.max(
@@ -285,21 +320,42 @@ impl ProducerBatch {
         let key_size = key.map_or(-1, |k| k.len() as i32);
         let value_size = value.map_or(-1, |v| v.len() as i32);
 
-        let future = Arc::new(FutureRecordMetadata::new(
+        let future = FutureRecordMetadata::new(
             Arc::clone(&self.produce_future),
             self.record_count,
             timestamp,
             key_size,
             value_size,
             &SystemTime,
-        ));
+        );
 
+        let callback = self.thunk_callback(callback);
         self.thunks
             .lock()
             .unwrap()
-            .push(Thunk { callback, future: Arc::clone(&future) });
+            .push(Thunk { callback, batch_index: self.record_count });
         self.record_count += 1;
         Ok(future)
+    }
+
+    /// The form `callback` takes in its record's thunk: an inline callback
+    /// leaves its target in the batch, which keeps one. An inline callback
+    /// with another target than the batch's is boxed.
+    fn thunk_callback(&mut self, callback: Option<RecordCallback>) -> ThunkCallback {
+        match callback {
+            None => ThunkCallback::None,
+            Some(RecordCallback::Boxed(callback)) => ThunkCallback::Boxed(callback),
+            Some(RecordCallback::Inline(callback)) => match &self.inline_target {
+                Some(target) if std::ptr::addr_eq(Arc::as_ptr(target), Arc::as_ptr(&callback.target)) => {
+                    ThunkCallback::Inline(callback.data)
+                },
+                Some(_) => ThunkCallback::Boxed(Box::new(callback)),
+                None => {
+                    self.inline_target = Some(callback.target);
+                    ThunkCallback::Inline(callback.data)
+                },
+            },
+        }
     }
 
     /// This method is only used by [`split`](Self::split) when splitting a large batch to smaller
@@ -315,6 +371,7 @@ impl ProducerBatch {
         value: Option<&[u8]>,
         headers: &[RecordHeader],
         thunk: Thunk,
+        original: &Arc<ProduceRequestResult>,
     ) -> Result<(), Thunk> {
         if !self.records_builder.has_room_for(timestamp, key, value, headers) {
             return Err(thunk);
@@ -337,18 +394,21 @@ impl ProducerBatch {
         let key_size = key.map_or(-1, |k| k.len() as i32);
         let value_size = value.map_or(-1, |v| v.len() as i32);
 
-        let future = Arc::new(FutureRecordMetadata::new(
+        let future = FutureRecordMetadata::new(
             Arc::clone(&self.produce_future),
             self.record_count,
             timestamp,
             key_size,
             value_size,
             &SystemTime,
-        ));
+        );
 
         // Chain the future to the original thunk.
-        thunk.future.chain_arc(Arc::clone(&future));
-        self.thunks.lock().unwrap().push(Thunk { callback: thunk.callback, future });
+        FutureRecordMetadata::of(Arc::clone(original), thunk.batch_index).chain(future);
+        self.thunks
+            .lock()
+            .unwrap()
+            .push(Thunk { callback: thunk.callback, batch_index: self.record_count });
         self.record_count += 1;
         Ok(())
     }
@@ -499,7 +559,8 @@ impl ProducerBatch {
         // Take ownership of the thunks so we can consume FnOnce callbacks.
         let mut thunks = self.thunks.lock().unwrap();
         for (i, thunk) in thunks.iter_mut().enumerate() {
-            if let Some(callback) = thunk.callback.take() {
+            let callback = std::mem::replace(&mut thunk.callback, ThunkCallback::None);
+            if !matches!(callback, ThunkCallback::None) {
                 // Java's try/catch sits INSIDE the loop
                 // (`org.apache.kafka.clients.producer.internals.ProducerBatch#completeFutureAndFireCallbacks`),
                 // which is what isolates each user
@@ -517,10 +578,10 @@ impl ProducerBatch {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some(ref errors_fn) = record_errors {
                         let error = errors_fn(i as i32);
-                        callback.on_completion(sentinel_metadata.as_ref(), error.as_ref());
+                        self.fire_thunk(callback, sentinel_metadata.as_ref(), error.as_ref());
                     } else {
-                        let metadata = thunk.future.value();
-                        callback.on_completion(Some(&metadata), None);
+                        let metadata = FutureRecordMetadata::value_at(&self.produce_future, thunk.batch_index);
+                        self.fire_thunk(callback, Some(&metadata), None);
                     }
                 }));
                 if let Err(payload) = result {
@@ -534,6 +595,20 @@ impl ProducerBatch {
         drop(thunks);
 
         self.produce_future.done();
+    }
+
+    /// `Callback.onCompletion` of a thunk's callback. An inline one borrows
+    /// the batch's target, so nothing is counted or freed per record.
+    fn fire_thunk(&self, callback: ThunkCallback, metadata: Option<&RecordMetadata>, error: Option<&Error>) {
+        match callback {
+            ThunkCallback::None => {},
+            ThunkCallback::Boxed(callback) => callback.on_completion(metadata, error),
+            ThunkCallback::Inline(data) => {
+                if let Some(target) = &self.inline_target {
+                    target.on_completion(data, metadata, error);
+                }
+            },
+        }
     }
 
     /// Split the batch into smaller batches.
@@ -586,12 +661,15 @@ impl ProducerBatch {
             let thunk = thunk_iter.next().expect("thunk iterator exhausted before records");
 
             if current_batch.is_none() {
-                current_batch =
-                    Some(self.create_batch_off_accumulator_for_record(key, value, &headers, split_batch_size));
+                let mut first = self.create_batch_off_accumulator_for_record(key, value, &headers, split_batch_size);
+                first.inline_target = self.inline_target.clone();
+                current_batch = Some(first);
             }
 
             let b = current_batch.as_mut().unwrap();
-            if let Err(returned_thunk) = b.try_append_for_split(timestamp, key, value, &headers, thunk) {
+            if let Err(returned_thunk) =
+                b.try_append_for_split(timestamp, key, value, &headers, thunk, &self.produce_future)
+            {
                 // Current batch is full, close it and start a new one
                 let mut completed_batch = current_batch.take().unwrap();
                 completed_batch.close_for_record_appends();
@@ -599,10 +677,11 @@ impl ProducerBatch {
 
                 let mut new_batch =
                     self.create_batch_off_accumulator_for_record(key, value, &headers, split_batch_size);
+                new_batch.inline_target = self.inline_target.clone();
                 // The first record in a new batch always fits because has_room_for
                 // returns true when num_records == 0.
                 if new_batch
-                    .try_append_for_split(timestamp, key, value, &headers, returned_thunk)
+                    .try_append_for_split(timestamp, key, value, &headers, returned_thunk, &self.produce_future)
                     .is_err()
                 {
                     panic!("first record in a new batch always fits");
@@ -837,13 +916,33 @@ impl ProducerBatch {
     }
 
     /// Release resources required for record appends (e.g. compression buffers).
+    ///
+    /// # Translation notes
+    ///
+    /// A compressed batch's staged records are not compressed here: the accumulator starts the
+    /// compressions of several closed batches in one CPU pool job, or `close()` compresses them
+    /// on its caller (`RecordAccumulator::prepare_drain`).
     #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerBatch#closeForRecordAppends")]
     pub fn close_for_record_appends(&mut self) {
         #[cfg(test)]
         if let Some(calls) = &self.close_for_record_appends_calls {
             calls.fetch_add(1, Ordering::Relaxed);
         }
-        self.records_builder.close_for_record_appends();
+        let _not_started = self.records_builder.close_for_record_appends_deferring_compression();
+    }
+
+    /// The compression of the batch's records, from when the batch is closed for appends until
+    /// it is closed; started on the CPU pool or not yet. `None` for an uncompressed batch. Rust-only: see
+    /// `RecordAccumulator::prepare_drain`.
+    pub(crate) fn pending_compression(&self) -> Option<&Arc<PendingCompression>> {
+        self.records_builder.pending_compression()
+    }
+
+    /// The size [`estimated_size_in_bytes`](Self::estimated_size_in_bytes) will return once the
+    /// batch is closed, when its records have already been compressed on the CPU pool; `None`
+    /// otherwise. Rust-only: see `RecordAccumulator::prepare_drain`.
+    pub(crate) fn compressed_size_in_bytes(&self) -> Option<usize> {
+        self.records_builder.compressed_size_in_bytes()
     }
 
     /// Close this batch, updating compression ratio estimates.
@@ -864,6 +963,18 @@ impl ProducerBatch {
     #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerBatch#abortRecordAppends")]
     pub fn abort_record_appends(&mut self) {
         self.records_builder.abort();
+    }
+
+    /// The bytes the builder's staging charge holds, `None` without one.
+    #[cfg(test)]
+    pub(crate) fn staging_reserved_for_test(&self) -> Option<usize> {
+        self.records_builder.staging_reserved()
+    }
+
+    /// The length and capacity of the builder's staging buffer, `None` when it stages nothing.
+    #[cfg(test)]
+    pub(crate) fn staged_for_test(&self) -> Option<(usize, usize)> {
+        self.records_builder.staged()
     }
 
     /// Whether the records have been built (closed).
@@ -1146,9 +1257,11 @@ mod tests {
                 None,
                 Some(&[0u8; 10]),
                 &[],
-                Some(Box::new(move |_: Option<&RecordMetadata>, _: Option<&Error>| {
-                    first.fetch_add(1, Ordering::SeqCst);
-                })),
+                Some(RecordCallback::Boxed(Box::new(
+                    move |_: Option<&RecordMetadata>, _: Option<&Error>| {
+                        first.fetch_add(1, Ordering::SeqCst);
+                    },
+                ))),
                 NOW,
             )
             .unwrap_or_else(|_| panic!("Append should succeed"));
@@ -1159,9 +1272,9 @@ mod tests {
                 None,
                 Some(&[0u8; 10]),
                 &[],
-                Some(Box::new(|_: Option<&RecordMetadata>, _: Option<&Error>| {
-                    panic!("user callback blew up")
-                })),
+                Some(RecordCallback::Boxed(Box::new(
+                    |_: Option<&RecordMetadata>, _: Option<&Error>| panic!("user callback blew up"),
+                ))),
                 NOW,
             )
             .unwrap_or_else(|_| panic!("Append should succeed"));
@@ -1173,9 +1286,11 @@ mod tests {
                 None,
                 Some(&[0u8; 10]),
                 &[],
-                Some(Box::new(move |_: Option<&RecordMetadata>, _: Option<&Error>| {
-                    third.fetch_add(1, Ordering::SeqCst);
-                })),
+                Some(RecordCallback::Boxed(Box::new(
+                    move |_: Option<&RecordMetadata>, _: Option<&Error>| {
+                        third.fetch_add(1, Ordering::SeqCst);
+                    },
+                ))),
                 NOW,
             )
             .unwrap_or_else(|_| panic!("Append should succeed"));
@@ -1690,7 +1805,7 @@ mod tests {
 
         let mut batch = ProducerBatch::new(make_tp(), make_builder(), NOW);
         let future = batch
-            .try_append(NOW, None, Some(&[0u8; 10]), &[], Some(callback), NOW)
+            .try_append(NOW, None, Some(&[0u8; 10]), &[], Some(callback.into()), NOW)
             .unwrap_or_else(|_| panic!("Append should succeed"));
 
         let error = Error::with_message(Errors::UnknownServerError, "test abort");
@@ -1744,7 +1859,7 @@ mod tests {
                 let key = format!("key-{i}");
                 let value = vec![0u8; 10 + i];
                 batch
-                    .try_append(NOW, Some(key.as_bytes()), Some(&value), &[], Some(callback), NOW)
+                    .try_append(NOW, Some(key.as_bytes()), Some(&value), &[], Some(callback.into()), NOW)
                     .unwrap_or_else(|_| panic!("Append should succeed"));
             }
             seen
@@ -1827,12 +1942,188 @@ mod tests {
 
         let mut batch = ProducerBatch::new(make_tp(), make_builder(), NOW);
         batch
-            .try_append(NOW, None, Some(&[0u8; 10]), &[], Some(callback), NOW)
+            .try_append(NOW, None, Some(&[0u8; 10]), &[], Some(callback.into()), NOW)
             .unwrap_or_else(|_| panic!("Append should succeed"));
 
         assert!(batch.complete(500, 10));
         assert_eq!(1, invocations.load(Ordering::SeqCst));
         assert!(!*got_error.lock().unwrap(), "Callback should not receive error on success");
         assert!(*got_metadata.lock().unwrap(), "Callback should receive metadata on success");
+    }
+
+    /// A batch of `count` records, each with the inline callback of `target`
+    /// whose id is its index.
+    fn batch_with_inline_callbacks(
+        target: &Arc<crate::producer::callback::RecordingInlineTarget>,
+        count: usize,
+    ) -> (ProducerBatch, Vec<FutureRecordMetadata>) {
+        use crate::producer::callback::RecordingInlineTarget;
+        let mut batch = ProducerBatch::new(make_tp(), make_builder(), NOW);
+        let futures = (0..count)
+            .map(|id| {
+                batch
+                    .try_append(
+                        NOW,
+                        None,
+                        Some(&[0u8; 10]),
+                        &[],
+                        Some(RecordingInlineTarget::callback(target, id)),
+                        NOW,
+                    )
+                    .unwrap_or_else(|_| panic!("Append should succeed"))
+            })
+            .collect();
+        (batch, futures)
+    }
+
+    /// The sentinel metadata Java's `AppendCallbacks` hands a failed record's
+    /// callback: the batch's topic-partition and -1 everywhere else.
+    fn assert_inline_sentinel(metadata: &Option<RecordMetadata>) {
+        let metadata = metadata
+            .as_ref()
+            .expect("a failed record's callback gets the sentinel metadata");
+        assert_eq!(
+            (make_tp().topic(), make_tp().partition()),
+            (metadata.topic(), metadata.partition())
+        );
+        assert_eq!(RecordMetadata::INVALID_OFFSET, metadata.offset());
+        assert_eq!(RecordBatch::NO_TIMESTAMP, metadata.timestamp());
+        assert_eq!((-1, -1), (metadata.serialized_key_size(), metadata.serialized_value_size()));
+    }
+
+    /// An inline callback fires once per record when its batch completes,
+    /// with the record's own metadata; the batch keeps the target once.
+    #[test]
+    fn inline_callbacks_fire_once_with_their_metadata_on_complete() {
+        let target = Arc::new(crate::producer::callback::RecordingInlineTarget::default());
+        let (batch, _futures) = batch_with_inline_callbacks(&target, 3);
+        assert!(batch.inline_target.is_some());
+        assert!(batch.complete(500, 10));
+        let calls = target.sorted_calls();
+        assert_eq!(3, calls.len(), "one call per record");
+        for (index, (id, metadata, error)) in calls.into_iter().enumerate() {
+            assert_eq!(index, id);
+            assert_eq!(None, error);
+            let metadata = metadata.expect("a successful record's callback gets its metadata");
+            assert_eq!(500 + index as i64, metadata.offset());
+            assert_eq!(10, metadata.timestamp());
+            assert_eq!((-1, 10), (metadata.serialized_key_size(), metadata.serialized_value_size()));
+        }
+    }
+
+    /// On an abort (the accumulator's close and expiry paths) every inline
+    /// callback fires once with the sentinel metadata and the abort's error;
+    /// on per-record errors (the Sender's `fail_batch` path) each gets its own.
+    #[test]
+    fn inline_callbacks_get_the_sentinel_and_the_error_on_abort_and_on_record_errors() {
+        let target = Arc::new(crate::producer::callback::RecordingInlineTarget::default());
+        let (batch, _futures) = batch_with_inline_callbacks(&target, 3);
+        batch.abort(Error::with_message(Errors::RequestTimedOut, "expired"));
+        let calls = target.sorted_calls();
+        assert_eq!(vec![0, 1, 2], calls.iter().map(|(id, _, _)| *id).collect::<Vec<_>>());
+        for (_, metadata, error) in &calls {
+            assert_inline_sentinel(metadata);
+            assert_eq!(Some("expired".to_string()), *error);
+        }
+
+        let target = Arc::new(crate::producer::callback::RecordingInlineTarget::default());
+        let (batch, _futures) = batch_with_inline_callbacks(&target, 3);
+        let record_errors: Arc<dyn Fn(i32) -> Option<Error> + Send + Sync> =
+            Arc::new(|idx| Some(Error::with_message(Errors::UnknownServerError, format!("record error {idx}"))));
+        assert!(batch.complete_with_error(Error::with_message(Errors::UnknownServerError, "top level"), record_errors));
+        let calls = target.sorted_calls();
+        assert_eq!(3, calls.len(), "one call per record");
+        for (index, (id, metadata, error)) in calls.iter().enumerate() {
+            assert_eq!(index, *id);
+            assert_inline_sentinel(metadata);
+            assert_eq!(Some(format!("record error {index}")), *error);
+        }
+    }
+
+    /// A `MESSAGE_TOO_LARGE` split hands the inline target to every new
+    /// batch: each record's callback fires once, when the batch it landed in
+    /// completes, with that batch's offset, and its future gets the same.
+    #[tokio::test]
+    async fn inline_callbacks_fire_once_for_every_record_of_a_split() {
+        use crate::producer::callback::RecordingInlineTarget;
+        let target = Arc::new(RecordingInlineTarget::default());
+        let builder = MemoryRecords::builder_with_buffer_magic(
+            BytesMut::zeroed(1024),
+            RecordBatch::CURRENT_MAGIC_VALUE,
+            Compression::none().build(),
+            TimestampType::CreateTime,
+            0,
+        );
+        let mut batch = ProducerBatch::new(make_tp(), builder, NOW);
+        let mut futures = Vec::new();
+        while let Ok(future) = batch.try_append(
+            NOW,
+            Some(b"hi"),
+            Some(b"there"),
+            &[],
+            Some(RecordingInlineTarget::callback(&target, futures.len())),
+            NOW,
+        ) {
+            futures.push(future);
+        }
+        let batches = batch.split(100);
+        assert!(batches.len() >= 3, "split into {} batches, not three or more", batches.len());
+        assert!(target.calls.lock().unwrap().is_empty(), "nothing fires at the split");
+
+        let mut expected_offsets = Vec::new();
+        for (number, split_batch) in batches.iter().enumerate() {
+            assert!(split_batch.inline_target.is_some(), "split batch {number} has the target");
+            let base_offset = 1000 * number as i64;
+            expected_offsets.extend((0..split_batch.record_count).map(|index| base_offset + index as i64));
+            assert!(split_batch.complete(base_offset, 10));
+        }
+        assert_eq!(futures.len(), expected_offsets.len());
+        let calls = target.sorted_calls();
+        assert_eq!(futures.len(), calls.len(), "one call per record");
+        for (id, ((called, metadata, error), expected)) in calls.into_iter().zip(&expected_offsets).enumerate() {
+            assert_eq!(id, called);
+            assert_eq!(None, error);
+            assert_eq!(Some(*expected), metadata.map(|metadata| metadata.offset()), "record {id}");
+            let from_future = futures[id].get().await.expect("the record succeeded");
+            assert_eq!(*expected, from_future.offset(), "record {id}'s future");
+        }
+    }
+
+    /// A second target in one batch (the batch keeps only the first) is
+    /// boxed, and each callback still fires once, on its own target.
+    #[test]
+    fn a_second_inline_target_in_a_batch_is_boxed_and_fires_once() {
+        use crate::producer::callback::RecordingInlineTarget;
+        let first = Arc::new(RecordingInlineTarget::default());
+        let second = Arc::new(RecordingInlineTarget::default());
+        let mut batch = ProducerBatch::new(make_tp(), make_builder(), NOW);
+        for (target, id) in [(&first, 0), (&second, 1), (&first, 2)] {
+            batch
+                .try_append(
+                    NOW,
+                    None,
+                    Some(&[0u8; 10]),
+                    &[],
+                    Some(RecordingInlineTarget::callback(target, id)),
+                    NOW,
+                )
+                .unwrap_or_else(|_| panic!("Append should succeed"));
+        }
+        let kept = batch.inline_target.as_ref().expect("the batch keeps a target");
+        assert!(std::ptr::addr_eq(Arc::as_ptr(kept), Arc::as_ptr(&first)));
+        assert!(matches!(batch.thunks.lock().unwrap()[1].callback, ThunkCallback::Boxed(_)));
+        assert!(batch.complete(500, 10));
+        let offsets = |target: &RecordingInlineTarget| {
+            target
+                .sorted_calls()
+                .into_iter()
+                .map(|(id, metadata, error)| {
+                    assert_eq!(None, error);
+                    (id, metadata.map(|metadata| metadata.offset()))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![(0, Some(500)), (2, Some(502))], offsets(&first));
+        assert_eq!(vec![(1, Some(501))], offsets(&second));
     }
 }

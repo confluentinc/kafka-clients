@@ -200,6 +200,10 @@ pub(crate) unsafe fn metric_config_option(
 
 /// `new MetricConfig()`: the defaults.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -211,6 +215,10 @@ pub extern "C" fn kafka_common_metrics_MetricConfig_new() -> *mut kafka_common_m
 }
 
 /// Returns the config's quota, or `NULL` when none is set.
+///
+/// # Returns
+///
+/// The config's quota, or `NULL` when none is set.
 ///
 /// # Safety
 ///
@@ -259,6 +267,10 @@ pub unsafe extern "C" fn kafka_common_metrics_MetricConfig_set_quota(
 
 /// Returns the event window.
 ///
+/// # Returns
+///
+/// The event window.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric-config handle.
@@ -294,6 +306,10 @@ pub unsafe extern "C" fn kafka_common_metrics_MetricConfig_set_event_window(
 }
 
 /// Returns the time window, in milliseconds.
+///
+/// # Returns
+///
+/// The time window, in milliseconds.
 ///
 /// # Safety
 ///
@@ -336,6 +352,10 @@ pub unsafe extern "C" fn kafka_common_metrics_MetricConfig_set_time_window(
 }
 
 /// Returns the tags, a map of `char *` to `char *` in key order.
+///
+/// # Returns
+///
+/// The tags, a map of `char *` to `char *` in key order.
 ///
 /// # Safety
 ///
@@ -386,6 +406,10 @@ pub unsafe extern "C" fn kafka_common_metrics_MetricConfig_set_tags(
 
 /// Returns the number of samples.
 ///
+/// # Returns
+///
+/// The number of samples.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric-config handle.
@@ -422,6 +446,10 @@ pub unsafe extern "C" fn kafka_common_metrics_MetricConfig_set_samples(
 }
 
 /// Returns the recording level, a singleton.
+///
+/// # Returns
+///
+/// The recording level, a singleton.
 ///
 /// # Safety
 ///

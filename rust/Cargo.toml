@@ -21,6 +21,7 @@ include = [
     "/LICENSE",
     "/README.md",
     "/build.rs",
+    "/build_support/**/*.rs",
     "/src/**/*.rs",
     "!/src/ffi/**",
     "!/src/**/*_test.rs",
@@ -123,7 +124,7 @@ env_logger = { version = "0.11", optional = true }
 # package-check` and the crates.io release blocks in `.semaphore/semaphore.yml`
 # both make that edit.
 ffi-macros = { path = "ffi-macros", optional = true }
-flate2 = { version = "1", optional = true }
+flate2 = { version = "1", optional = true, features = ["zlib-rs"] }
 snap = { version = "1", optional = true }
 lz4_flex = { version = "0.11", optional = true }
 zstd = { version = "0.14.3", optional = true }
@@ -153,6 +154,11 @@ dns-lookup = "4.0.2"
 dashmap = "6"
 futures-util = "0.3"
 async-trait = "0.1"
+# The process-wide CPU pool (`common::utils::internals::cpu_pool`) the producer
+# compresses its record batches on, so that the single Sender task does not
+# compress them one after another. The core of `rayon`, without its parallel
+# iterators; already in `Cargo.lock` through the workspace's tools (`sysinfo`).
+rayon-core = "1"
 
 [dev-dependencies]
 # The Schema Registry examples and the performance tests; the library does not

@@ -107,6 +107,10 @@ unsafe fn handle<'a>(
 
 /// `new BytesDeserializer()`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -120,6 +124,11 @@ pub extern "C" fn kafka_common_serialization_BytesDeserializer_new()
 }
 
 /// Returns the deserializer as a `Deserializer`; `*mut` because the interface mutates. The `void *` it produces is an owned `kafka_Bytes_t *`
+/// freed with `kafka_Bytes_destroy`.
+///
+/// # Returns
+///
+/// The deserializer as a `Deserializer`; `*mut` because the interface mutates. The `void *` it produces is an owned `kafka_Bytes_t *`
 /// freed with `kafka_Bytes_destroy`.
 ///
 /// # Safety

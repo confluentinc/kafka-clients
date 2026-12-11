@@ -45,9 +45,9 @@ pub struct kafka_common_TopicCollection_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_TopicCollection_e {
     /// `TopicCollection::TopicIds`: Java's `TopicIdCollection`.
-    kafka_common_TopicCollection_TOPIC_IDS,
+    kafka_common_TopicCollection_TOPIC_IDS = 0,
     /// `TopicCollection::TopicNames`: Java's `TopicNameCollection`.
-    kafka_common_TopicCollection_TOPIC_NAMES,
+    kafka_common_TopicCollection_TOPIC_NAMES = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_common_TopicCollection_e`] returns beside the error it
@@ -59,6 +59,10 @@ impl crate::ffi::common::FailValue for kafka_common_TopicCollection_e {
 }
 
 /// Returns which variant `self_` holds.
+///
+/// # Returns
+///
+/// Which variant `self_` holds.
 ///
 /// # Safety
 ///
@@ -96,13 +100,15 @@ fn boxed(topics: TopicCollection) -> *mut kafka_common_TopicCollection_t {
     Box::into_raw(Box::new(topics)) as *mut kafka_common_TopicCollection_t
 }
 
+/// Creates a topic-id collection.
+///
 /// # Parameters
 ///
 /// - `topics` - the topic ids, a list of `const kafka_common_Uuid_t *`, copied; must not be `NULL`
 ///
 /// # Returns
 ///
-/// a collection of topics defined by topic ID
+/// A collection of topics by ID.
 ///
 /// # Safety
 ///
@@ -118,13 +124,15 @@ pub unsafe extern "C" fn kafka_common_TopicCollection_of_topic_ids(
     boxed(TopicCollection::of_topic_ids(unsafe { list_uuids(topics, "topics") }))
 }
 
+/// Creates a topic-name collection.
+///
 /// # Parameters
 ///
 /// - `topics` - the topic names, a list of `const char *`, copied; must not be `NULL`
 ///
 /// # Returns
 ///
-/// a collection of topics defined by topic name
+/// A collection of topics by name.
 ///
 /// # Safety
 ///

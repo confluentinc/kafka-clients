@@ -210,9 +210,14 @@ impl ProducerMetadata {
     #[doc(alias = "org.apache.kafka.clients.producer.internals.ProducerMetadata#add")]
     pub fn add(&self, topic: &str, now_ms: i64) {
         let mut state = self.inner.lock().unwrap();
-        let idle_ms = state.metadata_idle_ms;
-        let previous = state.topics.insert(topic.to_string(), now_ms + idle_ms);
-        if previous.is_none() {
+        let expiry = now_ms + state.metadata_idle_ms;
+        // Every record but a topic's first finds it known: its expiry is
+        // refreshed in place, so the send allocates no key (Java's
+        // `topics.put` keeps the existing key the same way).
+        if let Some(known) = state.topics.get_mut(topic) {
+            *known = expiry;
+        } else {
+            state.topics.insert(topic.to_string(), expiry);
             state.new_topics.insert(topic.to_string());
             // Drop lock before calling metadata method to avoid potential deadlock
             drop(state);
@@ -237,7 +242,10 @@ impl ProducerMetadata {
         let expiry = now_ms + state.metadata_idle_ms;
         let mut any_new = false;
         for topic in topics {
-            if state.topics.insert(topic.to_string(), expiry).is_none() {
+            if let Some(known) = state.topics.get_mut(topic) {
+                *known = expiry;
+            } else {
+                state.topics.insert(topic.to_string(), expiry);
                 state.new_topics.insert(topic.to_string());
                 any_new = true;
             }

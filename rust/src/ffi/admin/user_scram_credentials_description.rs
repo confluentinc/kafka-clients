@@ -117,6 +117,10 @@ pub(crate) unsafe fn destroy_user_scram_credentials_description_element(element:
 /// - `name` - the required user name
 /// - `credential_infos` - the required SASL/SCRAM credential representations for the user
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `name` must be a valid NUL-terminated string and `credential_infos`
@@ -154,6 +158,8 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialsDescription_new(
     ))
 }
 
+/// `UserScramCredentialsDescription.name()`.
+///
 /// # Returns
 ///
 /// the user name
@@ -173,6 +179,8 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialsDescription_name(
     unsafe { inner_ref(self_, "self_") }.name_c.as_ptr()
 }
 
+/// Returns the user's credential infos.
+///
 /// # Returns
 ///
 /// the always non-`NULL`/unmodifiable list of SASL/SCRAM credential representations for the user
@@ -198,6 +206,10 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialsDescription_credential_
 }
 
 /// Returns the text form of the description.
+///
+/// # Returns
+///
+/// The text form of the description.
 ///
 /// # Safety
 ///

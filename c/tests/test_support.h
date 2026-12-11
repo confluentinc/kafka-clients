@@ -25,13 +25,25 @@
  * therefore pumps the vector itself; `callback_pump_t` below does that, woken
  * by the notify hook the client fires once each time the vector goes from
  * empty to non-empty. The pump is client-agnostic: `callback_pump_install`
- * binds it to a producer, `consumer_callback_pump_install` to a consumer.
+ * binds it to a producer, `consumer_callback_pump_install` to a consumer,
+ * `admin_callback_pump_install` to an admin client.
+ *
+ * A client may be destroyed only when none of its functions runs, and the
+ * notify hook is one: it runs on a Rust thread and may still be running just
+ * after it signalled the pump, so a `_destroy` right after a drain can abort.
+ * `__pending_callbacks` counts a hook call until it returned, so a test waits
+ * for it (`wait_pending_callbacks`, `callback_pump_settle`) before it destroys.
  */
 
 #ifndef CONFLUENT_KAFKA_TEST_SUPPORT_H
 #define CONFLUENT_KAFKA_TEST_SUPPORT_H
 
 #include <confluent_kafka.h>
+/* The callback queue, the `_cb` functions and the asynchronous callbacks,
+ * which confluent_kafka.h leaves to the header for language bindings: this
+ * file tests them next to the C API. A C program includes
+ * confluent_kafka.h alone. */
+#include <confluent_kafka_bindings_only.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -60,8 +72,9 @@ static inline int wait_for(atomic_int *flag, int expected) {
  * `callback_pump_until` waits on it and drains the vector with the client's
  * `__execute_callbacks` on the calling thread. */
 typedef struct {
-    const void *client;                        /* the producer or consumer handle */
+    const void *client;                        /* the producer, consumer or admin view */
     int32_t (*execute)(const void *client);    /* its `__execute_callbacks` */
+    int32_t (*pending)(const void *client);    /* its `__pending_callbacks` */
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     int signalled;        /* notify firings not yet consumed by a pump */
@@ -88,10 +101,28 @@ static inline int32_t callback_pump_execute_consumer(const void *client) {
     return kafka_consumer_Consumer__execute_callbacks((const kafka_consumer_Consumer_t *)client);
 }
 
+static inline int32_t callback_pump_execute_admin(const void *client) {
+    return kafka_admin_Admin__execute_callbacks((const kafka_admin_Admin_t *)client);
+}
+
+static inline int32_t callback_pump_pending_producer(const void *client) {
+    return kafka_producer_Producer__pending_callbacks((const kafka_producer_Producer_t *)client);
+}
+
+static inline int32_t callback_pump_pending_consumer(const void *client) {
+    return kafka_consumer_Consumer__pending_callbacks((const kafka_consumer_Consumer_t *)client);
+}
+
+static inline int32_t callback_pump_pending_admin(const void *client) {
+    return kafka_admin_Admin__pending_callbacks((const kafka_admin_Admin_t *)client);
+}
+
 static inline void callback_pump_init(callback_pump_t *pump, const void *client,
-                                      int32_t (*execute)(const void *client)) {
+                                      int32_t (*execute)(const void *client),
+                                      int32_t (*pending)(const void *client)) {
     pump->client = client;
     pump->execute = execute;
+    pump->pending = pending;
     pthread_mutex_init(&pump->mutex, NULL);
     pthread_cond_init(&pump->cond, NULL);
     pump->signalled = 0;
@@ -103,7 +134,7 @@ static inline void callback_pump_init(callback_pump_t *pump, const void *client,
  * outlive the producer handle (or be uninstalled with a different hook). */
 static inline void callback_pump_install(callback_pump_t *pump,
                                          const kafka_producer_Producer_t *producer) {
-    callback_pump_init(pump, producer, callback_pump_execute_producer);
+    callback_pump_init(pump, producer, callback_pump_execute_producer, callback_pump_pending_producer);
     kafka_producer_Producer__set_callbacks_notify(producer, callback_pump_notify, pump);
 }
 
@@ -112,8 +143,16 @@ static inline void callback_pump_install(callback_pump_t *pump,
  * view). */
 static inline void consumer_callback_pump_install(callback_pump_t *pump,
                                                   const kafka_consumer_Consumer_t *consumer) {
-    callback_pump_init(pump, consumer, callback_pump_execute_consumer);
+    callback_pump_init(pump, consumer, callback_pump_execute_consumer, callback_pump_pending_consumer);
     kafka_consumer_Consumer__set_callbacks_notify(consumer, callback_pump_notify, pump);
+}
+
+/* The admin twin of `callback_pump_install`: `admin` is any
+ * `kafka_admin_Admin_t` (a KafkaAdminClient's handle or a mock's `__as_Admin`
+ * view). */
+static inline void admin_callback_pump_install(callback_pump_t *pump, const kafka_admin_Admin_t *admin) {
+    callback_pump_init(pump, admin, callback_pump_execute_admin, callback_pump_pending_admin);
+    kafka_admin_Admin__set_callbacks_notify(admin, callback_pump_notify, pump);
 }
 
 static inline void callback_pump_destroy(callback_pump_t *pump) {
@@ -143,13 +182,16 @@ static inline int callback_pump_wait_notify(callback_pump_t *pump) {
     return fired;
 }
 
-/* Runs `execute_callbacks` once, accumulating the returned count. */
+/* Runs `execute_callbacks` once, accumulating the returned count. The signal
+ * is consumed before the drain, so a notify fired during it (a callback the
+ * drain ran queued another one) stays for the next wait instead of being
+ * erased with the one the drain answered. */
 static inline int32_t callback_pump_execute(callback_pump_t *pump) {
-    int32_t executed = pump->execute(pump->client);
-    atomic_fetch_add(&pump->executed, executed);
     pthread_mutex_lock(&pump->mutex);
     pump->signalled = 0;
     pthread_mutex_unlock(&pump->mutex);
+    int32_t executed = pump->execute(pump->client);
+    atomic_fetch_add(&pump->executed, executed);
     return executed;
 }
 
@@ -175,6 +217,46 @@ static inline int callback_pump_until(callback_pump_t *pump, atomic_int *flag, i
         }
     }
     return 1;
+}
+
+/* Waits (at most CALLBACK_PUMP_TIMEOUT_MS) until `pending(client)`, the
+ * client's `__pending_callbacks`, reads `owed`; a client is then safe to
+ * destroy, no notify hook call being left in it. With `owed` 0 it runs what
+ * is queued with `execute` on this thread meanwhile, so every callback fires
+ * once before the destroy; with `owed` above 0 (a test destroying with work
+ * pending on purpose) it runs nothing, and `owed` is what the destroy drops.
+ * Returns 1 once it reads `owed`, 0 on timeout. Call it once the client is
+ * closed, or owes nothing a close would end, and with no call of the test's
+ * own into the client in flight. */
+static inline int wait_pending_callbacks(const void *client, int32_t (*execute)(const void *client),
+                                         int32_t (*pending)(const void *client), int32_t owed) {
+    for (int i = 0; i < CALLBACK_PUMP_TIMEOUT_MS; i++) {
+        if (owed == 0) {
+            execute(client);
+        }
+        if (pending(client) == owed) {
+            return 1;
+        }
+        struct timespec pause = {0, 1000 * 1000}; /* 1ms */
+        nanosleep(&pause, NULL);
+    }
+    return pending(client) == owed;
+}
+
+/* `wait_pending_callbacks` on the pump's client; what it runs is added to
+ * `executed`. */
+static inline int callback_pump_settle(callback_pump_t *pump, int32_t owed) {
+    for (int i = 0; i < CALLBACK_PUMP_TIMEOUT_MS; i++) {
+        if (owed == 0) {
+            callback_pump_execute(pump);
+        }
+        if (pump->pending(pump->client) == owed) {
+            return 1;
+        }
+        struct timespec pause = {0, 1000 * 1000}; /* 1ms */
+        nanosleep(&pause, NULL);
+    }
+    return pump->pending(pump->client) == owed;
 }
 
 /* Fails the test with the error's message when a fallible call stored an
@@ -231,7 +313,7 @@ static inline int64_t consumer_current_lag(kafka_consumer_Consumer_t *consumer,
                                            const kafka_common_TopicPartition_t *tp) {
     kafka_common_Error_t *err = NULL;
     int64_t out = 0;
-    int8_t present = kafka_consumer_Consumer_current_lag(consumer, tp, &out, &err);
+    int8_t present = kafka_consumer_Consumer_current_lag(consumer, tp, &out, NULL, &err);
     assert_ok(err, "current_lag");
     TEST_ASSERT_EQUAL_INT8(1, present);
     return out;

@@ -112,6 +112,10 @@ pub(crate) fn box_resource_pattern_filter(
 ///   supplied `name`, including a matching prefixed and wildcards patterns. If any other resource
 ///   pattern type, the filter will match only patterns with the same type.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("resourceType") if `resource_type` is `NULL`.
@@ -326,6 +330,10 @@ pub unsafe extern "C" fn kafka_common_resource_ResourcePatternFilter_find_indefi
 }
 
 /// Returns the text form of the filter.
+///
+/// # Returns
+///
+/// The text form of the filter.
 ///
 /// # Safety
 ///

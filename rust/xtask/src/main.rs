@@ -14,8 +14,18 @@
 
 mod api_compat;
 mod bump_version;
+// The C-header doc translator of `build.rs`, compiled here only so that its
+// unit tests run with the workspace's (`cargo test --workspace`).
+#[cfg(test)]
+#[path = "../../build_support/c_doc.rs"]
+mod c_doc;
+// Which C exports `confluent_kafka.h` leaves to the bindings header: the rule
+// `build.rs` applies, shared with `lint-custom` (`check-c-header-callback-queue`).
+#[path = "../../build_support/c_header.rs"]
+mod c_header;
 mod config_consts;
 mod config_types;
+mod debug_string_table;
 mod dotnet_java_name_baseline;
 mod error_hierarchy;
 mod error_predicates;
@@ -80,6 +90,7 @@ fn main() -> anyhow::Result<()> {
         Some("check-generated") => check_generated()?,
         Some("generate-error-codes") => generate_error_codes()?,
         Some("generate-error-predicates") => error_predicates::generate_error_predicates()?,
+        Some("generate-debug-string") => debug_string_table::generate(&env::args().skip(2).collect::<Vec<_>>())?,
         Some("generate-admin-options") => admin_gen::options::generate(Path::new(REPO_ROOT))?,
         Some("generate-admin-results") => admin_gen::results::generate(Path::new(REPO_ROOT))?,
         Some("java-deprecated") => java_deprecated()?,
@@ -189,6 +200,7 @@ fn check_generated() -> anyhow::Result<()> {
     check_message_specs_in_sync()?;
     check_error_codes_up_to_date()?;
     error_predicates::check_error_predicates_up_to_date()?;
+    debug_string_table::check_up_to_date()?;
     check_admin_options_up_to_date()?;
     check_admin_results_up_to_date()?;
     check_java_api_up_to_date()?;
@@ -2880,6 +2892,8 @@ fn print_help() {
 
   generate-error-codes  Regenerate the error-code constants for the multilanguage test harness
   generate-error-predicates  Regenerate the C exports of Error's predicates (src/ffi/error_predicates.rs)
+  generate-debug-string  Print the escape table of c/examples/debug_string.h and the cases of its test,
+                  from the pinned toolchain's {{:?}} (--write: rewrite them in both files)
   generate-admin-options  Regenerate the admin *Options Python classes from the Java sources
   generate-admin-results  Regenerate the admin *Result Python classes from the Java sources
   java-deprecated List the Java client's @Deprecated API in ../design/current/java-deprecated.txt
@@ -2912,6 +2926,8 @@ fn print_help() {
                     check-ffi-translation                 every public Rust item has its C counterpart
                     check-api-docs                        public API docs list parameters, returns and errors
                     check-ffi-null-checks                 no C argument is read before its NULL check
+                    check-ffi-enum-values                 every enumerator of a C enum has an explicit value
+                    check-c-header-callback-queue         confluent_kafka.h holds nothing of the callback queue
                   With a rule name only that rule runs; `--no-baseline` ignores
                   xtask/ffi-baseline.txt and xtask/doc-baseline.txt so every
                   finding is shown
@@ -2955,12 +2971,14 @@ fn print_help() {
                     --msrv                install and build with the crate's minimum supported Rust version
                     --release             build and run the smoke test in release mode
   api-compat      Compare the public surface with a release tag: the Rust API with
-                  cargo-semver-checks (default features), the C ABI with libabigail's
-                  abidiff (an added function passes, any other change is breaking) and
-                  the header's callback typedefs; a breaking change fails unless the
-                  Cargo.toml version allows it over the tag's
+                  cargo-semver-checks (default features); a breaking change fails unless
+                  the Cargo.toml version allows it over the tag's
                     --baseline TAG (default $API_COMPAT_BASELINE, else the highest
                     rust/vX.Y.Z or vX.Y.Z tag not above the current version)
+                    --c-abi       also compare the C ABI, which is experimental, with
+                                  libabigail's abidiff (an added function passes, any
+                                  other change is breaking) and the header's callback
+                                  typedefs and prototypes
   bump-version    Set one version on the Rust crates released together, Cargo.lock and
                   the Python packages: semver in Cargo manifests, PEP 440 in Python
                     e.g. cargo xtask bump-version 0.3.0-rc.1 (Python gets 0.3.0rc1);
@@ -3074,7 +3092,7 @@ Usage:
   cargo xtask producer-perf-test
   cargo xtask integrity-test
   cargo xtask package-check
-  cargo xtask api-compat [--baseline TAG]
+  cargo xtask api-compat [--baseline TAG] [--c-abi]
   cargo xtask bump-version X.Y.Z[-alpha.N|-beta.N|-dev.N|-rc.N] [--python-version PEP440] [--dotnet-version SEMVER] [--javascript-version SEMVER]
                            [--agent COMMAND] [--model MODEL] [--timeout SECS] [--no-agent]
   cargo xtask chaos [FLAGS | --help]

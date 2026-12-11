@@ -106,6 +106,10 @@ unsafe fn deliver(
 /// - `offset` - The offset
 /// - `timestamp` - The timestamp
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` If the offset or timestamp is negative
@@ -135,6 +139,10 @@ pub unsafe extern "C" fn kafka_consumer_OffsetAndTimestamp_new(
 /// - `offset` - The offset
 /// - `timestamp` - The timestamp
 /// - `leader_epoch` - The leader epoch
+///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
 ///
 /// # Errors
 ///

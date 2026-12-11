@@ -64,6 +64,7 @@ use crate::consumer::ConsumerGroupMetadata;
 use crate::consumer::OffsetAndMetadata;
 
 use super::Callback;
+use super::callback::PropagatingCallback;
 
 // =========================================================================
 // PHASE-7 METHOD ACCOUNTING (`definition-of-done.md` §2)
@@ -416,12 +417,16 @@ impl Completion {
             // error path does (`KafkaProducer::handle_api_error`).
             if let Some(cb) = callback {
                 let null_metadata = RecordMetadata::new(topic_partition, -1, -1, RecordBatch::NO_TIMESTAMP, -1, -1);
+                let _propagating = PropagatingCallback::enter();
                 cb.on_completion(Some(&null_metadata), Some(&e));
             }
         } else {
             result.set(offset, RecordBatch::NO_TIMESTAMP, None);
             // `MockProducer.Completion#complete`: fire the callback with the record's metadata.
+            // Java has no `try` around it, here or above: what the callback throws leaves the
+            // completing call, before `done()`.
             if let Some(cb) = callback {
+                let _propagating = PropagatingCallback::enter();
                 cb.on_completion(Some(&metadata), None);
             }
         }
@@ -1382,14 +1387,7 @@ impl<K: Send + Sync, V: Send + Sync> Producer<K, V> for MockProducer<K, V> {
         let tp = TopicPartition::new(record.topic().to_string(), partition);
 
         let result = Arc::new(ProduceRequestResult::new(tp.clone()));
-        let future = Arc::new(FutureRecordMetadata::new(
-            Arc::clone(&result),
-            0,
-            RecordBatch::NO_TIMESTAMP,
-            0,
-            0,
-            &SystemTime,
-        ));
+        let future = FutureRecordMetadata::new(Arc::clone(&result), 0, RecordBatch::NO_TIMESTAMP, 0, 0, &SystemTime);
 
         let offset = next_offset(&mut inner.offsets, &tp);
         let base_offset = 0i64.max(offset - i64::from(i32::MAX));
@@ -1415,7 +1413,7 @@ impl<K: Send + Sync, V: Send + Sync> Producer<K, V> for MockProducer<K, V> {
             inner.completions.push_back(completion);
         }
 
-        Ok(KafkaFuture::new(future))
+        Ok(future.into_kafka_future())
     }
 
     async fn flush(&self) -> Result<(), Error> {
@@ -2040,6 +2038,30 @@ mod tests {
         assert_eq!(2, auto.history().len());
 
         assert_eq!(vec![1, 0, 1], *seen.lock().unwrap());
+    }
+
+    /// `MockProducer.Completion#complete` calls the callback with no `try`, so
+    /// the callback of a record the mock completes, successfully or with an
+    /// error, runs marked as one whose failure leaves the completing call
+    /// ([`PropagatingCallback`]); the mark ends with the callback.
+    #[tokio::test]
+    async fn test_completion_marks_its_callback_as_propagating() {
+        use super::super::callback::callback_failure_propagates;
+
+        let producer = build_mock_producer(false);
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..2 {
+            let sink = Arc::clone(&seen);
+            let callback: Box<dyn Callback> =
+                Box::new(move |_metadata: Option<&RecordMetadata>, _error: Option<&Error>| {
+                    sink.lock().unwrap().push(callback_failure_propagates());
+                });
+            producer.send_with_callback(record1(), Some(callback)).await.unwrap();
+        }
+        assert!(producer.complete_next());
+        assert!(producer.error_next(Error::local_illegal_argument("dummy error")));
+        assert_eq!(vec![true, true], *seen.lock().unwrap());
+        assert!(!callback_failure_propagates());
     }
 
     // -----------------------------------------------------------------------
