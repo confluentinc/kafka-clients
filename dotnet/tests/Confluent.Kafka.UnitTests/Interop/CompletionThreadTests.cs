@@ -554,5 +554,50 @@ public sealed class CompletionThreadTests
         Assert.Equal(0, Volatile.Read(ref owed));
     }
 
+    // The hook's hold ends once a drain ran nothing with no hook fired since it began, whatever the client still owes.
+    // The core's count stays above 0 for a moment after a callback ran (a hook call that has not returned yet, a task
+    // that has queued its callback and not ended yet), and no later hook would end a hold kept for that: the
+    // collector would never destroy the client.
+    [Fact]
+    public void TheHooksHold_EndsOnceADrainRanNothing_WhateverTheClientStillOwes()
+    {
+        object client = new object();
+        int queued = 1;
+        int owed = 1;
+        int heldWhileTheCallbackRan = 0;
+        CompletionThread? thread = null;
+        thread = new CompletionThread(
+            UniqueName(),
+            () =>
+            {
+                if (Interlocked.Exchange(ref queued, 0) == 0)
+                {
+                    return 0;
+                }
+
+                Interlocked.Exchange(ref heldWhileTheCallbackRan, thread!.HoldsClient ? 1 : 0);
+                return 1;
+            },
+            () => Volatile.Read(ref owed),
+            () => client);
+        try
+        {
+            CompletionThread.NotifyHook(thread.NotifyOpaque);
+
+            Assert.True(
+                SpinWait.SpinUntil(() => !thread.HoldsClient, s_deadline),
+                "the hold was kept after the callback ran, although no hook fired since");
+            Assert.Equal(0, Volatile.Read(ref queued));
+            Assert.Equal(1, Volatile.Read(ref heldWhileTheCallbackRan));
+            Assert.Equal(1, Volatile.Read(ref owed));
+        }
+        finally
+        {
+            Interlocked.Exchange(ref owed, 0);
+            thread.Dispose();
+            thread.ReleaseNotifyOpaque();
+        }
+    }
+
     private static string UniqueName() => "completion-thread-test-" + Guid.NewGuid().ToString("N");
 }

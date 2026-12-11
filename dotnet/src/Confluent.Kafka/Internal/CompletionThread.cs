@@ -30,8 +30,8 @@ namespace Confluent.Kafka.Internal;
 /// <para>
 /// The thread and the hook hold the client weakly, so that a client nothing refers to is collected and destroyed. A
 /// client that keeps its callbacks alive (<c>keepAlive</c>) is held strongly from the hook that announces queued
-/// callbacks until a drain finds nothing owed, so a callback queued for a client nobody refers to still runs before
-/// the collector destroys the client, which would drop it.
+/// callbacks until a drain runs nothing with no hook fired since it began, so a callback queued for a client nobody
+/// refers to still runs before the collector destroys the client, which would drop it.
 /// </para>
 /// </summary>
 internal sealed class CompletionThread : IDisposable
@@ -70,7 +70,8 @@ internal sealed class CompletionThread : IDisposable
 
     private int _opaqueReleased;
 
-    // The client, held from the hook announcing queued callbacks until a drain finds nothing owed (keepAlive).
+    // The client, held from the hook announcing queued callbacks until a drain runs nothing with no hook fired since
+    // it began (keepAlive).
     private object? _held;
 
     // owed: what the client still owes (callbacks and calls in flight), which the last drain runs down to 0; none when
@@ -198,18 +199,31 @@ internal sealed class CompletionThread : IDisposable
             int ran;
             do
             {
+                // The thread has ended, so nothing else clears the hook's mark: a hook that fires from here on is
+                // seen by the release below.
+                lock (_gate)
+                {
+                    _signaled = false;
+                }
+
                 ran = Drain();
                 RunPosted();
             }
             while (ran > 0);
 
-            ReleaseIfNothingOwed();
+            ReleaseIfNothingQueued();
         }
     }
 
-    // Releases the client the hook held once nothing is owed, under the lock the hook holds it under: a callback queued
-    // after the count was read fires the hook, which holds the client again.
-    private void ReleaseIfNothingOwed()
+    // Lets go of the client the hook held, after a drain that ran nothing, unless a hook has fired since that drain
+    // began: the callbacks the hook announced have run. It is decided under the lock the hook holds the client under,
+    // so a hook that fires later holds the client again, and one that fired meanwhile keeps it for the next drain.
+    // What the client still owes is not asked. A callback still to be queued belongs to an operation that holds the
+    // client itself, or is queued inside a call of the caller's, whose hook runs before that call returns. And the
+    // count is too high for a moment after a callback ran (a hook call that has not returned yet, a task that has
+    // queued its callback and not ended yet): a client kept for that would be kept until the next hook, which may
+    // never come, so the collector would never destroy it.
+    private void ReleaseIfNothingQueued()
     {
         if (Volatile.Read(ref _held) is null)
         {
@@ -218,7 +232,7 @@ internal sealed class CompletionThread : IDisposable
 
         lock (_gate)
         {
-            if (_held is not null && Owed() == 0)
+            if (!_signaled)
             {
                 _held = null;
             }
@@ -237,7 +251,11 @@ internal sealed class CompletionThread : IDisposable
             }
             while (ran > 0 && !StopOrTeardownRequested());
 
-            ReleaseIfNothingOwed();
+            // A stop or a teardown that ended the loop leaves the client to the last drain below.
+            if (ran == 0)
+            {
+                ReleaseIfNothingQueued();
+            }
         }
 
         // The client's _destroy runs no callback: every callback the client still owes runs here, before the thread
