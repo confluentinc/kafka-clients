@@ -376,8 +376,10 @@ pub unsafe extern "C" fn kafka_CancellationToken_cancel(self_: *const kafka_Canc
     // `kafka_CancellationToken_new`; the reference is used only during this call, and the token is
     // thread-safe, so a shared reference while other threads wait is sound.
     let inner = unsafe { require_ref::<_, TokenInner>(self_, "self_") };
-    let first = !std::mem::replace(&mut inner.hooks().cancelled, true);
+    // The token first: a hook `on_cancel` runs at once, on seeing the flag below, must read the
+    // token cancelled, as the hooks this call runs do.
     inner.token.cancel();
+    let first = !std::mem::replace(&mut inner.hooks().cancelled, true);
     if !first {
         return;
     }
@@ -878,6 +880,45 @@ mod tests {
             kafka_CancellationToken_destroy(token);
         }
         assert_eq!(*ran.0.lock().unwrap(), [(7, true)]);
+    }
+
+    #[test]
+    fn a_hook_registered_while_cancel_runs_reads_the_token_cancelled() {
+        for _ in 0..500 {
+            let token = kafka_CancellationToken_new();
+            let ran = Arc::new(Ran::default());
+            let state = HookState { ran: Arc::clone(&ran), n: 1, token };
+            let token_ptr = crate::ffi::callback_queue::SendPtr(token.cast());
+            let state_ptr = crate::ffi::callback_queue::SendPtr(&state as *const HookState as *mut c_void);
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let canceller = {
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let token_ptr = token_ptr;
+                    start.wait();
+                    // SAFETY: Test code: the token outlives this thread, joined before it is destroyed.
+                    unsafe { kafka_CancellationToken_cancel(token_ptr.get() as *const _) };
+                })
+            };
+            let registrar = std::thread::spawn(move || {
+                let (token_ptr, state_ptr) = (token_ptr, state_ptr);
+                start.wait();
+                // SAFETY: Test code: the token and the `HookState` outlive both threads, joined
+                // before either is dropped.
+                unsafe {
+                    kafka_CancellationToken_on_cancel(token_ptr.get() as *const _, Some(record_hook), state_ptr.get())
+                };
+            });
+            canceller.join().unwrap();
+            registrar.join().unwrap();
+            assert_eq!(
+                *ran.0.lock().unwrap(),
+                [(1, true)],
+                "the hook runs once, by the cancel or at once, the token cancelled either way"
+            );
+            // SAFETY: no thread uses the token any more.
+            unsafe { kafka_CancellationToken_destroy(token) };
+        }
     }
 
     /// A hook that blocks until the test releases it.
