@@ -120,6 +120,10 @@ pub(crate) unsafe fn consumer_config_ref<'a>(
 ///
 /// - `props` - The consumer configuration properties
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_config_error` if a value is invalid, the settings

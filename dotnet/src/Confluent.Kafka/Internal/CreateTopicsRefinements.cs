@@ -75,7 +75,7 @@ internal sealed class CreateTopicsRefinements
             future = NativeAdminClient.CallAccessor(Result, accessor, name.Pointer);
         }
 
-        IKafkaFutureImpl<T> source = NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Owned(future), convert, Flavour);
+        IKafkaFutureImpl<T> source = NativeFutureSource<T>.Start(SafeKafkaFutureHandle.Owned(future), convert, Flavour, Result.Client);
         if (!Values.TryGetValue(topic, out IKafkaFutureImpl<object?>? key))
         {
             return source;

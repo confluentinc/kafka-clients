@@ -56,6 +56,10 @@ unsafe fn handle<'a>(
 
 /// Returns a future; its `get` delivers a `kafka_admin_FeatureMetadata_t *` owned by the future.
 ///
+/// # Returns
+///
+/// A future; its `get` delivers a `kafka_admin_FeatureMetadata_t *` owned by the future.
+///
 /// # Safety
 ///
 /// `self_` must be a live result handle.

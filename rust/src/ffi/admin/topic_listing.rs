@@ -98,6 +98,10 @@ pub(crate) unsafe fn destroy_topic_listing_element(element: *mut c_void) {
 /// - `topic_id` - The topic id.
 /// - `internal` - Whether the topic is internal to Kafka
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `name` is `NULL`
@@ -133,6 +137,10 @@ pub unsafe extern "C" fn kafka_admin_TopicListing_new(
 
 /// Returns the name of the topic.
 ///
+/// # Returns
+///
+/// The name of the topic.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-listing handle. The returned string is borrowed, valid as long
@@ -147,6 +155,10 @@ pub unsafe extern "C" fn kafka_admin_TopicListing_name(self_: *const kafka_admin
 }
 
 /// Returns the id of the topic.
+///
+/// # Returns
+///
+/// The id of the topic.
 ///
 /// # Safety
 ///
@@ -164,6 +176,10 @@ pub unsafe extern "C" fn kafka_admin_TopicListing_topic_id(
 
 /// Returns 1 if the topic is internal, else 0.
 ///
+/// # Returns
+///
+/// 1 if the topic is internal, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-listing handle.
@@ -176,6 +192,10 @@ pub unsafe extern "C" fn kafka_admin_TopicListing_is_internal(self_: *const kafk
 }
 
 /// Returns the text form of the listing.
+///
+/// # Returns
+///
+/// The text form of the listing.
 ///
 /// # Safety
 ///

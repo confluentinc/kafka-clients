@@ -132,6 +132,10 @@ unsafe fn handle<'a>(
 /// `value.serializer.encoding` and `serializer.encoding` properties are
 /// ignored.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -145,6 +149,11 @@ pub extern "C" fn kafka_common_serialization_StringSerializer_new() -> *mut kafk
 }
 
 /// Returns the serializer as a `Serializer`. Its `data` is a
+/// NUL-terminated UTF-8 `const char *`.
+///
+/// # Returns
+///
+/// The serializer as a `Serializer`. Its `data` is a
 /// NUL-terminated UTF-8 `const char *`.
 ///
 /// # Safety

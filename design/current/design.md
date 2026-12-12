@@ -1105,16 +1105,28 @@ by-design gaps, all closure parameters whose C shape the lint cannot derive):
   standalone invoker (`ConsumerRebalanceListener_on_partitions_*`,
   `OffsetCommitCallback_on_complete*`), which is routed by the id alone.
   The producer's delivery callback follows the same protocol, although
-  `onCompletion` is not `async` in Rust: `kafka_producer_Callback_on_completion_fn_t`
-  takes a trailing `callback_id` and reports through
+  `onCompletion` is not `async` in Rust: the asynchronous
+  `kafka_producer_Callback_on_completion_async_fn_t` takes a trailing
+  `callback_id` and reports through
   `kafka_producer_Producer__set_callback_result(producer, callback_id, NULL, error)`,
-  inline or later from any thread. The record's C future completes with the
+  inline or later from any thread, while the synchronous
+  `kafka_producer_Callback_on_completion_fn_t` is complete when it returns and
+  stores its error in a trailing `out_err`. The record's C future completes with the
   record's own outcome, and `flush`, `commit_transaction`, `abort_transaction`
   and `close` return, only once the callbacks of the records they cover
   reported, as Java fires the callbacks before `produceFuture.done()` and
   joins its I/O thread on close; a blocking form runs the producer's callback
   queue on the waiting thread meanwhile. A reported error is Java's throwing
-  `onCompletion`: logged, failing nothing. `close`'s timeout bounds only the
+  `onCompletion`: logged, failing nothing, for every record, since the
+  asynchronous callback is queued and runs after the completion that fired it
+  (a declared difference where Java's throw leaves the call:
+  `kafka_producer_Callback_new_async` in `doc-contract-changes.md`). The error a synchronous callback
+  stores is logged the same way on the I/O task; where Java calls
+  `onCompletion` with no `try` (a record failing inside `send`, a
+  `MockProducer` completing a record) it leaves the call that ran the
+  callback, as a typed unwind through the core (`ffi::common::CallbackThrow`)
+  that the export's guard stores in `out_err` (a `_cb` form or a queued send
+  delivers it to `cb`), so the mock never completes that record's future. `close`'s timeout bounds only the
   Rust close, the report wait after it is unbounded like Java's final
   `ioThread.join()`; `_destroy` resolves any report still missing, so no
   future or waiter hangs. Inside a delivery callback `flush` fails with Java's

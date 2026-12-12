@@ -36,21 +36,21 @@ pub struct kafka_common_resource_ResourceType_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_resource_ResourceType_e {
     /// `ResourceType::Unknown`: Java's `UNKNOWN`.
-    kafka_common_resource_ResourceType_UNKNOWN,
+    kafka_common_resource_ResourceType_UNKNOWN = 0,
     /// `ResourceType::Any`: Java's `ANY`.
-    kafka_common_resource_ResourceType_ANY,
+    kafka_common_resource_ResourceType_ANY = 1,
     /// `ResourceType::Topic`: Java's `TOPIC`.
-    kafka_common_resource_ResourceType_TOPIC,
+    kafka_common_resource_ResourceType_TOPIC = 2,
     /// `ResourceType::Group`: Java's `GROUP`.
-    kafka_common_resource_ResourceType_GROUP,
+    kafka_common_resource_ResourceType_GROUP = 3,
     /// `ResourceType::Cluster`: Java's `CLUSTER`.
-    kafka_common_resource_ResourceType_CLUSTER,
+    kafka_common_resource_ResourceType_CLUSTER = 4,
     /// `ResourceType::TransactionalId`: Java's `TRANSACTIONAL_ID`.
-    kafka_common_resource_ResourceType_TRANSACTIONAL_ID,
+    kafka_common_resource_ResourceType_TRANSACTIONAL_ID = 5,
     /// `ResourceType::DelegationToken`: Java's `DELEGATION_TOKEN`.
-    kafka_common_resource_ResourceType_DELEGATION_TOKEN,
+    kafka_common_resource_ResourceType_DELEGATION_TOKEN = 6,
     /// `ResourceType::User`: Java's `USER`.
-    kafka_common_resource_ResourceType_USER,
+    kafka_common_resource_ResourceType_USER = 7,
 }
 
 /// The value an `_err` twin returning [`kafka_common_resource_ResourceType_e`] returns beside the error it
@@ -199,6 +199,10 @@ pub extern "C" fn kafka_common_resource_ResourceType_user() -> *const kafka_comm
 
 /// Returns the C enumerator of a singleton, for a `switch`.
 ///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -291,6 +295,10 @@ pub unsafe extern "C" fn kafka_common_resource_ResourceType_from_string(
 
 /// Returns 1 if this resource type is UNKNOWN, else 0.
 ///
+/// # Returns
+///
+/// 1 if this resource type is UNKNOWN, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -305,6 +313,10 @@ pub unsafe extern "C" fn kafka_common_resource_ResourceType_is_unknown(
 }
 
 /// Returns the constant's name.
+///
+/// # Returns
+///
+/// The constant's name.
 ///
 /// # Safety
 ///

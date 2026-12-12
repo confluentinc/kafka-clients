@@ -168,6 +168,10 @@ pub unsafe extern "C" fn kafka_admin_NewPartitions_increase_to_with_new_assignme
 
 /// Returns the total number of partitions after the operation succeeds.
 ///
+/// # Returns
+///
+/// The total number of partitions after the operation succeeds.
+///
 /// # Safety
 ///
 /// `self_` must be a valid new-partitions handle.
@@ -207,6 +211,10 @@ pub unsafe extern "C" fn kafka_admin_NewPartitions_assignments(
 }
 
 /// Returns the text form of the new partitions.
+///
+/// # Returns
+///
+/// The text form of the new partitions.
 ///
 /// # Safety
 ///

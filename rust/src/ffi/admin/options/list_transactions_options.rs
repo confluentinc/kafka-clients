@@ -115,6 +115,10 @@ fn boxed(options: ListTransactionsOptions) -> *mut kafka_admin_ListTransactionsO
 
 /// `new ListTransactionsOptions()`: no filter, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -419,6 +423,10 @@ pub unsafe extern "C" fn kafka_admin_ListTransactionsOptions_filtered_transactio
 }
 
 /// Returns the options' `toString()` form.
+///
+/// # Returns
+///
+/// The options' `toString()` form.
 ///
 /// # Safety
 ///

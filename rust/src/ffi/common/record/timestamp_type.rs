@@ -39,9 +39,9 @@ pub struct kafka_common_record_TimestampType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_record_TimestampType_e {
-    kafka_common_record_TimestampType_NO_TIMESTAMP_TYPE,
-    kafka_common_record_TimestampType_CREATE_TIME,
-    kafka_common_record_TimestampType_LOG_APPEND_TIME,
+    kafka_common_record_TimestampType_NO_TIMESTAMP_TYPE = 0,
+    kafka_common_record_TimestampType_CREATE_TIME = 1,
+    kafka_common_record_TimestampType_LOG_APPEND_TIME = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_common_record_TimestampType_e`] returns beside the error it
@@ -99,6 +99,10 @@ pub(crate) unsafe fn value_of(
 
 /// Returns the `TimestampType.NO_TIMESTAMP_TYPE` singleton.
 ///
+/// # Returns
+///
+/// The `TimestampType.NO_TIMESTAMP_TYPE` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -109,6 +113,10 @@ pub extern "C" fn kafka_common_record_TimestampType_no_timestamp_type() -> *cons
 }
 
 /// Returns the `TimestampType.CREATE_TIME` singleton.
+///
+/// # Returns
+///
+/// The `TimestampType.CREATE_TIME` singleton.
 ///
 /// # Safety
 ///
@@ -121,6 +129,10 @@ pub extern "C" fn kafka_common_record_TimestampType_create_time() -> *const kafk
 
 /// Returns the `TimestampType.LOG_APPEND_TIME` singleton.
 ///
+/// # Returns
+///
+/// The `TimestampType.LOG_APPEND_TIME` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -131,6 +143,10 @@ pub extern "C" fn kafka_common_record_TimestampType_log_append_time() -> *const 
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -147,6 +163,10 @@ pub unsafe extern "C" fn kafka_common_record_TimestampType__enum(
 
 /// Returns the id of the type (Java's `id` field): `-1`, `0` or `1`.
 ///
+/// # Returns
+///
+/// The id of the type (Java's `id` field): `-1`, `0` or `1`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -161,6 +181,10 @@ pub unsafe extern "C" fn kafka_common_record_TimestampType_id(
 }
 
 /// Returns the name of the type (Java's `name` field).
+///
+/// # Returns
+///
+/// The name of the type (Java's `name` field).
 ///
 /// # Safety
 ///
@@ -183,6 +207,10 @@ pub unsafe extern "C" fn kafka_common_record_TimestampType_name(
 ///
 /// - `name` - The name of the type, as `kafka_common_record_TimestampType_to_string` prints it, or `NULL`,
 ///   which matches no type.
+///
+/// # Returns
+///
+/// The type whose name is `name` (`TimestampType.forName(String name)`).
 ///
 /// # Errors
 ///
@@ -213,6 +241,10 @@ pub unsafe extern "C" fn kafka_common_record_TimestampType_for_name(
 }
 
 /// Returns the text form of the type (`toString()`): its name.
+///
+/// # Returns
+///
+/// The text form of the type (`toString()`): its name.
 ///
 /// # Safety
 ///

@@ -55,6 +55,10 @@ pub(crate) unsafe fn quota_of<'a>(quota: *const kafka_common_metrics_Quota_t, pa
 /// - `bound` - The bound.
 /// - `upper` - `1` for an upper bound, `0` for a lower bound.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_metrics_Quota_destroy`.
@@ -69,6 +73,10 @@ pub extern "C" fn kafka_common_metrics_Quota_new(bound: f64, upper: i8) -> *mut 
 /// # Parameters
 ///
 /// - `upper_bound` - The bound.
+///
+/// # Returns
+///
+/// An upper-bound quota.
 ///
 /// # Safety
 ///
@@ -85,6 +93,10 @@ pub extern "C" fn kafka_common_metrics_Quota_upper_bound(upper_bound: f64) -> *m
 ///
 /// - `lower_bound` - The bound.
 ///
+/// # Returns
+///
+/// A lower-bound quota.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_metrics_Quota_destroy`.
@@ -95,6 +107,10 @@ pub extern "C" fn kafka_common_metrics_Quota_lower_bound(lower_bound: f64) -> *m
 }
 
 /// Returns `1` if this is an upper bound, `0` if a lower bound.
+///
+/// # Returns
+///
+/// `1` if this is an upper bound, `0` if a lower bound.
 ///
 /// # Safety
 ///
@@ -108,6 +124,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Quota_is_upper_bound(self_: *const
 }
 
 /// Returns the bound.
+///
+/// # Returns
+///
+/// The bound.
 ///
 /// # Safety
 ///
@@ -126,6 +146,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Quota_bound(self_: *const kafka_co
 ///
 /// - `value` - The value to check.
 ///
+/// # Returns
+///
+/// `1` if `value` is within the quota, `0` otherwise.
+///
 /// # Safety
 ///
 /// `self_` must be a valid quota handle.
@@ -141,6 +165,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Quota_acceptable(
 }
 
 /// Returns the text form of the quota.
+///
+/// # Returns
+///
+/// The text form of the quota.
 ///
 /// # Safety
 ///

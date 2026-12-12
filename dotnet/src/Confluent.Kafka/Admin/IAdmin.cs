@@ -1953,7 +1953,7 @@ public interface IAdmin : IDisposable
     /// <summary>
     /// Closes the client, <b>blocking the calling thread</b> without a bound until the operations in flight have
     /// completed — Java's <c>close()</c>. Idempotent. On <see cref="MockAdminClient"/> it does nothing, as Java's mock;
-    /// <see cref="IDisposable.Dispose"/> frees the mock.
+    /// <see cref="IDisposable.Dispose"/> closes the mock, which the garbage collector then destroys.
     /// </summary>
     /// <remarks>
     /// Called from a future's continuation on the client's thread it does not wait: the client is torn down once that

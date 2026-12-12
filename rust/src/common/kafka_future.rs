@@ -145,25 +145,38 @@ where
 /// This is the Rust equivalent of the abstract method set in Java's `KafkaFuture<T>`.
 /// Different internal types (e.g., `FutureRecordMetadata` for the producer)
 /// implement this trait and are wrapped in a `KafkaFuture<T>`.
+///
+/// Every method takes the `slot` the [`KafkaFuture`] carries: one shared
+/// implementation can then stand for several futures without an allocation
+/// each (a producer batch's result for each of its records, the slot being
+/// the record's index). Implementations backing a single future ignore it.
 pub(crate) trait KafkaFutureOps<T: Send>: Send + Sync {
     /// Await the result of this future.
-    fn get(&self) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>>;
+    fn get(&self, slot: u32) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>>;
 
     /// Await the result of this future with a timeout.
     fn get_with_timeout(
         &self,
+        slot: u32,
         timeout: Duration,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>>;
 
     /// Whether this future is complete.
-    fn is_done(&self) -> bool;
+    fn is_done(&self, slot: u32) -> bool;
+
+    /// The result, when the future is already complete, read without the
+    /// boxed future [`get`](Self::get) returns; `None` when it is pending or
+    /// the implementation cannot tell without waiting.
+    fn result_if_done(&self, _slot: u32) -> Option<Result<T, Error>> {
+        None
+    }
 
     /// Registers `callback` to run once with this future's result: on the
     /// code path that completes the future, after the result is stored, or at
     /// once on the calling task when the future is already complete. This is
     /// the hook behind the dependants of a future (`then_apply`, `all_of`),
     /// which Java's `CompletableFuture` completes the same way.
-    fn on_complete(self: Arc<Self>, callback: CompletionCallback<T>);
+    fn on_complete(self: Arc<Self>, slot: u32, callback: CompletionCallback<T>);
 }
 
 /// A callback registered with [`KafkaFutureOps::on_complete`], invoked with a
@@ -182,12 +195,19 @@ pub(crate) type CompletionCallback<T> = Box<dyn FnOnce(&Result<T, Error>) + Send
 #[doc(alias = "org.apache.kafka.common.KafkaFuture")]
 pub struct KafkaFuture<T: Send + 'static> {
     inner: Arc<dyn KafkaFutureOps<T>>,
+    /// Passed to every `inner` call (see [`KafkaFutureOps`]).
+    slot: u32,
 }
 
 impl<T: Send + 'static> KafkaFuture<T> {
     /// Create a new `KafkaFuture` wrapping an internal implementation.
     pub(crate) fn new(inner: Arc<dyn KafkaFutureOps<T>>) -> Self {
-        Self { inner }
+        Self { inner, slot: 0 }
+    }
+
+    /// A future backed by `inner` for its `slot` (see [`KafkaFutureOps`]).
+    pub(crate) fn with_slot(inner: Arc<dyn KafkaFutureOps<T>>, slot: u32) -> Self {
+        Self { inner, slot }
     }
 
     /// Returns a new `KafkaFuture` that is already completed with the given value.
@@ -204,7 +224,7 @@ impl<T: Send + 'static> KafkaFuture<T> {
     where
         T: Clone + Sync,
     {
-        Self { inner: Arc::new(CompletedFuture { result }) }
+        Self { inner: Arc::new(CompletedFuture { result }), slot: 0 }
     }
 
     /// Waits if necessary for this future to complete, and then returns its result.
@@ -218,7 +238,12 @@ impl<T: Send + 'static> KafkaFuture<T> {
     /// The error the underlying operation failed with.
     #[doc(alias = "org.apache.kafka.common.KafkaFuture#get")]
     pub fn get(&self) -> impl Future<Output = Result<T, Error>> + Send {
-        async move { self.inner.get().await }
+        async move {
+            match self.inner.result_if_done(self.slot) {
+                Some(result) => result,
+                None => self.inner.get(self.slot).await,
+            }
+        }
     }
 
     /// Waits if necessary for at most the given time for this future to
@@ -240,14 +265,14 @@ impl<T: Send + 'static> KafkaFuture<T> {
     /// - The error the underlying operation failed with.
     #[doc(alias = "org.apache.kafka.common.KafkaFuture#get")]
     pub fn get_with_timeout(&self, timeout: Duration) -> impl Future<Output = Result<T, Error>> + Send {
-        async move { self.inner.get_with_timeout(timeout).await }
+        async move { self.inner.get_with_timeout(self.slot, timeout).await }
     }
 
     /// Returns true if completed in any fashion: normally, exceptionally, or via
     /// cancellation.
     #[doc(alias = "org.apache.kafka.common.KafkaFuture#isDone")]
     pub fn is_done(&self) -> bool {
-        self.inner.is_done()
+        self.inner.is_done(self.slot)
     }
 
     /// Returns a new `KafkaFuture` that is completed when all the given futures
@@ -384,7 +409,7 @@ impl<T: Send + 'static> KafkaFuture<T> {
     where
         F: FnOnce(&Result<T, Error>) + Send + 'static,
     {
-        Arc::clone(&self.inner).on_complete(Box::new(callback));
+        Arc::clone(&self.inner).on_complete(self.slot, Box::new(callback));
     }
 
     /// The result of this future when it is already complete, read without
@@ -394,7 +419,7 @@ impl<T: Send + 'static> KafkaFuture<T> {
         if !self.is_done() {
             return None;
         }
-        self.inner.get().now_or_never()
+        self.inner.get(self.slot).now_or_never()
     }
 
     /// A view of this future whose value is `map` applied to this one's, each
@@ -426,22 +451,30 @@ struct LazyMapFuture<T: Send + 'static, R> {
 
 #[cfg(feature = "ffi")]
 impl<T: Clone + Send + 'static, R: Send + 'static> KafkaFutureOps<R> for LazyMapFuture<T, R> {
-    fn get(&self) -> Pin<Box<dyn std::future::Future<Output = Result<R, Error>> + Send + '_>> {
+    fn get(&self, _slot: u32) -> Pin<Box<dyn std::future::Future<Output = Result<R, Error>> + Send + '_>> {
         Box::pin(async move { self.source.get().await.map(&*self.map) })
     }
 
     fn get_with_timeout(
         &self,
+        _slot: u32,
         timeout: Duration,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<R, Error>> + Send + '_>> {
         Box::pin(async move { self.source.get_with_timeout(timeout).await.map(&*self.map) })
     }
 
-    fn is_done(&self) -> bool {
+    fn is_done(&self, _slot: u32) -> bool {
         self.source.is_done()
     }
 
-    fn on_complete(self: Arc<Self>, callback: CompletionCallback<R>) {
+    fn result_if_done(&self, _slot: u32) -> Option<Result<R, Error>> {
+        self.source
+            .inner
+            .result_if_done(self.source.slot)
+            .map(|result| result.map(&*self.map))
+    }
+
+    fn on_complete(self: Arc<Self>, _slot: u32, callback: CompletionCallback<R>) {
         let map = Arc::clone(&self.map);
         self.source.on_complete(move |result| match result {
             Ok(value) => callback(&Ok(map(value.clone()))),
@@ -470,7 +503,7 @@ fn apply_function<T, R>(function: &dyn BaseFunction<T, R>, value: T) -> Result<R
 
 impl<T: Send + 'static> Clone for KafkaFuture<T> {
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
+        Self { inner: Arc::clone(&self.inner), slot: self.slot }
     }
 }
 
@@ -490,24 +523,29 @@ struct CompletedFuture<T: Clone + Send + Sync + 'static> {
 }
 
 impl<T: Clone + Send + Sync + 'static> KafkaFutureOps<T> for CompletedFuture<T> {
-    fn get(&self) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>> {
+    fn get(&self, _slot: u32) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>> {
         let result = self.result.clone();
         Box::pin(async move { result })
     }
 
     fn get_with_timeout(
         &self,
+        _slot: u32,
         _timeout: Duration,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<T, Error>> + Send + '_>> {
         let result = self.result.clone();
         Box::pin(async move { result })
     }
 
-    fn is_done(&self) -> bool {
+    fn is_done(&self, _slot: u32) -> bool {
         true
     }
 
-    fn on_complete(self: Arc<Self>, callback: CompletionCallback<T>) {
+    fn result_if_done(&self, _slot: u32) -> Option<Result<T, Error>> {
+        Some(self.result.clone())
+    }
+
+    fn on_complete(self: Arc<Self>, _slot: u32, callback: CompletionCallback<T>) {
         callback(&self.result);
     }
 }

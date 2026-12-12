@@ -71,6 +71,10 @@ fn boxed(options: DescribeReplicaLogDirsOptions) -> *mut kafka_admin_DescribeRep
 
 /// `new DescribeReplicaLogDirsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

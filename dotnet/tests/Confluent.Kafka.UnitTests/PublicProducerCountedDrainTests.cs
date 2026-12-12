@@ -28,7 +28,7 @@ namespace Confluent.Kafka.UnitTests;
 
 /// <summary>
 /// The completion thread's drain is a use of the producer's handle: it is counted while it runs, a close does not
-/// refuse it, and once the handle is destroyed a drain is refused without calling into it.
+/// refuse it, and a drain after the close runs nothing.
 /// </summary>
 public sealed class PublicProducerCountedDrainTests
 {
@@ -39,7 +39,7 @@ public sealed class PublicProducerCountedDrainTests
     private static readonly TimeSpan s_deadline = TimeSpan.FromSeconds(30);
 
     [Fact]
-    public async Task Drain_IsCountedAsAUse_CloseDoesNotRefuseIt_AndTheDestroyDoes()
+    public async Task Drain_IsCountedAsAUse_AndCloseDoesNotRefuseIt()
     {
         MockProducer<byte[], byte[]> producer = new MockProducer<byte[], byte[]>(
             autoComplete: false, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
@@ -70,8 +70,8 @@ public sealed class PublicProducerCountedDrainTests
         await TestTimeout.Run(() => closing, s_deadline);
 
         Assert.Equal(0, UseCount(native));
-        Assert.True(Destroyed(native), "the destroy did not mark the handle destroyed");
         Assert.Equal(0, DrainOf(native)());
+        Assert.Equal(0, UseCount(native));
     }
 
     private static NativeProducer NativeOf(MockProducer<byte[], byte[]> producer) =>
@@ -84,12 +84,6 @@ public sealed class PublicProducerCountedDrainTests
     {
         object uses = UsesOf(native);
         return (int)uses.GetType().GetField("_count", Private)!.GetValue(uses)!;
-    }
-
-    private static bool Destroyed(NativeProducer native)
-    {
-        object uses = UsesOf(native);
-        return (bool)uses.GetType().GetField("_destroyed", Private)!.GetValue(uses)!;
     }
 
     private static bool CloseBegan(NativeProducer native) =>

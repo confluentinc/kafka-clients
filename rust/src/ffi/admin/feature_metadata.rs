@@ -93,6 +93,12 @@ fn sorted_feature_map<'a, V: 'a>(
 /// feature name and the value being a range of version levels supported by every broker in the
 /// cluster.
 ///
+/// # Returns
+///
+/// A map of finalized feature versions. Each entry in the map contains a key being a
+/// feature name and the value being a range of version levels supported by every broker in the
+/// cluster.
+///
 /// # Safety
 ///
 /// `self_` must be a valid feature-metadata handle. The returned map of `char *` feature names, in
@@ -138,6 +144,12 @@ pub unsafe extern "C" fn kafka_admin_FeatureMetadata_finalized_features_epoch(
 /// feature name and the value being a range of versions supported by a particular broker in the
 /// cluster.
 ///
+/// # Returns
+///
+/// A map of supported feature versions. Each entry in the map contains a key being a
+/// feature name and the value being a range of versions supported by a particular broker in the
+/// cluster.
+///
 /// # Safety
 ///
 /// `self_` must be a valid feature-metadata handle. The returned map of `char *` feature names, in
@@ -158,6 +170,10 @@ pub unsafe extern "C" fn kafka_admin_FeatureMetadata_supported_features(
 }
 
 /// Returns the text form of the feature metadata.
+///
+/// # Returns
+///
+/// The text form of the feature metadata.
 ///
 /// # Safety
 ///

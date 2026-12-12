@@ -95,6 +95,10 @@ pub(crate) unsafe fn sampled_stat_ref<'a>(
 /// - `initial_value` - The value each sample starts from.
 /// - `kind` - The subclass behaviour; taken over (an owned handle is consumed, a view is shared).
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `kind` must be a valid kind handle, not used again by the caller when it
@@ -116,6 +120,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_new(
 
 /// Returns the stat as the `Stat` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Stat` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -135,6 +143,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat__as_Stat(
 
 /// Returns the stat as the `Measurable` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Measurable` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -152,6 +164,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat__as_Measurable(
 }
 
 /// Returns the stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
+///
+/// # Returns
+///
+/// The stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
 ///
 /// # Safety
 ///
@@ -171,6 +187,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat__as_MetricValueP
 
 /// Returns the stat as the `MeasurableStat` interface; a sensor it is added to shares the stat.
 ///
+/// # Returns
+///
+/// The stat as the `MeasurableStat` interface; a sensor it is added to shares the stat.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -188,6 +208,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat__as_MeasurableSt
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///
@@ -639,6 +663,10 @@ unsafe fn sample_mut<'a>(
 /// - `initial_value` - The value the sample starts from and resets to.
 /// - `now` - The time the sample starts, in milliseconds.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with
@@ -659,6 +687,10 @@ pub extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_new(
 /// - `initial_value` - The value the sample starts from and resets to.
 /// - `now` - The time the sample starts, in milliseconds.
 /// - `time_window_ms` - The sample's own time window, -1 for the config's.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -728,6 +760,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_is_comple
 
 /// Returns the value the sample resets to.
 ///
+/// # Returns
+///
+/// The value the sample resets to.
+///
 /// # Safety
 ///
 /// `self_` must be a valid sample handle.
@@ -742,6 +778,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_initial_v
 }
 
 /// Returns the number of events recorded into the sample.
+///
+/// # Returns
+///
+/// The number of events recorded into the sample.
 ///
 /// # Safety
 ///
@@ -758,6 +798,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_event_cou
 
 /// Returns when the sample started, in milliseconds.
 ///
+/// # Returns
+///
+/// When the sample started, in milliseconds.
+///
 /// # Safety
 ///
 /// `self_` must be a valid sample handle.
@@ -772,6 +816,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_start_tim
 }
 
 /// Returns when the last event was recorded into the sample, in milliseconds.
+///
+/// # Returns
+///
+/// When the last event was recorded into the sample, in milliseconds.
 ///
 /// # Safety
 ///
@@ -788,6 +836,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_last_even
 
 /// Returns the accumulated value of the sample.
 ///
+/// # Returns
+///
+/// The accumulated value of the sample.
+///
 /// # Safety
 ///
 /// `self_` must be a valid sample handle.
@@ -802,6 +854,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_value(
 }
 
 /// Returns the sample's own time window, `-1` for the config's.
+///
+/// # Returns
+///
+/// The sample's own time window, `-1` for the config's.
 ///
 /// # Safety
 ///
@@ -886,6 +942,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_SampledStat_Sample_set_value
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///

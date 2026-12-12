@@ -113,7 +113,7 @@ pub(crate) use mock_client::{MockClient, RequestMatcher};
 pub(crate) use network_client::{NetworkClient, NetworkClientStatics};
 pub(crate) use network_client_utils::NetworkClientUtils;
 #[cfg(test)]
-pub(crate) use test_alloc_tracker::AllocTrackingGuard;
+pub(crate) use test_alloc_tracker::{AllocCounts, AllocTrackingGuard};
 
 // Include generated message definitions. They translate Java's generated
 // `org.apache.kafka.common.message` classes, whose package is not Public API.

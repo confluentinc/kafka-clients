@@ -19,7 +19,7 @@
 // added to a mock are held until its destroy and a record the FFI refuses is
 // released at once; an injected error is let go once the core holds no copy
 // of it, or at the destroy; a mock's poll makes no external buffer and no
-// header handle; and an open mock is never destroyed by a collection. Each
+// header handle; and an open mock nothing reaches is destroyed once collected too. Each
 // probe runs in a child with --expose-gc and the allocator's poisoning.
 
 const assert = require('node:assert/strict');
@@ -161,7 +161,7 @@ test('the error of a setPollException the core ignored, while a poll was pending
   assert.deepEqual(out.leaks, NO_LEAKS);
 });
 
-test('mocks made, used and closed are destroyed once collected; an open mock never is', () => {
+test('mocks made, used and closed are destroyed once collected, and so is one left open', () => {
   const out = probe(`
     const { MockConsumer, ConsumerRecord } = require(D + '/consumer');
     const { Node, PartitionInfo, TopicPartition, TopicPartitionMap } = require(D + '/common');
@@ -187,11 +187,10 @@ test('mocks made, used and closed are destroyed once collected; an open mock nev
       })();
       await settle();
       console.log(JSON.stringify({ stats: native.consumerStats() }));
-      // The open mock keeps Node running: the probe ends it.
-      process.exit(0);
+      // Destroyed, the open mock holds Node no more: the probe ends by itself.
     })();
   `);
   assert.equal(out.stats.consumersMade, 11);
-  assert.equal(out.stats.consumersFreed, 10);
+  assert.equal(out.stats.consumersFreed, 11);
   assert.equal(out.stats.mockRecordsMade - out.stats.mockRecordsFreed, 0);
 });

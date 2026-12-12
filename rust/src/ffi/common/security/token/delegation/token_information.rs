@@ -116,6 +116,10 @@ pub(crate) fn box_token_information(
 /// - `max_timestamp` - the latest expiry the token can be renewed to, in milliseconds since the epoch
 /// - `expiry_timestamp` - the expiry time, in milliseconds since the epoch
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `token_id` is `NULL`
@@ -172,6 +176,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 /// - `max_timestamp` - the latest expiry the token can be renewed to, in milliseconds since the epoch
 /// - `expiry_timestamp` - the expiry time, in milliseconds since the epoch
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `token_id` is `NULL`
@@ -220,6 +228,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 
 /// Returns the token owner.
 ///
+/// # Returns
+///
+/// The token owner.
+///
 /// # Safety
 ///
 /// `self_` must be a valid token-information handle. The returned principal is borrowed, valid as long as
@@ -238,6 +250,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 
 /// Returns the owner as `<type>:<name>`.
 ///
+/// # Returns
+///
+/// The owner as `<type>:<name>`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid token-information handle. The returned string is owned, freed with
@@ -254,6 +270,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 }
 
 /// Returns the principal that *asked* for the token.
+///
+/// # Returns
+///
+/// The principal that *asked* for the token.
 ///
 /// # Safety
 ///
@@ -273,6 +293,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 
 /// Returns the token requester as `<type>:<name>`.
 ///
+/// # Returns
+///
+/// The token requester as `<type>:<name>`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid token-information handle. The returned string is owned, freed with
@@ -289,6 +313,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 }
 
 /// Returns copies of the principals allowed to renew the token, in the order the broker reported.
+///
+/// # Returns
+///
+/// Copies of the principals allowed to renew the token, in the order the broker reported.
 ///
 /// # Safety
 ///
@@ -313,6 +341,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 
 /// Returns the renewers as `<type>:<name>` strings.
 ///
+/// # Returns
+///
+/// The renewers as `<type>:<name>` strings.
+///
 /// # Safety
 ///
 /// `self_` must be a valid token-information handle. The returned list is owned, freed with
@@ -330,6 +362,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 
 /// Returns the issue time, in milliseconds since the epoch.
 ///
+/// # Returns
+///
+/// The issue time, in milliseconds since the epoch.
+///
 /// # Safety
 ///
 /// `self_` must be a valid token-information handle.
@@ -344,6 +380,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 }
 
 /// Returns the expiry time, in milliseconds since the epoch.
+///
+/// # Returns
+///
+/// The expiry time, in milliseconds since the epoch.
 ///
 /// # Safety
 ///
@@ -386,6 +426,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 
 /// Returns the token id.
 ///
+/// # Returns
+///
+/// The token id.
+///
 /// # Safety
 ///
 /// `self_` must be a valid token-information handle. The returned string is borrowed, valid as long as
@@ -402,6 +446,11 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 }
 
 /// Returns the latest expiry the token can be renewed to, whatever the renewal period asks for, in
+/// milliseconds since the epoch.
+///
+/// # Returns
+///
+/// The latest expiry the token can be renewed to, whatever the renewal period asks for, in
 /// milliseconds since the epoch.
 ///
 /// # Safety
@@ -423,6 +472,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 ///
 /// - `principal` - the principal to check
 ///
+/// # Returns
+///
+/// 1 if `principal` is the owner or one of the renewers, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid token-information handle and `principal` a valid
@@ -443,6 +496,10 @@ pub unsafe extern "C" fn kafka_common_security_token_delegation_TokenInformation
 }
 
 /// Returns the text form of the token details.
+///
+/// # Returns
+///
+/// The text form of the token details.
 ///
 /// # Safety
 ///

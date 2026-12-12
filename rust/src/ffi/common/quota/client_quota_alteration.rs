@@ -125,6 +125,10 @@ pub(crate) fn box_client_quota_alteration(
 /// - `value` - if set then the existing value is updated, otherwise if `NAN` (Java's `null`),
 ///   the existing value is cleared
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `key` is `NULL`
@@ -190,6 +194,8 @@ pub unsafe extern "C" fn kafka_common_quota_ClientQuotaAlteration_Op_value(
     unsafe { op_ref(self_, "self_") }.value().unwrap_or(f64::NAN)
 }
 
+/// Returns the string form of this op.
+///
 /// # Returns
 ///
 /// the string form of this op.
@@ -233,6 +239,10 @@ pub unsafe extern "C" fn kafka_common_quota_ClientQuotaAlteration_Op_destroy(
 ///
 /// - `entity` - the entity whose config will be modified
 /// - `ops` - the alteration to perform
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -327,6 +337,8 @@ pub unsafe extern "C" fn kafka_common_quota_ClientQuotaAlteration_ops(
     box_list(elements, Some(destroy_boxed::<OpInner>))
 }
 
+/// Returns the string form of this alteration.
+///
 /// # Returns
 ///
 /// the string form of this alteration.

@@ -30,13 +30,13 @@ const HEADER =
 const QUEUE =
   'static void cbq_hold_update(napi_env env, Q* q) {\n' +
   '  if (q->stopped) return;\n' +
-  '  int hold = q->self_strong || q->pending > 0;\n' +
+  '  int hold = q->open_hold || q->pending > 0;\n' +
   '  if (hold) napi_ref_threadsafe_function(env, q->tsfn);\n' +
   '  else napi_unref_threadsafe_function(env, q->tsfn);\n' +
   '}\n' +
   'void cbq_call_begin(napi_env env, Q* q) {\n  q->pending++;\n  cbq_hold_update(env, q);\n}\n' +
   'void cbq_call_end(napi_env env, Q* q) {\n  q->pending--;\n  cbq_hold_update(env, q);\n}\n' +
-  'int cbq_closed(napi_env env, Q* q) {\n  q->self_strong = 0;\n  cbq_hold_update(env, q);\n  return 1;\n}\n';
+  'int cbq_closed(napi_env env, Q* q) {\n  q->open_hold = 0;\n  cbq_hold_update(env, q);\n  return 1;\n}\n';
 
 const FLUSH_COMPLETE =
   'static void flush_on_complete(kafka_common_Error_t* error, void* opaque) {\n' +
@@ -105,7 +105,7 @@ test('a reference or an unreference outside the hold update, or none in it, is a
   // The unreference cbq_closed made before calls were counted.
   r = run(
     FLUSH_COMPLETE + FLUSH + CLOSE,
-    QUEUE.replace('  q->self_strong = 0;\n', '  q->self_strong = 0;\n  napi_unref_threadsafe_function(env, q->tsfn);\n'),
+    QUEUE.replace('  q->open_hold = 0;\n', '  q->open_hold = 0;\n  napi_unref_threadsafe_function(env, q->tsfn);\n'),
   );
   assert.deepEqual(findings(r), [
     "native/callback_queue.c:17: unreferences the thread-safe function in cbq_closed, not in the hold update (cbq_hold_update): the hold is decided in one place, from the client's open state and its calls waiting for their answer",

@@ -151,6 +151,10 @@ pub unsafe extern "C" fn kafka_admin_DeleteRecordsResult_all(
 ///   kafka_common_KafkaFuture_t *` whose value is a `kafka_admin_DeletedRecords_t *`, copied during
 ///   the call
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `futures` is `NULL`

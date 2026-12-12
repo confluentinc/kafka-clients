@@ -31,6 +31,14 @@
 //! referenced. The safe rule is the one
 //! [`kafka_consumer_ConsumerGroupMetadata_new`] states: until the handle is
 //! destroyed and every operation it was passed to has completed.
+//!
+//! A client never calls a C implementation on one of its own threads: an
+//! operation that takes the handle (`sendOffsetsToTransaction`) reads the four
+//! values on the calling thread, before it returns, and uses that copy
+//! ([`group_metadata_for_call`]). Java's getters of an immutable class answer
+//! the same on every thread, and the copy is what keeps a client's `_destroy`
+//! from returning while a function of the caller's runs on a client thread
+//! (its strings would be in use after the call that read them returned).
 
 #![expect(non_camel_case_types)]
 
@@ -39,7 +47,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use crate::consumer::ConsumerGroupMetadata;
+use crate::consumer::{ConsumerGroupMetadata, ConsumerGroupMetadataImpl};
 use crate::ffi::callback_queue::SendPtr;
 use crate::ffi::ffi_guard;
 use crate::ffi::util::owned_c_string;
@@ -71,6 +79,8 @@ pub type kafka_consumer_ConsumerGroupMetadata_group_instance_id_fn_t =
 /// copies of its strings for the borrowed getters.
 struct ConsumerGroupMetadataInner {
     meta: Arc<dyn ConsumerGroupMetadata>,
+    /// Whether `meta` is a C implementation ([`CGroupMetadata`]).
+    is_c: bool,
     group_id_c: OnceLock<CString>,
     member_id_c: OnceLock<CString>,
     group_instance_id_c: OnceLock<Option<CString>>,
@@ -79,33 +89,39 @@ struct ConsumerGroupMetadataInner {
 /// Hands `meta` to C as an owned handle, freed with
 /// [`kafka_consumer_ConsumerGroupMetadata_destroy`].
 pub(crate) fn box_group_metadata(meta: Arc<dyn ConsumerGroupMetadata>) -> *mut kafka_consumer_ConsumerGroupMetadata_t {
+    box_inner(meta, false)
+}
+
+fn box_inner(meta: Arc<dyn ConsumerGroupMetadata>, is_c: bool) -> *mut kafka_consumer_ConsumerGroupMetadata_t {
     Box::into_raw(Box::new(ConsumerGroupMetadataInner {
         meta,
+        is_c,
         group_id_c: OnceLock::new(),
         member_id_c: OnceLock::new(),
         group_instance_id_c: OnceLock::new(),
     })) as *mut kafka_consumer_ConsumerGroupMetadata_t
 }
 
-/// Borrows the [`ConsumerGroupMetadata`] inside a handle.
-///
-/// Shared with the producer FFI so
-/// `kafka_producer_Producer_send_offsets_to_transaction` can take the very
-/// handle a consumer produced, mirroring Java's
-/// `producer.sendOffsetsToTransaction(offsets, consumer.groupMetadata())`.
+/// The [`ConsumerGroupMetadata`] inside a handle, for an operation of a
+/// client that may use it on the client's threads: a C implementation is read
+/// now, on the calling thread, into an owned copy (see the module docs), any
+/// other one is shared.
 ///
 /// # Safety
 ///
-/// `meta` must be a valid group-metadata handle, kept alive for `'a`.
-pub(crate) unsafe fn group_metadata_ref<'a>(
+/// `meta` must be a valid group-metadata handle, alive for the call.
+pub(crate) unsafe fn group_metadata_for_call(
     meta: *const kafka_consumer_ConsumerGroupMetadata_t,
     param: &'static str,
-) -> &'a Arc<dyn ConsumerGroupMetadata> {
-    // SAFETY: Per this function's `# Safety`, `meta` is a valid handle, i.e. a
-    // `ConsumerGroupMetadataInner` from `box_group_metadata`, kept alive for `'a`; nothing takes a
-    // `&mut` to it before `kafka_consumer_ConsumerGroupMetadata_destroy`, so the shared reborrow is
-    // valid for `'a`.
-    &unsafe { require_ref::<_, ConsumerGroupMetadataInner>(meta, param) }.meta
+) -> Arc<dyn ConsumerGroupMetadata> {
+    // SAFETY: Per this function's `# Safety`, `meta` is a valid handle alive for the call, as
+    // `inner_ref` requires; the reference does not outlive the call.
+    let inner = unsafe { inner_ref(meta, param) };
+    if inner.is_c {
+        Arc::new(ConsumerGroupMetadataImpl::copy_of(&*inner.meta))
+    } else {
+        Arc::clone(&inner.meta)
+    }
 }
 
 /// The handle's contents, for the getters.
@@ -224,12 +240,14 @@ impl ConsumerGroupMetadata for CGroupMetadata {
 ///
 /// The function pointers and `self_` must stay valid, and each string a
 /// function returns alive and unmodified, until the handle is destroyed and
-/// every operation it was passed to has completed; the functions must be
-/// safe to call from any thread, concurrently.
+/// every call it was passed to has returned; the functions must be safe to
+/// call from any thread, concurrently.
 ///
 /// The returned handle is owned by the caller, freed with
-/// `kafka_consumer_ConsumerGroupMetadata_destroy`. The caller owns `self_`; an operation may keep
-/// the implementation after it returns, as a `_cb` one does until its callback has fired.
+/// `kafka_consumer_ConsumerGroupMetadata_destroy`. The caller owns `self_`. An operation it is
+/// passed to (`kafka_producer_Producer_send_offsets_to_transaction`, in any of its forms) calls the
+/// functions only on the calling thread, before it returns, and keeps a copy of the values: none is
+/// called on a client thread.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_ConsumerGroupMetadata_new(
@@ -243,13 +261,10 @@ pub unsafe extern "C" fn kafka_consumer_ConsumerGroupMetadata_new(
     let generation_id = require_fn(generation_id, "generation_id");
     let member_id = require_fn(member_id, "member_id");
     let group_instance_id = require_fn(group_instance_id, "group_instance_id");
-    box_group_metadata(Arc::new(CGroupMetadata {
-        self_: SendPtr(self_),
-        group_id,
-        generation_id,
-        member_id,
-        group_instance_id,
-    }))
+    box_inner(
+        Arc::new(CGroupMetadata { self_: SendPtr(self_), group_id, generation_id, member_id, group_instance_id }),
+        true,
+    )
 }
 
 /// `groupId()`.
@@ -419,7 +434,9 @@ mod tests {
         // SAFETY: Test code: `handle` is an owned handle from `_new`, used here and destroyed once,
         // last; the returned strings are read before that.
         unsafe {
-            let meta = group_metadata_ref(handle, "handle");
+            let meta = &inner_ref(handle, "handle").meta;
+            // An operation's copy is read now and calls nothing of the caller's afterwards.
+            let copy = group_metadata_for_call(handle, "handle");
             assert_eq!(meta.group_id(), "g");
             assert_eq!(meta.member_id(), "m");
             assert_eq!(meta.generation_id(), 7);
@@ -433,6 +450,15 @@ mod tests {
             assert_eq!(kafka_consumer_ConsumerGroupMetadata_generation_id(handle), 7);
             assert!(kafka_consumer_ConsumerGroupMetadata_group_instance_id(handle).is_null());
             kafka_consumer_ConsumerGroupMetadata_destroy(handle);
+            assert_eq!(
+                (
+                    copy.group_id(),
+                    copy.generation_id(),
+                    copy.member_id(),
+                    copy.group_instance_id()
+                ),
+                ("g", 7, "m", None)
+            );
         }
 
         fixture.instance = Some(c"i".to_owned());

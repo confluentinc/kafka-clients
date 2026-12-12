@@ -137,7 +137,7 @@ internal sealed class AsyncDeliveryState : DeliveryState
         _pins.Release();
         if (failure is not null)
         {
-            KeepUntilDestroy();
+            KeepAfterFailure(failure);
         }
 
         Volatile.Write(ref _failure, failure);

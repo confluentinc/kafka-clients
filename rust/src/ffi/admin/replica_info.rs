@@ -92,6 +92,11 @@ pub extern "C" fn kafka_admin_ReplicaInfo_new(
 /// Returns the total size of the log segments in this replica in bytes. This value does not
 /// include the size of data stored in remote storage.
 ///
+/// # Returns
+///
+/// The total size of the log segments in this replica in bytes. This value does not
+/// include the size of data stored in remote storage.
+///
 /// # Safety
 ///
 /// `self_` must be a valid replica-info handle.
@@ -104,6 +109,12 @@ pub unsafe extern "C" fn kafka_admin_ReplicaInfo_size(self_: *const kafka_admin_
 }
 
 /// Returns the lag of the log's LEO with respect to the partition's high watermark (if it is the
+/// current log for the partition) or the current replica's LEO (if it is the future log for the
+/// partition).
+///
+/// # Returns
+///
+/// The lag of the log's LEO with respect to the partition's high watermark (if it is the
 /// current log for the partition) or the current replica's LEO (if it is the future log for the
 /// partition).
 ///
@@ -138,6 +149,10 @@ pub unsafe extern "C" fn kafka_admin_ReplicaInfo_is_future(self_: *const kafka_a
 }
 
 /// Returns the text form of the replica info.
+///
+/// # Returns
+///
+/// The text form of the replica info.
 ///
 /// # Safety
 ///

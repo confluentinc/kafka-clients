@@ -101,6 +101,10 @@ pub(crate) unsafe fn destroy_config_element(element: *mut c_void) {
 /// - `entries` - a borrowed list of `const kafka_admin_ConfigEntry_t *`, copied; a later entry with
 ///   the same name replaces an earlier one, as in Java
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `entries` must be a valid list whose elements are valid config-entry handles, all kept
@@ -184,6 +188,10 @@ pub unsafe extern "C" fn kafka_admin_Config_get(
 }
 
 /// Returns the config's string form, as Java's `toString()`.
+///
+/// # Returns
+///
+/// The config's string form, as Java's `toString()`.
 ///
 /// # Safety
 ///

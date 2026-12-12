@@ -51,8 +51,8 @@ use crate::common::utils::Time;
 use crate::common::utils::internals::ByteBufferOutputStream;
 use crate::common::utils::internals::LogContext;
 use crate::kafka_trace;
-use crate::producer::Callback;
 use crate::producer::RecordMetadata;
+use crate::producer::callback::RecordCallback;
 use crate::producer::internals::BufferPool;
 use crate::producer::internals::ChunkedByteBufferOutputStream;
 use crate::producer::internals::PartitionerConfig;
@@ -194,7 +194,7 @@ impl ChunkedRecordAccumulator {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         max_time_to_block: i64,
         now_ms: i64,
         cluster: &Cluster,
@@ -231,7 +231,7 @@ impl ChunkedRecordAccumulator {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         max_time_to_block: i64,
         now_ms: i64,
         cluster: &Cluster,
@@ -647,7 +647,7 @@ impl ChunkedRecordAccumulator {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: &[RecordHeader],
-        callback: Option<Box<dyn Callback>>,
+        callback: Option<RecordCallback>,
         deque: &mut VecDeque<ProducerBatch>,
         topic: &Arc<str>,
         partition: i32,
@@ -2922,7 +2922,12 @@ mod tests {
                 .unwrap();
             crate::AllocTrackingGuard::count()
         };
-        assert!(full_count > 0, "the tracker must actually be measuring");
+        // A steady-state append may allocate nothing, so the proof that the
+        // tracker is on is an allocation of its own.
+        assert!(
+            crate::AllocTrackingGuard::is_measuring(),
+            "the tracker must actually be measuring"
+        );
         assert_eq!(
             full_count, chunked_count,
             "the incremental strategy must add no per-record allocation to a steady-state append; got {full_count} \

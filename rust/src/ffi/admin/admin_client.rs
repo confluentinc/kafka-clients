@@ -17,7 +17,7 @@
 //! `kafka_admin_AdminClient_t`; `create` returns the `kafka_admin_Admin_t`
 //! Rust's `Box<dyn Admin>` stands for.
 
-use crate::admin::AdminClient;
+use crate::admin::KafkaAdminClient;
 use crate::ffi::admin::admin_client_config::{admin_client_config_ref, kafka_admin_AdminClientConfig_t};
 use crate::ffi::admin::{AdminClassHandle, kafka_admin_Admin_t};
 use crate::ffi::common::deliver_value;
@@ -66,7 +66,7 @@ pub unsafe extern "C" fn kafka_admin_AdminClient_create(
     // which is as long as the reference is used (`AdminClassHandle::new` runs the closure before
     // returning), as `admin_client_config_ref` requires.
     let config = unsafe { admin_client_config_ref(config, "config") };
-    let result = AdminClassHandle::new(|| AdminClient::create(config.build()?));
+    let result = AdminClassHandle::new(|| KafkaAdminClient::new(config.build()?));
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid slot, as `deliver_value` requires.
     unsafe { deliver_value(result, out_err, |handle| Box::into_raw(handle) as *mut kafka_admin_Admin_t) }
 }

@@ -210,6 +210,10 @@ unsafe fn list_topic_partition_infos(list: *const kafka_List_t, param: &'static 
 /// - `partitions` - A list of partitions where the index represents the partition id and the
 ///   element contains leadership and replica information for that partition.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `name` is `NULL`
@@ -258,6 +262,10 @@ pub unsafe extern "C" fn kafka_admin_TopicDescription_new(
 ///   element contains leadership and replica information for that partition.
 /// - `authorized_operations` - authorized operations for this topic, or empty set if this is not
 ///   known.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -312,6 +320,10 @@ pub unsafe extern "C" fn kafka_admin_TopicDescription_with_authorized_operations
 ///   known.
 /// - `topic_id` - the topic id
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `name` is `NULL`
@@ -360,6 +372,10 @@ pub unsafe extern "C" fn kafka_admin_TopicDescription_with_authorized_operations
 
 /// Returns the name of the topic.
 ///
+/// # Returns
+///
+/// The name of the topic.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-description handle. The returned string is borrowed, valid as
@@ -394,6 +410,10 @@ pub unsafe extern "C" fn kafka_admin_TopicDescription_is_internal(self_: *const 
 }
 
 /// Returns the id of the topic.
+///
+/// # Returns
+///
+/// The id of the topic.
 ///
 /// # Safety
 ///
@@ -456,6 +476,10 @@ pub unsafe extern "C" fn kafka_admin_TopicDescription_authorized_operations(
 }
 
 /// Returns the text form of the description.
+///
+/// # Returns
+///
+/// The text form of the description.
 ///
 /// # Safety
 ///

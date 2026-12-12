@@ -47,15 +47,15 @@ internal sealed partial class NativeProducer
         Transaction(
             InitTransactionsOperation,
             waitsForReports: false,
-            opaque => NativeMethods.ProducerInitTransactionsCb(_handle, s_voidCompletion, opaque),
-            (ref IntPtr outErr) => NativeMethods.ProducerInitTransactions(_handle, ref outErr));
+            opaque => NativeMethods.ProducerInitTransactionsCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+            (ref IntPtr outErr) => NativeMethods.ProducerInitTransactions(_handle, IntPtr.Zero, ref outErr));
 
     internal void BeginTransaction() =>
         Transaction(
             BeginTransactionOperation,
             waitsForReports: false,
-            opaque => NativeMethods.ProducerBeginTransactionCb(_handle, s_voidCompletion, opaque),
-            (ref IntPtr outErr) => NativeMethods.ProducerBeginTransaction(_handle, ref outErr));
+            opaque => NativeMethods.ProducerBeginTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+            (ref IntPtr outErr) => NativeMethods.ProducerBeginTransaction(_handle, IntPtr.Zero, ref outErr));
 
     internal void SendOffsetsToTransaction(
         IReadOnlyDictionary<TopicPartition, OffsetAndMetadata>? offsets,
@@ -67,8 +67,8 @@ internal sealed partial class NativeProducer
             Transaction(
                 SendOffsetsOperation,
                 waitsForReports: false,
-                opaque => NativeMethods.ProducerSendOffsetsToTransactionCb(_handle, map, metadata, s_voidCompletion, opaque),
-                (ref IntPtr outErr) => NativeMethods.ProducerSendOffsetsToTransaction(_handle, map, metadata, ref outErr),
+                opaque => NativeMethods.ProducerSendOffsetsToTransactionCb(_handle, map, metadata, IntPtr.Zero, s_voidCompletion, opaque),
+                (ref IntPtr outErr) => NativeMethods.ProducerSendOffsetsToTransaction(_handle, map, metadata, IntPtr.Zero, ref outErr),
                 values);
             return deferred is null ? 0 : throw deferred;
         });
@@ -78,30 +78,30 @@ internal sealed partial class NativeProducer
         Transaction(
             CommitTransactionOperation,
             waitsForReports: true,
-            opaque => NativeMethods.ProducerCommitTransactionCb(_handle, s_voidCompletion, opaque),
-            (ref IntPtr outErr) => NativeMethods.ProducerCommitTransaction(_handle, ref outErr));
+            opaque => NativeMethods.ProducerCommitTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+            (ref IntPtr outErr) => NativeMethods.ProducerCommitTransaction(_handle, IntPtr.Zero, ref outErr));
 
     internal void AbortTransaction() =>
         Transaction(
             AbortTransactionOperation,
             waitsForReports: true,
-            opaque => NativeMethods.ProducerAbortTransactionCb(_handle, s_voidCompletion, opaque),
-            (ref IntPtr outErr) => NativeMethods.ProducerAbortTransaction(_handle, ref outErr));
+            opaque => NativeMethods.ProducerAbortTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+            (ref IntPtr outErr) => NativeMethods.ProducerAbortTransaction(_handle, IntPtr.Zero, ref outErr));
 
     internal Task InitTransactionsWithCallback(CancellationToken cancellationToken = default) =>
         TransactionWithCallback(
             InitTransactionsOperation,
             waitsForReports: false,
-            opaque => NativeMethods.ProducerInitTransactionsCb(_handle, s_voidCompletion, opaque),
-            (ref IntPtr outErr) => NativeMethods.ProducerInitTransactions(_handle, ref outErr),
+            opaque => NativeMethods.ProducerInitTransactionsCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+            (ref IntPtr outErr) => NativeMethods.ProducerInitTransactions(_handle, IntPtr.Zero, ref outErr),
             cancellationToken);
 
     internal Task BeginTransactionWithCallback(CancellationToken cancellationToken = default) =>
         TransactionWithCallback(
             BeginTransactionOperation,
             waitsForReports: false,
-            opaque => NativeMethods.ProducerBeginTransactionCb(_handle, s_voidCompletion, opaque),
-            (ref IntPtr outErr) => NativeMethods.ProducerBeginTransaction(_handle, ref outErr),
+            opaque => NativeMethods.ProducerBeginTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+            (ref IntPtr outErr) => NativeMethods.ProducerBeginTransaction(_handle, IntPtr.Zero, ref outErr),
             cancellationToken);
 
     internal Task SendOffsetsToTransactionWithCallback(
@@ -119,8 +119,8 @@ internal sealed partial class NativeProducer
             Task sent = TransactionWithCallback(
                 SendOffsetsOperation,
                 waitsForReports: false,
-                opaque => NativeMethods.ProducerSendOffsetsToTransactionCb(_handle, map, metadata, s_voidCompletion, opaque),
-                (ref IntPtr outErr) => NativeMethods.ProducerSendOffsetsToTransaction(_handle, map, metadata, ref outErr),
+                opaque => NativeMethods.ProducerSendOffsetsToTransactionCb(_handle, map, metadata, IntPtr.Zero, s_voidCompletion, opaque),
+                (ref IntPtr outErr) => NativeMethods.ProducerSendOffsetsToTransaction(_handle, map, metadata, IntPtr.Zero, ref outErr),
                 cancellationToken,
                 values);
             return deferred is null ? sent : ThrowAfter(sent, deferred);
@@ -140,8 +140,8 @@ internal sealed partial class NativeProducer
             TransactionWithCallback(
                 CommitTransactionOperation,
                 waitsForReports: true,
-                opaque => NativeMethods.ProducerCommitTransactionCb(_handle, s_voidCompletion, opaque),
-                (ref IntPtr outErr) => NativeMethods.ProducerCommitTransaction(_handle, ref outErr),
+                opaque => NativeMethods.ProducerCommitTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+                (ref IntPtr outErr) => NativeMethods.ProducerCommitTransaction(_handle, IntPtr.Zero, ref outErr),
                 cancellationToken),
             cancellationToken);
 
@@ -150,8 +150,8 @@ internal sealed partial class NativeProducer
             TransactionWithCallback(
                 AbortTransactionOperation,
                 waitsForReports: true,
-                opaque => NativeMethods.ProducerAbortTransactionCb(_handle, s_voidCompletion, opaque),
-                (ref IntPtr outErr) => NativeMethods.ProducerAbortTransaction(_handle, ref outErr),
+                opaque => NativeMethods.ProducerAbortTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+                (ref IntPtr outErr) => NativeMethods.ProducerAbortTransaction(_handle, IntPtr.Zero, ref outErr),
                 cancellationToken),
             cancellationToken);
 

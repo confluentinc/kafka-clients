@@ -55,6 +55,11 @@ unsafe fn handle<'a>(
 /// Returns a `kafka_Map_t` of owned `char *` feature names, sorted, to owned `kafka_common_KafkaFuture_t *` of `Void`
 /// (`get` delivers `NULL` once that feature's update has been applied).
 ///
+/// # Returns
+///
+/// A `kafka_Map_t` of owned `char *` feature names, sorted, to owned `kafka_common_KafkaFuture_t *` of `Void`
+/// (`get` delivers `NULL` once that feature's update has been applied).
+///
 /// # Safety
 ///
 /// `self_` must be a live result handle.

@@ -72,6 +72,10 @@ unsafe fn inner_ref<'a>(
 ///
 /// - `cluster_id` - The cluster id
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `cluster_id` must be `NULL` or a valid NUL-terminated string. The returned handle is owned,
@@ -114,6 +118,10 @@ pub unsafe extern "C" fn kafka_common_ClusterResource_cluster_id(
 }
 
 /// Returns `ClusterResource(clusterId=<id>)`.
+///
+/// # Returns
+///
+/// `ClusterResource(clusterId=<id>)`.
 ///
 /// # Safety
 ///
