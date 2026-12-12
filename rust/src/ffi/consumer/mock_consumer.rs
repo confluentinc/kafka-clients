@@ -2265,7 +2265,7 @@ mod tests {
     /// for its runtime to stop.
     fn destroy_after_the_call(
         mock: *mut kafka_consumer_MockConsumer_t,
-        stopped: std::sync::Weak<crate::ffi::common::ClientRuntime>,
+        stopped: std::sync::Weak<crate::ffi::common::RuntimeThreads>,
     ) {
         // SAFETY: Test code: `mock` is live and not used afterwards; `e` is a valid slot.
         ok(|e| unsafe { kafka_consumer_MockConsumer_destroy_err(mock, e) });
@@ -2426,5 +2426,99 @@ mod tests {
         }
         probe.assert_refused_inside("kafka_consumer_ConsumerHandle_commit_async_with_callback");
         destroy_after_the_call(mock, stopped);
+    }
+
+    /// A `MockConsumer`, which has no background task, moves to the runtime of
+    /// closed clients when its close returns, and its own runtime stops without
+    /// a `_destroy`; a later `poll_cb` still answers, as Java's mock does on a
+    /// closed consumer, and `_destroy_err` succeeds. `close`, `close_cb` and
+    /// `close_with_options` are covered.
+    #[test]
+    fn a_closed_mock_consumer_stops_its_own_runtime_before_its_destroy() {
+        use crate::ffi::common::release_probe::wait_stopped;
+        use crate::ffi::consumer::close_options::{
+            kafka_consumer_CloseOptions_destroy, kafka_consumer_CloseOptions_new_with_timeout,
+        };
+        use crate::ffi::consumer::consumer_records::kafka_consumer_ConsumerRecords_t;
+        use crate::ffi::consumer::{
+            ConsumerClassHandle, kafka_consumer_Consumer__execute_callbacks, kafka_consumer_Consumer_close,
+            kafka_consumer_Consumer_close_cb, kafka_consumer_Consumer_close_with_options,
+            kafka_consumer_Consumer_poll_cb,
+        };
+        type Seen = Mutex<Vec<Option<String>>>;
+        /// Records an error's message, which it frees, or `None`.
+        unsafe fn message(error: *mut kafka_common_Error_t) -> Option<String> {
+            // SAFETY: Per the callers: `error` is null or owned, taken once.
+            unsafe { take_error(error) }.map(|error| error.to_string())
+        }
+        unsafe extern "C" fn record(error: *mut kafka_common_Error_t, opaque: *mut c_void) {
+            // SAFETY: Test code: `opaque` is the live `Seen`; the completion owns `error`.
+            unsafe { (*(opaque as *const Seen)).lock().unwrap().push(message(error)) };
+        }
+        unsafe extern "C" fn record_poll(
+            records: *mut kafka_consumer_ConsumerRecords_t,
+            error: *mut kafka_common_Error_t,
+            opaque: *mut c_void,
+        ) {
+            assert!(records.is_null(), "a closed mock returns no records");
+            // SAFETY: Test code: `opaque` is the live `Seen`; the completion owns `error`.
+            unsafe { (*(opaque as *const Seen)).lock().unwrap().push(message(error)) };
+        }
+        /// Pumps `consumer` until `seen` holds an outcome.
+        unsafe fn pump(consumer: *mut kafka_consumer_Consumer_t, seen: &Seen) {
+            wait_until("the completion", || {
+                // SAFETY: Per the callers: `consumer` is live.
+                unsafe { kafka_consumer_Consumer__execute_callbacks(consumer) };
+                !seen.lock().unwrap().is_empty()
+            });
+        }
+        for form in ["close", "close_cb", "close_with_options"] {
+            let (mock, consumer) = new_mock();
+            // SAFETY: Test code: the mock and the options are live until destroyed below; `seen`
+            // and `polled` outlive the completions, pumped here.
+            unsafe {
+                let handle = &*(mock as *const ConsumerClassHandle);
+                let own = handle.runtime_for_test();
+                let seen = Seen::default();
+                match form {
+                    "close" => ok(|e| kafka_consumer_Consumer_close(consumer, ptr::null(), e)),
+                    "close_cb" => {
+                        kafka_consumer_Consumer_close_cb(
+                            consumer,
+                            ptr::null(),
+                            Some(record),
+                            &seen as *const Seen as *mut _,
+                        );
+                        pump(consumer, &seen);
+                        assert_eq!(*seen.lock().unwrap(), [None], "{form}");
+                    },
+                    _ => {
+                        let options = kafka_consumer_CloseOptions_new_with_timeout(0);
+                        ok(|e| kafka_consumer_Consumer_close_with_options(consumer, options, ptr::null(), e));
+                        kafka_consumer_CloseOptions_destroy(options);
+                    },
+                }
+                assert_eq!(kafka_consumer_MockConsumer_closed(mock), 1, "{form}");
+                assert!(handle.client.runtime.is_retired(), "retired by the close ({form})");
+                wait_stopped(own);
+                let polled = Seen::default();
+                kafka_consumer_Consumer_poll_cb(
+                    consumer,
+                    0,
+                    ptr::null(),
+                    Some(record_poll),
+                    &polled as *const Seen as *mut _,
+                );
+                pump(consumer, &polled);
+                assert_eq!(
+                    *polled.lock().unwrap(),
+                    [Some(
+                        "LocalIllegalStateError: This consumer has already been closed.".to_string()
+                    )],
+                    "{form}"
+                );
+                ok(|e| kafka_consumer_MockConsumer_destroy_err(mock, e));
+            }
+        }
     }
 }

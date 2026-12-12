@@ -2314,7 +2314,7 @@ mod tests {
             kafka_producer_MockProducerOptions_destroy(options);
             let view = kafka_producer_MockProducer__as_Producer(mock);
             let client = Arc::clone(client_ref(view, "view"));
-            let stopped = Arc::downgrade(&client.runtime);
+            let stopped = client.runtime.own_threads_for_test();
             let gate = client.submission_gate.try_lock().expect("the gate is free");
             let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), &value as *const i32 as *const c_void);
             kafka_producer_Producer_send_cb(

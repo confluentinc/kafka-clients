@@ -296,7 +296,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -319,7 +319,7 @@ use crate::ffi::common::store_error;
 use crate::ffi::common::topic_partition::topic_partition_ref;
 use crate::ffi::common::{
     CallbackThrow, ClientRuntime, box_error, catch_task_panic, deliver_panic, deliver_panic_value, init_default_logger,
-    kafka_common_Error_t, spawn_callback_task, take_error,
+    kafka_common_Error_t, take_error,
 };
 use crate::ffi::consumer::{
     group_metadata_for_call, kafka_consumer_ConsumerGroupMetadata_t, kafka_consumer_OffsetAndMetadata_t,
@@ -327,7 +327,7 @@ use crate::ffi::consumer::{
 };
 use crate::ffi::ffi_guard;
 use crate::ffi::kafka_future::{
-    FfiValue, FutureOwner, block_on, box_record_send_future, box_send_future, kafka_common_KafkaFuture_t,
+    FfiValue, FutureOwner, box_record_send_future, box_send_future, kafka_common_KafkaFuture_t,
 };
 use crate::ffi::producer::callback::{
     SyncDeliveryTarget, in_send, kafka_producer_Callback_t, on_io_task_callback, sync_callback_data,
@@ -401,8 +401,13 @@ pub(crate) struct Client {
     /// in the tasks still running (see [`ProducerHandle::destroy`]); it
     /// upgrades until then.
     producer: Weak<DynProducerGv>,
-    /// The runtime, kept running by this state and by the producer's futures.
+    /// The runtime, kept by this state and by the producer's futures: the
+    /// producer's own until its sender ended ([`Self::retire`]).
     runtime: Arc<ClientRuntime>,
+    /// Cancelled once a `KafkaProducer`'s sender task ended
+    /// ([`KafkaProducer::sender_stopped`]); `None` for the mock, which has
+    /// none.
+    stopped: Option<tokio_util::sync::CancellationToken>,
     queue: Arc<CallbackQueue>,
     /// `runtime` and `queue` behind one reference, which the future of each
     /// record sent holds (see [`box_record_future`]).
@@ -416,10 +421,14 @@ pub(crate) struct Client {
     sync_target: Arc<dyn InlineCallbackTarget>,
     /// `None` once `destroy` has asked the submission task to stop.
     submit_tx: Mutex<Option<UnboundedSender<SubmitRequest>>>,
-    /// The id of the submission task, set once it is spawned, so that a
-    /// drain called on it fails instead of waiting for itself (see
-    /// [`Client::drain_submitted_sends`]).
-    submission_task: OnceLock<tokio::task::Id>,
+    /// The submission task reading `submit_tx`, awaited by what `destroy`
+    /// leaves running before it closes the producer (see
+    /// [`ProducerHandle::destroy`]); replaced by [`Self::retire`].
+    submission: Mutex<Option<JoinHandle<()>>>,
+    /// The ids of the submission tasks (the first one, and the one
+    /// [`Self::retire`] started), so that a drain called on one fails instead
+    /// of waiting for itself (see [`Client::drain_submitted_sends`]).
+    submission_tasks: Mutex<Vec<tokio::task::Id>>,
     /// Test-only: a test holding this lock parks the submission task before
     /// each handover, with the request dequeued, to observe what happens
     /// while a send is queued (see
@@ -458,18 +467,17 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    /// Spawns `future` on the client's runtime. The task holds the runtime,
-    /// which therefore runs until it ends, also when the class handle is
-    /// destroyed first.
+    /// Spawns `future` on the runtime the client uses now
+    /// ([`ClientRuntime::spawn`]). The task holds that runtime, which
+    /// therefore runs until it ends, also when the class handle is destroyed
+    /// or the client retired first.
     fn spawn<F>(self: &Arc<Self>, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let runtime = Arc::clone(&self.runtime);
         // The callback the task queues is owed from now (`CallbackQueue::outstanding`).
         let ticket = self.queue.ticket();
-        let task = spawn_callback_task(&self.runtime, async move {
-            let _running = runtime;
+        let task = self.runtime.spawn(async move {
             future.await;
             drop(ticket);
         });
@@ -540,7 +548,7 @@ impl Client {
     fn wait_reported_blocking(&self, mark: Mark, scope: Scope) {
         loop {
             self.queue.execute();
-            let reported = block_on(&self.runtime, async {
+            let reported = self.runtime.block_on(async {
                 // Both branches are cancellation-safe: `wait_reported` leaves nothing behind, and a
                 // push that races `pushed` leaves its permit for the next round.
                 tokio::select! {
@@ -584,7 +592,7 @@ impl Client {
                 Some(_) => false,
                 None => true,
             };
-            let outcome = block_on(&self.runtime, async {
+            let outcome = self.runtime.block_on(async {
                 let timeout = async {
                     match deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
@@ -822,7 +830,53 @@ impl Client {
     /// `send_cb` records to the producer. A blocking form keeps the task id of
     /// the thread it blocks, so this holds inside its wait too.
     fn on_submission_task(&self) -> bool {
-        tokio::task::try_id().is_some_and(|current| self.submission_task.get() == Some(&current))
+        tokio::task::try_id().is_some_and(|current| {
+            self.submission_tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&current)
+        })
+    }
+
+    /// Moves the client to the runtime of closed clients once its producer's
+    /// sender ended ([`ClientRuntime::retire`]). While `destroy` has not
+    /// stopped the submission queue, the submission task is replaced by one
+    /// on that runtime, which first awaits the old one, so the `send_cb`
+    /// records queued before go first and the old task, ending with its
+    /// channel, no longer holds the producer's own runtime. Nothing when the
+    /// client was retired already.
+    fn retire(self: &Arc<Self>) {
+        let mut submit_tx = self.submit_tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.runtime.retire() || submit_tx.is_none() {
+            return;
+        }
+        let previous = self.submission.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // The old task ends once it handed over what it holds: its channel is closed here.
+        *submit_tx = Some(tx);
+        let client = Arc::clone(self);
+        let task = self.runtime.spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            submission_loop(client, rx).await;
+        });
+        self.submission_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(task.id());
+        *self.submission.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+    }
+
+    /// After a close ended: [`Self::retire`] when the producer's sender has
+    /// already ended, so a normal close leaves no thread of the producer's
+    /// own behind; a close that returned before that (from a delivery
+    /// callback, or cancelled) leaves it to the watcher [`ProducerHandle::new`]
+    /// started. The mock has no sender: its close retires it.
+    fn retire_after_close(self: &Arc<Self>) {
+        if self.stopped.as_ref().is_none_or(|stopped| stopped.is_cancelled()) {
+            self.retire();
+        }
     }
 
     /// Takes the transaction-control flag, or fails as Java does when two
@@ -1077,9 +1131,6 @@ pub(crate) struct ProducerHandle<P: ?Sized> {
     /// The `kafka_producer_Producer_t` view is the address of this field in
     /// the boxed handle.
     client: Arc<Client>,
-    /// The submission task, awaited by what `destroy` leaves running before
-    /// it closes the producer (see [`Self::destroy`]).
-    submission: JoinHandle<()>,
 }
 
 impl<P> ProducerHandle<P>
@@ -1114,22 +1165,26 @@ where
         init_default_logger();
         let runtime = ClientRuntime::new("kafka-producer-ffi");
         let producer = {
-            let _enter = runtime.enter();
+            let threads = runtime.running();
+            let _enter = threads.enter();
             Arc::new(make()?)
         };
         let (submit_tx, submit_rx) = tokio::sync::mpsc::unbounded_channel();
         let dyn_producer: Arc<DynProducerGv> = Arc::clone(&producer) as Arc<DynProducerGv>;
         let queue = Arc::new(CallbackQueue::with_gate(gate));
         let results = Arc::new(CallbackResults::new());
+        let stopped = dyn_producer.sender_stopped();
         let client = Arc::new(Client {
             producer: Arc::downgrade(&dyn_producer),
             future_owner: Arc::new(FutureOwner { runtime: Arc::clone(&runtime), queue: Arc::clone(&queue) }),
             runtime,
+            stopped,
             sync_target: Arc::new(SyncDeliveryTarget::new(Arc::clone(queue.gate()))),
             queue,
             results,
             submit_tx: Mutex::new(Some(submit_tx)),
-            submission_task: OnceLock::new(),
+            submission: Mutex::new(None),
+            submission_tasks: Mutex::new(Vec::new()),
             #[cfg(test)]
             submission_gate: tokio::sync::Mutex::new(()),
             txn_control_busy: AtomicBool::new(false),
@@ -1139,10 +1194,25 @@ where
             tries_send_inline,
             sends_serialized,
         });
-        let submission = spawn_callback_task(&client.runtime, submission_loop(Arc::clone(&client), submit_rx));
+        let submission = client.runtime.spawn(submission_loop(Arc::clone(&client), submit_rx));
         // Set before any request can reach the task, since none is queued before `new` returns.
-        let _ = client.submission_task.set(submission.id());
-        Ok(Box::new(Self { producer, client, submission }))
+        client
+            .submission_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(submission.id());
+        *client.submission.lock().unwrap_or_else(PoisonError::into_inner) = Some(submission);
+        if let Some(stopped) = &client.stopped {
+            // Weak, so the watcher keeps nothing alive: the runtime it runs on stops as before
+            // once the client and its futures are gone, dropping it.
+            let watched = Arc::downgrade(&client);
+            client.runtime.retire_when_stopped(stopped.clone(), move || {
+                if let Some(client) = watched.upgrade() {
+                    client.retire();
+                }
+            });
+        }
+        Ok(Box::new(Self { producer, client }))
     }
 
     /// The concrete producer.
@@ -1165,8 +1235,8 @@ where
     /// The runtime of this handle, for a test that watches it stop once the
     /// handle is destroyed.
     #[cfg(test)]
-    pub(crate) fn runtime_for_test(&self) -> std::sync::Weak<ClientRuntime> {
-        Arc::downgrade(&self.client.runtime)
+    pub(crate) fn runtime_for_test(&self) -> std::sync::Weak<crate::ffi::common::RuntimeThreads> {
+        self.client.runtime.own_threads_for_test()
     }
 
     /// Releases the producer's gate for `export`, its `_destroy`, which then
@@ -1197,7 +1267,7 @@ where
     ///
     /// The caller released the producer's gate first ([`Self::release`]).
     pub(crate) fn destroy(self) {
-        let Self { mut producer, client, submission } = self;
+        let Self { mut producer, client } = self;
         debug_assert!(client.queue.gate().is_released());
         client.queue.release();
         client.results.release();
@@ -1215,10 +1285,14 @@ where
             return;
         }
         let releasing = Arc::clone(&client);
-        spawn_callback_task(&client.runtime, async move {
+        client.runtime.spawn(async move {
             // Every `send_cb` that had returned is handed over before the close, as by `close()`.
+            // The task is taken after the channel: a retire then no longer replaces it.
             drop(releasing.submit_tx.lock().unwrap_or_else(PoisonError::into_inner).take());
-            let _ = submission.await;
+            let submission = releasing.submission.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(submission) = submission {
+                let _ = submission.await;
+            }
             // A `KafkaProducer` the caller did not close: its sender sends the records it holds,
             // each within `delivery.timeout.ms`, and aborts an open transaction, as Java's I/O
             // thread goes on after its producer was collected.
@@ -1299,13 +1373,10 @@ unsafe fn with_txn_control<F, Fut>(
         // `InterruptException` and a retried call picks up its cached result; the drain, which
         // hands over what Java's sends did before the call, is no interrupt point.
         client.producer().and_then(|producer| {
-            block_on(
-                &client.runtime,
-                cancellation.run(async {
-                    client.drain_submitted_sends().await?;
-                    op(producer).await
-                }),
-            )
+            client.runtime.block_on(cancellation.run(async {
+                client.drain_submitted_sends().await?;
+                op(producer).await
+            }))
         })
     };
     let result = client.wait_for_reports_blocking(result, wait, in_callback);
@@ -1381,13 +1452,10 @@ unsafe fn with_end_transaction(
         // As in `with_txn_control`: a cancellation stops the operation at its
         // `TransactionalRequestResult` wait, before its result was acknowledged.
         client.producer().and_then(|producer| {
-            let ended = block_on(
-                &client.runtime,
-                cancellation.run(async {
-                    client.drain_submitted_sends().await?;
-                    producer.end_transaction(committed).await
-                }),
-            )?;
+            let ended = client.runtime.block_on(cancellation.run(async {
+                client.drain_submitted_sends().await?;
+                producer.end_transaction(committed).await
+            }))?;
             Ok((producer, ended))
         })
     };
@@ -1519,7 +1587,7 @@ where
             // Java's does not from the I/O thread.
             with_invoked_from_callback(in_callback, op(producer, left)).await
         };
-        block_on(&client.runtime, cancellation.run(drained))
+        client.runtime.block_on(cancellation.run(drained))
     });
     if !(wait.applies(&result) && !in_callback) {
         return result;
@@ -1696,6 +1764,9 @@ fn with_drain_cb<F, Fut>(
         } else {
             result
         };
+        if matches!(on_cancel, OnCancel::Close) {
+            task_client.retire_after_close();
+        }
         task_client.deliver(cb, opaque, result);
     });
 }
@@ -2649,16 +2720,18 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback(
             // the runtime's context (its timers, `Handle::current`), and enter `block_on` only
             // when it has to wait, resuming the same future. A caller inside a runtime goes
             // straight to `block_on`, which leaves the runtime for the wait.
+            // One read of the client's runtime serves the poll and the wait.
+            let threads = client.runtime.running();
             if tokio::runtime::Handle::try_current().is_err() {
                 let first = {
-                    let _enter = client.runtime.enter();
+                    let _enter = threads.enter();
                     op.as_mut().poll(&mut Context::from_waker(Waker::noop()))
                 };
                 if let Poll::Ready(sent) = first {
                     return sent;
                 }
             }
-            block_on(&client.runtime, op)
+            crate::ffi::kafka_future::block_on(&threads, op)
         };
         if client.sends_serialized {
             // Both serializers pass the bytes through: hand the producer the bytes, so no
@@ -2820,10 +2893,9 @@ pub unsafe extern "C" fn kafka_producer_Producer_send_with_callback_cb(
     // one back (see the module docs, "`send_cb` tries the producer first").
     let taken = record.clone();
     let tried = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        block_on(
-            &client.runtime,
-            cancellation.run(async move { in_send(producer.try_send(taken, callback)).await }),
-        )
+        client
+            .runtime
+            .block_on(cancellation.run(async move { in_send(producer.try_send(taken, callback)).await }))
     }));
     let outcome = match tried {
         Ok(outcome) => outcome,
@@ -3155,10 +3227,9 @@ pub unsafe extern "C" fn kafka_producer_Producer_partitions_for(
     // `require_str` requires.
     let topic = unsafe { require_str_or(topic, "topic", || Error::local_null_pointer("topic cannot be null")) };
     let infos = client.producer().and_then(|producer| {
-        block_on(
-            &client.runtime,
-            cancellation.run(async move { producer.partitions_for(&topic).await }),
-        )
+        client
+            .runtime
+            .block_on(cancellation.run(async move { producer.partitions_for(&topic).await }))
     });
     match infos {
         Ok(infos) => partition_info_list(infos),
@@ -3360,6 +3431,7 @@ pub unsafe extern "C" fn kafka_producer_Producer_close(
             |p, left| async move { p.close_with_timeout(left).await },
         ),
     };
+    client.retire_after_close();
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe { deliver_unit(result, out_err) }
 }
@@ -3510,6 +3582,7 @@ pub unsafe extern "C" fn kafka_producer_Producer_close_with_timeout(
         OnCancel::Close,
         |p, left| async move { p.close_with_timeout(left).await },
     );
+    client.retire_after_close();
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe { deliver_unit(result, out_err) }
 }
@@ -3899,7 +3972,7 @@ mod tests {
             let mock = kafka_producer_MockProducer_with_auto_complete(1);
             let view = kafka_producer_MockProducer__as_Producer(mock);
             let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), std::ptr::null());
-            let stopped = Arc::downgrade(&client_ref(view, "view").runtime);
+            let stopped = client_ref(view, "view").runtime.own_threads_for_test();
             queue_send(
                 client_ref(view, "view"),
                 producer_record_ref(record, "record").clone(),
@@ -4044,7 +4117,7 @@ mod tests {
         unsafe {
             let mock = kafka_producer_MockProducer_with_auto_complete(0);
             let view = kafka_producer_MockProducer__as_Producer(mock);
-            let stopped = Arc::downgrade(&client_ref(view, "view").runtime);
+            let stopped = client_ref(view, "view").runtime.own_threads_for_test();
             let record = kafka_producer_ProducerRecord_new(topic.as_ptr(), std::ptr::null());
             let mut err = std::ptr::null_mut();
             let future = kafka_producer_Producer_send(view, record, std::ptr::null(), &mut err);

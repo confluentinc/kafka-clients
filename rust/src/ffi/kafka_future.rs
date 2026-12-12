@@ -58,7 +58,10 @@
 //! callbacks, not only its own `apply`, on the calling thread while it waits.
 //!
 //! A future may outlive its client, and keeps the client's runtime running
-//! while it is held, as a Java future outlives its collected client: after
+//! while it is held, as a Java future outlives its collected client (the
+//! client's own runtime until the client's background work ended, the small
+//! runtime closed clients share after it, see `ffi::common::ClientRuntime`):
+//! after
 //! the client's `_destroy`, a blocking `get` (and `is_done`) still answers once
 //! the client's background work, which goes on by itself, completes the
 //! future; once that work has ended with the future still pending, `get`
@@ -93,8 +96,7 @@ use crate::ffi::client_gate::CFunction;
 use crate::ffi::common::ClientRuntime;
 use crate::ffi::common::fail_with;
 use crate::ffi::common::{
-    box_error, catch_task_panic, caught_panic_error, deliver_panic_value, kafka_common_Error_t, spawn_callback_task,
-    take_error,
+    box_error, catch_task_panic, caught_panic_error, deliver_panic_value, kafka_common_Error_t, take_error,
 };
 use crate::ffi::ffi_guard;
 use crate::ffi::producer::callback::IoTaskCallback;
@@ -445,14 +447,11 @@ impl FutureInner {
                     Some(queue) if queue.is_client_stopped() => return self.resolve_now(),
                     Some(queue) if self.drains_queue => self.resolve_draining(runtime, queue, timeout, cancellation)?,
                     // A cancellation only ends this wait: the future is shared and stays as it is.
-                    Some(queue) => block_on(
-                        runtime,
+                    Some(queue) => runtime.block_on(
                         cancellation.interruptible(self.interrupt_first, self.resolve_until_stopped(queue, timeout)),
                     )?,
-                    None => block_on(
-                        runtime,
-                        cancellation.interruptible(self.interrupt_first, self.resolve_future(timeout)),
-                    )?,
+                    None => runtime
+                        .block_on(cancellation.interruptible(self.interrupt_first, self.resolve_future(timeout)))?,
                 };
                 Ok(self.result.get_or_init(|| value).clone())
             },
@@ -495,7 +494,7 @@ impl FutureInner {
                 Some(_) => false,
                 None => true,
             };
-            let step = block_on(runtime, async {
+            let step = runtime.block_on(async {
                 let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
                 // Every branch is cancellation-safe: the stop signal is a latch, `get` only waits
                 // for the shared completion, `cancelled` and `idle` only observe, and a push that
@@ -831,7 +830,7 @@ unsafe fn get_cb(
             // The completion is owed from now (`CallbackQueue::outstanding`) until the task queued it.
             let ticket = queue.ticket();
             let pending = PendingGet { fn_name, cb, opaque, inner, queue, delivered: false };
-            spawn_callback_task(&runtime, async move {
+            runtime.spawn(async move {
                 let _ticket = ticket;
                 // Cancellation-safe: dropping the wait leaves the shared future as it is. The
                 // client's `_destroy` ends the wait, so the task never outlives a completion

@@ -249,6 +249,11 @@ struct Shared {
     metadata_manager: AdminMetadataManager,
     time: Arc<dyn Time>,
     bg_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Cancelled once the I/O task has ended, however it ended (it returned,
+    /// it panicked, or it was aborted or dropped with its runtime): the task
+    /// holds its drop guard (`KafkaAdminClient::spawn`); the C binding
+    /// watches it through [`KafkaAdminClient::io_task_stopped`].
+    io_task_stopped: tokio_util::sync::CancellationToken,
     /// Retry-backoff parameters for the `AdminApiDriver` (mirrors the fields
     /// passed to the driver in `invokeDriver`).
     retry_backoff_ms: i64,
@@ -380,6 +385,15 @@ impl KafkaAdminClient {
     /// than every reachable deadline, so the "is an earlier deadline already
     /// installed?" comparison in [`close`](Self::close) orders the same way.
     pub(crate) const NO_HARD_SHUTDOWN: i64 = i64::MIN;
+
+    /// Cancelled once the I/O task has ended, however it ended: a close that
+    /// joined it, a close whose timeout ran out and whose task finished later,
+    /// or the runtime it ran on stopping. The C binding then moves the client
+    /// off its own runtime.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn io_task_stopped(&self) -> tokio_util::sync::CancellationToken {
+        self.shared.io_task_stopped.clone()
+    }
 
     /// Creates a network-backed admin client from configuration, spawning the
     /// background I/O task.
@@ -789,6 +803,7 @@ impl KafkaAdminClient {
             metadata_manager,
             time,
             bg_handle: Mutex::new(None),
+            io_task_stopped: tokio_util::sync::CancellationToken::new(),
             retry_backoff_ms: config.retry_backoff_ms(),
             retry_backoff_max_ms: config.retry_backoff_max_ms(),
             partition_leader_cache: Arc::new(PartitionLeaderCache::new()),
@@ -798,8 +813,13 @@ impl KafkaAdminClient {
     }
 
     /// Spawns the background task.
-    fn spawn<C: KafkaClient + Send + 'static>(&self, mut runnable: AdminClientRunnable<C>) {
+    fn spawn<C: KafkaClient + Send + 'static>(&self, runnable: AdminClientRunnable<C>) {
+        let stopped = self.shared.io_task_stopped.clone();
         let handle = tokio::task::spawn(async move {
+            // Cancels `io_task_stopped` when the task ends, however it ends; declared first, so it
+            // is dropped last, after the runnable and its network client.
+            let _stopped = stopped.drop_guard();
+            let mut runnable = runnable;
             runnable.run().await;
         });
         *self.shared.bg_handle.lock().unwrap() = Some(handle);

@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::{Cluster, Node, PartitionInfo};
@@ -350,7 +350,7 @@ fn destroy_while_a_c_serializer_runs_is_refused_at_once() {
         state.handle.store(serializer as usize, Ordering::SeqCst);
         let producer = mock(std::ptr::null_mut(), serializer);
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         send_on_a_thread(view, &sent).join().unwrap();
         state.blocking.wait_calls(1);
 
@@ -403,7 +403,7 @@ fn no_c_partitioner_call_starts_after_the_destroy() {
         );
         let producer = mock(partitioner, serializer);
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         send_on_a_thread(view, &sent).join().unwrap();
         state.blocking.wait_calls(1);
 
@@ -480,7 +480,7 @@ fn destroy_while_the_notify_hook_runs_is_refused_and_does_not_deadlock() {
     unsafe {
         let producer = unreachable_producer();
         let view = kafka_producer_KafkaProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         kafka_producer_Producer__set_callbacks_notify(view, Some(locking_notify), &hook as *const Hook as *mut c_void);
         let held = hook.lock.lock().unwrap();
         send_on_a_thread(view, &sent).join().unwrap();
@@ -589,7 +589,7 @@ fn the_notify_hook_may_not_destroy_its_own_producer() {
     unsafe {
         let producer = unreachable_producer();
         let view = kafka_producer_KafkaProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         state.producer.store(producer as usize, Ordering::SeqCst);
         kafka_producer_Producer__set_callbacks_notify(
             view,
@@ -739,7 +739,7 @@ fn the_notify_hook_fired_inside_a_call_may_not_destroy_its_client() {
     unsafe {
         let producer = mock(std::ptr::null_mut(), std::ptr::null_mut());
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         state.producer.store(producer as usize, Ordering::SeqCst);
         kafka_producer_Producer__set_callbacks_notify(
             view,
@@ -798,7 +798,7 @@ fn a_c_serializer_inside_a_blocking_send_may_not_destroy_its_client() {
         state.1.store(serializer as usize, Ordering::SeqCst);
         let producer = mock(std::ptr::null_mut(), serializer);
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         state.0.producer.store(producer as usize, Ordering::SeqCst);
         blocking_send(view, false);
         assert_eq!(state.0.refusal(), inline_refusal("serializer"));
@@ -902,7 +902,7 @@ fn a_c_group_metadata_is_called_only_on_the_calling_thread() {
     unsafe {
         let producer = mock(std::ptr::null_mut(), std::ptr::null_mut());
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let mut err = std::ptr::null_mut();
         kafka_producer_Producer_init_transactions(view, std::ptr::null(), &raw mut err);
         assert!(err.is_null());
@@ -1087,7 +1087,7 @@ unsafe fn blocking_send_destroying_keeping_the_future(
 unsafe fn destroy_after_the_call(
     producer: usize,
     class: Class,
-    stopped: std::sync::Weak<crate::ffi::common::ClientRuntime>,
+    stopped: std::sync::Weak<crate::ffi::common::RuntimeThreads>,
 ) {
     let mut err = std::ptr::null_mut();
     // SAFETY: Per this function's `# Safety`; `err` is a valid slot pointing at null.
@@ -1133,7 +1133,7 @@ fn kafka_producer_destroy_refused_in_a_callback_of(call: BlockingCall, name: &st
     unsafe {
         let producer = unreachable_producer();
         let view = kafka_producer_KafkaProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let state = DestroyingCallback::new(producer as usize, Class::Kafka);
         // The record's metadata wait fails after `max.block.ms`: its callback is queued.
         blocking_send_destroying(view, &state);
@@ -1172,7 +1172,7 @@ fn a_delivery_callback_run_by_a_mock_flush_may_not_destroy_its_producer() {
     unsafe {
         let producer = mock(std::ptr::null_mut(), std::ptr::null_mut());
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let state = DestroyingCallback::new(producer as usize, Class::Mock);
         blocking_send_destroying(view, &state);
         let mut err = std::ptr::null_mut();
@@ -1195,7 +1195,7 @@ fn a_delivery_callback_run_by_execute_callbacks_may_not_destroy_its_producer() {
     unsafe {
         let producer = mock(std::ptr::null_mut(), std::ptr::null_mut());
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let state = DestroyingCallback::new(producer as usize, Class::Mock);
         blocking_send_destroying(view, &state);
         assert_eq!(kafka_producer_Producer__execute_callbacks(view), 1);
@@ -1219,11 +1219,11 @@ fn a_delivery_callback_may_destroy_another_producer() {
     unsafe {
         let producer = mock(std::ptr::null_mut(), std::ptr::null_mut());
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let other = mock(std::ptr::null_mut(), std::ptr::null_mut());
-        let other_stopped = Arc::downgrade(
-            &crate::ffi::producer::client_ref(kafka_producer_MockProducer__as_Producer(other), "other").runtime,
-        );
+        let other_stopped = crate::ffi::producer::client_ref(kafka_producer_MockProducer__as_Producer(other), "other")
+            .runtime
+            .own_threads_for_test();
         let state = DestroyingCallback::new(other as usize, Class::Mock);
         blocking_send_destroying(view, &state);
         assert_eq!(kafka_producer_Producer__execute_callbacks(view), 1);
@@ -1248,7 +1248,7 @@ fn mock_transaction_end_destroy_refused_in_a_callback(committed: bool) {
         let producer = mock(std::ptr::null_mut(), std::ptr::null_mut());
         let core = mock_arc(producer);
         let view = kafka_producer_MockProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let mut err = std::ptr::null_mut();
         kafka_producer_Producer_init_transactions(view, std::ptr::null(), &raw mut err);
         assert!(err.is_null());
@@ -1304,7 +1304,7 @@ fn kafka_transaction_end_destroy_refused_in_a_callback(committed: bool) {
     unsafe {
         let producer = transactional_producer(&broker);
         let view = kafka_producer_KafkaProducer__as_Producer(producer);
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let state = DestroyingCallback::new(producer as usize, Class::Kafka);
         blocking_send_destroying(view, &state);
         // The record is written and its callback queued before the transaction ends: the call's
@@ -1368,7 +1368,7 @@ fn destroy_refused_in_a_callback_run_by_a_get(class: Class) {
                 )
             },
         };
-        let stopped = Arc::downgrade(&crate::ffi::producer::client_ref(view, "view").runtime);
+        let stopped = crate::ffi::producer::client_ref(view, "view").runtime.own_threads_for_test();
         let state = DestroyingCallback::new(producer, class);
         let future = blocking_send_destroying_keeping_the_future(view, &state);
         assert_eq!(state.fired.load(Ordering::SeqCst), 0, "the callback is queued");

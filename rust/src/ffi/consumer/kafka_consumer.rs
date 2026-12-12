@@ -1341,7 +1341,8 @@ mod tests {
     /// the interrupt status staying set, the leave group's `addAndGet` stops
     /// at its check after the `add` and is recorded first, the later waits
     /// stop at once, the close releases the consumer and then reports that
-    /// interrupt, once.
+    /// interrupt, once. Once its network task ended, the consumer's own
+    /// runtime stops without a `_destroy`.
     #[test]
     fn a_cancelled_close_goes_on_and_reports_the_interrupt() {
         use crate::ffi::cancellation_token::{kafka_CancellationToken_destroy, kafka_CancellationToken_new};
@@ -1369,6 +1370,7 @@ mod tests {
             // SAFETY: Test code: the consumer, the options, the token and `seen` are live until
             // destroyed below; `err` is a valid slot pointing at null.
             unsafe {
+                let own = (*(class as *const crate::ffi::consumer::ConsumerClassHandle)).runtime_for_test();
                 pending_async_commit(consumer);
                 let options = kafka_consumer_CloseOptions_new_with_timeout(TIMEOUT.as_millis() as i64);
                 let token = kafka_CancellationToken_new();
@@ -1439,6 +1441,9 @@ mod tests {
                 assert_eq!(message, "This consumer has already been closed.");
                 kafka_consumer_CloseOptions_destroy(options);
                 kafka_CancellationToken_destroy(token);
+                // The close went on: once the network task ended, the consumer's own runtime stops
+                // without the destroy.
+                crate::ffi::common::release_probe::wait_stopped(own);
                 kafka_consumer_KafkaConsumer_destroy(class);
             }
         }
@@ -1844,6 +1849,84 @@ mod tests {
             while !broker.heartbeat_epochs().contains(&-1) {
                 assert!(std::time::Instant::now() < deadline, "the member left the group");
                 std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// A closed `KafkaConsumer` has moved to the runtime of closed clients when
+    /// its close returns, since the close joined its network task, and its own
+    /// runtime stops without a `_destroy`; a later call still answers as on a
+    /// closed consumer, and `_destroy_err` succeeds. `close`, `close_cb` and
+    /// `close_with_options` (a timeout of 0) are covered.
+    #[test]
+    fn a_closed_kafka_consumer_stops_its_own_runtime_before_its_destroy() {
+        use crate::ffi::common::release_probe::wait_stopped;
+        use crate::ffi::consumer::close_options::{
+            kafka_consumer_CloseOptions_destroy, kafka_consumer_CloseOptions_new_with_timeout,
+        };
+        use crate::ffi::consumer::{
+            ConsumerClassHandle, kafka_consumer_Consumer__execute_callbacks, kafka_consumer_Consumer_close,
+            kafka_consumer_Consumer_close_cb, kafka_consumer_Consumer_close_with_options, kafka_consumer_Consumer_poll,
+        };
+        type Seen = std::sync::Mutex<Vec<Option<(i8, i8, String)>>>;
+        unsafe extern "C" fn record(error: *mut kafka_common_Error_t, opaque: *mut std::ffi::c_void) {
+            // SAFETY: Test code: `opaque` is the live `Seen`; the completion owns `error`.
+            unsafe {
+                (*(opaque as *const Seen))
+                    .lock()
+                    .unwrap()
+                    .push((!error.is_null()).then(|| classify(error)))
+            };
+        }
+        for form in ["close", "close_cb", "close_with_options"] {
+            let (class, consumer) = assigned_consumer(c"retired-on-close");
+            // SAFETY: Test code: the consumer, the options and `seen` are live until destroyed
+            // below; `err` is a valid slot pointing at null before each call.
+            unsafe {
+                let handle = &*(class as *const ConsumerClassHandle);
+                let own = handle.runtime_for_test();
+                let seen = Seen::default();
+                match form {
+                    "close" => {
+                        let mut err = std::ptr::null_mut();
+                        kafka_consumer_Consumer_close(consumer, std::ptr::null(), &mut err);
+                        seen.lock().unwrap().push((!err.is_null()).then(|| classify(err)));
+                    },
+                    "close_cb" => {
+                        kafka_consumer_Consumer_close_cb(
+                            consumer,
+                            std::ptr::null(),
+                            Some(record),
+                            &seen as *const Seen as *mut _,
+                        );
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+                            kafka_consumer_Consumer__execute_callbacks(consumer);
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    },
+                    _ => {
+                        let options = kafka_consumer_CloseOptions_new_with_timeout(0);
+                        let mut err = std::ptr::null_mut();
+                        kafka_consumer_Consumer_close_with_options(consumer, options, std::ptr::null(), &mut err);
+                        seen.lock().unwrap().push((!err.is_null()).then(|| classify(err)));
+                        kafka_consumer_CloseOptions_destroy(options);
+                    },
+                }
+                assert_eq!(*seen.lock().unwrap(), [None], "{form}");
+                assert!(handle.client.runtime.is_retired(), "retired by the close ({form})");
+                wait_stopped(own);
+                let mut err = std::ptr::null_mut();
+                let records = kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), &mut err);
+                assert!(records.is_null());
+                let (_, _, message) = classify(err);
+                assert_eq!(message, "This consumer has already been closed.", "{form}");
+                let mut err = std::ptr::null_mut();
+                kafka_consumer_Consumer_close(consumer, std::ptr::null(), &mut err);
+                assert!(err.is_null(), "a second close ({form}): {:?}", classify(err));
+                let mut err = std::ptr::null_mut();
+                kafka_consumer_KafkaConsumer_destroy_err(class, &mut err);
+                assert!(err.is_null(), "the destroy ({form}): {:?}", classify(err));
             }
         }
     }

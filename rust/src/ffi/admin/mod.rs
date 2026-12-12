@@ -88,16 +88,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::admin::{Admin, MockAdminClient};
+use crate::admin::{Admin, KafkaAdminClient, MockAdminClient};
 use crate::common::{Error, KafkaFuture};
 use crate::ffi::callback_queue::{CallbackJob, CallbackQueue, SendPtr};
 use crate::ffi::cancellation_token::{Cancellation, kafka_CancellationToken_t, register};
-use crate::ffi::common::{
-    ClientRuntime, catch_task_panic, deliver_panic_opaque, init_default_logger, spawn_callback_task, take_error,
-};
+use crate::ffi::common::{ClientRuntime, catch_task_panic, deliver_panic_opaque, init_default_logger, take_error};
 use crate::ffi::ffi_guard;
 use crate::ffi::kafka_future::{
-    FfiFuture, FfiValue, block_on, box_future, kafka_common_KafkaFuture_destroy, kafka_common_KafkaFuture_get,
+    FfiFuture, FfiValue, box_future, kafka_common_KafkaFuture_destroy, kafka_common_KafkaFuture_get,
     kafka_common_KafkaFuture_is_done, kafka_common_KafkaFuture_t, map_future, map_future_handle, map_void_future,
 };
 use crate::ffi::util::{
@@ -211,8 +209,13 @@ pub struct kafka_admin_Admin_t {
 /// outlives what it uses.
 pub(crate) struct Client {
     admin: Arc<dyn Admin>,
-    /// The runtime, kept running by this state and by the client's futures.
+    /// The runtime, kept by this state and by the client's futures: the
+    /// client's own until its I/O task ended ([`ClientRuntime::retire`]).
     runtime: Arc<ClientRuntime>,
+    /// Cancelled once a `KafkaAdminClient`'s I/O task ended
+    /// ([`KafkaAdminClient::io_task_stopped`]); `None` for the mock, which has
+    /// none.
+    stopped: Option<tokio_util::sync::CancellationToken>,
     queue: Arc<CallbackQueue>,
 }
 
@@ -220,7 +223,8 @@ impl Client {
     /// Runs `f` against the `Admin` inside the runtime's context, so an
     /// RPC that spawns is driven by the client's runtime.
     pub(crate) fn call<R>(&self, f: impl FnOnce(&dyn Admin) -> R) -> R {
-        let _enter = self.runtime.enter();
+        let threads = self.runtime.running();
+        let _enter = threads.enter();
         f(&*self.admin)
     }
 
@@ -230,22 +234,32 @@ impl Client {
         FutureCtx { runtime: Some(Arc::clone(&self.runtime)), queue: Some(Arc::clone(&self.queue)) }
     }
 
-    /// Spawns `future` on the client's runtime. The task holds the runtime,
-    /// which therefore runs until it ends, also when the class handle is
-    /// destroyed first: a close still running finishes, as Java's I/O thread
-    /// does.
+    /// Spawns `future` on the runtime the client uses now
+    /// ([`ClientRuntime::spawn`]). The task holds that runtime, which
+    /// therefore runs until it ends, also when the class handle is destroyed
+    /// first: a close still running finishes, as Java's I/O thread does.
     fn spawn<F>(self: &Arc<Self>, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let runtime = Arc::clone(&self.runtime);
         // The callback the task queues is owed from now (`CallbackQueue::outstanding`).
         let ticket = self.queue.ticket();
-        drop(spawn_callback_task(&self.runtime, async move {
-            let _running = runtime;
+        drop(self.runtime.spawn(async move {
             future.await;
             drop(ticket);
         }));
+    }
+
+    /// After a close ended: moves the client to the runtime of closed
+    /// clients ([`ClientRuntime::retire`]) when its I/O task has already
+    /// ended, so a normal close leaves no thread of the client's own behind;
+    /// a close whose join ran out of time leaves it to the watcher
+    /// [`AdminClassHandle::new`] started. The mock has no I/O task: its close
+    /// retires it.
+    fn retire_after_close(&self) {
+        if self.stopped.as_ref().is_none_or(|stopped| stopped.is_cancelled()) {
+            self.runtime.retire();
+        }
     }
 
     /// Drives `op` to completion on the calling thread.
@@ -253,7 +267,7 @@ impl Client {
     where
         F: Future,
     {
-        block_on(&self.runtime, op)
+        self.runtime.block_on(op)
     }
 
     /// Runs the close `op` on the calling thread, which stops waiting when
@@ -267,7 +281,8 @@ impl Client {
         Fut: Future<Output = ()> + Send + 'static,
     {
         if !cancellation.is_registered() {
-            return self.block_on(op(Arc::clone(&self.admin)));
+            self.block_on(op(Arc::clone(&self.admin)));
+            return self.retire_after_close();
         }
         let closed = self.spawn_close("kafka_admin_Admin_close", op(Arc::clone(&self.admin)));
         self.block_on(Self::wait_for_close(closed, &cancellation));
@@ -289,7 +304,8 @@ impl Client {
         let (done, closed) = tokio::sync::oneshot::channel();
         let mut close = Box::pin(close);
         let polled = {
-            let _runtime = self.runtime.enter();
+            let threads = self.runtime.running();
+            let _runtime = threads.enter();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 close
                     .as_mut()
@@ -300,6 +316,7 @@ impl Client {
         match polled {
             Ok(false) => {},
             Ok(true) => {
+                self.retire_after_close();
                 let _ = done.send(());
                 return closed;
             },
@@ -311,13 +328,17 @@ impl Client {
             },
         }
         // The task polls it again with its own waker, which replaces the no-op one.
+        let task_client = Arc::clone(self);
         self.spawn(async move {
             // The error is already logged by `catch_task_panic`, and a close has no error to carry.
-            let _ = catch_task_panic(fn_name, async {
+            let closed = catch_task_panic(fn_name, async {
                 close.await;
                 Ok(())
             })
             .await;
+            if closed.is_ok() {
+                task_client.retire_after_close();
+            }
             let _ = done.send(());
         });
         closed
@@ -385,9 +406,20 @@ pub(crate) struct AdminClassHandle {
 impl AdminClassHandle {
     /// Builds the client with `make`, inside the context of a fresh
     /// multi-thread runtime (a `KafkaAdminClient` spawns its background
-    /// task on construction), and wraps it with the runtime.
-    pub(crate) fn new(make: impl FnOnce() -> Result<Box<dyn Admin>, Error>) -> Result<Box<Self>, Error> {
-        Self::build(|| make().map(|admin| (Arc::from(admin), None)))
+    /// task on construction), and wraps it with the runtime, which moves to
+    /// the runtime of closed clients once that task ended
+    /// ([`ClientRuntime::retire_runtime_when_stopped`]).
+    pub(crate) fn new(make: impl FnOnce() -> Result<KafkaAdminClient, Error>) -> Result<Box<Self>, Error> {
+        let runtime = Self::runtime();
+        let admin = {
+            let threads = runtime.running();
+            let _enter = threads.enter();
+            make()?
+        };
+        // Read before the client is type-erased: the runtime retires once the I/O task ended.
+        let stopped = admin.io_task_stopped();
+        runtime.retire_runtime_when_stopped(stopped.clone());
+        Ok(Self::assemble(runtime, Arc::new(admin), Some(stopped), None))
     }
 
     /// Wraps an already built `MockAdminClient` like [`Self::new`], keeping
@@ -396,18 +428,7 @@ impl AdminClassHandle {
     /// only the wrapping is left.
     pub(crate) fn from_mock(mock: MockAdminClient) -> Box<Self> {
         let mock = Arc::new(mock);
-        Self::assemble(Self::runtime(), Arc::clone(&mock) as Arc<dyn Admin>, Some(mock))
-    }
-
-    fn build(
-        make: impl FnOnce() -> Result<(Arc<dyn Admin>, Option<Arc<MockAdminClient>>), Error>,
-    ) -> Result<Box<Self>, Error> {
-        let runtime = Self::runtime();
-        let (admin, mock) = {
-            let _enter = runtime.enter();
-            make()?
-        };
-        Ok(Self::assemble(runtime, admin, mock))
+        Self::assemble(Self::runtime(), Arc::clone(&mock) as Arc<dyn Admin>, None, Some(mock))
     }
 
     /// The fresh multi-thread runtime every class handle owns.
@@ -416,8 +437,13 @@ impl AdminClassHandle {
         ClientRuntime::new("kafka-admin-ffi")
     }
 
-    fn assemble(runtime: Arc<ClientRuntime>, admin: Arc<dyn Admin>, mock: Option<Arc<MockAdminClient>>) -> Box<Self> {
-        let client = Arc::new(Client { admin, runtime, queue: Arc::new(CallbackQueue::new()) });
+    fn assemble(
+        runtime: Arc<ClientRuntime>,
+        admin: Arc<dyn Admin>,
+        stopped: Option<tokio_util::sync::CancellationToken>,
+        mock: Option<Arc<MockAdminClient>>,
+    ) -> Box<Self> {
+        let client = Arc::new(Client { admin, runtime, stopped, queue: Arc::new(CallbackQueue::new()) });
         Box::new(Self { client, mock })
     }
 
@@ -434,8 +460,8 @@ impl AdminClassHandle {
     /// The runtime of this handle, for a test that watches it stop once the
     /// handle is destroyed.
     #[cfg(test)]
-    pub(crate) fn runtime_for_test(&self) -> std::sync::Weak<ClientRuntime> {
-        Arc::downgrade(&self.client.runtime)
+    pub(crate) fn runtime_for_test(&self) -> std::sync::Weak<crate::ffi::common::RuntimeThreads> {
+        self.client.runtime.own_threads_for_test()
     }
 
     /// Releases the client's gate for `export`, its `_destroy`, which then
@@ -472,7 +498,7 @@ impl AdminClassHandle {
             return;
         }
         let releasing = Arc::clone(&client);
-        spawn_callback_task(&client.runtime, async move {
+        client.runtime.spawn(async move {
             releasing.admin.close().await;
             drop(mock);
             releasing.queue.mark_client_stopped();
@@ -1568,6 +1594,38 @@ mod tests {
         }
     }
 
+    /// [`admin_with_a_pending_call`] whose calls, the internal metadata call
+    /// included, time out after 1.5 s (`default.api.timeout.ms`), so that a
+    /// close without a timeout, which waits for them, returns soon.
+    ///
+    /// # Safety
+    ///
+    /// Test code: the caller destroys both handles.
+    unsafe fn admin_with_a_pending_call_timing_out() -> (
+        *mut kafka_admin_Admin_t,
+        *mut crate::ffi::admin::list_topics_result::kafka_admin_ListTopicsResult_t,
+    ) {
+        // SAFETY: Test code: every handle is live until destroyed once; `err` is a valid slot.
+        unsafe {
+            let props = kafka_Map_new();
+            for (key, value) in [
+                (c"bootstrap.servers", c"127.0.0.1:1"),
+                (c"default.api.timeout.ms", c"1500"),
+                (c"request.timeout.ms", c"1000"),
+            ] {
+                kafka_Map_put(props, key.as_ptr() as *mut c_void, value.as_ptr() as *mut c_void);
+            }
+            let mut err = std::ptr::null_mut();
+            let config = kafka_admin_AdminClientConfig_new(props, &mut err);
+            assert!(err.is_null());
+            kafka_Map_destroy(props);
+            let admin = kafka_admin_AdminClient_create(config, &mut err);
+            assert!(err.is_null());
+            kafka_admin_AdminClientConfig_destroy(config);
+            (admin, kafka_admin_Admin_list_topics(admin))
+        }
+    }
+
     /// Cancels `token` after `ms` milliseconds, from another thread.
     fn cancel_after(
         token: *mut crate::ffi::cancellation_token::kafka_CancellationToken_t,
@@ -1716,6 +1774,163 @@ mod tests {
             kafka_CancellationToken_destroy(token);
             kafka_admin_ListTopicsResult_destroy(again);
             kafka_admin_ListTopicsResult_destroy(result);
+        }
+    }
+
+    /// Pumps `admin` until `fired` holds `n` outcomes.
+    ///
+    /// # Safety
+    ///
+    /// `admin` must be a live view.
+    unsafe fn pump_until(admin: *const kafka_admin_Admin_t, fired: &Fired, n: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while fired.lock().unwrap().len() < n {
+            assert!(std::time::Instant::now() < deadline, "{n} completions");
+            // SAFETY: Per this function's `# Safety`.
+            unsafe { kafka_admin_Admin__execute_callbacks(admin) };
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A `KafkaAdminClient` whose I/O task ended moves to the runtime of closed
+    /// clients, and its own runtime stops without a `_destroy`: at once when
+    /// the close joined the task (`close`, `close_cb`), once the task exited
+    /// when the close returned first (`close_with_timeout(0)` with a call
+    /// pending, and a close cancelled during its grace period). A `get_cb` on
+    /// the pending call's future, complete by then, still answers, a new call
+    /// is refused, and `_destroy_err` succeeds.
+    #[test]
+    fn a_closed_admin_client_stops_its_own_runtime_before_its_destroy() {
+        use crate::ffi::cancellation_token::{kafka_CancellationToken_destroy, kafka_CancellationToken_new};
+        use crate::ffi::common::release_probe::wait_stopped;
+        for form in ["close", "close_cb", "close_with_timeout_0", "cancelled"] {
+            // SAFETY: Test code: every handle is live until destroyed once below; `err` is a valid
+            // slot pointing at null before each call; `close` and `fired` outlive the completions,
+            // pumped here.
+            unsafe {
+                let (admin, pending) = admin_with_a_pending_call_timing_out();
+                let own = (*(admin as *const AdminClassHandle)).runtime_for_test();
+                let pending = if form.starts_with("close") && form != "close_with_timeout_0" {
+                    // Nothing pending: a close without a timeout returns once the I/O task exited.
+                    kafka_admin_ListTopicsResult_destroy(pending);
+                    None
+                } else {
+                    Some(pending)
+                };
+                match form {
+                    "close" => kafka_admin_Admin_close(admin, std::ptr::null()),
+                    "close_cb" => {
+                        let close = Probe::default();
+                        kafka_admin_Admin_close_cb(admin, std::ptr::null(), Some(on_opaque), close.as_opaque());
+                        while close.fired().is_empty() {
+                            kafka_admin_Admin__execute_callbacks(admin);
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        assert_eq!(close.fired(), ["<no error>"]);
+                    },
+                    "close_with_timeout_0" => kafka_admin_Admin_close_with_timeout(admin, 0, std::ptr::null()),
+                    _ => {
+                        let token = kafka_CancellationToken_new();
+                        let canceller = cancel_after(token, 100);
+                        kafka_admin_Admin_close_with_timeout(admin, 1500, token);
+                        canceller.join().unwrap();
+                        kafka_CancellationToken_destroy(token);
+                    },
+                }
+                if pending.is_none() {
+                    assert!(client_ref(admin, "admin").runtime.is_retired(), "retired by the close ({form})");
+                }
+                wait_stopped(own);
+                assert!(client_ref(admin, "admin").runtime.is_retired(), "{form}");
+                if let Some(pending) = pending {
+                    let names = kafka_admin_ListTopicsResult_names(pending);
+                    let fired = Fired::default();
+                    kafka_common_KafkaFuture_get_cb(
+                        names,
+                        std::ptr::null(),
+                        Some(record_completion),
+                        &fired as *const Fired as *mut c_void,
+                    );
+                    pump_until(admin, &fired, 1);
+                    assert!(fired.lock().unwrap()[0].is_some(), "the pending call failed ({form})");
+                    kafka_common_KafkaFuture_destroy(names);
+                    kafka_admin_ListTopicsResult_destroy(pending);
+                }
+                let refused = kafka_admin_Admin_list_topics(admin);
+                let names = kafka_admin_ListTopicsResult_names(refused);
+                let fired = Fired::default();
+                kafka_common_KafkaFuture_get_cb(
+                    names,
+                    std::ptr::null(),
+                    Some(record_completion),
+                    &fired as *const Fired as *mut c_void,
+                );
+                pump_until(admin, &fired, 1);
+                assert_eq!(
+                    fired.lock().unwrap()[0].as_ref().map(|(_, _, message)| message.as_str()),
+                    Some("Cannot accept new calls when AdminClient is closing."),
+                    "{form}"
+                );
+                kafka_common_KafkaFuture_destroy(names);
+                kafka_admin_ListTopicsResult_destroy(refused);
+                let mut err = std::ptr::null_mut();
+                kafka_admin_Admin_destroy_err(admin, &mut err);
+                assert!(err.is_null(), "the destroy ({form})");
+            }
+        }
+    }
+
+    /// A `MockAdminClient`, which has no background task, moves to the runtime
+    /// of closed clients when its close returns, and its own runtime stops
+    /// without a `_destroy`; a `get_cb` on a future it completed before the
+    /// close still answers, and `_destroy_err` succeeds. `close` and
+    /// `close_cb` are covered.
+    #[test]
+    fn a_closed_mock_admin_client_stops_its_own_runtime_before_its_destroy() {
+        use crate::ffi::admin::mock_admin_client::kafka_admin_MockAdminClient_destroy_err;
+        use crate::ffi::common::release_probe::wait_stopped;
+        for blocking in [true, false] {
+            // SAFETY: Test code: every handle is live until destroyed once below; `err` is a valid
+            // slot pointing at null before each call; `close` and `fired` outlive the completions,
+            // pumped here.
+            unsafe {
+                let mut err = std::ptr::null_mut();
+                let mock = built_mock(&mut err);
+                assert!(err.is_null());
+                let admin = kafka_admin_MockAdminClient__as_Admin(mock);
+                let own = (*(mock as *const AdminClassHandle)).runtime_for_test();
+                let result = kafka_admin_Admin_list_topics(admin);
+                if blocking {
+                    kafka_admin_Admin_close(admin, std::ptr::null());
+                } else {
+                    let close = Probe::default();
+                    kafka_admin_Admin_close_cb(admin, std::ptr::null(), Some(on_opaque), close.as_opaque());
+                    while close.fired().is_empty() {
+                        kafka_admin_Admin__execute_callbacks(admin);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    assert_eq!(close.fired(), ["<no error>"]);
+                }
+                assert!(
+                    client_ref(admin, "admin").runtime.is_retired(),
+                    "retired by the close ({blocking})"
+                );
+                wait_stopped(own);
+                let names = kafka_admin_ListTopicsResult_names(result);
+                let fired = Fired::default();
+                kafka_common_KafkaFuture_get_cb(
+                    names,
+                    std::ptr::null(),
+                    Some(record_completion),
+                    &fired as *const Fired as *mut c_void,
+                );
+                pump_until(admin, &fired, 1);
+                assert_eq!(*fired.lock().unwrap(), [None], "the completed call ({blocking})");
+                kafka_common_KafkaFuture_destroy(names);
+                kafka_admin_ListTopicsResult_destroy(result);
+                kafka_admin_MockAdminClient_destroy_err(mock, &mut err);
+                assert!(err.is_null(), "the destroy ({blocking})");
+            }
         }
     }
 }

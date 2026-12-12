@@ -500,6 +500,10 @@ pub(crate) trait DynTrySend<K, V>: DynProducer<K, V> {
     /// See [`KafkaProducer::join_unjoined_sender`]; the mock has no sender.
     fn join_unjoined_sender(&self) -> BoxFuture<'_, ()>;
 
+    /// See [`KafkaProducer::sender_stopped`]; `None` for the mock, which has
+    /// no sender task.
+    fn sender_stopped(&self) -> Option<tokio_util::sync::CancellationToken>;
+
     /// `commitTransaction` (`committed`) or `abortTransaction`, up to the
     /// completion of its EndTxn result: for a `KafkaProducer`
     /// [`KafkaProducer::end_transaction_completed`], whose result the C binding
@@ -594,6 +598,10 @@ where
         Box::pin(KafkaProducer::join_unjoined_sender(self))
     }
 
+    fn sender_stopped(&self) -> Option<tokio_util::sync::CancellationToken> {
+        Some(KafkaProducer::sender_stopped(self))
+    }
+
     fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {
         Box::pin(async move { self.end_transaction_completed(committed).await.map(EndTransaction::Completed) })
     }
@@ -666,6 +674,10 @@ where
 
     fn join_unjoined_sender(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
+    }
+
+    fn sender_stopped(&self) -> Option<tokio_util::sync::CancellationToken> {
+        None
     }
 
     fn end_transaction<'a>(&'a self, committed: bool) -> BoxFuture<'a, Result<EndTransaction, Error>> {

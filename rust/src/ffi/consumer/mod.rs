@@ -137,7 +137,7 @@ use crate::ffi::common::topic_partition::{
 };
 use crate::ffi::common::{
     ClientRuntime, box_error, catch_task_panic, deliver_panic, deliver_panic_i64, deliver_panic_optional_i64,
-    deliver_panic_value, init_default_logger, kafka_common_Error_t, spawn_callback_task, take_error,
+    deliver_panic_value, init_default_logger, kafka_common_Error_t, take_error,
 };
 use crate::ffi::common::{deliver_unit, deliver_value};
 use crate::ffi::consumer::close_options::{close_options_ref, kafka_consumer_CloseOptions_t};
@@ -157,7 +157,6 @@ use crate::ffi::consumer::offset_and_timestamp::offset_and_timestamp_map;
 use crate::ffi::consumer::offset_commit_callback::{commit_callback_adapter, kafka_consumer_OffsetCommitCallback_t};
 use crate::ffi::consumer::subscription_pattern::{kafka_consumer_SubscriptionPattern_t, subscription_pattern_ref};
 use crate::ffi::ffi_guard;
-use crate::ffi::kafka_future::block_on;
 use crate::ffi::util::{
     GenericValue, box_string_keyed_map, c_str_to_string, kafka_List_destroy, kafka_List_t, kafka_Map_t, list_strings,
     sorted_string_list,
@@ -302,8 +301,13 @@ pub(crate) struct Client {
     /// Java's single-owner check (`KafkaConsumer.acquire`).
     busy: AtomicBool,
     delivery: Arc<Delivery>,
-    /// The runtime, kept running by this state.
+    /// The runtime, kept by this state: the consumer's own until its
+    /// background task ended ([`ClientRuntime::retire`]).
     runtime: Arc<ClientRuntime>,
+    /// Cancelled once a `KafkaConsumer`'s background task ended
+    /// ([`KafkaConsumer::network_thread_stopped`]); `None` for the mock, which
+    /// has none.
+    stopped: Option<tokio_util::sync::CancellationToken>,
     /// The consumer's reentrancy handle, also what `wakeup` goes through
     /// so it never touches the consumer an operation may be borrowing.
     handle: ConsumerHandle,
@@ -378,21 +382,32 @@ impl Client {
         self.owns
     }
 
-    /// Spawns `future` on the client's runtime. The task holds the runtime,
-    /// which therefore runs until it ends, also when the class handle is
-    /// destroyed first.
+    /// Spawns `future` on the runtime the client uses now
+    /// ([`ClientRuntime::spawn`]). The task holds that runtime, which
+    /// therefore runs until it ends, also when the class handle is destroyed
+    /// or the client retired first.
     pub(crate) fn spawn<F>(&self, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let runtime = Arc::clone(&self.runtime);
         // The callback the task queues is owed from now (`CallbackQueue::outstanding`).
         let ticket = self.delivery.queue.ticket();
-        drop(spawn_callback_task(&self.runtime, async move {
-            let _running = runtime;
+        drop(self.runtime.spawn(async move {
             future.await;
             drop(ticket);
         }));
+    }
+
+    /// After a close returned: moves the client to the runtime of closed
+    /// clients ([`ClientRuntime::retire`]) when its background task has
+    /// already ended, so a normal close leaves no thread of the client's own
+    /// behind; a close that returned before that (a wakeup, an interrupt, a
+    /// close timeout) leaves it to the watcher [`ConsumerClassHandle::new`]
+    /// started. The mock has no background task: its close retires it.
+    fn retire_after_close(&self) {
+        if self.stopped.as_ref().is_none_or(|stopped| stopped.is_cancelled()) {
+            self.runtime.retire();
+        }
     }
 
     /// Drives `future` on the calling thread with the blocking flag set, so
@@ -400,7 +415,7 @@ impl Client {
     /// The flag is cleared even when `future` panics.
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
         let _blocking = BlockingGuard::set(&self.delivery);
-        block_on(&self.runtime, future)
+        self.runtime.block_on(future)
     }
 }
 
@@ -457,10 +472,18 @@ impl ConsumerClassHandle {
         init_default_logger();
         let runtime = ClientRuntime::new("kafka-consumer-ffi");
         let kind = {
-            let _enter = runtime.enter();
+            let threads = runtime.running();
+            let _enter = threads.enter();
             make()?
         };
         let handle = kind.as_dyn().handle();
+        let stopped = match &kind {
+            ConsumerKind::Async(consumer) => Some(consumer.network_thread_stopped()),
+            ConsumerKind::Mock(_) => None,
+        };
+        if let Some(stopped) = &stopped {
+            runtime.retire_runtime_when_stopped(stopped.clone());
+        }
         let client = Arc::new(Client {
             consumer: UnsafeCell::new(kind),
             busy: AtomicBool::new(false),
@@ -470,6 +493,7 @@ impl ConsumerClassHandle {
                 results: Arc::new(CallbackResults::new()),
             }),
             runtime,
+            stopped,
             handle,
             owns,
         });
@@ -484,8 +508,8 @@ impl ConsumerClassHandle {
     /// The runtime of this handle, for a test that watches it stop once the
     /// handle is destroyed.
     #[cfg(test)]
-    pub(crate) fn runtime_for_test(&self) -> std::sync::Weak<ClientRuntime> {
-        Arc::downgrade(&self.client.runtime)
+    pub(crate) fn runtime_for_test(&self) -> std::sync::Weak<crate::ffi::common::RuntimeThreads> {
+        self.client.runtime.own_threads_for_test()
     }
 
     /// Releases the handle without waiting and without running a callback:
@@ -532,7 +556,7 @@ impl ConsumerClassHandle {
             return;
         }
         let releasing = Arc::clone(&client);
-        spawn_callback_task(&client.runtime, async move {
+        client.runtime.spawn(async move {
             close_released(&releasing).await;
             releasing.delivery.queue.mark_client_stopped();
         });
@@ -719,6 +743,23 @@ where
     // or callback the operation invoked has reported by then, since no interrupt point runs while
     // one is outstanding, so no later operation can overtake it.
     client.block_on(cancellation.run(f(guard.consumer_mut())))
+}
+
+/// [`run`] for a close, then [`Client::retire_after_close`].
+///
+/// # Safety
+///
+/// As [`run`].
+unsafe fn run_close<F>(self_: *mut kafka_consumer_Consumer_t, cancellation: Cancellation, f: F) -> Result<(), Error>
+where
+    F: for<'a> FnOnce(&'a mut DynConsumer) -> OpFuture<'a, ()>,
+{
+    // SAFETY: As this function's `# Safety`.
+    let result = unsafe { run(self_, cancellation, f) };
+    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, kept alive for this call,
+    // as `client_ref` requires.
+    unsafe { client_ref(self_, "self_") }.retire_after_close();
+    result
 }
 
 /// Runs an operation on the client's runtime under the single-owner flag
@@ -5811,7 +5852,7 @@ pub unsafe extern "C" fn kafka_consumer_Consumer_close(
     // this call, as `run` requires.
     unsafe {
         deliver_unit(
-            run(self_, cancellation, move |c| Box::pin(async move { c.close().await })),
+            run_close(self_, cancellation, move |c| Box::pin(async move { c.close().await })),
             out_err,
         )
     }
@@ -5876,7 +5917,10 @@ pub unsafe extern "C" fn kafka_consumer_Consumer_close_cb(
             self_,
             cancellation,
             move |c| Box::pin(async move { c.close().await }),
-            move |client, result| deliver_void(client, cb, opaque, result),
+            move |client, result| {
+                client.retire_after_close();
+                deliver_void(client, cb, opaque, result)
+            },
         )
     }
 }
@@ -5930,7 +5974,7 @@ pub unsafe extern "C" fn kafka_consumer_Consumer_close_with_options(
     // this call, as `run` requires.
     unsafe {
         deliver_unit(
-            run(self_, cancellation, move |c| {
+            run_close(self_, cancellation, move |c| {
                 Box::pin(async move { c.close_with_options(options).await })
             }),
             out_err,
@@ -6005,7 +6049,10 @@ pub unsafe extern "C" fn kafka_consumer_Consumer_close_with_options_cb(
             self_,
             cancellation,
             move |c| Box::pin(async move { c.close_with_options(options).await }),
-            move |client, result| deliver_void(client, cb, opaque, result),
+            move |client, result| {
+                client.retire_after_close();
+                deliver_void(client, cb, opaque, result)
+            },
         )
     }
 }

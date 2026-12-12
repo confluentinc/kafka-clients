@@ -108,6 +108,7 @@ use crate::consumer::internals::metrics::RebalanceCallbackMetricsManager;
 #[cfg(test)]
 use crate::consumer::internals::offset_commit_callback_invoker::CallbackInProgress;
 use crate::consumer::{ConsumerGroupMetadata, ConsumerGroupMetadataImpl};
+use tokio_util::sync::CancellationToken;
 
 /// Backing join mechanism for the consumer background task.
 ///
@@ -2012,6 +2013,13 @@ pub(crate) struct NetworkThreadCloseHandle {
     wakeup_fn: Arc<dyn Fn() + Send + Sync>,
     /// How the bg loop is joined on close (tokio task vs dedicated thread).
     join: BgJoin,
+    /// Cancelled once the bg loop has ended, however it ended: the dedicated
+    /// thread holds its drop guard ([`ConsumerNetworkThread::spawn_dedicated`]).
+    /// Never cancelled for a [`BgJoin::Spawned`] handle, whose task the
+    /// caller started. Read by the C binding only
+    /// ([`AsyncKafkaConsumer::network_thread_stopped`]).
+    #[cfg_attr(not(feature = "ffi"), expect(dead_code))]
+    stopped: CancellationToken,
 }
 
 impl NetworkThreadCloseHandle {
@@ -2028,6 +2036,7 @@ impl NetworkThreadCloseHandle {
             signal_close_fn,
             wakeup_fn: Arc::from(wakeup_fn),
             join: BgJoin::Spawned(Some(join_handle)),
+            stopped: CancellationToken::new(),
         }
     }
 
@@ -2035,18 +2044,28 @@ impl NetworkThreadCloseHandle {
     /// path (Phase 21). The bg loop runs on a dedicated `std::thread`
     /// hosting a `current_thread` tokio runtime; `done` resolves when
     /// the bg loop has finished `cleanup()`, and `thread` is the OS
-    /// thread handle reaped afterwards.
+    /// thread handle reaped afterwards. `stopped` is the token the thread
+    /// cancels when it ends ([`ConsumerNetworkThread::spawn_dedicated`]).
     pub(crate) fn with_dedicated(
         signal_close_fn: SignalCloseFn,
         wakeup_fn: Box<dyn Fn() + Send + Sync>,
         done: tokio::sync::oneshot::Receiver<()>,
         thread: std::thread::JoinHandle<()>,
+        stopped: CancellationToken,
     ) -> Self {
         Self {
             signal_close_fn,
             wakeup_fn: Arc::from(wakeup_fn),
             join: BgJoin::Dedicated { done: Some(done), thread: Some(thread) },
+            stopped,
         }
+    }
+
+    /// The token cancelled once the bg loop has ended (never for a
+    /// [`BgJoin::Spawned`] handle).
+    #[cfg(feature = "ffi")]
+    pub(crate) fn stopped(&self) -> CancellationToken {
+        self.stopped.clone()
     }
 
     /// Clones the bg-task wakeup closure as a shareable `Arc`. Used to
@@ -3452,6 +3471,15 @@ where
     K: Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
+    /// Cancelled once the background task (Java's network thread) has ended,
+    /// however it ended: a close that joined it, or one that returned before
+    /// the join (a wakeup, an interrupt) whose thread finished later. The C
+    /// binding then moves the client off its own runtime.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn network_thread_stopped(&self) -> CancellationToken {
+        self.network_thread_close.stopped()
+    }
+
     /// Constructs an `AsyncKafkaConsumer` from pre-built components.
     ///
     /// Test-visible seam. The production factory in
@@ -4390,10 +4418,11 @@ where
         // The loop is `ConsumerNetworkThread::run`, which carries Java's
         // per-iteration `catch (Throwable)`: a panicking iteration is logged
         // and the loop continues, and `cleanup()` still runs on exit.
-        let (done_rx, thread_handle) = network_thread.spawn_dedicated();
+        let stopped = CancellationToken::new();
+        let (done_rx, thread_handle) = network_thread.spawn_dedicated(stopped.clone());
 
         let network_thread_close =
-            NetworkThreadCloseHandle::with_dedicated(signal_close_fn, wakeup_fn, done_rx, thread_handle);
+            NetworkThreadCloseHandle::with_dedicated(signal_close_fn, wakeup_fn, done_rx, thread_handle, stopped);
 
         // ── Assemble `AsyncKafkaConsumerComponents` and hand off ──
         //
@@ -16122,7 +16151,13 @@ mod tests {
             wakeup_wake.notify_one();
         });
 
-        let handle = NetworkThreadCloseHandle::with_dedicated(signal_close_fn, wakeup_fn, done_rx, thread_handle);
+        let handle = NetworkThreadCloseHandle::with_dedicated(
+            signal_close_fn,
+            wakeup_fn,
+            done_rx,
+            thread_handle,
+            CancellationToken::new(),
+        );
         (handle, running, wake)
     }
 
@@ -16181,8 +16216,13 @@ mod tests {
             })
             .expect("spawn panicking test io thread");
 
-        let mut handle =
-            NetworkThreadCloseHandle::with_dedicated(Box::new(|_| {}), Box::new(|| {}), done_rx, thread_handle);
+        let mut handle = NetworkThreadCloseHandle::with_dedicated(
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            done_rx,
+            thread_handle,
+            CancellationToken::new(),
+        );
 
         let result = tokio::time::timeout(Duration::from_secs(5), handle.await_join())
             .await

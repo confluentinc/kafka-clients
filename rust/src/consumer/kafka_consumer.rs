@@ -114,6 +114,12 @@ where
     K: Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
+    /// See [`AsyncKafkaConsumer::network_thread_stopped`].
+    #[cfg(feature = "ffi")]
+    pub(crate) fn network_thread_stopped(&self) -> tokio_util::sync::CancellationToken {
+        self.delegate.network_thread_stopped()
+    }
+
     /// A consumer is instantiated by providing a set of key-value pairs as
     /// configuration, and a key and a value [`Deserializer`].
     ///

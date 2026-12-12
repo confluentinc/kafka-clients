@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::ClientUtils;
 use crate::KafkaClient;
@@ -350,6 +351,12 @@ pub struct KafkaProducer<K, V> {
     /// Wrapped in `Mutex<Option<_>>` so `close_with_timeout` can take ownership
     /// and `.await` it even though we only have `&self` (not `&mut self`).
     sender_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Cancelled once the sender task has ended, however it ended (it returned,
+    /// it panicked, or it was aborted or dropped with its runtime): the task
+    /// holds its drop guard. Already cancelled for a producer built without a
+    /// sender task. Read by the C binding only ([`Self::sender_stopped`]).
+    #[cfg_attr(not(feature = "ffi"), expect(dead_code))]
+    sender_stopped: CancellationToken,
     /// Java: `private final Time time`.
     time: Arc<dyn Time>,
     /// The metrics registry owned by this producer.
@@ -902,6 +909,12 @@ impl<K, V> KafkaProducer<K, V> {
         } = options;
         let log_context = LogContext::new(format!("[Producer clientId={}] ", config.client_id));
         let (metrics, producer_metrics) = Self::create_metrics(config);
+        // The task a caller hands in was not started here, so nothing ends this token but its
+        // absence: with no sender task, no sender is running.
+        let sender_stopped = CancellationToken::new();
+        if sender_handle.is_none() {
+            sender_stopped.cancel();
+        }
         Self {
             client_id: config.client_id.clone(),
             key_serializer,
@@ -923,6 +936,7 @@ impl<K, V> KafkaProducer<K, V> {
             force_close,
             wakeup,
             sender_handle: Mutex::new(sender_handle),
+            sender_stopped,
             time,
             metrics,
             producer_metrics,
@@ -1520,7 +1534,7 @@ impl<K, V> KafkaProducer<K, V> {
         let acks = config.acks;
         let retries = config.retries;
 
-        let mut sender = Sender::new(
+        let sender = Sender::new(
             client,
             Arc::clone(&metadata),
             Arc::clone(&accumulator),
@@ -1541,7 +1555,13 @@ impl<K, V> KafkaProducer<K, V> {
 
         let io_thread_name = format!("{} | {}", Self::NETWORK_THREAD_PREFIX, config.client_id);
         let task_log_context = log_context.clone();
+        let sender_stopped = CancellationToken::new();
+        let stopped = sender_stopped.clone();
         let sender_handle = tokio::task::spawn(async move {
+            // Cancels `sender_stopped` when the task ends, however it ends; declared first, so it
+            // is dropped last, after the sender and its network client.
+            let _stopped = stopped.drop_guard();
+            let mut sender = sender;
             kafka_debug!(task_log_context, "Starting {} I/O task", io_thread_name);
             sender.run().await;
         });
@@ -1569,6 +1589,7 @@ impl<K, V> KafkaProducer<K, V> {
             force_close,
             wakeup,
             sender_handle: Mutex::new(Some(sender_handle)),
+            sender_stopped,
             time,
             metrics,
             producer_metrics,
@@ -3087,6 +3108,15 @@ impl<K, V> KafkaProducer<K, V> {
         if let Some(join_handle) = handle {
             let _ = join_handle.await;
         }
+    }
+
+    /// Cancelled once the sender task has ended, however it ended: a close
+    /// that joined it, a close from a delivery callback or an interrupted one
+    /// whose sender went on and finished later, or the runtime it ran on
+    /// stopping. The C binding then moves the client off its own runtime.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn sender_stopped(&self) -> CancellationToken {
+        self.sender_stopped.clone()
     }
 }
 

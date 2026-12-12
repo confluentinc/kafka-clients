@@ -1787,7 +1787,7 @@ mod tests {
     /// `producer` must be a live handle.
     unsafe fn runtime_of(
         producer: *mut kafka_producer_KafkaProducer_t,
-    ) -> std::sync::Weak<crate::ffi::common::ClientRuntime> {
+    ) -> std::sync::Weak<crate::ffi::common::RuntimeThreads> {
         // SAFETY: Per this function's `# Safety`, `producer` is a live handle, as `handle` requires.
         unsafe { handle(producer, "producer") }.runtime_for_test()
     }
