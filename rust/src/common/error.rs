@@ -3194,6 +3194,20 @@ impl Error {
         Self::Wakeup(WakeupError::new(message))
     }
 
+    /// Creates an interrupt error, Java's `InterruptException(String)`: an
+    /// unchecked wrapper for `InterruptedException`.
+    ///
+    /// # Arguments
+    ///
+    /// - `message` - the error message
+    ///
+    /// # Returns
+    ///
+    /// The error.
+    pub fn interrupt(message: impl Into<String>) -> Self {
+        Self::Interrupt(InterruptError::new(message))
+    }
+
     /// Creates a concurrent modification error, Java's `ConcurrentModificationException`,
     /// which `KafkaConsumer.acquire()` throws when the consumer is accessed from more
     /// than one thread.

@@ -45,6 +45,7 @@
 
 #![expect(non_camel_case_types)]
 
+use crate::ffi::cancellation_token::{current_token, kafka_CancellationToken_t};
 use crate::ffi::precondition::{Required, require_fn, require_ref, require_str};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -169,7 +170,7 @@ impl FfiSerializer {
         data: Option<&GenericValue>,
     ) -> Result<Option<Vec<u8>>, Error> {
         match self {
-            Self::C(serializer) => block_on_thread(serializer.start(topic, headers, data)),
+            Self::C(serializer) => block_on_thread(serializer.start(topic, headers, data, ptr::null())),
             other => {
                 let output = match headers {
                     Some(headers) => ready(other.serialize_with_headers(topic, headers, data))?,
@@ -193,8 +194,17 @@ impl FfiSerializer {
 /// `kafka_Bytes_t *` result (copied before that call returns; `NULL`, or a
 /// `data == NULL` array, for Java's `null`) or an owned error. `topic` and
 /// `data` stay valid until it reports.
-pub type kafka_common_serialization_Serializer_serialize_async_fn_t =
-    Option<unsafe extern "C" fn(self_: *mut c_void, topic: *const c_char, data: *const c_void, callback_id: i64)>;
+/// `cancellation_token` is the token of the `send` that runs it, `NULL`
+/// when that call has none or through the invoker, valid until it reports.
+pub type kafka_common_serialization_Serializer_serialize_async_fn_t = Option<
+    unsafe extern "C" fn(
+        self_: *mut c_void,
+        topic: *const c_char,
+        data: *const c_void,
+        cancellation_token: *const kafka_CancellationToken_t,
+        callback_id: i64,
+    ),
+>;
 
 /// `byte[] serialize(String topic, Headers headers, T data)` of an
 /// asynchronous C implementation, reporting as
@@ -210,6 +220,7 @@ pub type kafka_common_serialization_Serializer_serialize_with_headers_async_fn_t
         topic: *const c_char,
         headers: *mut kafka_common_header_internals_RecordHeaders_t,
         data: *const c_void,
+        cancellation_token: *const kafka_CancellationToken_t,
         callback_id: i64,
     ),
 >;
@@ -219,14 +230,25 @@ pub type kafka_common_serialization_Serializer_serialize_with_headers_async_fn_t
 /// values, sorted by key, valid until it reports, with a `NULL` result or an
 /// owned error, which the caller of `configure` receives. `NULL` is the Java
 /// default: nothing.
-pub type kafka_common_serialization_Serializer_configure_async_fn_t =
-    Option<unsafe extern "C" fn(self_: *mut c_void, configs: *const kafka_Map_t, is_key: i8, callback_id: i64)>;
+/// `cancellation_token` is `NULL`: no client call runs `configure`.
+pub type kafka_common_serialization_Serializer_configure_async_fn_t = Option<
+    unsafe extern "C" fn(
+        self_: *mut c_void,
+        configs: *const kafka_Map_t,
+        is_key: i8,
+        cancellation_token: *const kafka_CancellationToken_t,
+        callback_id: i64,
+    ),
+>;
 
 /// `close()` of an asynchronous C implementation, reporting a `NULL` result
 /// or an owned error, which the caller of `close` receives. `NULL` is the
 /// Java default: nothing.
-pub type kafka_common_serialization_Serializer_close_async_fn_t =
-    Option<unsafe extern "C" fn(self_: *mut c_void, callback_id: i64)>;
+/// `cancellation_token` is the token of the client's `close` that runs it,
+/// `NULL` when it has none, when a `_destroy` runs it or through the invoker.
+pub type kafka_common_serialization_Serializer_close_async_fn_t = Option<
+    unsafe extern "C" fn(self_: *mut c_void, cancellation_token: *const kafka_CancellationToken_t, callback_id: i64),
+>;
 
 /// What a `kafka_common_serialization_Serializer_t` points at: the
 /// implementation, who owns the handle, and the bytes the last invoker
@@ -420,19 +442,19 @@ impl CSerializer {
         // `self_` alive until every call made through the handle has reported. `configs` is owned
         // by the registry slot until the report for `id`, as the `_async_fn_t` rustdoc states. The
         // registry's lock is not held, so the implementation may report during the call.
-        unsafe { configure(self.self_, configs, i8::from(is_key), id) };
+        unsafe { configure(self.self_, configs, i8::from(is_key), ptr::null(), id) };
         Some(WaitReport::new(&self.results, id, finish_unit))
     }
 
     /// Starts `close`; `None` when the method is the Java default, as for
     /// [`start_configure`](Self::start_configure).
-    fn start_close(&self) -> Option<Report<'_, ()>> {
+    fn start_close(&self, token: *const kafka_CancellationToken_t) -> Option<Report<'_, ()>> {
         let close = self.close?;
         let (id, ()) = self.results.register_waiting(no_convert, |_| ());
         // SAFETY: `close` and `self_` are the pair the C caller registered together through
         // `kafka_common_serialization_Serializer_new_async`, whose rustdoc has the caller keep
         // `self_` alive until every call made through the handle has reported.
-        unsafe { close(self.self_, id) };
+        unsafe { close(self.self_, token, id) };
         Some(WaitReport::new(&self.results, id, finish_unit))
     }
 
@@ -460,7 +482,7 @@ impl CSerializer {
         // SAFETY: `configure` and `self.self_` are the pair the C caller registered together through
         // `kafka_common_serialization_Serializer_new_async`; `configs` is owned by the sink until
         // the report for `id`, as the `_async_fn_t` rustdoc states.
-        unsafe { configure(self.self_, configs.get().cast(), i8::from(is_key), id) };
+        unsafe { configure(self.self_, configs.get().cast(), i8::from(is_key), ptr::null(), id) };
         true
     }
 
@@ -473,7 +495,7 @@ impl CSerializer {
         let id = self.results.register(sink);
         // SAFETY: `close` and `self.self_` are the pair the C caller registered together through
         // `kafka_common_serialization_Serializer_new_async`.
-        unsafe { close(self.self_, id) };
+        unsafe { close(self.self_, ptr::null(), id) };
         true
     }
 
@@ -482,12 +504,14 @@ impl CSerializer {
     /// arguments kept in the registry slot until it reports. Its `headers` are
     /// the record's own, moved into the slot for the call and moved back, with
     /// what the implementation added or removed, when the returned future
-    /// reads the report; the future holds the borrow until then.
+    /// reads the report; the future holds the borrow until then. `token` is
+    /// what the implementation receives.
     fn start<'a>(
         &'a self,
         topic: &str,
         headers: Option<&'a mut RecordHeaders>,
         data: Option<&GenericValue>,
+        token: *const kafka_CancellationToken_t,
     ) -> Report<'a, Option<Vec<u8>>> {
         let data = data_ptr(data);
         let with_headers = headers.filter(|_| self.serialize_with_headers.is_some());
@@ -509,8 +533,8 @@ impl CSerializer {
         // implementation may report during the call.
         unsafe {
             match (headers, self.serialize_with_headers) {
-                (Some(headers), Some(function)) => function(self.self_, topic, headers, data, id),
-                _ => (self.serialize)(self.self_, topic, data, id),
+                (Some(headers), Some(function)) => function(self.self_, topic, headers, data, token, id),
+                _ => (self.serialize)(self.self_, topic, data, token, id),
             }
         }
         WaitReport::new(&self.results, id, finish_output)
@@ -526,7 +550,8 @@ impl Serializer<GenericValue> for CSerializer {
         topic: &'a str,
         data: Option<&'a GenericValue>,
     ) -> impl Future<Output = Result<Option<Cow<'a, [u8]>>, Error>> + Send + 'a {
-        self.start(topic, None, data)
+        // A client's `send` runs it: it receives the token of that `send`.
+        self.start(topic, None, data, current_token())
             .map(|result| result.map(|bytes| bytes.map(Cow::Owned)))
     }
 
@@ -539,7 +564,7 @@ impl Serializer<GenericValue> for CSerializer {
     where
         'a: 'h,
     {
-        self.start(topic, Some(headers), data)
+        self.start(topic, Some(headers), data, current_token())
             .map(|result| result.map(|bytes| bytes.map(Cow::Owned)))
     }
 
@@ -548,7 +573,8 @@ impl Serializer<GenericValue> for CSerializer {
     }
 
     async fn close(&self) -> Result<(), Error> {
-        match self.start_close() {
+        // The client's `close` runs inside the client's own `close`, whose token it receives.
+        match self.start_close(current_token()) {
             Some(call) => call.await,
             None => Ok(()),
         }
@@ -571,10 +597,8 @@ impl Serializer<GenericValue> for CSerializer {
 /// call that never reports then leaks the handle. The caller owns `self_` and keeps it alive until every
 /// call made through the handle has reported. The functions may be called
 /// from any thread, concurrently, so the C caller is responsible for their
-/// thread-safety on `self_`. A producer's `send_cb` never calls them, or
-/// waits for their report, on the thread calling `send_cb`, so they may
-/// report from that thread once it returned (a single-threaded event loop);
-/// a blocking `send` waits for the report on its calling thread.
+/// thread-safety on `self_`. A blocking `send` waits for the report on its
+/// calling thread.
 ///
 /// # Parameters
 ///
@@ -613,6 +637,15 @@ pub extern "C" fn kafka_common_serialization_Serializer_new_async(
 }
 
 /// Returns whether the handle stands for an asynchronous implementation, one that
+/// reports through
+/// `kafka_common_serialization_Serializer__set_callback_result`: 1 for a C
+/// implementation (`kafka_common_serialization_Serializer_new_async`, the
+/// only way to register one), 0 for a built-in class's view, which completes
+/// within the call.
+///
+/// # Returns
+///
+/// Whether the handle stands for an asynchronous implementation, one that
 /// reports through
 /// `kafka_common_serialization_Serializer__set_callback_result`: 1 for a C
 /// implementation (`kafka_common_serialization_Serializer_new_async`, the
@@ -780,8 +813,8 @@ unsafe fn invoke_cb(
         // valid until then per this function's `# Safety`.
         unsafe {
             match (headers_ptr, c.serialize_with_headers) {
-                (Some(headers), Some(function)) => function(c.self_, topic_ptr, headers, data, id),
-                _ => (c.serialize)(c.self_, topic_ptr, data, id),
+                (Some(headers), Some(function)) => function(c.self_, topic_ptr, headers, data, ptr::null(), id),
+                _ => (c.serialize)(c.self_, topic_ptr, data, ptr::null(), id),
             }
         }
         return;
@@ -1174,7 +1207,7 @@ pub unsafe extern "C" fn kafka_common_serialization_Serializer_close(
     out_err: *mut *mut kafka_common_Error_t,
 ) {
     // SAFETY: Per this function's `# Safety`, `self_` is a valid serializer handle.
-    let result = unsafe { invoke_void(self_, CSerializer::start_close) };
+    let result = unsafe { invoke_void(self_, |c| c.start_close(ptr::null())) };
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid slot pointing at null.
     unsafe { deliver_unit(result, out_err) }
 }
@@ -1429,7 +1462,13 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn async_serialize(self_: *mut c_void, topic: *const c_char, data: *const c_void, id: i64) {
+    unsafe extern "C" fn async_serialize(
+        self_: *mut c_void,
+        topic: *const c_char,
+        data: *const c_void,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        id: i64,
+    ) {
         take_call(self_, AsyncCall { id, topic: topic as usize, data: data as usize });
     }
 
@@ -1438,6 +1477,7 @@ mod tests {
         topic: *const c_char,
         headers: *mut kafka_common_header_internals_RecordHeaders_t,
         data: *const c_void,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         id: i64,
     ) {
         // SAFETY: Test code: `headers` are the record's, which the slot keeps until the report.
@@ -1763,10 +1803,20 @@ mod tests {
         struct PendingClose {
             ids: Mutex<Vec<i64>>,
         }
-        unsafe extern "C" fn unused(_: *mut c_void, _: *const c_char, _: *const c_void, _: i64) {
+        unsafe extern "C" fn unused(
+            _: *mut c_void,
+            _: *const c_char,
+            _: *const c_void,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            _: i64,
+        ) {
             unreachable!("serialize is not called");
         }
-        unsafe extern "C" fn pending_close(self_: *mut c_void, id: i64) {
+        unsafe extern "C" fn pending_close(
+            self_: *mut c_void,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            id: i64,
+        ) {
             // SAFETY: Test code: `self_` is the `&PendingClose` registered below, which outlives
             // the handle.
             unsafe { &*(self_ as *const PendingClose) }.ids.lock().unwrap().push(id);
@@ -1782,7 +1832,7 @@ mod tests {
         // SAFETY: Test code: `handle` is the live owned handle above, taken once, not used after but
         // for the report below.
         let serializer =
-            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") });
+            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") }, None);
         let alive = Arc::downgrade(&serializer.0);
         let mut close = Box::pin(async move { Serializer::close(&serializer).await });
         assert!(poll_once(close.as_mut()).is_pending(), "the close waits for its report");
@@ -1834,7 +1884,13 @@ mod tests {
         };
     }
 
-    unsafe extern "C" fn lifecycle_serialize(self_: *mut c_void, _topic: *const c_char, _data: *const c_void, id: i64) {
+    unsafe extern "C" fn lifecycle_serialize(
+        self_: *mut c_void,
+        _topic: *const c_char,
+        _data: *const c_void,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        id: i64,
+    ) {
         lifecycle(self_).calls.lock().unwrap().push("serialize".to_string());
         // SAFETY: Test code: the handle is alive; a `NULL` result is Java's null array.
         unsafe {
@@ -1847,7 +1903,13 @@ mod tests {
         };
     }
 
-    unsafe extern "C" fn lifecycle_configure(self_: *mut c_void, configs: *const kafka_Map_t, is_key: i8, id: i64) {
+    unsafe extern "C" fn lifecycle_configure(
+        self_: *mut c_void,
+        configs: *const kafka_Map_t,
+        is_key: i8,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        id: i64,
+    ) {
         use crate::ffi::util::{kafka_Map_key, kafka_Map_size, kafka_Map_value};
         // SAFETY: Test code: `configs` is the map the handle keeps until the report, whose keys and
         // values are NUL-terminated strings, read below its size.
@@ -1869,7 +1931,11 @@ mod tests {
         report_void(imp, id, c"configure failed");
     }
 
-    unsafe extern "C" fn lifecycle_close(self_: *mut c_void, id: i64) {
+    unsafe extern "C" fn lifecycle_close(
+        self_: *mut c_void,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        id: i64,
+    ) {
         let imp = lifecycle(self_);
         imp.calls.lock().unwrap().push("close".to_string());
         report_void(imp, id, c"close failed");
@@ -1960,7 +2026,7 @@ mod tests {
         // The Rust trait methods of the handle, as a producer calls them.
         // SAFETY: Test code: `handle` is the live owned handle above, taken once, not used after.
         let mut serializer =
-            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") });
+            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") }, None);
         let configs = HashMap::from([("b".to_string(), "2".to_string()), ("a".to_string(), "1".to_string())]);
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
             Serializer::configure(&mut serializer, &configs, false)
@@ -2010,7 +2076,7 @@ mod tests {
 
         // SAFETY: Test code: `handle` is the live owned handle above, taken once, not used after.
         let mut serializer =
-            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") });
+            crate::ffi::producer::kafka_producer::ArcSerializer(unsafe { take_serializer(handle, "handle") }, None);
         let (configured, closed) = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
             let configured = Serializer::configure(&mut serializer, &HashMap::new(), true).await;
             (configured, Serializer::close(&serializer).await)
@@ -2094,7 +2160,13 @@ mod tests {
         }
 
         fn register(&self) -> *mut kafka_common_serialization_Serializer_t {
-            unsafe extern "C" fn unused(_: *mut c_void, _: *const c_char, _: *const c_void, _: i64) {
+            unsafe extern "C" fn unused(
+                _: *mut c_void,
+                _: *const c_char,
+                _: *const c_void,
+                _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+                _: i64,
+            ) {
                 unreachable!("every call passes the headers")
             }
             let handle = kafka_common_serialization_Serializer_new_async(
@@ -2139,6 +2211,7 @@ mod tests {
         _topic: *const c_char,
         headers: *mut kafka_common_header_internals_RecordHeaders_t,
         _data: *const c_void,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         id: i64,
     ) {
         use crate::ffi::common::header::internals::record_header::kafka_common_header_internals_RecordHeader__as_Header;
@@ -2293,6 +2366,7 @@ mod tests {
         _topic: *const c_char,
         headers: *mut kafka_common_header_internals_RecordHeaders_t,
         _data: *const c_void,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
         id: i64,
     ) {
         use crate::ffi::common::header::internals::record_headers::kafka_common_header_internals_RecordHeaders__as_Headers;
@@ -2446,7 +2520,7 @@ mod tests {
         for inline in [true, false] {
             let imp = HeaderAdder::new(inline);
             // SAFETY: Test code: the handle comes from its constructor and is consumed once, here.
-            let serializer = ArcSerializer(unsafe { take_serializer(imp.register(), "serializer") });
+            let serializer = ArcSerializer(unsafe { take_serializer(imp.register(), "serializer") }, None);
             let producer: MockProducer<GenericValue, GenericValue> = MockProducer::with_options(
                 MockProducerOptionsBuilder::new()
                     .set_cluster(cluster.clone())

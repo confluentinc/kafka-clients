@@ -71,7 +71,7 @@ All of these come from `confluent_kafka_bindings.h`. Names ending `_err` are the
 | Client | `kafka_producer_KafkaProducer_new(config, NULL, NULL, &err)`, `kafka_producer_KafkaProducer__as_Producer_err`, `kafka_producer_KafkaProducer_destroy_err` |
 | Pump | `kafka_producer_Producer__set_callbacks_notify_err`, `kafka_producer_Producer__execute_callbacks_err`, `kafka_producer_Producer__set_callback_result_err` |
 | Record | `kafka_common_header_internals_RecordHeaders_new_err` / `__as_Headers_err` / `_destroy_err`, `kafka_common_header_Headers_add_with_key_value`, `kafka_producer_ProducerRecord_with_partition_timestamp_key` (or `_with_options` when headers are present), `kafka_producer_ProducerRecord_destroy_err` |
-| Send | `kafka_producer_Callback_new_err`, `kafka_producer_Producer_send_with_callback_cb`, `kafka_common_KafkaFuture_destroy_err` |
+| Send | `kafka_producer_Callback_new_async_err`, `kafka_producer_Producer_send_with_callback_cb`, `kafka_common_KafkaFuture_destroy_err` |
 | Metadata | `kafka_producer_RecordMetadata_{topic,partition,has_offset,offset,has_timestamp,timestamp,serialized_key_size,serialized_value_size}_err` |
 | Control | `kafka_producer_Producer_flush_cb`, `kafka_producer_Producer_close_cb`, `kafka_producer_Producer_close_with_timeout_cb` |
 | Errors | `kafka_common_Error__enum_err`, `_message_err`, `_source_err`, `_is_retriable_error_err`, `_is_api_error_err`, `_destroy_err` |

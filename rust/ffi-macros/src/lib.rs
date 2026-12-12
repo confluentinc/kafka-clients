@@ -31,7 +31,7 @@
 //! ```text
 //! #[unsafe(no_mangle)]
 //! pub unsafe extern "C" fn kafka_x_X_name(self_: *const kafka_x_X_t) -> *const c_char {
-//!     crate::ffi::common::ffi_guard_abort("kafka_x_X_name", move || __ffi_body_kafka_x_X_name(self_))
+//!     crate::ffi::common::ffi_guard_abort("kafka_x_X_name", self_ as usize, move || __ffi_body_kafka_x_X_name(self_))
 //! }
 //!
 //! fn __ffi_body_kafka_x_X_name(self_: *const kafka_x_X_t) -> *const c_char {
@@ -46,6 +46,7 @@
 //! ) -> *const c_char {
 //!     crate::ffi::common::ffi_guard_or(
 //!         "kafka_x_X_name_err",
+//!         self_ as usize,
 //!         move |err| unsafe { crate::ffi::common::fail_with(out_err, err) },
 //!         move || __ffi_body_kafka_x_X_name(self_),
 //!     )
@@ -64,6 +65,11 @@
 //! operation in it keeps its own `unsafe` block and `// SAFETY:` comment. Every
 //! parameter of a C entry point is a pointer, a number, a by-value `repr(C)`
 //! struct of those or a function pointer, so the `move` closure copies them.
+//!
+//! The second argument is the address of the handle the call is on, its
+//! `self_` pointer (`0usize` for an entry point whose first parameter is not a
+//! pointer named `self_`): the runtime records it for the duration of the call,
+//! so the client's `_destroy` called from inside it fails.
 //!
 //! # Error channels
 //!
@@ -137,12 +143,13 @@
 //! #         }
 //! #         pub fn ffi_guard_or<R>(
 //! #             _: &'static str,
+//! #             _: usize,
 //! #             _: impl FnOnce(crate::common::Error) -> R,
 //! #             body: impl FnOnce() -> R,
 //! #         ) -> R {
 //! #             body()
 //! #         }
-//! #         pub fn ffi_guard_abort<R>(_: &'static str, body: impl FnOnce() -> R) -> R {
+//! #         pub fn ffi_guard_abort<R>(_: &'static str, _: usize, body: impl FnOnce() -> R) -> R {
 //! #             body()
 //! #         }
 //! #     }
@@ -242,13 +249,14 @@ fn expand(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
     let vis = &function.vis;
     let params = forwarded_params(&function.sig)?;
     let call = quote!(#body_name(#(#params),*));
+    let handle = handle_address(&function.sig);
     let guarded = match (&kind, args.on_panic) {
-        (_, Some(closure)) => quote!(crate::ffi::common::ffi_guard_or(#name, #closure, move || #call)),
+        (_, Some(closure)) => quote!(crate::ffi::common::ffi_guard_or(#name, #handle, #closure, move || #call)),
         (Kind::Fallible, None) => {
             let on_panic = fallible_on_panic(&function.sig);
-            quote!(crate::ffi::common::ffi_guard_or(#name, #on_panic, move || #call))
+            quote!(crate::ffi::common::ffi_guard_or(#name, #handle, #on_panic, move || #call))
         },
-        (Kind::Plain, None) => quote!(crate::ffi::common::ffi_guard_abort(#name, move || #call)),
+        (Kind::Plain, None) => quote!(crate::ffi::common::ffi_guard_abort(#name, #handle, move || #call)),
         (Kind::OnPanic, None) => unreachable!("an `OnPanic` entry point has an `on_panic` closure"),
     };
     // syn files a body's inner attributes (`#![...]`) under the function's
@@ -286,7 +294,7 @@ fn expand(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
     strip_bindings(&mut sig);
 
     let twin = match kind {
-        Kind::Plain => Some(twin(&function.sig, &sig, &call, &cfg_attrs, no_mangle, vis)),
+        Kind::Plain => Some(twin(&function.sig, &sig, &call, &handle, &cfg_attrs, no_mangle, vis)),
         // A fallible entry point already reports everything through `out_err`,
         // and an `on_panic` one (a `_cb`) through its completion: both are
         // declared under their own name in `confluent_kafka_bindings.h`.
@@ -322,6 +330,21 @@ enum Kind {
     /// No error channel: a panic aborts the process, and its `_err` twin adds
     /// `out_err` for it.
     Plain,
+}
+
+/// The address of the handle the entry point is called on, which the client
+/// gate reads: `self_ as usize` when its first parameter is a pointer named
+/// `self_`, `0usize` otherwise.
+fn handle_address(sig: &Signature) -> TokenStream2 {
+    match sig.inputs.first() {
+        Some(FnArg::Typed(first))
+            if matches!(first.pat.as_ref(), Pat::Ident(pat) if pat.ident == "self_")
+                && matches!(first.ty.as_ref(), Type::Ptr(_)) =>
+        {
+            quote!(self_ as usize)
+        },
+        _ => quote!(0usize),
+    }
 }
 
 /// Whether the last parameter of `sig` is `out_err: *mut *mut kafka_common_Error_t`.
@@ -370,6 +393,7 @@ fn twin(
     original: &Signature,
     sig: &Signature,
     call: &TokenStream2,
+    handle: &TokenStream2,
     cfg_attrs: &[&&syn::Attribute],
     no_mangle: Option<&&syn::Attribute>,
     vis: &syn::Visibility,
@@ -397,7 +421,7 @@ fn twin(
         #[doc(hidden)]
         #no_mangle
         #vis #twin_sig {
-            crate::ffi::common::ffi_guard_or(#twin_str, #on_panic, move || #call)
+            crate::ffi::common::ffi_guard_or(#twin_str, #handle, #on_panic, move || #call)
         }
 
         #keep_alive
@@ -539,7 +563,7 @@ mod tests {
             #[doc = r" Docs."]
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn kafka_x_get(handle: *const u8) -> i32 {
-                crate::ffi::common::ffi_guard_abort("kafka_x_get", move || __ffi_body_kafka_x_get(handle))
+                crate::ffi::common::ffi_guard_abort("kafka_x_get", 0usize, move || __ffi_body_kafka_x_get(handle))
             }
 
             fn __ffi_body_kafka_x_get(handle: *const u8) -> i32 { 7 }
@@ -553,6 +577,7 @@ mod tests {
             ) -> i32 {
                 crate::ffi::common::ffi_guard_or(
                     "kafka_x_get_err",
+                    0usize,
                     move |__ffi_guard_error: crate::common::Error| -> i32 {
                         unsafe { crate::ffi::common::fail_with(out_err, __ffi_guard_error) }
                     },
@@ -580,7 +605,7 @@ mod tests {
         // for `dead_code` by the anonymous constant.
         let expected = quote! {
             extern "C" fn kafka_x_run() {
-                crate::ffi::common::ffi_guard_abort("kafka_x_run", move || __ffi_body_kafka_x_run())
+                crate::ffi::common::ffi_guard_abort("kafka_x_run", 0usize, move || __ffi_body_kafka_x_run())
             }
 
             fn __ffi_body_kafka_x_run() {
@@ -593,6 +618,7 @@ mod tests {
             unsafe extern "C" fn kafka_x_run_err(out_err: *mut *mut crate::ffi::common::kafka_common_Error_t) {
                 crate::ffi::common::ffi_guard_or(
                     "kafka_x_run_err",
+                    0usize,
                     move |__ffi_guard_error: crate::common::Error| {
                         unsafe { crate::ffi::common::fail_with(out_err, __ffi_guard_error) }
                     },
@@ -626,6 +652,7 @@ mod tests {
             ) -> *mut kafka_x_X_t {
                 crate::ffi::common::ffi_guard_or(
                     "kafka_x_X_new",
+                    0usize,
                     move |__ffi_guard_error: crate::common::Error| -> *mut kafka_x_X_t {
                         unsafe { crate::ffi::common::fail_with(out_err, __ffi_guard_error) }
                     },
@@ -699,7 +726,7 @@ mod tests {
         // No made-up error handle: the entry point aborts, and its twin stores
         // the error in `out_err` beside the failure value (null).
         assert!(
-            expanded.contains("crate :: ffi :: common :: ffi_guard_abort (\"kafka_common_Error_wakeup\" ,"),
+            expanded.contains("crate :: ffi :: common :: ffi_guard_abort (\"kafka_common_Error_wakeup\" , 0usize ,"),
             "{expanded}"
         );
         assert!(
@@ -822,6 +849,7 @@ mod tests {
             extern "C" fn f(self_: *const X, cb: Cb, opaque: *mut c_void) {
                 crate::ffi::common::ffi_guard_or(
                     "f",
+                    self_ as usize,
                     |err| deliver(cb, opaque, Err(err)),
                     move || __ffi_body_f(self_, cb, opaque)
                 )

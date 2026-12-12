@@ -18,25 +18,25 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
-
 using Confluent.Kafka.Internal;
 using Confluent.Kafka.Internal.Interop;
-
 using Xunit;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Confluent.Kafka.UnitTests.Interop;
 
 /// <summary>
-/// Tests the producer handle's lifetime: create and dispose, the teardown order (close, join the completion thread,
-/// wait for the calls in flight, destroy on the closing thread, then release the notify opaque), the close from the
-/// completion thread, and the leak warning of a producer never closed.
+/// Tests the producer handle's lifetime: create and dispose, the teardown order (close, wait for the calls in flight,
+/// join the completion thread), the close from the completion thread, and the destroy, which the garbage collector
+/// runs once nothing refers to the producer, closed or not, on the finalizer thread, never on the closing thread,
+/// stopping the completion thread and then releasing the notify opaque.
 /// </summary>
 public sealed class SafeProducerHandleTests
 {
     private static readonly TimeSpan s_deadline = TimeSpan.FromSeconds(30);
 
     [Fact]
-    public void Create_ThenDispose_ReleasesTheHandle()
+    public void Create_ThenDispose_LeavesTheHandleToTheCollector()
     {
         NativeProducer producer = NativeProducer.Create(Config());
         SafeProducerHandle handle = producer.Handle;
@@ -45,7 +45,7 @@ public sealed class SafeProducerHandleTests
 
         TestTimeout.Run(producer.Dispose, s_deadline);
 
-        Assert.True(handle.IsClosed);
+        Assert.False(handle.IsClosed);
     }
 
     [Fact]
@@ -101,26 +101,44 @@ public sealed class SafeProducerHandleTests
     }
 
     [Fact]
-    public void Dispose_DestroysOnTheClosingThread_AfterTheCompletionThreadStops_ThenReleasesTheOpaque()
+    public void Dispose_StopsTheCompletionThread_AndDestroysNothing_TheCollectorThenDestroysOnceAndReleasesTheOpaque()
     {
-        NativeProducer producer = NativeProducer.Create(Config());
-        CompletionThread completion = CompletionOf(producer);
-        Thread completionThread = ThreadOf(completion);
-        DestroyProbe probe = DestroyProbe.Attach(producer, completion, completionThread);
+        // DisposedOnAThread checks that the Dispose destroyed nothing while the producer is still referenced: once it
+        // returns, another test's collection may destroy it.
+        (DestroyProbe probe, CompletionThread completion, Thread completionThread, int closer) = DisposedOnAThread();
 
-        Thread closer = new Thread(producer.Dispose);
-        closer.Start();
-        Assert.True(closer.Join(s_deadline));
+        Assert.False(completionThread.IsAlive);
 
-        Assert.True(probe.Ran);
-        Assert.Equal(closer.ManagedThreadId, probe.ThreadId);
-        Assert.False(probe.CompletionThreadAlive);
+        Collect(() => probe.Ran);
+
+        Assert.Equal(1, probe.Count);
+        Assert.NotEqual(closer, probe.ThreadId);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, probe.ThreadId);
         Assert.False(probe.OpaqueReleasedAtDestroy);
         Assert.True(OpaqueReleased(completion));
     }
 
+    // Java's collected producer goes on with its I/O thread; here the completion thread of a producer never closed
+    // ends once the collector destroyed it, and the finalizer thread is not blocked by the destroy.
     [Fact]
-    public void Close_OnTheCompletionThread_TearsDownOnThatThread_AfterItsDrain()
+    public void AProducerNeverClosed_IsDestroyedOnceByTheCollector_WhichStopsItsCompletionThread()
+    {
+        (DestroyProbe probe, CompletionThread completion, Thread completionThread) = Abandoned();
+
+        Stopwatch collecting = Stopwatch.StartNew();
+        Collect(() => probe.Ran);
+        collecting.Stop();
+
+        Assert.Equal(1, probe.Count);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, probe.ThreadId);
+        Assert.NotEqual(completionThread.ManagedThreadId, probe.ThreadId);
+        Assert.True(probe.FinalizerTime < TimeSpan.FromSeconds(1), "the destroy took " + probe.FinalizerTime);
+        Assert.True(completionThread.Join(s_deadline));
+        Assert.True(OpaqueReleased(completion));
+    }
+
+    [Fact]
+    public void Close_OnTheCompletionThread_TearsDownOnThatThread_AfterItsDrain_WithoutADestroy()
     {
         NativeProducer producer = NativeProducer.Create(Config());
         CompletionThread completion = CompletionOf(producer);
@@ -129,15 +147,16 @@ public sealed class SafeProducerHandleTests
 
         completion.Post(producer.Close);
 
-        Assert.True(probe.Destroyed.Wait(s_deadline));
-        Assert.Equal(completionThread.ManagedThreadId, probe.ThreadId);
         Assert.True(completionThread.Join(s_deadline));
-        Assert.True(OpaqueReleased(completion));
+        Assert.False(probe.Ran);
+        Assert.False(OpaqueReleased(completion));
         Assert.Throws<IllegalStateException>(() => producer.Handle);
     }
 
+    // The completion thread outlives a call in flight, so a callback that call queues (a mock completes its record
+    // inside the send) still runs in its last drain: the destroy, which runs none, comes later, from the collector.
     [Fact]
-    public void Dispose_WaitsForACallInFlight_BeforeTheDestroy()
+    public void Dispose_WaitsForACallInFlight_BeforeTheLastDrain()
     {
         NativeProducer producer = NativeProducer.Create(Config());
         CompletionThread completion = CompletionOf(producer);
@@ -147,38 +166,17 @@ public sealed class SafeProducerHandleTests
 
         Thread closer = new Thread(producer.Dispose);
         closer.Start();
-        Assert.True(completionThread.Join(s_deadline));
         Assert.True(SpinWait.SpinUntil(() => (closer.ThreadState & ThreadState.WaitSleepJoin) != 0, s_deadline));
 
+        Assert.False(completionThread.Join(TimeSpan.FromMilliseconds(200)));
         Assert.False(probe.Destroyed.Wait(TimeSpan.FromMilliseconds(200)));
         Assert.False(probe.Ran);
 
         Invoke(producer, "ExitUse");
 
         Assert.True(closer.Join(s_deadline));
-        Assert.True(probe.Ran);
-        Assert.Equal(closer.ManagedThreadId, probe.ThreadId);
-    }
-
-    [Fact]
-    public void Finalization_LeaksWithOneWarning_AndKeepsTheNotifyOpaque()
-    {
-        using TraceCapture trace = TraceCapture.Start();
-
-        (WeakReference handle, CompletionThread completion, string marker) = Abandon();
-        for (int attempt = 0; attempt < 10 && trace.LinesContaining(marker).Count == 0; attempt++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
-
-        Assert.False(handle.IsAlive);
-        string line = Assert.Single(trace.LinesContaining(marker));
-        Assert.Contains(
-            "Confluent.Kafka: " + marker + " was released without Close or Dispose; the native client is leaked.",
-            line,
-            StringComparison.Ordinal);
-        Assert.False(OpaqueReleased(completion));
+        Assert.True(completionThread.Join(s_deadline));
+        Assert.False(probe.Ran);
     }
 
     private static Dictionary<string, object?> Config() => new Dictionary<string, object?>
@@ -187,26 +185,41 @@ public sealed class SafeProducerHandleTests
     };
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static (WeakReference Handle, CompletionThread Completion, string Marker) Abandon()
+    private static (DestroyProbe Probe, CompletionThread Completion, Thread CompletionThread) Abandoned()
     {
         NativeProducer producer = NativeProducer.Create(Config());
-        SafeProducerHandle handle = producer.Handle;
-        bool added = false;
-        IntPtr classPointer;
-        try
+        CompletionThread completion = CompletionOf(producer);
+        Thread completionThread = ThreadOf(completion);
+        return (DestroyProbe.Attach(producer, completion, completionThread), completion, completionThread);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (DestroyProbe Probe, CompletionThread Completion, Thread CompletionThread, int Closer) DisposedOnAThread()
+    {
+        NativeProducer producer = NativeProducer.Create(Config());
+        CompletionThread completion = CompletionOf(producer);
+        Thread completionThread = ThreadOf(completion);
+        DestroyProbe probe = DestroyProbe.Attach(producer, completion, completionThread);
+        Thread closer = new Thread(producer.Dispose);
+        closer.Start();
+        Assert.True(closer.Join(s_deadline));
+        Assert.False(probe.Ran);
+        Assert.False(OpaqueReleased(completion));
+        GC.KeepAlive(producer);
+        return (probe, completion, completionThread, closer.ManagedThreadId);
+    }
+
+    private static void Collect(Func<bool> done)
+    {
+        Stopwatch waited = Stopwatch.StartNew();
+        while (!done() && waited.Elapsed < s_deadline)
         {
-            classPointer = handle.DangerousAddRefClass(ref added);
-        }
-        finally
-        {
-            if (added)
-            {
-                handle.DangerousRelease();
-            }
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            Thread.Sleep(1);
         }
 
-        string marker = nameof(SafeKafkaProducerHandle) + " 0x" + classPointer.ToInt64().ToString("X");
-        return (new WeakReference(handle), CompletionOf(producer), marker);
+        Assert.True(done(), "the collector did not destroy the producer");
     }
 
     private static CompletionThread CompletionOf(NativeProducer producer) =>
@@ -227,23 +240,28 @@ public sealed class SafeProducerHandleTests
         type.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)
         ?? throw new InvalidOperationException(type.Name + " has no field " + name + ".");
 
-    /// <summary>Wraps the action the handle runs after its destroy, to record where and when the destroy ran.</summary>
+    /// <summary>
+    /// Wraps the action the handle runs after its destroy, to record where and when the destroy ran. Only the handle
+    /// holds that action, so a test holding the probe does not keep the producer alive.
+    /// </summary>
     private sealed class DestroyProbe
     {
         private readonly CompletionThread _completion;
         private readonly Thread _completionThread;
-        private readonly Action _release;
 
-        private DestroyProbe(CompletionThread completion, Thread completionThread, Action release)
+        private DestroyProbe(CompletionThread completion, Thread completionThread)
         {
             _completion = completion;
             _completionThread = completionThread;
-            _release = release;
         }
 
         internal ManualResetEventSlim Destroyed { get; } = new ManualResetEventSlim();
 
-        internal bool Ran { get; private set; }
+        internal bool Ran => Count > 0;
+
+        internal int Count { get; private set; }
+
+        internal TimeSpan FinalizerTime { get; private set; }
 
         internal int ThreadId { get; private set; }
 
@@ -254,19 +272,21 @@ public sealed class SafeProducerHandleTests
         internal static DestroyProbe Attach(NativeProducer producer, CompletionThread completion, Thread completionThread)
         {
             SafeProducerHandle handle = producer.Handle;
-            Action release = (Action)Field(typeof(SafeProducerHandle), "_afterDestroy").GetValue(handle)!;
-            var probe = new DestroyProbe(completion, completionThread, release);
-            handle.ReleaseAfterDestroy(probe.AfterDestroy);
+            Action release = (Action)Field(typeof(SafeClientHandle), "_afterDestroy").GetValue(handle)!;
+            var probe = new DestroyProbe(completion, completionThread);
+            handle.ReleaseAfterDestroy(() => probe.AfterDestroy(release));
             return probe;
         }
 
-        private void AfterDestroy()
+        private void AfterDestroy(Action release)
         {
-            Ran = true;
+            Stopwatch running = Stopwatch.StartNew();
+            Count++;
             ThreadId = Environment.CurrentManagedThreadId;
             CompletionThreadAlive = _completionThread.IsAlive && Thread.CurrentThread != _completionThread;
             OpaqueReleasedAtDestroy = OpaqueReleased(_completion);
-            _release();
+            release();
+            FinalizerTime = running.Elapsed;
             Destroyed.Set();
         }
     }

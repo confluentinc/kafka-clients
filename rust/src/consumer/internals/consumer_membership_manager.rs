@@ -187,8 +187,8 @@ enum PendingReconcile {
         resolved: Vec<(Uuid, String, Vec<i32>)>,
         resolved_assignment: LocalAssignment,
         assigned_topic_partitions: Vec<TopicPartition>,
-        added: HashSet<TopicPartition>,
-        revoked: HashSet<TopicPartition>,
+        added: Vec<TopicPartition>,
+        revoked: Vec<TopicPartition>,
         current_time_ms: i64,
     },
     /// `onPartitionsRevoked` was enqueued (`reconcile` step 9). On ack we
@@ -198,7 +198,7 @@ enum PendingReconcile {
         resolved: Vec<(Uuid, String, Vec<i32>)>,
         resolved_assignment: LocalAssignment,
         assigned_topic_partitions: Vec<TopicPartition>,
-        added: HashSet<TopicPartition>,
+        added: Vec<TopicPartition>,
         current_time_ms: i64,
     },
     /// `onPartitionsAssigned` was enqueued (`reconcile` step 13). On ack we
@@ -208,7 +208,7 @@ enum PendingReconcile {
         resolved: Vec<(Uuid, String, Vec<i32>)>,
         resolved_assignment: LocalAssignment,
         assigned_topic_partitions: Vec<TopicPartition>,
-        added: HashSet<TopicPartition>,
+        added: Vec<TopicPartition>,
         current_time_ms: i64,
     },
 }
@@ -879,8 +879,14 @@ impl ConsumerMembershipManager {
             };
             subs.assigned_partitions()
         };
-        let added: HashSet<TopicPartition> = assigned_set.difference(&owned_set).cloned().collect();
-        let revoked: HashSet<TopicPartition> = owned_set.difference(&assigned_set).cloned().collect();
+        // Java's `SortedSet`s, ordered by `TOPIC_PARTITION_COMPARATOR`: the callbacks and the
+        // `ApplyAssignmentEvent` receive them in that order.
+        let comparator = AbstractMembershipManager::TOPIC_PARTITION_COMPARATOR;
+        assigned_topic_partitions.sort_by(|a, b| comparator.compare(a, b));
+        let mut added: Vec<TopicPartition> = assigned_set.difference(&owned_set).cloned().collect();
+        added.sort_by(|a, b| comparator.compare(a, b));
+        let mut revoked: Vec<TopicPartition> = owned_set.difference(&assigned_set).cloned().collect();
+        revoked.sort_by(|a, b| comparator.compare(a, b));
 
         // 5b. AK 4.3.1 (KAFKA-20106) reconciliation gate. Java:
         //   `if (!canCommit && (autoCommitEnabled || !revokedPartitions.isEmpty())) return;`
@@ -922,9 +928,8 @@ impl ConsumerMembershipManager {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let revoked_vec: Vec<TopicPartition> = revoked.iter().cloned().collect();
             // Java: subscriptions.markPendingRevocation(revokedPartitions).
-            if let Err(e) = subs.mark_pending_revocation(&revoked_vec) {
+            if let Err(e) = subs.mark_pending_revocation(&revoked) {
                 log::warn!("mark_pending_revocation failed: {}", e);
             }
         }
@@ -1050,8 +1055,8 @@ impl ConsumerMembershipManager {
         resolved: Vec<(Uuid, String, Vec<i32>)>,
         resolved_assignment: LocalAssignment,
         assigned_topic_partitions: Vec<TopicPartition>,
-        added: HashSet<TopicPartition>,
-        revoked: HashSet<TopicPartition>,
+        added: Vec<TopicPartition>,
+        revoked: Vec<TopicPartition>,
         current_time_ms: i64,
     ) -> Result<(), Error> {
         // 8b. Abort check, immediately after the commit resolves. Java:
@@ -1083,11 +1088,10 @@ impl ConsumerMembershipManager {
         let revoke_ack = if revoked.is_empty() {
             None
         } else {
-            let revoked_vec: Vec<TopicPartition> = revoked.iter().cloned().collect();
             self.abstract_mm
                 .enqueue_rebalance_callback(
                     ConsumerRebalanceListenerMethodName::OnPartitionsRevoked,
-                    revoked_vec,
+                    revoked.clone(),
                     current_time_ms,
                 )
                 .map_err(|e| self.fail_reconciliation(e))?
@@ -1601,7 +1605,7 @@ impl ConsumerMembershipManager {
         resolved: Vec<(Uuid, String, Vec<i32>)>,
         resolved_assignment: LocalAssignment,
         assigned_topic_partitions: Vec<TopicPartition>,
-        added: HashSet<TopicPartition>,
+        added: Vec<TopicPartition>,
         current_time_ms: i64,
     ) -> Result<(), Error> {
         revoke_result.map_err(|e| self.fail_reconciliation(e))?;
@@ -1620,10 +1624,9 @@ impl ConsumerMembershipManager {
         // short-circuit) because the app thread must apply the assignment to
         // the subscription state within `poll()`. Phase 41b — do not await
         // inline; store `AfterAssign` and let the loop drive the ack.
-        let added_vec: Vec<TopicPartition> = added.iter().cloned().collect();
         let ack_rx = self
             .abstract_mm
-            .enqueue_partitions_assigned_event(assigned_topic_partitions.clone(), added_vec, current_time_ms)
+            .enqueue_partitions_assigned_event(assigned_topic_partitions.clone(), added.clone(), current_time_ms)
             .map_err(|e| self.fail_reconciliation(e))?;
         self.store_pending(PendingReconcile::AfterAssign {
             ack_rx,
@@ -1644,7 +1647,7 @@ impl ConsumerMembershipManager {
         resolved: Vec<(Uuid, String, Vec<i32>)>,
         resolved_assignment: LocalAssignment,
         assigned_topic_partitions: Vec<TopicPartition>,
-        added: HashSet<TopicPartition>,
+        added: Vec<TopicPartition>,
         current_time_ms: i64,
     ) -> Result<(), Error> {
         // 14. Enable fetching for assigned partitions (only if the callback
@@ -1827,8 +1830,12 @@ impl ConsumerMembershipManager {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let partitions = subs.assigned_partitions().into_iter().collect::<Vec<_>>();
+            let mut partitions = subs.assigned_partitions().into_iter().collect::<Vec<_>>();
             drop(subs);
+            // Java's `droppedPartitions`, a `SortedSet` ordered by `TOPIC_PARTITION_COMPARATOR`,
+            // so the log line below lists them in that order too.
+            let comparator = AbstractMembershipManager::TOPIC_PARTITION_COMPARATOR;
+            partitions.sort_by(|a, b| comparator.compare(a, b));
             let inner = match self.abstract_mm.inner.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -3799,6 +3806,60 @@ mod tests {
         assert_eq!(current, HashMap::from([(topic_id, vec![1, 2])]));
         let subs = mgr.abstract_mm.subscriptions.lock().unwrap();
         assert_eq!(subs.assigned_partitions(), HashSet::from([tp("topic1", 1), tp("topic1", 2)]));
+    }
+
+    /// The partition sets a reconciliation computes are Java's `SortedSet`s
+    /// ordered by `TOPIC_PARTITION_COMPARATOR` (topic, then partition): the
+    /// revoke and assign callbacks receive them in that order, and the
+    /// `ApplyAssignmentEvent` built from them prints them so.
+    #[tokio::test]
+    async fn reconcile_orders_partitions_by_topic_then_partition() {
+        use crate::consumer::internals::events::{ApplicationEvent, CompletableEvent};
+        let (mgr, mut rx) = make(None, None, None);
+        mgr.transition_to_joining().unwrap();
+        let (a, b) = (Uuid::random_uuid(), Uuid::random_uuid());
+        seed_metadata(&mgr, &[("b", b), ("a", a)]);
+        mock_owned_partitions(&mgr, &[tp("b", 9), tp("a", 11), tp("b", 3), tp("a", 2)]);
+        receive_assignment_map(&mgr, &[(b, vec![2, 0, 1]), (a, vec![10, 2])]);
+        assert_eq!(mgr.state(), MemberState::Reconciling);
+
+        let mgr = Arc::new(mgr);
+        let mgr_clone = mgr.clone();
+        let bg = tokio::spawn(async move { mgr_clone.reconcile_drive_to_completion(true).await });
+        match rx.recv().await.expect("revoked event").event {
+            BackgroundEvent::PartitionsRemoved { method_name, ack, partitions, .. } => {
+                assert_eq!(method_name, ConsumerRebalanceListenerMethodName::OnPartitionsRevoked);
+                assert_eq!(partitions, [tp("a", 11), tp("b", 3), tp("b", 9)]);
+                ack.send(Ok(())).unwrap();
+            },
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match rx.recv().await.expect("assigned event").event {
+            BackgroundEvent::PartitionsAssigned { assigned_partitions, added_partitions, ack } => {
+                assert_eq!(
+                    assigned_partitions,
+                    [tp("a", 2), tp("a", 10), tp("b", 0), tp("b", 1), tp("b", 2)]
+                );
+                assert_eq!(added_partitions, [tp("a", 10), tp("b", 0), tp("b", 1), tp("b", 2)]);
+                let (handle, _rx, _erased) = CompletableEvent::make_completable_event::<()>(i64::MAX);
+                let apply = ApplicationEvent::ApplyAssignment {
+                    handle,
+                    assigned_partitions: assigned_partitions.clone(),
+                    added_partitions: added_partitions.clone(),
+                };
+                assert_eq!(
+                    apply.to_java_string(5),
+                    "ApplyAssignmentEvent{type=APPLY_ASSIGNMENT, enqueuedMs=5, deadlineMs=9223372036854775807, \
+                     assignedPartitions=[a-2, a-10, b-0, b-1, b-2], addedPartitions=[a-10, b-0, b-1, b-2]}"
+                );
+                let assigned_set: HashSet<TopicPartition> = assigned_partitions.iter().cloned().collect();
+                mgr.apply_assignment(&assigned_set, &added_partitions).unwrap();
+                ack.send(Ok(())).unwrap();
+            },
+            other => panic!("unexpected event: {other:?}"),
+        }
+        bg.await.unwrap().unwrap();
+        assert_eq!(mgr.state(), MemberState::Acknowledging);
     }
 
     /// Translated from
@@ -5908,6 +5969,61 @@ mod tests {
                 assert_eq!(method_name, ConsumerRebalanceListenerMethodName::OnPartitionsLost);
             },
             other => panic!("expected PartitionsRemoved(ON_PARTITIONS_LOST), got {other:?}"),
+        }
+    }
+
+    /// Every `PartitionsRemoved` event carries its partitions in the order of Java's
+    /// `SortedSet`, by `TOPIC_PARTITION_COMPARATOR` (topic, then partition), as Java's
+    /// `ConsumerMembershipManager#enqueueConsumerRebalanceListenerCallback` sorts them: the
+    /// lost callback after a fence, a fatal error or a stale member, and the revoked (epoch > 0)
+    /// or lost (epoch 0) callback of a leave (`invokeOnPartitionsRevokedOrLostToReleaseAssignment`).
+    #[tokio::test]
+    async fn the_lost_and_leave_callbacks_order_partitions_by_topic_then_partition() {
+        let owned = [tp("b", 9), tp("a", 11), tp("b", 3), tp("a", 2), tp("c", 1), tp("a", 0)];
+        let expected = [tp("a", 0), tp("a", 2), tp("a", 11), tp("b", 3), tp("b", 9), tp("c", 1)];
+        let owning = || {
+            let (mgr, rx) = make(None, None, None);
+            subscribe_with_topics(&mgr, &["a", "b", "c"]);
+            mgr.transition_to_joining().unwrap();
+            mock_owned_partitions(&mgr, &owned);
+            (mgr, rx)
+        };
+        let lost = ConsumerRebalanceListenerMethodName::OnPartitionsLost;
+        let revoked = ConsumerRebalanceListenerMethodName::OnPartitionsRevoked;
+        for kind in [
+            ReleaseTransition::Fenced,
+            ReleaseTransition::Fatal,
+            ReleaseTransition::Stale,
+        ] {
+            let (mgr, mut rx) = owning();
+            match kind {
+                ReleaseTransition::Fenced => mgr.transition_to_fenced(0).unwrap(),
+                ReleaseTransition::Fatal => mgr.transition_to_fatal(0).unwrap(),
+                ReleaseTransition::Stale => {
+                    mgr.transition_to_sending_leave_group(true).unwrap();
+                    mgr.abstract_mm.on_heartbeat_request_generated().unwrap();
+                    mgr.transition_to_stale(0).unwrap();
+                },
+            }
+            match rx.recv().await.expect("lost event").event {
+                BackgroundEvent::PartitionsRemoved { method_name, partitions, .. } => {
+                    assert_eq!(method_name, lost);
+                    assert_eq!(partitions, expected);
+                },
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        for (epoch, method) in [(5, revoked), (0, lost)] {
+            let (mgr, mut rx) = owning();
+            mgr.abstract_mm.inner.lock().unwrap().member_epoch = epoch;
+            assert!(mgr.signal_member_leaving_group(0).unwrap().is_some());
+            match rx.recv().await.expect("leave event").event {
+                BackgroundEvent::PartitionsRemoved { method_name, partitions, .. } => {
+                    assert_eq!(method_name, method, "epoch {epoch}");
+                    assert_eq!(partitions, expected, "epoch {epoch}");
+                },
+                other => panic!("unexpected event: {other:?}"),
+            }
         }
     }
 

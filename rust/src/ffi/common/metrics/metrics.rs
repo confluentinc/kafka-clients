@@ -102,6 +102,10 @@ unsafe fn deliver<T: FailValue>(result: Result<T, Error>, out_err: *mut *mut kaf
 
 /// `new Metrics()`: a registry with a default config and no reporters.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_common_metrics_Metrics_destroy`.
@@ -116,6 +120,10 @@ pub extern "C" fn kafka_common_metrics_Metrics_new() -> *mut kafka_common_metric
 /// # Parameters
 ///
 /// - `default_config` - The default config to use for all metrics that don't override their config
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -371,6 +379,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Metrics_metric_name_with_descripti
 }
 
 /// Returns the registry's default config.
+///
+/// # Returns
+///
+/// The registry's default config.
 ///
 /// # Safety
 ///
@@ -1119,6 +1131,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Metrics_metrics(
 ///
 /// - `metric_name` - The name of the metric.
 ///
+/// # Returns
+///
+/// The metric registered under `metric_name`, or `NULL` when none is.
+///
 /// # Safety
 ///
 /// `self_` must be a valid registry handle and `metric_name` a valid metric-name handle. The
@@ -1145,6 +1161,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Metrics_metric(
 ///
 /// - `template` - The template of the metric name.
 /// - `key_value` - The tags, as `const char *` elements in key, value pairs.
+///
+/// # Returns
+///
+/// The metric name built from `template` and the tags in `key_value`, or `NULL` on failure.
 ///
 /// # Errors
 ///
@@ -1188,6 +1208,10 @@ pub unsafe extern "C" fn kafka_common_metrics_Metrics_metric_instance_with_key_v
 ///
 /// - `template` - The template of the metric name.
 /// - `tags` - The tags, a string-to-string map, copied.
+///
+/// # Returns
+///
+/// The metric name built from `template` and `tags`, or `NULL` on failure.
 ///
 /// # Errors
 ///
@@ -1354,6 +1378,10 @@ unsafe fn builder_mut<'a>(
 
 /// Returns a builder with every parameter unset or at its default.
 ///
+/// # Returns
+///
+/// A builder with every parameter unset or at its default.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller and freed with
@@ -1487,6 +1515,10 @@ pub unsafe extern "C" fn kafka_common_metrics_SensorOptionsBuilder_set_parents(
 }
 
 /// Returns the built options, or `NULL` on failure. The builder stays usable.
+///
+/// # Returns
+///
+/// The built options, or `NULL` on failure. The builder stays usable.
 ///
 /// # Errors
 ///

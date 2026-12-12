@@ -113,7 +113,7 @@ namespace Confluent.Kafka.Producer;
 /// <see langword="false"/>.
 /// </para>
 /// <para>
-/// <see cref="IAsyncDisposable.DisposeAsync"/> closes and then frees the producer;
+/// <see cref="IAsyncDisposable.DisposeAsync"/> closes the producer, which the garbage collector then destroys;
 /// <see cref="IDisposable.Dispose"/> is its blocking form, so <c>await using</c> or <c>DisposeAsync</c> is the
 /// form to prefer. Both swallow a close error and are idempotent.
 /// What a delivery callback may call on its own producer is in <see cref="ICallback"/>.

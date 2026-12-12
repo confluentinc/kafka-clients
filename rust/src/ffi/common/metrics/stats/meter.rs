@@ -66,6 +66,10 @@ fn boxed(meter: Meter) -> *mut kafka_common_metrics_stats_Meter_t {
 /// - `rate_metric_name` - The name of the rate metric; copied.
 /// - `total_metric_name` - The name of the cumulative total metric; copied.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// Both names must be valid metric-name handles. The returned handle is owned, freed with
@@ -95,6 +99,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Meter_new(
 /// - `unit` - The time unit the rate is reported in.
 /// - `rate_metric_name` - The name of the rate metric; copied.
 /// - `total_metric_name` - The name of the cumulative total metric; copied.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -131,6 +139,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Meter_with_unit(
 ///   caller keeps its handle.
 /// - `rate_metric_name` - The name of the rate metric; copied.
 /// - `total_metric_name` - The name of the cumulative total metric; copied.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -175,6 +187,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Meter_with_rate_stat(
 /// - `rate_metric_name` - The name of the rate metric; copied.
 /// - `total_metric_name` - The name of the cumulative total metric; copied.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// If `rate_stat` is not a `WindowedSum` or `WindowedCount`; the panic is caught and `NULL`
@@ -214,6 +230,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Meter_with_unit_rate_stat(
 
 /// Returns the meter as the `Stat` interface.
 ///
+/// # Returns
+///
+/// The meter as the `Stat` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -235,6 +255,12 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Meter__as_Stat(
 /// `kafka_common_metrics_Sensor_add` takes); the sensor shares the meter and the handle stays
 /// valid.
 ///
+/// # Returns
+///
+/// The meter as the `CompoundStat` interface (what
+/// `kafka_common_metrics_Sensor_add` takes); the sensor shares the meter and the handle stays
+/// valid.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -252,6 +278,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_Meter__as_CompoundStat(
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///

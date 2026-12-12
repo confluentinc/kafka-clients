@@ -72,6 +72,10 @@ fn boxed(options: AlterPartitionReassignmentsOptions) -> *mut kafka_admin_AlterP
 
 /// `new AlterPartitionReassignmentsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

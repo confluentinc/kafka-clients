@@ -122,6 +122,11 @@ pub(crate) unsafe fn map_topic_partition_offset_and_metadata(
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `LogTruncationException` error, or `NULL` when the error is another
+/// class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -160,6 +165,10 @@ pub unsafe extern "C" fn kafka_common_Error_consumer_log_truncation(
 /// - `divergent_offsets` - The offsets where the consumer's log diverged from the broker's log,
 ///   with `const kafka_common_TopicPartition_t *` keys and
 ///   `const kafka_consumer_OffsetAndMetadata_t *` values
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -206,6 +215,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerLogTruncationError_new(
 /// - `divergent_offsets` - The offsets where the consumer's log diverged from the broker's log,
 ///   with `const kafka_common_TopicPartition_t *` keys and
 ///   `const kafka_consumer_OffsetAndMetadata_t *` values
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -274,6 +287,11 @@ pub unsafe extern "C" fn kafka_common_ConsumerLogTruncationError_partitions(
 /// Returns the map of partition to the out-of-range offset (`offsetOutOfRangePartitions()`):
 /// `kafka_common_TopicPartition_t *` to `int64_t *`, ordered by topic then partition.
 ///
+/// # Returns
+///
+/// The map of partition to the out-of-range offset (`offsetOutOfRangePartitions()`):
+/// `kafka_common_TopicPartition_t *` to `int64_t *`, ordered by topic then partition.
+///
 /// # Safety
 ///
 /// `self_` must be a valid log-truncation handle. The returned map is owned, freed with
@@ -295,6 +313,12 @@ pub unsafe extern "C" fn kafka_common_ConsumerLogTruncationError_offset_out_of_r
 }
 
 /// Returns the offsets where the consumer's log diverged from the broker's log
+/// (`divergentOffsets()`): `kafka_common_TopicPartition_t *` to
+/// `kafka_consumer_OffsetAndMetadata_t *`, ordered by topic then partition.
+///
+/// # Returns
+///
+/// The offsets where the consumer's log diverged from the broker's log
 /// (`divergentOffsets()`): `kafka_common_TopicPartition_t *` to
 /// `kafka_consumer_OffsetAndMetadata_t *`, ordered by topic then partition.
 ///
@@ -320,6 +344,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerLogTruncationError_divergent_offse
 
 /// Returns the detail message of the error.
 ///
+/// # Returns
+///
+/// The detail message of the error.
+///
 /// # Safety
 ///
 /// `self_` must be a valid log-truncation handle.
@@ -339,6 +367,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerLogTruncationError_message(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid log-truncation handle.
@@ -357,6 +389,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerLogTruncationError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

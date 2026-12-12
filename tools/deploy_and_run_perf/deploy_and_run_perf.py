@@ -44,12 +44,14 @@ Examples (paths shown relative to the repo root):
       --test python-consumer --async --env-file ../rust.env --results-dir ./perf-results
 
   # Consumer e2e-latency benchmarks (Rust consumer-perf crate, native
-  # librdkafka arm, Java kafka-clients arm). All three self-generate load via
-  # kafka-producer-perf-test.sh; configure BOOTSTRAP_SERVERS, TOPIC_NAME,
+  # librdkafka arm, Java kafka-clients arm). The Rust one produces its load with
+  # the Rust producer, the other two via kafka-producer-perf-test.sh; configure BOOTSTRAP_SERVERS, TOPIC_NAME,
   # THROUGHPUT, TEST_DURATION_SECONDS, VALUE_SIZE, PARTITIONS,
   # WARMUP_MESSAGES, INTERVAL_SECONDS, GROUP_ID (optional) in the .env;
   # COMPRESSION_TYPE (optional: none/gzip/snappy/lz4/zstd) compresses the
-  # generated load, for python-consumer too;
+  # generated load, for python-consumer too; DO_VERIFY (default True; any
+  # other value turns it off) makes rust-consumer, librdkafka-consumer and
+  # java-consumer read every polled key and value and check its partition;
   # EXTRA_CONSUMER_ARGS passes harness-specific flags through verbatim:
   python3 tools/deploy_and_run_perf/deploy_and_run_perf.py admin@host \\
       --test rust-consumer --env-file ../consumer.env --results-dir ./perf-results
@@ -87,7 +89,7 @@ DEFAULT_PLOT = os.path.join(REPO_ROOT, "tools", "performance_metrics_plot", "plo
 BOOTSTRAP_SH = r"""#!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-TEST="${1:?usage: bootstrap.sh <rust-native|c-v2|c-v3|java|python-producer|python-consumer|rust-consumer|librdkafka-consumer|java-consumer>}"
+TEST="${1:?usage: bootstrap.sh <rust-native|c-v2|c-v3|c-v2-consumer|c-v3-consumer|java|python-producer|python-consumer|rust-consumer|librdkafka-consumer|java-consumer>}"
 REPO="$(cat "$SCRIPT_DIR/.repo_path")"
 
 # Runs a command up to 5 times, 5 seconds apart: for a download, which can fail for a moment.
@@ -223,8 +225,9 @@ if [ "$TEST" = "rust-consumer" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
   echo "== Building consumer-perf (release) in $REPO/rust =="
   cd "$REPO/rust"
+  # The harness creates its topic and produces its load with the Rust client
+  # itself, so it needs no Kafka CLI.
   cargo build --release -p consumer-perf
-  install_kafka_cli
   echo "== Bootstrap complete (rust-consumer) =="
   exit 0
 fi
@@ -280,7 +283,7 @@ sudo apt install -y rustup
 rustup default stable
 install_librdkafka
 
-echo "== Building Rust (FFI, release) + C producer_perf_test in $REPO =="
+echo "== Building Rust (FFI, release) + C producer_perf_test / consumer_perf_test in $REPO =="
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 export PATH="$HOME/.cargo/bin:$PATH"
 build_cdylib
@@ -289,14 +292,19 @@ cd "$REPO"
 # RUST_LIB_DIR for the trees before it; each ignores the other.
 cmake -S c -B c/build -DRUST_PROJECT_ROOT="$REPO/rust" -DRUST_PROFILE="$CDYLIB_PROFILE" \
   -DRUST_LIB_DIR="$CDYLIB_DIR" -DCMAKE_C_FLAGS="-O2"
-cmake --build c/build --target producer_perf_test
+# consumer_perf_test came with the C consumer test; an older tree has none.
+if [ -f c/tests/consumer_perf_test.c ]; then
+  cmake --build c/build --target producer_perf_test consumer_perf_test
+else
+  cmake --build c/build --target producer_perf_test
+fi
 echo "== Bootstrap complete =="
 """
 
 RUN_PERF_SH = r"""#!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-TEST="${1:?usage: run-perf.sh <rust-native|c-v2|c-v3|java|python-producer|python-consumer|rust-consumer|librdkafka-consumer|java-consumer>}"
+TEST="${1:?usage: run-perf.sh <rust-native|c-v2|c-v3|c-v2-consumer|c-v3-consumer|java|python-producer|python-consumer|rust-consumer|librdkafka-consumer|java-consumer>}"
 RESULTS="$SCRIPT_DIR/results"
 mkdir -p "$RESULTS"
 exec > >(tee "$RESULTS/run.log") 2>&1   # mirror all output to the log
@@ -330,27 +338,37 @@ python_for_client_version() {
   fi
 }
 
-# Shared .env -> CLI flag mapping for the consumer benchmarks (rust-consumer /
-# librdkafka-consumer; java-consumer takes a subset below). Flags are only
-# passed for vars present in the .env so each harness keeps its own defaults.
-# EXTRA_CONSUMER_ARGS is appended verbatim as an escape hatch for
-# harness-specific flags (fetch tuning, --client-config / --conf, --peak, ...).
+# Shared .env -> CLI flag mapping for the consumer benchmarks (rust-consumer,
+# c-v3-consumer / c-v2-consumer, librdkafka-consumer; java-consumer takes a
+# subset below). Flags are only passed for vars present in the .env so each
+# harness keeps its own defaults. EXTRA_CONSUMER_ARGS is appended verbatim as
+# an escape hatch for harness-specific flags (fetch tuning, --client-config /
+# --conf, --peak, ...).
+#
+# The load: rust-consumer and c-v*-consumer create the topic with their admin
+# client and produce the load in a child process with their own producer (the
+# Rust one; the C binding's for both C arms). librdkafka-consumer,
+# java-consumer and python-consumer produce it with
+# kafka-producer-perf-test.sh; java-consumer creates the topic with
+# kafka-topics.sh.
 #
 # CLIENT_CONFIG (optional): path ON THE SERVER to a Java-form properties file
 # (security.protocol / sasl.jaas.config / sasl.mechanism) for secured clusters
-# (e.g. Confluent Cloud SASL_SSL). When set it is forwarded to each consumer
-# arm's client, its spawned kafka-producer-perf-test.sh load generator
-# (--producer.config), and kafka-topics.sh (--command-config). The native
-# librdkafka consumer cannot read the Java form, so that arm instead reads
-# SECURITY_PROTOCOL / SASL_MECHANISM / SASL_USERNAME / SASL_PASSWORD from its
-# environment (the same quartet the producer tests use, exported by the
-# `set -a` above), never from its command line, where `ps` would show the
-# password.
+# (e.g. Confluent Cloud SASL_SSL). When set, rust-consumer and c-v3-consumer
+# give it to their consumer, admin client and load child (--client-config);
+# java-consumer to its consumer, kafka-producer-perf-test.sh
+# (--producer.config) and kafka-topics.sh (--command-config);
+# librdkafka-consumer only to its kafka-producer-perf-test.sh load
+# (--producer-config). c-v2-consumer gets no file: like the librdkafka
+# consumer, which cannot read the Java form, it reads SECURITY_PROTOCOL /
+# SASL_MECHANISM / SASL_USERNAME / SASL_PASSWORD from its environment (the
+# same quartet the producer tests use, exported by the `set -a` above), never
+# from its command line, where `ps` would show the password.
 #
 # COMPRESSION_TYPE (optional): compression.type (none/gzip/snappy/lz4/zstd) of
-# the kafka-producer-perf-test.sh load every consumer arm generates (the same
-# .env knob as the producer tests); unset keeps the generator's default.
-# rust-consumer / librdkafka-consumer get --compression-type, java-consumer
+# the load every consumer arm generates (the same .env knob as the producer
+# tests); unset keeps the load producer's default. rust-consumer,
+# c-v*-consumer and librdkafka-consumer get --compression-type, java-consumer
 # appends it to its --producer-props, python-consumer reads it from the env.
 CONS_FLAGS=()
 if [ -n "${BOOTSTRAP_SERVERS:-}" ]; then CONS_FLAGS+=(--bootstrap "$BOOTSTRAP_SERVERS"); fi
@@ -374,12 +392,39 @@ case "$TEST" in
   c-v3)
     echo "######## C v3 (Rust client via C FFI) ########"
     mkdir -p "$RESULTS/c-v3"
-    ( cd "$RESULTS/c-v3" && CLIENT_VERSION=3 "$REPO/c/build/producer_perf_test" )
+    # Without BOOTSTRAP_SERVERS the harness runs its smoke run against a
+    # compose broker, which this host does not have: default it as the other
+    # tests do.
+    ( cd "$RESULTS/c-v3" && CLIENT_VERSION=3 BOOTSTRAP_SERVERS="${BOOTSTRAP_SERVERS:-localhost:9092}" \
+        "$REPO/c/build/producer_perf_test" )
     ;;
   c-v2)
     echo "######## C v2 (librdkafka baseline) ########"
     mkdir -p "$RESULTS/c-v2"
-    ( cd "$RESULTS/c-v2" && CLIENT_VERSION=2 "$REPO/c/build/producer_perf_test" )
+    ( cd "$RESULTS/c-v2" && CLIENT_VERSION=2 BOOTSTRAP_SERVERS="${BOOTSTRAP_SERVERS:-localhost:9092}" \
+        "$REPO/c/build/producer_perf_test" )
+    ;;
+  c-v3-consumer|c-v2-consumer)
+    # The C consumer test (c/tests/consumer_perf_test.c): rust/consumer-perf's
+    # flags and output, on the Rust client's C bindings (v3) or librdkafka
+    # (v2). It creates the topic with the C admin client and produces its own
+    # load in a child process with the C binding's producer, the same for both.
+    # Results land in
+    # $RESULTS/$TEST/<group-id>/{config.json,metrics.jsonl,summary.md}.
+    VERSION="${TEST:3:1}"
+    echo "######## C v$VERSION consumer e2e benchmark (consumer_perf_test) ########"
+    if [ -n "${WARMUP_MESSAGES:-}" ]; then CONS_FLAGS+=(--warmup-messages "$WARMUP_MESSAGES"); fi
+    # Without --bootstrap the harness runs its smoke run against a compose
+    # broker, which this host does not have: localhost:9092, as rust-consumer.
+    if [ -z "${BOOTSTRAP_SERVERS:-}" ]; then CONS_FLAGS+=(--bootstrap localhost:9092); fi
+    # Secured cluster: the v3 client reads the Java-form file; both read the
+    # .env SASL quartet from their environment (exported above), which is
+    # what librdkafka can read.
+    if [ "$VERSION" = 3 ] && [ -n "${CLIENT_CONFIG:-}" ]; then CONS_FLAGS+=(--client-config "$CLIENT_CONFIG"); fi
+    mkdir -p "$RESULTS/$TEST"
+    ( cd "$RESULTS/$TEST" && CLIENT_VERSION="$VERSION" "$REPO/c/build/consumer_perf_test" \
+        --results-dir "$RESULTS/$TEST" \
+        "${CONS_FLAGS[@]}" ${EXTRA_CONSUMER_ARGS:-} )
     ;;
   java)
     echo "######## Java producer perf test (Apache Kafka client) ########"
@@ -409,18 +454,17 @@ case "$TEST" in
     ;;
   rust-consumer)
     echo "######## Rust consumer e2e benchmark (consumer-perf crate) ########"
-    # The harness creates the topic, waits for assignment, then self-spawns
-    # kafka-producer-perf-test.sh at the requested fixed throughput. Results
-    # land in $RESULTS/rust-consumer/<group-id>/{config.json,metrics.jsonl,summary.md}.
+    # The harness creates the topic with the admin client, waits for
+    # assignment, then produces its load with the Rust producer, in a child
+    # process, at the requested fixed throughput. Results land in
+    # $RESULTS/rust-consumer/<group-id>/{config.json,metrics.jsonl,summary.md}.
     if [ -n "${WARMUP_MESSAGES:-}" ]; then CONS_FLAGS+=(--warmup-messages "$WARMUP_MESSAGES"); fi
-    # Secured cluster: the harness forwards the file to the consumer, the
-    # spawned load generator (--producer.config) and kafka-topics.sh
-    # (--command-config).
+    # Secured cluster: the harness gives the file to its consumer, admin
+    # client and load producer.
     if [ -n "${CLIENT_CONFIG:-}" ]; then CONS_FLAGS+=(--client-config "$CLIENT_CONFIG"); fi
     mkdir -p "$RESULTS/rust-consumer"
     ( cd "$REPO/rust" && cargo run -p consumer-perf --release -- \
         --results-dir "$RESULTS/rust-consumer" \
-        --kafka-bin "${KAFKA_BIN:-/opt/kafka/bin}" \
         "${CONS_FLAGS[@]}" ${EXTRA_CONSUMER_ARGS:-} )
     ;;
   librdkafka-consumer)
@@ -527,7 +571,7 @@ case "$TEST" in
     printf '%s\n' "$SUMMARY" > "$OUT/summary.json"
     ;;
   *)
-    echo "unknown test: $TEST (expected rust-native|c-v2|c-v3|java|python-producer|python-consumer|rust-consumer|librdkafka-consumer|java-consumer)" >&2
+    echo "unknown test: $TEST (expected rust-native|c-v2|c-v3|c-v2-consumer|c-v3-consumer|java|python-producer|python-consumer|rust-consumer|librdkafka-consumer|java-consumer)" >&2
     exit 2
     ;;
 esac
@@ -620,7 +664,7 @@ def main():
     )
     p.add_argument("host", help="SSH target, e.g. user@host")
     p.add_argument("--test", required=True,
-                   choices=["rust-native", "c-v2", "c-v3", "java",
+                   choices=["rust-native", "c-v2", "c-v3", "c-v2-consumer", "c-v3-consumer", "java",
                             "python-producer", "python-consumer",
                             "rust-consumer", "librdkafka-consumer", "java-consumer"],
                    help="which single test to run. Only one runs per invocation, since the "
@@ -632,12 +676,17 @@ def main():
                         "python-producer = the Python binding perf test "
                         "(backend via CLIENT_VERSION in --env-file: 3 = Rust binding, "
                         "2 = confluent-kafka; sync unless --async). Consumer tests "
-                        "(e2e latency; load self-generated via kafka-producer-perf-test.sh, "
+                        "(e2e latency; load self-generated: by the Rust producer for rust-consumer, "
+                        "by the C test's own client for c-v3-consumer / c-v2-consumer, "
+                        "via kafka-producer-perf-test.sh for the others; "
                         "configured through BOOTSTRAP_SERVERS/TOPIC_NAME/THROUGHPUT/"
                         "TEST_DURATION_SECONDS/VALUE_SIZE/PARTITIONS/WARMUP_MESSAGES/"
                         "INTERVAL_SECONDS/GROUP_ID/COMPRESSION_TYPE/EXTRA_CONSUMER_ARGS in "
                         "--env-file): "
                         "rust-consumer = the consumer-perf crate; "
+                        "c-v3-consumer / c-v2-consumer = the C consumer test "
+                        "(c/tests/consumer_perf_test.c) on the Rust client's C bindings / "
+                        "librdkafka, with rust-consumer's flags and its own load; "
                         "librdkafka-consumer = the native C arm "
                         "(rust/consumer-perf/compare/librdkafka_e2e.c); "
                         "java-consumer = the Java kafka-clients arm "

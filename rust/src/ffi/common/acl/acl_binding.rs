@@ -102,6 +102,10 @@ pub(crate) fn box_acl_binding(binding: AclBinding) -> *mut kafka_common_acl_AclB
 /// - `pattern` - non-`NULL` resource pattern.
 /// - `entry` - non-`NULL` entry
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `pattern` must be a valid resource-pattern handle and `entry` a valid
@@ -213,6 +217,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclBinding_to_filter(
 }
 
 /// Returns the text form of the binding.
+///
+/// # Returns
+///
+/// The text form of the binding.
 ///
 /// # Safety
 ///

@@ -57,6 +57,7 @@ const UNREACHABLE = {
 /** @param {string} topic */
 const TIMEOUT_MESSAGE = (topic) => `Topic ${topic} not present in metadata after ${MAX_BLOCK_MS} ms.`;
 const CLOSED_MESSAGE = 'Cannot perform operation after producer has been closed';
+const CLOSING_MESSAGE = 'Producer closed while send in progress';
 const BOOTSTRAP_MESSAGE =
   'Failed to resolve bootstrap servers after 1000ms. Please check your bootstrap.servers configuration and DNS settings.';
 /**
@@ -644,12 +645,16 @@ test("close() and close({ timeout }) after the callback's first await resolve at
       [['Warning', CLOSE_OVERRIDE(shown)]],
       label,
     );
-    // The producer closes a moment later, on the core's task.
+    // The producer closes a moment later, on the core's task. A send that
+    // close catches waiting for its metadata fails as Java's doSend does
+    // there; the sends after it find the producer closed.
     await within(
       (async () => {
         for (;;) {
           const r = await outcome(producer.send(new ProducerRecord({ topic: 't', value: Buffer.from('v') })), 'send()');
-          if (r !== 'resolved') return assert.equal(r, `IllegalStateError: ${CLOSED_MESSAGE}`, label);
+          if (r !== 'resolved' && r !== `KafkaError: ${CLOSING_MESSAGE}`) {
+            return assert.equal(r, `IllegalStateError: ${CLOSED_MESSAGE}`, label);
+          }
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
       })(),
@@ -1891,13 +1896,15 @@ test('an open producer keeps the process running until close() closes it', () =>
   assert.ok(r.ms >= 900, `exited after ${r.ms} ms`);
 });
 
-test('a producer never closed keeps the process running', () => {
+test('a producer never closed keeps the process running while the script holds it', () => {
   // As KafkaJS and 1.x from connect() to disconnect(): a script that forgets
-  // close() never exits on its own (javascript/CLAUDE.md, "Threads and liveness").
+  // close() on a producer it still holds never exits on its own. One nothing
+  // holds is destroyed once collected, and the process then ends
+  // (test/memory/native_counts.test.js).
   const r = runNode(
     `
     const { KafkaProducer } = require('@confluentinc/kafka-javascript/producer');
-    new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1' } });
+    globalThis.producer = new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1' } });
     console.log('created');
   `,
     3000,
@@ -2133,10 +2140,11 @@ test('terminating a worker with records in flight tears its producer down cleanl
   assert.equal(r.stdout, 'done\n');
 });
 
-test('a producer dropped while open keeps running: no garbage collection closes it', () => {
-  // The core logs each close at INFO. A producer dropped while its record is
-  // pending, and collected, still delivers the record's callback, is never
-  // closed, and keeps the process running.
+test('a producer dropped while open delivers its pending record, then is destroyed once collected', () => {
+  // A producer dropped while its record is pending is held by the record's
+  // callback: it still delivers it. Collected after that, it is destroyed,
+  // which closes it in the core, once (the core logs each close at INFO); it
+  // holds Node no more, and the process exits on its own.
   const r = runNode(
     `
     const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
@@ -2154,9 +2162,9 @@ test('a producer dropped while open keeps running: no garbage collection closes 
     { RUST_LOG: 'info' },
   );
   assert.equal(r.stdout, 'callback: TimeoutError\n');
-  assert.equal(r.signal, 'SIGTERM', `the process exited on its own: status ${r.status}`);
+  assert.equal(r.status, 0, `the process did not exit on its own: signal ${r.signal}\n${r.stderr}`);
   assert.ok(r.stderr.includes('MARK dropped producer collected'), r.stderr);
-  assert.equal(r.stderr.split('\n').filter((l) => l.includes('Closing the Kafka producer')).length, 0, r.stderr);
+  assert.equal(r.stderr.split('\n').filter((l) => l.includes('Closing the Kafka producer')).length, 1, r.stderr);
 });
 
 test('a closed producer lets the process exit, and is destroyed when garbage collected', () => {

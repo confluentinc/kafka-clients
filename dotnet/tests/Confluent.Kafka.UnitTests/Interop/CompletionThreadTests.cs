@@ -300,7 +300,7 @@ public sealed class CompletionThreadTests
     }
 
     [Fact]
-    public void ATeardownRequestedFromACallback_EndsTheDrainLoop_WhileEveryDrainCallStillRunsCallbacks()
+    public void ATeardownRequestedFromACallback_DrainsWhatIsLeft_ThenTearsDown()
     {
         var log = new ConcurrentQueue<string>();
         int calls = 0;
@@ -324,8 +324,11 @@ public sealed class CompletionThreadTests
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref drainThread) != null, s_deadline));
             Assert.True(drainThread!.Join(s_deadline));
 
-            Assert.Equal(1, Volatile.Read(ref calls));
-            Assert.Equal(new[] { "drain 1", "teardown" }, log);
+            // The steady loop ends at the request; the final drain then runs until a call runs nothing (the
+            // client's _destroy runs no callback), and the teardown follows.
+            Assert.Equal(SteadyArrivalCalls, Volatile.Read(ref calls));
+            Assert.Equal("teardown", log.Last());
+            Assert.Equal(SteadyArrivalCalls + 1, log.Count);
         }
         finally
         {
@@ -335,7 +338,7 @@ public sealed class CompletionThreadTests
     }
 
     [Fact]
-    public void ADisposeFromACallback_EndsTheDrainLoop_WhileEveryDrainCallStillRunsCallbacks()
+    public void ADisposeFromACallback_DrainsWhatIsLeft_ThenEnds()
     {
         int calls = 0;
         Thread? drainThread = null;
@@ -357,7 +360,8 @@ public sealed class CompletionThreadTests
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref drainThread) != null, s_deadline));
             Assert.True(drainThread!.Join(s_deadline));
 
-            Assert.Equal(1, Volatile.Read(ref calls));
+            // The final drain runs until a call runs nothing: the client's _destroy runs no callback.
+            Assert.Equal(SteadyArrivalCalls, Volatile.Read(ref calls));
         }
         finally
         {
@@ -511,6 +515,137 @@ public sealed class CompletionThreadTests
         }
         finally
         {
+            thread.ReleaseNotifyOpaque();
+        }
+    }
+
+    // The last drain before the thread ends waits for the calls into the client still in flight on other threads: a
+    // callback one of them queues after a drain that ran nothing runs too, on the drain thread.
+    [Fact]
+    public void TheLastDrain_WaitsForTheCallsInFlight_ACallbackOneQueuesAfterAnEmptyDrainIncluded()
+    {
+        int queued = 0;
+        int callsInFlight = 1;
+        int ran = 0;
+        int emptyDrains = 0;
+        const string Name = "completion-thread-test-calls-in-flight";
+        string? ranOn = null;
+        var thread = new CompletionThread(
+            Name,
+            () =>
+            {
+                if (Interlocked.Exchange(ref queued, 0) == 1)
+                {
+                    Interlocked.Increment(ref ran);
+                    ranOn = Thread.CurrentThread.Name;
+                    Interlocked.Exchange(ref callsInFlight, 0);
+                    return 1;
+                }
+
+                // The call in flight queues its callback only after the stop's first drains ran nothing.
+                if (Interlocked.Increment(ref emptyDrains) == 3)
+                {
+                    Interlocked.Exchange(ref queued, 1);
+                }
+
+                return 0;
+            },
+            () => Volatile.Read(ref callsInFlight));
+        thread.Dispose();
+        thread.ReleaseNotifyOpaque();
+        Assert.Equal(1, Volatile.Read(ref ran));
+        Assert.Equal(0, Volatile.Read(ref callsInFlight));
+        Assert.Equal(Name, ranOn);
+    }
+
+    // With no call in flight the last drain ends once a drain ran nothing: the core is not asked what the client
+    // owes. A hook that fired during that drain announced a callback it may have missed, which the thread pool drains
+    // once the thread has ended, as it drains one a hook announces afterwards.
+    [Fact]
+    public void AHookFiredDuringTheLastEmptyDrain_IsDrainedOnTheThreadPool_OnceTheThreadEnded()
+    {
+        const string Name = "completion-thread-test-late-hook";
+        int stopping = 0;
+        int hooked = 0;
+        int queued = 0;
+        int ran = 0;
+        string? ranOn = null;
+        CompletionThread? thread = null;
+        thread = new CompletionThread(Name, () =>
+        {
+            if (Interlocked.Exchange(ref queued, 0) == 1)
+            {
+                ranOn = Thread.CurrentThread.Name;
+                Interlocked.Increment(ref ran);
+                return 1;
+            }
+
+            // In the last drain the callback is queued and its hook fires once the drain found nothing.
+            if (Volatile.Read(ref stopping) == 1 && Interlocked.Exchange(ref hooked, 1) == 0)
+            {
+                Interlocked.Exchange(ref queued, 1);
+                CompletionThread.NotifyHook(thread!.NotifyOpaque);
+            }
+
+            return 0;
+        });
+        try
+        {
+            Volatile.Write(ref stopping, 1);
+            thread.Dispose();
+
+            Assert.True(
+                SpinWait.SpinUntil(() => Volatile.Read(ref ran) == 1, s_deadline),
+                "the callback announced during the last drain never ran");
+            Assert.NotEqual(Name, ranOn);
+        }
+        finally
+        {
+            thread.ReleaseNotifyOpaque();
+        }
+    }
+
+    // The hook's hold ends once a drain ran nothing with no hook fired since it began, whatever the client still owes
+    // or which calls are still in flight: the core's count of owed callbacks is not asked, and it stays above 0 for a
+    // moment after a callback ran (a hook call that has not returned yet, a task that has queued its callback and not
+    // ended yet), so no later hook would end a hold kept for that: the collector would never destroy the client.
+    [Fact]
+    public void TheHooksHold_EndsOnceADrainRanNothing_WhateverTheClientStillOwes()
+    {
+        object client = new object();
+        int queued = 1;
+        int callsInFlight = 1;
+        int heldWhileTheCallbackRan = 0;
+        CompletionThread? thread = null;
+        thread = new CompletionThread(
+            UniqueName(),
+            () =>
+            {
+                if (Interlocked.Exchange(ref queued, 0) == 0)
+                {
+                    return 0;
+                }
+
+                Interlocked.Exchange(ref heldWhileTheCallbackRan, thread!.HoldsClient ? 1 : 0);
+                return 1;
+            },
+            () => Volatile.Read(ref callsInFlight),
+            () => client);
+        try
+        {
+            CompletionThread.NotifyHook(thread.NotifyOpaque);
+
+            Assert.True(
+                SpinWait.SpinUntil(() => !thread.HoldsClient, s_deadline),
+                "the hold was kept after the callback ran, although no hook fired since");
+            Assert.Equal(0, Volatile.Read(ref queued));
+            Assert.Equal(1, Volatile.Read(ref heldWhileTheCallbackRan));
+            Assert.Equal(1, Volatile.Read(ref callsInFlight));
+        }
+        finally
+        {
+            Interlocked.Exchange(ref callsInFlight, 0);
+            thread.Dispose();
             thread.ReleaseNotifyOpaque();
         }
     }

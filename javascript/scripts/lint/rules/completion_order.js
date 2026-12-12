@@ -19,9 +19,9 @@
 // `__set_callback_result_err`). Lexical, not path-sensitive (PLAN.md §8
 // decision 13):
 //   - C: a delivery-completion function (one native/ hands to an interface's
-//     constructor, a header `..._new` / `..._new_err`, as an `..._fn_t`
+//     constructor, a header `..._new` / `..._new_async` or its `_err` twin, as an `..._fn_t`
 //     method, such as
-//     `kafka_producer_Callback_new_err`'s `on_completion`, or as either branch
+//     `kafka_producer_Callback_new_async_err`'s `on_completion`, or as either branch
 //     of `cond ? fn : NULL`, a required method passed as NULL when it is
 //     missing) calls the JS side (`call_ref`) at one site, and
 //     `__set_callback_result_err` at one site, after it, as the statement an
@@ -89,7 +89,7 @@ function guarded(code, from, to, at) {
  * checked.
  */
 const COMPLETIONS = [
-  { key: 'send_on_completion', reason: "the record's Callback_t on_completion (kafka_producer_Callback_new_err)" },
+  { key: 'send_on_completion', reason: "the record's Callback_t on_completion (kafka_producer_Callback_new_async_err)" },
   {
     key: 'listener_on_revoked',
     via: 'listener_invoke',
@@ -135,8 +135,8 @@ module.exports = {
     const completions = new Map();
     for (const c of calls) {
       const proto = header.get(c.name);
-      // An interface's constructor (`..._new` / `..._new_err`) takes its methods as `_fn_t`s.
-      if (!proto || !/_new(_err)?$/.test(c.name)) continue;
+      // An interface's constructor (`..._new` / `..._new_async`, or its `_err` twin) takes its methods as `_fn_t`s.
+      if (!proto || !/_new(_async)?(_err)?$/.test(c.name)) continue;
       proto.params.forEach((p, i) => {
         if (!/_fn_t$/.test(p.type)) return;
         // A method given as `cond ? fn : NULL` (a required method that is

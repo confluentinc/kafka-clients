@@ -19,8 +19,8 @@ Java's clients, futures, admin results and consumer records are neither
 ``Cloneable`` nor ``Serializable``. An object that holds a native core object
 (a client's handle, a C future, an admin client's C result, a fetched batch)
 refuses all three with one ``TypeError``, in ``ConsumerGroupMetadata``'s shape:
-a copy would share the native object, which the original's ``close()`` frees
-under it (CLAUDE.md, Python Binding Conventions, Types, the
+a copy would share the native object, which the original's finalizer destroys
+under it once the original is collected (CLAUDE.md, Python Binding Conventions, Types, the
 ``java.io.Serializable`` row). The mocks and the objects built in Python keep
 Python's default.
 """

@@ -45,10 +45,12 @@ mod end_transaction_marker;
 mod legacy_record;
 mod memory_records;
 pub(crate) mod memory_records_builder;
+mod pending_compression;
 mod record;
 mod record_batch;
 mod record_version;
 mod simple_record;
+mod staging_charge;
 
 pub(crate) use abstract_records::AbstractRecords;
 pub(crate) use byte_buffer_log_input_stream::ByteBufferLogInputStream;
@@ -72,10 +74,12 @@ pub(crate) use memory_records::{
     MemoryRecordsBuilderOptions, MemoryRecordsBuilderOptionsBuilder, MemoryRecordsOptions, MemoryRecordsOptionsBuilder,
 };
 pub(crate) use memory_records_builder::MemoryRecordsBuilder;
+pub(crate) use pending_compression::{CompressionWakeLatch, PendingCompression};
 pub(crate) use record::Record;
 pub(crate) use record_batch::RecordBatch;
 pub(crate) use record_version::RecordVersion;
 pub(crate) use simple_record::SimpleRecord;
+pub(crate) use staging_charge::{StagingBudget, StagingCharge};
 // Rust-only options types for `SimpleRecord::with_options` (CLAUDE.md §2's cap
 // on derived overload names). Re-exported here per §2 so callers reach them through the parent
 // module rather than the file module path. Only the unit tests in

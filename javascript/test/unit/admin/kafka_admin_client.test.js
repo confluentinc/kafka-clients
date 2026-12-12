@@ -643,7 +643,8 @@ test('an open admin client keeps the process running until close() closes it, an
   r = runNode(
     `
     const { Admin } = require('@confluentinc/kafka-javascript/admin');
-    Admin.create({ 'bootstrap.servers': '${UNREACHABLE}' });
+    // Held: an open client nothing holds is destroyed once collected, and the process then ends.
+    globalThis.admin = Admin.create({ 'bootstrap.servers': '${UNREACHABLE}' });
     console.log('created');
   `,
     3000,
@@ -1817,9 +1818,9 @@ describe("an admin call whose answer the addon can't build", () => {
 
   test('a timed get() that times out rejects with the failure at its deadline, and leaves the future to its untimed wait', async () => {
     const client = admin();
+    const values = /** @type {Map<string, KafkaFuture<void>>} */ (client.deleteTopics(['t']).topicNameValues());
+    const future = /** @type {KafkaFuture<void>} */ (values.get('t'));
     try {
-      const values = /** @type {Map<string, KafkaFuture<void>>} */ (client.deleteTopics(['t']).topicNameValues());
-      const future = /** @type {KafkaFuture<void>} */ (values.get('t'));
       native.faultNext('error');
       const started = performance.now();
       const { outcome, error } = await settledWithin(future.get({ timeout: 50 }), 5000);
@@ -1832,6 +1833,9 @@ describe("an admin call whose answer the addon can't build", () => {
       assert.equal(future.isDone(), false);
     } finally {
       await client.close({ timeout: 0 });
+      // The close fails the untimed wait, whose answer may be built after
+      // close() resolves: settle it here, or it takes the next test's fault.
+      await settledWithin(future.get(), 5000);
     }
   }, 20000);
 

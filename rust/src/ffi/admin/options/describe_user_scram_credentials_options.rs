@@ -73,6 +73,10 @@ fn boxed(options: DescribeUserScramCredentialsOptions) -> *mut kafka_admin_Descr
 /// `new DescribeUserScramCredentialsOptions()`: the defaults, with the client's default API
 /// timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

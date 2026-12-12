@@ -19,7 +19,12 @@
 //!   - the Rust API with `cargo semver-checks`, over the crate as crates.io
 //!     publishes it (default features only, so not `ffi`);
 //!   - the C ABI with libabigail's `abidiff`, over the `ffi` build of the
-//!     shared library.
+//!     shared library, only with `--c-abi`.
+//!
+//! The C ABI is compared only on request because the C FFI is experimental
+//! and may change between minor releases: without `--c-abi`, `abidiff` is not
+//! required and the run says that the C ABI is not compared. CI does not pass
+//! it; `make -C rust check-api-compat C_ABI=1` does.
 //!
 //! Both follow Cargo's semver rule: a breaking change passes only when the
 //! version in `Cargo.toml` allows one over the baseline's (a major bump, or a
@@ -135,13 +140,17 @@ enum Verdict {
 
 pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     let mut baseline = env::var("API_COMPAT_BASELINE").ok().filter(|tag| !tag.is_empty());
+    let mut c_abi = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--baseline" => {
                 baseline = Some(args.next().context("--baseline needs a tag")?.clone());
             },
-            other => anyhow::bail!("unknown argument `{other}`; usage: cargo xtask api-compat [--baseline <tag>]"),
+            "--c-abi" => c_abi = true,
+            other => {
+                anyhow::bail!("unknown argument `{other}`; usage: cargo xtask api-compat [--baseline <tag>] [--c-abi]")
+            },
         }
     }
 
@@ -164,7 +173,9 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
         &["semver-checks", "--version"],
         "cargo install --locked cargo-semver-checks",
     )?;
-    require_tool("abidiff", &["--version"], "install libabigail (`apt install abigail-tools`)")?;
+    if c_abi {
+        require_tool("abidiff", &["--version"], "install libabigail (`apt install abigail-tools`)")?;
+    }
 
     let baseline_dir = extract_baseline(&tag)?;
     let old_package = baseline_version(&baseline_dir)?;
@@ -172,10 +183,17 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
     println!("🔎 Comparing the public surface of {shown} with {tag} ({old_package})");
 
     let rust = check_rust(&baseline_dir, old.allows_breaking_change_to(current))?;
-    let c = check_c(&tag, &baseline_dir, old, current)?;
+    let c = match c_abi {
+        true => Some(check_c(&tag, &baseline_dir, old, current)?),
+        false => None,
+    };
 
     println!();
-    for (surface, verdict) in [("Rust API", &rust), ("C ABI", &c)] {
+    if c.is_none() {
+        println!("ℹ️  C ABI: not compared, the C FFI is experimental; pass --c-abi to compare it");
+    }
+    let surfaces = [("Rust API", Some(&rust)), ("C ABI", c.as_ref())];
+    for (surface, verdict) in surfaces.iter().filter_map(|(surface, verdict)| verdict.map(|v| (*surface, v))) {
         match verdict {
             Verdict::Compatible => println!("✅ {surface}: compatible with {tag}"),
             Verdict::BreakingAllowed => {
@@ -191,7 +209,7 @@ pub(crate) fn run(args: &[String]) -> anyhow::Result<()> {
             },
         }
     }
-    if rust == Verdict::Breaking || c == Verdict::Breaking {
+    if rust == Verdict::Breaking || c == Some(Verdict::Breaking) {
         eprintln!(
             "   Revert the breaking change, or bump the version in Cargo.toml to one that allows it \
              (while the major version is 0, the minor version)."

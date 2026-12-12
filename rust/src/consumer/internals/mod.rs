@@ -65,6 +65,7 @@ mod request_state;
 pub(crate) mod subscription_state;
 mod timed_request_state;
 pub(crate) mod topic_metadata_request_manager;
+pub(crate) mod utils;
 mod wakeup_trigger;
 
 pub(crate) use abstract_fetch::AbstractFetch;
@@ -77,7 +78,7 @@ pub(crate) use async_kafka_consumer::AsyncKafkaConsumer;
 pub use async_kafka_consumer::ConsumerHandle;
 pub(crate) use auto_offset_reset_strategy::{AutoOffsetResetStrategy, StrategyType};
 pub(crate) use commit_request_manager::CommitRequestManager;
-pub(crate) use completed_fetch::CompletedFetch;
+pub(crate) use completed_fetch::{CompletedFetch, DecodeBudget};
 pub(crate) use consumer_heartbeat_request_manager::ConsumerHeartbeatRequestManager;
 pub(crate) use consumer_interceptors::ConsumerInterceptors;
 pub(crate) use consumer_interceptors::panic_payload_message;

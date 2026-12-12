@@ -27,6 +27,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 
+use bytes::BufMut;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -249,6 +250,34 @@ impl TransportLayer for PlaintextTransportLayer {
         true
     }
 
+    fn try_read_append(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+        // The trait's default zeroes the spare capacity before each read, since
+        // `try_read` takes an initialized `&mut [u8]`. `try_read_buf` hands the
+        // socket the `Vec`'s uninitialized spare capacity instead and advances
+        // its length by what the socket wrote, so no byte is written twice. The
+        // return values follow the default's: progress first, then EOF as
+        // `Ok(0)` and `WouldBlock` only when this call appended nothing.
+        let stream = self.stream_mut()?;
+        let start = buf.len();
+        let target = start + limit;
+        // A no-op on the receive path, whose buffer is allocated at the
+        // response's size before the first read.
+        buf.reserve(limit);
+        loop {
+            let remaining = target - buf.len();
+            let mut dst = (&mut *buf).limit(remaining);
+            match stream.try_read_buf(&mut dst) {
+                Ok(0) => return Ok(buf.len() - start),
+                Ok(_) if buf.len() == target => return Ok(limit),
+                Ok(_) => {},
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && buf.len() > start => {
+                    return Ok(buf.len() - start);
+                },
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Writes data to this channel from the given buffer.
     ///
     /// Waits for the socket to become writable, then writes data.
@@ -275,5 +304,136 @@ impl TransportLayer for PlaintextTransportLayer {
     fn try_write_vectored(&mut self, srcs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         let stream = self.stream_mut()?;
         stream.try_write_vectored(srcs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use tokio::net::TcpListener;
+
+    /// A connected transport and the peer socket that writes to it.
+    async fn connected_pair() -> (PlaintextTransportLayer, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        (PlaintextTransportLayer::connected(client), peer)
+    }
+
+    /// Calls `try_read_append` until `buf` holds `expected` bytes or the peer
+    /// closes, checking the contract of each return value. Returns whether EOF
+    /// was seen.
+    async fn read_until(
+        transport: &mut PlaintextTransportLayer,
+        buf: &mut Vec<u8>,
+        expected: usize,
+        limit: usize,
+    ) -> bool {
+        while buf.len() < expected {
+            let before = buf.len();
+            let call_limit = limit.min(expected - before);
+            match transport.try_read_append(buf, call_limit) {
+                Ok(0) => {
+                    assert_eq!(buf.len(), before, "Ok(0) must append nothing");
+                    return true;
+                },
+                Ok(n) => {
+                    assert!(n <= call_limit, "appended {n} > limit {call_limit}");
+                    assert_eq!(buf.len(), before + n, "Ok(n) must equal the bytes appended");
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert_eq!(buf.len(), before, "WouldBlock must append nothing");
+                    transport.readable().await.unwrap();
+                },
+                Err(e) => panic!("try_read_append failed: {e}"),
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn test_try_read_append_leaves_the_unread_spare_capacity_untouched() {
+        const CAPACITY: usize = 1024;
+        const SENTINEL: u8 = 0xAA;
+        let (mut transport, mut peer) = connected_pair().await;
+        let payload: Vec<u8> = (1..=100u8).collect();
+        peer.write_all(&payload).await.unwrap();
+        drop(peer);
+
+        // Each call asks for the whole capacity, more than the peer sends, as
+        // the receive path asks for the rest of a response that is still
+        // arriving; the peer's close ends the read.
+        let mut buf = vec![SENTINEL; CAPACITY];
+        buf.clear();
+        assert!(
+            read_until(&mut transport, &mut buf, CAPACITY, CAPACITY).await,
+            "EOF must be reported"
+        );
+        assert_eq!(buf, payload);
+        assert_eq!(buf.capacity(), CAPACITY, "the buffer must not be reallocated");
+
+        // The trait's default zeroes up to 64 KiB of spare capacity ahead of
+        // each read; reading straight into the spare capacity writes nothing
+        // past what the socket delivered.
+        let spare = &buf.spare_capacity_mut()[..CAPACITY - payload.len()];
+        // SAFETY: `vec![SENTINEL; CAPACITY]` initialized every byte of the
+        // allocation; `clear` and the appends write only below the length, so
+        // these bytes are still initialized.
+        let spare: Vec<u8> = spare.iter().map(|b| unsafe { b.assume_init() }).collect();
+        assert!(
+            spare.iter().all(|&b| b == SENTINEL),
+            "spare capacity was written past the read bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_try_read_append_respects_the_limit() {
+        let (mut transport, mut peer) = connected_pair().await;
+        let payload: Vec<u8> = (0..100u8).collect();
+        peer.write_all(&payload).await.unwrap();
+
+        let mut buf = Vec::with_capacity(payload.len());
+        assert!(!read_until(&mut transport, &mut buf, payload.len(), 40).await);
+        assert_eq!(buf, payload);
+    }
+
+    #[tokio::test]
+    async fn test_try_read_append_appends_to_existing_contents() {
+        let (mut transport, mut peer) = connected_pair().await;
+        peer.write_all(b"world").await.unwrap();
+
+        let mut buf = b"hello ".to_vec();
+        assert!(!read_until(&mut transport, &mut buf, 11, 5).await);
+        assert_eq!(buf, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn test_try_read_append_would_block_without_data() {
+        let (mut transport, _peer) = connected_pair().await;
+        let mut buf = Vec::with_capacity(16);
+        let err = transport.try_read_append(&mut buf, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_try_read_append_reports_the_data_then_eof() {
+        let (mut transport, mut peer) = connected_pair().await;
+        peer.write_all(b"0123456789").await.unwrap();
+        drop(peer);
+
+        let mut buf = Vec::with_capacity(64);
+        assert!(read_until(&mut transport, &mut buf, 64, 64).await, "EOF must be reported");
+        assert_eq!(buf, b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn test_try_read_append_after_close_is_not_connected() {
+        let (mut transport, _peer) = connected_pair().await;
+        transport.close().await.unwrap();
+        let mut buf = Vec::new();
+        let err = transport.try_read_append(&mut buf, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
     }
 }

@@ -33,7 +33,7 @@ use super::ffi_guard;
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -59,7 +59,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_kafka_error(error: *const kafka_c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_api_error(error: *const kafka_com
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -113,7 +113,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_retriable_error(error: *const kaf
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -139,7 +139,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_refresh_retriable_error(error: *c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -166,7 +166,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_timeout_error(error: *const kafka
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -192,7 +192,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_metadata_error(error: *co
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -220,7 +220,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_configuration_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -246,7 +246,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_application_recoverable_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -272,7 +272,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_offset_error(error: *cons
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -300,7 +300,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_out_of_order_sequence_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -327,7 +327,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_consumer_invalid_offset_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -359,7 +359,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_consumer_offset_out_of_range_erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -385,7 +385,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_serialization_error(error: *const
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -411,7 +411,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_authentication_error(error: *cons
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -437,7 +437,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_authorization_error(error: *const
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -463,7 +463,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_local_illegal_argument_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -490,7 +490,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_local_illegal_state_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -522,7 +522,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_local_concurrent_modification_err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -549,7 +549,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_local_timeout_error(error: *const
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -581,7 +581,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_local_unsupported_operation_error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -608,7 +608,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_local_null_pointer_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -635,7 +635,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_local_callback_error(error: *cons
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -662,7 +662,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_authorizer_not_ready_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -689,7 +689,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_bootstrap_resolution_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -718,7 +718,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_broker_id_not_registered_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -745,7 +745,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_broker_not_available_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -774,7 +774,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_producer_buffer_exhausted_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -801,7 +801,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_cluster_authorization_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -828,7 +828,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_concurrent_transactions_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -861,7 +861,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_controller_id_not_registered_erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -888,7 +888,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_controller_moved_error(error: *co
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -921,7 +921,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_coordinator_load_in_progress_erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -950,7 +950,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_coordinator_not_available_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -977,7 +977,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_correlation_id_mismatch_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1004,7 +1004,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_corrupt_record_error(error: *cons
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1037,7 +1037,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_delegation_token_authorization_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1066,7 +1066,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_delegation_token_disabled_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1095,7 +1095,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_delegation_token_expired_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1124,7 +1124,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_delegation_token_not_found_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1157,7 +1157,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_delegation_token_owner_mismatch_e
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1184,7 +1184,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_disconnect_error(error: *const ka
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1217,7 +1217,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_duplicate_broker_registration_err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1244,7 +1244,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_duplicate_resource_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1271,7 +1271,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_duplicate_sequence_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1298,7 +1298,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_duplicate_voter_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1325,7 +1325,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_election_not_needed_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1358,7 +1358,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_eligible_leaders_not_available_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1385,7 +1385,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_feature_update_failed_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1412,7 +1412,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_fenced_instance_id_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1439,7 +1439,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_fenced_leader_epoch_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1466,7 +1466,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_fenced_member_epoch_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1493,7 +1493,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_fenced_state_epoch_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1522,7 +1522,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_fetch_session_id_not_found_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1549,7 +1549,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_fetch_session_topic_id_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1576,7 +1576,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_group_authorization_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1603,7 +1603,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_group_deletion_failed_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1630,7 +1630,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_group_id_not_found_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1657,7 +1657,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_group_max_size_reached_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1684,7 +1684,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_group_not_empty_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1713,7 +1713,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_group_subscribed_to_topic_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1740,7 +1740,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_illegal_generation_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1767,7 +1767,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_illegal_sasl_state_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1794,7 +1794,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_inconsistent_cluster_id_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1827,7 +1827,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_inconsistent_group_protocol_error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1854,7 +1854,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_inconsistent_topic_id_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1881,7 +1881,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_inconsistent_voter_set_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1908,7 +1908,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_ineligible_replica_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1935,7 +1935,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_interrupt_error(error: *const kaf
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1964,7 +1964,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_commit_offset_size_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -1997,7 +1997,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_fetch_session_epoch_error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2024,7 +2024,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_fetch_size_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2051,7 +2051,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_group_id_error(error: *co
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2078,7 +2078,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_partitions_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2105,7 +2105,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_pid_mapping_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2132,7 +2132,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_principal_type_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2159,7 +2159,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_producer_epoch_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2186,7 +2186,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_record_error(error: *cons
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2213,7 +2213,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_record_state_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2240,7 +2240,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_registration_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2269,7 +2269,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_regular_expression_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2298,7 +2298,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_replica_assignment_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2327,7 +2327,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_replication_factor_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2354,7 +2354,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_request_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2381,7 +2381,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_required_acks_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2408,7 +2408,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_session_timeout_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2441,7 +2441,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_share_session_epoch_error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2468,7 +2468,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_timestamp_error(error: *c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2495,7 +2495,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_topic_error(error: *const
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2522,7 +2522,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_txn_state_error(error: *c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2549,7 +2549,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_txn_timeout_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2576,7 +2576,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_update_version_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2603,7 +2603,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_voter_key_error(error: *c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2630,7 +2630,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_kafka_storage_error(error: *const
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2657,7 +2657,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_leader_not_available_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2684,7 +2684,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_listener_not_found_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2711,7 +2711,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_log_dir_not_found_error(error: *c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2738,7 +2738,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_member_id_required_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2767,7 +2767,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_mismatched_endpoint_type_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2794,7 +2794,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_network_error(error: *const kafka
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2821,7 +2821,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_new_leader_elected_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2854,7 +2854,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_no_reassignment_in_progress_error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2881,7 +2881,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_not_controller_error(error: *cons
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2908,7 +2908,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_not_coordinator_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2935,7 +2935,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_not_enough_replicas_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2968,7 +2968,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_not_enough_replicas_after_append_
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -2995,7 +2995,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_not_leader_or_follower_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3024,7 +3024,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_offset_metadata_too_large_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3057,7 +3057,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_offset_moved_to_tiered_storage_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3084,7 +3084,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_offset_not_available_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3111,7 +3111,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_offset_out_of_range_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3138,7 +3138,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_operation_not_attempted_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3165,7 +3165,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_policy_violation_error(error: *co
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3192,7 +3192,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_position_out_of_range_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3225,7 +3225,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_preferred_leader_not_available_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3254,7 +3254,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_principal_deserialization_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3281,7 +3281,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_producer_fenced_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3308,7 +3308,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_quota_violation_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3337,7 +3337,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_reassignment_in_progress_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3364,7 +3364,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_rebalance_in_progress_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3391,7 +3391,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_rebootstrap_required_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3418,7 +3418,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_record_batch_too_large_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3445,7 +3445,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_record_deserialization_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3472,7 +3472,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_record_too_large_error(error: *co
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3499,7 +3499,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_invalid_receive_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3526,7 +3526,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_config_error(error: *const kafka_
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3559,7 +3559,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_consumer_retriable_commit_failed_
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3586,7 +3586,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_consumer_commit_failed_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3619,7 +3619,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_consumer_no_offset_for_partition_
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3646,7 +3646,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_consumer_log_truncation_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3673,7 +3673,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_replica_not_available_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3700,7 +3700,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_resource_not_found_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3727,7 +3727,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_sasl_authentication_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3754,7 +3754,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_schema_error(error: *const kafka_
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3781,7 +3781,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_security_disabled_error(error: *c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3814,7 +3814,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_share_session_limit_reached_error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3841,7 +3841,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_share_session_not_found_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3868,7 +3868,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_snapshot_not_found_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3895,7 +3895,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_ssl_authentication_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3922,7 +3922,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_stale_broker_epoch_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3949,7 +3949,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_stale_member_epoch_error(error: *
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -3978,7 +3978,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_streams_invalid_topology_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4011,7 +4011,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_streams_invalid_topology_epoch_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4044,7 +4044,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_streams_topology_description_upda
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4071,7 +4071,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_streams_topology_fenced_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4098,7 +4098,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_telemetry_too_large_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4127,7 +4127,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_throttling_quota_exceeded_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4154,7 +4154,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_topic_authorization_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4181,7 +4181,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_topic_deletion_disabled_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4208,7 +4208,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_topic_exists_error(error: *const 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4235,7 +4235,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_transaction_abortable_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4262,7 +4262,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_transaction_aborted_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4295,7 +4295,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_transaction_coordinator_fenced_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4328,7 +4328,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_transactional_id_authorization_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4357,7 +4357,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_transactional_id_not_found_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4384,7 +4384,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unacceptable_credential_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4411,7 +4411,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_controller_id_error(error
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4438,7 +4438,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_leader_epoch_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4465,7 +4465,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_member_id_error(error: *c
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4492,7 +4492,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_producer_id_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4519,7 +4519,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_server_error(error: *cons
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4546,7 +4546,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_subscription_id_error(err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4573,7 +4573,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_topic_id_error(error: *co
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4602,7 +4602,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unknown_topic_or_partition_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4629,7 +4629,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unreleased_instance_id_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4656,7 +4656,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unstable_offset_commit_error(erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4683,7 +4683,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unsupported_assignor_error(error:
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4716,7 +4716,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unsupported_by_authentication_err
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4749,7 +4749,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unsupported_compression_type_erro
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4778,7 +4778,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unsupported_endpoint_type_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4811,7 +4811,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unsupported_for_message_format_er
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4839,7 +4839,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unsupported_sasl_mechanism_error(
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4866,7 +4866,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_unsupported_version_error(error: 
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///
@@ -4893,7 +4893,7 @@ pub unsafe extern "C" fn kafka_common_Error_is_voter_not_found_error(error: *con
 ///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///

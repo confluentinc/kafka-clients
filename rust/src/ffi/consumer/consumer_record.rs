@@ -188,6 +188,10 @@ fn generic_ptr(value: Option<&GenericValue>) -> *mut c_void {
 /// - `key` - The key of the record, if one exists (`NULL` is allowed)
 /// - `value` - The record contents
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalIllegalArgumentError` ("Topic cannot be null") if `topic` is `NULL`.

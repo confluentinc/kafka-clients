@@ -106,6 +106,10 @@ pub(crate) fn box_acl_binding_filter(filter: AclBindingFilter) -> *mut kafka_com
 /// - `pattern_filter` - non-`NULL` pattern filter
 /// - `entry_filter` - non-`NULL` access control entry filter
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("patternFilter") if `pattern_filter` is `NULL`.
@@ -222,6 +226,11 @@ pub unsafe extern "C" fn kafka_common_acl_AclBindingFilter_entry_filter(
 /// Returns 1 if the resource and entry filters can only match one ACE. In other words, if
 /// there are no ANY or UNKNOWN fields. Else 0.
 ///
+/// # Returns
+///
+/// 1 if the resource and entry filters can only match one ACE. In other words, if
+/// there are no ANY or UNKNOWN fields. Else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid ACL-binding-filter handle.
@@ -236,6 +245,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclBindingFilter_matches_at_most_one(
 }
 
 /// Returns a string describing an ANY or UNKNOWN field, or `NULL` if there is no such field.
+///
+/// # Returns
+///
+/// A string describing an ANY or UNKNOWN field, or `NULL` if there is no such field.
 ///
 /// # Safety
 ///
@@ -261,6 +274,11 @@ pub unsafe extern "C" fn kafka_common_acl_AclBindingFilter_find_indefinite_field
 ///
 /// - `binding` - The binding to match.
 ///
+/// # Returns
+///
+/// 1 if the resource filter matches the binding's resource and the entry filter matches
+/// binding's entry, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid ACL-binding-filter handle. `binding` must be a valid
@@ -278,6 +296,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclBindingFilter_matches(
 }
 
 /// Returns the text form of the filter.
+///
+/// # Returns
+///
+/// The text form of the filter.
 ///
 /// # Safety
 ///

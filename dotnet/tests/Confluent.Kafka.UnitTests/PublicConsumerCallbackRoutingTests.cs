@@ -260,10 +260,10 @@ public sealed class PublicConsumerCallbackRoutingTests
     }
 
     [Fact]
-    public void KafkaConsumer_TheRoutingHandle_IsReleasedAfterTheConsumersDestroy()
+    public void KafkaConsumer_TheRoutingHandle_IsReleasedByTheConsumersTeardown()
     {
         KafkaConsumer<byte[], byte[]> consumer = NewKafkaConsumer();
-        Func<(bool BeforeTheRelease, bool AfterTheRelease)?> released;
+        Func<bool> released;
         try
         {
             TestTimeout.Run(
@@ -275,20 +275,21 @@ public sealed class PublicConsumerCallbackRoutingTests
                 },
                 s_deadline);
             released = WatchTheRoutingHandle(consumer);
+            Assert.False(released());
         }
         finally
         {
             TestTimeout.Run(consumer.Dispose, s_deadline);
         }
 
-        Assert.Equal((false, true), released());
+        Assert.True(released());
     }
 
     [Fact]
-    public async Task AsyncKafkaConsumer_TheRoutingHandle_IsReleasedAfterTheConsumersDestroy()
+    public async Task AsyncKafkaConsumer_TheRoutingHandle_IsReleasedByTheConsumersTeardown()
     {
         AsyncKafkaConsumer<byte[], byte[]> consumer = await NewAsyncKafkaConsumer();
-        Func<(bool BeforeTheRelease, bool AfterTheRelease)?> released;
+        Func<bool> released;
         try
         {
             await TestTimeout.Run(() => consumer.Assign(s_partitions), s_deadline);
@@ -297,13 +298,14 @@ public sealed class PublicConsumerCallbackRoutingTests
                 s_deadline);
             await TestTimeout.Run(() => consumer.Commit(Empty()), s_deadline);
             released = WatchTheRoutingHandle(consumer);
+            Assert.False(released());
         }
         finally
         {
             await TestTimeout.RunOffThisThread(() => consumer.DisposeAsync().AsTask(), s_deadline);
         }
 
-        Assert.Equal((false, true), released());
+        Assert.True(released());
     }
 
     [Theory]
@@ -1310,22 +1312,16 @@ public sealed class PublicConsumerCallbackRoutingTests
         "{" + string.Join(",", values.Select(entry => entry.Key.Topic() + "-" + entry.Key.Partition().ToString(CultureInfo.InvariantCulture)
             + "=" + (entry.Value?.ToString() ?? "null"))) + "}";
 
-    private static Func<(bool BeforeTheRelease, bool AfterTheRelease)?> WatchTheRoutingHandle(object consumer)
+    // The routing handle is released once the consumer is closed and owes no callback: nothing calls back into it
+    // any more, and its native consumer is destroyed only later, by the collector.
+    private static Func<bool> WatchTheRoutingHandle(object consumer)
     {
         const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
         NativeConsumer native = (NativeConsumer)consumer.GetType().GetField("_native", Private)!.GetValue(consumer)!;
         object routing = typeof(NativeConsumer).GetField("_callbackHandle", Private)!.GetValue(native)
             ?? throw new InvalidOperationException("no call inside the callback made the routing handle");
         SafeHandle handle = (SafeHandle)typeof(NativeConsumerHandle).GetField("_handle", Private)!.GetValue(routing)!;
-        Action? afterDestroy = (Action?)typeof(SafeConsumerHandle).GetField("_afterDestroy", Private)!.GetValue(native.Handle);
-        (bool, bool)? seen = null;
-        native.Handle.ReleaseAfterDestroy(() =>
-        {
-            bool before = handle.IsClosed;
-            afterDestroy?.Invoke();
-            seen = (before, handle.IsClosed);
-        });
-        return () => seen;
+        return () => handle.IsClosed;
     }
 
     private static void SpinUntilClosing(IConsumerCommon consumer)

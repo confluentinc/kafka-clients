@@ -19,33 +19,20 @@ using System.Threading.Tasks;
 namespace Confluent.Kafka.Internal;
 
 /// <summary>
-/// Counts a client's calls in flight into its native handle, waits until none is left, blocking or awaited, and
-/// marks the handle destroyed under the same lock, so that no use starts after the mark.
+/// Counts a client's calls in flight into its native handle and waits until none is left, blocking or awaited.
 /// </summary>
 internal sealed class HandleUses
 {
     private readonly object _gate = new object();
     private readonly List<TaskCompletionSource<bool>> _waiters = new List<TaskCompletionSource<bool>>();
     private int _count;
-    private bool _destroyed;
 
     internal void Enter() => Interlocked.Increment(ref _count);
 
-    internal bool TryEnterUnlessDestroyed()
-    {
-        lock (_gate)
-        {
-            if (_destroyed)
-            {
-                return false;
-            }
-
-            Interlocked.Increment(ref _count);
-            return true;
-        }
-    }
-
     internal bool Exit() => Interlocked.Decrement(ref _count) == 0;
+
+    // The uses in flight, the caller's own included when it holds one.
+    internal int Count => Volatile.Read(ref _count);
 
     internal void Wake()
     {
@@ -88,15 +75,6 @@ internal sealed class HandleUses
             {
                 Monitor.Wait(_gate);
             }
-        }
-    }
-
-    internal void WaitForNoneThenMarkDestroyed()
-    {
-        lock (_gate)
-        {
-            WaitForNone();
-            _destroyed = true;
         }
     }
 }

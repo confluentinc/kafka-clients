@@ -28,7 +28,12 @@
  *      (none|gzip|snappy|lz4|zstd; default: the producer's own).
  *   3. Poll loop; e2e latency per record = now_wallclock_ms -
  *      rd_kafka_message_timestamp(rkmessage, &tstype) (ms). Skip `warmup`
- *      records, then measure `duration` seconds.
+ *      records, then measure `duration` seconds. With DO_VERIFY=True (the
+ *      default; off for any other value) every consumed record, the warmup's
+ *      included, is verified as the Rust and .NET harnesses verify it: every
+ *      byte of the key and value is read, counting the bits set, and the
+ *      partition is checked not to be negative. A negative partition fails
+ *      the run.
  *   4. Fixed-bucket 1ms histogram (0..MAX_LATENCY_MS) for O(1) percentiles, no
  *      per-record allocation in the hot loop.
  *   5. Every `interval` s: sample CPU% (percent of one core:
@@ -66,6 +71,43 @@
 #include <librdkafka/rdkafka.h>
 
 #define MAX_LATENCY_MS 600000 /* match Rust/python harness ceiling */
+
+/* ------------------------------ verify -------------------------------- */
+
+/* The bits set in data[0..len), reading each byte once: eight bytes at a time
+ * (memcpy, so unaligned data is fine), then the remainder. NULL counts as no
+ * bytes. The same count as the .NET harness's PolledRecordVerifier.CountOnes
+ * and the Rust harness's count_ones. */
+static int64_t count_ones(const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    int64_t ones = 0;
+    size_t i = 0;
+    if (!p)
+        return 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t word;
+        memcpy(&word, p + i, sizeof(word));
+        ones += __builtin_popcountll(word);
+    }
+    for (; i < len; i++)
+        ones += __builtin_popcount(p[i]);
+    return ones;
+}
+
+/* What the harness does with each consumed record under DO_VERIFY=True. */
+typedef struct {
+    int64_t records; /* the records verified */
+    int64_t ones;    /* the bits set in their keys and values */
+    int64_t failed;  /* the records verified with a negative partition */
+} verifier_t;
+
+static void verifier_verify(verifier_t *v, const rd_kafka_message_t *msg) {
+    v->records++;
+    v->ones += count_ones(msg->key, msg->key_len) +
+               count_ones(msg->payload, msg->len);
+    if (msg->partition < 0)
+        v->failed++;
+}
 
 /* ----------------------------- histogram ------------------------------ */
 
@@ -293,6 +335,9 @@ typedef struct {
     const char *compression_type;
     /* --results-file: where to also write the summary as results.json. */
     const char *results_file;
+    /* DO_VERIFY from the environment: on (the default) only for exactly
+     * "True", as the Rust producer perf test reads it. */
+    int do_verify;
 } args_t;
 
 /* ----------------------- producer spawn (fork+exec) -------------------- */
@@ -548,6 +593,8 @@ int main(int argc, char **argv) {
     a.producer_config = NULL;
     a.compression_type = NULL;
     a.results_file = NULL;
+    const char *do_verify_env = getenv("DO_VERIFY");
+    a.do_verify = !do_verify_env || !strcmp(do_verify_env, "True");
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -646,6 +693,7 @@ int main(int argc, char **argv) {
     printf("Msg size:    %d bytes\n", a.message_size);
     printf("Warmup:      %lld messages\n", (long long)a.warmup);
     printf("Interval:    %d s\n", a.interval);
+    printf("Verify:      %s\n", a.do_verify ? "on (DO_VERIFY=True)" : "off");
     printf("rdkafka ver: %s\n", rd_kafka_version_str());
     printf("======================================================================\n");
 
@@ -819,6 +867,7 @@ int main(int argc, char **argv) {
     int64_t batch_calls = 0;
     int64_t batch_records = 0;
     int warmup_complete = 0;
+    verifier_t verifier = {0, 0, 0};
     int first_record_seen = 0;
     double measure_start = 0.0;
     double interval_start = 0.0;
@@ -920,6 +969,10 @@ int main(int argc, char **argv) {
                        monotonic_s() - loop_start);
                 fflush(stdout);
             }
+
+            /* Every consumed record, the warmup's included. */
+            if (a.do_verify)
+                verifier_verify(&verifier, msg);
 
             messages_consumed++;
             if (messages_consumed <= a.warmup) {
@@ -1061,6 +1114,11 @@ int main(int argc, char **argv) {
            cpu_avg, cpu_min, cpu_max, rss_samples);
     printf("RSS (MB, current):  avg=%.1f min=%.1f max=%.1f (%d samples)\n",
            rss_avg, rss_min, rss_max, rss_samples);
+    /* Every record consumed, the warmup's included. */
+    if (a.do_verify)
+        printf("Verified records:  %lld polled  (bits set: %lld, failed: %lld)\n",
+               (long long)verifier.records, (long long)verifier.ones,
+               (long long)verifier.failed);
     printf("======================================================================\n");
 
     fprintf(jsonl,
@@ -1115,13 +1173,22 @@ int main(int argc, char **argv) {
                     "\"p50\": %lld, \"p90\": %lld, \"p95\": %lld, "
                     "\"p99\": %lld, \"p999\": %lld, \"max\": %lld},\n"
                     "  \"cpu_avg_pct\": %.2f,\n"
-                    "  \"rss_avg_kib\": %.2f\n"
-                    "}\n",
+                    "  \"rss_avg_kib\": %.2f",
                     a.topic, (long long)overall.count, measured_duration_s,
                     throughput_msg_s, throughput_mib_s, (long long)mn, avg,
                     (long long)p50, (long long)p90, (long long)p95,
                     (long long)p99, (long long)p999, (long long)mx, cpu_avg,
                     rss_avg * 1024.0);
+            if (a.do_verify)
+                fprintf(rf,
+                        ",\n  \"verify\": {\n"
+                        "    \"records\": %lld,\n"
+                        "    \"ones\": %lld,\n"
+                        "    \"failed\": %lld\n"
+                        "  }",
+                        (long long)verifier.records, (long long)verifier.ones,
+                        (long long)verifier.failed);
+            fprintf(rf, "\n}\n");
             if (fclose(rf) != 0)
                 failed = 1;
         }
@@ -1144,5 +1211,10 @@ int main(int argc, char **argv) {
     hist_free(&interval_hist);
     hist_free(&rpp);
     rd_kafka_destroy(rk);
+    if (a.do_verify && verifier.failed > 0) {
+        fprintf(stderr, "FAIL: %lld polled records had a negative partition\n",
+                (long long)verifier.failed);
+        failed = 1;
+    }
     return failed ? 1 : 0;
 }

@@ -251,9 +251,12 @@ group.id check before all").
   closed, and a call made on it holds Node until its answer ran, a call on a closed consumer included (line 158).
   `cbq_call_begin` is the statement right before each `_cb` call, and `cbq_call_end` the last statement of its
   completion, on every path.
-- The binding keeps no closed flag (line 184). The handle object's finalizer destroys only a consumer the core reported
-  closed, never one whose close was refused (above) (`consumer_finalize`, `KafkaConsumer_destroy_err`), outside a drain, running no JS; an open one is never
-  destroyed by a finalizer, and a consumer that's never closed gets no warning (line 155). `consumer_execute` is the
+- The binding keeps no closed flag (line 184). The handle object's finalizer destroys the consumer, closed or
+  not (`consumer_finalize`, `KafkaConsumer_destroy_err`), outside a drain, running no JS: the destroy never blocks,
+  and the core's event loop then leaves the group by itself. It destroys none while one of its `_cb` calls still
+  waits (`cbq_in_flight`), which only an environment teardown can produce, since the queue holds the handle object
+  strongly while a call waits; that consumer is left to the core. A consumer that's never closed gets no warning
+  (line 155). `consumer_execute` is the
   queue's only executor, and `js_consumer_create`'s failure paths the only other place that destroys a class handle,
   before a handle object exists (`check-single-drainer`).
 - The preview warning is the producer's (`warnPreview`, `src/internal/lifecycle.ts`): once per process.
@@ -468,8 +471,8 @@ does as Java's does (PLAN §6, asks 8 to 13).
   native reference is a GC root: a callback that reaches its consumer, as one that commits does, or a value that
   does, as an `Error` made inside a callback that closes over it does (its captured stack holds the callback),
   would keep a closed consumer, or a mock whose listener calls it, alive for good. Held through the handle object,
-  they live while the consumer is open (the queue holds the handle object strongly until the close) or while
-  anything else reaches it, and the GC collects them with it; the destroy, from the handle object's finalizer, runs
+  they live while one of the consumer's calls waits (the queue holds the handle object strongly for that long) or
+  while anything else reaches it, and the GC collects them with it; the destroy, from the handle object's finalizer, runs
   no JS, and a value the core reads after it is its plain error. The producer's mock keeps its injected errors by a
   strong reference, as before. Each
   pending report holds the listener and the consumer's handle object, so the finalizer cannot run until it is made.
