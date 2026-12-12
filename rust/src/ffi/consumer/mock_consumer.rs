@@ -2333,6 +2333,96 @@ mod tests {
         }
     }
 
+    /// The `self` of a listener whose `on_partitions_assigned` asks the
+    /// consumer's handle for a position, as a C listener may.
+    struct PositionProbe {
+        consumer: *mut kafka_consumer_Consumer_t,
+        handle: *mut crate::ffi::consumer::consumer_handle::kafka_consumer_ConsumerHandle_t,
+        partition: *mut kafka_common_TopicPartition_t,
+        asked: AtomicI32,
+    }
+
+    unsafe extern "C" fn position_revoked(
+        self_: *mut c_void,
+        _partitions: *const kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        // SAFETY: Test code: `self_` is the test's `PositionProbe`, which outlives the mock; a
+        // success report on the live consumer.
+        unsafe {
+            let probe = &*(self_ as *const PositionProbe);
+            kafka_consumer_Consumer__set_callback_result(probe.consumer, callback_id, ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
+    unsafe extern "C" fn position_assigned(
+        self_: *mut c_void,
+        _partitions: *const kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        // SAFETY: Test code: `self_` is the test's `PositionProbe`, which outlives the mock; its
+        // handles are live, `e` is the valid slot `call` passes, and the report is a success one.
+        unsafe {
+            let probe = &*(self_ as *const PositionProbe);
+            // The mock's answer does not matter here, only that the call returns.
+            let _ = call(|e| {
+                crate::ffi::consumer::consumer_handle::kafka_consumer_ConsumerHandle_position(
+                    probe.handle,
+                    probe.partition,
+                    ptr::null(),
+                    e,
+                )
+            });
+            probe.asked.fetch_add(1, SeqCst);
+            kafka_consumer_Consumer__set_callback_result(probe.consumer, callback_id, ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
+    /// A listener's call back into the consumer runs nested inside the
+    /// blocking call that delivers it, on the caller's thread, and must fit the
+    /// stack a C caller's thread has: 512 KiB is what macOS gives every thread
+    /// but the main one. The handle's operation is spawned, and each spawn
+    /// wrapper moving its future by value through its own frame once took the
+    /// nested call past that size in an unoptimised build.
+    #[test]
+    fn a_listener_calling_the_handle_fits_the_stack_of_a_macos_secondary_thread() {
+        let caller = thread::Builder::new().stack_size(512 * 1024).spawn(|| {
+            let (mock, consumer) = new_mock();
+            let (assignment, tp) = partition_list(c"topic", 0);
+            // SAFETY: Test code: `consumer` is the live handle just created.
+            let handle = unsafe { kafka_consumer_Consumer_handle(consumer) };
+            let probe = PositionProbe { consumer, handle, partition: tp, asked: AtomicI32::new(0) };
+            // SAFETY: Test code: every handle is live until destroyed below, once; `probe`
+            // outlives the mock, and `e` is the valid slot `ok` passes.
+            unsafe {
+                let listener = kafka_consumer_ConsumerRebalanceListener_new(
+                    &probe as *const PositionProbe as *mut c_void,
+                    Some(position_revoked),
+                    Some(position_assigned),
+                    None,
+                );
+                let topics = kafka_List_new();
+                kafka_List_add(topics, c"topic".as_ptr() as *mut c_void);
+                ok(|e| {
+                    kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, ptr::null(), e)
+                });
+                kafka_List_destroy(topics);
+                kafka_consumer_ConsumerRebalanceListener_destroy(listener);
+
+                ok(|e| kafka_consumer_MockConsumer_rebalance(mock, assignment, ptr::null(), e));
+                assert_eq!(probe.asked.load(SeqCst), 1, "the listener asked for the position and returned");
+
+                kafka_consumer_ConsumerHandle_destroy(handle);
+                kafka_consumer_MockConsumer_destroy(mock);
+                kafka_List_destroy(assignment);
+                kafka_common_TopicPartition_destroy(tp);
+            }
+        });
+        caller.expect("spawn the caller").join().expect("the caller");
+    }
+
     /// A listener that a blocking `rebalance` runs on the calling thread may
     /// not destroy the mock: the destroy is refused, the call returns its own
     /// outcome with the handle still valid, and the mock is destroyed once the

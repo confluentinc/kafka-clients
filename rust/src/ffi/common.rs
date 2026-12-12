@@ -570,6 +570,11 @@ impl ClientRuntime {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        // Boxed first: the wrapper below and each function down to tokio's spawn would otherwise
+        // move the whole future through its own stack frame, and a call made from inside a
+        // listener, nested in the blocking call that runs it, has only what is left of the
+        // caller's stack (512 KiB on a macOS thread other than the main one).
+        let task = Box::pin(task);
         // Spawned under the read lock, so the task's reference is the only one taken.
         let current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = Arc::clone(&current);
