@@ -23,10 +23,11 @@ namespace Confluent.Kafka.Internal;
 /// <summary>
 /// A client's drain thread: woken by the client's notify hook, it calls the client's <c>__execute_callbacks</c> until
 /// a call runs nothing, runs the actions posted to it in order after each call, and runs a teardown requested from a
-/// callback once the drain has returned, then ends. Before it ends it drains until the client owes nothing more
-/// (<c>__pending_callbacks</c>, plus the calls into the client still in flight): the client's _destroy runs no callback.
-/// A hook that fires once the thread has ended (a completion queued after the client's close) has the queue drained
-/// on the thread pool instead.
+/// callback once the drain has returned, then ends. Before it ends it drains until a drain runs nothing and no call
+/// into the client is in flight on another thread (<c>callsInFlight</c>), which may queue one. The client is pumped
+/// until it is destroyed: a hook that fires once the thread has ended (a completion queued after the client's close)
+/// has the queue drained on the thread pool, and a destroy the core refuses because the client still owes callbacks
+/// runs them and is tried again (<see cref="Interop.SafeClientHandle"/>).
 /// <para>
 /// The thread and the hook hold the client weakly, so that a client nothing refers to is collected and destroyed. A
 /// client that keeps its callbacks alive (<c>keepAlive</c>) is held strongly from the hook that announces queued
@@ -44,7 +45,7 @@ internal sealed class CompletionThread : IDisposable
 
     private readonly Func<int> _drain;
 
-    private readonly Func<int> _owed;
+    private readonly Func<int> _callsInFlight;
 
     private readonly Func<object?>? _keepAlive;
 
@@ -74,12 +75,14 @@ internal sealed class CompletionThread : IDisposable
     // it began (keepAlive).
     private object? _held;
 
-    // owed: what the client still owes (callbacks and calls in flight), which the last drain runs down to 0; none when
-    // omitted. keepAlive: the client, if it is still alive, which the hook then holds; nothing is held when omitted.
-    internal CompletionThread(string name, Func<int> drain, Func<int>? owed = null, Func<object?>? keepAlive = null)
+    // callsInFlight: the calls into the client in flight on other threads, which the last drain waits for, since one
+    // may queue a callback; none when omitted. keepAlive: the client, if it is still alive, which the hook then holds;
+    // nothing is held when omitted.
+    internal CompletionThread(
+        string name, Func<int> drain, Func<int>? callsInFlight = null, Func<object?>? keepAlive = null)
     {
         _drain = drain;
-        _owed = owed ?? (() => 0);
+        _callsInFlight = callsInFlight ?? (() => 0);
         _keepAlive = keepAlive;
         _opaque = GCHandle.ToIntPtr(GCHandle.Alloc(this));
         _thread = new Thread(Run) { IsBackground = true, Name = name };
@@ -87,6 +90,10 @@ internal sealed class CompletionThread : IDisposable
     }
 
     internal IntPtr NotifyOpaque => _opaque;
+
+    // The callsInFlight of a client whose calls `uses` counts: it captures the counter alone, never the client, which
+    // the thread would otherwise keep from the collector.
+    internal static Func<int> CallsInFlightOf(HandleUses uses) => () => uses.Count;
 
     internal bool IsCurrentThread => Thread.CurrentThread == _thread;
 
@@ -258,14 +265,20 @@ internal sealed class CompletionThread : IDisposable
             }
         }
 
-        // The client's _destroy runs no callback: every callback the client still owes runs here, before the thread
-        // ends, one still on its way from a task included. Once nothing is owed and no call into the client is in
-        // flight, nothing more can be queued.
+        // The callbacks queued so far, and those of the calls into the client still in flight on other threads, run
+        // here before the thread ends. One queued later (a completion of an operation the client still runs) is
+        // announced by the hook, which drains it on the thread pool (DrainLate), and one still owed when the client
+        // is collected is run by its refused destroy: the core is not asked what the client owes.
         while (true)
         {
+            lock (_gate)
+            {
+                _signaled = false;
+            }
+
             int ran = Drain();
             RunPosted();
-            if (ran == 0 && Owed() == 0)
+            if (ran == 0 && CallsInFlight() == 0)
             {
                 break;
             }
@@ -305,7 +318,7 @@ internal sealed class CompletionThread : IDisposable
         }
     }
 
-    // How long the last drain waits for a callback still on its way before it looks again at what the client owes.
+    // How long the last drain waits for a call in flight to end, or a callback it queues, before it looks again.
     private const int SettleWaitMs = 1;
 
     private void WaitForSignal(int timeoutMs)
@@ -321,16 +334,16 @@ internal sealed class CompletionThread : IDisposable
         }
     }
 
-    // A count that cannot be read counts as nothing owed: the client is gone.
-    private int Owed()
+    // A count that cannot be read counts as no call in flight.
+    private int CallsInFlight()
     {
         try
         {
-            return _owed();
+            return _callsInFlight();
         }
         catch (Exception exception)
         {
-            TraceSwallowed("the callbacks owed", exception);
+            TraceSwallowed("the calls in flight", exception);
             return 0;
         }
     }
@@ -382,25 +395,42 @@ internal sealed class CompletionThread : IDisposable
 
     private void FinishPosted()
     {
-        while (true)
+        Action? action;
+        bool late;
+        while ((action = TakePostedOrStop(out late)) != null)
         {
-            Action action;
-            lock (_gate)
-            {
-                if (_posted.Count == 0)
-                {
-                    // Nothing is owed any more, and the notify hook's handle, alive until the client's destroy, must
-                    // not keep the client from it.
-                    _stopped = true;
-                    _teardown = null;
-                    _held = null;
-                    return;
-                }
+            RunGuarded(action, "a posted action");
+        }
 
-                action = _posted.Dequeue();
+        if (late)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static state => ((CompletionThread)state!).DrainLate(), this);
+        }
+    }
+
+    // The next posted action, or none, the thread then stopping: from here a hook drains on the thread pool. A hook
+    // that fired since the last drain began announced a callback that drain may have missed (late): it is drained
+    // there too, the client staying held until then. Otherwise the notify hook's handle, alive until the client's
+    // destroy, must not keep the client from it.
+    private Action? TakePostedOrStop(out bool late)
+    {
+        lock (_gate)
+        {
+            late = false;
+            if (_posted.Count > 0)
+            {
+                return _posted.Dequeue();
             }
 
-            RunGuarded(action, "a posted action");
+            _stopped = true;
+            _teardown = null;
+            late = _signaled;
+            if (!late)
+            {
+                _held = null;
+            }
+
+            return null;
         }
     }
 

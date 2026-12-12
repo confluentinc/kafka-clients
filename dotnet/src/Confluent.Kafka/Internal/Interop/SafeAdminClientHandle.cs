@@ -25,4 +25,7 @@ internal abstract class SafeAdminClientHandle : SafeClientHandle
         : base(view, classPointer)
     {
     }
+
+    protected sealed override int ExecuteCallbacksOnce(IntPtr view, ref IntPtr outErr) =>
+        NativeMethods.AdminViewExecuteCallbacks(view, ref outErr);
 }

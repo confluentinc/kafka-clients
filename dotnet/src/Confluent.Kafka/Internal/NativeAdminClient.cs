@@ -79,7 +79,7 @@ internal sealed partial class NativeAdminClient : IDisposable
         _completion = new CompletionThread(
             flavour == AdminFlavour.Sync ? SyncDrainThreadName : AsyncDrainThreadName,
             DrainOf(handle, _uses),
-            OwedOf(handle, _uses),
+            CompletionThread.CallsInFlightOf(_uses),
             KeepAliveOf(handle));
         handle.ReleaseAfterDestroy(AfterDestroyOf(_completion));
     }
@@ -139,39 +139,6 @@ internal sealed partial class NativeAdminClient : IDisposable
     internal static IKafkaFutureImpl<T> NewFuture<T>(AdminFlavour flavour) =>
         flavour == AdminFlavour.Sync ? new KafkaFutureImpl<T>() : new AsyncKafkaFutureImpl<T>();
 
-    // The drain holds the handle weakly so that a client nothing refers to is collected, and destroyed.
-    // What the client still owes before its destroy, for the completion thread's last drain: the callbacks the core
-    // counts (queued, running, or still to be queued by an operation in progress) and the calls into the client still
-    // in flight, which may queue one. Nothing once the handle is collected.
-    private static Func<int> OwedOf(SafeAdminClientHandle handle, HandleUses uses)
-    {
-        WeakReference<SafeAdminClientHandle> weak = new WeakReference<SafeAdminClientHandle>(handle);
-        return () =>
-        {
-            if (!weak.TryGetTarget(out SafeAdminClientHandle? target))
-            {
-                return 0;
-            }
-
-            uses.Enter();
-
-            try
-            {
-                IntPtr outErr = IntPtr.Zero;
-                int pending = NativeMethods.AdminPendingCallbacks(target, ref outErr);
-                KafkaException.ThrowIfFfiFailed(ref outErr);
-                return pending + uses.Count - 1;
-            }
-            finally
-            {
-                if (uses.Exit())
-                {
-                    uses.Wake();
-                }
-            }
-        };
-    }
-
     // The handle while it is alive, which the drain thread holds while callbacks are queued.
     private static Func<object?> KeepAliveOf(SafeAdminClientHandle handle)
     {
@@ -188,6 +155,7 @@ internal sealed partial class NativeAdminClient : IDisposable
             completion.ReleaseNotifyOpaque();
         };
 
+    // The drain holds the handle weakly so that a client nothing refers to is collected, and destroyed.
     private static Func<int> DrainOf(SafeAdminClientHandle handle, HandleUses uses)
     {
         WeakReference<SafeAdminClientHandle> weak = new WeakReference<SafeAdminClientHandle>(handle);
@@ -402,8 +370,9 @@ internal sealed partial class NativeAdminClient : IDisposable
         }
     }
 
-    // On the drain thread the close cannot be waited for: the teardown runs after the drain, and the destroy waits for
-    // the close and fires its completion.
+    // On the drain thread the close cannot be waited for: the teardown runs after the drain, and the close's
+    // completion runs once the close ended, drained on the thread pool, or by the destroy, which the core refuses
+    // until it ran.
     private void CloseFromCallback(long? timeoutMs)
     {
         SubmitClose(timeoutMs, () => { });

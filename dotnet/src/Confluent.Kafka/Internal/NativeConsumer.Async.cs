@@ -824,38 +824,6 @@ internal sealed partial class NativeConsumer
 
     // The drain holds the handle weakly so that a consumer nothing refers to is collected, and destroyed. It is a use
     // of the handle that a close does not refuse, since the close's own completion needs it.
-    // What the client still owes before its teardown ends, for the completion thread's last drain: the callbacks the
-    // core counts (queued, running, or still to be queued by an operation in progress) and the calls into the client
-    // still in flight, which may queue one. Nothing once the handle is collected.
-    private static Func<int> OwedOf(SafeConsumerHandle handle, HandleUses uses)
-    {
-        WeakReference<SafeConsumerHandle> weak = new WeakReference<SafeConsumerHandle>(handle);
-        return () =>
-        {
-            if (!weak.TryGetTarget(out SafeConsumerHandle? target))
-            {
-                return 0;
-            }
-
-            uses.Enter();
-
-            try
-            {
-                IntPtr outErr = IntPtr.Zero;
-                int pending = NativeMethods.ConsumerPendingCallbacks(target, ref outErr);
-                KafkaException.ThrowIfFfiFailed(ref outErr);
-                return pending + uses.Count - 1;
-            }
-            finally
-            {
-                if (uses.Exit())
-                {
-                    uses.Wake();
-                }
-            }
-        };
-    }
-
     private static Func<int> DrainOf(SafeConsumerHandle handle, HandleUses uses)
     {
         WeakReference<SafeConsumerHandle> weak = new WeakReference<SafeConsumerHandle>(handle);

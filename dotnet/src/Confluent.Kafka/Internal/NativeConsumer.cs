@@ -102,7 +102,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     private readonly SerdeDisposal? _serdes;
 
-    // Set once the teardown has closed the consumer, run every callback it owed and stopped its pump, and never
+    // Set once the teardown has closed the consumer, run the callbacks queued for it and stopped its pump, and never
     // cleared: from then on a Close or Dispose from any thread returns at once, as Python's closed check does. The
     // native consumer is destroyed later, by the garbage collector.
     private volatile bool _tornDown;
@@ -196,7 +196,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 #pragma warning restore CKRDA0005
         if (withPump)
         {
-            _pump = new CompletionThread(PumpThreadName, DrainOf(handle, _uses), OwedOf(handle, _uses));
+            _pump = new CompletionThread(PumpThreadName, DrainOf(handle, _uses), CompletionThread.CallsInFlightOf(_uses));
         }
 
         handle.ReleaseAfterDestroy(AfterDestroy);
@@ -1901,30 +1901,20 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
     }
 
+    // Runs what is queued until a drain runs nothing. The blocking close ran the callbacks it owed on this thread; one
+    // the consumer still owes when it is collected is run by its refused destroy.
     private void DrainBeforeDestroy()
     {
         try
         {
-            while (true)
+            int ran;
+            do
             {
                 IntPtr outErr = IntPtr.Zero;
-                int ran = NativeMethods.ConsumerExecuteCallbacks(_handle, ref outErr);
+                ran = NativeMethods.ConsumerExecuteCallbacks(_handle, ref outErr);
                 KafkaException.ThrowIfFfiFailed(ref outErr);
-                if (ran > 0)
-                {
-                    continue;
-                }
-
-                int pending = NativeMethods.ConsumerPendingCallbacks(_handle, ref outErr);
-                KafkaException.ThrowIfFfiFailed(ref outErr);
-                if (pending == 0)
-                {
-                    break;
-                }
-
-                // A callback still on its way from a task.
-                Thread.Sleep(1);
             }
+            while (ran > 0);
         }
         catch (Exception)
         {
@@ -3122,14 +3112,13 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
         else
         {
-            // The consumer's _destroy runs no callback: every one it still owes runs here, first, once no call is in
-            // flight.
+            // The consumer's _destroy runs no callback: what is queued runs here, first, once no call is in flight.
             _uses.WaitForNone();
             DrainBeforeDestroy();
         }
 
         _uses.WaitForNone();
-        // No report is owed any more: every callback ran.
+        // No report is owed any more: the close ran every callback it owed.
         _reporter.MarkDestroyed();
         _tornDown = true;
         ReleaseTheCallbacks();

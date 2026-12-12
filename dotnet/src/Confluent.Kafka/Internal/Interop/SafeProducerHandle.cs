@@ -25,4 +25,7 @@ internal abstract class SafeProducerHandle : SafeClientHandle
         : base(view, classPointer)
     {
     }
+
+    protected sealed override int ExecuteCallbacksOnce(IntPtr view, ref IntPtr outErr) =>
+        NativeMethods.ProducerViewExecuteCallbacks(view, ref outErr);
 }

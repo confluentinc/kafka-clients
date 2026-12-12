@@ -97,7 +97,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _maxBlockMs = maxBlockMs;
         _serdes = serdes;
         _completion = new CompletionThread(
-            completionThreadName, DrainOf(handle, _uses), OwedOf(handle, _uses), KeepAliveOf(handle));
+            completionThreadName, DrainOf(handle, _uses), CompletionThread.CallsInFlightOf(_uses), KeepAliveOf(handle));
         _reporter = new DeliveryReporter(handle, _completion);
         handle.ReleaseAfterDestroy(AfterDestroy);
     }
@@ -737,38 +737,6 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         };
     }
 
-    // What the client still owes before its destroy, for the completion thread's last drain: the callbacks the core
-    // counts (queued, running, or still to be queued by an operation in progress) and the calls into the client still
-    // in flight, which may queue one. Nothing once the handle is collected.
-    private static Func<int> OwedOf(SafeProducerHandle handle, HandleUses uses)
-    {
-        WeakReference<SafeProducerHandle> weak = new WeakReference<SafeProducerHandle>(handle);
-        return () =>
-        {
-            if (!weak.TryGetTarget(out SafeProducerHandle? target))
-            {
-                return 0;
-            }
-
-            uses.Enter();
-
-            try
-            {
-                IntPtr outErr = IntPtr.Zero;
-                int pending = NativeMethods.ProducerPendingCallbacks(target, ref outErr);
-                KafkaException.ThrowIfFfiFailed(ref outErr);
-                return pending + uses.Count - 1;
-            }
-            finally
-            {
-                if (uses.Exit())
-                {
-                    uses.Wake();
-                }
-            }
-        };
-    }
-
     // The handle while it is alive, which the completion thread holds while callbacks are queued.
     private static Func<object?> KeepAliveOf(SafeProducerHandle handle)
     {
@@ -1340,7 +1308,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         // The completions submitted so far run on the completion thread before it ends: the producer's _destroy runs
         // none. Not from that thread, which runs them. The calls still in flight end first, so a callback one of them
         // queues (a mock completes its record inside the send) is run by the completion thread's last drain, which
-        // also waits for what the core still owes.
+        // also waits for a call in flight on another thread. The close's completion is queued after the reports of
+        // the records it covers, so their callbacks have run.
         if (!_completion.IsCurrentThread)
         {
             WaitForTheCompletions();

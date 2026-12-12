@@ -25,4 +25,7 @@ internal abstract class SafeConsumerHandle : SafeClientHandle
         : base(view, classPointer)
     {
     }
+
+    protected sealed override int ExecuteCallbacksOnce(IntPtr view, ref IntPtr outErr) =>
+        NativeMethods.ConsumerViewExecuteCallbacks(view, ref outErr);
 }

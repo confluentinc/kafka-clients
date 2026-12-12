@@ -207,6 +207,24 @@ public sealed class PublicClientCollectionTests
         Assert.Equal(1, probe.Count);
     }
 
+    // An admin client closed from one of its own callbacks does not wait for the close, whose completion holds nothing,
+    // and its drain thread ends with the teardown: the completion runs on the thread pool once the hook announces it,
+    // the hook holding the client until then, or, if the client was collected first, through its destroy, which the
+    // core refuses while the client owes it. Either way the client is destroyed once.
+    [Fact]
+    public void AnAdminClientClosedFromItsOwnCallbackThenDropped_IsDestroyedOnce()
+    {
+        using ManualResetEventSlim closeReturned = new ManualResetEventSlim();
+        DestroyProbe probe = CloseFromItsOwnCallbackThenDrop(closeReturned);
+        Assert.True(closeReturned.Wait(s_deadline), "the callback's close never returned");
+
+        Collect(() => probe.Count > 0);
+
+        Assert.Equal(1, probe.Count);
+        Collect(() => false, TimeSpan.FromMilliseconds(100));
+        Assert.Equal(1, probe.Count);
+    }
+
     // A consumer's records and the memory a zero-copy deserializer handed out keep nothing alive: the consumer is
     // collected and destroyed while they are held, and they stay readable.
     [Fact]
@@ -411,6 +429,19 @@ public sealed class PublicClientCollectionTests
         DestroyProbe probe = DestroyProbe.Attach(syncAdmin);
         KafkaFuture<IReadOnlyCollection<string>> future = syncAdmin.ListTopics().Names();
         return (future.IsDone, () => Failure(() => future.Get()), probe);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static DestroyProbe CloseFromItsOwnCallbackThenDrop(ManualResetEventSlim closeReturned)
+    {
+        IAdmin admin = IAdmin.Create(AdminConfig());
+        DestroyProbe probe = DestroyProbe.Attach(admin);
+        _ = admin.ListTopics(new ListTopicsOptions().TimeoutMs(100)).Names().WhenComplete((_, _) =>
+        {
+            admin.Close();
+            closeReturned.Set();
+        });
+        return probe;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
