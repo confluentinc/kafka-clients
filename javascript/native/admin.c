@@ -701,22 +701,32 @@ typedef struct {
     napi_ref done;
 } CloseCtx;
 
-// Destroys the class handle of a client, closed or not, on the JS thread, from the
-// handle object's finalizer. The core's destroy runs no callback and drops
-// the completions still queued, so the last drain runs the waits still
-// pending first, running no JS (cbq_last_drain). Then releases the tsfn.
+// Destroys the class handle of a client, closed or not, on the JS thread,
+// outside any drain: from the handle object's finalizer, or from call_js once
+// the finalizer deferred it (admin_destroy_retry). The core's destroy runs no
+// callback and is refused while the client still owes one, so the queue runs
+// first, the waits still pending once each, running no JS (cbq_last_drain),
+// and again while the destroy is refused (cbq_destroy_refused). Once
+// destroyed, releases the tsfn.
 static void admin_destroy(napi_env env, Admin* a) {
     kafka_common_Error_t* ffi_err = NULL;
     a->queue.stopped = 1;
-    (void)cbq_last_drain(env, &a->queue);
-    a->destroying = 1;
-    kafka_common_Error_t* refused = a->owned != NULL ? FFI_ERR(kafka_admin_Admin_destroy_err(a->owned, &ffi_err))
-                                                     : FFI_ERR(kafka_admin_MockAdminClient_destroy_err(a->mock, &ffi_err));
-    if (refused != NULL) {
-        // The handle stays valid and its client goes on: it is left to the
-        // core, as an open one is at a teardown, its hook off this queue.
+    for (;;) {
+        (void)cbq_last_drain(env, &a->queue);
+        a->destroying = 1;
+        kafka_common_Error_t* refused = a->owned != NULL ? FFI_ERR(kafka_admin_Admin_destroy_err(a->owned, &ffi_err))
+                                                         : FFI_ERR(kafka_admin_MockAdminClient_destroy_err(a->mock, &ffi_err));
+        if (refused == NULL) break;
+        // The handle stays valid and its client goes on.
+        a->destroying = 0;
+        int next = cbq_destroy_refused(env, &a->queue, refused);
+        if (next == CBQ_DESTROY_AGAIN) continue;
+        if (next == CBQ_DESTROY_DEFERRED) return;
+        // Left to the core, as an open one is at a teardown, its hook off this
+        // queue.
         FFI_DISCARD(kafka_admin_Admin__set_callbacks_notify_err(a->view, cbq_noop_notify, NULL, &ffi_err));
-        error_warn(env, !a->queue.finalizing, refused);
+        a->destroying = 1;
+        break;
     }
     a->owned = NULL;
     a->mock = NULL;
@@ -808,9 +818,11 @@ static int32_t admin_execute(void* client, kafka_common_Error_t** out_err) {
     return kafka_admin_Admin__execute_callbacks_err(((Admin*)client)->view, out_err);
 }
 
-// The queue's owed: the admin client's __pending_callbacks.
-static int32_t admin_owed(void* client, kafka_common_Error_t** out_err) {
-    return kafka_admin_Admin__pending_callbacks_err(((Admin*)client)->view, out_err);
+// The queue's retry_destroy: call_js's retry, after a drain, of the destroy
+// the handle object's finalizer deferred (cbq_destroy_refused).
+static void admin_destroy_retry(napi_env env, void* client) {
+    Admin* a = (Admin*)client;
+    if (admin_alive(a)) admin_destroy(env, a);
 }
 
 // The queue's on_tsfn_finalize: the tsfn's ownership of the struct ends.
@@ -828,7 +840,9 @@ static void admin_tsfn_finalized(napi_env env, void* client) {
 // The handle object's finalizer: a client nothing reaches any more, closed or
 // not, is destroyed here, running no JS. One with a call still waiting is
 // not: a call that waits holds the handle object, so only an environment
-// teardown finalizes it then, and the client is left to the core.
+// teardown finalizes it then, and the client is left to the core. A destroy
+// the core still refuses after CBQ_LAST_DRAIN_MS is deferred to call_js
+// (admin_destroy_retry), the tsfn keeping this struct until then.
 static void admin_finalize(napi_env env, void* data, void* hint) {
     (void)hint;
     Admin* a = (Admin*)data;
@@ -866,7 +880,7 @@ static napi_value admin_handle_new(napi_env env, kafka_admin_Admin_t* owned, kaf
     if (owned != NULL) a->view = owned;
     else err = FFI_SET(a->view, kafka_admin_MockAdminClient__as_Admin_err(mock, &ffi_err));
     if (err == NULL
-        && cbq_init(env, &a->queue, "confluent-kafka admin client callbacks", a, admin_execute, admin_owed,
+        && cbq_init(env, &a->queue, "confluent-kafka admin client callbacks", a, admin_execute, admin_destroy_retry,
                     admin_tsfn_finalized)
                != 0) {
         class_destroy(env, owned, mock);
@@ -1449,7 +1463,7 @@ napi_value js_admin_stats(napi_env env, napi_callback_info info) {
         || stat_put(env, obj, "resultsMade", &stat_results_made) != 0 || stat_put(env, obj, "resultsFreed", &stat_results_freed) != 0
         || stat_put(env, obj, "futuresMade", &stat_futures_made) != 0 || stat_put(env, obj, "futuresFreed", &stat_futures_freed) != 0
         || stat_put(env, obj, "waitsStarted", &stat_waits_started) != 0
-        || stat_put(env, obj, "waitsCompleted", &stat_waits_completed) != 0) {
+        || stat_put(env, obj, "waitsCompleted", &stat_waits_completed) != 0 || cbq_stats_put(env, obj) != 0) {
         js_throw_last_napi_error(env, "adminStats");
         return NULL;
     }

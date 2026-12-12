@@ -24,9 +24,16 @@
 // nest: a callback that calls back into the client (a send from a delivery
 // callback) finds `draining` set, and so does a drain once the client's
 // destroy began (`stopped`) or while the handle is finalized. The client's
-// `_destroy` runs no callback and drops the ones still queued, so the handle
-// object's finalizer first runs the last drain (cbq_last_drain): the client's
-// __execute_callbacks until its __pending_callbacks reads 0.
+// `_destroy_err` runs no callback and refuses, leaving the handle valid, while
+// the client still owes one (queued, running, still to be queued by an
+// operation in progress, or announced by a notify hook call in flight), while
+// the notify hook runs on one of the client's threads, or when called from
+// inside the client. So the handle object's finalizer runs the client's
+// __execute_callbacks (cbq_last_drain) and then its destroy, and again while
+// the destroy is refused, for at most CBQ_LAST_DRAIN_MS; a destroy still
+// refused then is deferred (cbq_destroy_refused): the notify hook keeps
+// scheduling call_js, which runs the queue and tries the destroy again,
+// until it succeeds. The binding asks the core for no count.
 //
 // Liveness (javascript/CLAUDE.md, "Threads and liveness"): the threadsafe
 // function is referenced, as Node-API creates it, while the client is open
@@ -44,8 +51,9 @@
 // one of the client's `_cb` calls waits for its completion (`pending`), and
 // weak otherwise, whether the client is closed or not. So a client nothing
 // else reaches is collected, and its handle object's finalizer destroys it
-// (after the last drain), closed or not: the core's `_destroy` never blocks,
-// and closes an open client by itself. What must keep a client alive holds
+// (after the last drain, or later from call_js when the core refused it),
+// closed or not: the core's `_destroy` never blocks, and closes an open client
+// by itself. What must keep a client alive holds
 // its handle object: a call that waits, through this reference; a KafkaFuture
 // still pending, through its own field (src/common/kafka_future.ts,
 // `#native`); a delivery callback not run yet, through its function, whose
@@ -62,13 +70,22 @@
 // call in flight then either finished its tsfn call or sees it closed.
 
 #include <sched.h>
+#include <stdatomic.h>
 #include <time.h>
 
 #include "util.h"
 
-// How long the last drain (cbq_last_drain) waits for the callbacks the core
-// still owes before the destroy drops them.
+// How long the handle object's finalizer runs the queue and retries a
+// refused destroy (cbq_destroy_refused) before it defers the destroy to
+// call_js, so a finalizer never holds the JS thread longer.
 #define CBQ_LAST_DRAIN_MS 250
+
+// The destroys refused, and those deferred to call_js, by every client of the
+// process: test-only counts (cbq_stats_put).
+static atomic_long stat_destroys_refused;
+static atomic_long stat_destroys_deferred;
+// The callbacks the drains before a destroy ran (cbq_last_drain).
+static atomic_long stat_last_drain_ran;
 
 // Stops the notify hook from reaching the tsfn; once this returns, no hook
 // call is inside napi_call_threadsafe_function. JS thread.
@@ -78,12 +95,19 @@ static void notify_close(CallbackQueue* q) {
     pthread_mutex_unlock(&q->notify_mtx);
 }
 
-// The tsfn's call_js, on the JS thread: the drain the notify hook asked for.
+// The tsfn's call_js, on the JS thread: the drain the notify hook asked for,
+// or, once the handle object's finalizer deferred the client's destroy, the
+// client's retry of it (`retry_destroy`), which runs the queue first.
 static void call_js(napi_env env, napi_value js_cb, void* context, void* data) {
     (void)js_cb;
     (void)data;
     if (env == NULL) return;
-    cbq_drain(env, (CallbackQueue*)context);
+    CallbackQueue* q = (CallbackQueue*)context;
+    if (q->destroy_deferred) {
+        if (!q->draining) q->retry_destroy(env, q->client);
+        return;
+    }
+    cbq_drain(env, q);
 }
 
 // The tsfn's finalizer: environment teardown, or the release in cbq_release.
@@ -97,11 +121,12 @@ static void tsfn_finalize(napi_env env, void* data, void* hint) {
 }
 
 int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq_execute_fn execute,
-             cbq_owed_fn owed, cbq_client_fn on_tsfn_finalize) {
+             cbq_client_fn retry_destroy, cbq_client_fn on_tsfn_finalize) {
     q->env = env;
     q->client = client;
     q->execute = execute;
-    q->owed = owed;
+    q->retry_destroy = retry_destroy;
+    q->destroy_start_ms = -1;
     q->on_tsfn_finalize = on_tsfn_finalize;
     if (pthread_mutex_init(&q->notify_mtx, NULL) != 0) {
         napi_throw_error(env, NULL, "pthread_mutex_init failed");
@@ -130,13 +155,15 @@ int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq
 // is open (`open_hold`) or while one of its `_cb` calls waits for its
 // completion (`pending`), and the reference changes only when that answer
 // does. The handle object is held strongly while a call waits, so garbage
-// collection finalizes no client whose call has not been answered. Nothing
-// changes once the destroy began or while the handle object is finalized, nor
-// for the tsfn once it is gone: it is being released then. JS thread.
+// collection finalizes no client whose call has not been answered. The
+// reference does not change once the destroy began or while the handle object
+// is finalized, nor the tsfn once it is gone, or once the destroy began
+// unless it was deferred: a deferred destroy holds Node no more, the client
+// being collected, so the tsfn is unreferenced then. JS thread.
 static void cbq_hold_update(napi_env env, CallbackQueue* q) {
-    if (q->stopped || q->finalizing) return;
+    if (q->stopped && !q->destroy_deferred) return;
     int strong = q->pending > 0;
-    if (strong != q->self_strong && q->self_ref != NULL) {
+    if (!q->stopped && !q->finalizing && strong != q->self_strong && q->self_ref != NULL) {
         // A call is made through the handle object, so the reference made
         // strong here is one of a live object.
         napi_status held = strong ? napi_reference_ref(env, q->self_ref, NULL)
@@ -144,7 +171,7 @@ static void cbq_hold_update(napi_env env, CallbackQueue* q) {
         if (held == napi_ok) q->self_strong = strong;
     }
     if (!q->tsfn_alive) return;
-    int hold = q->open_hold || q->pending > 0;
+    int hold = !q->destroy_deferred && (q->open_hold || q->pending > 0);
     if (hold == q->held) return;
     napi_status status = hold ? napi_ref_threadsafe_function(env, q->tsfn)
                               : napi_unref_threadsafe_function(env, q->tsfn);
@@ -201,6 +228,8 @@ int cbq_in_flight(const CallbackQueue* q) {
 
 void cbq_drain(napi_env env, CallbackQueue* q) {
     if (q->stopped || q->finalizing || q->draining) return;
+    // faultNext('drain'): this drain runs nothing.
+    if (fault_due(FAULT_DRAIN)) return;
     kafka_common_Error_t* ffi_err = NULL;
     q->draining = 1;
     while (!q->stopped) {
@@ -211,47 +240,74 @@ void cbq_drain(napi_env env, CallbackQueue* q) {
     q->draining = 0;
 }
 
-// Milliseconds since `start`, or -1 without a clock.
-static long ms_since(const struct timespec* start) {
+// Milliseconds of the calendar clock, or -1 without one.
+static int64_t now_ms(void) {
     struct timespec now;
     if (timespec_get(&now, TIME_UTC) != TIME_UTC) return -1;
-    return (long)(now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 int cbq_last_drain(napi_env env, CallbackQueue* q) {
     if (q->draining) return -1;
+    // faultNext('lastdrain'): this drain runs nothing, so the destroy finds
+    // the callbacks still queued.
+    if (fault_due(FAULT_LAST_DRAIN)) return 0;
     kafka_common_Error_t* ffi_err = NULL;
-    struct timespec start;
-    int clock = timespec_get(&start, TIME_UTC) == TIME_UTC;
-    int result = -1;
     q->draining = 1;
     for (;;) {
         int32_t ran = q->execute(q->client, &ffi_err);
         error_warn(env, !q->finalizing, ffi_take(&ffi_err));
-        if (ran > 0) continue;
-        // Nothing queued now: what an operation in progress still queues, or
-        // a notify hook call in flight, is owed until this reads 0.
-        int32_t owed = q->owed(q->client, &ffi_err);
-        kafka_common_Error_t* failed = ffi_take(&ffi_err);
-        if (failed != NULL) {
-            error_warn(env, !q->finalizing, failed);
-            break;
-        }
-        if (owed == 0) {
-            result = 0;
-            break;
-        }
-        long waited = clock ? ms_since(&start) : -1;
-        if (waited < 0 || waited >= CBQ_LAST_DRAIN_MS) break;
-        sched_yield();
+        if (ran <= 0) break;
+        atomic_fetch_add(&stat_last_drain_ran, ran);
     }
     q->draining = 0;
-    return result;
+    return 0;
+}
+
+int cbq_destroy_refused(napi_env env, CallbackQueue* q, kafka_common_Error_t* refused) {
+    atomic_fetch_add(&stat_destroys_refused, 1);
+    // A refusal is the core's answer while the client still owes a callback,
+    // runs the notify hook, or is inside a call: expected, not reported.
+    error_discard(refused);
+    // A deferred destroy, retried from call_js: the next notify retries it.
+    if (q->destroy_deferred) return CBQ_DESTROY_DEFERRED;
+    int64_t now = now_ms();
+    if (q->destroy_start_ms < 0) q->destroy_start_ms = now;
+    // Outside a drain, within the finalizer's bound: run the queue and try
+    // again. Inside one, the core refuses until the drain returned. No clock,
+    // or a clock gone back, counts as the bound reached. faultNext('defer'):
+    // the bound is reached at once.
+    if (!q->draining && now >= 0 && now >= q->destroy_start_ms && now - q->destroy_start_ms < CBQ_LAST_DRAIN_MS
+        && !fault_due(FAULT_DEFER)) {
+        sched_yield();
+        return CBQ_DESTROY_AGAIN;
+    }
+    // No tsfn (an environment teardown finalized it): nothing can run the
+    // queue later, so the client is left to the core.
+    if (!q->tsfn_alive) return CBQ_DESTROY_LEFT;
+    atomic_fetch_add(&stat_destroys_deferred, 1);
+    q->destroy_deferred = 1;
+    // A collected client holds Node no more.
+    cbq_hold_update(env, q);
+    // What the client still owes reaches call_js through the notify hook: a
+    // callback queued later fires it, as does a hook call in flight. One
+    // retry is scheduled here too, for once this returned (and a drain
+    // around it, for a refusal from inside one), which no notify may follow:
+    // a retry refused again waits for the next notify, so none spins.
+    cbq_notify(q);
+    return CBQ_DESTROY_DEFERRED;
+}
+
+int cbq_stats_put(napi_env env, napi_value obj) {
+    return stat_put(env, obj, "destroysRefused", &stat_destroys_refused)
+           || stat_put(env, obj, "destroysDeferred", &stat_destroys_deferred)
+           || stat_put(env, obj, "lastDrainRan", &stat_last_drain_ran);
 }
 
 void cbq_release(napi_env env, CallbackQueue* q) {
     (void)env;
     q->stopped = 1;
+    q->destroy_deferred = 0;
     notify_close(q);
     if (q->tsfn_alive) {
         q->tsfn_alive = 0;

@@ -2470,31 +2470,33 @@ static int32_t consumer_execute(void* client, kafka_common_Error_t** out_err) {
     return kafka_consumer_Consumer__execute_callbacks_err(((Consumer*)client)->view, out_err);
 }
 
-// The queue's owed: the consumer's __pending_callbacks.
-static int32_t consumer_owed(void* client, kafka_common_Error_t** out_err) {
-    return kafka_consumer_Consumer__pending_callbacks_err(((Consumer*)client)->view, out_err);
-}
-
-// Destroys the class handle of a consumer, closed or not, on the JS thread, from the
-// handle object's finalizer, outside any drain. The core's destroy runs no
-// callback and drops the completions still queued, so the last drain runs
-// them first, once each, running no JS (cbq_last_drain). Then releases the
-// tsfn.
+// Destroys the class handle of a consumer, closed or not, on the JS thread,
+// outside any drain: from the handle object's finalizer, or from call_js once
+// the finalizer deferred it (consumer_destroy_retry). The core's destroy runs
+// no callback and is refused while the consumer still owes one, so the queue
+// runs first, each completion once, running no JS (cbq_last_drain), and again
+// while the destroy is refused (cbq_destroy_refused). Once destroyed,
+// releases the tsfn.
 static void consumer_destroy(napi_env env, Consumer* c) {
     kafka_common_Error_t* ffi_err = NULL;
     c->queue.stopped = 1;
-    // The last drain waits for what the core still owes, the completions
-    // behind a callback's report included: the reports still waiting for a
-    // Promise are made now, as no JS will settle them.
+    // The destroy is refused while the consumer owes the completions behind a
+    // callback's report: the reports still waiting for a Promise are made now,
+    // as no JS will settle them.
     deferred_report_all(env, c);
-    (void)cbq_last_drain(env, &c->queue);
-    kafka_common_Error_t* refused = c->kc != NULL ? FFI_ERR(kafka_consumer_KafkaConsumer_destroy_err(c->kc, &ffi_err))
-                                                  : FFI_ERR(kafka_consumer_MockConsumer_destroy_err(c->mock, &ffi_err));
-    if (refused != NULL) {
-        // The handle stays valid and its consumer goes on: it is left to the
-        // core, as an open one is at a teardown, its hook off this queue.
+    for (;;) {
+        (void)cbq_last_drain(env, &c->queue);
+        kafka_common_Error_t* refused = c->kc != NULL ? FFI_ERR(kafka_consumer_KafkaConsumer_destroy_err(c->kc, &ffi_err))
+                                                      : FFI_ERR(kafka_consumer_MockConsumer_destroy_err(c->mock, &ffi_err));
+        if (refused == NULL) break;
+        // The handle stays valid and its consumer goes on.
+        int next = cbq_destroy_refused(env, &c->queue, refused);
+        if (next == CBQ_DESTROY_AGAIN) continue;
+        if (next == CBQ_DESTROY_DEFERRED) return;
+        // Left to the core, as an open one is at a teardown, its hook off this
+        // queue.
         FFI_DISCARD(kafka_consumer_Consumer__set_callbacks_notify_err(c->view, cbq_noop_notify, NULL, &ffi_err));
-        error_warn(env, !c->queue.finalizing, refused);
+        break;
     }
     c->destroyed = 1;
     c->kc = NULL;
@@ -2510,6 +2512,13 @@ static void consumer_destroy(napi_env env, Consumer* c) {
     c->listener = NULL;
     while (c->commits != NULL) commit_callback_free(env, c->commits);
     cbq_release(env, &c->queue);
+}
+
+// The queue's retry_destroy: call_js's retry, after a drain, of the destroy
+// the handle object's finalizer deferred (cbq_destroy_refused).
+static void consumer_destroy_retry(napi_env env, void* client) {
+    Consumer* c = (Consumer*)client;
+    if (consumer_alive(c)) consumer_destroy(env, c);
 }
 
 // The queue's on_tsfn_finalize: the tsfn's ownership of the struct ends.
@@ -2528,7 +2537,9 @@ static void consumer_tsfn_finalized(napi_env env, void* client) {
 // or not, is destroyed here, running no JS. One with a call still waiting is
 // not: a call that waits holds the handle object, so only an environment
 // teardown finalizes it then, and the consumer is left to the core, with this
-// struct.
+// struct. A destroy the core still refuses after CBQ_LAST_DRAIN_MS is
+// deferred to call_js (consumer_destroy_retry), the tsfn keeping this struct
+// until then.
 static void consumer_finalize(napi_env env, void* data, void* hint) {
     (void)hint;
     Consumer* c = (Consumer*)data;
@@ -2573,7 +2584,7 @@ static napi_value consumer_handle_new(napi_env env, kafka_consumer_KafkaConsumer
     // The reentrancy handle the window's calls go through, made with the consumer.
     if (err == NULL) err = FFI_SET(c->handle, kafka_consumer_Consumer_handle_err(c->view, &ffi_err));
     if (err != NULL || cbq_init(env, &c->queue, "confluent-kafka consumer callbacks", c, consumer_execute,
-                                consumer_owed, consumer_tsfn_finalized) != 0) {
+                                consumer_destroy_retry, consumer_tsfn_finalized) != 0) {
         class_destroy(env, kc, mock, c->handle);
         free(c);
         atomic_fetch_add(&stat_consumers_freed, 1);
@@ -2935,7 +2946,7 @@ napi_value js_consumer_stats(napi_env env, napi_callback_info info) {
         || stat_put(env, obj, "commitCallbacksFreed", &stat_commit_callbacks_freed) || stat_put(env, obj, "deferralsMade", &stat_deferrals_made)
         || stat_put(env, obj, "deferralsFreed", &stat_deferrals_freed)
         // The mocks' records and injected errors, counted for every mock.
-        || mock_values_stats_put(env, obj) != 0) {
+        || mock_values_stats_put(env, obj) != 0 || cbq_stats_put(env, obj) != 0) {
         js_throw_last_napi_error(env, "consumerStats");
         return NULL;
     }

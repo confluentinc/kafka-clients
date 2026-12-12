@@ -1457,30 +1457,40 @@ static void free_orphans(napi_env env, Producer* p) {
 }
 
 // Destroys the class handle of a producer, closed or not, on the JS thread,
-// from the handle object's finalizer, outside any drain. The core's destroy runs no
-// callback and drops the ones still queued, so the last drain runs them
-// first, once each, running no JS (cbq_last_drain). Then releases the tsfn.
+// outside any drain: from the handle object's finalizer, or from call_js once
+// the finalizer deferred it (producer_destroy_retry). The core's destroy runs
+// no callback and is refused while the producer still owes one, so the queue
+// runs first, each completion once, running no JS (cbq_last_drain), and again
+// while the destroy is refused (cbq_destroy_refused). Once destroyed, releases
+// the tsfn.
 static void producer_destroy(napi_env env, Producer* p) {
     kafka_common_Error_t* ffi_err = NULL;
     p->queue.stopped = 1;
     // A callback's Promise still pending is reported as returned before the
-    // last drain, which waits for what the core still owes: no JS will settle
-    // it. So are the callbacks waiting behind it for their turn, which never
-    // run.
+    // destroy, which is refused while it is owed: no JS will settle it. So
+    // are the callbacks waiting behind it for their turn, which never run.
     send_report_awaiting(env, p);
     send_report_queued(env, p);
-    // What the core queues after those reports (the callbacks that waited for
-    // them, in completion order) runs here, reporting at once.
-    (void)cbq_last_drain(env, &p->queue);
-    // No report may be made once the destroy began.
-    p->destroying = 1;
-    kafka_common_Error_t* refused = p->kp != NULL ? FFI_ERR(kafka_producer_KafkaProducer_destroy_err(p->kp, &ffi_err))
-                                                  : FFI_ERR(kafka_producer_MockProducer_destroy_err(p->mock, &ffi_err));
-    if (refused != NULL) {
-        // The handle stays valid and its producer goes on: it is left to the
-        // core, as an open one is at a teardown, its hook off this queue.
+    for (;;) {
+        // What the core queues after those reports (the callbacks that waited
+        // for them, in completion order) runs here, reporting at once.
+        (void)cbq_last_drain(env, &p->queue);
+        // No report may be made once the destroy began.
+        p->destroying = 1;
+        kafka_common_Error_t* refused = p->kp != NULL ? FFI_ERR(kafka_producer_KafkaProducer_destroy_err(p->kp, &ffi_err))
+                                                      : FFI_ERR(kafka_producer_MockProducer_destroy_err(p->mock, &ffi_err));
+        if (refused == NULL) break;
+        // The handle stays valid and its producer goes on: the callbacks it
+        // still owes report again.
+        p->destroying = 0;
+        int next = cbq_destroy_refused(env, &p->queue, refused);
+        if (next == CBQ_DESTROY_AGAIN) continue;
+        if (next == CBQ_DESTROY_DEFERRED) return;
+        // Left to the core, as an open one is at a teardown, its hook off this
+        // queue.
         FFI_DISCARD(kafka_producer_Producer__set_callbacks_notify_err(p->view, cbq_noop_notify, NULL, &ffi_err));
-        error_warn(env, !p->queue.finalizing, refused);
+        p->destroying = 1;
+        break;
     }
     p->kp = NULL;
     p->mock = NULL;
@@ -1620,9 +1630,11 @@ static int32_t producer_execute(void* client, kafka_common_Error_t** out_err) {
     return kafka_producer_Producer__execute_callbacks_err(((Producer*)client)->view, out_err);
 }
 
-// The queue's owed: the producer's __pending_callbacks.
-static int32_t producer_owed(void* client, kafka_common_Error_t** out_err) {
-    return kafka_producer_Producer__pending_callbacks_err(((Producer*)client)->view, out_err);
+// The queue's retry_destroy: call_js's retry, after a drain, of the destroy
+// the handle object's finalizer deferred (cbq_destroy_refused).
+static void producer_destroy_retry(napi_env env, void* client) {
+    Producer* p = (Producer*)client;
+    if (producer_alive(p)) producer_destroy(env, p);
 }
 
 // producerPump(handle): the queue's drain, run by send() on entry every so
@@ -1661,7 +1673,9 @@ static void producer_tsfn_finalized(napi_env env, void* client) {
 // The handle object's finalizer: the garbage collection of a producer
 // nothing reaches any more, closed or not, or the environment's teardown (a
 // worker ending, the process exiting its event loop). The producer is
-// destroyed here, running no JS: the core closes by itself one still open.
+// destroyed here, running no JS: the core closes by itself one still open. A
+// destroy the core still refuses after CBQ_LAST_DRAIN_MS is deferred to
+// call_js (producer_destroy_retry), the tsfn keeping this struct until then.
 // One with a call still waiting is not: a call that waits holds the handle
 // object, so only a teardown finalizes it then, and the producer is left to
 // the core, with this struct, which the call's completion may still reach.
@@ -1726,7 +1740,7 @@ static napi_value producer_handle_new(napi_env env, kafka_producer_KafkaProducer
         ? FFI_SET(p->view, kafka_producer_KafkaProducer__as_Producer_err(kp, &ffi_err))
         : FFI_SET(p->view, kafka_producer_MockProducer__as_Producer_err(mock, &ffi_err));
     if (err == NULL
-        && cbq_init(env, &p->queue, "confluent-kafka producer callbacks", p, producer_execute, producer_owed,
+        && cbq_init(env, &p->queue, "confluent-kafka producer callbacks", p, producer_execute, producer_destroy_retry,
                     producer_tsfn_finalized)
                != 0) {
         class_destroy(env, kp, mock);
@@ -2103,7 +2117,7 @@ napi_value js_producer_stats(napi_env env, napi_callback_info info) {
         || stat_put(env, obj, "deferralsReleased", &stat_deferrals_released)
         || stat_put(env, obj, "bufferRefsTaken", &stat_buffer_refs_taken)
         || stat_put(env, obj, "bufferRefsReleased", &stat_buffer_refs_released)
-        || mock_values_stats_put(env, obj) != 0) {
+        || mock_values_stats_put(env, obj) != 0 || cbq_stats_put(env, obj) != 0) {
         js_throw_last_napi_error(env, "producerStats");
         return NULL;
     }

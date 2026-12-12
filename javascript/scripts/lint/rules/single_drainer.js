@@ -35,7 +35,8 @@
 //   - a client's destroy is called only from a function the handle object's
 //     finalizer (the finalize callback handed to `napi_wrap`) reaches, or
 //     from a listed function (the constructor's failure paths, before the
-//     handle exists);
+//     handle exists; the retry of a destroy the finalizer deferred, which
+//     call_js makes once the core refused it);
 //   - a finalizer that reaches a client's destroy asks the queue whether one
 //     of the client's calls still waits for its completion (`cbq_in_flight`)
 //     in its own body: a call that waits holds the handle object, so only an
@@ -63,6 +64,21 @@ const DRAIN_CALLERS = [
 
 /** The functions allowed to call a client's destroy outside the finalizer. */
 const DESTROY_CALLERS = [
+  {
+    key: 'producer_destroy_retry',
+    reason:
+      "the producer's retry_destroy, which call_js calls, outside a drain, only once the handle object's finalizer deferred a destroy the core refused (cbq_destroy_refused)",
+  },
+  {
+    key: 'consumer_destroy_retry',
+    reason:
+      "the consumer's retry_destroy, which call_js calls, outside a drain, only once the handle object's finalizer deferred a destroy the core refused (cbq_destroy_refused)",
+  },
+  {
+    key: 'admin_destroy_retry',
+    reason:
+      "the admin client's retry_destroy, which call_js calls, outside a drain, only once the handle object's finalizer deferred a destroy the core refused (cbq_destroy_refused)",
+  },
   {
     key: 'js_producer_create',
     reason: "the constructor's failure paths: the class handle is destroyed before a handle object, and so a finalizer, exists",

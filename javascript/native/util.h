@@ -111,7 +111,11 @@ int stat_put(napi_env env, napi_value obj, const char* name, atomic_long* count)
 // registration, the conversion of a completion's answer to JS (a record's
 // metadata, a core error, a send's slot number, a partitionsFor list, a
 // close's answer, an admin future's value), a delivery callback's wait for
-// its turn (send_enqueue), and the failure js_take_failure makes of one.
+// its turn (send_enqueue), the failure js_take_failure makes of one, a
+// drain (cbq_drain) and a drain before a destroy (cbq_last_drain), which then
+// run nothing, as one a callback queued right after would find, and the
+// bound of a refused destroy (cbq_destroy_refused), which then defers it at
+// once.
 typedef enum {
     FAULT_NONE,
     FAULT_NOTIFY,
@@ -123,6 +127,9 @@ typedef enum {
     FAULT_ENQUEUE,
     FAULT_VALUE,
     FAULT_FAILURE,
+    FAULT_DRAIN,
+    FAULT_LAST_DRAIN,
+    FAULT_DEFER,
     FAULT_STEPS
 } FaultStep;
 
@@ -240,10 +247,6 @@ napi_value js_take_failure(napi_env env, const char* what);
 
 // The client's `__execute_callbacks_err` over `client`: how many callbacks ran.
 typedef int32_t (*cbq_execute_fn)(void* client, kafka_common_Error_t** out_err);
-// The client's `__pending_callbacks_err` over `client`: how many callbacks the
-// core still owes (queued, running, or still to be queued by an operation in
-// progress). It never waits.
-typedef int32_t (*cbq_owed_fn)(void* client, kafka_common_Error_t** out_err);
 // A client hook run on the JS thread.
 typedef void (*cbq_client_fn)(napi_env env, void* client);
 
@@ -251,7 +254,7 @@ typedef struct {
     napi_env env;                       // the environment that created it (JS thread)
     void* client;                       // what the hooks receive
     cbq_execute_fn execute;             // the client's __execute_callbacks
-    cbq_owed_fn owed;                   // the client's __pending_callbacks
+    cbq_client_fn retry_destroy;        // the client's destroy, retried from call_js once deferred
     cbq_client_fn on_tsfn_finalize;     // the tsfn's finalizer: drops the tsfn's ownership of client
     napi_threadsafe_function tsfn;
     int tsfn_alive;                     // not released or finalized yet
@@ -265,15 +268,19 @@ typedef struct {
     int draining;                       // a drain loop is running
     int stopped;                        // the client's destroy began: no drain from now on
     int finalizing;                     // the handle object is being finalized: run no JS
+    int destroy_deferred;               // the core refused the finalizer's destroy: call_js retries it
+    int64_t destroy_start_ms;           // when the finalizer's destroy was first refused, -1 before
 } CallbackQueue;
 
 // Creates the threadsafe function, referenced (the client keeps Node running
 // while it is open or a call made on it waits for its answer), named `name`.
 // Returns 0, or -1 with a JS exception pending and nothing left to free. From
 // then on the tsfn is one owner of `client`: its finalizer calls
-// `on_tsfn_finalize`.
+// `on_tsfn_finalize`. `retry_destroy` is the client's destroy, which call_js
+// calls instead of draining once the destroy is deferred
+// (cbq_destroy_refused).
 int cbq_init(napi_env env, CallbackQueue* q, const char* name, void* client, cbq_execute_fn execute,
-             cbq_owed_fn owed, cbq_client_fn on_tsfn_finalize);
+             cbq_client_fn retry_destroy, cbq_client_fn on_tsfn_finalize);
 
 // Takes a weak reference on the client's handle object, strong only while
 // one of the client's `_cb` calls waits for its completion, so garbage
@@ -310,7 +317,7 @@ void cbq_call_begin(napi_env env, CallbackQueue* q);
 
 // The last statement of the completion of a `_cb` call cbq_call_begin
 // counted, on every path: run by the drain, inline inside the call, or by the
-// last drain (cbq_last_drain). Only the release of the client struct holding
+// drain before the destroy (cbq_last_drain). Only the release of the client struct holding
 // the queue, which may free it, comes after. Once no call waits and the client is closed, Node may
 // exit: after the JS callback ran, so the code awaiting it runs first. JS
 // thread.
@@ -329,17 +336,34 @@ int cbq_in_flight(const CallbackQueue* q);
 // inside a drain, once stopped, or while finalizing.
 void cbq_drain(napi_env env, CallbackQueue* q);
 
-// The last drain of a client, closed or not, from its handle object's finalizer,
-// before its `_destroy`, which runs no callback and drops the ones still
-// queued: the client's __execute_callbacks until its __pending_callbacks
-// reads 0, so each completion fires once and no notify hook call is in flight
-// to make the destroy fail. The completions it runs run no JS (`finalizing`)
-// and report at once. It gives up after CBQ_LAST_DRAIN_MS, since a finalizer
-// must not hang on a callback that does not come (at a teardown, the delivery
-// of a record still on its way): the destroy then drops what is left. Returns 0 once nothing is
-// owed, -1 when it gave up, inside a drain, or when the core failed the
-// count. JS thread.
+// The drain before a destroy attempt of a client, closed or not, from its
+// handle object's finalizer or from call_js once that destroy was deferred:
+// the client's __execute_callbacks until it runs none, so each completion
+// fires once before the core's `_destroy_err`, which runs no callback and is
+// refused while the client still owes one. The completions it runs run no JS
+// (`finalizing`) and report at once. Returns 0, or -1 inside a drain, where
+// it runs nothing. JS thread.
 int cbq_last_drain(napi_env env, CallbackQueue* q);
+
+// What follows the core's refusal of a client's `_destroy_err` (`refused`,
+// owned and freed here; the handle stays valid): CBQ_DESTROY_AGAIN to run the
+// queue (cbq_last_drain) and try again at once, while the handle object's
+// finalizer has run for less than CBQ_LAST_DRAIN_MS, outside a drain;
+// CBQ_DESTROY_DEFERRED once the destroy is deferred to call_js, which calls
+// the client's `retry_destroy` instead of draining whenever the notify hook
+// signals (the client then holds Node no more), the caller leaving the client
+// as it is; CBQ_DESTROY_LEFT when no tsfn is left to call it (an environment
+// teardown finalized it): the client is left to the core. JS thread.
+#define CBQ_DESTROY_AGAIN 1
+#define CBQ_DESTROY_DEFERRED 0
+#define CBQ_DESTROY_LEFT (-1)
+int cbq_destroy_refused(napi_env env, CallbackQueue* q, kafka_common_Error_t* refused);
+
+// Puts the test-only counts of refused and deferred destroys, and of the
+// callbacks the drains before a destroy ran, on `obj` (destroysRefused,
+// destroysDeferred, lastDrainRan), for every client of the process.
+// Returns 0, or nonzero on a Node-API failure.
+int cbq_stats_put(napi_env env, napi_value obj);
 
 // Ends the queue once the client is destroyed (no callback fires any
 // more): closes the hook's way to the tsfn and releases the tsfn, whose

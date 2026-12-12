@@ -1358,6 +1358,61 @@ function runNode(script, timeout = 60000) {
   },
 );
 
+// A mock collected while a callback it owes is still queued (the drains the
+// notify hook asked for kept from running it, faultNext('drain')): the drain
+// before the destroy runs it, and the destroy succeeds. Then the core's
+// refusal of a destroy while that callback is owed (the drain before it kept
+// from running too, faultNext('lastdrain')): the handle object's finalizer
+// runs the queue and destroys the mock again; and, once the finalizer's bound
+// is reached (faultNext('defer')), call_js retries it after a drain
+// (native/callback_queue.c, cbq_destroy_refused). Each mock is destroyed, its
+// owed callback run once, and the process exits on its own: a deferred
+// destroy holds Node no more.
+test('a mock collected with a callback queued runs it and is destroyed, a destroy the core refused retried', () => {
+  const r = runNode(`
+    const native = require('./dist/internal/native');
+    const { MockProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
+    const settle = async () => {
+      for (let i = 0; i < 10; i++) {
+        global.gc();
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
+    const counts = () => {
+      const s = native.producerStats();
+      return [s.producersMade - s.producersFreed, s.destroysRefused, s.destroysDeferred, s.lastDrainRan];
+    };
+    // In a function of its own, so no frame keeps the mock: its delivery
+    // queued, and every drain the notify hook asks for running nothing.
+    async function one(faults) {
+      const m = new MockProducer({ autoComplete: false, partitioner: null, keySerializer: null, valueSerializer: null });
+      await m.send(new ProducerRecord({ topic: 't', value: Buffer.from('v') }));
+      native.faultNext('drain', 100);
+      for (const [step, times] of faults) native.faultNext(step, times);
+      m.completeNext();
+    }
+    (async () => {
+      const hold = setInterval(() => {}, 1000);
+      for (const [name, faults] of [
+        ['queued', []],
+        ['refused', [['lastdrain', 1]]],
+        ['deferred', [['lastdrain', 1], ['defer', 1]]],
+      ]) {
+        const before = counts();
+        await one(faults);
+        await settle();
+        const left = native.faultNext(null).filter((step) => step !== 'drain');
+        console.log(name, counts().map((c, i) => c - before[i]).join(' '), left.length);
+      }
+      clearInterval(hold);
+    })();
+  `);
+  assert.equal(r.status, 0, `the process did not exit on its own: signal ${r.signal}\n${r.stderr}`);
+  // Live mocks, destroys refused, destroys deferred, callbacks the drain
+  // before a destroy ran; the faults armed and not taken.
+  assert.equal(r.stdout, 'queued 0 0 0 1 0\nrefused 0 1 0 1 0\ndeferred 0 1 1 1 0\n', r.stderr);
+});
+
 // An open mock keeps neither the records it refused nor the errors it was
 // given once the core is done with them (native/producer.c,
 // send_on_handover and injected_errors_sweep).
