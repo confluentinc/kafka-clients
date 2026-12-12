@@ -24,7 +24,13 @@
   client dropped with them pending still completes them; so does a record
   ``send()`` rethrew, whose callback may still fire, until the close completed;
 - a client is in no reference cycle: dropped, it is freed and destroyed at
-  once, without a cyclic collection, and its native threads end.
+  once, without a cyclic collection, and its native threads end;
+- the pump outlives ``close()``: a delivery that arrives after it (a future
+  the close completed, the records a close from a delivery callback aborts)
+  still runs, and ``close()`` twice is harmless;
+- a client collected while it still owes a delivery has its destroy refused:
+  the finalizer's helper runs the client's queue and retries until the
+  destroy is accepted, and logs once if that takes long.
 
 The extension counts the client structs it allocated, the clients it destroyed
 and the structs it freed (``_lifetime_counters``). The broker-backed cases
@@ -592,3 +598,258 @@ def test_a_dropped_asyncio_admin_client_with_a_future_pending_lives_until_it_com
     ref = asyncio.run(body())
     _wait_for(lambda: (gc.collect(), ref() is None)[1])
     _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+# ===========================================================================
+# The pump after close(): the late deliveries still run
+# ===========================================================================
+
+
+def test_an_admin_future_the_close_completed_is_delivered_after_it() -> None:
+    # The when_complete action registered before close() is a queued get: the
+    # close (zero timeout) fails the call, and the delivery the core queues
+    # for it runs on the pump thread, which keeps running after close().
+    gc.collect()
+    _, destroyed, _ = _counters()
+    admin = Admin.create(configs=UNREACHABLE)
+    listings = admin.list_topics().names_to_listings()
+    ran = threading.Event()
+    errors: list[BaseException | None] = []
+
+    def action(value: Any, error: BaseException | None) -> None:
+        errors.append(error)
+        ran.set()
+
+    listings.when_complete(action=action)
+    admin.close(timeout=0)
+    assert ran.wait(WAIT)
+    assert type(errors[0]) is KafkaTimeoutError
+    assert str(errors[0]) == "The AdminClient thread has exited. Call: listTopics"
+    with pytest.raises(ExecutionError) as raised:
+        listings.get(timeout=WAIT)
+    assert type(raised.value.__cause__) is KafkaTimeoutError
+    ref = weakref.ref(admin)
+    del admin, listings
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_an_asyncio_admin_future_the_close_completed_is_delivered_after_it() -> None:
+    # The asyncio client keeps its notify hook after close(): the delivery
+    # queued for a future the close failed runs on the loop.
+    gc.collect()
+    _, destroyed, _ = _counters()
+
+    async def body() -> weakref.ReferenceType[Any]:
+        admin = AsyncAdmin.create(configs=UNREACHABLE)
+        listings = admin.list_topics().names_to_listings()
+        stage = listings.to_completion_stage()
+        await admin.close(timeout=0)
+        with pytest.raises(KafkaTimeoutError):
+            await asyncio.wait_for(stage, WAIT)
+        with pytest.raises(ExecutionError) as raised:
+            await listings.get()
+        assert type(raised.value.__cause__) is KafkaTimeoutError
+        return weakref.ref(admin)
+
+    ref = asyncio.run(body())
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_a_producer_closed_from_a_delivery_callback_fires_the_other_callbacks() -> None:
+    # The first record's callback closes the producer, on its completion
+    # thread (so with a zero timeout): the records still in flight fail, and
+    # their callbacks, delivered after that close, still fire on the
+    # completion thread, which runs until the destroy. The producer is then
+    # destroyed once dropped.
+    gc.collect()
+    _, destroyed, _ = _counters()
+    p = KafkaProducer(configs={**UNREACHABLE, "max.block.ms": 300})
+    fired: list[Exception | None] = []
+    closed = threading.Event()
+
+    def callback(*, metadata: RecordMetadata, exception: Exception | None, **kwargs: Any) -> None:
+        fired.append(exception)
+        p.close()
+        closed.set()
+
+    sent: list[Any] = []
+
+    def send() -> None:
+        try:
+            sent.append(p.send(record=RECORD, callback=callback))
+        except Exception as refused:  # noqa: BLE001 - refused by the close: no callback owed
+            refused.__traceback__ = None
+
+    senders = [threading.Thread(target=send, daemon=True) for _ in range(6)]
+    for sender in senders:
+        sender.start()
+    assert closed.wait(WAIT)
+    for sender in senders:
+        sender.join(WAIT)
+        assert not sender.is_alive()
+    _wait_for(lambda: len(fired) == len(sent))
+    assert len(sent) >= 1 and all(f.is_done() for f in sent)
+    assert all(type(e) is KafkaTimeoutError for e in fired), fired
+    ref = weakref.ref(p)
+    del p, sent, senders
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_a_collected_client_owing_a_queued_delivery_has_it_run_then_is_destroyed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The client's loop stopped, so nothing pumps the delivery queued for a
+    # future's get: the client is collected owing it, its destroy is refused,
+    # and the finalizer's helper runs the queue and retries until the destroy
+    # is accepted. The delivery hands the completion to the loop, which
+    # completes it once it runs again.
+    from confluent_kafka import _lifetime
+
+    refused: list[object] = []
+    retries = _lifetime._retries  # noqa: SLF001
+
+    class Recording:
+        def add(self, entry: Any) -> None:
+            refused.append(entry)
+            retries.add(entry)
+
+    monkeypatch.setattr(_lifetime, "_retries", Recording())
+    gc.collect()
+    _, destroyed, _ = _counters()
+    loop = asyncio.new_event_loop()
+    try:
+        async def body() -> tuple[weakref.ReferenceType[Any], Any, Any]:
+            admin = AsyncAdmin.create(configs=UNREACHABLE)
+            listings = admin.list_topics(options=ListTopicsOptions(timeout_ms=200)).names_to_listings()
+            return weakref.ref(admin), listings, listings.to_completion_stage()
+
+        ref, listings, stage = loop.run_until_complete(body())
+        native = listings._native  # noqa: SLF001
+        _wait_for(lambda: bool(native.is_done()))
+        # Seen done: the future no longer keeps the client; the queued get does
+        # not either.
+        native.get_if_done()
+        del native, listings
+        gc.collect()
+        assert ref() is None
+        _wait_for(lambda: _counters()[1] == destroyed + 1)
+        assert len(refused) == 1
+        assert not stage.done()
+        loop.run_until_complete(asyncio.sleep(0.05))
+        assert stage.done()
+        assert type(stage.exception()) is KafkaTimeoutError
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("name", [c[0] for c in SYNC] + ASYNC)
+def test_close_twice_is_harmless_and_the_client_is_still_destroyed(name: str) -> None:
+    gc.collect()
+    _, destroyed, _ = _counters()
+    if name in ASYNC:
+        async def body() -> weakref.ReferenceType[Any]:
+            client = _async_make(name)
+            await _async_close(client)
+            await _async_close(client)
+            return weakref.ref(client)
+
+        ref = asyncio.run(body())
+    else:
+        make, close = dict((c[0], (c[1], c[2])) for c in SYNC)[name]
+        client = make()
+        close(client)
+        close(client)
+        ref = weakref.ref(client)
+        del client
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+# ===========================================================================
+# The finalizer's helper (_lifetime): drain, retry, warn once
+# ===========================================================================
+
+
+class _Owner:
+    pass
+
+
+def test_a_refused_destroy_runs_the_drain_before_each_retry() -> None:
+    from confluent_kafka import _lifetime
+
+    events: list[str] = []
+    accepted = threading.Event()
+
+    def destroy() -> bool:
+        events.append("destroy")
+        if events.count("drain") < 2:
+            return False
+        accepted.set()
+        return True
+
+    def drain() -> None:
+        events.append("drain")
+
+    owner = _Owner()
+    _lifetime.attach_destroy(owner, destroy, drain)
+    del owner
+    gc.collect()
+    assert accepted.wait(WAIT)
+    assert events == ["destroy", "drain", "destroy", "drain", "destroy"]
+
+
+def test_a_failing_drain_is_logged_and_the_destroy_retried(
+        caplog: pytest.LogCaptureFixture) -> None:
+    from confluent_kafka import _lifetime
+
+    attempts: list[int] = []
+    accepted = threading.Event()
+
+    def destroy() -> bool:
+        attempts.append(1)
+        if len(attempts) < 2:
+            return False
+        accepted.set()
+        return True
+
+    def drain() -> None:
+        raise RuntimeError("drain failed")
+
+    owner = _Owner()
+    with caplog.at_level("ERROR", logger="confluent_kafka"):
+        _lifetime.attach_destroy(owner, destroy, drain)
+        del owner
+        gc.collect()
+        assert accepted.wait(WAIT)
+    assert [r.getMessage() for r in caplog.records] == [
+        "Error running a collected client's callbacks"]
+
+
+def test_a_destroy_refused_too_long_warns_once(
+        monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    from confluent_kafka import _lifetime
+
+    monkeypatch.setattr(_lifetime, "_WARN_AFTER_S", 0.05)
+    release = threading.Event()
+    accepted = threading.Event()
+
+    def destroy() -> bool:
+        if not release.is_set():
+            return False
+        accepted.set()
+        return True
+
+    owner = _Owner()
+    with caplog.at_level("WARNING", logger="confluent_kafka"):
+        _lifetime.attach_destroy(owner, destroy, lambda: None)
+        del owner
+        gc.collect()
+        time.sleep(0.3)
+        release.set()
+        assert accepted.wait(WAIT)
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [r.getMessage() for r in warnings] == [
+        "A collected client's destroy has been refused for more than 0 s (it still owes "
+        "callbacks, or one of its calls or hooks still runs); retrying"]

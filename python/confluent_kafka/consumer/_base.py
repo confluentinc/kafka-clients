@@ -63,7 +63,6 @@ import inspect
 import logging
 import math
 import threading
-import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sized
 from datetime import timedelta
@@ -73,7 +72,7 @@ import _confluentkafka as _lib  # type: ignore[import-not-found]
 
 from confluent_kafka._args import MISSING, reject_str
 from confluent_kafka._kwargs import DESERIALIZER_NAMES, require_kwargs, serde_caller
-from confluent_kafka._async import Undelivered, call_soon_on
+from confluent_kafka._async import OffLoopPump, Undelivered, call_soon_on
 from confluent_kafka._config import duration_to_ms, prepare
 from confluent_kafka._errors import from_ffi_error
 from confluent_kafka._lifetime import attach_destroy
@@ -218,10 +217,6 @@ _IN_CALLBACK: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
 # call whose event loop has closed meanwhile (_finish_close).
 _ABANDONED_RECHECK_S = 0.1
 
-# How long the close's last drain sleeps when nothing is queued yet but the
-# consumer still owes a callback (one on its way from a task).
-_SETTLE_WAIT_S = 0.001
-
 # How long close() waits at most, once it reported a coroutine callback left on
 # a closed loop, for the core to end the call that delivered it
 # (AsyncConsumer._a_close, abandoned_call_wait_s, capped by the close's own
@@ -302,10 +297,12 @@ class _NativeConsumer:
     """The native consumer and its ``ConsumerHandle``, for the consumer's
     finalizer (``_lifetime``), which must not refer to the consumer: once the
     consumer is collected, closed or not, it destroys the ``ConsumerHandle``,
-    then the consumer (``Consumer_destroy``, which never blocks, runs no
-    callback and drops what is queued: consumer callbacks keep nothing alive;
-    a consumer not closed closes in the background). The records already
-    polled stay valid: each batch owns its buffers."""
+    then the consumer (``Consumer_destroy``, which never blocks and runs no
+    callback; refused while the consumer still owes one, which ``drain`` then
+    runs before the retry: consumer callbacks keep nothing alive, so a
+    consumer can be collected while one is owed; a consumer not closed closes
+    in the background). The records already polled stay valid: each batch
+    owns its buffers."""
 
     __slots__ = ("h", "reentrant")
 
@@ -323,6 +320,13 @@ class _NativeConsumer:
             return False
         self.h = 0
         return True
+
+    def drain(self) -> None:
+        """The callbacks the collected consumer still owes, run on the
+        finalizer's helper thread before it retries a refused destroy (nothing
+        else runs them any more)."""
+        if self.h:
+            _lib.Consumer__execute_callbacks(self.h)
 
 
 class _ListenerAdapter:
@@ -536,7 +540,10 @@ class _ConsumerState:
     from another thread raises ``ConcurrentModificationError`` and leaves the
     consumer as it was (and when its FFI close still fails because another thread
     is inside the consumer, the consumer stays open, as in Java). Once closed, it
-    waits for the uses still counted before it runs the callbacks still owed. A waiting call is
+    waits for the uses still counted, runs the callbacks already queued and
+    returns; a callback queued after that (the completion of a call left on an
+    event loop that has closed) runs on a helper thread the notify hook starts
+    (``_drain_closed``), until the finalizer destroys the handle. A waiting call is
     one use, covering its submission, its wait and its callbacks; an awaiting call
     whose event loop has closed can never resume, so its use is ended by the next
     call that meets it, by the next awaiting call and in ``close()``
@@ -598,6 +605,12 @@ class _ConsumerState:
         # not raise without losing its records, raised by the next awaited call
         # (_keep_error, _raise_deferred_error).
         self._deferred_error: BaseException | None = None
+        # Set by close() once the consumer is closed: from then on nothing
+        # calls into the consumer any more, and the notify hook runs what
+        # arrives on a helper thread (_drain_closed), one drain at a time.
+        self._drain_after_close = False
+        self._closed_drain_lock = threading.Lock()
+        self._closed_pump = OffLoopPump(self._drain_closed, "confluent-kafka-consumer-closed")
         # AsyncConsumer: the exception a coroutine commit callback raised after
         # its invocation was reported (see _take_callback_error).
         self._callback_error: BaseException | None = None
@@ -671,7 +684,7 @@ class _ConsumerState:
             _lib.Consumer_destroy(handle)
             raise
         self._native.h = handle
-        attach_destroy(self, self._native.destroy)
+        attach_destroy(self, self._native.destroy, self._native.drain)
         self._key_deserializer = key
         self._value_deserializer = value
         self._key_deserialize = serde_caller(key, DESERIALIZER_NAMES)
@@ -750,11 +763,12 @@ class _ConsumerState:
             self._closing_thread = None
 
     def _finish_close(self) -> None:
-        """Closed: wait until no use is left (none can start), run every
-        callback the consumer still owes, release every callback the consumer
-        holds, and close the deserializers (Java closes them last,
-        ``AsyncKafkaConsumer.close``). The native handle is not destroyed here:
-        the consumer's finalizer destroys it once the consumer is collected
+        """Closed: wait until no use is left (none can start), run the callbacks
+        already queued, release every callback the consumer holds, and close
+        the deserializers (Java closes them last, ``AsyncKafkaConsumer.close``).
+        A callback queued later runs on a helper thread the notify hook starts
+        (``_drain_closed``). The native handle is not destroyed here: the
+        consumer's finalizer destroys it once the consumer is collected
         (``_lifetime``); calls after ``close()`` raise the closed error before
         reaching it."""
         with self._lifecycle_lock:
@@ -771,17 +785,12 @@ class _ConsumerState:
         self._undelivered.free_closed()
         del reentrant  # the finalizer destroys it, with the consumer
         if handle:
-            # The finalizer's Consumer_destroy runs no callback (CLAUDE.md §4):
-            # every one the consumer still owes runs here, on the closing
-            # thread, a completion still on its way included (no use is left,
-            # so once Consumer__pending_callbacks reads 0 nothing more is
-            # queued).
-            while True:
-                if _lib.Consumer__execute_callbacks(handle) > 0:
-                    continue
-                if _lib.Consumer__pending_callbacks(handle) == 0:
-                    break
-                time.sleep(_SETTLE_WAIT_S)
+            # What is already queued runs here, on the closing thread. No call
+            # can drain any more: what arrives from now on runs on the helper
+            # thread the notify hook starts (_drain_closed), one drain at a time.
+            with self._closed_drain_lock:
+                self._drain_after_close = True
+                self._drain(handle)
             # Java's close() releases the listener: the core's references to
             # it go with the handle, which lives until the collection.
             _lib.Consumer__release_callbacks(handle)
@@ -881,6 +890,20 @@ class _ConsumerState:
                 call_soon_on(loop, event.set)
             except RuntimeError:  # its loop is closed
                 pass
+        if self._drain_after_close:
+            self._closed_pump.start()
+
+    def _drain_closed(self) -> None:
+        """Run, on the helper thread the notify hook starts, the callbacks
+        queued after the consumer closed (the completion of a call left on an
+        event loop that has closed): nothing else drains a closed consumer, and
+        its handle lives until the finalizer destroys it, which runs only once
+        the consumer is collected, so never during this drain (the helper holds
+        the consumer while it drains)."""
+        with self._closed_drain_lock:
+            h = self._native.h
+            if h:
+                self._drain(h)
 
     def _drain(self, h: int) -> None:
         """Run the queued callbacks on this thread, until none is left

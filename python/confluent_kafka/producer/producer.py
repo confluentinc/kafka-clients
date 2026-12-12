@@ -278,23 +278,14 @@ class _Completion:
         self._keep = None
 
 
-def _wait_for_completion(c_producer: int) -> None:
-    """The completion thread's wait in :meth:`_ProducerState._settle`: until
-    the notify hook fires, or a moment passes (``Producer_poll`` runs what is
-    queued then)."""
-    _lib.Producer_poll(c_producer, _SETTLE_WAIT_MS)
-
-
-# How long the completion thread's last drain waits for a completion still on
-# its way before it looks again at what the producer owes.
-_SETTLE_WAIT_MS = 5
-
-
 def _run_completions(ref: weakref.ReferenceType[Producer[Any, Any]], c_producer: int,
                      token: object) -> None:
     """The completion thread: run the producer's queued callbacks
-    (``Producer_wait`` waits for the notify hook between runs) until ``close()``
-    stops it or the producer is collected, one at a time in completion order.
+    (``Producer_wait`` waits for the notify hook between runs) until the
+    producer is collected and its handle destroyed, one at a time in completion
+    order. It keeps running after ``close()``: a completion that arrives after
+    the close completed (a ``get`` of a record future, the records a ``close()``
+    from a delivery callback aborts) still runs here.
 
     It holds the producer strongly while it runs callbacks, so the collector
     cannot destroy the producer under a callback (one that drops the last
@@ -316,16 +307,9 @@ def _run_completions(ref: weakref.ReferenceType[Producer[Any, Any]], c_producer:
             producer = ref()
             if producer is None:
                 return
-            if producer._stop_completions:
-                # close() has completed: every callback the producer still owes
-                # runs here, on this thread, since the finalizer's
-                # Producer_destroy runs none, including one queued by a call
-                # that ends after the close (see _settle).
-                producer._settle(_wait_for_completion)
-                return
             if producer._teardown_on_completion_thread:
+                producer._teardown_on_completion_thread = False
                 producer._teardown_on_completion_thread_now(c_producer)
-                return
             with producer._pump_use() as counted:
                 if not counted:
                     return
@@ -353,10 +337,9 @@ class Producer(Generic[K, V], _ProducerState):
                 "Producer is a non-instantiable base; use KafkaProducer or MockProducer")
         _ProducerState.__init__(self)
         self._completion_thread: threading.Thread | None = None
-        # Set by close(): the completion thread ends after its current pump.
-        self._stop_completions = False
         # Set by the completion of a close() from a send() callback: the
-        # completion thread tears the producer down and ends.
+        # completion thread joins the I/O task, tears the producer down and
+        # goes on pumping.
         self._teardown_on_completion_thread = False
 
     def _after_start(self) -> None:
@@ -378,7 +361,8 @@ class Producer(Generic[K, V], _ProducerState):
         """The close() a callback asked for has completed (see close). It did
         not join the I/O task, as Java's close(0) from the I/O thread does
         not: an ordinary close joins it here, pumping the callbacks of the
-        records it aborts, which the finalizer's Producer_destroy would drop."""
+        records it aborts meanwhile; the completion thread then goes on
+        pumping until the producer is destroyed."""
         joined = threading.Event()
 
         def closed(error: int) -> None:
@@ -391,28 +375,8 @@ class Producer(Generic[K, V], _ProducerState):
                 if not counted:
                     break
                 _lib.Producer_poll(c_producer, _PUMP_WAIT_MS)
-        self._settle(_wait_for_completion)
         self._retire()
         self._close_serializers()
-
-    def _stop_completion_thread(self) -> KeyboardInterrupt | None:
-        """Stop the completion thread and wait for it to end, which it does
-        once it ran every callback the producer owes (see :meth:`_settle`). A
-        Ctrl+C meanwhile does not end the wait, which would let the destroy
-        drop those callbacks: it is returned, for the caller to raise once the
-        close is done."""
-        self._stop_completions = True
-        thread = self._completion_thread
-        if thread is None or thread is threading.current_thread():
-            return None
-        interrupted: KeyboardInterrupt | None = None
-        while thread.is_alive():
-            try:
-                thread.join(WAIT_SLICE_S)
-            except KeyboardInterrupt as exc:
-                if interrupted is None:
-                    interrupted = exc
-        return interrupted
 
     def _run_queued(self, operation: str, entry: Callable[..., None], *args: Any,
                     free: Callable[[tuple[Any, ...]], None] = free_error_payload
@@ -810,22 +774,21 @@ class Producer(Generic[K, V], _ProducerState):
                 _lib.Producer_close_with_timeout_cb(c_producer, timeout_ms, completion)
             payload = completion.wait(on_interrupt=force)
         finally:
-            # The completion thread runs every callback the producer still
-            # owes, once the calls in flight ended, and ends; then the handle
-            # is freed (which runs no callback).
-            interrupted = self._stop_completion_thread()
+            # The callbacks of the records the close covered have run (the core
+            # queues the close's completion after their reports); the
+            # completion thread goes on running what arrives later, until the
+            # handle is destroyed once the producer is collected.
             self._retire()
             self._close_serializers()
-            if interrupted is not None:
-                raise interrupted
         assert payload is not None
         raise_if_error(payload[0])
 
     def _close_from_callback(self) -> None:
         """Java's ``close(0)`` from the I/O thread, which does not join itself:
         queue a close with a zero timeout and return; once it completes, the
-        completion thread -- the one this callback blocks -- runs what is
-        still owed and ends (see :func:`_run_completions`)."""
+        completion thread -- the one this callback blocks -- joins the I/O
+        task, running the callbacks of the records the close aborts, and goes
+        on pumping (see :func:`_run_completions`)."""
 
         def closed(error: int) -> None:
             free_error(error)

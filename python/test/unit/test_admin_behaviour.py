@@ -320,9 +320,10 @@ def test_close_with_calls_in_flight(timeout: float | None) -> None:
 @pytest.mark.parametrize("cancelled", [False, True], ids=["awaited", "cancelled-stopped"])
 def test_async_admin_runs_when_complete_actions_on_its_loop_around_a_close(cancelled: bool) -> None:
     """The ``when_complete`` action of a call the close aborts runs on the
-    client's loop: after an awaited ``close(timeout=…)``, whose last drain runs
-    off the loop, and after a cancelled one whose loop stopped meanwhile, whose
-    close thread drains (the action then runs once the loop runs again)."""
+    client's loop: after an awaited ``close(timeout=…)``, the notify hook still
+    scheduling the client's callbacks there, and after a cancelled one whose
+    loop stopped meanwhile, whose close thread drains (the action then runs once
+    the loop runs again)."""
     for _ in range(5):
         loop = asyncio.new_event_loop()
         on_loop: list[bool] = []
@@ -396,7 +397,8 @@ async def test_async_close_with_calls_in_flight(timeout: float | None) -> None:
 def test_close_from_a_when_complete_with_another_call_in_flight() -> None:
     """``close(timeout=0)`` from a ``when_complete`` action, on the pump thread,
     while another call is in flight: it returns, the other call is aborted with
-    its call name, and the pump thread ends."""
+    its call name (its delivery run by the pump thread, which goes on after the
+    close), and the pump thread ends once the client is collected."""
     before = _admin_threads()
     admin = _admin()
     other = _list(admin, LONG).names()
@@ -409,9 +411,11 @@ def test_close_from_a_when_complete_with_another_call_in_flight() -> None:
     _list(admin, SHORT).names().when_complete(action=action)
     assert returned.wait(WAIT)
     assert str(assert_future_throws(other, KafkaTimeoutError)) == _exited("listTopics")
-    assert _join_new_admin_threads(before) == set()
     with pytest.raises(IllegalStateError, match=CLOSED):
         admin.list_topics()
+    del admin, other
+    gc.collect()
+    assert _join_new_admin_threads(before) == set()
 
 
 async def test_async_close_from_a_when_complete() -> None:
@@ -687,7 +691,8 @@ async def test_async_cancelled_get_leaves_the_client_usable() -> None:
 def test_ctrl_c_in_close_then_a_second_close_is_harmless() -> None:
     """SIGINT during a ``close()`` that waits for a call in flight re-raises
     ``KeyboardInterrupt``; a second ``close()`` returns at once, the close goes on
-    and the call ends with its own timeout."""
+    and the call ends with its own timeout. The pump thread ends once the client
+    is collected."""
     before = _admin_threads()
     admin = _admin()
     names = _list(admin, GRACE).names()
@@ -699,6 +704,8 @@ def test_ctrl_c_in_close_then_a_second_close_is_harmless() -> None:
     with pytest.raises(IllegalStateError, match=CLOSED):
         admin.list_topics()
     assert str(assert_future_throws(names, KafkaTimeoutError)) == LIST_TIMED_OUT
+    del admin, names
+    gc.collect()
     assert _join_new_admin_threads(before) == set()
 
 
@@ -988,19 +995,20 @@ async def test_async_many_tasks_on_one_client_each_callback_once() -> None:
 
 
 def test_close_leaves_no_thread_and_no_client() -> None:
-    """After ``close()``: no admin thread of the client is alive, and the client is
-    collected, even while its futures are still held."""
+    """After ``close()`` the client is collected, even while its futures are still
+    held, and then no admin thread of the client is alive: its pump thread runs
+    until the native client is destroyed, as it may still owe deliveries."""
     before = _admin_threads()
     admin = _admin()
     names = _list(admin, SHORT).names()
     names.when_complete(action=lambda _v, _e: None)
     assert len(_admin_threads() - before) == 1
     admin.close()
-    assert _join_new_admin_threads(before) == set()
     ref = weakref.ref(admin)
     del admin
     gc.collect()
     assert ref() is None
+    assert _join_new_admin_threads(before) == set()
     assert names.is_done()
 
 

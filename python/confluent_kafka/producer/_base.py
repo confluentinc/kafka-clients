@@ -394,10 +394,16 @@ class _ProducerState:
     ``_lifecycle_lock`` and refuses to start once ``_closed`` is set. ``close()`` sets
     ``_closed`` under the same lock (so exactly one ``close()`` closes the
     producer), and once it has closed, waits for the calls in flight to end
-    and runs every callback still owed (:meth:`_settle`, :meth:`_retire`). A
-    use covers only the native call itself, never a wait for a completion, so a
-    ``close()`` from a delivery callback waits for nothing that the callback's
-    thread must first run. The one native call that waits in the core is a
+    (:meth:`_retire`) and returns, as Java's does: the delivery callbacks of
+    the records the close covers have run by then, the core queuing the
+    close's completion after their reports. The callback pump keeps running
+    after the close, until the handle is destroyed, so a completion that
+    arrives later (a record aborted by a ``close()`` from a delivery callback,
+    another waiting call still in progress) still runs; the finalizer's destroy
+    is refused while the producer still owes one, and its retry runs them
+    (``_lifetime``). A use covers only the native call itself, never a wait for
+    a completion, so a ``close()`` from a delivery callback waits for nothing
+    that the callback's thread must first run. The one native call that waits in the core is a
     ``send()`` from a delivery callback (see ``Producer.send``), which the
     core's close wakes.
 
@@ -437,12 +443,13 @@ class _ProducerState:
         # ProducerConfig max.block.ms: what bounds a wait that cannot be
         # serviced (see CALLBACK_WAIT_TIMEOUT_MESSAGE).
         self._max_block_ms = _DEFAULT_MAX_BLOCK_MS
-        # Set (under _lifecycle_lock) once no callback pump may run any more:
-        # by _settle, when nothing is owed, or by _retire. The callback pump
-        # must not run after that (the handle itself lives until collected).
-        self._destroyed = False
-        # Set (under _lifecycle_lock) by the one _retire, at the end of close().
-        self._freed = False
+        # The flag the extension's pump use reads (_pump_use): never set, since
+        # the callback pump runs until the handle is destroyed, after the
+        # producer is collected (_lifetime), also once it is closed.
+        self._pump_stopped = False
+        # Set (under _lifecycle_lock) by the one _retire, at the end of close():
+        # no rethrown record's callback can fire any more.
+        self._close_completed = False
         # Marks the threads running this producer's callbacks (_send's
         # mark_completion_thread) without referring to the producer.
         self._callback_token = object()
@@ -530,9 +537,9 @@ class _ProducerState:
         self._key_serialize = serde_caller(key, SERIALIZER_NAMES)
         self._value_serialize = serde_caller(value, SERIALIZER_NAMES)
         self._c_producer = handle
-        # The collector destroys the handle (never close()): the closure refers
+        # The collector destroys the handle (never close()): the closures refer
         # to the handle, not to the producer.
-        attach_destroy(self, self._native_destroy(handle))
+        attach_destroy(self, self._native_destroy(handle), self._native_drain(handle))
         max_block_ms = native.get(_MAX_BLOCK_MS)
         if max_block_ms is not None:
             self._max_block_ms = int(max_block_ms)
@@ -551,36 +558,50 @@ class _ProducerState:
 
     def _native_destroy(self, c_producer: int) -> Callable[[], bool]:
         """What the producer's finalizer runs once it is collected:
-        ``Producer_destroy``, which never blocks and runs no callback (the
-        keep-alive rule leaves none a Python object waits for), and answers
-        ``False`` when the core refused it for the moment (``_lifetime``
-        retries it). It refers to the handle only, never to the producer."""
+        ``Producer_destroy``, which never blocks and runs no callback, and
+        answers ``False`` when the core refused it for the moment, the producer
+        still owing a callback included (``_lifetime`` runs
+        :meth:`_native_drain` and retries it). It refers to the handle only,
+        never to the producer."""
 
         def destroy() -> bool:
             return _lib.Producer_destroy(c_producer) is not False
 
         return destroy
 
+    @staticmethod
+    def _native_drain(c_producer: int) -> Callable[[], object]:
+        """What the finalizer's helper runs before it retries a refused
+        destroy: the callbacks the collected producer still owes (nothing else
+        runs them any more). It refers to the handle only."""
+
+        def drain() -> object:
+            return _lib.Producer__execute_callbacks(c_producer)
+
+        return drain
+
     def _hold_rethrown(self, record: Any, error: BaseException) -> bool:
         """Keep ``record``, whose ``send()`` rethrew ``error``, holding the
         producer while the core still owes its callback
-        (:func:`callback_owed`): ``False`` when it owes none, or once no
-        callback pump runs any more (``_destroyed``), when none can fire; the
-        record then lets go at once. An owed callback fires once the record's
+        (:func:`callback_owed`): ``False`` when it owes none, or once the close
+        completed (``_close_completed``), when none can fire; the record then
+        lets go at once. An owed callback fires once the record's
         batch completes, or never when the producer is not closed, as Java's
         I/O thread holds a producer nobody closed."""
         if not callback_owed(error):
             return False
         with self._lifecycle_lock:
-            if self._destroyed:
+            if self._close_completed:
                 return False
             self._rethrown.add(record)
             return True
 
     def _release_rethrown(self) -> None:
-        """No callback can fire any more (``_destroyed`` was just set, under
-        ``_lifecycle_lock``): the rethrown records still held let go of the
-        producer (their callbacks never fired, so the core never queued them).
+        """No rethrown record's callback can fire any more
+        (``_close_completed`` was just set, under ``_lifecycle_lock``): the
+        rethrown records still held let go of the producer (their callbacks did
+        not fire before the close's completion, which the core queues after
+        their reports, so the core never queued them).
         A copy is iterated: the asyncio producer's completions discard from
         the set on the loop without the lock."""
         held, self._rethrown = self._rethrown, set()
@@ -588,60 +609,28 @@ class _ProducerState:
             record._let_go()
 
     def _retire(self) -> None:
-        """The end of ``close()``: wait until no call into the native producer
-        is in flight, then refuse every later callback pump, once. ``_destroyed``
-        is set under ``_lifecycle_lock`` with no use in flight, so a callback
-        pump that has not started by then never will (see :meth:`_pump_use`).
-        The handle is not destroyed here: the producer's finalizer destroys it
-        once the producer is collected (``_lifetime``); calls after ``close()``
-        raise the closed error before reaching it."""
+        """The end of ``close()``, once its completion arrived: wait until no
+        call into the native producer is in flight, then let the rethrown
+        records still held go (:meth:`_release_rethrown`), once. The callback
+        pump goes on running until the handle is destroyed: the producer's
+        finalizer destroys it once the producer is collected (``_lifetime``);
+        calls after ``close()`` raise the closed error before reaching it."""
         with self._lifecycle_lock:
             while self._uses:
                 self._lifecycle.wait()
-            if self._freed:
+            if self._close_completed:
                 return
-            self._freed = True
-            self._destroyed = True
+            self._close_completed = True
             self._release_rethrown()
-
-    def _settle(self, wait: Callable[[int], None]) -> None:
-        """The close's last drain, on this thread: run the queued callbacks
-        until no call into the native producer is in flight and the producer
-        owes none (``Producer__pending_callbacks`` reads 0), then refuse every
-        later pump (``_destroyed``), so the finalizer's ``Producer_destroy``,
-        which runs no callback and drops what is still queued, drops nothing. Both are read under ``_lifecycle_lock``: once they read
-        0, nothing can queue a callback any more (no call can start, the close
-        has completed). ``wait(c_producer)`` waits a moment for the next
-        completion when a drain ran nothing, inside the same run of the
-        pump."""
-        c_producer = self._c_producer
-        while True:
-            with self._lifecycle_lock:
-                if self._destroyed or not c_producer:
-                    return
-                if not self._uses and _lib.Producer__pending_callbacks(c_producer) == 0:
-                    self._destroyed = True
-                    self._release_rethrown()
-                    return
-            with self._pump_use() as counted:
-                if not counted:
-                    return
-                if not self._execute_queued(c_producer):
-                    wait(c_producer)
-
-    def _execute_queued(self, c_producer: int) -> int:
-        """One run of the queued callbacks on this thread, for :meth:`_settle`;
-        how many ran."""
-        return int(_lib.Producer__execute_callbacks(c_producer))
 
     def _pump_use(self) -> _Use:
         """A run of the callback pump, counted as a use of the handle, unlike
-        :meth:`_use` also once ``close()`` has begun (its completions still
-        need the pump): ``with self._pump_use() as counted:``, ``counted``
-        being ``False`` (and nothing counted) before the native producer exists
-        or once it is destroyed."""
+        :meth:`_use` also once ``close()`` has begun or completed (the
+        completions that arrive after it still need the pump): ``with
+        self._pump_use() as counted:``, ``counted`` being ``False`` (and nothing
+        counted) before the native producer exists."""
         return _lib.Use(self, _lib.USE_PUMP, "_c_producer",  # type: ignore[no-any-return]
-                        flag="_destroyed")
+                        flag="_pump_stopped")
 
     def _check_not_closed(self) -> None:
         """Java's ``throwIfProducerClosed()``."""

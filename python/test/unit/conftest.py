@@ -40,13 +40,28 @@ _SESSION_SETTLE_S = 10.0
 _XFAIL_LEFTOVERS: dict[str, Any] = {"clients": 0, "threads": set()}
 
 
+def _settled_counters() -> tuple[int, int, int]:
+    """The lifetime counters once the clients earlier tests dropped are
+    destroyed and freed (bounded by ``_SESSION_SETTLE_S``): a closed client's
+    pump runs until its destroy, and its struct is freed when the pump lets go
+    of it, so a count taken earlier would credit those frees to the test."""
+    deadline = time.monotonic() + _SESSION_SETTLE_S
+    previous = None
+    while True:
+        gc.collect()
+        now = _lib._lifetime_counters()  # noqa: SLF001
+        if (now == previous and now[1] == now[2]) or time.monotonic() > deadline:
+            return now
+        previous = now
+        time.sleep(0.05)
+
+
 @pytest.fixture(autouse=True)
 def _xfail_leftovers(request: pytest.FixtureRequest) -> Iterator[None]:
     if request.node.get_closest_marker("xfail") is None:
         yield
         return
-    gc.collect()
-    created, _, freed = _lib._lifetime_counters()  # noqa: SLF001
+    created, _, freed = _settled_counters()
     threads = {t.ident for t in threading.enumerate()}
     yield
     gc.collect()

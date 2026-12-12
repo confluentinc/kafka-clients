@@ -42,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from types import FrameType
 from collections.abc import Callable
 from typing import Any, cast
@@ -1516,11 +1517,19 @@ def test_calls_racing_close_never_touch_a_freed_handle() -> None:
 def _guard_freed_handles(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Wrap every ``_lib.Producer_*`` entry point: a call with a handle that
     ``Producer_destroy`` has freed is recorded (by name) and not run, so a
-    use-after-free fails the test instead of reading freed memory."""
+    use-after-free fails the test instead of reading freed memory. The entry
+    points the extension answers on a destroyed handle are not wrapped: the
+    completion thread keeps the struct (``Producer_release`` drops its hold)
+    and waits and pumps until the destroy, after which ``Producer_wait``,
+    ``Producer_poll`` and ``Producer__execute_callbacks`` answer at once.
+    Updated for the pump outliving close() (was: the thread stopped at
+    close(), before the destroy)."""
     freed: set[int] = set()
     violations: list[str] = []
+    safe_after_destroy = {"Producer_wait", "Producer_poll", "Producer__execute_callbacks",
+                          "Producer_release"}
     for name in dir(_lib):
-        if not name.startswith("Producer_"):
+        if not name.startswith("Producer_") or name in safe_after_destroy:
             continue
         real = getattr(_lib, name)
 
@@ -2359,7 +2368,7 @@ def test_a_cancelled_async_close_whose_loop_then_closes_still_completes_its_reco
     asyncio.run(main())
     p = holder["producer"]
     deadline = time.monotonic() + 10
-    while not p._freed:
+    while not p._close_completed:
         assert time.monotonic() < deadline, "the producer was never freed"
         time.sleep(0.01)
     assert holder["future"].is_done()
@@ -3558,32 +3567,27 @@ def test_a_completion_for_a_stopped_loop_runs_when_the_loop_runs_again(
         loop.close()
 
 
-def test_a_completion_left_for_a_closed_loop_is_dropped_when_the_producer_is_destroyed(
+def test_a_completion_left_for_a_closed_loop_is_dropped_after_the_close(
         monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    # The loop closes without running the pump scheduled on it, so the
-    # completion stays queued; close() from another loop, which the binding
-    # allows once the bound loop is closed (LoopBinding.bind_for_close),
-    # frees the producer, and freeing it runs the completion, which is
-    # dropped with one warning. Updated for close() rebinding (was: refused,
-    # the test freeing the producer by hand). Updated for send() waiting for its handover: the
-    # record is handed over by the faked send (see _send_handed_over), and
-    # Producer_destroy runs its queued completion first, as the core's
-    # destroy runs the callbacks still pending.
+    # The record's loop has closed; close() from another loop, which the
+    # binding allows once the bound loop is closed (LoopBinding.bind_for_close),
+    # returns, and the completion that arrives after it still runs (the pump
+    # goes on until the producer is destroyed): it is dropped with one warning.
+    # Updated for close() rebinding (was: refused, the test freeing the
+    # producer by hand). Updated for send() waiting for its handover: the
+    # record is handed over by the faked send (see _send_handed_over). Updated
+    # for the pump outliving close() (was: the completion arrived during
+    # close()'s last drain, which is gone).
     caplog.set_level(logging.WARNING, logger="confluent_kafka.producer")
     p = AsyncKafkaProducer(configs=UNREACHABLE)
     captured = _fake_queued_send(monkeypatch)
-    real_settle = p._settle  # noqa: SLF001
-
-    def settle(wait: Any) -> None:
-        # The completion arrives during close()'s last drain.
-        _complete_off_loop(captured)
-        real_settle(wait)
-
-    p._settle = settle  # type: ignore[method-assign]  # noqa: SLF001
     ran: list[Exception | None] = []
     future = _send_on_a_loop_that_closes(p, captured, ran)
     assert future._impl in p._futures and _dropped(caplog) == []  # noqa: SLF001
     asyncio.run(p.close(timeout=0))
+    assert _dropped(caplog) == []
+    _complete_off_loop(captured)
+    monkeypatch.undo()
     assert future._impl not in p._futures  # noqa: SLF001
     assert ran == []
     assert not future.is_done()
@@ -3682,8 +3686,12 @@ def test_an_operation_result_left_for_a_closed_loop_is_freed_when_the_producer_i
     # Updated for the one-loop binding (was: the next operation, from another
     # loop, frees it): the result arrives while its loop is stopped, which
     # then closes without running the pump scheduled on it; the next
-    # operation, from another loop, is refused, and freeing the producer runs
-    # the queued completion first (its loop has closed), which frees the result.
+    # operation, from another loop, is refused. The completion stays queued
+    # (the hook fired once, for the queue turning non-empty) until a close()
+    # pumps it or, with no close, the collected producer's finalizer runs it
+    # before its destroy is accepted (its loop has closed), freeing the result.
+    # Updated for the finalizer's drain (was: freed by hand, whose last drain
+    # ran it).
     p = AsyncKafkaProducer(configs=UNREACHABLE)
     scheduled, schedule = _hold_pump_schedules(p)
     stopped_loop.start(p.begin_transaction())
@@ -3692,8 +3700,20 @@ def test_an_operation_result_left_for_a_closed_loop_is_freed_when_the_producer_i
     stopped_loop.loop.close()
     assert freed_errors == []
 
-    _refused_or_closed(p, call, schedule, freed_errors)
-    assert len(freed_errors) == 1
+    if call == "close":
+        _refused_or_closed(p, call, schedule, freed_errors)
+        assert len(freed_errors) == 1
+        return
+    with pytest.raises(RuntimeError) as err:
+        asyncio.run(p.flush())
+    assert str(err.value) == BOUND_ELSEWHERE.format(cls="AsyncKafkaProducer")
+    assert freed_errors == []
+    stopped_loop.abandon()
+    ref = weakref.ref(p)
+    # The real hook is a bound method of the producer, and the refusal's
+    # traceback holds its frames.
+    del p, schedule, err
+    _wait_for(lambda: (gc.collect(), ref() is None and len(freed_errors) == 1)[1])
 
 
 @pytest.mark.parametrize("call", ["flush", "close"])
@@ -4247,12 +4267,16 @@ async def test_a_task_cancelled_at_the_fast_path_yield_has_sent_nothing(
 # ---------------------------------------------------------------------------
 
 def _counting_pump(monkeypatch: pytest.MonkeyPatch, order: list[str]) -> None:
-    """Record each run of the callback pump (the C drain) as "pump" in
-    ``order``; the drain still runs."""
+    """Record each run of the callback pump (the C drain) on this thread as
+    "pump" in ``order``; the drain still runs. Another thread's drain is not
+    recorded: an earlier test's producer, closed but not yet collected, may
+    still pump there."""
     real = _lib.Producer__execute_callbacks
+    owner = threading.current_thread()
 
     def execute_callbacks(c_producer: int) -> Any:
-        order.append("pump")
+        if threading.current_thread() is owner:
+            order.append("pump")
         return real(c_producer)
 
     monkeypatch.setattr(_lib, "Producer__execute_callbacks", execute_callbacks)
@@ -4324,8 +4348,11 @@ async def test_a_completion_wakes_the_loop_through_the_socket_pair_not_the_notif
     # its callback queue turns non-empty, writes one byte to the socket pair
     # the loop watches (AsyncProducer._install_wake) instead of taking the GIL
     # to call the notify callable: a completion that arrives while the loop
-    # waits reaches its callback with the callable never called. close()
-    # releases the pair: the loop stops watching it and both ends are closed.
+    # waits reaches its callback with the callable never called. The pair
+    # outlives close(), for the completions that arrive after it; the
+    # producer's destroy releases it: the loop stops watching it and both ends
+    # are closed. Updated for the pump outliving close() (was: released by
+    # close()).
     p = AsyncKafkaProducer(configs=UNREACHABLE)
     scheduled: list[int] = []
     monkeypatch.setattr(p, "_schedule_pump", lambda: scheduled.append(1))
@@ -4336,9 +4363,19 @@ async def test_a_completion_wakes_the_loop_through_the_socket_pair_not_the_notif
     assert reader is not None and writer is not None
     assert scheduled == []
     await p.close()
-    await asyncio.sleep(0)  # the loop stops watching the read end on its next iteration
-    assert p._wake_r is None and p._wake_w is None  # noqa: SLF001
-    assert reader.fileno() == -1 and writer.fileno() == -1
+    await asyncio.sleep(0)
+    assert p._wake_r is reader and p._wake_w is writer  # noqa: SLF001
+    assert reader.fileno() != -1 and writer.fileno() != -1
+    monkeypatch.undo()  # it holds the producer
+    ref = weakref.ref(p)
+    del p, err  # the error's traceback holds the producer's frames
+    deadline = time.monotonic() + 30
+    while True:
+        gc.collect()
+        if ref() is None and reader.fileno() == -1 and writer.fileno() == -1:
+            break
+        assert time.monotonic() < deadline, "the destroy released the pair"
+        await asyncio.sleep(0.01)
 
 
 def test_a_completion_for_a_closed_loop_waits_for_the_producers_destruction(
@@ -4346,12 +4383,14 @@ def test_a_completion_for_a_closed_loop_waits_for_the_producers_destruction(
         capfd: pytest.CaptureFixture[str]) -> None:
     # The socket-pair wake cannot see that the loop has closed: a byte written
     # to a pair nobody reads wakes nothing, so a completion that arrives for a
-    # closed loop stays queued in the C API until the producer is destroyed,
-    # whose teardown runs the callbacks still queued for its closed loop before
-    # Producer_destroy, which runs none (CLAUDE.md §4); the result is
-    # freed then, on the destroying thread, with no error printed. (With the
-    # notify callable the helper thread would have run it at once: see
-    # test_an_operation_result_its_closing_loop_refuses_is_freed.)
+    # closed loop stays queued in the C API until the producer is collected:
+    # Producer_destroy, which runs none (CLAUDE.md §4), is refused while it is
+    # owed, and the finalizer's helper thread runs it, then retries; the
+    # result is freed then, with no error printed, and the destroy releases
+    # the pair. (With the notify callable the helper pump would have run it at
+    # once: see test_an_operation_result_its_closing_loop_refuses_is_freed.)
+    # Updated for the finalizer's drain (was: freed by hand, whose last drain
+    # ran it).
     p = AsyncKafkaProducer(configs=UNREACHABLE)
     held = hold_completion("Producer_begin_transaction_cb", submit_later=True)
     stopped_loop.start(p.begin_transaction())
@@ -4363,14 +4402,19 @@ def test_a_completion_for_a_closed_loop_waits_for_the_producers_destruction(
     held.release.set()
     assert not held.delivered.wait(0.5)
     assert freed_errors == []
-    p._retire()  # noqa: SLF001
+    reader = p._wake_r  # noqa: SLF001
+    stopped_loop.abandon()
+    ref = weakref.ref(p)
+    del p
+    gc.collect()
     assert held.delivered.wait(30)
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
     ((error,),) = held.payloads
     assert error
     assert held.raised == []
     assert capfd.readouterr().err == ""
     assert freed_errors == [error]
-    assert p._wake_r is None and p._wake_w is None  # noqa: SLF001
+    assert reader is not None and reader.fileno() == -1
 
 
 def _counting_schedule_pump(p: Any) -> list[int]:
@@ -4481,6 +4525,8 @@ def test_a_close_on_a_new_loop_does_not_drain_beside_the_off_loop_pump(
     guard = threading.Lock()
 
     def execute(c_producer: Any) -> Any:
+        if c_producer != p._c_producer:  # noqa: SLF001 - another test's producer
+            return real(c_producer)
         with guard:
             inside[0] += 1
             most[0] = max(most[0], inside[0])

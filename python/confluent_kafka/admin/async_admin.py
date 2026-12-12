@@ -234,8 +234,8 @@ class AsyncAdmin(_AdminState):
     so the futures complete, and their ``then_apply`` functions and
     ``when_complete`` actions run, on that loop. Until a loop is bound, or once it
     has closed, a helper thread runs them instead (``_async.OffLoopPump``). A
-    callback run off the loop while it is bound and not closed (the close's
-    last drain, or a cancelled close's while the loop is stopped) hands the
+    callback run off the loop while it is bound and not closed (a cancelled
+    close's while the loop is stopped) hands the
     future's completion to the loop (``AsyncKafkaFuture``), which runs it when
     it runs, a stopped loop once it runs again.
 
@@ -288,8 +288,9 @@ class AsyncAdmin(_AdminState):
         self._off_loop_pump.start()
 
     def _run_pump(self) -> None:
-        """Run the client's queued callbacks on this thread, until the teardown
-        begins (it runs what is left itself)."""
+        """Run the client's queued callbacks on this thread, until the handle is
+        destroyed (also after ``close()``, for the deliveries that arrive
+        later)."""
         with self._pump_use() as counted:
             if not counted:
                 return
@@ -328,8 +329,10 @@ class AsyncAdmin(_AdminState):
 
     async def close(self, *, timeout: Duration = MISSING) -> None:
         """See :meth:`Admin.close`. Cancelling the awaiting task raises
-        ``CancelledError`` at once; the close goes on in the core and the callbacks
-        still owed run when it ends."""
+        ``CancelledError`` at once; the close goes on in the core. The client's
+        notify hook goes on scheduling its callbacks on the loop after the close
+        (or on the helper thread once the loop has closed), until the native
+        client is destroyed, once the client is collected."""
         if self._closed:
             return
         timeout_ms = close_timeout_ms(timeout)
@@ -354,8 +357,8 @@ class AsyncAdmin(_AdminState):
             threading.Thread(target=self._finish_close, args=(closed, loop),
                              name="kafka-admin-client-close", daemon=True).start()
             raise
-        # Off the loop: waits for the uses still in flight, then runs what is owed;
-        # a cancellation meanwhile lets it run to its end.
+        # Off the loop: waits for the uses still in flight; a cancellation
+        # meanwhile lets it run to its end.
         await await_to_end(loop.run_in_executor(None, self._teardown))
 
     def _finish_close(self, closed: threading.Event, loop: asyncio.AbstractEventLoop) -> None:

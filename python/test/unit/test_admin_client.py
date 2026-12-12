@@ -33,6 +33,7 @@ cannot inject; the core's translations of them are in
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import signal
 import threading
@@ -488,6 +489,9 @@ def test_one_pump_thread_per_client() -> None:
     finally:
         first.close()
         second.close()
+    # The pump threads run until the native clients are destroyed, once collected.
+    del first, second
+    gc.collect()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         if not ({t for t in threading.enumerate() if t.name == PUMP_THREAD} - before):
@@ -566,26 +570,24 @@ def test_ctrl_c_ends_a_get_at_once() -> None:
 
 
 def test_ctrl_c_during_close_re_raises_at_once() -> None:
-    """Ctrl+C during ``close()`` re-raises at once; the close goes on in the core
-    and its teardown (the callbacks still owed) runs when it ends. The handle
-    itself is destroyed only once the client is collected."""
-    torn_down = threading.Event()
+    """Ctrl+C during ``close()`` re-raises at once; the close goes on in the core,
+    and the pump thread delivers the call it waited for. The handle itself is
+    destroyed only once the client is collected."""
     admin = _admin()
-    teardown = admin._teardown  # noqa: SLF001
-
-    def counted_teardown() -> None:
-        teardown()
-        torn_down.set()
-
-    admin._teardown = counted_teardown  # type: ignore[method-assign]  # noqa: SLF001
     destroyed = _lib._lifetime_counters()[1]  # noqa: SLF001
     names = admin.list_topics(options=ListTopicsOptions(timeout_ms=1500)).names()
     assert _with_sigint(0.2, admin.close) < 1.2
-    assert not torn_down.is_set()
-    assert torn_down.wait(10)
-    assert names.is_done()
+    assert not names.is_done()
     assert str(assert_future_throws(names, KafkaTimeoutError)) == LIST_TIMED_OUT
+    with pytest.raises(IllegalStateError, match=CLOSED):
+        admin.list_topics()
     assert _lib._lifetime_counters()[1] == destroyed  # noqa: SLF001
+    del admin, names
+    gc.collect()
+    deadline = time.monotonic() + 10
+    while _lib._lifetime_counters()[1] == destroyed and time.monotonic() < deadline:  # noqa: SLF001
+        time.sleep(0.01)
+    assert _lib._lifetime_counters()[1] == destroyed + 1  # noqa: SLF001
 
 
 # ---- the async peers --------------------------------------------------------

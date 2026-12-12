@@ -118,7 +118,7 @@ def _ffi_mock_consumer() -> Any:
     consumer._pending_notify_ref = _weak_notify(weakref.ref(consumer))
     _lib.Consumer__set_callbacks_notify(consumer._h, consumer._pending_notify_ref)
     consumer._native.h = consumer._h
-    attach_destroy(consumer, consumer._native.destroy)
+    attach_destroy(consumer, consumer._native.destroy, consumer._native.drain)
     return consumer
 
 
