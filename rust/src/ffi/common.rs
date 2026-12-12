@@ -34,7 +34,7 @@
 //!   callbacks vector in [`callback_queue`](crate::ffi::callback_queue).
 //! - The runtime a client handle runs on ([`ClientRuntime`]): the client's
 //!   own, which stops by itself once the client's background work ended (the
-//!   client then moves to one small runtime every closed client shares), or
+//!   client then moves to one small runtime the closed clients share), or
 //!   once the client and its futures are gone.
 //! - The default logger initialization helper ([`init_default_logger`]).
 //!
@@ -484,10 +484,12 @@ pub(crate) fn run_inline(job: CallbackJob) {
 /// The slot starts with the client's own multi-thread runtime. Once the
 /// client's background work ended, whatever ended it (a close, a close from
 /// a callback or a cancelled one whose work finished later, a destroy),
-/// [`retire`](Self::retire) swaps it for the one small runtime every closed
-/// client shares ([`closed_client_threads`]), so a closed client keeps no
+/// [`retire`](Self::retire) swaps it for the one small runtime the closed
+/// clients share ([`closed_client_threads`]), so a closed client keeps no
 /// thread of its own while its handle waits for `_destroy`, as Java's
-/// `close()` ends the client's I/O thread. A close that returns after that
+/// `close()` ends the client's I/O thread. That shared runtime stops in turn
+/// once the last closed client and its futures are gone, and the next
+/// retire starts a new one. A close that returns after that
 /// work ended retires the client itself; otherwise a watcher does
 /// ([`Self::retire_when_stopped`]). A mock, which has no background work,
 /// retires when its close returns. Whatever is in progress on the own
@@ -500,6 +502,9 @@ pub(crate) fn run_inline(job: CallbackJob) {
 /// until it ends, which a tokio runtime is not.
 pub(crate) struct ClientRuntime {
     current: std::sync::RwLock<Arc<RuntimeThreads>>,
+    /// Whether [`Self::retire`] swapped the own runtime out. Written under
+    /// the write lock of `current`.
+    retired: std::sync::atomic::AtomicBool,
     /// The client's own runtime, for a test that watches it stop.
     #[cfg(test)]
     own: std::sync::Weak<RuntimeThreads>,
@@ -514,6 +519,7 @@ impl ClientRuntime {
             #[cfg(test)]
             own: Arc::downgrade(&threads),
             current: std::sync::RwLock::new(threads),
+            retired: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -529,13 +535,15 @@ impl ClientRuntime {
     /// Returns whether this call swapped it: `false` when it was already
     /// retired.
     pub(crate) fn retire(&self) -> bool {
-        let shared = closed_client_threads();
+        use std::sync::atomic::Ordering;
         let previous = {
             let mut current = self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if Arc::ptr_eq(&current, shared) {
+            if self.retired.load(Ordering::Relaxed) {
                 return false;
             }
-            std::mem::replace(&mut *current, Arc::clone(shared))
+            let previous = std::mem::replace(&mut *current, closed_client_threads());
+            self.retired.store(true, Ordering::Relaxed);
+            previous
         };
         // Dropped outside the lock: the last reference shuts the runtime down.
         drop(previous);
@@ -545,10 +553,8 @@ impl ClientRuntime {
     /// Whether [`Self::retire`] swapped the client's own runtime out.
     #[cfg(test)]
     pub(crate) fn is_retired(&self) -> bool {
-        Arc::ptr_eq(
-            &self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner),
-            closed_client_threads(),
-        )
+        let _current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.retired.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The client's own runtime, for a test that watches it stop.
@@ -653,13 +659,30 @@ impl Drop for RuntimeThreads {
     }
 }
 
-/// The runtime every closed client uses ([`ClientRuntime::retire`]): one
-/// worker thread, named `kafka-closed-ffi`, created by the first retire and
-/// never stopped. A multi-thread runtime, so a blocking call made on one of
-/// its threads leaves it through `block_in_place` as on a client's own.
-fn closed_client_threads() -> &'static Arc<RuntimeThreads> {
-    static SHARED: OnceLock<Arc<RuntimeThreads>> = OnceLock::new();
-    SHARED.get_or_init(|| RuntimeThreads::new("kafka-closed-ffi", Some(1)))
+/// The runtime the closed clients use ([`ClientRuntime::retire`]): one
+/// worker thread, named `kafka-closed-ffi`. It lives while something holds
+/// it: a retired client's slot, a task or a call in progress on it. The last
+/// of them gone, it stops as any [`RuntimeThreads`] does, so a process whose
+/// clients are all destroyed keeps no thread of this library, and the next
+/// retire starts a new one. A multi-thread runtime, so a blocking call made
+/// on one of its threads leaves it through `block_in_place` as on a client's
+/// own.
+fn closed_client_threads() -> Arc<RuntimeThreads> {
+    static SHARED: std::sync::Mutex<std::sync::Weak<RuntimeThreads>> = std::sync::Mutex::new(std::sync::Weak::new());
+    shared_threads(&SHARED, "kafka-closed-ffi")
+}
+
+/// The one-worker runtime `shared` refers to while something still holds it,
+/// or a new one, whose threads are named `name`, which `shared` refers to
+/// from now on.
+fn shared_threads(shared: &std::sync::Mutex<std::sync::Weak<RuntimeThreads>>, name: &str) -> Arc<RuntimeThreads> {
+    let mut shared = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(threads) = shared.upgrade() {
+        return threads;
+    }
+    let threads = RuntimeThreads::new(name, Some(1));
+    *shared = Arc::downgrade(&threads);
+    threads
 }
 
 /// Runs a `_cb` entry point's task body, turning a panic inside it into the
@@ -4152,6 +4175,46 @@ mod tests {
         let name =
             runtime.block_on(async { tokio::spawn(async { std::thread::current().name().map(str::to_string) }).await });
         assert_eq!(name.unwrap().as_deref(), Some("kafka-closed-ffi"));
+        // A client retired after this one went is served as well, whether the
+        // shared runtime was still held by another client or is a new one.
+        drop(runtime);
+        let later = ClientRuntime::new("kafka-test-retire-later");
+        assert!(later.retire());
+        let name =
+            later.block_on(async { tokio::spawn(async { std::thread::current().name().map(str::to_string) }).await });
+        assert_eq!(name.unwrap().as_deref(), Some("kafka-closed-ffi"));
+    }
+
+    /// The shared runtime is one while something holds it, stops with its
+    /// last holder, also when that is a task on its own worker, and the next
+    /// request starts a new one.
+    #[test]
+    fn shared_threads_stop_with_their_last_holder_and_start_again() {
+        let shared = std::sync::Mutex::new(std::sync::Weak::new());
+        let first = shared_threads(&shared, "kafka-test-shared");
+        let second = shared_threads(&shared, "kafka-test-shared");
+        assert!(Arc::ptr_eq(&first, &second), "one runtime while it is held");
+        let stopped = Arc::downgrade(&first);
+        drop(first);
+        assert!(stopped.upgrade().is_some(), "the second holder keeps it");
+        // The last holder is a task running on the shared worker itself.
+        let handle = tokio::runtime::Handle::clone(&second);
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle.spawn(async move {
+            let name = std::thread::current().name().map(str::to_string);
+            drop(second);
+            let _ = tx.send(name);
+        });
+        let name = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the task ran");
+        assert_eq!(name.as_deref(), Some("kafka-test-shared"));
+        release_probe::wait_stopped(stopped.clone());
+
+        let next = shared_threads(&shared, "kafka-test-shared");
+        assert!(!std::sync::Weak::ptr_eq(&stopped, &Arc::downgrade(&next)), "a new runtime");
+        let name = crate::ffi::kafka_future::block_on(&next, async {
+            tokio::spawn(async { std::thread::current().name().map(str::to_string) }).await
+        });
+        assert_eq!(name.unwrap().as_deref(), Some("kafka-test-shared"));
     }
 
     /// The watcher retires the client once its token is cancelled, from a
