@@ -322,6 +322,9 @@ pub unsafe extern "C" fn kafka_consumer_KafkaConsumer__as_Consumer(
 ///   `_destroy` does not wait, and the handle stays valid, to be destroyed once that call or
 ///   function returned. Once `_destroy` returned, none of the caller's functions runs on a consumer
 ///   thread and none starts.
+/// - `LocalIllegalStateError`, from the `_err` twin only, while the client still owes callbacks of
+///   its callback queue (the bindings header's preamble, on `_destroy_err`): the handle stays
+///   valid, to be destroyed once they ran. `_destroy` itself drops them.
 ///
 /// # Safety
 ///

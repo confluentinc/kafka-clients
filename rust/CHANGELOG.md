@@ -9,7 +9,7 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
 - **Breaking:** `confluent_kafka.h` is the API for C programs and declares
   the blocking functions and synchronous callbacks only. The `_cb` functions
   with their `_cb_t` typedefs, the callback queue (`<Client>__execute_callbacks`,
-  `__pending_callbacks`, `__set_callbacks_notify`) and the asynchronous
+  `__set_callbacks_notify`) and the asynchronous
   delivery callback and future function are declared by
   `confluent_kafka_bindings.h` alone. `kafka_producer_Callback_new` and
   `kafka_common_KafkaFuture_BaseFunction_new` register a synchronous
@@ -29,7 +29,10 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
   every record, each carrying its context in
   `kafka_producer_ProducerRecord__set_opaque`, read back with
   `kafka_producer_RecordMetadata__opaque`. A C program closes a client and
-  destroys it, with no callbacks to pump in between. The consumer's listener
+  destroys it, with no callbacks to pump in between; a binding's
+  `_destroy_err` fails, leaving the handle valid, while the client still owes
+  callbacks, so a binding pumps `__execute_callbacks` until the client is
+  destroyed. The consumer's listener
   and commit callback and the C serializers and deserializers keep reporting
   with a `callback_id`, in both headers.
 

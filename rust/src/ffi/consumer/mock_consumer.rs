@@ -183,6 +183,9 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer__as_Consumer(
 ///   consumer's threads (the header preamble). `_destroy` does not wait, and the
 ///   handle stays valid, to be destroyed once that call or function returned. Once `_destroy`
 ///   returned, none of the caller's functions runs on a consumer thread and none starts.
+/// - `LocalIllegalStateError`, from the `_err` twin only, while the client still owes callbacks of
+///   its callback queue (the bindings header's preamble, on `_destroy_err`): the handle stays
+///   valid, to be destroyed once they ran. `_destroy` itself drops them.
 ///
 /// # Safety
 ///
@@ -1316,14 +1319,11 @@ mod tests {
     }
 
     #[test]
-    fn pending_callbacks_counts_a_cb_call_until_its_completion_ran() {
-        use crate::ffi::consumer::kafka_consumer_Consumer__pending_callbacks;
+    fn the_err_twin_of_destroy_is_refused_while_a_cb_call_owes_its_completion() {
         let (mock, consumer) = new_mock();
         let probe = ListenerProbe::new(true);
         // SAFETY: Test code: `consumer` is live and `probe` outlives the consumer.
         unsafe { subscribe(consumer, &probe) };
-        // SAFETY: Test code: `consumer` is a live view.
-        assert_eq!(unsafe { kafka_consumer_Consumer__pending_callbacks(consumer) }, 0);
         let completed = AtomicI32::new(0);
         let (assignment, tp) = partition_list(c"topic", 0);
         // SAFETY: Test code: `mock` and `assignment` are live handles and `completed` outlives the
@@ -1337,23 +1337,67 @@ mod tests {
                 &completed as *const AtomicI32 as *mut c_void,
             )
         };
-        // Owed from the call on, whether its task has queued it yet or not.
-        // SAFETY: Test code: `consumer` is a live view.
-        assert!(unsafe { kafka_consumer_Consumer__pending_callbacks(consumer) } >= 1);
+        // Owed from the call on, whether its task has queued it yet or not: the destroy is refused
+        // and the handle stays valid.
+        // SAFETY: Test code: `mock` is live, and the slot `call` passes is valid.
+        let refusal = call(|e| unsafe { kafka_consumer_MockConsumer_destroy_err(mock, e) })
+            .1
+            .expect("refused");
+        assert!(refusal.is_local_illegal_state_error(), "{refusal:?}");
+        let message = refusal.message();
+        assert!(
+            message.starts_with("kafka_consumer_MockConsumer_destroy called while the client still owes ")
+                && message.ends_with(
+                    " callback(s), queued, running or still to be queued by an operation in progress or announced \
+                     by a notify hook call in flight: a client may be destroyed only once it owes none, so run \
+                     them with its __execute_callbacks and destroy it then"
+                ),
+            "{message}"
+        );
+        assert_eq!(completed.load(SeqCst), 0, "the refused destroy dropped nothing");
         wait_until("the completion", || {
             // SAFETY: Test code: `consumer` is a live view.
             unsafe { kafka_consumer_Consumer__execute_callbacks(consumer) };
             completed.load(SeqCst) == 1
         });
-        // SAFETY: Test code: `consumer` is a live view.
-        let owed = unsafe { kafka_consumer_Consumer__pending_callbacks(consumer) };
-        assert_eq!(owed, 0, "nothing owed once it ran");
+        // Nothing is owed once it ran (its task lets go of the ticket a moment after queueing it).
+        wait_until("the destroy", || {
+            // SAFETY: Test code: `mock` is live until the destroy is accepted, which ends the wait.
+            call(|e| unsafe { kafka_consumer_MockConsumer_destroy_err(mock, e) })
+                .1
+                .is_none()
+        });
         // SAFETY: Test code: each handle is live and destroyed once, after its last use.
         unsafe {
+            kafka_List_destroy(assignment);
+            kafka_common_TopicPartition_destroy(tp);
+        }
+    }
+
+    #[test]
+    fn the_entry_point_of_destroy_drops_the_completion_a_cb_call_owes() {
+        let (mock, consumer) = new_mock();
+        let probe = ListenerProbe::new(true);
+        // SAFETY: Test code: `consumer` is live and `probe` outlives the consumer.
+        unsafe { subscribe(consumer, &probe) };
+        let completed = AtomicI32::new(0);
+        let (assignment, tp) = partition_list(c"topic", 0);
+        // SAFETY: Test code: `mock` and `assignment` are live handles and `completed` outlives the
+        // test; the entry point, which has no error to return, drops the completion still owed;
+        // each handle is destroyed once, after its last use.
+        unsafe {
+            kafka_consumer_MockConsumer_rebalance_cb(
+                mock,
+                assignment,
+                std::ptr::null(),
+                Some(count_completion),
+                &completed as *const AtomicI32 as *mut c_void,
+            );
             kafka_consumer_MockConsumer_destroy(mock);
             kafka_List_destroy(assignment);
             kafka_common_TopicPartition_destroy(tp);
         }
+        assert_eq!(completed.load(SeqCst), 0, "dropped, not run");
     }
 
     #[test]

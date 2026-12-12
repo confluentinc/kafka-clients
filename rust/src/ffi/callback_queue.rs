@@ -32,6 +32,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{self, ThreadId};
@@ -39,7 +40,8 @@ use std::thread::{self, ThreadId};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::ffi::client_gate::{CFunction, ClientGate};
+use crate::common::Error;
+use crate::ffi::client_gate::{self, CFunction, ClientGate};
 use crate::ffi::producer::callback::DeliveryJob;
 
 /// A queued callback invocation: the C function pointer, its arguments and the
@@ -132,9 +134,9 @@ pub(crate) struct CallbackQueue {
     client_stopped: CancellationToken,
     /// The callbacks the client still owes the caller: each one queued, each
     /// one a drain is running, and one per [`Ticket`] alive (a task, or a
-    /// request on its way to one, that will queue a callback). Read by the
-    /// client's `__pending_callbacks`, so a binding knows when its last drain
-    /// before `_destroy` has run everything (see [`outstanding`](Self::outstanding)).
+    /// request on its way to one, that will queue a callback). While it is
+    /// not 0 the `_err` twin of the client's `_destroy` fails
+    /// (see [`release_gate`](Self::release_gate)).
     outstanding: Arc<AtomicUsize>,
 }
 
@@ -304,11 +306,8 @@ impl CallbackQueue {
 
     /// How many callbacks the client still owes: queued, running in a drain,
     /// or still to be queued by a task that holds a [`Ticket`], plus a call of
-    /// the notify hook announcing queued ones that has not returned yet. Once it reads
-    /// 0 with no call into the client in flight and the client's own
-    /// background work over (its close completed), nothing more is queued, so
-    /// a drain run then is the last one a binding needs before `_destroy`.
-    /// It never waits.
+    /// the notify hook announcing queued ones that has not returned yet. It
+    /// never waits.
     pub(crate) fn outstanding(&self) -> usize {
         self.outstanding.load(Ordering::SeqCst)
     }
@@ -316,6 +315,38 @@ impl CallbackQueue {
     /// The client's gate.
     pub(crate) fn gate(&self) -> &Arc<ClientGate> {
         &self.gate
+    }
+
+    /// Releases the client's gate for `export`, its `_destroy`, called on the
+    /// handle covering the addresses `handle`
+    /// ([`ClientGate::release`]). Besides what the gate refuses, the `_err`
+    /// twin of the destroy fails, leaving the client as it was, while the
+    /// client still owes callbacks ([`outstanding`](Self::outstanding)): its
+    /// caller pumps the queue, so it runs them and destroys the client once
+    /// none is owed. The entry point itself has no error to return
+    /// (`confluent_kafka.h`, whose callers cannot run the queue): there the
+    /// callbacks still owed are dropped by [`release`](Self::release).
+    ///
+    /// A callback a client task queues by itself between this check and the
+    /// release (a delivery callback) is dropped: what waits for one keeps its
+    /// client from being destroyed.
+    pub(crate) fn release_gate(&self, export: &str, handle: Range<usize>) -> Result<(), Error> {
+        let running_callback = self.is_executing_on_current_thread();
+        self.gate.check_outside(export, &handle, running_callback)?;
+        // First, so a hook call in flight, which is also owed, is reported as the function it is.
+        self.gate.check_no_function_runs(export)?;
+        if client_gate::in_err_twin() {
+            let owed = self.outstanding();
+            if owed != 0 {
+                return Err(Error::local_illegal_state(format!(
+                    "{export} called while the client still owes {owed} callback(s), queued, running or still \
+                     to be queued by an operation in progress or announced by a notify hook call in flight: a \
+                     client may be destroyed only once it owes none, so run them with its __execute_callbacks \
+                     and destroy it then"
+                )));
+            }
+        }
+        self.gate.release(export, handle, running_callback)
     }
 
     /// Releases the queue, for a client's `_destroy`, which first released

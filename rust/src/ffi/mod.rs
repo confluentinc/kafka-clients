@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(declared_functions("confluent_kafka.h"), c_program);
         assert_eq!(declared_functions("confluent_kafka_bindings_only.h"), bindings_only);
         assert!(
-            bindings_only.len() >= 117,
+            bindings_only.len() >= 114,
             "only {} bindings-only exports found",
             bindings_only.len()
         );

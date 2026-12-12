@@ -118,12 +118,11 @@
 //!     ([`SYNC_AND_ASYNC_INTERFACES`]), which has `_new` with synchronous
 //!     `_fn_t`s and `_new_async` with reported-form `_async_fn_t`s;
 //!   - a client trait ([`CLIENT_TRAITS`]): `__execute_callbacks`,
-//!     `__pending_callbacks`, `__set_callbacks_notify` with its
-//!     `_callbacks_notify_fn_t`, and
+//!     `__set_callbacks_notify` with its `_callbacks_notify_fn_t`, and
 //!     `__set_callback_result(self, callback_id, result, error)` when it
 //!     accepts an interface with an async method or runs a reported
 //!     interface ([`REPORTED_INTERFACES`]) (the double
-//!     underscore on all four: derived by convention, no Java counterpart);
+//!     underscore on all three: derived by convention, no Java counterpart);
 //!   - `impl Trait for Struct`, both with a handle:
 //!     `<struct prefix>__as_<Trait>` returning the borrowed interface view,
 //!     `*mut` on both sides when a trait method takes `&mut self` (a view
@@ -1938,16 +1937,14 @@ impl FfiTranslation {
                 }
                 if CLIENT_TRAITS.contains(&ty.name.as_str()) {
                     let self_ty = format!("*const {prefix}_t");
-                    for convention in ["__execute_callbacks", "__pending_callbacks"] {
-                        out.add(
-                            format!("{prefix}{convention}"),
-                            Shape::Fn(Sig {
-                                params: vec![Param::new("self", self_ty.clone())],
-                                ret: Some("i32".to_string()),
-                            }),
-                            file,
-                        );
-                    }
+                    out.add(
+                        format!("{prefix}__execute_callbacks"),
+                        Shape::Fn(Sig {
+                            params: vec![Param::new("self", self_ty.clone())],
+                            ret: Some("i32".to_string()),
+                        }),
+                        file,
+                    );
                     let notify = format!("{prefix}_callbacks_notify_fn_t");
                     out.add(
                         notify.clone(),
@@ -3439,7 +3436,6 @@ mod tests {
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer_flush(this: *const kafka_producer_Producer_t, out_err: *mut *mut kafka_common_Error_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer_destroy(this: *mut kafka_producer_Producer_t) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__execute_callbacks(this: *const kafka_producer_Producer_t) -> i32 { 0 }
-            #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__pending_callbacks(this: *const kafka_producer_Producer_t) -> i32 { 0 }
             pub type kafka_producer_Producer_callbacks_notify_fn_t = Option<unsafe extern "C" fn(opaque: *mut c_void)>;
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__set_callbacks_notify(this: *const kafka_producer_Producer_t, notify: kafka_producer_Producer_callbacks_notify_fn_t, opaque: *mut c_void) {}
             #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_producer_Producer__set_callback_result(this: *const kafka_producer_Producer_t, callback_id: i64, result: *mut c_void, error: *mut kafka_common_Error_t) {}
@@ -5181,7 +5177,6 @@ mod tests {
         pub type kafka_consumer_Consumer_client_lag_cb_t = Option<unsafe extern "C" fn(value: i64, error: *mut kafka_common_Error_t, opaque: *mut c_void)>;
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer_client_lag_cb(self_: *mut kafka_consumer_Consumer_t, partition: i32, cancellation_token: *const kafka_CancellationToken_t, cb: kafka_consumer_Consumer_client_lag_cb_t, opaque: *mut c_void) {}
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer__execute_callbacks(self_: *const kafka_consumer_Consumer_t) -> i32 { 0 }
-        #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer__pending_callbacks(self_: *const kafka_consumer_Consumer_t) -> i32 { 0 }
         pub type kafka_consumer_Consumer_callbacks_notify_fn_t = Option<unsafe extern "C" fn(opaque: *mut c_void)>;
         #[unsafe(no_mangle)] pub unsafe extern "C" fn kafka_consumer_Consumer__set_callbacks_notify(self_: *const kafka_consumer_Consumer_t, notify: kafka_consumer_Consumer_callbacks_notify_fn_t, opaque: *mut c_void) {}
     "#;

@@ -19,8 +19,8 @@
 //!
 //! A C program calls the blocking functions and passes synchronous callbacks,
 //! so nothing of it is queued. `build.rs` therefore declares the queue's
-//! functions (`__execute_callbacks`, `__pending_callbacks`,
-//! `__set_callbacks_notify`) and what feeds the queue (the `_cb` functions,
+//! functions (`__execute_callbacks`, `__set_callbacks_notify`) and what feeds
+//! the queue (the `_cb` functions,
 //! the `_new_async` constructors, the `__set_callback_result` reporters) in
 //! `confluent_kafka_bindings.h` only, by the rule of
 //! `build_support/c_header.rs`, which this lint shares. The rule works on
@@ -258,7 +258,7 @@ impl Rule for CHeaderCallbackQueue {
     fn hint(&self) -> &'static str {
         "   confluent_kafka.h is the header for C programs, which call the blocking functions
    and pass synchronous callbacks: nothing of theirs is queued. A client's callback
-   queue (`__execute_callbacks`, `__pending_callbacks`, `__set_callbacks_notify`) and
+   queue (`__execute_callbacks`, `__set_callbacks_notify`) and
    what feeds it (the `_cb` functions, the `_new_async` constructors and the
    `__set_callback_result` reporters, except the ones of `C_PROGRAM_ASYNC`) are
    declared in confluent_kafka_bindings.h only (rust/build_support/c_header.rs).
@@ -395,9 +395,12 @@ mod tests {
 
     #[test]
     fn test_the_preamble_is_checked() {
-        let config = "language = \"C\"\nheader = \"\"\"\n/**\n * Call `__execute_callbacks` until\n * __pending_callbacks reads 0.\n */\n\"\"\"\ninclude_guard = \"X_cb\"\n";
+        let config = "language = \"C\"\nheader = \"\"\"\n/**\n * Call `__execute_callbacks` from the\n * hook of __set_callbacks_notify.\n */\n\"\"\"\ninclude_guard = \"X_cb\"\n";
         let keys = run("preamble", &ffi(""), Some(config));
-        assert_eq!(keys, ["preamble <dir>/cbindgen.toml: __execute_callbacks, __pending_callbacks"]);
+        assert_eq!(
+            keys,
+            ["preamble <dir>/cbindgen.toml: __execute_callbacks, __set_callbacks_notify"]
+        );
         let clean = "header = \"\"\"\n/** The blocking API. */\n\"\"\"\n";
         assert!(run("preamble-clean", &ffi(""), Some(clean)).is_empty());
     }

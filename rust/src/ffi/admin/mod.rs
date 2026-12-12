@@ -239,7 +239,7 @@ impl Client {
         F: Future<Output = ()> + Send + 'static,
     {
         let runtime = Arc::clone(&self.runtime);
-        // The callback the task queues is owed from now (`__pending_callbacks`).
+        // The callback the task queues is owed from now (`CallbackQueue::outstanding`).
         let ticket = self.queue.ticket();
         drop(spawn_callback_task(&self.runtime, async move {
             let _running = runtime;
@@ -444,12 +444,9 @@ impl AdminClassHandle {
     /// client, or the notify hook runs on one of its threads
     /// ([`ClientGate::release`](crate::ffi::client_gate::ClientGate::release)).
     pub(crate) fn release(&self, export: &str) -> Result<(), Error> {
-        let queue = &self.client.queue;
-        queue.gate().release(
-            export,
-            crate::ffi::client_gate::handle_range(self),
-            queue.is_executing_on_current_thread(),
-        )
+        self.client
+            .queue
+            .release_gate(export, crate::ffi::client_gate::handle_range(self))
     }
 
     /// Releases the handle without waiting and without running a callback
@@ -967,32 +964,6 @@ pub unsafe extern "C" fn kafka_admin_Admin__execute_callbacks(self_: *const kafk
     unsafe { client_ref(self_, "self_") }.queue.execute()
 }
 
-/// How many callbacks the client still owes: queued and not yet run by
-/// `kafka_admin_Admin__execute_callbacks`, running in one, or still to be queued by
-/// an operation in progress (a `_cb` call, a `kafka_common_KafkaFuture_get_cb`
-/// on one of its futures, owed until that future completes), and a call of the notify hook announcing queued callbacks until it returned. It never waits.
-///
-/// A binding that runs every callback before the client's `_destroy`
-/// (which runs none) drains until this reads 0 once its close has completed
-/// and no call of its own into the client is in flight: nothing is queued
-/// after that, so no completion is left for the destroy to drop, and no notify hook call runs to make the destroy fail.
-///
-/// # Returns
-///
-/// The count, at most `INT32_MAX`.
-///
-/// # Safety
-///
-/// `self_` must be a live handle or view.
-#[ffi_guard]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kafka_admin_Admin__pending_callbacks(self_: *const kafka_admin_Admin_t) -> i32 {
-    // SAFETY: Per this function's `# Safety`, `self_` is a live handle or view, as `client_ref` requires;
-    // the reference is used only within this call.
-    let outstanding = unsafe { client_ref(self_, "self_") }.queue.outstanding();
-    i32::try_from(outstanding).unwrap_or(i32::MAX)
-}
-
 /// Installs the hook fired once each time the callback vector goes from
 /// empty to non-empty (see [`kafka_admin_Admin_callbacks_notify_fn_t`]).
 ///
@@ -1043,6 +1014,9 @@ pub unsafe extern "C" fn kafka_admin_Admin__set_callbacks_notify(
 ///   (the header preamble lists them). `_destroy` does not wait, and the handle
 ///   stays valid, to be destroyed once that call or function returned. Once `_destroy` returned,
 ///   none of the caller's functions runs on a client thread and none starts.
+/// - `LocalIllegalStateError`, from the `_err` twin only, while the client still owes callbacks of
+///   its callback queue (the bindings header's preamble, on `_destroy_err`): the handle stays
+///   valid, to be destroyed once they ran. `_destroy` itself drops them.
 ///
 /// # Safety
 ///
@@ -1523,7 +1497,6 @@ mod tests {
             );
             // The handle stays valid.
             assert_eq!(kafka_admin_Admin__execute_callbacks(admin), 0);
-            assert_eq!(kafka_admin_Admin__pending_callbacks(admin), 0);
             kafka_common_KafkaFuture_destroy(derived);
             kafka_common_KafkaFuture_destroy(names);
             kafka_admin_ListTopicsResult_destroy(result);

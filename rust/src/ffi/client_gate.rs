@@ -115,6 +115,16 @@ fn kinds_in(state: u64) -> String {
         .join(", ")
 }
 
+/// The error of a `_destroy` (`export`) refused because C functions of the
+/// caller's, the ones counted in `state`, run on the client's threads.
+fn function_runs(export: &str, state: u64) -> Error {
+    Error::local_illegal_state(format!(
+        "{export} called while a function of the caller's runs on one of the client's threads ({}): a client may be \
+         destroyed only when none of its functions runs, so destroy it once that function returned",
+        kinds_in(state)
+    ))
+}
+
 /// One call into the C API on the current thread ([`in_call`]).
 struct CallFrame {
     /// The export.
@@ -160,6 +170,17 @@ pub(crate) fn in_call<R>(name: &'static str, handle: usize, body: impl FnOnce() 
 /// on any handle: a thread of the caller's, not one of a client's own.
 pub(crate) fn is_in_call() -> bool {
     !CALLS.with(Cell::get).is_null()
+}
+
+/// Whether the innermost call on the current thread is an `_err` twin, the
+/// form `confluent_kafka_bindings.h` declares: it reports a failed type
+/// precondition through `out_err`, where the entry point itself, the form
+/// `confluent_kafka.h` declares, aborts the process.
+pub(crate) fn in_err_twin() -> bool {
+    let innermost = CALLS.with(Cell::get);
+    // SAFETY: As in `mark_call_on`: a non-null `innermost` is the frame of a call still running on
+    // this thread, so it is alive.
+    !innermost.is_null() && unsafe { &*innermost }.name.ends_with("_err")
 }
 
 /// Records that the innermost call on the current thread works on the client
@@ -258,6 +279,37 @@ impl ClientGate {
     /// `running_callback` says. Otherwise returns the `IllegalStateError`
     /// saying what runs, and the client stays unreleased.
     pub(crate) fn release(&self, export: &str, handle: Range<usize>, running_callback: bool) -> Result<(), Error> {
+        self.check_outside(export, &handle, running_callback)?;
+        match self.state.compare_exchange(0, RELEASED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            Err(state) if state & RELEASED != 0 => Ok(()),
+            Err(state) => Err(function_runs(export, state)),
+        }
+    }
+
+    /// The part of [`release`](Self::release) about the other threads, without
+    /// the release: fails while a C function of the caller's runs on one of
+    /// the client's threads. It changes nothing, and one may start right
+    /// after it, which `release` then refuses.
+    pub(crate) fn check_no_function_runs(&self, export: &str) -> Result<(), Error> {
+        let state = self.state.load(Ordering::Acquire);
+        if state & !RELEASED != 0 {
+            Err(function_runs(export, state))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The part of [`release`](Self::release) about the calling thread: fails
+    /// while it is inside a C function of the caller's that the client runs,
+    /// inside another call on the client, or inside one of its callbacks
+    /// (`running_callback`). It changes nothing.
+    pub(crate) fn check_outside(
+        &self,
+        export: &str,
+        handle: &Range<usize>,
+        running_callback: bool,
+    ) -> Result<(), Error> {
         const AFTER: &str = "a client may not be destroyed from inside one of its own calls, callbacks or \
                              functions: destroy it once that call returned";
         let address = self.address();
@@ -271,7 +323,7 @@ impl ClientGate {
                 kinds_in(own)
             )));
         }
-        if let Some(call) = call_on(address, &handle, export) {
+        if let Some(call) = call_on(address, handle, export) {
             return Err(Error::local_illegal_state(format!(
                 "{export} called from inside {call} on the same client: {AFTER}"
             )));
@@ -281,16 +333,7 @@ impl ClientGate {
                 "{export} called from inside one of the client's callbacks: {AFTER}"
             )));
         }
-        match self.state.compare_exchange(0, RELEASED, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(()),
-            Err(state) if state & RELEASED != 0 => Ok(()),
-            Err(state) => Err(Error::local_illegal_state(format!(
-                "{export} called while a function of the caller's runs on one of the client's threads ({}): a \
-                 client may be destroyed only when none of its functions runs, so close it and call its \
-                 __execute_callbacks until its __pending_callbacks reads 0 first",
-                kinds_in(state)
-            ))),
-        }
+        Ok(())
     }
 
     /// Whether [`release`](Self::release) succeeded.
@@ -391,7 +434,7 @@ mod tests {
             error.to_string().contains(
                 "kafka_producer_KafkaProducer_destroy called while a function of the caller's runs on one of \
                  the client's threads (partitioner): a client may be destroyed only when none of its functions \
-                 runs, so close it and call its __execute_callbacks until its __pending_callbacks reads 0 first"
+                 runs, so destroy it once that function returned"
             ),
             "{error}"
         );

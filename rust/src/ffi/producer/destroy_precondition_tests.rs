@@ -42,19 +42,20 @@ use crate::ffi::producer::kafka_producer::{
     kafka_producer_KafkaProducer_new, kafka_producer_KafkaProducer_t,
 };
 use crate::ffi::producer::mock_producer::{
-    kafka_producer_MockProducer__as_Producer, kafka_producer_MockProducer_destroy_err, kafka_producer_MockProducer_t,
-    kafka_producer_MockProducer_with_options, kafka_producer_MockProducerOptions_destroy,
-    kafka_producer_MockProducerOptionsBuilder_build, kafka_producer_MockProducerOptionsBuilder_destroy,
-    kafka_producer_MockProducerOptionsBuilder_new, kafka_producer_MockProducerOptionsBuilder_set_auto_complete,
-    kafka_producer_MockProducerOptionsBuilder_set_cluster, kafka_producer_MockProducerOptionsBuilder_set_partitioner,
+    kafka_producer_MockProducer__as_Producer, kafka_producer_MockProducer_destroy,
+    kafka_producer_MockProducer_destroy_err, kafka_producer_MockProducer_t, kafka_producer_MockProducer_with_options,
+    kafka_producer_MockProducerOptions_destroy, kafka_producer_MockProducerOptionsBuilder_build,
+    kafka_producer_MockProducerOptionsBuilder_destroy, kafka_producer_MockProducerOptionsBuilder_new,
+    kafka_producer_MockProducerOptionsBuilder_set_auto_complete, kafka_producer_MockProducerOptionsBuilder_set_cluster,
+    kafka_producer_MockProducerOptionsBuilder_set_partitioner,
     kafka_producer_MockProducerOptionsBuilder_set_value_serializer,
 };
 use crate::ffi::producer::partitioner::kafka_producer_Partitioner_new;
 use crate::ffi::producer::producer_config::{kafka_producer_ProducerConfig_destroy, kafka_producer_ProducerConfig_new};
 use crate::ffi::producer::producer_record::{kafka_producer_ProducerRecord_destroy, kafka_producer_ProducerRecord_new};
 use crate::ffi::producer::{
-    kafka_producer_Producer__execute_callbacks, kafka_producer_Producer__pending_callbacks,
-    kafka_producer_Producer__set_callbacks_notify, kafka_producer_Producer_send_cb, kafka_producer_Producer_t,
+    kafka_producer_Producer__execute_callbacks, kafka_producer_Producer__set_callbacks_notify,
+    kafka_producer_Producer_send_cb, kafka_producer_Producer_t,
 };
 use crate::ffi::util::{box_string_map, kafka_Bytes_t, kafka_Map_destroy};
 
@@ -242,7 +243,8 @@ unsafe fn assert_destroy_refused(err: *mut kafka_common_Error_t, export: &str, r
             message,
             format!(
                 "{export} called while a function of the caller's runs on one of the client's threads \
-                 ({running}): a client may be destroyed only when none of its functions runs, so close it and call its __execute_callbacks until its __pending_callbacks reads 0 first"
+                 ({running}): a client may be destroyed only when none of its functions runs, so destroy it once that \
+                 function returned"
             )
         );
         kafka_common_Error_destroy(err);
@@ -405,12 +407,9 @@ fn no_c_partitioner_call_starts_after_the_destroy() {
         send_on_a_thread(view, &sent).join().unwrap();
         state.blocking.wait_calls(1);
 
-        let mut err = std::ptr::null_mut();
-        kafka_producer_MockProducer_destroy_err(producer, &raw mut err);
-        assert!(
-            err.is_null(),
-            "nothing of the caller's runs: the serializer only awaits its report"
-        );
+        // Nothing of the caller's runs: the serializer only awaits its report. The entry point
+        // drops the completion the send still owes, which the `_err` twin would refuse to.
+        kafka_producer_MockProducer_destroy(producer);
 
         let bytes = kafka_Bytes_t::from_slice(b"v");
         kafka_common_serialization_Serializer__set_callback_result(
@@ -614,14 +613,20 @@ fn the_notify_hook_may_not_destroy_its_own_producer() {
         );
         // The handle stays valid: the queued completion still fires.
         pump_until(view, &sent, 1);
-        // No hook call left running: the destroy below is not refused for one.
-        while kafka_producer_Producer__pending_callbacks(view) != 0 {
+        // The destroy is refused while the hook call still runs or a callback is owed: run what is
+        // queued and try again.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
             kafka_producer_Producer__execute_callbacks(view);
+            let mut err = std::ptr::null_mut();
+            kafka_producer_KafkaProducer_destroy_err(producer, &raw mut err);
+            if err.is_null() {
+                break;
+            }
+            kafka_common_Error_destroy(err);
+            assert!(Instant::now() < deadline, "destroyed once the hook returned");
             std::thread::yield_now();
         }
-        let mut err = std::ptr::null_mut();
-        kafka_producer_KafkaProducer_destroy_err(producer, &raw mut err);
-        assert!(err.is_null(), "destroyed once the hook returned");
         wait_stopped(stopped);
     }
 }
@@ -744,9 +749,9 @@ fn the_notify_hook_fired_inside_a_call_may_not_destroy_its_client() {
         blocking_send(view, true);
         assert_eq!(state.refusal(), inline_refusal("notify hook"));
 
-        let mut err = std::ptr::null_mut();
-        kafka_producer_MockProducer_destroy_err(producer, &raw mut err);
-        assert!(err.is_null(), "destroyed once the send returned");
+        // Destroyed once the send returned: the entry point drops the callback never pumped,
+        // which the `_err` twin would refuse to.
+        kafka_producer_MockProducer_destroy(producer);
         wait_stopped(stopped);
     }
 }
@@ -1386,7 +1391,6 @@ fn destroy_refused_in_a_callback_run_by_a_get(class: Class) {
                 assert!(!value.is_null(), "the get returns the record's metadata");
             },
         }
-        assert_eq!(kafka_producer_Producer__pending_callbacks(view), 0, "the callback reported");
         kafka_common_KafkaFuture_destroy(future);
         destroy_after_the_call(producer, class, stopped);
     }

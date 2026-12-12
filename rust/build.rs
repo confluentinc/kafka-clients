@@ -416,7 +416,7 @@ mod c_program_header {
  *
  * The functions and types that confluent_kafka_bindings.h declares and
  * confluent_kafka.h leaves out: each client's callback queue
- * (__execute_callbacks, __pending_callbacks, __set_callbacks_notify) and what
+ * (__execute_callbacks, __set_callbacks_notify) and what
  * puts a job on it (the `_cb` functions, the asynchronous callback
  * constructors and the functions their methods report through).
  *
@@ -557,14 +557,19 @@ mod bindings_header {
  * naming the twin for a twin.
  *
  * A client's _destroy_err (a KafkaProducer's, a KafkaConsumer's, an admin
- * client's, a mock's) never blocks and never runs a callback: it releases
- * the handle and drops the callbacks and _cb completions still queued,
- * which never fire. It never waits, and it is a violated precondition,
- * reported as a kafka_common_Error_LOCAL_ILLEGAL_STATE with the handle
- * staying valid, in two cases. One is destroying a client while one of the
- * caller's functions runs on one of the client's threads (its notify hook, a
- * C partitioner, serializer or deserializer): destroy it once that function
- * returned. The other is destroying it on a thread that is inside the
+ * client's, a mock's) never blocks and never runs a callback. It never
+ * waits, and it is a violated precondition, reported as a
+ * kafka_common_Error_LOCAL_ILLEGAL_STATE with the handle staying valid, in
+ * three cases. One is destroying a client that still owes callbacks: queued
+ * and not yet run by __execute_callbacks, running in one, still to be queued
+ * by an operation in progress (a `_cb` call, a
+ * kafka_common_KafkaFuture_get_cb on one of its futures, owed until that
+ * future completes, a send_cb still queued), or announced by a call of the
+ * notify hook that has not returned yet: run them with __execute_callbacks
+ * and destroy it once it owes none. Another is destroying a client while one
+ * of the caller's functions runs on one of the client's threads (its notify
+ * hook, a C partitioner, serializer or deserializer): destroy it once that
+ * function returned. The last is destroying it on a thread that is inside the
  * client: from inside a callback the client runs (one that a blocking call
  * such as flush, close, a transaction call, poll, a commit or unsubscribe
  * runs on the calling thread, one run by __execute_callbacks, one run by a
@@ -575,8 +580,10 @@ mod bindings_header {
  * while one of its calls or callbacks runs, and the call around the destroy
  * would go on with the freed handle. Destroying another client from there is
  * allowed, and so is destroying this one once the call or the drain
- * returned. Once _destroy_err returned, none of the caller's
- * functions runs on a client thread and none starts. Any
+ * returned. Once _destroy_err returned without an error, none of the
+ * caller's functions runs on a client thread and none starts, and a callback
+ * the client queues by itself from then on (a delivery callback) never
+ * fires. Any
  * use of the handle afterwards, a late __set_callback_result included, is the
  * caller's error and cannot be detected. The client's event loop then finishes by
  * itself, as Java's I/O thread outlives a collected client: a producer sends
@@ -587,10 +594,10 @@ mod bindings_header {
  * running, so its blocking get still answers. A binding keeps the client
  * reachable while a future is outstanding or a callback delivered by its pump
  * has not fired, so its garbage collector destroys the client only when
- * nobody is listening; its close() closes the client and pumps
- * __execute_callbacks until __pending_callbacks reads 0 (with no call of its
- * own in flight) before it destroys it: each callback fires at most once, and
- * exactly once that way.
+ * nobody is listening; it keeps pumping __execute_callbacks until the client
+ * is destroyed, also once its close() has closed the client, and tries a
+ * destroy refused for callbacks still owed again after the next pump: each
+ * callback fires at most once, and exactly once that way.
  *
  * A panic that is a bug may leave the handle it happened on in an
  * inconsistent state: destroy that handle and create a new one. Later calls
@@ -666,8 +673,8 @@ mod bindings_header {
  * the same types. C programs use confluent_kafka.h, whose infallible functions
  * return their values directly and abort the process on a caught panic. It
  * declares the blocking functions and the synchronous callbacks only: each
- * client's callback queue (__execute_callbacks, __pending_callbacks,
- * __set_callbacks_notify) and what puts a job on it (the `_cb` functions,
+ * client's callback queue (__execute_callbacks, __set_callbacks_notify) and
+ * what puts a job on it (the `_cb` functions,
  * kafka_producer_Callback_new_async and
  * kafka_common_KafkaFuture_BaseFunction_new_async, and the
  * __set_callback_result their methods report through) are declared here

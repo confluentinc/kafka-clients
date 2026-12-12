@@ -36,7 +36,7 @@ the multilanguage tests.
   (`kafka_consumer_Consumer__set_callback_result`), as a C serializer or
   deserializer does on its handle. The non-blocking form of each operation
   (its `_cb` twin), the per-client callback queue those complete through
-  (`<Client>__execute_callbacks`, `__pending_callbacks`,
+  (`<Client>__execute_callbacks`,
   `__set_callbacks_notify`) and the asynchronous delivery callback and future
   function are for language bindings: `confluent_kafka_bindings.h` declares
   them, `confluent_kafka.h` does not (`cargo xtask lint-custom`,
@@ -48,7 +48,8 @@ the multilanguage tests.
   leaves its group, an admin client's pending calls complete or time out).
   It never waits, and it is a violated precondition that aborts the process
   (the bindings header reports it through `out_err` and leaves the handle
-  valid) in two cases: destroying a client while one of your functions runs
+  valid, and also fails that way while the client still owes callbacks of its
+  queue) in two cases: destroying a client while one of your functions runs
   on one of its threads (a delivery callback, the function of a future, a C
   partitioner, serializer or
   deserializer), and destroying it on a thread that is inside the client.

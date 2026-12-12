@@ -386,7 +386,7 @@ impl Client {
         F: Future<Output = ()> + Send + 'static,
     {
         let runtime = Arc::clone(&self.runtime);
-        // The callback the task queues is owed from now (`__pending_callbacks`).
+        // The callback the task queues is owed from now (`CallbackQueue::outstanding`).
         let ticket = self.delivery.queue.ticket();
         drop(spawn_callback_task(&self.runtime, async move {
             let _running = runtime;
@@ -515,11 +515,7 @@ impl ConsumerClassHandle {
         // SAFETY: Per this function's `# Safety`, `handle` is a live handle, read here only.
         let live = unsafe { &*handle };
         let queue = &live.client.delivery.queue;
-        if let Err(error) = queue.gate().release(
-            export,
-            crate::ffi::client_gate::handle_range(live),
-            queue.is_executing_on_current_thread(),
-        ) {
+        if let Err(error) = queue.release_gate(export, crate::ffi::client_gate::handle_range(live)) {
             fail(error);
         }
         // SAFETY: Per this function's `# Safety`, `handle` is the `Box::into_raw` of a
@@ -6410,32 +6406,6 @@ pub unsafe extern "C" fn kafka_consumer_Consumer__execute_callbacks(self_: *cons
     // alive for this call: a callback of the drain cannot destroy it (the client gate refuses a
     // `_destroy` inside a call on the client).
     unsafe { client_ref(self_, "self_") }.delivery.queue.execute()
-}
-
-/// How many callbacks the client still owes: queued and not yet run by
-/// `kafka_consumer_Consumer__execute_callbacks`, running in one, or still to be queued by
-/// an operation in progress (a `_cb` call, a `kafka_common_KafkaFuture_get_cb`
-/// on one of its futures, owed until that future completes), and a call of the notify hook announcing queued callbacks until it returned. It never waits.
-///
-/// A binding that runs every callback before the consumer's `_destroy`
-/// (which runs none) drains until this reads 0 once its close has completed
-/// and no call of its own into the client is in flight: nothing is queued
-/// after that, so no completion is left for the destroy to drop, and no notify hook call runs to make the destroy fail.
-///
-/// # Returns
-///
-/// The count, at most `INT32_MAX`.
-///
-/// # Safety
-///
-/// `self_` must be a live handle.
-#[ffi_guard]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kafka_consumer_Consumer__pending_callbacks(self_: *const kafka_consumer_Consumer_t) -> i32 {
-    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `client_ref` requires;
-    // the reference is used only within this call.
-    let outstanding = unsafe { client_ref(self_, "self_") }.delivery().queue.outstanding();
-    i32::try_from(outstanding).unwrap_or(i32::MAX)
 }
 
 /// Installs the hook fired once each time the callback vector goes from

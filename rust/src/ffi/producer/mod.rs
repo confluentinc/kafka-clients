@@ -376,7 +376,7 @@ enum SubmitRequest {
         opaque: SendPtr,
         /// The record's own opaque, for the metadata of its future.
         record_opaque: usize,
-        /// `cb`'s completion is owed from the queueing on (`__pending_callbacks`).
+        /// `cb`'s completion is owed from the queueing on (`CallbackQueue::outstanding`).
         ticket: Ticket,
     },
     /// A marker placed behind a set of queued sends.
@@ -466,7 +466,7 @@ impl Client {
         F: Future<Output = ()> + Send + 'static,
     {
         let runtime = Arc::clone(&self.runtime);
-        // The callback the task queues is owed from now (`__pending_callbacks`).
+        // The callback the task queues is owed from now (`CallbackQueue::outstanding`).
         let ticket = self.queue.ticket();
         let task = spawn_callback_task(&self.runtime, async move {
             let _running = runtime;
@@ -1176,12 +1176,9 @@ where
     /// serializer or partitioner) runs on one of its threads
     /// ([`ClientGate::release`]).
     pub(crate) fn release(&self, export: &str) -> Result<(), Error> {
-        let queue = &self.client.queue;
-        queue.gate().release(
-            export,
-            crate::ffi::client_gate::handle_range(self),
-            queue.is_executing_on_current_thread(),
-        )
+        self.client
+            .queue
+            .release_gate(export, crate::ffi::client_gate::handle_range(self))
     }
 
     /// Releases the handle without waiting and without running a callback
@@ -3653,32 +3650,6 @@ pub unsafe extern "C" fn kafka_producer_Producer__execute_callbacks(self_: *cons
     // alive for this call: a callback of the drain cannot destroy it (the client gate refuses a
     // `_destroy` inside a call on the client).
     unsafe { client_ref(self_, "self_") }.queue.execute()
-}
-
-/// How many callbacks the client still owes: queued and not yet run by
-/// `kafka_producer_Producer__execute_callbacks`, running in one, or still to be queued by
-/// an operation in progress (a `_cb` call, a `kafka_common_KafkaFuture_get_cb`
-/// on one of its futures, owed until that future completes, a `send_cb` still queued), and a call of the notify hook announcing queued callbacks until it returned. It never waits.
-///
-/// A binding that runs every callback before the producer's `_destroy`
-/// (which runs none) drains until this reads 0 once its close has completed
-/// and no call of its own into the client is in flight: nothing is queued
-/// after that, so no completion is left for the destroy to drop, and no notify hook call runs to make the destroy fail.
-///
-/// # Returns
-///
-/// The count, at most `INT32_MAX`.
-///
-/// # Safety
-///
-/// `self_` must be a live view.
-#[ffi_guard]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kafka_producer_Producer__pending_callbacks(self_: *const kafka_producer_Producer_t) -> i32 {
-    // SAFETY: Per this function's `# Safety`, `self_` is a live view, as `client_ref` requires;
-    // the reference is used only within this call.
-    let outstanding = unsafe { client_ref(self_, "self_") }.queue.outstanding();
-    i32::try_from(outstanding).unwrap_or(i32::MAX)
 }
 
 /// Installs the hook fired once each time the callback vector goes from

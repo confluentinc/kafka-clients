@@ -22,8 +22,7 @@
 //! own functions and everything that puts a job on it are therefore declared
 //! for bindings only:
 //!
-//! - `<Client>__execute_callbacks`, `<Client>__pending_callbacks` and
-//!   `<Client>__set_callbacks_notify`;
+//! - `<Client>__execute_callbacks` and `<Client>__set_callbacks_notify`;
 //! - every `_cb` function, whose completion is queued;
 //! - every `_new_async` constructor of an interface, whose methods are queued
 //!   with a `callback_id`, and every `__set_callback_result` such a method
@@ -41,7 +40,7 @@
 use std::collections::BTreeSet;
 
 /// The suffixes of a client's callback queue functions.
-const QUEUE_SUFFIXES: [&str; 3] = ["__execute_callbacks", "__pending_callbacks", "__set_callbacks_notify"];
+const QUEUE_SUFFIXES: [&str; 2] = ["__execute_callbacks", "__set_callbacks_notify"];
 
 /// The suffix of a function whose completion is queued.
 const CB_SUFFIX: &str = "_cb";
@@ -162,7 +161,7 @@ mod tests {
     fn test_the_queue_functions_and_what_feeds_the_queue_are_bindings_only() {
         for name in [
             "kafka_producer_Producer__execute_callbacks",
-            "kafka_consumer_Consumer__pending_callbacks",
+            "kafka_consumer_Consumer__execute_callbacks",
             "kafka_admin_Admin__set_callbacks_notify",
             "kafka_producer_Producer_flush_cb",
             "kafka_common_KafkaFuture_get_cb",

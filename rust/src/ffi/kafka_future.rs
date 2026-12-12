@@ -828,7 +828,7 @@ unsafe fn get_cb(
         // holds, as a client-less one would be.
         (Some(_), Some(queue)) if queue.is_released() => deliver(cb, inner.resolve_now(), opaque),
         (Some(runtime), Some(queue)) => {
-            // The completion is owed from now (`__pending_callbacks`) until the task queued it.
+            // The completion is owed from now (`CallbackQueue::outstanding`) until the task queued it.
             let ticket = queue.ticket();
             let pending = PendingGet { fn_name, cb, opaque, inner, queue, delivered: false };
             spawn_callback_task(&runtime, async move {
