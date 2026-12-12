@@ -235,7 +235,7 @@ class _Completion:
         if outcome is not None:
             keep = self._keep
             if keep is not None and not keep._hold_rethrown(self, outcome):
-                self._keep = None
+                self._let_go()
         self.outcome = outcome
         waiter = self._waiter
         if waiter is not None:
@@ -273,9 +273,14 @@ class _Completion:
         return failure
 
     def _let_go(self) -> None:
-        """A rethrown record whose callback can no longer fire (the close
-        completed) lets go of the producer."""
+        """A rethrown record whose callback cannot fire (the core never owed
+        it, or the close completed) lets go of the producer, and of the
+        callback: the extension keeps this object until the producer is
+        destroyed (the delivery context of a send that failed), and a callback
+        that refers to the producer, as one that closes it does, would keep it
+        from ever being collected and destroyed."""
         self._keep = None
+        self._callback = None
 
 
 def _run_completions(ref: weakref.ReferenceType[Producer[Any, Any]], c_producer: int,

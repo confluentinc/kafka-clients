@@ -363,13 +363,16 @@ def test_a_rethrown_record_whose_callback_is_never_owed_does_not_hold_the_produc
         monkeypatch: pytest.MonkeyPatch) -> None:
     # A record rejected before the append (here a close racing the metadata
     # wait, "Producer closed while send in progress") never fires its callback,
-    # as Java's doSend: it does not hold the producer, closed or not.
+    # as Java's doSend: it does not hold the producer, closed or not. Nor does
+    # its callback, which refers to the producer here, as one that closes it
+    # does: the extension keeps the record's completion until the destroy, so a
+    # callback left on it would keep the producer from ever being destroyed.
     fake = FakeSendCb(monkeypatch, "refused")
     gc.collect()
     _, destroyed, _ = _counters()
     p = KafkaProducer(configs=UNREACHABLE)
     try:
-        p.send(record=RECORD, callback=lambda **kwargs: None)
+        p.send(record=RECORD, callback=lambda producer=p, **kwargs: None)
     except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
         refused.__traceback__ = None
     else:
@@ -385,18 +388,20 @@ def test_a_rethrown_record_whose_callback_is_never_owed_does_not_hold_the_produc
 def test_a_rethrown_async_record_holds_the_producer_only_while_its_callback_is_owed(
         monkeypatch: pytest.MonkeyPatch) -> None:
     # The asyncio producer follows the same rule: an owed callback keeps the
-    # producer until it fired, a never-owed one does not.
+    # producer until it fired, a never-owed one does not, although the callback
+    # refers to the producer.
     for refusal, owed in ((OWED, True), (None, False)):
         fake = FakeSendCb(monkeypatch, "refused", *([refusal] if refusal else []))
         gc.collect()
         fired: list[Exception | None] = []
 
-        def callback(*, metadata: RecordMetadata, exception: Exception | None,
-                     **kwargs: Any) -> None:
-            fired.append(exception)
-
         async def body() -> weakref.ReferenceType[Any]:
             p = AsyncKafkaProducer(configs=UNREACHABLE)
+
+            def callback(*, metadata: RecordMetadata, exception: Exception | None,
+                         producer: Any = p, **kwargs: Any) -> None:
+                fired.append(exception)
+
             try:
                 await p.send(record=RECORD, callback=callback)
             except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
@@ -469,13 +474,14 @@ def test_a_send_from_a_callback_rejected_before_the_append_lets_go_of_its_produc
 def test_a_rethrown_record_lets_go_of_the_producer_once_the_close_completed(
         monkeypatch: pytest.MonkeyPatch) -> None:
     # Once close() completed no callback can fire, so a rethrown record whose
-    # owed callback never fired lets go.
+    # owed callback never fired lets go, of the producer and of its callback,
+    # which refers to the producer here.
     fake = FakeSendCb(monkeypatch, "refused", OWED)
     gc.collect()
     _, destroyed, _ = _counters()
     p = KafkaProducer(configs=UNREACHABLE)
     try:
-        p.send(record=RECORD, callback=lambda **kwargs: None)
+        p.send(record=RECORD, callback=lambda producer=p, **kwargs: None)
     except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
         refused.__traceback__ = None
     else:

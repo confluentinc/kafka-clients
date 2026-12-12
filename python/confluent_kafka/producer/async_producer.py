@@ -363,12 +363,17 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
                 producer._rethrown.discard(self)
 
     def _let_go(self) -> None:
-        """A rethrown record whose callback can no longer fire (the close
-        completed) holds the producer weakly from now on."""
+        """A rethrown record whose callback cannot fire (the core never owed
+        it, or the close completed) holds the producer weakly from now on, and
+        lets go of the callback: the extension keeps this object until the
+        producer is destroyed (the delivery context of a send that failed), and
+        a callback that refers to the producer would keep it from ever being
+        collected and destroyed."""
         producer = self._producer
         if producer is not None:
             self._producer_ref = weakref.ref(producer)
             self._producer = None
+        self._callback = None
 
     def __call__(self, metadata_tuple: MetadataTuple | None, error: int,
                  callback_id: int) -> bool | None:
