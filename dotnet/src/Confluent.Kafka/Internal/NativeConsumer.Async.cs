@@ -79,15 +79,20 @@ internal sealed partial class NativeConsumer
     }
 
     private delegate void NativePartitionsCb(
-        SafeConsumerHandle consumer, IntPtr partitions, NativeMethods.ConsumerVoidCallback cb, IntPtr opaque);
+        SafeConsumerHandle consumer,
+        IntPtr partitions,
+        IntPtr cancellationToken,
+        NativeMethods.ConsumerVoidCallback cb,
+        IntPtr opaque);
 
     private delegate void NativeMockPartitionsCb(
-        IntPtr mock, IntPtr partitions, NativeMethods.ConsumerVoidCallback cb, IntPtr opaque);
+        IntPtr mock, IntPtr partitions, IntPtr cancellationToken, NativeMethods.ConsumerVoidCallback cb, IntPtr opaque);
 
     private delegate void NativeSubscribeWithListenerCb(
         SafeConsumerHandle consumer,
         IntPtr subscription,
         IntPtr listener,
+        IntPtr cancellationToken,
         NativeMethods.ConsumerVoidCallback cb,
         IntPtr opaque);
 
@@ -113,7 +118,7 @@ internal sealed partial class NativeConsumer
                 s_void,
                 (arguments, opaque) =>
                     NativeMethods.ConsumerSubscribeWithTopicsCb(
-                        _handle, arguments.StringList(snapshot), ConsumerCompletion.Void, opaque),
+                        _handle, arguments.StringList(snapshot), IntPtr.Zero, ConsumerCompletion.Void, opaque),
                 error => SettleListener(null, error == IntPtr.Zero, Unsubscribes(snapshot)),
                 subscribes: true),
             AsyncOperation.Subscribe,
@@ -152,7 +157,7 @@ internal sealed partial class NativeConsumer
                 s_void,
                 (arguments, opaque) =>
                     NativeMethods.ConsumerSubscribeWithPatternCb(
-                        _handle, arguments.SubscriptionPattern(patternText), ConsumerCompletion.Void, opaque),
+                        _handle, arguments.SubscriptionPattern(patternText), IntPtr.Zero, ConsumerCompletion.Void, opaque),
                 error => SettleListener(null, error == IntPtr.Zero, notRegistered: false),
                 subscribes: true),
             AsyncOperation.Subscribe,
@@ -258,7 +263,7 @@ internal sealed partial class NativeConsumer
                     IntPtr listenerHandle = registration.NewHandle();
                     try
                     {
-                        subscribe(_handle, nativeSubscription, listenerHandle, ConsumerCompletion.Void, opaque);
+                        subscribe(_handle, nativeSubscription, listenerHandle, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                     }
                     finally
                     {
@@ -302,7 +307,7 @@ internal sealed partial class NativeConsumer
                     bool added = false;
                     try
                     {
-                        call(_handle.DangerousAddRefClass(ref added), list, ConsumerCompletion.Void, opaque);
+                        call(_handle.DangerousAddRefClass(ref added), list, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                     }
                     finally
                     {
@@ -323,7 +328,7 @@ internal sealed partial class NativeConsumer
         RefuseInsideACallback();
         return Finish(
             Submit(cancellationToken, s_void, (_, opaque) =>
-                NativeMethods.ConsumerUnsubscribeCb(_handle, ConsumerCompletion.Void, opaque)),
+                NativeMethods.ConsumerUnsubscribeCb(_handle, IntPtr.Zero, ConsumerCompletion.Void, opaque)),
             AsyncOperation.Unsubscribe,
             cancellationToken);
     }
@@ -387,6 +392,7 @@ internal sealed partial class NativeConsumer
                     _handle,
                     arguments.TopicPartition(partition.Topic(), partition.Partition()),
                     offset,
+                    IntPtr.Zero,
                     ConsumerCompletion.Void,
                     opaque)),
             AsyncOperation.Seek,
@@ -413,6 +419,7 @@ internal sealed partial class NativeConsumer
                     arguments.TopicPartition(partition.Topic(), partition.Partition()),
                     arguments.OffsetAndMetadata(
                         offsetAndMetadata.Offset(), offsetAndMetadata.LeaderEpoch() ?? -1, offsetAndMetadata.Metadata()),
+                    IntPtr.Zero,
                     ConsumerCompletion.Void,
                     opaque)),
             AsyncOperation.Seek,
@@ -440,6 +447,7 @@ internal sealed partial class NativeConsumer
                 (arguments, opaque) => NativeMethods.ConsumerCurrentLagCb(
                     _handle,
                     arguments.TopicPartition(partition.Topic(), partition.Partition()),
+                    IntPtr.Zero,
                     ConsumerCompletion.OptionalScalar,
                     opaque),
                 kind: UseKind.UnownedOnMock),
@@ -452,7 +460,7 @@ internal sealed partial class NativeConsumer
             ? RouteAsync(cancellationToken, handle => handle.CommitAsync())
             : Finish(
                 Submit(cancellationToken, s_void, (_, opaque) =>
-                    NativeMethods.ConsumerCommitAsyncCb(_handle, ConsumerCompletion.Void, opaque)),
+                    NativeMethods.ConsumerCommitAsyncCb(_handle, IntPtr.Zero, ConsumerCompletion.Void, opaque)),
                 AsyncOperation.CommitAsync,
                 cancellationToken);
 
@@ -542,12 +550,12 @@ internal sealed partial class NativeConsumer
                         if (snapshot is null)
                         {
                             NativeMethods.ConsumerCommitAsyncWithCallbackCb(
-                                _handle, callbackHandle, ConsumerCompletion.Void, opaque);
+                                _handle, callbackHandle, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                         }
                         else
                         {
                             NativeMethods.ConsumerCommitAsyncWithOffsetsCallbackCb(
-                                _handle, map, callbackHandle, ConsumerCompletion.Void, opaque);
+                                _handle, map, callbackHandle, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                         }
                     }
                     finally
@@ -583,7 +591,7 @@ internal sealed partial class NativeConsumer
         ConsumerCompletion<IntPtr> completion = Submit(
             cancellationToken,
             s_records,
-            (_, opaque) => NativeMethods.ConsumerPollCb(_handle, timeoutMs, ConsumerCompletion.Pointer, opaque),
+            (_, opaque) => NativeMethods.ConsumerPollCb(_handle, timeoutMs, IntPtr.Zero, ConsumerCompletion.Pointer, opaque),
             atPoll: true);
         return CompletePoll(completion, key, value, slots: null, cancellationToken);
     }
@@ -600,7 +608,7 @@ internal sealed partial class NativeConsumer
         ConsumerCompletion<IntPtr> completion = Submit(
             cancellationToken,
             s_records,
-            (_, opaque) => NativeMethods.ConsumerPollCb(_handle, timeoutMs, ConsumerCompletion.Pointer, opaque),
+            (_, opaque) => NativeMethods.ConsumerPollCb(_handle, timeoutMs, IntPtr.Zero, ConsumerCompletion.Pointer, opaque),
             atPoll: true);
         return CompletePoll<TKey, TValue>(completion, key: null, value: null, slots, cancellationToken);
     }
@@ -773,7 +781,7 @@ internal sealed partial class NativeConsumer
 
     public ValueTask DisposeAsync()
     {
-        if (_destroyed)
+        if (_tornDown)
         {
             return default;
         }
@@ -814,18 +822,19 @@ internal sealed partial class NativeConsumer
         return consumer;
     }
 
-    // The drain holds the handle weakly so that a consumer never closed can still reach its finalizer and be leaked
-    // with a warning. It is a use of the handle that a close does not refuse, since the close's own completion needs
-    // it; only the destroy does.
+    // The drain holds the handle weakly so that a consumer nothing refers to is collected, and destroyed. It is a use
+    // of the handle that a close does not refuse, since the close's own completion needs it.
     private static Func<int> DrainOf(SafeConsumerHandle handle, HandleUses uses)
     {
         WeakReference<SafeConsumerHandle> weak = new WeakReference<SafeConsumerHandle>(handle);
         return () =>
         {
-            if (!weak.TryGetTarget(out SafeConsumerHandle? target) || !uses.TryEnterUnlessDestroyed())
+            if (!weak.TryGetTarget(out SafeConsumerHandle? target))
             {
                 return 0;
             }
+
+            uses.Enter();
 
             try
             {
@@ -886,7 +895,7 @@ internal sealed partial class NativeConsumer
 
         return Finish(
             Submit(cancellationToken, s_void, (arguments, opaque) =>
-                call(_handle, arguments.TopicPartitionList(snapshot), ConsumerCompletion.Void, opaque)),
+                call(_handle, arguments.TopicPartitionList(snapshot), IntPtr.Zero, ConsumerCompletion.Void, opaque)),
             operation,
             cancellationToken);
     }
@@ -924,11 +933,11 @@ internal sealed partial class NativeConsumer
                 if (timeoutMs is long ms)
                 {
                     NativeMethods.ConsumerPositionWithTimeoutCb(
-                        _handle, topicPartition, ms, ConsumerCompletion.Scalar, opaque);
+                        _handle, topicPartition, ms, IntPtr.Zero, ConsumerCompletion.Scalar, opaque);
                 }
                 else
                 {
-                    NativeMethods.ConsumerPositionCb(_handle, topicPartition, ConsumerCompletion.Scalar, opaque);
+                    NativeMethods.ConsumerPositionCb(_handle, topicPartition, IntPtr.Zero, ConsumerCompletion.Scalar, opaque);
                 }
             }),
             AsyncOperation.Position,
@@ -940,11 +949,11 @@ internal sealed partial class NativeConsumer
             {
                 if (timeoutMs is long ms)
                 {
-                    NativeMethods.ConsumerCommitSyncWithTimeoutCb(_handle, ms, ConsumerCompletion.Void, opaque);
+                    NativeMethods.ConsumerCommitSyncWithTimeoutCb(_handle, ms, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                 }
                 else
                 {
-                    NativeMethods.ConsumerCommitSyncCb(_handle, ConsumerCompletion.Void, opaque);
+                    NativeMethods.ConsumerCommitSyncCb(_handle, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                 }
             }),
             AsyncOperation.Commit,
@@ -961,11 +970,11 @@ internal sealed partial class NativeConsumer
                 if (timeoutMs is long ms)
                 {
                     NativeMethods.ConsumerCommitSyncWithOffsetsTimeoutCb(
-                        _handle, offsets, ms, ConsumerCompletion.Void, opaque);
+                        _handle, offsets, ms, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                 }
                 else
                 {
-                    NativeMethods.ConsumerCommitSyncWithOffsetsCb(_handle, offsets, ConsumerCompletion.Void, opaque);
+                    NativeMethods.ConsumerCommitSyncWithOffsetsCb(_handle, offsets, IntPtr.Zero, ConsumerCompletion.Void, opaque);
                 }
             }),
             AsyncOperation.Commit,
@@ -985,11 +994,11 @@ internal sealed partial class NativeConsumer
                     if (timeoutMs is long ms)
                     {
                         NativeMethods.ConsumerCommittedWithTimeoutCb(
-                            _handle, list, ms, ConsumerCompletion.Pointer, opaque);
+                            _handle, list, ms, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                     else
                     {
-                        NativeMethods.ConsumerCommittedCb(_handle, list, ConsumerCompletion.Pointer, opaque);
+                        NativeMethods.ConsumerCommittedCb(_handle, list, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                 }),
             AsyncOperation.Committed,
@@ -1010,11 +1019,11 @@ internal sealed partial class NativeConsumer
                     if (timeoutMs is long ms)
                     {
                         NativeMethods.ConsumerOffsetsForTimesWithTimeoutCb(
-                            _handle, timestamps, ms, ConsumerCompletion.Pointer, opaque);
+                            _handle, timestamps, ms, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                     else
                     {
-                        NativeMethods.ConsumerOffsetsForTimesCb(_handle, timestamps, ConsumerCompletion.Pointer, opaque);
+                        NativeMethods.ConsumerOffsetsForTimesCb(_handle, timestamps, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                 }),
             AsyncOperation.OffsetsForTimes,
@@ -1036,17 +1045,17 @@ internal sealed partial class NativeConsumer
                     {
                         case (true, long ms):
                             NativeMethods.ConsumerBeginningOffsetsWithTimeoutCb(
-                                _handle, list, ms, ConsumerCompletion.Pointer, opaque);
+                                _handle, list, ms, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                             break;
                         case (true, null):
-                            NativeMethods.ConsumerBeginningOffsetsCb(_handle, list, ConsumerCompletion.Pointer, opaque);
+                            NativeMethods.ConsumerBeginningOffsetsCb(_handle, list, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                             break;
                         case (false, long ms):
                             NativeMethods.ConsumerEndOffsetsWithTimeoutCb(
-                                _handle, list, ms, ConsumerCompletion.Pointer, opaque);
+                                _handle, list, ms, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                             break;
                         default:
-                            NativeMethods.ConsumerEndOffsetsCb(_handle, list, ConsumerCompletion.Pointer, opaque);
+                            NativeMethods.ConsumerEndOffsetsCb(_handle, list, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                             break;
                     }
                 }),
@@ -1067,11 +1076,11 @@ internal sealed partial class NativeConsumer
                     if (timeoutMs is long ms)
                     {
                         NativeMethods.ConsumerPartitionsForWithTimeoutCb(
-                            _handle, utf8, ms, ConsumerCompletion.Pointer, opaque);
+                            _handle, utf8, ms, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                     else
                     {
-                        NativeMethods.ConsumerPartitionsForCb(_handle, utf8, ConsumerCompletion.Pointer, opaque);
+                        NativeMethods.ConsumerPartitionsForCb(_handle, utf8, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                 }),
             AsyncOperation.PartitionsFor,
@@ -1088,11 +1097,11 @@ internal sealed partial class NativeConsumer
                 {
                     if (timeoutMs is long ms)
                     {
-                        NativeMethods.ConsumerListTopicsWithTimeoutCb(_handle, ms, ConsumerCompletion.Pointer, opaque);
+                        NativeMethods.ConsumerListTopicsWithTimeoutCb(_handle, ms, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                     else
                     {
-                        NativeMethods.ConsumerListTopicsCb(_handle, ConsumerCompletion.Pointer, opaque);
+                        NativeMethods.ConsumerListTopicsCb(_handle, IntPtr.Zero, ConsumerCompletion.Pointer, opaque);
                     }
                 }),
             AsyncOperation.ListTopics,
@@ -1105,7 +1114,7 @@ internal sealed partial class NativeConsumer
             return new ValueTask(Task.FromCanceled(cancellationToken));
         }
 
-        if (_destroyed)
+        if (_tornDown)
         {
             return default;
         }
@@ -1580,6 +1589,7 @@ internal sealed partial class NativeConsumer
                             _handle,
                             arguments.TopicPartition(position.Key.Topic(), position.Key.Partition()),
                             position.Value,
+                            IntPtr.Zero,
                             ConsumerCompletion.Void,
                             opaque),
                         settle: null);
@@ -1617,7 +1627,7 @@ internal sealed partial class NativeConsumer
         try
         {
             await _closeGate.WaitAsync().ConfigureAwait(false);
-            bool destroyedBefore = _destroyed;
+            bool tornDownBefore = _tornDown;
             try
             {
                 if (!TryBeginExplicitClose(thread))
@@ -1651,7 +1661,7 @@ internal sealed partial class NativeConsumer
             }
             finally
             {
-                await ReleaseTheGateThenDisposeTheDeserializersAsync(destroyedBefore).ConfigureAwait(false);
+                await ReleaseTheGateThenDisposeTheDeserializersAsync(tornDownBefore).ConfigureAwait(false);
             }
         }
         finally
@@ -1663,7 +1673,7 @@ internal sealed partial class NativeConsumer
     private async Task DisposeOnThePumpAsync()
     {
         await _closeGate.WaitAsync().ConfigureAwait(false);
-        bool destroyedBefore = _destroyed;
+        bool tornDownBefore = _tornDown;
         try
         {
             if (!TryBeginClose())
@@ -1702,7 +1712,7 @@ internal sealed partial class NativeConsumer
         }
         finally
         {
-            await ReleaseTheGateThenDisposeTheDeserializersAsync(destroyedBefore).ConfigureAwait(false);
+            await ReleaseTheGateThenDisposeTheDeserializersAsync(tornDownBefore).ConfigureAwait(false);
         }
     }
 
@@ -1729,11 +1739,11 @@ internal sealed partial class NativeConsumer
         {
             if (options == IntPtr.Zero)
             {
-                NativeMethods.ConsumerCloseCb(_handle, s_closed, opaque);
+                NativeMethods.ConsumerCloseCb(_handle, IntPtr.Zero, s_closed, opaque);
             }
             else
             {
-                NativeMethods.ConsumerCloseWithOptionsCb(_handle, options, s_closed, opaque);
+                NativeMethods.ConsumerCloseWithOptionsCb(_handle, options, IntPtr.Zero, s_closed, opaque);
             }
         }
         catch

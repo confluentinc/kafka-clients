@@ -343,7 +343,9 @@ public sealed class NativeStringsTests
 
     private static bool DisposeAndAwaitRelease(NativeAdminClient admin, SafeAdminClientHandle handle)
     {
+        // The client leaves its handle to the collector: released here, it closes only once no call holds it.
         TestTimeout.Run(admin.Dispose, s_deadline);
+        handle.Dispose();
         return SpinWait.SpinUntil(() => handle.IsClosed, s_releaseBound);
     }
 }

@@ -28,19 +28,22 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
-import org.apache.kafka.common.header.Headers;
-import org.apache.kafka.common.serialization.Deserializer;
+import org.apache.kafka.common.serialization.ByteBufferDeserializer;
 
 /* Time-based e2e latency benchmark, Java kafka-clients consumer.
  * Methodology matches the repo librdkafka_e2e.c (Run A): exact 1ms histogram,
  * per-batch clock, message-count warmup. Reports latency stddev (from the
  * histogram) and CURRENT RSS avg/min/max (/proc/self/status VmRSS) like B.
- * Fetch settings left unset keep the client defaults. With --results-file the
- * summary is also written in the shape of the producer harnesses'
- * results.json (client "java-consumer"), which `cargo xtask perf-cloud`
- * reads. Exits 1 when no record arrives within 120 s or none is measured. The
- * summary and results.json are written before the consumer is closed; a close
- * error is only a warning. */
+ * Fetch settings left unset keep the client defaults. With DO_VERIFY=True (the
+ * default) every polled record, the warmup's included, is verified as the Rust
+ * harness verifies it: every byte of its key and value is read, counting the
+ * bits set, and its partition is checked not to be negative. With
+ * --results-file the summary is also written in the shape of the producer
+ * harnesses' results.json (client "java-consumer"), which `cargo xtask
+ * perf-cloud` reads. Exits 1 when no record arrives within 120 s, none is
+ * measured, or a verified record had a negative partition. The summary and
+ * results.json are written before the consumer is closed; a close error is
+ * only a warning. */
 public class JavaE2E {
     static final int MAXLAT = 600000;
     /* Each histogram is MAXLAT + 1 buckets in 4 KiB chunks (512 longs), a chunk
@@ -58,16 +61,32 @@ public class JavaE2E {
      * chunks of that range are cleared. */
     static int iLo = Integer.MAX_VALUE, iHi = -1;
 
-    /* Returns the key / value length only: the harness needs the record's size,
-     * not its bytes, so it makes no per-record copy (ByteArrayDeserializer copies
-     * every key and value out of the fetch buffer), like the Rust harness's
-     * length-only deserializer. A null key / value never reaches a deserializer;
-     * the record then holds null. */
-    public static final class LengthDeserializer implements Deserializer<Integer> {
-        @Override public Integer deserialize(String topic, byte[] data) { return data == null ? 0 : data.length; }
-        @Override public Integer deserialize(String topic, Headers headers, ByteBuffer data) {
-            return data == null ? 0 : data.remaining();
-        }
+    /* DO_VERIFY from the environment: on (the default) only for exactly "True",
+     * as the Rust harness reads it. */
+    static final boolean DO_VERIFY = "True".equals(System.getenv().getOrDefault("DO_VERIFY", "True"));
+    /* The records verified, the bits set in their keys and values, and the
+     * records verified whose partition was negative: the Rust harness's
+     * PolledRecordVerifier. */
+    static long verifyRecords, verifyOnes, verifyFailed;
+
+    /* The bits set in data, reading each of its bytes once: eight bytes at a
+     * time, then the remainder. The same count as the Rust harness's
+     * count_ones; null counts as no bytes. Absolute reads, so the buffer's
+     * position does not move. */
+    static long countOnes(ByteBuffer data) {
+        if (data == null) return 0;
+        long ones = 0;
+        int i = data.position(), end = data.limit();
+        for (; i + 8 <= end; i += 8) ones += Long.bitCount(data.getLong(i));
+        for (; i < end; i++) ones += Integer.bitCount(data.get(i) & 0xff);
+        return ones;
+    }
+
+    /* Verifies one polled record; a missing key or value counts as no bytes. */
+    static void verify(int partition, ByteBuffer key, ByteBuffer value) {
+        verifyRecords++;
+        verifyOnes += countOnes(key) + countOnes(value);
+        if (partition < 0) verifyFailed++;
     }
 
     static long get(long[][] b, int i) { long[] c = b[i >> CHUNK_BITS]; return c == null ? 0 : c[i & (CHUNK - 1)]; }
@@ -184,13 +203,17 @@ public class JavaE2E {
         long noDataDeadline = System.currentTimeMillis() + 120_000L;
         double rssSum = 0, rssMin = Double.MAX_VALUE, rssMax = 0; long rssN = 0;
         double cpuSum = 0, cpuMin = Double.MAX_VALUE, cpuMax = 0; long cpuN = 0;
-        // Length-only deserializers (no per-record copy of the record's bytes).
-        KafkaConsumer<Integer, Integer> c = new KafkaConsumer<>(p, new LengthDeserializer(), new LengthDeserializer());
+        System.out.println("Verify: " + (DO_VERIFY ? "on (DO_VERIFY=True)" : "off"));
+        // The key and value are the record's own slices of the fetch buffer:
+        // ByteBufferDeserializer copies nothing (ByteArrayDeserializer copies every
+        // key and value), like the Rust harness's BytesDeserializer. A null key /
+        // value never reaches a deserializer; the record then holds null.
+        KafkaConsumer<ByteBuffer, ByteBuffer> c = new KafkaConsumer<>(p, new ByteBufferDeserializer(), new ByteBufferDeserializer());
         try {
             c.subscribe(Collections.singletonList(topic));
             System.out.println("subscribed; waiting for assignment/records...");
             while (true) {
-                ConsumerRecords<Integer, Integer> recs = c.poll(Duration.ofMillis(pollMs));
+                ConsumerRecords<ByteBuffer, ByteBuffer> recs = c.poll(Duration.ofMillis(pollMs));
                 long now = System.currentTimeMillis();
                 if (recs.isEmpty()) {
                     if (seen == 0 && measured == 0 && now >= noDataDeadline) {
@@ -199,7 +222,9 @@ public class JavaE2E {
                     }
                     if (warm && now >= deadline) break; else continue;
                 }
-                for (ConsumerRecord<Integer, Integer> r : recs) {
+                for (ConsumerRecord<ByteBuffer, ByteBuffer> r : recs) {
+                    // Every polled record, the warmup's included.
+                    if (DO_VERIFY) verify(r.partition(), r.key(), r.value());
                     if (!warm) {
                         // With no warmup the first record starts the measurement (and is measured).
                         if (warmup <= 0 || ++seen >= warmup) { warm = true; measureStart = System.currentTimeMillis(); measureStartNs = System.nanoTime();
@@ -211,8 +236,8 @@ public class JavaE2E {
                     long lat = now - r.timestamp();
                     rec(B, lat, false); rec(iB, lat, true);
                     measured++;
-                    // The deserialized key / value is its length; null when the record has none.
-                    totalBytes += (r.value() != null ? r.value() : 0) + (r.key() != null ? r.key() : 0);
+                    // A record without a key / value holds null.
+                    totalBytes += (r.value() != null ? r.value().remaining() : 0) + (r.key() != null ? r.key().remaining() : 0);
                 }
                 if (warm && now - ivStart >= intervalMs) {
                     double es = (now - ivStart) / 1000.0, thr = es > 0 ? icnt / es : 0;
@@ -243,6 +268,7 @@ public class JavaE2E {
                 pct(B, cnt, 95), pct(B, cnt, 99), pct(B, cnt, 99.9), cnt == 0 ? 0 : max);
             System.out.printf(Locale.ROOT, "CPU (%% one core):  avg=%.1f min=%.1f max=%.1f (%d samples)%n", cpuAvg, cpuMin, cpuMax, cpuN);
             System.out.printf(Locale.ROOT, "RSS (MB, current): avg=%.1f min=%.1f max=%.1f (%d samples)%n", rssAvg, rssMin, rssMax, rssN);
+            if (DO_VERIFY) System.out.printf(Locale.ROOT, "Verified records:  %d polled  (bits set: %d, failed: %d)%n", verifyRecords, verifyOnes, verifyFailed);
             System.out.printf(Locale.ROOT, "{\"client\":\"java\",\"protocol\":\"%s\",\"messages\":%d,\"duration_s\":%.2f,\"throughput_msg_s\":%.2f,\"throughput_mib_s\":%.2f,\"lat_min_ms\":%d,\"lat_avg_ms\":%.2f,\"lat_stddev_ms\":%.2f,\"lat_p50_ms\":%d,\"lat_p90_ms\":%d,\"lat_p95_ms\":%d,\"lat_p99_ms\":%d,\"lat_p999_ms\":%d,\"lat_max_ms\":%d,\"cpu_avg_pct\":%.1f,\"cpu_min_pct\":%.1f,\"cpu_max_pct\":%.1f,\"rss_avg_mb\":%.1f,\"rss_min_mb\":%.1f,\"rss_max_mb\":%.1f}%n",
                 proto, cnt, durS, thrMsg, thrMiB, cnt == 0 ? 0 : min, cnt == 0 ? 0.0 : (double) sum / cnt, sdv,
                 pct(B, cnt, 50), pct(B, cnt, 90), pct(B, cnt, 95), pct(B, cnt, 99), pct(B, cnt, 99.9), cnt == 0 ? 0 : max,
@@ -262,10 +288,14 @@ public class JavaE2E {
                     + "  \"latency_ms\": {\"min\": %d, \"avg\": %.2f, \"p50\": %d, \"p90\": %d, \"p95\": %d, "
                     + "\"p99\": %d, \"p999\": %d, \"max\": %d},%n"
                     + "  \"cpu_avg_pct\": %.2f,%n"
-                    + "  \"rss_avg_kib\": %.2f%n"
+                    + "  \"rss_avg_kib\": %.2f%s%n"
                     + "}%n",
                     topic, cnt, durS, thrMsg, thrMiB, min, (double) sum / cnt, pct(B, cnt, 50), pct(B, cnt, 90),
-                    pct(B, cnt, 95), pct(B, cnt, 99), pct(B, cnt, 99.9), max, cpuAvg, rssAvg * 1024.0);
+                    pct(B, cnt, 95), pct(B, cnt, 99), pct(B, cnt, 99.9), max, cpuAvg, rssAvg * 1024.0,
+                    // The Rust harness's `verify` object, present only under DO_VERIFY=True.
+                    DO_VERIFY ? String.format(Locale.ROOT,
+                        ",%n  \"verify\": {%n    \"records\": %d,%n    \"ones\": %d,%n    \"failed\": %d%n  }",
+                        verifyRecords, verifyOnes, verifyFailed) : "");
                 Files.write(Paths.get(resultsFile), json.getBytes(StandardCharsets.UTF_8));
             }
         } finally {
@@ -278,6 +308,7 @@ public class JavaE2E {
                 System.err.println("WARN: closing the consumer failed: " + e);
             }
         }
-        System.exit(cnt == 0 ? 1 : 0);
+        if (verifyFailed > 0) System.err.println("FAIL: " + verifyFailed + " polled records had a negative partition");
+        System.exit(cnt == 0 || verifyFailed > 0 ? 1 : 0);
     }
 }

@@ -25,9 +25,10 @@
 //     or writes one (`p->closed`) (`closed-field`);
 //   - no string literal of src/ or native/ holds one of Java's closed-client
 //     messages, which only the core may report (`closed-message`).
-// The callback queue's `self_strong` and `cbq_is_closed` are not a closed
-// flag: they record the core's answer to keep the handle object alive, and
-// no call is refused on them (javascript/CLAUDE.md boundary rule 10). Not
+// The callback queue's `open_hold` and `cbq_is_closed` are not a closed
+// flag: they record the core's answer to let Node exit once the client is
+// closed, and no call is refused on them (javascript/CLAUDE.md boundary rule
+// 10). Not
 // checked: a closed state under another name.
 
 const { tsLiterals, cLiterals, holds } = require('../literals');

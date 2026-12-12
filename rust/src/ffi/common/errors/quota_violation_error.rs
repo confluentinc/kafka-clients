@@ -56,6 +56,11 @@ fn metric_name_view(payload: &Payload<QuotaViolationError>) -> &MetricNameInner 
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `QuotaViolationException` error, or `NULL` when the error is another
+/// class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -90,6 +95,10 @@ pub unsafe extern "C" fn kafka_common_Error_quota_violation(
 /// - `value` - The value that was recorded.
 /// - `bound` - The quota bound that was crossed.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `metric_name` must be a valid metric-name handle; it is copied. The returned handle is owned,
@@ -112,6 +121,10 @@ pub unsafe extern "C" fn kafka_common_QuotaViolationError_new(
 
 /// Returns the name of the metric that violated its quota (`metric()`'s name).
 ///
+/// # Returns
+///
+/// The name of the metric that violated its quota (`metric()`'s name).
+///
 /// # Safety
 ///
 /// `self_` must be a valid quota-violation handle. The returned handle is borrowed, valid until
@@ -130,6 +143,10 @@ pub unsafe extern "C" fn kafka_common_QuotaViolationError_metric_name(
 }
 
 /// Returns the value that was recorded (`value()`).
+///
+/// # Returns
+///
+/// The value that was recorded (`value()`).
 ///
 /// # Safety
 ///
@@ -150,6 +167,10 @@ pub unsafe extern "C" fn kafka_common_QuotaViolationError_value(
 
 /// Returns the quota bound that was crossed (`bound()`).
 ///
+/// # Returns
+///
+/// The quota bound that was crossed (`bound()`).
+///
 /// # Safety
 ///
 /// `self_` must be a valid quota-violation handle.
@@ -169,6 +190,10 @@ pub unsafe extern "C" fn kafka_common_QuotaViolationError_bound(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid quota-violation handle.
@@ -187,6 +212,10 @@ pub unsafe extern "C" fn kafka_common_QuotaViolationError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

@@ -126,6 +126,10 @@ unsafe fn handle<'a>(
 
 /// `new ByteArraySerializer()`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -139,6 +143,11 @@ pub extern "C" fn kafka_common_serialization_ByteArraySerializer_new()
 }
 
 /// Returns the serializer as a `Serializer`. Its `data` is a
+/// `const kafka_Bytes_t *`, copied during the call.
+///
+/// # Returns
+///
+/// The serializer as a `Serializer`. Its `data` is a
 /// `const kafka_Bytes_t *`, copied during the call.
 ///
 /// # Safety

@@ -81,6 +81,29 @@ pub(crate) fn into_c_string(s: &str) -> *mut c_char {
     owned_c_string(s).into_raw()
 }
 
+thread_local! {
+    /// The C string [`interned_c_string`] made last on this thread.
+    static LAST_C_STRING: std::cell::RefCell<Option<std::sync::Arc<std::ffi::CStr>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `s` as a C string shared with the last one this thread asked for when they are
+/// equal, as [`owned_c_string`] makes it (truncated at an interior NUL): a getter
+/// that hands C the same name for record after record, such as a topic, allocates
+/// it once per thread rather than once per handle.
+pub(crate) fn interned_c_string(s: &str) -> std::sync::Arc<std::ffi::CStr> {
+    LAST_C_STRING.with_borrow_mut(|last| {
+        if let Some(last) = last.as_ref()
+            && last.to_bytes() == s.as_bytes()
+        {
+            return std::sync::Arc::clone(last);
+        }
+        let interned: std::sync::Arc<std::ffi::CStr> = std::sync::Arc::from(owned_c_string(s));
+        *last = Some(std::sync::Arc::clone(&interned));
+        interned
+    })
+}
+
 /// A [`CString`] for `s`, truncated at an interior NUL rather than failing.
 pub(crate) fn owned_c_string(s: &str) -> CString {
     match CString::new(s) {
@@ -417,6 +440,10 @@ where
 
 /// Returns a new empty list.
 ///
+/// # Returns
+///
+/// A new empty list.
+///
 /// # Safety
 ///
 /// The list and the elements the caller adds to it are owned by the caller, which frees the
@@ -459,6 +486,10 @@ pub unsafe extern "C" fn kafka_List_add(self_: *mut kafka_List_t, element: *mut 
 
 /// Returns the number of elements.
 ///
+/// # Returns
+///
+/// The number of elements.
+///
 /// # Safety
 ///
 /// `self_` must be a valid list handle.
@@ -476,6 +507,10 @@ pub unsafe extern "C" fn kafka_List_size(self_: *const kafka_List_t) -> i32 {
 /// # Parameters
 ///
 /// - `index` - The zero-based index.
+///
+/// # Returns
+///
+/// The element at `index`, or `NULL` when `index` is out of range.
 ///
 /// # Safety
 ///
@@ -703,6 +738,10 @@ pub(crate) unsafe fn map_ref<'a>(map: *const kafka_Map_t, param: &'static str) -
 /// documents (two distinct `char *` with the same text are the same key to
 /// it).
 ///
+/// # Returns
+///
+/// A new empty map.
+///
 /// # Safety
 ///
 /// The map and the keys and values the caller puts in it are owned by the caller, which frees what
@@ -767,6 +806,10 @@ pub unsafe extern "C" fn kafka_Map_put(self_: *mut kafka_Map_t, key: *mut c_void
 
 /// Returns the number of entries.
 ///
+/// # Returns
+///
+/// The number of entries.
+///
 /// # Safety
 ///
 /// `self_` must be a valid map handle.
@@ -784,6 +827,10 @@ pub unsafe extern "C" fn kafka_Map_size(self_: *const kafka_Map_t) -> i32 {
 /// # Parameters
 ///
 /// - `index` - The zero-based index.
+///
+/// # Returns
+///
+/// The key of the entry at `index`, or `NULL` when `index` is out of range.
 ///
 /// # Safety
 ///
@@ -806,6 +853,10 @@ pub unsafe extern "C" fn kafka_Map_key(self_: *const kafka_Map_t, index: i32) ->
 /// # Parameters
 ///
 /// - `index` - The zero-based index.
+///
+/// # Returns
+///
+/// The value of the entry at `index`, or `NULL` when `index` is out of range.
 ///
 /// # Safety
 ///
@@ -831,6 +882,10 @@ pub unsafe extern "C" fn kafka_Map_value(self_: *const kafka_Map_t, index: i32) 
 /// # Parameters
 ///
 /// - `key` - The key to look up.
+///
+/// # Returns
+///
+/// The value associated with `key`, or `NULL` when there is none.
 ///
 /// # Safety
 ///

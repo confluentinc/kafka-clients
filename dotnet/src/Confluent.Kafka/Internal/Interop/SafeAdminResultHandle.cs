@@ -19,17 +19,23 @@ namespace Confluent.Kafka.Internal.Interop;
 /// <summary>
 /// The handle of an admin <c>*Result_t</c>, held by its managed Result for that Result's life and by each future the
 /// Result owns until that future's delivery; the last release destroys it, from a finalizer too, since a Result's
-/// destroy runs no callbacks and blocks nothing.
+/// destroy runs no callbacks and blocks nothing. It refers to the handle of the admin client that made it, which each
+/// future it starts holds until its <c>get_cb</c> delivered: the Result's accessors start them on demand, so a Result
+/// still referenced keeps its client from the collector's destroy.
 /// </summary>
 internal sealed class SafeAdminResultHandle : SafeHandleZeroIsInvalid
 {
     private readonly Destroy _destroy;
 
-    internal SafeAdminResultHandle(IntPtr result, Destroy destroy)
+    internal SafeAdminResultHandle(IntPtr result, Destroy destroy, SafeAdminClientHandle? client)
     {
         _destroy = destroy;
+        Client = client;
         SetHandle(result);
     }
+
+    // The handle of the admin client the Result belongs to; none for a Result a test builds without a client.
+    internal SafeAdminClientHandle? Client { get; }
 
     internal delegate void Destroy(IntPtr result, ref IntPtr outErr);
 

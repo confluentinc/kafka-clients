@@ -154,6 +154,11 @@ _ASYNC_CALLBACK_WAIT_TIMEOUT_MESSAGE = (
 # on an event loop that has closed (see AsyncProducer._await_payload).
 _STRANDED_POLL_S = 0.1
 
+# How often a cancelled close()'s thread, waiting for the forced close, looks
+# whether the producer's loop still runs the pump its completion needs (see
+# AsyncProducer._teardown).
+_FORCED_CLOSE_POLL_S = 0.005
+
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
     try:
@@ -164,6 +169,8 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 # A record's handover not yet resolved (see _AsyncRecord.outcome).
 _HANDOVER_PENDING: Any = object()
+# A record whose handover error send() raised (see _AsyncRecord.outcome).
+_HANDOVER_RETHROWN: Any = object()
 
 
 async def _await_all(loop: asyncio.AbstractEventLoop,
@@ -235,7 +242,7 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
     state."""
 
     __slots__ = ("_lock", "_state", "_outcome", "_listeners",
-                 "_producer", "_callback", "_topic", "_partition",
+                 "_producer", "_producer_ref", "_callback", "_topic", "_partition",
                  "outcome", "_handover", "_fired",
                  "_metadata", "_exception", "_callback_id")
 
@@ -271,8 +278,15 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
         self._state = _PENDING
         self._outcome = None
         self._listeners = None
-        # The completions.
-        self._producer = producer
+        # The completions. The keep-alive rule: the record holds the producer
+        # until it completed (the extension's delivery context holds the
+        # record until its callback fired), so a producer dropped with records
+        # in flight still delivers them. A record send() rethrew holds it only
+        # while the core owes its callback, until it completes or the close
+        # completed (_resolve_on_loop, _ProducerState._hold_rethrown), then
+        # weakly.
+        self._producer: AsyncProducer[Any, Any] | None = producer
+        self._producer_ref: weakref.ReferenceType[AsyncProducer[Any, Any]] | None = None
         self._callback = callback
         self._topic = topic
         self._partition = partition
@@ -322,7 +336,18 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
         self._metadata = metadata
         self._exception = exception
         self._callback_id = callback_id
-        return self._producer._deliver(self._loop, self)
+        producer = self._held_producer()
+        if producer is None:  # a rethrown record whose producer was collected
+            return None
+        return producer._deliver(self._loop, self)
+
+    def _held_producer(self) -> AsyncProducer[Any, Any] | None:
+        """The producer, held strongly until the record completed, weakly once
+        ``send()`` rethrew the record's error."""
+        producer = self._producer
+        if producer is None and self._producer_ref is not None:
+            producer = self._producer_ref()
+        return producer
 
     def _complete_future(self) -> None:
         """Complete the record's future, on its loop, once its callback has
@@ -330,7 +355,20 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
         ``get()`` are released there. Then untrack it (see
         _ProducerState._track)."""
         complete_record(self, self._metadata, self._exception)
-        self._producer._discard_future(self)
+        producer = self._held_producer()
+        self._producer = None
+        if producer is not None:
+            producer._discard_future(self)
+            if self.outcome is not None:
+                producer._rethrown.discard(self)
+
+    def _let_go(self) -> None:
+        """A rethrown record whose callback can no longer fire (the close
+        completed) holds the producer weakly from now on."""
+        producer = self._producer
+        if producer is not None:
+            self._producer_ref = weakref.ref(producer)
+            self._producer = None
 
     def __call__(self, metadata_tuple: MetadataTuple | None, error: int,
                  callback_id: int) -> bool | None:
@@ -370,6 +408,11 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
         if self.outcome is not _HANDOVER_PENDING:
             return
         self.outcome = outcome
+        if outcome is not None and self._producer is not None:
+            # Rethrown: while the core still owes the record's callback, the
+            # record keeps holding the producer, until the close completed.
+            if not self._producer._hold_rethrown(self, outcome):
+                self._let_go()
         waiter = self._handover
         if waiter is not None and not waiter.done():
             waiter.set_result(None)
@@ -379,6 +422,66 @@ class _AsyncRecord(AsyncRecordFuture, _FutureState[RecordMetadata]):
         here, on the loop, right before ``send()`` suspends on it."""
         waiter = self._handover = self._loop.create_future()
         return waiter
+
+
+def _on_wake(ref: weakref.ReferenceType[AsyncProducer[Any, Any]], reader: socket.socket) -> None:
+    """The loop's reader callback for the socket pair: drop the bytes the hook
+    wrote (many wake-ups, one read), then run the pump of the producer, which
+    the loop holds weakly (``ref``)."""
+    try:
+        reader.recv(4096)
+    except OSError:  # nothing to read, or the end closed meanwhile
+        pass
+    producer = ref()
+    if producer is not None:
+        producer._pump()
+
+
+class _WakeLeft:
+    """The socket pair an asyncio producer's loop watches, for the producer's
+    finalizer, which must not refer to the producer: it releases the pair if
+    ``close()`` did not (a producer collected without ``close()``)."""
+
+    __slots__ = ("_lock", "_reader", "_writer", "_loop")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reader: socket.socket | None = None
+        self._writer: socket.socket | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def set(self, reader: socket.socket | None, writer: socket.socket | None,
+            loop: asyncio.AbstractEventLoop | None) -> None:
+        with self._lock:
+            self._reader, self._writer, self._loop = reader, writer, loop
+
+    def release(self) -> None:
+        """Stop the loop watching the read end (on the loop's thread while the
+        loop runs) and close both ends; any thread, the GIL held, never
+        blocking."""
+        with self._lock:
+            reader, writer, loop = self._reader, self._writer, self._loop
+            self._reader = self._writer = self._loop = None
+        if reader is None or writer is None:
+            return
+
+        def unregister() -> None:
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.remove_reader(reader.fileno())
+                except (OSError, ValueError, RuntimeError):  # the loop closed meanwhile
+                    pass
+            reader.close()
+            writer.close()
+
+        if loop is None or loop.is_closed() or _running_loop() is loop:
+            unregister()
+            return
+        try:
+            loop.call_soon_threadsafe(unregister)
+        except RuntimeError:  # the loop closed since the check
+            reader.close()
+            writer.close()
 
 
 class AsyncProducer(Generic[K, V], _ProducerState):
@@ -453,6 +556,10 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         self._wake_r: socket.socket | None = None
         self._wake_w: socket.socket | None = None
         self._wake_tried = False
+        # The same pair, for the producer's finalizer, which must not refer
+        # to the producer: it closes the pair once the native producer is
+        # destroyed, if close() did not (see _native_destroy).
+        self._wake_left = _WakeLeft()
 
     # ---- callback pump -------------------------------------------------------
 
@@ -486,6 +593,16 @@ class AsyncProducer(Generic[K, V], _ProducerState):
                 pass
         self._off_loop_pump.start()
 
+    def _drain(self) -> None:
+        """Run the producer's queued callbacks on this thread until none is
+        left."""
+        with self._pump_use() as counted:
+            if not counted:
+                return
+            with self._drain_lock:
+                while _lib.Producer__execute_callbacks(self._c_producer) > 0:
+                    pass
+
     def _pump(self) -> None:
         """Run the producer's queued callbacks on this thread, once the native
         producer exists and until it is destroyed: on the producer's loop, or
@@ -501,15 +618,33 @@ class AsyncProducer(Generic[K, V], _ProducerState):
             self._undelivered.free_closed()
             self._drop_stranded()
 
-    def _destroy(self) -> None:
-        """Free the native producer (see :meth:`_ProducerState._destroy`), then
-        the results left for an event loop that has closed: a result the pump
-        handed to the loop before it closed waits here, not in the C API, and
-        no later operation frees it once the producer is gone. The socket pair
-        goes last: no hook fires once the native producer is gone."""
-        super()._destroy()
+    def _retire(self) -> None:
+        """The end of ``close()`` (see :meth:`_ProducerState._retire`), then
+        free the results left for an event loop that has closed: a result the
+        pump handed to the loop before it closed waits here, not in the C API,
+        and no later operation frees it. The notify hook, and the socket pair it
+        writes to, stay until the native producer is destroyed (the finalizer
+        releases the pair then): the pump goes on running on the loop, or on
+        the helper thread once it has closed, for what arrives after the
+        close."""
+        super()._retire()
         self._undelivered.free_closed()
-        self._release_wake()
+
+    def _native_destroy(self, c_producer: int) -> Callable[[], bool]:
+        """``_ProducerState._native_destroy``, then the socket pair the notify
+        hook writes to (kept after ``close()``, for the completions that arrive
+        later): the loop stops watching its read end, on the loop's thread while
+        the loop still runs, and both ends are closed. No hook writes to it once
+        the native producer is destroyed."""
+        wake_left = self._wake_left
+
+        def destroy() -> bool:
+            if _lib.Producer_destroy(c_producer) is False:
+                return False
+            wake_left.release()
+            return True
+
+        return destroy
 
     def _enter(self, housekeeping: bool = True) -> asyncio.AbstractEventLoop:
         """The start of each async method: check the running loop is the
@@ -546,15 +681,17 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         reader.setblocking(False)
         writer.setblocking(False)
         try:
-            loop.add_reader(reader.fileno(), self._on_wake, reader)
+            # Weakly: the loop must not keep an idle producer alive.
+            loop.add_reader(reader.fileno(), _on_wake, weakref.ref(self), reader)
         except (NotImplementedError, RuntimeError, OSError):
             reader.close()
             writer.close()
             return
         self._wake_r, self._wake_w = reader, writer
+        self._wake_left.set(reader, writer, loop)
         # Counted like a pump run, not a _use(): a close() begun meanwhile
-        # must not make the first async call raise here; it clears the fd
-        # again in _destroy.
+        # must not make the first async call raise here; the finalizer's
+        # destroy releases the pair.
         with self._pump_use() as counted:
             if counted:
                 _lib.Producer__set_wake_fd(self._c_producer, writer.fileno())
@@ -572,20 +709,13 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         self._wake_tried = False
         if reader is None or writer is None:
             return
-        with self._pump_use() as counted:
-            if counted:
-                _lib.Producer__set_wake_fd(self._c_producer, -1)
+        self._wake_left.set(None, None, None)
+        # The native producer lives as long as this producer: the fd is
+        # cleared under the struct's mutex, so no hook writes to the old end
+        # once this returns.
+        _lib.Producer__set_wake_fd(self._c_producer, -1)
         reader.close()
         writer.close()
-
-    def _on_wake(self, reader: socket.socket) -> None:
-        """The loop's reader callback for the socket pair: drop the bytes the
-        hook wrote (many wake-ups, one read), then run the pump."""
-        try:
-            reader.recv(4096)
-        except OSError:  # nothing to read, or the end closed meanwhile
-            pass
-        self._pump()
 
     def _release_wake(self) -> None:
         """Stop the wake-ups through the socket pair: the native producer falls
@@ -596,9 +726,10 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         if reader is None or writer is None:
             return
         self._wake_r = self._wake_w = None
-        with self._pump_use() as counted:
-            if counted:
-                _lib.Producer__set_wake_fd(self._c_producer, -1)
+        self._wake_left.set(None, None, None)
+        # The native producer lives as long as this producer (its finalizer
+        # destroys it), so the fd is cleared whatever the pump's state.
+        _lib.Producer__set_wake_fd(self._c_producer, -1)
         loop = self._binding.loop
 
         def unregister(bound: asyncio.AbstractEventLoop) -> None:
@@ -722,11 +853,10 @@ class AsyncProducer(Generic[K, V], _ProducerState):
     def _report(self, callback_id: int, failure: BaseException | None) -> None:
         """Report a callback to the C API (``Producer__set_callback_result``),
         with the exception it raised, if any, which the core logs. Under the
-        lifecycle lock and only while the handle is alive: :meth:`_destroy` sets
-        ``_destroyed`` under it before it frees the handle, which completes what
-        is left unreported."""
+        lifecycle lock; the handle lives until the producer is collected, and
+        the finalizer's destroy is refused while a report is owed."""
         with self._lifecycle_lock:
-            if self._destroyed or not self._c_producer:
+            if not self._c_producer:
                 return
             _lib.Producer__set_callback_result(self._c_producer, callback_id, failure)
 
@@ -855,6 +985,10 @@ class AsyncProducer(Generic[K, V], _ProducerState):
                 await await_to_end(sent.waiter())
                 outcome = sent.outcome
             if outcome is not None:
+                # The core may still hold the record (its callback may fire
+                # later): it must not keep the error, whose traceback holds
+                # this producer, alive.
+                sent.outcome = _HANDOVER_RETHROWN
                 raise outcome
             return sent
         finally:
@@ -967,8 +1101,11 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         """See :meth:`Producer.close`: it waits for the callbacks of the
         records sent before it, ``async def`` ones included. From an ``async
         def`` callback it does not wait and is equivalent to
-        ``close(timeout=0)``, as Java's from a callback: the producer is freed
-        once the callback has ended."""
+        ``close(timeout=0)``, as Java's from a callback: the close completes
+        once the callback has ended. Cancelled, it forces the close and raises
+        ``CancelledError`` at once, as Java's interrupted close throws; the
+        records the forced close aborts still complete, their callbacks run.
+        The native producer is destroyed once the producer is collected."""
         if self._closed:
             return
         timeout_ms = close_timeout_ms(timeout)
@@ -990,8 +1127,7 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         c_producer = self._c_producer
         loop = self._enter()
         # Whether the Rust close ran to its end; if the task was cancelled
-        # first, the close is forced before the handle is freed (see
-        # _teardown).
+        # first, the close is forced (see _teardown).
         closed = False
         try:
             # close() is Java's close(Duration.ofMillis(Long.MAX_VALUE)). The C
@@ -1006,20 +1142,41 @@ class AsyncProducer(Generic[K, V], _ProducerState):
                     _lib.Producer_close_with_timeout_cb, timeout_ms, owner=True,
                     reports="close")
             closed = True
+            # What is already queued runs here, on the loop; what arrives
+            # later runs on the pump, which goes on until the destroy.
+            self._drain()
             raise_if_error(error)
         finally:
-            # Forces an unfinished close, waits for the calls still in flight,
-            # then frees the handle (running the callbacks still pending there):
-            # off the loop, and to its end even if this task is cancelled again
-            # meanwhile, so the serializers close after it.
-            teardown = loop.run_in_executor(None, self._teardown, c_producer, not closed)
-            try:
-                await await_to_end(teardown)
-            finally:
-                self._close_serializers()
-                # What is left for an event loop that has closed is freed.
-                self._undelivered.free_closed()
-                self._drop_stranded()
+            if not closed:
+                # The task was cancelled first (or the close failed to start):
+                # the close is forced and CancelledError raised at once, as
+                # Java's interrupted close throws, while a helper thread waits
+                # for the forced close, so every record it aborts completes
+                # (its callback run, its future failed), then closes the
+                # serializers.
+                threading.Thread(target=self._finish_forced_close, args=(c_producer,),
+                                 name="confluent-kafka-producer-close", daemon=True).start()
+            else:
+                # Waits for the calls still in flight: off the loop, and to its
+                # end even if this task is cancelled again meanwhile, so the
+                # serializers close after it.
+                teardown = loop.run_in_executor(None, self._teardown, c_producer, False)
+                try:
+                    await await_to_end(teardown)
+                finally:
+                    self._release_after_teardown()
+
+    def _finish_forced_close(self, c_producer: int) -> None:
+        try:
+            self._teardown(c_producer, True)
+        finally:
+            self._release_after_teardown()
+
+    def _release_after_teardown(self) -> None:
+        self._close_serializers()
+        # What is left for an event loop that has closed is freed.
+        self._undelivered.free_closed()
+        self._drop_stranded()
 
     def _close_from_callback(self) -> None:
         """Java's ``close(0)`` from the I/O thread, which does not join itself:
@@ -1028,15 +1185,37 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         holds a use of the handle: the teardown then runs on a helper
         thread."""
 
-        def closed(error: int) -> None:
-            free_error(error)
+        def teardown() -> None:
             threading.Thread(target=self._finish_close_from_callback,
                              name="confluent-kafka-producer-close", daemon=True).start()
 
+        def closed(error: int) -> None:
+            free_error(error)
+            # The close(0) did not join the I/O task, as Java's close(0) from the
+            # I/O thread does not: an ordinary close joins it, on the loop, its
+            # records' callbacks running on the loop's pump meanwhile, before
+            # the teardown.
+            loop = self._binding.loop
+            if loop is None or loop.is_closed():
+                teardown()
+                return
+            joining = loop.create_task(self._join_io_task())
+            joining.add_done_callback(lambda _task: teardown())
+
         _lib.Producer_close_with_timeout_cb(self._c_producer, 0, closed)
 
+    async def _join_io_task(self) -> None:
+        """An ordinary close after a close from a callback, which joins the
+        I/O task the latter left running; its error is the I/O task's own,
+        already delivered to the records' callbacks."""
+        try:
+            (error,) = await self._await_payload(_lib.Producer_close_cb, owner=True, reports="close")
+            free_error(error)
+        except Exception:  # noqa: BLE001 - the close from the callback already returned
+            _LOG.debug("Joining the I/O task after a close from a callback failed", exc_info=True)
+
     def _finish_close_from_callback(self) -> None:
-        self._destroy()
+        self._retire()
         self._close_serializers()
         self._undelivered.free_closed()
         self._drop_stranded()
@@ -1045,9 +1224,22 @@ class AsyncProducer(Generic[K, V], _ProducerState):
         if force:
             # Java's sender.forceClose() for a close() the cancellation stopped
             # (org.apache.kafka.clients.producer.KafkaProducer#close(Duration,boolean)): a close with a
-            # zero timeout fails the records still pending.
-            _lib.Producer_close_with_timeout_cb(c_producer, 0, free_error)
-        self._destroy()
+            # zero timeout fails the records still pending. Their callbacks
+            # run, and their futures complete, before its completion, which
+            # this thread waits for before the teardown (see _retire); while
+            # the loop does not run, this thread runs the pump itself.
+            forced = threading.Event()
+
+            def closed(error: int) -> None:
+                free_error(error)
+                forced.set()
+
+            _lib.Producer_close_with_timeout_cb(c_producer, 0, closed)
+            while not forced.wait(_FORCED_CLOSE_POLL_S):
+                loop = self._binding.loop
+                if loop is None or not loop.is_running():
+                    self._pump()
+        self._retire()
 
     async def __aenter__(self) -> AsyncProducer[K, V]:
         return self
@@ -1092,8 +1284,15 @@ class AsyncProducer(Generic[K, V], _ProducerState):
                 return
             fut.set_result(payload)
 
+        # Not the producer: a completion its event loop will never pump (the
+        # loop closed, the hook writing to a socket pair nobody reads) must
+        # not keep the producer, whose finalizer then runs it before the
+        # destroy is accepted (_lifetime). A task still awaiting holds the
+        # producer through its own frame.
+        undelivered = self._undelivered
+
         def cb(*payload: Any) -> None:
-            self._undelivered.hand_over(loop, deliver, payload, free)
+            undelivered.hand_over(loop, deliver, payload, free)
 
         if owner:
             entry(self._c_producer, *args, cb)

@@ -43,9 +43,11 @@
 // Closed state and teardown (javascript/CLAUDE.md, rules 1 and 10): the
 // binding keeps no closed flag; a call after close() goes to the FFI. close()
 // does not free the native handle: its completion lets Node exit once no call
-// waits and lets the handle object be collected (cbq_closed). The handle
-// object's finalizer destroys only a closed consumer, outside any drain,
-// running no JS.
+// waits (cbq_closed). The handle object's finalizer destroys the consumer,
+// closed or not, outside any drain, running no JS: the core's destroy never
+// blocks, and a consumer still open leaves its group by itself. A call that
+// waits holds the handle object (the queue's reference), so a consumer is
+// collected only once every call made on it was answered.
 //
 // The listeners, the commit callbacks and the window: a rebalance listener's
 // methods (Listener) and an OffsetCommitCallback (CommitCallback) run inside
@@ -55,8 +57,9 @@
 // ConsumerHandle has goes through the handle, which the core admits while it
 // runs a callback; every other call goes to the consumer, whose single-owner
 // flag refuses it. A pending report holds the handle object, so the finalizer
-// cannot run before it is made; one the destroy runs is made at once, running
-// no JS, and none once the destroy has returned (`destroyed`).
+// cannot run before it is made; one of a callback the finalizer's last drain
+// runs is made at once, running no JS, and none once the destroy has returned
+// (`destroyed`).
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -400,8 +403,8 @@ static void deferred_report(napi_env env, Deferred* d, int rejected, napi_value 
 }
 
 // Reports every callback still waiting for its Promise as fulfilled, before
-// the destroy, which waits for their reports: no JS will settle them once the
-// handle object is finalized.
+// the finalizer's last drain, which waits for what the core queues behind
+// their reports: no JS will settle them once the handle object is finalized.
 static void deferred_report_all(napi_env env, Consumer* c) {
     while (c->deferred != NULL) deferred_report(env, c->deferred, 0, NULL, 0);
 }
@@ -520,8 +523,8 @@ static int callback_answer(napi_env env, Consumer* c, napi_value result, char* t
 // The run the listener's three methods hand their invocation to: it runs the
 // method's JS side once, with the partitions as [topic, partition] pairs read
 // from the borrowed, sorted list, then reports once, at once or once the
-// Promise it returned settled. A run the destroy makes runs no JS and reports
-// at once.
+// Promise it returned settled. A run the finalizer's last drain makes runs no
+// JS and reports at once.
 static void listener_invoke(Listener* l, int method, const kafka_List_t* partitions, int64_t callback_id) {
     Consumer* c = l->c;
     napi_env env = c->env;
@@ -547,15 +550,21 @@ static void listener_invoke(Listener* l, int method, const kafka_List_t* partiti
     c->reports--;
 }
 
-static void listener_on_revoked(void* self_, const kafka_List_t* partitions, int64_t callback_id) {
+static void listener_on_revoked(void* self_, const kafka_List_t* partitions,
+                                const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_invoke((Listener*)self_, 0, partitions, callback_id);
 }
 
-static void listener_on_assigned(void* self_, const kafka_List_t* partitions, int64_t callback_id) {
+static void listener_on_assigned(void* self_, const kafka_List_t* partitions,
+                                 const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_invoke((Listener*)self_, 1, partitions, callback_id);
 }
 
-static void listener_on_lost(void* self_, const kafka_List_t* partitions, int64_t callback_id) {
+static void listener_on_lost(void* self_, const kafka_List_t* partitions,
+                             const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     listener_invoke((Listener*)self_, 2, partitions, callback_id);
 }
 
@@ -608,8 +617,11 @@ static void listener_handle_free(napi_env env, kafka_consumer_ConsumerRebalanceL
 // with the offsets' entries as offset_map_to_js reads the borrowed map and the
 // borrowed error as JS, or null, then reports once, at once or once the
 // Promise it returned settled, its function going with the report. A run the
-// destroy makes, or one whose function went, runs no JS and reports at once.
-static void commit_on_complete(void* self_, const kafka_Map_t* offsets, const kafka_common_Error_t* error, int64_t callback_id) {
+// finalizer's last drain makes, or one whose function went, runs no JS and
+// reports at once.
+static void commit_on_complete(void* self_, const kafka_Map_t* offsets, const kafka_common_Error_t* error,
+                               const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+    (void)cancellation_token;
     CommitCallback* cb = (CommitCallback*)self_;
     Consumer* c = cb->c;
     napi_env env = c->env;
@@ -936,7 +948,7 @@ static void poll_on_complete(kafka_consumer_ConsumerRecords_t* value, kafka_comm
     Consumer* c = ctx->c;
     napi_env env = c->env;
     if (c->queue.finalizing) {
-        // The destroy runs this: no JS. The records are freed.
+        // The finalizer's last drain runs this: no JS. The records are freed.
         kafka_common_Error_t* ffi_err = NULL;
         if (value != NULL) error_discard(FFI_ERR(kafka_consumer_ConsumerRecords_destroy_err(value, &ffi_err)));
     } else {
@@ -997,7 +1009,7 @@ napi_value js_consumer_poll(napi_env env, napi_callback_info info) {
         return NULL;
     }
     cbq_call_begin(env, &c->queue);
-    kafka_consumer_Consumer_poll_cb(c->view, timeout, poll_on_complete, ctx);
+    kafka_consumer_Consumer_poll_cb(c->view, timeout, NULL, poll_on_complete, ctx);
     return NULL;
 }
 
@@ -1209,10 +1221,10 @@ napi_value js_consumer_subscribe_topics(napi_env env, napi_callback_info info) {
         napi_get_value_bool(env, argv[2], &with_listener);
         if (!with_listener) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_subscribe_with_topics_cb(c->view, topics, subscribe_on_complete, ctx);
+            kafka_consumer_Consumer_subscribe_with_topics_cb(c->view, topics, NULL, subscribe_on_complete, ctx);
         } else {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_subscribe_with_topics_listener_cb(c->view, topics, listener, subscribe_on_complete, ctx);
+            kafka_consumer_Consumer_subscribe_with_topics_listener_cb(c->view, topics, listener, NULL, subscribe_on_complete, ctx);
         }
     }
     // The call copied the listener's registration, and the list borrows the
@@ -1261,10 +1273,10 @@ napi_value js_consumer_subscribe_pattern(napi_env env, napi_callback_info info) 
     SubscribeCtx* ctx = subscribe_ctx_new(env, c, argv, 4, &listener);
     if (ctx != NULL && !with_listener) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_subscribe_with_pattern_cb(c->view, pattern, subscribe_on_complete, ctx);
+        kafka_consumer_Consumer_subscribe_with_pattern_cb(c->view, pattern, NULL, subscribe_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_subscribe_with_pattern_listener_cb(c->view, pattern, listener, subscribe_on_complete, ctx);
+        kafka_consumer_Consumer_subscribe_with_pattern_listener_cb(c->view, pattern, listener, NULL, subscribe_on_complete, ctx);
     }
     // The call copied the pattern and the listener's registration.
     listener_handle_free(env, listener);
@@ -1299,38 +1311,38 @@ static napi_value tp_call(napi_env env, napi_callback_info info, TpCall which, c
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL && which == TP_PAUSE) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_pause_cb(h, partitions, void_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_pause_cb(h, partitions, NULL, void_on_complete, ctx);
     } else if (ctx != NULL && h != NULL && which == TP_RESUME) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_resume_cb(h, partitions, void_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_resume_cb(h, partitions, NULL, void_on_complete, ctx);
     } else if (ctx != NULL && h != NULL && which == TP_SEEK_TO_BEGINNING) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_seek_to_beginning_cb(h, partitions, void_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_seek_to_beginning_cb(h, partitions, NULL, void_on_complete, ctx);
     } else if (ctx != NULL && h != NULL && which == TP_SEEK_TO_END) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_seek_to_end_cb(h, partitions, void_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_seek_to_end_cb(h, partitions, NULL, void_on_complete, ctx);
     } else if (ctx != NULL) {
         if (which == TP_ASSIGN) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_assign_cb(c->view, partitions, void_on_complete, ctx);
+            kafka_consumer_Consumer_assign_cb(c->view, partitions, NULL, void_on_complete, ctx);
         } else if (which == TP_PAUSE) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_pause_cb(c->view, partitions, void_on_complete, ctx);
+            kafka_consumer_Consumer_pause_cb(c->view, partitions, NULL, void_on_complete, ctx);
         } else if (which == TP_SEEK_TO_BEGINNING) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_seek_to_beginning_cb(c->view, partitions, void_on_complete, ctx);
+            kafka_consumer_Consumer_seek_to_beginning_cb(c->view, partitions, NULL, void_on_complete, ctx);
         } else if (which == TP_SEEK_TO_END) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_seek_to_end_cb(c->view, partitions, void_on_complete, ctx);
+            kafka_consumer_Consumer_seek_to_end_cb(c->view, partitions, NULL, void_on_complete, ctx);
         } else if (which == TP_MOCK_REBALANCE) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_MockConsumer_rebalance_cb(mock, partitions, void_on_complete, ctx);
+            kafka_consumer_MockConsumer_rebalance_cb(mock, partitions, NULL, void_on_complete, ctx);
         } else if (which == TP_MOCK_LOSE_PARTITIONS) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_MockConsumer_lose_partitions_cb(mock, partitions, void_on_complete, ctx);
+            kafka_consumer_MockConsumer_lose_partitions_cb(mock, partitions, NULL, void_on_complete, ctx);
         } else {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_resume_cb(c->view, partitions, void_on_complete, ctx);
+            kafka_consumer_Consumer_resume_cb(c->view, partitions, NULL, void_on_complete, ctx);
         }
     }
     list_free(env, partitions, tp_item_destroy);
@@ -1389,7 +1401,7 @@ napi_value js_consumer_unsubscribe(napi_env env, napi_callback_info info) {
     CallCtx* ctx = call_ctx_new(env, c, argv[1]);
     if (ctx == NULL) return NULL;
     cbq_call_begin(env, &c->queue);
-    kafka_consumer_Consumer_unsubscribe_cb(c->view, void_on_complete, ctx);
+    kafka_consumer_Consumer_unsubscribe_cb(c->view, NULL, void_on_complete, ctx);
     return NULL;
 }
 
@@ -1543,30 +1555,30 @@ napi_value js_consumer_commit_sync(napi_env env, napi_callback_info info) {
     if (ctx != NULL && h != NULL) {
         if (!with_offsets && !timed) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_sync_cb(h, void_on_complete, ctx);
+            kafka_consumer_ConsumerHandle_commit_sync_cb(h, NULL, void_on_complete, ctx);
         } else if (!with_offsets) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_sync_with_timeout_cb(h, timeout, void_on_complete, ctx);
+            kafka_consumer_ConsumerHandle_commit_sync_with_timeout_cb(h, timeout, NULL, void_on_complete, ctx);
         } else if (!timed) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_sync_with_offsets_cb(h, offsets, void_on_complete, ctx);
+            kafka_consumer_ConsumerHandle_commit_sync_with_offsets_cb(h, offsets, NULL, void_on_complete, ctx);
         } else {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout_cb(h, offsets, timeout, void_on_complete, ctx);
+            kafka_consumer_ConsumerHandle_commit_sync_with_offsets_timeout_cb(h, offsets, timeout, NULL, void_on_complete, ctx);
         }
     } else if (ctx != NULL) {
         if (!with_offsets && !timed) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_sync_cb(c->view, void_on_complete, ctx);
+            kafka_consumer_Consumer_commit_sync_cb(c->view, NULL, void_on_complete, ctx);
         } else if (!with_offsets) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_sync_with_timeout_cb(c->view, timeout, void_on_complete, ctx);
+            kafka_consumer_Consumer_commit_sync_with_timeout_cb(c->view, timeout, NULL, void_on_complete, ctx);
         } else if (!timed) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_sync_with_offsets_cb(c->view, offsets, void_on_complete, ctx);
+            kafka_consumer_Consumer_commit_sync_with_offsets_cb(c->view, offsets, NULL, void_on_complete, ctx);
         } else {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_sync_with_offsets_timeout_cb(c->view, offsets, timeout, void_on_complete, ctx);
+            kafka_consumer_Consumer_commit_sync_with_offsets_timeout_cb(c->view, offsets, timeout, NULL, void_on_complete, ctx);
         }
     }
     // The call copied the offsets.
@@ -1622,30 +1634,30 @@ napi_value js_consumer_commit_async(napi_env env, napi_callback_info info) {
     if (ctx != NULL && h != NULL) {
         if (form == 0) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_async_cb(h, void_on_complete, ctx);
+            kafka_consumer_ConsumerHandle_commit_async_cb(h, NULL, void_on_complete, ctx);
         } else if (form == 1) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_async_with_callback_cb(h, callback, commit_async_on_complete, cctx);
+            kafka_consumer_ConsumerHandle_commit_async_with_callback_cb(h, callback, NULL, commit_async_on_complete, cctx);
         } else if (cb != NULL) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(h, offsets, callback, commit_async_on_complete, cctx);
+            kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(h, offsets, callback, NULL, commit_async_on_complete, cctx);
         } else {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(h, offsets, callback, void_on_complete, ctx);
+            kafka_consumer_ConsumerHandle_commit_async_with_offsets_callback_cb(h, offsets, callback, NULL, void_on_complete, ctx);
         }
     } else if (ctx != NULL) {
         if (form == 0) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_async_cb(c->view, void_on_complete, ctx);
+            kafka_consumer_Consumer_commit_async_cb(c->view, NULL, void_on_complete, ctx);
         } else if (form == 1) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_async_with_callback_cb(c->view, callback, commit_async_on_complete, cctx);
+            kafka_consumer_Consumer_commit_async_with_callback_cb(c->view, callback, NULL, commit_async_on_complete, cctx);
         } else if (cb != NULL) {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(c->view, offsets, callback, commit_async_on_complete, cctx);
+            kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(c->view, offsets, callback, NULL, commit_async_on_complete, cctx);
         } else {
             cbq_call_begin(env, &c->queue);
-            kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(c->view, offsets, callback, void_on_complete, ctx);
+            kafka_consumer_Consumer_commit_async_with_offsets_callback_cb(c->view, offsets, callback, NULL, void_on_complete, ctx);
         }
     }
     // The call copied the offsets and the callback's registration.
@@ -1747,16 +1759,16 @@ napi_value js_consumer_committed(napi_env env, napi_callback_info info) {
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_committed_cb(h, partitions, committed_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_committed_cb(h, partitions, NULL, committed_on_complete, ctx);
     } else if (ctx != NULL && h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_committed_with_timeout_cb(h, partitions, timeout, committed_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_committed_with_timeout_cb(h, partitions, timeout, NULL, committed_on_complete, ctx);
     } else if (ctx != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_committed_cb(c->view, partitions, committed_on_complete, ctx);
+        kafka_consumer_Consumer_committed_cb(c->view, partitions, NULL, committed_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_committed_with_timeout_cb(c->view, partitions, timeout, committed_on_complete, ctx);
+        kafka_consumer_Consumer_committed_with_timeout_cb(c->view, partitions, timeout, NULL, committed_on_complete, ctx);
     }
     list_free(env, partitions, tp_item_destroy);
     return NULL;
@@ -1857,16 +1869,16 @@ napi_value js_consumer_seek(napi_env env, napi_callback_info info) {
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL && !with_metadata) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_seek_with_offset_cb(h, tp, offset, void_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_seek_with_offset_cb(h, tp, offset, NULL, void_on_complete, ctx);
     } else if (ctx != NULL && h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata_cb(h, tp, om, void_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_seek_with_offset_and_metadata_cb(h, tp, om, NULL, void_on_complete, ctx);
     } else if (ctx != NULL && !with_metadata) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_seek_with_offset_cb(c->view, tp, offset, void_on_complete, ctx);
+        kafka_consumer_Consumer_seek_with_offset_cb(c->view, tp, offset, NULL, void_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_seek_with_offset_and_metadata_cb(c->view, tp, om, void_on_complete, ctx);
+        kafka_consumer_Consumer_seek_with_offset_and_metadata_cb(c->view, tp, om, NULL, void_on_complete, ctx);
     }
     // The call copied the partition and the offset.
     partition_free(env, tp);
@@ -1917,16 +1929,16 @@ napi_value js_consumer_position(napi_env env, napi_callback_info info) {
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_position_cb(h, tp, position_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_position_cb(h, tp, NULL, position_on_complete, ctx);
     } else if (ctx != NULL && h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_position_with_timeout_cb(h, tp, timeout, position_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_position_with_timeout_cb(h, tp, timeout, NULL, position_on_complete, ctx);
     } else if (ctx != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_position_cb(c->view, tp, position_on_complete, ctx);
+        kafka_consumer_Consumer_position_cb(c->view, tp, NULL, position_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_position_with_timeout_cb(c->view, tp, timeout, position_on_complete, ctx);
+        kafka_consumer_Consumer_position_with_timeout_cb(c->view, tp, timeout, NULL, position_on_complete, ctx);
     }
     partition_free(env, tp);
     return NULL;
@@ -1973,10 +1985,10 @@ napi_value js_consumer_current_lag(napi_env env, napi_callback_info info) {
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_current_lag_cb(h, tp, current_lag_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_current_lag_cb(h, tp, NULL, current_lag_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_current_lag_cb(c->view, tp, current_lag_on_complete, ctx);
+        kafka_consumer_Consumer_current_lag_cb(c->view, tp, NULL, current_lag_on_complete, ctx);
     }
     partition_free(env, tp);
     return NULL;
@@ -2034,16 +2046,16 @@ napi_value js_consumer_partitions_for(napi_env env, napi_callback_info info) {
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_partitions_for_cb(h, topic, partitions_for_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_partitions_for_cb(h, topic, NULL, partitions_for_on_complete, ctx);
     } else if (ctx != NULL && h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_partitions_for_with_timeout_cb(h, topic, timeout, partitions_for_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_partitions_for_with_timeout_cb(h, topic, timeout, NULL, partitions_for_on_complete, ctx);
     } else if (ctx != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_partitions_for_cb(c->view, topic, partitions_for_on_complete, ctx);
+        kafka_consumer_Consumer_partitions_for_cb(c->view, topic, NULL, partitions_for_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_partitions_for_with_timeout_cb(c->view, topic, timeout, partitions_for_on_complete, ctx);
+        kafka_consumer_Consumer_partitions_for_with_timeout_cb(c->view, topic, timeout, NULL, partitions_for_on_complete, ctx);
     }
     free(topic);
     return NULL;
@@ -2114,16 +2126,16 @@ napi_value js_consumer_list_topics(napi_env env, napi_callback_info info) {
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (h != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_list_topics_cb(h, list_topics_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_list_topics_cb(h, NULL, list_topics_on_complete, ctx);
     } else if (h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb(h, timeout, list_topics_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_list_topics_with_timeout_cb(h, timeout, NULL, list_topics_on_complete, ctx);
     } else if (!timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_list_topics_cb(c->view, list_topics_on_complete, ctx);
+        kafka_consumer_Consumer_list_topics_cb(c->view, NULL, list_topics_on_complete, ctx);
     } else {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_list_topics_with_timeout_cb(c->view, timeout, list_topics_on_complete, ctx);
+        kafka_consumer_Consumer_list_topics_with_timeout_cb(c->view, timeout, NULL, list_topics_on_complete, ctx);
     }
     return NULL;
 }
@@ -2225,16 +2237,16 @@ napi_value js_consumer_offsets_for_times(napi_env env, napi_callback_info info) 
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_offsets_for_times_cb(h, timestamps, offsets_for_times_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_offsets_for_times_cb(h, timestamps, NULL, offsets_for_times_on_complete, ctx);
     } else if (ctx != NULL && h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout_cb(h, timestamps, timeout, offsets_for_times_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_offsets_for_times_with_timeout_cb(h, timestamps, timeout, NULL, offsets_for_times_on_complete, ctx);
     } else if (ctx != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_offsets_for_times_cb(c->view, timestamps, offsets_for_times_on_complete, ctx);
+        kafka_consumer_Consumer_offsets_for_times_cb(c->view, timestamps, NULL, offsets_for_times_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_offsets_for_times_with_timeout_cb(c->view, timestamps, timeout, offsets_for_times_on_complete, ctx);
+        kafka_consumer_Consumer_offsets_for_times_with_timeout_cb(c->view, timestamps, timeout, NULL, offsets_for_times_on_complete, ctx);
     }
     // The call copied the timestamps.
     tp_long_map_free(env, timestamps);
@@ -2266,28 +2278,28 @@ static napi_value offsets_call(napi_env env, napi_callback_info info, int end, c
     const kafka_consumer_ConsumerHandle_t* h = window_of(c);
     if (ctx != NULL && h != NULL && !end && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_beginning_offsets_cb(h, partitions, offsets_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_beginning_offsets_cb(h, partitions, NULL, offsets_on_complete, ctx);
     } else if (ctx != NULL && h != NULL && !end) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout_cb(h, partitions, timeout, offsets_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_beginning_offsets_with_timeout_cb(h, partitions, timeout, NULL, offsets_on_complete, ctx);
     } else if (ctx != NULL && h != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_end_offsets_cb(h, partitions, offsets_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_end_offsets_cb(h, partitions, NULL, offsets_on_complete, ctx);
     } else if (ctx != NULL && h != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_ConsumerHandle_end_offsets_with_timeout_cb(h, partitions, timeout, offsets_on_complete, ctx);
+        kafka_consumer_ConsumerHandle_end_offsets_with_timeout_cb(h, partitions, timeout, NULL, offsets_on_complete, ctx);
     } else if (ctx != NULL && !end && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_beginning_offsets_cb(c->view, partitions, offsets_on_complete, ctx);
+        kafka_consumer_Consumer_beginning_offsets_cb(c->view, partitions, NULL, offsets_on_complete, ctx);
     } else if (ctx != NULL && !end) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_beginning_offsets_with_timeout_cb(c->view, partitions, timeout, offsets_on_complete, ctx);
+        kafka_consumer_Consumer_beginning_offsets_with_timeout_cb(c->view, partitions, timeout, NULL, offsets_on_complete, ctx);
     } else if (ctx != NULL && !timed) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_end_offsets_cb(c->view, partitions, offsets_on_complete, ctx);
+        kafka_consumer_Consumer_end_offsets_cb(c->view, partitions, NULL, offsets_on_complete, ctx);
     } else if (ctx != NULL) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_end_offsets_with_timeout_cb(c->view, partitions, timeout, offsets_on_complete, ctx);
+        kafka_consumer_Consumer_end_offsets_with_timeout_cb(c->view, partitions, timeout, NULL, offsets_on_complete, ctx);
     }
     list_free(env, partitions, tp_item_destroy);
     return NULL;
@@ -2443,10 +2455,10 @@ napi_value js_consumer_close(napi_env env, napi_callback_info info) {
     ctx->c = c;
     if (!with_options) {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_close_cb(c->view, close_on_complete, ctx);
+        kafka_consumer_Consumer_close_cb(c->view, NULL, close_on_complete, ctx);
     } else {
         cbq_call_begin(env, &c->queue);
-        kafka_consumer_Consumer_close_with_options_cb(c->view, options, close_on_complete, ctx);
+        kafka_consumer_Consumer_close_with_options_cb(c->view, options, NULL, close_on_complete, ctx);
         // The call copied the options.
         if (options != NULL) error_warn(env, 1, FFI_ERR(kafka_consumer_CloseOptions_destroy_err(options, &ffi_err)));
     }
@@ -2458,18 +2470,34 @@ static int32_t consumer_execute(void* client, kafka_common_Error_t** out_err) {
     return kafka_consumer_Consumer__execute_callbacks_err(((Consumer*)client)->view, out_err);
 }
 
-// Destroys the class handle of a closed consumer, on the JS thread, from the
-// handle object's finalizer, outside any drain: the core runs the
-// still-pending completions here, inline, once each, running no JS. Then
+// Destroys the class handle of a consumer, closed or not, on the JS thread,
+// outside any drain: from the handle object's finalizer, or from call_js once
+// the finalizer deferred it (consumer_destroy_retry). The core's destroy runs
+// no callback and is refused while the consumer still owes one, so the queue
+// runs first, each completion once, running no JS (cbq_last_drain), and again
+// while the destroy is refused (cbq_destroy_refused). Once destroyed,
 // releases the tsfn.
 static void consumer_destroy(napi_env env, Consumer* c) {
     kafka_common_Error_t* ffi_err = NULL;
     c->queue.stopped = 1;
-    // The destroy waits for the reports of the callbacks it runs: those still
-    // waiting for a Promise are made now, as no JS will settle them.
+    // The destroy is refused while the consumer owes the completions behind a
+    // callback's report: the reports still waiting for a Promise are made now,
+    // as no JS will settle them.
     deferred_report_all(env, c);
-    if (c->kc != NULL) error_warn(env, !c->queue.finalizing, FFI_ERR(kafka_consumer_KafkaConsumer_destroy_err(c->kc, &ffi_err)));
-    else error_warn(env, !c->queue.finalizing, FFI_ERR(kafka_consumer_MockConsumer_destroy_err(c->mock, &ffi_err)));
+    for (;;) {
+        (void)cbq_last_drain(env, &c->queue);
+        kafka_common_Error_t* refused = c->kc != NULL ? FFI_ERR(kafka_consumer_KafkaConsumer_destroy_err(c->kc, &ffi_err))
+                                                      : FFI_ERR(kafka_consumer_MockConsumer_destroy_err(c->mock, &ffi_err));
+        if (refused == NULL) break;
+        // The handle stays valid and its consumer goes on.
+        int next = cbq_destroy_refused(env, &c->queue, refused);
+        if (next == CBQ_DESTROY_AGAIN) continue;
+        if (next == CBQ_DESTROY_DEFERRED) return;
+        // Left to the core, as an open one is at a teardown, its hook off this
+        // queue.
+        FFI_DISCARD(kafka_consumer_Consumer__set_callbacks_notify_err(c->view, cbq_noop_notify, NULL, &ffi_err));
+        break;
+    }
     c->destroyed = 1;
     c->kc = NULL;
     c->mock = NULL;
@@ -2486,6 +2514,13 @@ static void consumer_destroy(napi_env env, Consumer* c) {
     cbq_release(env, &c->queue);
 }
 
+// The queue's retry_destroy: call_js's retry, after a drain, of the destroy
+// the handle object's finalizer deferred (cbq_destroy_refused).
+static void consumer_destroy_retry(napi_env env, void* client) {
+    Consumer* c = (Consumer*)client;
+    if (consumer_alive(c)) consumer_destroy(env, c);
+}
+
 // The queue's on_tsfn_finalize: the tsfn's ownership of the struct ends.
 static void consumer_tsfn_finalized(napi_env env, void* client) {
     (void)env;
@@ -2498,18 +2533,21 @@ static void consumer_tsfn_finalized(napi_env env, void* client) {
     consumer_release(c);
 }
 
-// The handle object's finalizer: a closed consumer is destroyed here, running
-// no JS. An open one is never closed or destroyed by a finalizer
-// (javascript/CLAUDE.md, rule 10): only an environment teardown finalizes
-// one, and it is left to the core, with this struct.
+// The handle object's finalizer: a consumer nothing reaches any more, closed
+// or not, is destroyed here, running no JS. One with a call still waiting is
+// not: a call that waits holds the handle object, so only an environment
+// teardown finalizes it then, and the consumer is left to the core, with this
+// struct. A destroy the core still refuses after CBQ_LAST_DRAIN_MS is
+// deferred to call_js (consumer_destroy_retry), the tsfn keeping this struct
+// until then.
 static void consumer_finalize(napi_env env, void* data, void* hint) {
     (void)hint;
     Consumer* c = (Consumer*)data;
     c->queue.finalizing = 1;
-    int open = consumer_alive(c) && !cbq_is_closed(&c->queue);
-    if (consumer_alive(c) && cbq_is_closed(&c->queue)) consumer_destroy(env, c);
+    int left = consumer_alive(c) && cbq_in_flight(&c->queue);
+    if (consumer_alive(c) && !cbq_in_flight(&c->queue)) consumer_destroy(env, c);
     cbq_detach(env, &c->queue);
-    if (!open) consumer_release(c);
+    if (!left) consumer_release(c);
 }
 
 // ---- construction -----------------------------------------------------------
@@ -2546,7 +2584,7 @@ static napi_value consumer_handle_new(napi_env env, kafka_consumer_KafkaConsumer
     // The reentrancy handle the window's calls go through, made with the consumer.
     if (err == NULL) err = FFI_SET(c->handle, kafka_consumer_Consumer_handle_err(c->view, &ffi_err));
     if (err != NULL || cbq_init(env, &c->queue, "confluent-kafka consumer callbacks", c, consumer_execute,
-                                consumer_tsfn_finalized) != 0) {
+                                consumer_destroy_retry, consumer_tsfn_finalized) != 0) {
         class_destroy(env, kc, mock, c->handle);
         free(c);
         atomic_fetch_add(&stat_consumers_freed, 1);
@@ -2908,7 +2946,7 @@ napi_value js_consumer_stats(napi_env env, napi_callback_info info) {
         || stat_put(env, obj, "commitCallbacksFreed", &stat_commit_callbacks_freed) || stat_put(env, obj, "deferralsMade", &stat_deferrals_made)
         || stat_put(env, obj, "deferralsFreed", &stat_deferrals_freed)
         // The mocks' records and injected errors, counted for every mock.
-        || mock_values_stats_put(env, obj) != 0) {
+        || mock_values_stats_put(env, obj) != 0 || cbq_stats_put(env, obj) != 0) {
         js_throw_last_napi_error(env, "consumerStats");
         return NULL;
     }

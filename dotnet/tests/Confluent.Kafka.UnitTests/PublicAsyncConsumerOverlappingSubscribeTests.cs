@@ -330,7 +330,7 @@ public sealed class PublicAsyncConsumerOverlappingSubscribeTests
             ConsumerCompletion<bool> completion = Submit(
                 native,
                 (arguments, opaque) => NativeMethods.ConsumerSubscribeWithTopicsCb(
-                    native.Handle, arguments.StringList(s_topics), ConsumerCompletion.Void, opaque),
+                    native.Handle, arguments.StringList(s_topics), IntPtr.Zero, ConsumerCompletion.Void, opaque),
                 _ =>
                 {
                     markedWhenThrown = SubscribeInFlight(native) is not null;

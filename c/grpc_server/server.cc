@@ -60,6 +60,25 @@
 
 extern "C" {
 #include "confluent_kafka.h"
+// This server drives the clients as a language binding does: queued delivery
+// callbacks, `_cb` completions and the callback queue, which confluent_kafka.h
+// leaves to confluent_kafka_bindings.h. This header declares them under their
+// own names for this repository's tests.
+#include "confluent_kafka_bindings_only.h"
+// The `_err` twin of each client's `_destroy`, which confluent_kafka_bindings.h
+// declares for a language binding: it fails, the handle staying valid, while
+// the client still owes callbacks, where `_destroy` drops them.
+void kafka_producer_KafkaProducer_destroy_err(kafka_producer_KafkaProducer_t* self_,
+                                              kafka_common_Error_t** out_err);
+void kafka_producer_MockProducer_destroy_err(kafka_producer_MockProducer_t* self_,
+                                             kafka_common_Error_t** out_err);
+void kafka_consumer_KafkaConsumer_destroy_err(kafka_consumer_KafkaConsumer_t* self_,
+                                              kafka_common_Error_t** out_err);
+void kafka_consumer_MockConsumer_destroy_err(kafka_consumer_MockConsumer_t* self_,
+                                             kafka_common_Error_t** out_err);
+void kafka_admin_Admin_destroy_err(kafka_admin_Admin_t* self_, kafka_common_Error_t** out_err);
+void kafka_admin_MockAdminClient_destroy_err(kafka_admin_MockAdminClient_t* self_,
+                                             kafka_common_Error_t** out_err);
 }
 
 #include "producer_service.grpc.pb.h"
@@ -639,9 +658,10 @@ class CallbackLog {
 //
 // The state is **never freed before the service is destroyed** — it is
 // session-lifetime, held by `log_states_` as a `unique_ptr` that `Close` does
-// not erase. `_destroy` on either client runs the callbacks still pending
-// before returning (so each fires exactly once), which would make freeing the
-// state right after Close safe today; keeping it for the whole session also
+// not erase. `_destroy` on either client runs no callback and Close drains
+// every one the client still owes before it (so each fires exactly once),
+// which would make freeing the state right after Close safe today; keeping it
+// for the whole session also
 // removes the `log_state_for()`-returns-nullptr-after-Close race in Send /
 // CommitAsync and the leak for a client that is never Closed (neither service
 // impl has a destructor).
@@ -655,7 +675,7 @@ struct LogState {
   // The producer's `Producer` view, for `kafka_producer_Producer__set_callback_result`,
   // through which a delivery callback reports that it finished. nullptr for a
   // consumer's state. Delivery callbacks run only while the producer handle is
-  // alive (its `_destroy` runs the pending ones), so the view never dangles
+  // alive (its `_destroy` drops, never runs, the pending ones), so the view never dangles
   // when one reads it.
   const kafka_producer_Producer_t* producer = nullptr;
 };
@@ -703,12 +723,14 @@ void log_rebalance(void* self, const kafka_List_t* partitions, int64_t callback_
 }
 
 extern "C" void log_partitions_assigned(void* self, const kafka_List_t* partitions,
-                                        int64_t callback_id) {
+                                        const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   log_rebalance(self, partitions, callback_id, KIND_ASSIGNED);
 }
 
 extern "C" void log_partitions_revoked(void* self, const kafka_List_t* partitions,
-                                       int64_t callback_id) {
+                                       const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   log_rebalance(self, partitions, callback_id, KIND_REVOKED);
 }
 
@@ -716,7 +738,8 @@ extern "C" void log_partitions_revoked(void* self, const kafka_List_t* partition
 // reproduce Java's "onPartitionsLost delegates to onPartitionsRevoked" default),
 // so a lost callback is distinguishable from a revoke in the log.
 extern "C" void log_partitions_lost(void* self, const kafka_List_t* partitions,
-                                    int64_t callback_id) {
+                                    const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   log_rebalance(self, partitions, callback_id, KIND_LOST);
 }
 
@@ -761,7 +784,8 @@ void copy_offsets_into(CallbackLogEntry* entry, const kafka_Map_t* offsets) {
 // inside the blocking consumer call that drove the callback (the next poll /
 // commit / close after the commit completed).
 extern "C" void log_commit_complete(void* self, const kafka_Map_t* offsets,
-                                    const kafka_common_Error_t* error, int64_t callback_id) {
+                                    const kafka_common_Error_t* error, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   auto* state = static_cast<LogState*>(self);
   CallbackLogEntry entry;
   entry.set_kind(KIND_COMMIT);
@@ -780,7 +804,8 @@ extern "C" void log_commit_complete(void* self, const kafka_Map_t* offsets,
 // returns would).
 extern "C" void discard_commit_complete(void* self, const kafka_Map_t* /*offsets*/,
                                         const kafka_common_Error_t* /*error*/,
-                                        int64_t callback_id) {
+                                        const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   auto* state = static_cast<LogState*>(self);
   kafka_consumer_Consumer__set_callback_result(state->consumer, callback_id, nullptr, nullptr);
 }
@@ -867,6 +892,36 @@ class GroupMetadataStore {
   std::atomic<uint64_t> next_id_{1};
 };
 
+// Destroys a client as a language binding does: runs its queued callbacks on
+// this thread and calls the `_err` twin of its `_destroy`, which fails, the
+// handle staying valid, while the client still owes callbacks (queued, running,
+// or still to be queued by a `_cb` task finishing after the close). A refused
+// destroy is tried again after the next run, in short sleeps, so each callback
+// fires exactly once. After `kDestroyRetryLimit` the plain `_destroy` frees the
+// handle and drops what is still owed, so a client that cannot settle does not
+// hang its RPC.
+constexpr auto kDestroyRetryLimit = std::chrono::seconds(60);
+
+template <typename View, typename Execute, typename Handle, typename DestroyErr, typename Destroy>
+void destroy_settled(View* view, Execute execute, Handle* handle, DestroyErr destroy_err,
+                     Destroy destroy) {
+  const auto deadline = std::chrono::steady_clock::now() + kDestroyRetryLimit;
+  std::string refusal;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (view != nullptr) execute(view);
+    kafka_common_Error_t* refused = nullptr;
+    destroy_err(handle, &refused);
+    if (refused == nullptr) return;
+    const char* message = kafka_common_Error_message(refused);
+    refusal = message != nullptr ? message : "";
+    kafka_common_Error_destroy(refused);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  std::cerr << "destroy still refused after " << kDestroyRetryLimit.count()
+            << " s, dropping what the client owes: " << refusal << std::endl;
+  destroy(handle);
+}
+
 // A producer as CreateProducer built it: the owning class handle (exactly one
 // of `kafka` / `mock` is set, because `kafka_producer_Producer_t` is the
 // `Producer` interface and has no `_new` / `_destroy` of its own) and its
@@ -878,12 +933,20 @@ struct ProducerHandle {
   kafka_producer_MockProducer_t* mock = nullptr;
   const kafka_producer_Producer_t* view = nullptr;
 
-  // Frees the class handle; the view is invalid afterwards. `_destroy` also
-  // runs the callbacks still queued on the producer, so each delivery callback
-  // fires exactly once even if nothing pumped it before.
+  // Frees the class handle; the view is invalid afterwards. The destroy runs
+  // the callbacks the producer still owes first (`destroy_settled`), so each
+  // delivery callback fires exactly once.
   void destroy() {
-    if (kafka != nullptr) kafka_producer_KafkaProducer_destroy(kafka);
-    if (mock != nullptr) kafka_producer_MockProducer_destroy(mock);
+    if (kafka != nullptr) {
+      destroy_settled(view, kafka_producer_Producer__execute_callbacks, kafka,
+                      kafka_producer_KafkaProducer_destroy_err,
+                      kafka_producer_KafkaProducer_destroy);
+    }
+    if (mock != nullptr) {
+      destroy_settled(view, kafka_producer_Producer__execute_callbacks, mock,
+                      kafka_producer_MockProducer_destroy_err,
+                      kafka_producer_MockProducer_destroy);
+    }
     kafka = nullptr;
     mock = nullptr;
     view = nullptr;
@@ -1061,10 +1124,10 @@ class ProducerServiceImpl final : public ProducerService::Service {
     kafka_common_KafkaFuture_t* future = nullptr;
     if (req->with_callback()) {
       LogState* state = log_state_for(req->producer_id());
-      kafka_producer_Callback_t* callback = kafka_producer_Callback_new(state, log_delivery);
-      future = kafka_producer_Producer_send_with_callback(producer, record, callback, &send_err);
+      kafka_producer_Callback_t* callback = kafka_producer_Callback_new_async(state, log_delivery);
+      future = kafka_producer_Producer_send_with_callback(producer, record, callback, nullptr, &send_err);
     } else {
-      future = kafka_producer_Producer_send(producer, record, &send_err);
+      future = kafka_producer_Producer_send(producer, record, nullptr, &send_err);
     }
     // send cloned the record.
     kafka_producer_ProducerRecord_destroy(record);
@@ -1091,7 +1154,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
     // destroyed, never passed to RecordMetadata_destroy), so copy the fields
     // out before destroying the future.
     kafka_common_Error_t* get_err = nullptr;
-    void* raw_metadata = kafka_common_KafkaFuture_get(future, &get_err);
+    void* raw_metadata = kafka_common_KafkaFuture_get(future, nullptr, &get_err);
     if (get_err != nullptr) {
       kafka_common_KafkaFuture_destroy(future);
       // The record's delivery callback was queued before its future resolved.
@@ -1131,7 +1194,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
       return grpc::Status::OK;
     }
     kafka_common_Error_t* err = nullptr;
-    kafka_producer_Producer_init_transactions(producer, &err);
+    kafka_producer_Producer_init_transactions(producer, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
     }
@@ -1147,7 +1210,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
       return grpc::Status::OK;
     }
     kafka_common_Error_t* err = nullptr;
-    kafka_producer_Producer_begin_transaction(producer, &err);
+    kafka_producer_Producer_begin_transaction(producer, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
     }
@@ -1163,7 +1226,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
       return grpc::Status::OK;
     }
     kafka_common_Error_t* err = nullptr;
-    kafka_producer_Producer_commit_transaction(producer, &err);
+    kafka_producer_Producer_commit_transaction(producer, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
     }
@@ -1182,7 +1245,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
       return grpc::Status::OK;
     }
     kafka_common_Error_t* err = nullptr;
-    kafka_producer_Producer_abort_transaction(producer, &err);
+    kafka_producer_Producer_abort_transaction(producer, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
     }
@@ -1249,7 +1312,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
       return grpc::Status::OK;
     }
     kafka_common_Error_t* err = nullptr;
-    kafka_producer_Producer_send_offsets_to_transaction(producer, offsets, group_meta.get(), &err);
+    kafka_producer_Producer_send_offsets_to_transaction(producer, offsets, group_meta.get(), nullptr, &err);
     release();
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
@@ -1266,7 +1329,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
       return grpc::Status::OK;
     }
     kafka_common_Error_t* err = nullptr;
-    kafka_producer_Producer_flush(producer, &err);
+    kafka_producer_Producer_flush(producer, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
     }
@@ -1289,7 +1352,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
     // An owned list of owned PartitionInfo handles: destroying the list frees
     // the elements.
     kafka_common_Error_t* err = nullptr;
-    kafka_List_t* list = kafka_producer_Producer_partitions_for(producer, req->topic().c_str(), &err);
+    kafka_List_t* list = kafka_producer_Producer_partitions_for(producer, req->topic().c_str(), nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
@@ -1356,7 +1419,7 @@ class ProducerServiceImpl final : public ProducerService::Service {
       const kafka_producer_Producer_t* producer = producer_for(producer_id);
       if (producer == nullptr) return grpc::Status::OK;
       kafka_common_Error_t* err = nullptr;
-      kafka_producer_Producer_close_with_timeout(producer, timeout_ms, &err);
+      kafka_producer_Producer_close_with_timeout(producer, timeout_ms, nullptr, &err);
       if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
     }
@@ -1378,14 +1441,14 @@ class ProducerServiceImpl final : public ProducerService::Service {
     // callbacks, running the queued ones on this thread meanwhile, so every
     // outstanding delivery callback has fired by the time it returns; pumping
     // here before destroying the handle also runs any `_cb` completion still
-    // queued, so a GetCallbackLog issued right after Close is complete
-    // (destroy would run the still-pending ones anyway, so each fires exactly
-    // once either way).
+    // queued, so a GetCallbackLog issued right after Close is complete; the
+    // destroy drains until nothing is owed any more, since `_destroy` itself
+    // drops what is still pending.
     kafka_common_Error_t* err = nullptr;
     if (has_timeout) {
-      kafka_producer_Producer_close_with_timeout(handle.view, timeout_ms, &err);
+      kafka_producer_Producer_close_with_timeout(handle.view, timeout_ms, nullptr, &err);
     } else {
-      kafka_producer_Producer_close(handle.view, &err);
+      kafka_producer_Producer_close(handle.view, nullptr, &err);
     }
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
@@ -1439,13 +1502,22 @@ struct ConsumerEntry {
   kafka_consumer_MockConsumer_t* mock = nullptr;
   kafka_consumer_Consumer_t* view = nullptr;
 
-  // Frees the class handle; the view is invalid afterwards. Both destroys
-  // close the consumer if close() never ran and run the callbacks still
-  // queued on it — none here, since this server only uses the blocking entry
-  // points, whose listener / commit callbacks fire inline.
+  // Frees the class handle; the view is invalid afterwards. The destroy (which
+  // also closes, in the background, a consumer close() never ran) runs the
+  // callbacks the consumer still owes first (`destroy_settled`) — none here,
+  // since this server only uses the blocking entry points, whose listener /
+  // commit callbacks fire inline.
   void destroy() {
-    if (kafka != nullptr) kafka_consumer_KafkaConsumer_destroy(kafka);
-    if (mock != nullptr) kafka_consumer_MockConsumer_destroy(mock);
+    if (kafka != nullptr) {
+      destroy_settled(view, kafka_consumer_Consumer__execute_callbacks, kafka,
+                      kafka_consumer_KafkaConsumer_destroy_err,
+                      kafka_consumer_KafkaConsumer_destroy);
+    }
+    if (mock != nullptr) {
+      destroy_settled(view, kafka_consumer_Consumer__execute_callbacks, mock,
+                      kafka_consumer_MockConsumer_destroy_err,
+                      kafka_consumer_MockConsumer_destroy);
+    }
     kafka = nullptr;
     mock = nullptr;
     view = nullptr;
@@ -1672,7 +1744,7 @@ kafka_common_Error_t* run_listener_step(ActionListenerState* state, const Listen
     case confluent::kafka::test::LISTENER_STEP_BEGINNING_OFFSETS: {
       TpList tps(step.partitions());
       // Owned map of owned TopicPartition -> owned `int64_t *`.
-      kafka_Map_t* offsets = kafka_consumer_ConsumerHandle_beginning_offsets(state->handle, tps.list, &err);
+      kafka_Map_t* offsets = kafka_consumer_ConsumerHandle_beginning_offsets(state->handle, tps.list, nullptr, &err);
       if (err == nullptr) {
         const int32_t n = kafka_Map_size(offsets);
         for (int32_t i = 0; i < n; i++) {
@@ -1688,7 +1760,7 @@ kafka_common_Error_t* run_listener_step(ActionListenerState* state, const Listen
     case confluent::kafka::test::LISTENER_STEP_POSITION: {
       kafka_common_TopicPartition_t* tp =
           kafka_common_TopicPartition_new(step.partition().topic().c_str(), step.partition().partition());
-      const int64_t position = kafka_consumer_ConsumerHandle_position(state->handle, tp, &err);
+      const int64_t position = kafka_consumer_ConsumerHandle_position(state->handle, tp, nullptr, &err);
       kafka_common_TopicPartition_destroy(tp);
       if (err == nullptr) {
         (*positions)[key] = position;
@@ -1699,13 +1771,13 @@ kafka_common_Error_t* run_listener_step(ActionListenerState* state, const Listen
     case confluent::kafka::test::LISTENER_STEP_SEEK: {
       kafka_common_TopicPartition_t* tp =
           kafka_common_TopicPartition_new(step.partition().topic().c_str(), step.partition().partition());
-      kafka_consumer_ConsumerHandle_seek_with_offset(state->handle, tp, step.value(), &err);
+      kafka_consumer_ConsumerHandle_seek_with_offset(state->handle, tp, step.value(), nullptr, &err);
       kafka_common_TopicPartition_destroy(tp);
       break;
     }
     case confluent::kafka::test::LISTENER_STEP_PAUSE: {
       TpList tps(step.partitions());
-      kafka_consumer_ConsumerHandle_pause(state->handle, tps.list, &err);
+      kafka_consumer_ConsumerHandle_pause(state->handle, tps.list, nullptr, &err);
       break;
     }
     case confluent::kafka::test::LISTENER_STEP_SLEEP:
@@ -1725,7 +1797,7 @@ kafka_common_Error_t* run_listener_step(ActionListenerState* state, const Listen
       e->mutable_offset()->set_offset(read->second);
       OffsetMapHandles offsets(entries);
       if (offsets.error != nullptr) return offsets.take_error();
-      kafka_consumer_ConsumerHandle_commit_sync_with_offsets(state->handle, offsets.map, &err);
+      kafka_consumer_ConsumerHandle_commit_sync_with_offsets(state->handle, offsets.map, nullptr, &err);
       if (err == nullptr) (*entry->mutable_offsets())[key] = read->second;
       break;
     }
@@ -1776,17 +1848,20 @@ void action_rebalance(void* self, const kafka_List_t* partitions, int64_t callba
 }
 
 extern "C" void action_partitions_assigned(void* self, const kafka_List_t* partitions,
-                                           int64_t callback_id) {
+                                           const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   action_rebalance(self, partitions, callback_id, 0, KIND_ASSIGNED);
 }
 
 extern "C" void action_partitions_revoked(void* self, const kafka_List_t* partitions,
-                                          int64_t callback_id) {
+                                          const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   action_rebalance(self, partitions, callback_id, 1, KIND_REVOKED);
 }
 
 extern "C" void action_partitions_lost(void* self, const kafka_List_t* partitions,
-                                       int64_t callback_id) {
+                                       const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   action_rebalance(self, partitions, callback_id, 2, KIND_LOST);
 }
 // A `kafka_Map_t` of owned `kafka_common_TopicPartition_t *` to `int64_t *`
@@ -1982,15 +2057,15 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
                     action_state, action_partitions_revoked, action_partitions_assigned,
                     action_partitions_lost);
       if (pattern != nullptr) {
-        kafka_consumer_Consumer_subscribe_with_pattern_listener(c, pattern, listener, &err);
+        kafka_consumer_Consumer_subscribe_with_pattern_listener(c, pattern, listener, nullptr, &err);
       } else {
-        kafka_consumer_Consumer_subscribe_with_topics_listener(c, topics.list, listener, &err);
+        kafka_consumer_Consumer_subscribe_with_topics_listener(c, topics.list, listener, nullptr, &err);
       }
       kafka_consumer_ConsumerRebalanceListener_destroy(listener);
     } else if (pattern != nullptr) {
-      kafka_consumer_Consumer_subscribe_with_pattern(c, pattern, &err);
+      kafka_consumer_Consumer_subscribe_with_pattern(c, pattern, nullptr, &err);
     } else {
-      kafka_consumer_Consumer_subscribe_with_topics(c, topics.list, &err);
+      kafka_consumer_Consumer_subscribe_with_topics(c, topics.list, nullptr, &err);
     }
     kafka_consumer_SubscriptionPattern_destroy(pattern);
     if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
@@ -2002,7 +2077,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     kafka_consumer_Consumer_t* c = consumer_for(req->consumer_id());
     if (c == nullptr) return unknown(resp, req->consumer_id());
     kafka_common_Error_t* err = nullptr;
-    kafka_consumer_Consumer_unsubscribe(c, &err);
+    kafka_consumer_Consumer_unsubscribe(c, nullptr, &err);
     if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
     return grpc::Status::OK;
   }
@@ -2013,7 +2088,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     if (c == nullptr) return unknown(resp, req->consumer_id());
     TpList partitions(req->partitions());
     kafka_common_Error_t* err = nullptr;
-    kafka_consumer_Consumer_assign(c, partitions.list, &err);
+    kafka_consumer_Consumer_assign(c, partitions.list, nullptr, &err);
     if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
     return grpc::Status::OK;
   }
@@ -2030,7 +2105,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     // listener callback it drives is invoked inline (see log_rebalance), so
     // the log entry is appended before this RPC answers.
     kafka_common_Error_t* err = nullptr;
-    kafka_consumer_ConsumerRecords_t* records = kafka_consumer_Consumer_poll(c, req->timeout_ms(), &err);
+    kafka_consumer_ConsumerRecords_t* records = kafka_consumer_Consumer_poll(c, req->timeout_ms(), nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
@@ -2069,9 +2144,9 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     // with_offsets selects the Map overload even for an empty map.
     if (req->offsets().empty() && !req->with_offsets()) {
       if (req->has_timeout_ms()) {
-        kafka_consumer_Consumer_commit_sync_with_timeout(c, req->timeout_ms(), &err);
+        kafka_consumer_Consumer_commit_sync_with_timeout(c, req->timeout_ms(), nullptr, &err);
       } else {
-        kafka_consumer_Consumer_commit_sync(c, &err);
+        kafka_consumer_Consumer_commit_sync(c, nullptr, &err);
       }
     } else {
       OffsetMapHandles offsets(req->offsets());
@@ -2080,9 +2155,9 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
         return grpc::Status::OK;
       }
       if (req->has_timeout_ms()) {
-        kafka_consumer_Consumer_commit_sync_with_offsets_timeout(c, offsets.map, req->timeout_ms(), &err);
+        kafka_consumer_Consumer_commit_sync_with_offsets_timeout(c, offsets.map, req->timeout_ms(), nullptr, &err);
       } else {
-        kafka_consumer_Consumer_commit_sync_with_offsets(c, offsets.map, &err);
+        kafka_consumer_Consumer_commit_sync_with_offsets(c, offsets.map, nullptr, &err);
       }
     }
     if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
@@ -2095,7 +2170,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     if (c == nullptr) return unknown(resp, req->consumer_id());
     kafka_common_Error_t* err = nullptr;
     if (req->offsets().empty() && !req->with_offsets() && !req->with_callback()) {
-      kafka_consumer_Consumer_commit_async(c, &err);
+      kafka_consumer_Consumer_commit_async(c, nullptr, &err);
     } else {
       // A real OffsetCommitCallback (or the reporting no-op, see
       // discard_commit_complete) whose `self` is the consumer's LogState: it
@@ -2106,7 +2181,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
           log_state_for(req->consumer_id()),
           req->with_callback() ? log_commit_complete : discard_commit_complete);
       if (req->offsets().empty() && !req->with_offsets()) {
-        kafka_consumer_Consumer_commit_async_with_callback(c, callback, &err);
+        kafka_consumer_Consumer_commit_async_with_callback(c, callback, nullptr, &err);
       } else {
         OffsetMapHandles offsets(req->offsets());
         if (offsets.error != nullptr) {
@@ -2114,7 +2189,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
           fill_proto_error(resp->mutable_error(), offsets.take_error());
           return grpc::Status::OK;
         }
-        kafka_consumer_Consumer_commit_async_with_offsets_callback(c, offsets.map, callback, &err);
+        kafka_consumer_Consumer_commit_async_with_offsets_callback(c, offsets.map, callback, nullptr, &err);
       }
       kafka_consumer_OffsetCommitCallback_destroy(callback);
     }
@@ -2136,8 +2211,8 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     // destroying the map frees both sides of every entry.
     kafka_common_Error_t* err = nullptr;
     kafka_Map_t* map = req->has_timeout_ms()
-                           ? kafka_consumer_Consumer_committed_with_timeout(c, partitions.list, req->timeout_ms(), &err)
-                           : kafka_consumer_Consumer_committed(c, partitions.list, &err);
+                           ? kafka_consumer_Consumer_committed_with_timeout(c, partitions.list, req->timeout_ms(), nullptr, &err)
+                           : kafka_consumer_Consumer_committed(c, partitions.list, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
@@ -2168,8 +2243,8 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
         req->partition().topic().c_str(), req->partition().partition());
     kafka_common_Error_t* err = nullptr;
     const int64_t out = req->has_timeout_ms()
-                            ? kafka_consumer_Consumer_position_with_timeout(c, tp, req->timeout_ms(), &err)
-                            : kafka_consumer_Consumer_position(c, tp, &err);
+                            ? kafka_consumer_Consumer_position_with_timeout(c, tp, req->timeout_ms(), nullptr, &err)
+                            : kafka_consumer_Consumer_position(c, tp, nullptr, &err);
     kafka_common_TopicPartition_destroy(tp);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
@@ -2194,11 +2269,11 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
           req->offset(), req->has_leader_epoch() ? req->leader_epoch() : -1,
           req->has_metadata() ? req->metadata().c_str() : "", &err);
       if (err == nullptr) {
-        kafka_consumer_Consumer_seek_with_offset_and_metadata(c, tp, oam, &err);
+        kafka_consumer_Consumer_seek_with_offset_and_metadata(c, tp, oam, nullptr, &err);
         kafka_consumer_OffsetAndMetadata_destroy(oam);
       }
     } else {
-      kafka_consumer_Consumer_seek_with_offset(c, tp, req->offset(), &err);
+      kafka_consumer_Consumer_seek_with_offset(c, tp, req->offset(), nullptr, &err);
     }
     kafka_common_TopicPartition_destroy(tp);
     if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
@@ -2247,8 +2322,8 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     kafka_common_Error_t* err = nullptr;
     kafka_Map_t* map =
         req->has_timeout_ms()
-            ? kafka_consumer_Consumer_offsets_for_times_with_timeout(c, timestamps.map, req->timeout_ms(), &err)
-            : kafka_consumer_Consumer_offsets_for_times(c, timestamps.map, &err);
+            ? kafka_consumer_Consumer_offsets_for_times_with_timeout(c, timestamps.map, req->timeout_ms(), nullptr, &err)
+            : kafka_consumer_Consumer_offsets_for_times(c, timestamps.map, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
@@ -2284,7 +2359,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     // An owned list of owned PartitionInfo handles: destroying the list frees
     // the elements.
     kafka_common_Error_t* err = nullptr;
-    kafka_List_t* infos = kafka_consumer_Consumer_partitions_for(c, req->topic().c_str(), &err);
+    kafka_List_t* infos = kafka_consumer_Consumer_partitions_for(c, req->topic().c_str(), nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
@@ -2306,7 +2381,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     // (with their elements), so the inner lists are read in place, not
     // destroyed on their own.
     kafka_common_Error_t* err = nullptr;
-    kafka_Map_t* map = kafka_consumer_Consumer_list_topics(c, &err);
+    kafka_Map_t* map = kafka_consumer_Consumer_list_topics(c, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
@@ -2506,10 +2581,10 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
       if (req->has_close_timeout_ms()) {
         kafka_consumer_CloseOptions_with_timeout(options, req->close_timeout_ms());
       }
-      kafka_consumer_Consumer_close_with_options(entry.view, options, &err);
+      kafka_consumer_Consumer_close_with_options(entry.view, options, nullptr, &err);
       kafka_consumer_CloseOptions_destroy(options);
     } else {
-      kafka_consumer_Consumer_close(entry.view, &err);
+      kafka_consumer_Consumer_close(entry.view, nullptr, &err);
     }
     if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
     // Frees the class handle (`kafka` or `mock`); the view is invalid
@@ -2550,7 +2625,7 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
         req->partition().topic().c_str(), req->partition().partition());
     kafka_common_Error_t* err = nullptr;
     int64_t lag = 0;
-    const int8_t present = kafka_consumer_Consumer_current_lag(c, tp, &lag, &err);
+    const int8_t present = kafka_consumer_Consumer_current_lag(c, tp, &lag, nullptr, &err);
     kafka_common_TopicPartition_destroy(tp);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
@@ -2627,13 +2702,14 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
   }
 
   // The void operations over a partition list (seek_to_*, pause, resume).
-  using TpListFn = void (*)(kafka_consumer_Consumer_t*, const kafka_List_t*, kafka_common_Error_t**);
+  using TpListFn = void (*)(kafka_consumer_Consumer_t*, const kafka_List_t*, const kafka_CancellationToken_t*,
+                            kafka_common_Error_t**);
   grpc::Status tp_list_op(const TopicPartitionListRequest* req, StatusResponse* resp, TpListFn fn) {
     kafka_consumer_Consumer_t* c = consumer_for(req->consumer_id());
     if (c == nullptr) return unknown(resp, req->consumer_id());
     TpList partitions(req->partitions());
     kafka_common_Error_t* err = nullptr;
-    fn(c, partitions.list, &err);
+    fn(c, partitions.list, nullptr, &err);
     if (err != nullptr) fill_proto_error(resp->mutable_error(), err);
     return grpc::Status::OK;
   }
@@ -2641,11 +2717,11 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
   // beginning_offsets / end_offsets: an owned map of owned TopicPartition ->
   // owned `int64_t *`; destroying the map frees both sides of every entry.
   using LongOffFn = kafka_Map_t* (*)(kafka_consumer_Consumer_t*, const kafka_List_t*,
-                                     kafka_common_Error_t**);
+                                     const kafka_CancellationToken_t*, kafka_common_Error_t**);
   // The timed overloads (`Duration timeout`), taken when the request carries
   // timeout_ms.
   using TimedLongOffFn = kafka_Map_t* (*)(kafka_consumer_Consumer_t*, const kafka_List_t*, int64_t,
-                                          kafka_common_Error_t**);
+                                          const kafka_CancellationToken_t*, kafka_common_Error_t**);
   grpc::Status long_offsets(const TopicPartitionListRequest* req, LongOffsetsResponse* resp,
                             LongOffFn fn, TimedLongOffFn timed_fn) {
     kafka_consumer_Consumer_t* c = consumer_for(req->consumer_id());
@@ -2656,8 +2732,8 @@ class ConsumerServiceImpl final : public ConsumerService::Service {
     }
     TpList partitions(req->partitions());
     kafka_common_Error_t* err = nullptr;
-    kafka_Map_t* map = req->has_timeout_ms() ? timed_fn(c, partitions.list, req->timeout_ms(), &err)
-                                             : fn(c, partitions.list, &err);
+    kafka_Map_t* map = req->has_timeout_ms() ? timed_fn(c, partitions.list, req->timeout_ms(), nullptr, &err)
+                                             : fn(c, partitions.list, nullptr, &err);
     if (err != nullptr) {
       fill_proto_error(resp->mutable_error(), err);
       return grpc::Status::OK;
@@ -2891,14 +2967,14 @@ void copy_proto_error(KafkaError* dst, const kafka_common_Error_t* err) {
 template <typename T>
 kafka_common_Error_t* future_get(const kafka_common_KafkaFuture_t* future, const T** out) {
   kafka_common_Error_t* err = nullptr;
-  *out = static_cast<const T*>(kafka_common_KafkaFuture_get(future, &err));
+  *out = static_cast<const T*>(kafka_common_KafkaFuture_get(future, nullptr, &err));
   return err;
 }
 
 kafka_common_Error_t* future_await(const kafka_common_KafkaFuture_t* future) {
   kafka_common_Error_t* err = nullptr;
   // A Void future: the value is null either way.
-  kafka_common_KafkaFuture_get(future, &err);
+  kafka_common_KafkaFuture_get(future, nullptr, &err);
   return err;
 }
 
@@ -3364,11 +3440,15 @@ struct AdminEntry {
   kafka_admin_Admin_t* owned = nullptr;
   const kafka_admin_Admin_t* view = nullptr;
 
+  // The destroy runs the callbacks the client still owes first
+  // (`destroy_settled`).
   void destroy() {
     if (mock != nullptr) {
-      kafka_admin_MockAdminClient_destroy(mock);
+      destroy_settled(view, kafka_admin_Admin__execute_callbacks, mock,
+                      kafka_admin_MockAdminClient_destroy_err, kafka_admin_MockAdminClient_destroy);
     } else if (owned != nullptr) {
-      kafka_admin_Admin_destroy(owned);
+      destroy_settled(view, kafka_admin_Admin__execute_callbacks, owned,
+                      kafka_admin_Admin_destroy_err, kafka_admin_Admin_destroy);
     }
     mock = nullptr;
     owned = nullptr;
@@ -5373,9 +5453,9 @@ class AdminServiceImpl final : public AdminService::Service {
     // the same way and has no error slot. An absent timeout is Java's
     // close() (Long.MAX_VALUE ms).
     if (req->has_timeout_ms()) {
-      kafka_admin_Admin_close_with_timeout(entry.view, req->timeout_ms());
+      kafka_admin_Admin_close_with_timeout(entry.view, req->timeout_ms(), nullptr);
     } else {
-      kafka_admin_Admin_close(entry.view);
+      kafka_admin_Admin_close(entry.view, nullptr);
     }
     entry.destroy();
     std::cerr << "c server: closed admin " << req->admin_id() << std::endl;
@@ -6142,7 +6222,7 @@ kafka_common_Error_t* chaos_shutdown_producer(kafka_producer_KafkaProducer_t* ka
                                               ChaosProducerState* state, std::thread& pump) {
   kafka_common_Error_t* err = nullptr;
   if (pump.joinable()) {
-    kafka_producer_Producer_close_cb(producer, chaos_on_producer_closed, state);
+    kafka_producer_Producer_close_cb(producer, nullptr, chaos_on_producer_closed, state);
     {
       std::unique_lock<std::mutex> lock(state->close_mu);
       state->close_cv.wait(lock, [state] { return state->close_done; });
@@ -6156,11 +6236,10 @@ kafka_common_Error_t* chaos_shutdown_producer(kafka_producer_KafkaProducer_t* ka
     state->pump_cv.notify_one();
     pump.join();
   } else {
-    kafka_producer_Producer_close(producer, &err);
+    kafka_producer_Producer_close(producer, nullptr, &err);
   }
-  while (kafka_producer_Producer__execute_callbacks(producer) > 0) {
-  }
-  kafka_producer_KafkaProducer_destroy(kafka);
+  destroy_settled(producer, kafka_producer_Producer__execute_callbacks, kafka,
+                  kafka_producer_KafkaProducer_destroy_err, kafka_producer_KafkaProducer_destroy);
   return err;
 }
 
@@ -6245,7 +6324,8 @@ void chaos_push_committed(ChaosEventQueue& events, kafka_Map_t* map) {
 // reported, not raised.
 
 extern "C" void chaos_partitions_assigned(void* self, const kafka_List_t* partitions,
-                                          int64_t callback_id) {
+                                          const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   const int64_t observed_at = chaos_unix_nanos();
   auto* state = static_cast<ChaosListenerState*>(self);
   state->events->push(
@@ -6269,7 +6349,7 @@ void chaos_revoke_commit(ChaosListenerState* state, const kafka_List_t* partitio
     return;
   }
   kafka_common_Error_t* err = nullptr;
-  kafka_consumer_ConsumerHandle_commit_sync(state->handle, &err);
+  kafka_consumer_ConsumerHandle_commit_sync(state->handle, nullptr, &err);
   if (err != nullptr) {
     state->events->push(chaos_consumer_error(CONSUMER_OP_REVOKE_COMMIT, chaos_error(err)));
     return;
@@ -6278,7 +6358,7 @@ void chaos_revoke_commit(ChaosListenerState* state, const kafka_List_t* partitio
     // The borrowed list is exactly the `kafka_List_t` of TopicPartition
     // committed() takes, so it is passed on as is (grpc_chaos.py passes the
     // callback's partitions too).
-    kafka_Map_t* map = kafka_consumer_ConsumerHandle_committed(state->handle, partitions, &err);
+    kafka_Map_t* map = kafka_consumer_ConsumerHandle_committed(state->handle, partitions, nullptr, &err);
     if (err != nullptr) {
       state->events->push(chaos_consumer_error(CONSUMER_OP_READ_COMMITTED, chaos_error(err)));
     } else {
@@ -6288,7 +6368,8 @@ void chaos_revoke_commit(ChaosListenerState* state, const kafka_List_t* partitio
 }
 
 extern "C" void chaos_partitions_revoked(void* self, const kafka_List_t* partitions,
-                                         int64_t callback_id) {
+                                         const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   const int64_t observed_at = chaos_unix_nanos();
   auto* state = static_cast<ChaosListenerState*>(self);
   state->events->push(
@@ -6301,7 +6382,8 @@ extern "C" void chaos_partitions_revoked(void* self, const kafka_List_t* partiti
 // "delegate to onPartitionsRevoked" default), so a fenced member's callback is
 // reported as lost -- and does not commit.
 extern "C" void chaos_partitions_lost(void* self, const kafka_List_t* partitions,
-                                      int64_t callback_id) {
+                                      const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   const int64_t observed_at = chaos_unix_nanos();
   auto* state = static_cast<ChaosListenerState*>(self);
   state->events->push(
@@ -6316,7 +6398,8 @@ extern "C" void chaos_partitions_lost(void* self, const kafka_List_t* partitions
 // arguments are BORROWED, and the method must report through
 // set_callback_result like a listener method.
 extern "C" void chaos_on_commit_async(void* self, const kafka_Map_t* /*offsets*/,
-                                      const kafka_common_Error_t* error, int64_t callback_id) {
+                                      const kafka_common_Error_t* error, const kafka_CancellationToken_t* cancellation_token, int64_t callback_id) {
+  (void)cancellation_token;
   auto* state = static_cast<ChaosListenerState*>(self);
   if (error != nullptr) {
     state->events->push(chaos_consumer_error(CONSUMER_OP_COMMIT, chaos_borrowed_error(error)));
@@ -6338,7 +6421,7 @@ void chaos_read_back(kafka_consumer_Consumer_t* consumer, ChaosEventQueue& event
     events.push(chaos_consumer_error(CONSUMER_OP_READ_COMMITTED, chaos_error(err)));
     return;
   }
-  kafka_Map_t* map = kafka_consumer_Consumer_committed(consumer, assigned, &err);
+  kafka_Map_t* map = kafka_consumer_Consumer_committed(consumer, assigned, nullptr, &err);
   kafka_List_destroy(assigned);
   if (err != nullptr) {
     events.push(chaos_consumer_error(CONSUMER_OP_READ_COMMITTED, chaos_error(err)));
@@ -6358,7 +6441,9 @@ void chaos_read_back(kafka_consumer_Consumer_t* consumer, ChaosEventQueue& event
 kafka_common_Error_t* chaos_close_consumer(kafka_consumer_KafkaConsumer_t* kafka,
                                            ChaosListenerState* state) {
   kafka_common_Error_t* err = nullptr;
-  kafka_consumer_Consumer_close(kafka_consumer_KafkaConsumer__as_Consumer(kafka), &err);
+  kafka_consumer_Consumer_close(kafka_consumer_KafkaConsumer__as_Consumer(kafka), nullptr, &err);
+  while (kafka_consumer_Consumer__execute_callbacks(kafka_consumer_KafkaConsumer__as_Consumer(kafka)) > 0) {
+  }
   kafka_consumer_KafkaConsumer_destroy(kafka);
   kafka_consumer_ConsumerHandle_t* handle = nullptr;
   {
@@ -6623,10 +6708,10 @@ class ChaosWorkloadServiceImpl final : public ChaosWorkloadService::Service {
         kafka_producer_ProducerRecord_t* record =
             kafka_producer_ProducerRecord_with_key(topic.c_str(), &key_bytes, &value_bytes);
         kafka_producer_Callback_t* callback =
-            kafka_producer_Callback_new(chaos_send_cookie(state->slot, index), chaos_on_delivery);
+            kafka_producer_Callback_new_async(chaos_send_cookie(state->slot, index), chaos_on_delivery);
         kafka_common_Error_t* send_err = nullptr;
         kafka_common_KafkaFuture_t* future =
-            kafka_producer_Producer_send_with_callback(producer, record, callback, &send_err);
+            kafka_producer_Producer_send_with_callback(producer, record, callback, nullptr, &send_err);
         kafka_producer_ProducerRecord_destroy(record);
         if (send_err == nullptr) {
           kafka_common_KafkaFuture_destroy(future);
@@ -6715,7 +6800,7 @@ class ChaosWorkloadServiceImpl final : public ChaosWorkloadService::Service {
                                                      chaos_partitions_lost);
     {
       BorrowedStringList topics(req.topics());
-      kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics.list, listener, &err);
+      kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics.list, listener, nullptr, &err);
     }
     kafka_consumer_ConsumerRebalanceListener_destroy(listener);
     if (err != nullptr) {
@@ -6734,7 +6819,7 @@ class ChaosWorkloadServiceImpl final : public ChaosWorkloadService::Service {
 
     while (!stop.is_set()) {
       kafka_common_Error_t* poll_err = nullptr;
-      kafka_consumer_ConsumerRecords_t* records = kafka_consumer_Consumer_poll(consumer, poll_timeout_ms, &poll_err);
+      kafka_consumer_ConsumerRecords_t* records = kafka_consumer_Consumer_poll(consumer, poll_timeout_ms, nullptr, &poll_err);
       if (poll_err != nullptr) {
         events->push(chaos_consumer_error(CONSUMER_OP_POLL, chaos_error(poll_err)));
         stop.wait_for(kChaosPollErrorBackoff);
@@ -6783,11 +6868,11 @@ class ChaosWorkloadServiceImpl final : public ChaosWorkloadService::Service {
       // destroyed right after it.
       kafka_common_Error_t* commit_err = nullptr;
       if (sync_commit) {
-        kafka_consumer_Consumer_commit_sync(consumer, &commit_err);
+        kafka_consumer_Consumer_commit_sync(consumer, nullptr, &commit_err);
       } else {
         kafka_consumer_OffsetCommitCallback_t* callback =
             kafka_consumer_OffsetCommitCallback_new(state.get(), chaos_on_commit_async);
-        kafka_consumer_Consumer_commit_async_with_callback(consumer, callback, &commit_err);
+        kafka_consumer_Consumer_commit_async_with_callback(consumer, callback, nullptr, &commit_err);
         kafka_consumer_OffsetCommitCallback_destroy(callback);
       }
       if (commit_err != nullptr) {
@@ -6805,7 +6890,7 @@ class ChaosWorkloadServiceImpl final : public ChaosWorkloadService::Service {
     // Final commit; with no poll after it, every assigned partition's committed
     // offset must be this consumer's last consumed offset + 1.
     kafka_common_Error_t* commit_err = nullptr;
-    kafka_consumer_Consumer_commit_sync(consumer, &commit_err);
+    kafka_consumer_Consumer_commit_sync(consumer, nullptr, &commit_err);
     if (commit_err != nullptr) {
       events->push(chaos_consumer_error(CONSUMER_OP_COMMIT, chaos_error(commit_err)));
     } else if (check_commits) {

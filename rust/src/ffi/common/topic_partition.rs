@@ -212,6 +212,10 @@ pub(crate) unsafe fn map_topic_partition_i64(
 /// - `topic` - the topic name
 /// - `partition` - the partition number
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `topic` is `NULL`
@@ -234,6 +238,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartition_new(
 
 /// Returns the topic name.
 ///
+/// # Returns
+///
+/// The topic name.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-partition handle. The string is borrowed from the handle, valid
@@ -254,6 +262,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartition_topic(
 
 /// Returns the partition number.
 ///
+/// # Returns
+///
+/// The partition number.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-partition handle.
@@ -266,6 +278,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartition_partition(self_: *const kaf
 }
 
 /// Returns `topic-partition`.
+///
+/// # Returns
+///
+/// `topic-partition`.
 ///
 /// # Safety
 ///

@@ -14,7 +14,7 @@
 
 """A Ctrl+C while a client takes or ends a use of its native handle.
 
-``close()`` waits for the counted uses to end before it frees the handle, so a
+``close()`` waits for the counted uses to end before it completes, so a
 ``KeyboardInterrupt`` must neither leave a use counted nor the lifecycle lock
 held; otherwise ``close()`` waits forever (CLAUDE.md, Python Binding
 Conventions, Implementation over the FFI). The use is taken and ended in the C
@@ -275,7 +275,10 @@ def test_admin_use_survives_an_interrupt(at: str, monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize("at", ["enter", "count", "end", "notify"])
-@pytest.mark.parametrize("site", ["pump", "install_wake", "release_wake", "move_wake_off"])
+# The wake-up's release (release_wake, move_wake_off) clears the fd without a
+# use: the native producer lives as long as the Python one, which its finalizer
+# destroys, so there is no use to leave counted there.
+@pytest.mark.parametrize("site", ["pump", "install_wake"])
 def test_async_producer_pump_survives_an_interrupt(site: str, at: str,
                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     from confluent_kafka.producer import AsyncKafkaProducer

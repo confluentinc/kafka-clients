@@ -50,6 +50,10 @@ unsafe fn handle<'a>(
 
 /// `new CumulativeSum()`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -66,6 +70,10 @@ pub extern "C" fn kafka_common_metrics_stats_CumulativeSum_new() -> *mut kafka_c
 ///
 /// - `value` - The value the sum starts from.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_metrics_stats_CumulativeSum_destroy`.
@@ -78,6 +86,10 @@ pub extern "C" fn kafka_common_metrics_stats_CumulativeSum_with_value(
 }
 
 /// Returns the stat as the `Stat` interface.
+///
+/// # Returns
+///
+/// The stat as the `Stat` interface.
 ///
 /// # Safety
 ///
@@ -98,6 +110,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_CumulativeSum__as_Stat(
 
 /// Returns the stat as the `Measurable` interface.
 ///
+/// # Returns
+///
+/// The stat as the `Measurable` interface.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -115,6 +131,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_CumulativeSum__as_Measurable
 }
 
 /// Returns the stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
+///
+/// # Returns
+///
+/// The stat as the `MetricValueProvider` interface (Java's `Measurable` extends it).
 ///
 /// # Safety
 ///
@@ -136,6 +156,12 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_CumulativeSum__as_MetricValu
 /// `kafka_common_metrics_Sensor_add_with_metric_name` takes); the sensor shares the stat and the
 /// handle stays valid.
 ///
+/// # Returns
+///
+/// The stat as the `MeasurableStat` interface (what
+/// `kafka_common_metrics_Sensor_add_with_metric_name` takes); the sensor shares the stat and the
+/// handle stays valid.
+///
 /// # Safety
 ///
 /// `self_` must be a valid handle of this class.
@@ -153,6 +179,10 @@ pub unsafe extern "C" fn kafka_common_metrics_stats_CumulativeSum__as_Measurable
 }
 
 /// Returns `toString()`, as a string.
+///
+/// # Returns
+///
+/// `toString()`, as a string.
 ///
 /// # Safety
 ///

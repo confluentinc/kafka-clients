@@ -72,6 +72,10 @@ fn boxed(options: ListOffsetsOptions) -> *mut kafka_admin_ListOffsetsOptions_t {
 
 /// `new ListOffsetsOptions()`: `READ_UNCOMMITTED`, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_admin_ListOffsetsOptions_destroy`.
@@ -87,6 +91,10 @@ pub extern "C" fn kafka_admin_ListOffsetsOptions_new() -> *mut kafka_admin_ListO
 /// # Parameters
 ///
 /// - `isolation_level` - the isolation level of the offsets to list.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -150,6 +158,10 @@ pub unsafe extern "C" fn kafka_admin_ListOffsetsOptions_timeout_ms(
 }
 
 /// Returns the isolation level of the offsets to list.
+///
+/// # Returns
+///
+/// The isolation level of the offsets to list.
 ///
 /// # Safety
 ///

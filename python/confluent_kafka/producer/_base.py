@@ -60,6 +60,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -70,6 +71,7 @@ from confluent_kafka._kwargs import SERIALIZER_NAMES, serde_caller
 
 from confluent_kafka._config import duration_to_ms, prepare
 from confluent_kafka._errors import from_ffi_error
+from confluent_kafka._lifetime import attach_destroy
 from confluent_kafka._preview import log_preview_warning
 # The slice waits live in the shared ``_wait`` module; re-exported for the producers.
 from confluent_kafka._wait import WAIT_SLICE_S as WAIT_SLICE_S
@@ -248,6 +250,32 @@ def serialize(serializer: Callable[..., object], topic: str, data: object,
     raise TypeError(f"a serializer must return bytes or None, not {type(out).__name__}")
 
 
+# The messages of the errors Java's KafkaProducer#doSend throws before the
+# record reaches the accumulator (throwIfProducerClosed, and its relabelling of
+# a close racing the metadata wait) whose classes it also throws after the
+# append, from TransactionManager#maybeAddPartition.
+_CLOSED_MESSAGES = frozenset((
+    "Cannot perform operation after producer has been closed",
+    "Producer closed while send in progress",
+))
+
+
+def callback_owed(error: BaseException) -> bool:
+    """Whether the core still owes the callback of a record whose ``send()``
+    raised ``error``, as Java's ``KafkaProducer#doSend`` decides it: only a
+    record that reached the accumulator before ``maybeAddPartition`` threw
+    (an ``IllegalStateError`` for a send out of order with the transactional
+    API, the bare ``KafkaError`` of a producer in an error state) completes
+    with its batch, its callback firing then. A record rejected before the
+    append (a closed producer, an interrupt, a serialization, bootstrap
+    resolution or partition error) never fires it. The C API does not say
+    which happened (the callback registration is consumed either way), so the
+    error decides: those two classes, other than a closed producer's."""
+    if type(error) is not IllegalStateError and type(error) is not KafkaError:
+        return False
+    return str(error) not in _CLOSED_MESSAGES
+
+
 def raise_if_error(error: int) -> None:
     """Raise the typed error of an OWNED FFI error handle (0 is success)."""
     if error:
@@ -347,7 +375,7 @@ def _closed_error() -> IllegalStateError:
 
 class _Use(Protocol):
     """One call into the native producer (the extension's ``Use``): while it
-    runs, ``close()`` does not free the handle (see ``_ProducerState``). It is
+    runs, ``close()`` does not end (see ``_ProducerState``). It is
     taken and ended in the C extension, under the C lock, so a
     ``KeyboardInterrupt`` can neither leave it counted nor the lock held
     (CLAUDE.md, Python Binding Conventions, Implementation over the FFI)."""
@@ -360,16 +388,31 @@ class _Use(Protocol):
 class _ProducerState:
     """The native producer handle, its serializers and the closed flag.
 
-    The handle lives until ``close()`` frees it, and the producer is
+    The handle lives until the producer is collected: its ``weakref.finalize``
+    destroys it then (``_lifetime``), never ``close()``. The producer is
     thread-safe: every native call runs inside ``_use()``, which counts it under
     ``_lifecycle_lock`` and refuses to start once ``_closed`` is set. ``close()`` sets
-    ``_closed`` under the same lock (so exactly one ``close()`` tears the
-    producer down) and waits for the calls in flight to end before it frees the
-    handle. A use covers only the native call itself, never a wait for a
-    completion, so a ``close()`` from a delivery callback waits for nothing that
-    the callback's thread must first run. The one native call that waits in the
-    core is a ``send()`` from a delivery callback (see ``Producer.send``), which
-    the core's close wakes.
+    ``_closed`` under the same lock (so exactly one ``close()`` closes the
+    producer), and once it has closed, waits for the calls in flight to end
+    (:meth:`_retire`) and returns, as Java's does: the delivery callbacks of
+    the records the close covers have run by then, the core queuing the
+    close's completion after their reports. The callback pump keeps running
+    after the close, until the handle is destroyed, so a completion that
+    arrives later (a record aborted by a ``close()`` from a delivery callback,
+    another waiting call still in progress) still runs; the finalizer's destroy
+    is refused while the producer still owes one, and its retry runs them
+    (``_lifetime``). A use covers only the native call itself, never a wait for
+    a completion, so a ``close()`` from a delivery callback waits for nothing
+    that the callback's thread must first run. The one native call that waits in the core is a
+    ``send()`` from a delivery callback (see ``Producer.send``), which the
+    core's close wakes.
+
+    Keep-alive: each record sent holds the producer through its completion,
+    which the extension's delivery context keeps until the record's callback
+    has fired, so a producer dropped with records in
+    flight still delivers them and completes their futures and callbacks, as
+    Java's I/O thread does; the producer's own threads and event-loop
+    callbacks hold it weakly, so an idle producer, closed or not, is collected.
     """
 
     def __init__(self) -> None:
@@ -392,14 +435,29 @@ class _ProducerState:
         self._key_serialize = serde_caller(self._key_serializer, SERIALIZER_NAMES)
         self._value_serialize = serde_caller(self._value_serializer, SERIALIZER_NAMES)
         # The use of every send(), built once: a call use holds no per-use
-        # state, so one serves every send() at once.
-        self._send_use = self._use(closed_while_sending)
+        # state, so one serves every send() at once. It reaches the producer
+        # through a weak proxy: a dropped producer is in no reference cycle, so
+        # it is freed (and its finalizer destroys it) as soon as its last
+        # reference goes, not at the next cyclic collection.
+        self._send_use = self._use(closed_while_sending, state=weakref.proxy(self))
         # ProducerConfig max.block.ms: what bounds a wait that cannot be
         # serviced (see CALLBACK_WAIT_TIMEOUT_MESSAGE).
         self._max_block_ms = _DEFAULT_MAX_BLOCK_MS
-        # Set (under _lifecycle_lock) once Producer_destroy has run: the callback
-        # pump must not touch the handle after that.
-        self._destroyed = False
+        # The flag the extension's pump use reads (_pump_use): never set, since
+        # the callback pump runs until the handle is destroyed, after the
+        # producer is collected (_lifetime), also once it is closed.
+        self._pump_stopped = False
+        # Set (under _lifecycle_lock) by the one _retire, at the end of close():
+        # no rethrown record's callback can fire any more.
+        self._close_completed = False
+        # Marks the threads running this producer's callbacks (_send's
+        # mark_completion_thread) without referring to the producer.
+        self._callback_token = object()
+        # The records send() rethrew whose callback the core still owes (the
+        # record had reached the accumulator, callback_owed): each holds the
+        # producer (the keep-alive rule) until its callback fired or the close
+        # completed (_hold_rethrown, _release_rethrown).
+        self._rethrown: set[Any] = set()
 
     def _notify_hook(self) -> Callable[[], None] | None:
         """The callable the extension calls from the C API's
@@ -412,12 +470,14 @@ class _ProducerState:
         """Run once the native producer is built (the sync producer starts its
         completion thread here)."""
 
-    def _use(self, error: Callable[[], BaseException] | None = None) -> _Use:
+    def _use(self, error: Callable[[], BaseException] | None = None,
+             state: Any = None) -> _Use:
         """A call into the native producer: ``with self._use() as c:`` gives
         the handle, or raises what ``error()`` builds (by default Java's closed
         ``IllegalStateError``) once ``close()`` has begun. ``error`` builds the
         error only then, so a call that goes through allocates none."""
-        return _lib.Use(self, _lib.USE_CALL, "_c_producer",  # type: ignore[no-any-return]
+        return _lib.Use(self if state is None else state, _lib.USE_CALL,  # type: ignore[no-any-return]
+                        "_c_producer",
                         error=error if error is not None else _closed_error)
 
     def _call(self, fn: Callable[..., Any], *args: Any) -> Any:
@@ -477,6 +537,9 @@ class _ProducerState:
         self._key_serialize = serde_caller(key, SERIALIZER_NAMES)
         self._value_serialize = serde_caller(value, SERIALIZER_NAMES)
         self._c_producer = handle
+        # The collector destroys the handle (never close()): the closures refer
+        # to the handle, not to the producer.
+        attach_destroy(self, self._native_destroy(handle), self._native_drain(handle))
         max_block_ms = native.get(_MAX_BLOCK_MS)
         if max_block_ms is not None:
             self._max_block_ms = int(max_block_ms)
@@ -493,28 +556,81 @@ class _ProducerState:
         return KafkaTimeoutError(message=CALLBACK_WAIT_TIMEOUT_MESSAGE.format(
             ms=self._max_block_ms, operation=operation))
 
-    def _destroy(self) -> None:
-        """Wait until no call into the native producer is in flight, then
-        ``Producer_destroy`` it (which runs the callbacks still pending, on
-        this thread), once. ``_destroyed`` is set under ``_lifecycle_lock`` with no
-        use in flight, so a callback pump that has not started by then never
-        will (see :meth:`_pump_use`)."""
+    def _native_destroy(self, c_producer: int) -> Callable[[], bool]:
+        """What the producer's finalizer runs once it is collected:
+        ``Producer_destroy``, which never blocks and runs no callback, and
+        answers ``False`` when the core refused it for the moment, the producer
+        still owing a callback included (``_lifetime`` runs
+        :meth:`_native_drain` and retries it). It refers to the handle only,
+        never to the producer."""
+
+        def destroy() -> bool:
+            return _lib.Producer_destroy(c_producer) is not False
+
+        return destroy
+
+    @staticmethod
+    def _native_drain(c_producer: int) -> Callable[[], object]:
+        """What the finalizer's helper runs before it retries a refused
+        destroy: the callbacks the collected producer still owes (nothing else
+        runs them any more). It refers to the handle only."""
+
+        def drain() -> object:
+            return _lib.Producer__execute_callbacks(c_producer)
+
+        return drain
+
+    def _hold_rethrown(self, record: Any, error: BaseException) -> bool:
+        """Keep ``record``, whose ``send()`` rethrew ``error``, holding the
+        producer while the core still owes its callback
+        (:func:`callback_owed`): ``False`` when it owes none, or once the close
+        completed (``_close_completed``), when none can fire; the record then
+        lets go at once. An owed callback fires once the record's
+        batch completes, or never when the producer is not closed, as Java's
+        I/O thread holds a producer nobody closed."""
+        if not callback_owed(error):
+            return False
+        with self._lifecycle_lock:
+            if self._close_completed:
+                return False
+            self._rethrown.add(record)
+            return True
+
+    def _release_rethrown(self) -> None:
+        """No rethrown record's callback can fire any more
+        (``_close_completed`` was just set, under ``_lifecycle_lock``): the
+        rethrown records still held let go of the producer (their callbacks did
+        not fire before the close's completion, which the core queues after
+        their reports, so the core never queued them).
+        A copy is iterated: the asyncio producer's completions discard from
+        the set on the loop without the lock."""
+        held, self._rethrown = self._rethrown, set()
+        for record in tuple(held):
+            record._let_go()
+
+    def _retire(self) -> None:
+        """The end of ``close()``, once its completion arrived: wait until no
+        call into the native producer is in flight, then let the rethrown
+        records still held go (:meth:`_release_rethrown`), once. The callback
+        pump goes on running until the handle is destroyed: the producer's
+        finalizer destroys it once the producer is collected (``_lifetime``);
+        calls after ``close()`` raise the closed error before reaching it."""
         with self._lifecycle_lock:
             while self._uses:
                 self._lifecycle.wait()
-            if self._destroyed:
+            if self._close_completed:
                 return
-            self._destroyed = True
-        _lib.Producer_destroy(self._c_producer)
+            self._close_completed = True
+            self._release_rethrown()
 
     def _pump_use(self) -> _Use:
         """A run of the callback pump, counted as a use of the handle, unlike
-        :meth:`_use` also once ``close()`` has begun (its completions still
-        need the pump): ``with self._pump_use() as counted:``, ``counted``
-        being ``False`` (and nothing counted) before the native producer exists
-        or once it is destroyed."""
+        :meth:`_use` also once ``close()`` has begun or completed (the
+        completions that arrive after it still need the pump): ``with
+        self._pump_use() as counted:``, ``counted`` being ``False`` (and nothing
+        counted) before the native producer exists."""
         return _lib.Use(self, _lib.USE_PUMP, "_c_producer",  # type: ignore[no-any-return]
-                        flag="_destroyed")
+                        flag="_pump_stopped")
 
     def _check_not_closed(self) -> None:
         """Java's ``throwIfProducerClosed()``."""

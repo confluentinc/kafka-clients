@@ -62,21 +62,19 @@ internal static class UnreachableProducers
     internal static string MetadataTimeout(string topic, int maxBlockMs) =>
         $"Topic {topic} not present in metadata after {maxBlockMs} ms.";
 
-    internal static DestroyLog WatchDestroy(object producer, Action? onDestroy = null)
+    // Records the thread each teardown of the producer ran on: the producer is closed, its completion thread stopped
+    // and no call in flight; its native handle is destroyed later, by the collector.
+    internal static TeardownLog WatchTeardown(object producer, Action? onTeardown = null)
     {
         NativeProducer native = (NativeProducer)producer.GetType()
             .GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetValue(producer)!;
-        FieldInfo afterDestroy = typeof(SafeProducerHandle)
-            .GetField("_afterDestroy", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        Action release = (Action)afterDestroy.GetValue(native.Handle)!;
-        DestroyLog log = new DestroyLog();
-        afterDestroy.SetValue(native.Handle, new Action(() =>
+        TeardownLog log = new TeardownLog();
+        native.OnTornDown(() =>
         {
-            onDestroy?.Invoke();
+            onTeardown?.Invoke();
             log.Add(Thread.CurrentThread);
-            release();
-        }));
+        });
         return log;
     }
 
@@ -87,33 +85,33 @@ internal static class UnreachableProducers
             ["max.block.ms"] = maxBlockMs,
         };
 
-    /// <summary>The threads a producer's native handle was destroyed on, with what had happened before.</summary>
-    internal sealed class DestroyLog
+    /// <summary>The threads a producer was torn down on.</summary>
+    internal sealed class TeardownLog
     {
-        private readonly List<(int ThreadId, string? ThreadName)> _destroys = new List<(int ThreadId, string? ThreadName)>();
+        private readonly List<(int ThreadId, string? ThreadName)> _teardowns = new List<(int ThreadId, string? ThreadName)>();
 
-        internal IReadOnlyList<(int ThreadId, string? ThreadName)> Destroys()
+        internal IReadOnlyList<(int ThreadId, string? ThreadName)> Teardowns()
         {
-            lock (_destroys)
+            lock (_teardowns)
             {
-                return new List<(int ThreadId, string? ThreadName)>(_destroys);
+                return new List<(int ThreadId, string? ThreadName)>(_teardowns);
             }
         }
 
-        internal bool WaitForADestroy(TimeSpan timeout)
+        internal bool WaitForATeardown(TimeSpan timeout)
         {
-            lock (_destroys)
+            lock (_teardowns)
             {
-                return _destroys.Count > 0 || (Monitor.Wait(_destroys, timeout) && _destroys.Count > 0);
+                return _teardowns.Count > 0 || (Monitor.Wait(_teardowns, timeout) && _teardowns.Count > 0);
             }
         }
 
         internal void Add(Thread thread)
         {
-            lock (_destroys)
+            lock (_teardowns)
             {
-                _destroys.Add((thread.ManagedThreadId, thread.Name));
-                Monitor.PulseAll(_destroys);
+                _teardowns.Add((thread.ManagedThreadId, thread.Name));
+                Monitor.PulseAll(_teardowns);
             }
         }
     }

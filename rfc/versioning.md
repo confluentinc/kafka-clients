@@ -80,7 +80,8 @@ them so:
 
 - **Rust crates** follow plain semantic versioning from the first release (`0.1.1`,
   `0.2.0-beta.1`, ...), not aligned to Apache Kafka. `cargo xtask api-compat` enforces
-  Cargo's semver rule against the last release tag.
+  Cargo's semver rule against the last release tag on the Rust API (the experimental C ABI
+  only with `--c-abi`, which CI does not pass).
 - **Python packages** (`python/pyproject.toml`, `tools/translation_agent`) follow their own
   PEP 440 line, which already tracks Apache Kafka (`4.4.0a1.dev2`). It only moves up: the
   command refuses any Python version lower, in PEP 440 order, than the one a package has.

@@ -33,6 +33,7 @@ cannot inject; the core's translations of them are in
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import signal
 import threading
@@ -300,8 +301,8 @@ def test_close_waits_for_calls_in_flight() -> None:
 
 
 def test_close_fires_pending_deliveries() -> None:
-    """A future still waiting for its delivery when the client is freed gets it
-    from ``Admin_destroy`` (``kafka_common_KafkaFuture`` module docs): a pending
+    """A future still waiting for its delivery when the client closes gets it
+    from the close's teardown, which runs every callback still owed: a pending
     ``get()`` ends."""
     admin = _admin()
     names = admin.list_topics(options=ListTopicsOptions(timeout_ms=20000)).names()
@@ -488,6 +489,9 @@ def test_one_pump_thread_per_client() -> None:
     finally:
         first.close()
         second.close()
+    # The pump threads run until the native clients are destroyed, once collected.
+    del first, second
+    gc.collect()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         if not ({t for t in threading.enumerate() if t.name == PUMP_THREAD} - before):
@@ -565,24 +569,25 @@ def test_ctrl_c_ends_a_get_at_once() -> None:
         assert str(assert_future_throws(names, KafkaTimeoutError)) == LIST_ABORTED
 
 
-def test_ctrl_c_during_close_re_raises_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ctrl+C during ``close()`` re-raises at once; the close goes on in the core
-    and the client is freed when it ends."""
-    destroyed = threading.Event()
-    destroy = _lib.Admin_destroy
-
-    def counted_destroy(handle: int) -> None:
-        destroy(handle)
-        destroyed.set()
-
-    monkeypatch.setattr(_lib, "Admin_destroy", counted_destroy)
+def test_ctrl_c_during_close_re_raises_at_once() -> None:
+    """Ctrl+C during ``close()`` re-raises at once; the close goes on in the core,
+    and the pump thread delivers the call it waited for. The handle itself is
+    destroyed only once the client is collected."""
     admin = _admin()
+    destroyed = _lib._lifetime_counters()[1]  # noqa: SLF001
     names = admin.list_topics(options=ListTopicsOptions(timeout_ms=1500)).names()
     assert _with_sigint(0.2, admin.close) < 1.2
-    assert not destroyed.is_set()
-    assert destroyed.wait(10)
-    assert names.is_done()
+    assert not names.is_done()
     assert str(assert_future_throws(names, KafkaTimeoutError)) == LIST_TIMED_OUT
+    with pytest.raises(IllegalStateError, match=CLOSED):
+        admin.list_topics()
+    assert _lib._lifetime_counters()[1] == destroyed  # noqa: SLF001
+    del admin, names
+    gc.collect()
+    deadline = time.monotonic() + 10
+    while _lib._lifetime_counters()[1] == destroyed and time.monotonic() < deadline:  # noqa: SLF001
+        time.sleep(0.01)
+    assert _lib._lifetime_counters()[1] == destroyed + 1  # noqa: SLF001
 
 
 # ---- the async peers --------------------------------------------------------

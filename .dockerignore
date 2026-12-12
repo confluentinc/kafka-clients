@@ -12,8 +12,9 @@
 
 # Everything cargo produces, except the artifacts the images need: the library
 # of the profile the images are built from (RUST_PROFILE, debug for the tests;
-# the JavaScript image takes the release one), confluent_kafka.h for the C image
-# and confluent_kafka_bindings.h for the Python and JavaScript images.
+# the JavaScript image takes the release one), confluent_kafka.h for the C image,
+# with confluent_kafka_bindings_only.h for its test server, and
+# confluent_kafka_bindings.h for the Python and JavaScript images.
 rust/target
 !rust/target/debug/libconfluent_kafka.a
 !rust/target/debug/libconfluent_kafka.so
@@ -23,6 +24,7 @@ rust/target
 !rust/target/release-cdylib/libconfluent_kafka.so
 !rust/target/include/confluent_kafka.h
 !rust/target/include/confluent_kafka_bindings.h
+!rust/target/include/confluent_kafka_bindings_only.h
 
 # Java source reference (~270 MB) and git history (~330 MB).
 kafka

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import weakref
 from typing import Any
 
 import pytest
@@ -109,8 +110,15 @@ def _ffi_mock_consumer() -> Any:
     Consumer.__init__(consumer)
     consumer._h = _lib.Consumer_MockConsumer_new("earliest")
     consumer._group_id_defined = True
-    consumer._pending_notify_ref = consumer._on_pending_notify
+    # As KafkaConsumer's construction: a weak notify hook, and the finalizer
+    # that destroys the handle once the consumer is collected.
+    from confluent_kafka._lifetime import attach_destroy
+    from confluent_kafka.consumer._base import _weak_notify
+
+    consumer._pending_notify_ref = _weak_notify(weakref.ref(consumer))
     _lib.Consumer__set_callbacks_notify(consumer._h, consumer._pending_notify_ref)
+    consumer._native.h = consumer._h
+    attach_destroy(consumer, consumer._native.destroy, consumer._native.drain)
     return consumer
 
 

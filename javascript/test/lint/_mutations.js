@@ -638,9 +638,9 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);',
-        '    {\n        kafka_common_Error_t* ffi_err = NULL;\n        FFI_DISCARD(kafka_producer_Producer_flush(p->view, &ffi_err));\n    }\n' +
-          '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);',
+        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);',
+        '    {\n        kafka_common_Error_t* ffi_err = NULL;\n        FFI_DISCARD(kafka_producer_Producer_flush(p->view, NULL, &ffi_err));\n    }\n' +
+          '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);',
       ),
   },
   {
@@ -650,9 +650,9 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '    if (!w->timed) {\n        cbq_call_begin(env, &p->queue);\n        kafka_common_KafkaFuture_get_cb(ctx->future, future_on_wait, w);',
-        '    {\n        kafka_common_Error_t* ffi_err = NULL;\n        FFI_DISCARD(kafka_common_KafkaFuture_get(ctx->future, &ffi_err));\n    }\n' +
-          '    if (!w->timed) {\n        cbq_call_begin(env, &p->queue);\n        kafka_common_KafkaFuture_get_cb(ctx->future, future_on_wait, w);',
+        '    if (!w->timed) {\n        cbq_call_begin(env, &p->queue);\n        kafka_common_KafkaFuture_get_cb(ctx->future, NULL, future_on_wait, w);',
+        '    {\n        kafka_common_Error_t* ffi_err = NULL;\n        FFI_DISCARD(kafka_common_KafkaFuture_get(ctx->future, NULL, &ffi_err));\n    }\n' +
+          '    if (!w->timed) {\n        cbq_call_begin(env, &p->queue);\n        kafka_common_KafkaFuture_get_cb(ctx->future, NULL, future_on_wait, w);',
       ),
   },
   {
@@ -663,14 +663,14 @@ MUTATIONS.push(
         root,
         'native/util.h',
         '#define FFI_DISCARD(call) error_discard(FFI_ERR(call))\n',
-        '#define FFI_DISCARD(call) error_discard(FFI_ERR(call))\n#define FLUSH_VIEW(view) FFI_DISCARD(kafka_producer_Producer_flush((view), &ffi_err))\n',
+        '#define FFI_DISCARD(call) error_discard(FFI_ERR(call))\n#define FLUSH_VIEW(view) FFI_DISCARD(kafka_producer_Producer_flush((view), NULL, &ffi_err))\n',
       );
       edit(
         root,
         'native/producer.c',
-        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);',
+        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);',
         '    {\n        kafka_common_Error_t* ffi_err = NULL;\n        FLUSH_VIEW(p->view);\n    }\n' +
-          '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);',
+          '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);',
       );
     },
   },
@@ -781,7 +781,7 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '    if (!p->destroying) {\n        error_warn(env, !p->queue.finalizing, FFI_ERR(kafka_producer_Producer__set_callback_result_err(p->view, callback_id, NULL, report, &ffi_err)));\n    } else {\n        // Destroy completes the unreported callbacks itself.\n        error_discard(report);\n    }\n',
+        '    if (!p->destroying) {\n        error_warn(env, !p->queue.finalizing, FFI_ERR(kafka_producer_Producer__set_callback_result_err(p->view, callback_id, NULL, report, &ffi_err)));\n    } else {\n        // The destroy drops the unreported callbacks.\n        error_discard(report);\n    }\n',
         '    if (!p->destroying) ctx->delivered = 1;\n    error_warn(env, !p->queue.finalizing, FFI_ERR(kafka_producer_Producer__set_callback_result_err(p->view, callback_id, NULL, report, &ffi_err)));\n',
       ),
   },
@@ -972,13 +972,13 @@ MUTATIONS.push(
   },
   {
     rule: 'check-single-drainer',
-    what: 'the finalizer destroying a producer without asking whether it is closed',
+    what: 'the finalizer destroying a producer without asking whether one of its calls still waits',
     apply: (root) =>
       edit(
         root,
         'native/producer.c',
-        '    int open = producer_alive(p) && !cbq_is_closed(&p->queue);\n    if (producer_alive(p) && cbq_is_closed(&p->queue)) producer_destroy(env, p);\n',
-        '    int open = 0;\n    if (p->kp != NULL) producer_destroy(env, p);\n',
+        '    int left = producer_alive(p) && cbq_in_flight(&p->queue);\n    if (producer_alive(p) && !cbq_in_flight(&p->queue)) producer_destroy(env, p);\n',
+        '    int left = 0;\n    if (p->kp != NULL) producer_destroy(env, p);\n',
       ),
   },
   {
@@ -988,8 +988,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '        kafka_producer_Producer_close_with_timeout_cb(p->view, timeout, close_on_complete, ctx);\n    }\n',
-        '        kafka_producer_Producer_close_with_timeout_cb(p->view, timeout, close_on_complete, ctx);\n    }\n    producer_destroy(env, p);\n',
+        '        kafka_producer_Producer_close_with_timeout_cb(p->view, timeout, NULL, close_on_complete, ctx);\n    }\n',
+        '        kafka_producer_Producer_close_with_timeout_cb(p->view, timeout, NULL, close_on_complete, ctx);\n    }\n    producer_destroy(env, p);\n',
       ),
   },
   {
@@ -1080,8 +1080,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/callback_queue.c',
-        '    q->self_strong = 0;\n',
-        '    q->self_strong = 0;\n    if (q->tsfn_alive) napi_unref_threadsafe_function(env, q->tsfn);\n',
+        '    q->open_hold = 0;\n',
+        '    q->open_hold = 0;\n    if (q->tsfn_alive) napi_unref_threadsafe_function(env, q->tsfn);\n',
       ),
   },
   {
@@ -1091,8 +1091,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);\n',
-        '    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);\n',
+        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);\n',
+        '    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);\n',
       ),
   },
   {
@@ -1120,8 +1120,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);\n',
-        '    cbq_call_begin(env, &p->queue);\n    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);\n',
+        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);\n',
+        '    cbq_call_begin(env, &p->queue);\n    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);\n',
       ),
   },
   {
@@ -1131,8 +1131,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);\n',
-        '    if (p->owners > 2) cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, flush_on_complete, ctx);\n',
+        '    cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);\n',
+        '    if (p->owners > 2) cbq_call_begin(env, &p->queue);\n    kafka_producer_Producer_flush_cb(p->view, NULL, flush_on_complete, ctx);\n',
       ),
   },
   {
@@ -1290,9 +1290,9 @@ MUTATIONS.push(
       edit(
         root,
         'native/admin.c',
-        '    cbq_call_begin(env, &a->queue);\n    kafka_common_KafkaFuture_get_cb(f->future, future_on_wait, w);',
-        '    {\n        kafka_common_Error_t* ffi_err = NULL;\n        FFI_DISCARD(kafka_common_KafkaFuture_get(f->future, &ffi_err));\n    }\n' +
-          '    cbq_call_begin(env, &a->queue);\n    kafka_common_KafkaFuture_get_cb(f->future, future_on_wait, w);',
+        '    cbq_call_begin(env, &a->queue);\n    kafka_common_KafkaFuture_get_cb(f->future, NULL, future_on_wait, w);',
+        '    {\n        kafka_common_Error_t* ffi_err = NULL;\n        FFI_DISCARD(kafka_common_KafkaFuture_get(f->future, NULL, &ffi_err));\n    }\n' +
+          '    cbq_call_begin(env, &a->queue);\n    kafka_common_KafkaFuture_get_cb(f->future, NULL, future_on_wait, w);',
       ),
   },
   {
@@ -1324,8 +1324,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/admin.c',
-        '        cbq_call_begin(env, &a->queue);\n        kafka_admin_Admin_close_cb(a->view, close_on_complete, ctx);',
-        '        kafka_admin_Admin_close_cb(a->view, close_on_complete, ctx);',
+        '        cbq_call_begin(env, &a->queue);\n        kafka_admin_Admin_close_cb(a->view, NULL, close_on_complete, ctx);',
+        '        kafka_admin_Admin_close_cb(a->view, NULL, close_on_complete, ctx);',
       ),
   },
   {

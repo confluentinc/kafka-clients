@@ -32,7 +32,7 @@ from __future__ import annotations
 import copy
 import pickle
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -642,7 +642,19 @@ def _native_batch(records: int) -> object:
         assert _lib.MockConsumer_add_record(h, "t", 0, offset, b"k", b"v") in (0, None)
     batch, err = _lib.Consumer_poll(h, 0)
     assert err in (0, None)
+    # Destroyed once the test is done with the batch, which shares its buffers.
+    _native_consumers.append(h)
     return batch
+
+
+_native_consumers: list[int] = []
+
+
+@pytest.fixture(autouse=True)
+def _destroy_native_consumers() -> Iterator[None]:
+    yield
+    while _native_consumers:
+        _lib.Consumer_destroy(_native_consumers.pop())
 
 
 def test_extension_builds_a_writable_headers_per_record() -> None:

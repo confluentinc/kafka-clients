@@ -195,14 +195,26 @@ public sealed class PublicSyncConsumerRoundTripTests
     }
 
     [Fact]
-    public void SetPollException_APendingOne_IsReleasedWhenTheConsumerIsDisposed()
+    public void SetPollException_APendingOne_IsReleasedWhenTheDisposedConsumerIsCollected()
+    {
+        WeakReference pending = DisposeWithAnUnreferencedPollException();
+
+        // The native mock holding the exception is destroyed by the collector, which then frees it.
+        for (int i = 0; i < 100 && pending.IsAlive; i++)
+        {
+            Collect();
+        }
+
+        Assert.False(pending.IsAlive, "collecting the disposed consumer must release the pending exception");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference DisposeWithAnUnreferencedPollException()
     {
         MockConsumer<byte[], byte[]> consumer = ReadyToPoll();
         WeakReference pending = SetAnUnreferencedPollException(consumer);
-
         TestTimeout.Dispose(consumer);
-        Collect();
-        Assert.False(pending.IsAlive, "disposing must release the pending exception");
+        return pending;
     }
 
     [Fact]

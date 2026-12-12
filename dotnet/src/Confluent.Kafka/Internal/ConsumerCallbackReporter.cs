@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -45,8 +46,13 @@ internal sealed class ConsumerCallbackReporter
     private Exception? _keptError;
     private Exception? _deferredError;
 
-    // The raw view, not the SafeHandle: the consumer's destroy runs the pending callbacks inside the handle's
-    // release, where a SafeHandle parameter is refused, and it waits for their reports.
+    // The commit-callback registrations not yet released: their GCHandles are weak, so the consumer, which holds this
+    // reporter, holds them, and a callback that refers to the consumer does not keep it from the collector.
+    private readonly HashSet<object> _registrations = new HashSet<object>();
+
+    // The raw view, not the SafeHandle: an async callback reports from its continuation, on a thread that holds no use
+    // of the handle. The teardown marks the reporter destroyed before the destroy, which frees the view at once, so no
+    // report reaches it after (the consumer's destroy itself runs no callback).
     internal ConsumerCallbackReporter(IntPtr view, Action? asyncCallbackStarted = null)
     {
         _view = view;
@@ -212,6 +218,22 @@ internal sealed class ConsumerCallbackReporter
             Exception? error = _deferredError;
             _deferredError = null;
             return error;
+        }
+    }
+
+    internal void Hold(object registration)
+    {
+        lock (_registrations)
+        {
+            _registrations.Add(registration);
+        }
+    }
+
+    internal void Drop(object registration)
+    {
+        lock (_registrations)
+        {
+            _registrations.Remove(registration);
         }
     }
 

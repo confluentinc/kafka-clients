@@ -52,6 +52,11 @@ impl PayloadClass for ResourceNotFoundError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `ResourceNotFoundException` error, or `NULL` when the error is another
+/// class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -83,6 +88,10 @@ pub unsafe extern "C" fn kafka_common_Error_resource_not_found(
 ///
 /// - `message` - the error's message
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `message` must be a valid NUL-terminated string.
@@ -102,6 +111,10 @@ pub unsafe extern "C" fn kafka_common_ResourceNotFoundError_new(
 
 /// `new ResourceNotFoundException()` with Java's default message.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -119,6 +132,10 @@ pub extern "C" fn kafka_common_ResourceNotFoundError_with_default_message() -> *
 ///
 /// - `resource` - the resource that was not found
 /// - `message` - the error's message
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -150,6 +167,10 @@ pub unsafe extern "C" fn kafka_common_ResourceNotFoundError_with_resource(
 /// - `resource` - the resource that was not found
 /// - `message` - the error's message
 /// - `source` - the error's cause
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -204,6 +225,10 @@ pub unsafe extern "C" fn kafka_common_ResourceNotFoundError_resource(
 
 /// Returns the detail message of the error.
 ///
+/// # Returns
+///
+/// The detail message of the error.
+///
 /// # Safety
 ///
 /// `self_` must be a valid resource-not-found handle.
@@ -223,6 +248,10 @@ pub unsafe extern "C" fn kafka_common_ResourceNotFoundError_message(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid resource-not-found handle.
@@ -241,6 +270,10 @@ pub unsafe extern "C" fn kafka_common_ResourceNotFoundError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

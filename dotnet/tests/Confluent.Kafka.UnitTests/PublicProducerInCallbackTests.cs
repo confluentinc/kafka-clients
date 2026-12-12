@@ -190,7 +190,7 @@ public sealed class PublicProducerInCallbackTests
         long closeMs = -1;
         bool closeTaskDone = false;
         object? producerSeen = null;
-        DestroyLog? destroys = null;
+        TeardownLog? teardowns = null;
         await Run(
             flavor,
             "in-callback-close",
@@ -232,12 +232,12 @@ public sealed class PublicProducerInCallbackTests
 
                 closeMs = elapsed.ElapsedMilliseconds;
                 Thread.Sleep(Settle);
-                destroysBeforeTheCallbackReturned = destroys!.Destroys().Count;
+                destroysBeforeTheCallbackReturned = teardowns!.Teardowns().Count;
             },
             producer =>
             {
                 producerSeen = producer;
-                destroys = WatchDestroy(producer);
+                teardowns = WatchTeardown(producer);
             },
             AtOnceMaxBlockMs);
 
@@ -255,8 +255,8 @@ public sealed class PublicProducerInCallbackTests
                 Assert.Single(trace.LinesFrom(closingThread)));
         }
 
-        Assert.True(destroys!.WaitForADestroy(Deadline), "the teardown never ran after the callback");
-        (int _, string? destroyThread) = Assert.Single(destroys.Destroys());
+        Assert.True(teardowns!.WaitForATeardown(Deadline), "the teardown never ran after the callback");
+        (int _, string? destroyThread) = Assert.Single(teardowns.Teardowns());
         Assert.Equal(flavor == SyncFlavor ? NativeProducer.CompletionThreadName : NativeProducer.PumpThreadName, destroyThread);
         Assert.Equal(0, destroysBeforeTheCallbackReturned);
         Assert.Throws<IllegalStateException>(() => SendAfterClose(producerSeen!));

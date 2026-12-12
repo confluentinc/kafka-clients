@@ -102,8 +102,9 @@ static kafka_admin_Admin_t *create_admin_no_broker(void) {
 
 /* Closes with the short timeout and destroys the handle. */
 static void close_and_destroy(kafka_admin_Admin_t *admin) {
-    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS);
-    kafka_admin_Admin_destroy(admin);
+    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS, NULL);
+    /* A notify hook may still be running; a destroy while it runs is refused. */
+    TEST_ASSERT_TRUE(client_destroy_settled(admin, callback_pump_execute_admin, admin, destroy_err_admin));
 }
 
 /* Awaits an owned future whose outcome is not known in advance (a broker may
@@ -113,7 +114,7 @@ static void close_and_destroy(kafka_admin_Admin_t *admin) {
 static int await_either_outcome(kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    (void)kafka_common_KafkaFuture_get(future, &err);
+    (void)kafka_common_KafkaFuture_get(future, NULL, &err);
     int ok;
     if (err != NULL) {
         TEST_ASSERT_NOT_NULL(kafka_common_Error_message(err));
@@ -131,7 +132,7 @@ static int await_either_outcome(kafka_common_KafkaFuture_t *future) {
 static kafka_common_Error_t *await_failure(kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(future, &err);
+    void *value = kafka_common_KafkaFuture_get(future, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(value);
     kafka_common_KafkaFuture_destroy(future);
@@ -142,7 +143,7 @@ static kafka_common_Error_t *await_failure(kafka_common_KafkaFuture_t *future) {
 static void await_void_ok(kafka_common_KafkaFuture_t *future) {
     TEST_ASSERT_NOT_NULL(future);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(future, &err);
+    void *value = kafka_common_KafkaFuture_get(future, NULL, &err);
     assert_ok(err, "KafkaFuture_get");
     TEST_ASSERT_NULL(value);
     kafka_common_KafkaFuture_destroy(future);
@@ -159,18 +160,6 @@ static kafka_common_TopicPartition_t *tp_new(const char *topic, int32_t partitio
     kafka_common_TopicPartition_t *tp = kafka_common_TopicPartition_new(topic, partition);
     TEST_ASSERT_NOT_NULL(tp);
     return tp;
-}
-
-/* The callback pump (test_support.h) over `kafka_admin_Admin__execute_callbacks`:
- * the notify hook only records the wake-up, the test thread runs the queued
- * callbacks. */
-static int32_t callback_pump_execute_admin(const void *client) {
-    return kafka_admin_Admin__execute_callbacks((const kafka_admin_Admin_t *)client);
-}
-
-static void install_pump(callback_pump_t *pump, const kafka_admin_Admin_t *admin) {
-    callback_pump_init(pump, admin, callback_pump_execute_admin);
-    kafka_admin_Admin__set_callbacks_notify(admin, callback_pump_notify, pump);
 }
 
 typedef struct {
@@ -237,9 +226,9 @@ static void test_kafka_admin_close_then_destroy(void) {
  * since nothing is in flight. */
 static void test_kafka_admin_close_idempotent(void) {
     kafka_admin_Admin_t *admin = create_admin();
-    kafka_admin_Admin_close(admin);
-    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS);
-    kafka_admin_Admin_close(admin);
+    kafka_admin_Admin_close(admin, NULL);
+    kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS, NULL);
+    kafka_admin_Admin_close(admin, NULL);
     kafka_admin_Admin_destroy(admin);
 }
 
@@ -249,30 +238,35 @@ static void test_kafka_admin_close_idempotent(void) {
 static void test_kafka_admin_close_async(void) {
     kafka_admin_Admin_t *admin = create_admin();
     callback_pump_t pump;
-    install_pump(&pump, admin);
+    admin_callback_pump_install(&pump, admin);
     close_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_admin_Admin_close_with_timeout_cb(admin, RPC_TIMEOUT_MS, on_closed, &r);
+    kafka_admin_Admin_close_with_timeout_cb(admin, RPC_TIMEOUT_MS, NULL, on_closed, &r);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &r.fired, 1));
     TEST_ASSERT_TRUE(atomic_load(&pump.notified) >= 1);
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&pump));
-    kafka_admin_Admin_destroy(admin);
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&pump, admin, destroy_err_admin));
     callback_pump_destroy(&pump);
 }
 
-/* `destroy` runs a still-pending close callback, so it fires exactly once. */
-static void test_kafka_admin_destroy_runs_pending_close_callback(void) {
+/* `destroy` runs no callback: a close callback still pending is dropped,
+ * never fired. */
+static void test_kafka_admin_destroy_drops_pending_close_callback(void) {
     kafka_admin_Admin_t *admin = create_admin();
     callback_pump_t pump;
-    install_pump(&pump, admin);
+    admin_callback_pump_install(&pump, admin);
     close_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_admin_Admin_close_cb(admin, on_closed, &r);
+    kafka_admin_Admin_close_cb(admin, NULL, on_closed, &r);
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&r.fired));
+    /* The queued completion is all the client owes once the hook that
+     * announced it has returned: the twin refuses for it, the destroy drops
+     * it. */
+    TEST_ASSERT_TRUE(client_owes_callbacks_only(admin, destroy_err_admin));
     kafka_admin_Admin_destroy(admin);
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&r.fired));
     callback_pump_destroy(&pump);
 }
 
@@ -287,7 +281,7 @@ typedef struct {
 static void *blocking_get(void *arg) {
     blocking_get_t *g = (blocking_get_t *)arg;
     kafka_common_Error_t *err = NULL;
-    g->had_value = kafka_common_KafkaFuture_get(g->future, &err) != NULL;
+    g->had_value = kafka_common_KafkaFuture_get(g->future, NULL, &err) != NULL;
     if (err != NULL) {
         g->timeout = kafka_common_Error_is_timeout_error(err);
         snprintf(g->message, sizeof g->message, "%s", kafka_common_Error_message(err));
@@ -319,15 +313,16 @@ static long now_ms(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
-/* `destroy` with an RPC still waiting for a broker that never answers (the
- * default 60 s `default.api.timeout.ms`): the background task fails it on
- * exit, as Java's `KafkaAdminClient` does when its thread exits
- * (`org.apache.kafka.clients.admin.KafkaAdminClient.AdminClientRunnable#run`), so a
- * blocking `get` on another thread and a queued `get_cb` both see the timeout instead
- * of hanging. */
-static void test_kafka_admin_destroy_fails_the_rpc_still_waiting(void) {
+/* `destroy` with an RPC still waiting for a broker that never answers returns
+ * at once and runs no callback: what it leaves running closes the client as
+ * `close()` does, so the call fails once its `default.api.timeout.ms` elapses,
+ * which a blocking `get` on another thread sees, while the `get_cb` waiting on
+ * it is dropped, never fired. */
+static void test_kafka_admin_destroy_lets_the_rpc_still_waiting_time_out(void) {
     kafka_Map_t *props = kafka_Map_new();
     kafka_Map_put(props, (void *)"bootstrap.servers", (void *)NO_BROKER_BOOTSTRAP);
+    kafka_Map_put(props, (void *)"default.api.timeout.ms", (void *)"1500");
+    kafka_Map_put(props, (void *)"request.timeout.ms", (void *)"1000");
     kafka_common_Error_t *err = NULL;
     kafka_admin_AdminClientConfig_t *config = kafka_admin_AdminClientConfig_new(props, &err);
     assert_ok(err, "AdminClientConfig_new");
@@ -340,7 +335,7 @@ static void test_kafka_admin_destroy_fails_the_rpc_still_waiting(void) {
     kafka_common_KafkaFuture_t *names = kafka_admin_ListTopicsResult_names(result);
     failed_cb_t queued;
     memset(&queued, 0, sizeof(queued));
-    kafka_common_KafkaFuture_get_cb(names, on_future_failed, &queued);
+    kafka_common_KafkaFuture_get_cb(names, NULL, on_future_failed, &queued);
     blocking_get_t blocked;
     memset(&blocked, 0, sizeof(blocked));
     blocked.future = names;
@@ -351,16 +346,12 @@ static void test_kafka_admin_destroy_fails_the_rpc_still_waiting(void) {
 
     long started = now_ms();
     kafka_admin_Admin_destroy(admin);
+    TEST_ASSERT_TRUE(now_ms() - started < 1000);
     pthread_join(getter, NULL);
-    TEST_ASSERT_TRUE(now_ms() - started < 5000);
 
-    const char *exited = "The AdminClient thread has exited. Call: listTopics";
     TEST_ASSERT_EQUAL_INT(0, blocked.had_value);
     TEST_ASSERT_TRUE(blocked.timeout);
-    TEST_ASSERT_EQUAL_STRING(exited, blocked.message);
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&queued.fired));
-    TEST_ASSERT_TRUE(queued.timeout);
-    TEST_ASSERT_EQUAL_STRING(exited, queued.message);
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&queued.fired));
     kafka_common_KafkaFuture_destroy(names);
     kafka_admin_ListTopicsResult_destroy(result);
 }
@@ -391,12 +382,12 @@ static void test_kafka_admin_list_topics_returns_without_hanging(void) {
 static void test_kafka_admin_list_topics_async_fires_once(void) {
     kafka_admin_Admin_t *admin = create_admin();
     callback_pump_t pump;
-    install_pump(&pump, admin);
+    admin_callback_pump_install(&pump, admin);
     kafka_admin_ListTopicsResult_t *result = kafka_admin_Admin_list_topics(admin);
     kafka_common_KafkaFuture_t *names = kafka_admin_ListTopicsResult_names(result);
     cb_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_common_KafkaFuture_get_cb(names, on_future_done, &r);
+    kafka_common_KafkaFuture_get_cb(names, NULL, on_future_done, &r);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &r.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
     TEST_ASSERT_EQUAL_INT(1, r.had_value + r.had_error);
@@ -491,12 +482,12 @@ static void test_kafka_admin_describe_cluster_returns_without_hanging(void) {
 static void test_kafka_admin_describe_cluster_async_fires_once(void) {
     kafka_admin_Admin_t *admin = create_admin();
     callback_pump_t pump;
-    install_pump(&pump, admin);
+    admin_callback_pump_install(&pump, admin);
     kafka_admin_DescribeClusterResult_t *result = kafka_admin_Admin_describe_cluster(admin);
     kafka_common_KafkaFuture_t *cluster_id = kafka_admin_DescribeClusterResult_cluster_id(result);
     cb_result_t r;
     memset(&r, 0, sizeof(r));
-    kafka_common_KafkaFuture_get_cb(cluster_id, on_future_done, &r);
+    kafka_common_KafkaFuture_get_cb(cluster_id, NULL, on_future_done, &r);
     TEST_ASSERT_TRUE(callback_pump_until(&pump, &r.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
     TEST_ASSERT_EQUAL_INT(1, r.had_value + r.had_error);
@@ -627,7 +618,7 @@ static void test_kafka_admin_reassignment_empty_batches_need_no_broker(void) {
     TEST_ASSERT_NOT_NULL(offsets);
     kafka_common_KafkaFuture_t *all = kafka_admin_ListOffsetsResult_all(offsets);
     kafka_common_Error_t *err = NULL;
-    void *value = kafka_common_KafkaFuture_get(all, &err);
+    void *value = kafka_common_KafkaFuture_get(all, NULL, &err);
     assert_ok(err, "KafkaFuture_get");
     TEST_ASSERT_EQUAL_INT32(0, kafka_Map_size((const kafka_Map_t *)value));
     kafka_common_KafkaFuture_destroy(all);
@@ -812,12 +803,12 @@ static void test_kafka_admin_scram_empty_password_is_a_per_user_error(void) {
     TEST_ASSERT_EQUAL_STRING("alice", (const char *)kafka_Map_key(values, 0));
     TEST_ASSERT_EQUAL_STRING("bob", (const char *)kafka_Map_key(values, 1));
     kafka_common_Error_t *err = NULL;
-    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 0), &err);
+    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 0), NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NOT_NULL(kafka_common_Error_message(err));
     kafka_common_Error_destroy(err);
     err = NULL;
-    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 1), &err);
+    (void)kafka_common_KafkaFuture_get((const kafka_common_KafkaFuture_t *)kafka_Map_value(values, 1), NULL, &err);
     if (err != NULL) {
         kafka_common_Error_destroy(err);
     }
@@ -904,8 +895,8 @@ int main(void) {
     RUN_TEST(test_kafka_admin_close_then_destroy);
     RUN_TEST(test_kafka_admin_close_idempotent);
     RUN_TEST(test_kafka_admin_close_async);
-    RUN_TEST(test_kafka_admin_destroy_runs_pending_close_callback);
-    RUN_TEST(test_kafka_admin_destroy_fails_the_rpc_still_waiting);
+    RUN_TEST(test_kafka_admin_destroy_drops_pending_close_callback);
+    RUN_TEST(test_kafka_admin_destroy_lets_the_rpc_still_waiting_time_out);
     RUN_TEST(test_kafka_admin_list_topics_returns_without_hanging);
     RUN_TEST(test_kafka_admin_list_topics_async_fires_once);
     RUN_TEST(test_kafka_admin_uuid_from_string_rejects_bad_id);

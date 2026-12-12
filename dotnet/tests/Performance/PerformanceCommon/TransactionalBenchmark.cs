@@ -534,7 +534,7 @@ public sealed class TransactionalBenchmark
             }
             catch (Exception)
             {
-                // Likewise for the dispose that frees the native consumer.
+                // Likewise for the dispose that closes the native consumer.
             }
         }
     }

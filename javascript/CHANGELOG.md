@@ -28,7 +28,8 @@ included), a bare value of no overload's type refused with
 package imported from its own path (the root's namespaces are gone), `ExecutionError` from a failed
 `get()`, errors without `code` / `errorName` / `retriable` / `apiError`,
 Java's `long` as a `bigint` (`metadata.offset`, `metadata.timestamp`,
-`record.timestamp`), keys and values borrowed until `send()` settles, a producer keeping Node running until it is closed, no garbage-collection close, and Node.js 22.14 or
+`record.timestamp`), keys and values borrowed until `send()` settles, a client keeping Node running until it is closed or collected, a client nobody closes destroyed once
+collected (without blocking, and never while a call or a pending future of it waits), and Node.js 22.14 or
 newer.
 
 ### Packaging

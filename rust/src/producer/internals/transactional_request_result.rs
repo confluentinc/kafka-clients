@@ -14,6 +14,7 @@
 
 //! Completion handle for an in-flight transactional request.
 
+use crate::common::internals::thread_interrupt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,6 +22,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::common::Error;
+use crate::common::errors::InterruptError;
 
 /// The result of a transactional operation (`init_transactions`,
 /// `commit_transaction`, `abort_transaction`, `send_offsets_to_transaction`).
@@ -109,13 +111,22 @@ impl TransactionalRequestResult {
     /// itself has no timeout reason to carry, so it is kept as the primitive that
     /// [`Self::await_result_timeout`] wraps and that tests use when the result is
     /// guaranteed to resolve.
+    // Used by the tests; `await_result_timeout` builds on `await_completed`.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) async fn await_result(&self) -> Result<(), Error> {
+        self.await_completed().await;
+        self.acknowledge()
+    }
+
+    /// Waits indefinitely for the operation to complete, without
+    /// acknowledging it.
+    async fn await_completed(&self) {
         loop {
             // Create the future *before* checking `completed` so a `done()`
             // racing between the check and the await cannot be missed.
             let notified = self.notify.notified();
             if self.completed.load(Ordering::SeqCst) {
-                return self.acknowledge();
+                return;
             }
             notified.await;
         }
@@ -134,22 +145,59 @@ impl TransactionalRequestResult {
         timeout: Duration,
         expected_timeout_reason: &str,
     ) -> Result<(), Error> {
-        match tokio::time::timeout(timeout, self.await_result()).await {
-            Ok(result) => result,
-            Err(_) => Err(Error::timeout(format!(
-                "Timeout expired after {}ms while awaiting {}. {}",
-                timeout.as_millis(),
-                self.operation,
-                expected_timeout_reason
-            ))),
-        }
+        self.await_completion_timeout(timeout, expected_timeout_reason).await?;
+        self.acknowledge()
+    }
+
+    /// The wait of [`Self::await_result_timeout`], which leaves the result
+    /// unacknowledged: the C FFI acknowledges it with [`Self::acknowledge`]
+    /// once the C delivery callbacks that Java runs inside that wait have
+    /// reported (`ffi::producer`).
+    pub(crate) async fn await_completion_timeout(
+        &self,
+        timeout: Duration,
+        expected_timeout_reason: &str,
+    ) -> Result<(), Error> {
+        // Java: `catch (InterruptedException e) { throw new InterruptException("Received interrupt
+        // while awaiting " + operation, e); }`, with `isAcked` left unset: an interrupt point.
+        // `CountDownLatch#await` checks the interrupt before the count, so it wins over a
+        // completed result.
+        let waited = thread_interrupt::interruptible_checked_first(
+            tokio::time::timeout(timeout, self.await_completed()),
+            |_| self.interrupt_message(),
+        )
+        .await?;
+        waited.map_err(|_| self.timeout_error(timeout, expected_timeout_reason))
+    }
+
+    /// The message of the `InterruptException` Java's `await` throws when
+    /// interrupted.
+    fn interrupt_message(&self) -> String {
+        format!("Received interrupt while awaiting {}", self.operation)
+    }
+
+    /// The `InterruptException` Java's `await` throws when interrupted.
+    // The C FFI is the only caller.
+    #[cfg_attr(not(feature = "ffi"), expect(dead_code))]
+    pub(crate) fn interrupt_error(&self) -> Error {
+        Error::Interrupt(InterruptError::new(self.interrupt_message()))
+    }
+
+    /// The `TimeoutException` Java's `await` throws once `timeout` expired.
+    pub(crate) fn timeout_error(&self, timeout: Duration, expected_timeout_reason: &str) -> Error {
+        Error::timeout(format!(
+            "Timeout expired after {}ms while awaiting {}. {}",
+            timeout.as_millis(),
+            self.operation,
+            expected_timeout_reason
+        ))
     }
 
     /// Marks the result acknowledged and surfaces any error.
     ///
     /// Java sets `isAcked = true` and *then* throws, so a failed result is
     /// still acked. That ordering is preserved here.
-    fn acknowledge(&self) -> Result<(), Error> {
+    pub(crate) fn acknowledge(&self) -> Result<(), Error> {
         self.acked.store(true, Ordering::SeqCst);
         match self.error() {
             Some(error) => Err(error),
@@ -296,6 +344,37 @@ mod tests {
         let first = result.await_result().await.expect_err("first await");
         let second = result.await_result().await.expect_err("second await");
         assert_eq!(first.message(), second.message());
+    }
+
+    /// Java: `catch (InterruptedException e) { throw new InterruptException("Received interrupt
+    /// while awaiting " + operation, e); }` (`TransactionalRequestResult#await`), the result
+    /// not acked. `CountDownLatch#await` checks the interrupt before the count, so an
+    /// interrupt wins over a completed result too; without one the completed result is
+    /// returned and acked.
+    #[tokio::test]
+    async fn an_interrupt_stops_the_wait_unacked_even_when_the_result_completed() {
+        let result = TransactionalRequestResult::new("commitTransaction");
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let await_in = |token| {
+            thread_interrupt::scope(
+                token,
+                "interrupted",
+                result.await_result_timeout(Duration::from_secs(60), "Unexpected time out during the test."),
+            )
+        };
+        let error = await_in(token.clone()).await.expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(error.message(), "Received interrupt while awaiting commitTransaction");
+        assert!(!result.is_acked(), "a retry finds the result to wait for");
+        result.done();
+        let error = await_in(token).await.expect_err("the interrupt wins over the completed result");
+        assert_eq!(error.message(), "Received interrupt while awaiting commitTransaction");
+        assert!(!result.is_acked());
+        await_in(tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("completed, not interrupted");
+        assert!(result.is_acked());
     }
 
     #[tokio::test]

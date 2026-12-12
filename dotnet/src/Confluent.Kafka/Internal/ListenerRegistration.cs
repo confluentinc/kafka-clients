@@ -25,8 +25,11 @@ using Confluent.Kafka.Internal.Interop;
 namespace Confluent.Kafka.Internal;
 
 /// <summary>
-/// The <c>self_</c> of one rebalance-listener registration: rooted by a <see cref="GCHandle"/> across every fire,
-/// it runs the user's sync or async listener and reports each call's end once through its consumer's reporter.
+/// The <c>self_</c> of one rebalance-listener registration, held by its consumer until the consumer's destroy, it
+/// runs the user's sync or async listener and reports each call's end once through its consumer's reporter. Its
+/// <see cref="GCHandle"/> is weak: a consumer callback keeps nothing alive, so a listener that refers to its consumer
+/// does not keep the consumer from the collector. A consumer nobody refers to runs no callback any more, and its
+/// destroy counts one still owed as returned.
 /// </summary>
 internal sealed class ListenerRegistration
 {
@@ -99,17 +102,17 @@ internal sealed class ListenerRegistration
 
     private static ListenerRegistration Root(ListenerRegistration registration)
     {
-        registration._gcHandle = GCHandle.Alloc(registration, GCHandleType.Normal);
+        registration._gcHandle = GCHandle.Alloc(registration, GCHandleType.Weak);
         return registration;
     }
 
-    private static void OnRevoked(IntPtr self, IntPtr partitions, long callbackId) =>
+    private static void OnRevoked(IntPtr self, IntPtr partitions, IntPtr cancellationToken, long callbackId) =>
         Fire(self, partitions, callbackId, Method.Revoked);
 
-    private static void OnAssigned(IntPtr self, IntPtr partitions, long callbackId) =>
+    private static void OnAssigned(IntPtr self, IntPtr partitions, IntPtr cancellationToken, long callbackId) =>
         Fire(self, partitions, callbackId, Method.Assigned);
 
-    private static void OnLost(IntPtr self, IntPtr partitions, long callbackId) =>
+    private static void OnLost(IntPtr self, IntPtr partitions, IntPtr cancellationToken, long callbackId) =>
         Fire(self, partitions, callbackId, Method.Lost);
 
     private static void Fire(IntPtr self, IntPtr partitions, long callbackId, Method method)

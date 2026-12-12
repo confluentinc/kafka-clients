@@ -36,6 +36,7 @@ use log::warn;
 use crate::common::Error;
 use crate::consumer::{ConsumerHandle, MockConsumer};
 use crate::ffi::callback_queue::SendPtr;
+use crate::ffi::cancellation_token::{kafka_CancellationToken_t, register};
 use crate::ffi::common::partition_info::list_partition_infos;
 use crate::ffi::common::topic_partition::{list_topic_partitions, map_topic_partition_i64};
 use crate::ffi::common::{catch_task_panic, deliver_panic, kafka_common_Error_t, take_error};
@@ -131,7 +132,7 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_new(
         })
     };
     // No deserializers: the `void *`s are whatever `add_record` was given.
-    let result = ConsumerClassHandle::new(Owns { key: false, value: false }, || {
+    let result = ConsumerClassHandle::new(Owns { key: false, value: false }, Arc::default(), || {
         Mock::new(&strategy).map(|mock| ConsumerKind::Mock(Box::new(mock)))
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is a valid pointer to write the result to,
@@ -165,28 +166,44 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer__as_Consumer(
     unsafe { require_ref::<_, ConsumerClassHandle>(self_, "self_") }.as_consumer()
 }
 
-/// Frees the handle as `kafka_consumer_KafkaConsumer_destroy` does; null is a
-/// no-op.
+/// Frees the handle as `kafka_consumer_KafkaConsumer_destroy` does; null is a no-op. Never called on the `__as_Consumer` view.
+///
+/// It never blocks and never runs a callback: a listener or commit callback
+/// the consumer has not called yet never fires (the header preamble, on
+/// `_destroy`), so a caller that wants them closes the consumer first.
+/// Nothing may be called on the handle afterwards, a late
+/// `kafka_consumer_Consumer__set_callback_result` included. The mock is not
+/// closed: Java's `MockConsumer.close()` only marks it closed.
+///
+/// # Panics
+///
+/// - `LocalIllegalStateError` if the calling thread is inside a call on the same consumer: a
+///   callback or another function of the caller that the consumer runs on that thread, or any
+///   other function called on its handle; or if one of the caller's functions runs on one of the
+///   consumer's threads (the header preamble). `_destroy` does not wait, and the
+///   handle stays valid, to be destroyed once that call or function returned. Once `_destroy`
+///   returned, none of the caller's functions runs on a consumer thread and none starts.
+/// - `LocalIllegalStateError`, from the `_err` twin only, while the client still owes callbacks of
+///   its callback queue (the bindings header's preamble, on `_destroy_err`): the handle stays
+///   valid, to be destroyed once they ran. `_destroy` itself drops them.
 ///
 /// # Safety
 ///
 /// `self_` must be null or an owned handle from
-/// [`kafka_consumer_MockConsumer_new`] not yet destroyed, that no other call
-/// uses at the same time; the callbacks this call runs may use its
-/// `__as_Consumer` view only to report through
-/// `kafka_consumer_Consumer__set_callback_result`, and neither is used once
-/// this call returned.
+/// [`kafka_consumer_MockConsumer_new`] not yet destroyed, that no call on
+/// another thread uses at the same time (one on the calling thread makes the
+/// destroy fail, see `# Panics`).
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kafka_consumer_MockConsumer_destroy(self_: *mut kafka_consumer_MockConsumer_t) {
     if !self_.is_null() {
         // SAFETY: Per this function's `# Safety`, `self_` (non-null, checked above) is an owned
         // handle not yet destroyed, i.e. the `Box::into_raw` of the `Box<ConsumerClassHandle>`
-        // `kafka_consumer_MockConsumer_new` delivered, that no other call uses at the same time
-        // except the reports of the callbacks this call runs, as `ConsumerClassHandle::destroy`
-        // requires; it frees the handle exactly once, after awaiting the tasks still holding the
-        // client.
-        unsafe { ConsumerClassHandle::destroy(self_ as *mut ConsumerClassHandle) };
+        // `kafka_consumer_MockConsumer_new` delivered, that no call on another thread uses at the
+        // same time, as `ConsumerClassHandle::destroy` requires; it frees the handle exactly once.
+        unsafe {
+            ConsumerClassHandle::destroy(self_ as *mut ConsumerClassHandle, "kafka_consumer_MockConsumer_destroy")
+        };
     }
 }
 
@@ -434,6 +451,8 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_set_max_poll_records(
 /// - The error the listener returns.
 /// - `kafka_common_Error_is_local_illegal_argument_error` if a partition is not of a subscribed
 ///   topic
+/// - `kafka_common_Error_is_local_illegal_state_error` if a listener method it ran on the calling
+///   thread destroyed the consumer
 ///
 /// # Safety
 ///
@@ -445,8 +464,12 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_set_max_poll_records(
 pub unsafe extern "C" fn kafka_consumer_MockConsumer_rebalance(
     self_: *mut kafka_consumer_MockConsumer_t,
     new_assignment: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // Blocking: the registered listener's callbacks run on the calling thread.
     // SAFETY: Per this function's `# Safety`, `new_assignment` is a valid list of
     // topic-partition handles, as `list_topic_partitions` requires; the values are cloned, so the
@@ -459,7 +482,9 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_rebalance(
     let client = unsafe { client_ref(self_ as *const kafka_consumer_Consumer_t, "self_") };
     let result = client.acquire().and_then(|mut guard| {
         let mock = mock_of(&mut guard)?;
-        client.block_on(mock.rebalance(&partitions))
+        // Java's `MockConsumer` calls the listener directly, with no interrupt point: a
+        // cancellation changes nothing here (a C listener may see it and report an interrupt).
+        client.block_on(cancellation.run(mock.rebalance(&partitions)))
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe { deliver_unit(result, out_err) }
@@ -500,9 +525,13 @@ pub type kafka_consumer_MockConsumer_rebalance_cb_t =
 pub unsafe extern "C" fn kafka_consumer_MockConsumer_rebalance_cb(
     self_: *mut kafka_consumer_MockConsumer_t,
     new_assignment: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_MockConsumer_rebalance_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `new_assignment` is a valid list of
     // topic-partition handles, as `list_topic_partitions` requires; the values are cloned, so the
@@ -525,7 +554,7 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_rebalance_cb(
             client.spawn(async move {
                 let result = catch_task_panic("kafka_consumer_MockConsumer_rebalance_cb", async {
                     match mock_of(&mut guard) {
-                        Ok(mock) => mock.rebalance(&partitions).await,
+                        Ok(mock) => cancellation.run(mock.rebalance(&partitions)).await,
                         Err(error) => Err(error),
                     }
                 })
@@ -551,6 +580,8 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_rebalance_cb(
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_state_error` if any partition is not currently assigned
+/// - `kafka_common_Error_is_local_illegal_state_error` if a listener method it ran on the calling
+///   thread destroyed the consumer
 ///
 /// # Safety
 ///
@@ -562,8 +593,12 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_rebalance_cb(
 pub unsafe extern "C" fn kafka_consumer_MockConsumer_lose_partitions(
     self_: *mut kafka_consumer_MockConsumer_t,
     partitions_lost: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     out_err: *mut *mut kafka_common_Error_t,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     // SAFETY: Per this function's `# Safety`, `partitions_lost` is a valid list of
     // topic-partition handles, as `list_topic_partitions` requires; the values are cloned, so the
     // borrow lasts for this call only.
@@ -575,7 +610,9 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_lose_partitions(
     let client = unsafe { client_ref(self_ as *const kafka_consumer_Consumer_t, "self_") };
     let result = client.acquire().and_then(|mut guard| {
         let mock = mock_of(&mut guard)?;
-        client.block_on(mock.lose_partitions(&partitions))
+        // Java's `MockConsumer` calls the listener directly, with no interrupt point: a
+        // cancellation changes nothing here (a C listener may see it and report an interrupt).
+        client.block_on(cancellation.run(mock.lose_partitions(&partitions)))
     });
     // SAFETY: Per this function's `# Safety`, `out_err` is as `deliver_unit` requires.
     unsafe { deliver_unit(result, out_err) }
@@ -614,9 +651,13 @@ pub type kafka_consumer_MockConsumer_lose_partitions_cb_t =
 pub unsafe extern "C" fn kafka_consumer_MockConsumer_lose_partitions_cb(
     self_: *mut kafka_consumer_MockConsumer_t,
     partitions_lost: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
     cb: kafka_consumer_MockConsumer_lose_partitions_cb_t,
     opaque: *mut c_void,
 ) {
+    // SAFETY: By the header's cancellation-token contract, `cancellation_token` is `NULL` or a
+    // live token, alive for this call, as `register` requires.
+    let cancellation = unsafe { register(cancellation_token) };
     let cb = require_fn(cb, "cb");
     // SAFETY: Per this function's `# Safety`, `partitions_lost` is a valid list of
     // topic-partition handles, as `list_topic_partitions` requires; the values are cloned, so the
@@ -639,7 +680,7 @@ pub unsafe extern "C" fn kafka_consumer_MockConsumer_lose_partitions_cb(
             client.spawn(async move {
                 let result = catch_task_panic("kafka_consumer_MockConsumer_lose_partitions_cb", async {
                     match mock_of(&mut guard) {
-                        Ok(mock) => mock.lose_partitions(&partitions).await,
+                        Ok(mock) => cancellation.run(mock.lose_partitions(&partitions)).await,
                         Err(error) => Err(error),
                     }
                 })
@@ -865,6 +906,8 @@ mod tests {
         /// The consumer `subscribe` registered the listener with, which the
         /// reports name.
         consumer: AtomicPtr<kafka_consumer_Consumer_t>,
+        /// The `cancellation_token` the last method received.
+        token: AtomicPtr<crate::ffi::cancellation_token::kafka_CancellationToken_t>,
     }
 
     impl ListenerProbe {
@@ -876,6 +919,7 @@ mod tests {
                 revoked: AtomicI32::new(0),
                 pending_id: AtomicI64::new(0),
                 consumer: AtomicPtr::new(ptr::null_mut()),
+                token: AtomicPtr::new(ptr::null_mut()),
             }
         }
 
@@ -908,18 +952,30 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn probe_revoked(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64) {
+    unsafe extern "C" fn probe_revoked(
+        self_: *mut c_void,
+        partitions: *const kafka_List_t,
+        cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
         // SAFETY: Test code: `self_` is the `ListenerProbe` the test registered, alive until after
         // the consumer is destroyed.
         let probe = unsafe { &*(self_ as *const ListenerProbe) };
+        probe.token.store(cancellation_token.cast_mut(), SeqCst);
         // SAFETY: Test code: `partitions` is the live list Rust passed in.
         unsafe { probe.saw(&probe.revoked, partitions, callback_id) };
     }
 
-    unsafe extern "C" fn probe_assigned(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64) {
+    unsafe extern "C" fn probe_assigned(
+        self_: *mut c_void,
+        partitions: *const kafka_List_t,
+        cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
         // SAFETY: Test code: `self_` is the `ListenerProbe` the test registered, alive until after
         // the consumer is destroyed.
         let probe = unsafe { &*(self_ as *const ListenerProbe) };
+        probe.token.store(cancellation_token.cast_mut(), SeqCst);
         // SAFETY: Test code: `partitions` is the live list Rust passed in.
         unsafe { probe.saw(&probe.assigned, partitions, callback_id) };
     }
@@ -941,7 +997,9 @@ mod tests {
         unsafe { kafka_List_add(topics, c"topic".as_ptr() as *mut c_void) };
         // SAFETY: Test code: `consumer`, `topics` and `listener` are live handles and `e` the valid
         // error slot `ok` passes.
-        ok(|e| unsafe { kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, e) });
+        ok(|e| unsafe {
+            kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, std::ptr::null(), e)
+        });
         // SAFETY: Test code: each handle is live and destroyed once, after its last use.
         unsafe {
             kafka_List_destroy(topics);
@@ -973,7 +1031,7 @@ mod tests {
         let (assignment, tp) = partition_list(c"topic", 0);
         // SAFETY: Test code: `mock` and `assignment` are live handles and `e` the valid error slot
         // `ok` passes.
-        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, e) });
+        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, std::ptr::null(), e) });
         assert_eq!(probe.assigned.load(SeqCst), 1);
         assert!(
             probe.ran_on_this_thread(),
@@ -984,7 +1042,7 @@ mod tests {
         let empty = kafka_List_new();
         // SAFETY: Test code: `mock` and `empty` are live handles and `e` the valid error slot `ok`
         // passes.
-        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, empty, e) });
+        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, empty, std::ptr::null(), e) });
         assert_eq!(probe.revoked.load(SeqCst), 1);
         assert!(probe.ran_on_this_thread());
 
@@ -1021,6 +1079,7 @@ mod tests {
             kafka_consumer_MockConsumer_rebalance_cb(
                 mock,
                 assignment,
+                std::ptr::null(),
                 Some(count_completion),
                 &completed as *const AtomicI32 as *mut c_void,
             )
@@ -1079,12 +1138,12 @@ mod tests {
         let (assignment, tp) = partition_list(c"topic", 0);
         // SAFETY: Test code: `mock` and `assignment` are live handles and `e` the valid error slot
         // `ok` passes.
-        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, e) });
+        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, std::ptr::null(), e) });
         assert_eq!(probe.revoked.load(SeqCst), 0);
 
         // SAFETY: Test code: `mock` and `assignment` are live handles and `e` the valid error slot
         // `ok` passes.
-        ok(|e| unsafe { kafka_consumer_MockConsumer_lose_partitions(mock, assignment, e) });
+        ok(|e| unsafe { kafka_consumer_MockConsumer_lose_partitions(mock, assignment, std::ptr::null(), e) });
         assert_eq!(probe.revoked.load(SeqCst), 1, "the default on_partitions_lost revokes");
         assert!(
             probe.ran_on_this_thread(),
@@ -1094,9 +1153,10 @@ mod tests {
         // The partition is no longer assigned, so losing it again fails, before the listener.
         // SAFETY: Test code: `mock` and `assignment` are live handles and `e` the valid error slot
         // `call` passes.
-        let error = call(|e| unsafe { kafka_consumer_MockConsumer_lose_partitions(mock, assignment, e) })
-            .1
-            .expect("not assigned");
+        let error =
+            call(|e| unsafe { kafka_consumer_MockConsumer_lose_partitions(mock, assignment, std::ptr::null(), e) })
+                .1
+                .expect("not assigned");
         assert!(error.is_local_illegal_state_error(), "{error:?}");
         assert_eq!(
             error.message(),
@@ -1136,7 +1196,7 @@ mod tests {
         let (assignment, tp) = partition_list(c"topic", 0);
         // SAFETY: Test code: `mock` and `assignment` are live handles and `e` the valid error slot
         // `ok` passes.
-        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, e) });
+        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, std::ptr::null(), e) });
 
         let completed = AtomicI32::new(0);
         // SAFETY: Test code: `mock` and `assignment` are live handles and `completed` outlives the
@@ -1145,6 +1205,7 @@ mod tests {
             kafka_consumer_MockConsumer_lose_partitions_cb(
                 mock,
                 assignment,
+                std::ptr::null(),
                 Some(count_completion),
                 &completed as *const AtomicI32 as *mut c_void,
             )
@@ -1168,6 +1229,7 @@ mod tests {
             kafka_consumer_MockConsumer_lose_partitions_cb(
                 mock,
                 assignment,
+                std::ptr::null(),
                 Some(store_completion),
                 &failed as *const Mutex<Option<Option<Error>>> as *mut c_void,
             )
@@ -1191,8 +1253,13 @@ mod tests {
         }
     }
 
+    /// A destroy with a listener invocation and an operation's completion
+    /// still queued runs neither: both are dropped, the operation waiting for
+    /// the listener's report ends, and the runtime stops.
     #[test]
-    fn destroy_runs_the_pending_listener_and_completion_exactly_once() {
+    fn destroy_runs_neither_the_pending_listener_nor_the_completion() {
+        use crate::ffi::common::release_probe::wait_stopped;
+        use crate::ffi::consumer::ConsumerClassHandle;
         let (mock, consumer) = new_mock();
         let probe = ListenerProbe::new(true);
         // SAFETY: Test code: `consumer` is live and `probe` outlives the consumer.
@@ -1201,22 +1268,24 @@ mod tests {
         let completed = AtomicI32::new(0);
         let (assignment, tp) = partition_list(c"topic", 0);
         // SAFETY: Test code: `mock` and `assignment` are live handles and `completed` outlives the
-        // completion.
+        // client's runtime.
         unsafe {
             kafka_consumer_MockConsumer_rebalance_cb(
                 mock,
                 assignment,
+                std::ptr::null(),
                 Some(count_completion),
                 &completed as *const AtomicI32 as *mut c_void,
             )
         };
-        // Never pumped: `destroy` must run the queued listener invocation
-        // (whose report lets the operation finish) and then its completion.
+        // Never pumped.
         // SAFETY: Test code: `mock` is live, destroyed once, and not used afterwards.
+        let stopped = unsafe { (*(mock as *const ConsumerClassHandle)).runtime_for_test() };
+        // SAFETY: As above.
         unsafe { kafka_consumer_MockConsumer_destroy(mock) };
-        assert_eq!(probe.assigned.load(SeqCst), 1);
-        assert!(probe.ran_on_this_thread(), "fired on the destroying thread");
-        assert_eq!(completed.load(SeqCst), 1);
+        wait_stopped(stopped);
+        assert_eq!(probe.assigned.load(SeqCst), 0, "the listener is not invoked");
+        assert_eq!(completed.load(SeqCst), 0, "the completion does not fire");
 
         // SAFETY: Test code: each handle is live and destroyed once, after its last use.
         unsafe {
@@ -1225,13 +1294,119 @@ mod tests {
         }
     }
 
+    static RELEASED_POLL_ERRORS: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" fn count_release(_opaque: *mut c_void) {
+        RELEASED_POLL_ERRORS.fetch_add(1, SeqCst);
+    }
+
+    #[test]
+    fn destroy_drops_a_mock_with_nothing_in_flight_before_it_returns() {
+        use crate::ffi::common::kafka_common_Error_local_callback;
+        // A mock has no background work: its `_destroy` drops it, and so the poll error it
+        // holds, before returning, so a binding's release hook has run by then.
+        let (mock, _consumer) = new_mock();
+        // SAFETY: Test code: a NUL-terminated literal, a null opaque and a release hook safe to
+        // call from any thread.
+        let error =
+            unsafe { kafka_common_Error_local_callback(c"pending".as_ptr(), ptr::null_mut(), Some(count_release)) };
+        // SAFETY: Test code: `mock` is live and `error` an owned error handed over.
+        unsafe { kafka_consumer_MockConsumer_set_poll_error(mock, error) };
+        assert_eq!(RELEASED_POLL_ERRORS.load(SeqCst), 0);
+        // SAFETY: Test code: `mock` is live, destroyed once, and not used afterwards.
+        unsafe { kafka_consumer_MockConsumer_destroy(mock) };
+        assert_eq!(RELEASED_POLL_ERRORS.load(SeqCst), 1, "released before the destroy returned");
+    }
+
+    #[test]
+    fn the_err_twin_of_destroy_is_refused_while_a_cb_call_owes_its_completion() {
+        let (mock, consumer) = new_mock();
+        let probe = ListenerProbe::new(true);
+        // SAFETY: Test code: `consumer` is live and `probe` outlives the consumer.
+        unsafe { subscribe(consumer, &probe) };
+        let completed = AtomicI32::new(0);
+        let (assignment, tp) = partition_list(c"topic", 0);
+        // SAFETY: Test code: `mock` and `assignment` are live handles and `completed` outlives the
+        // completion, pumped below.
+        unsafe {
+            kafka_consumer_MockConsumer_rebalance_cb(
+                mock,
+                assignment,
+                std::ptr::null(),
+                Some(count_completion),
+                &completed as *const AtomicI32 as *mut c_void,
+            )
+        };
+        // Owed from the call on, whether its task has queued it yet or not: the destroy is refused
+        // and the handle stays valid.
+        // SAFETY: Test code: `mock` is live, and the slot `call` passes is valid.
+        let refusal = call(|e| unsafe { kafka_consumer_MockConsumer_destroy_err(mock, e) })
+            .1
+            .expect("refused");
+        assert!(refusal.is_local_illegal_state_error(), "{refusal:?}");
+        let message = refusal.message();
+        assert!(
+            message.starts_with("kafka_consumer_MockConsumer_destroy called while the client still owes ")
+                && message.ends_with(
+                    " callback(s), queued, running or still to be queued by an operation in progress or announced \
+                     by a notify hook call in flight: a client may be destroyed only once it owes none, so run \
+                     them with its __execute_callbacks and destroy it then"
+                ),
+            "{message}"
+        );
+        assert_eq!(completed.load(SeqCst), 0, "the refused destroy dropped nothing");
+        wait_until("the completion", || {
+            // SAFETY: Test code: `consumer` is a live view.
+            unsafe { kafka_consumer_Consumer__execute_callbacks(consumer) };
+            completed.load(SeqCst) == 1
+        });
+        // Nothing is owed once it ran (its task lets go of the ticket a moment after queueing it).
+        wait_until("the destroy", || {
+            // SAFETY: Test code: `mock` is live until the destroy is accepted, which ends the wait.
+            call(|e| unsafe { kafka_consumer_MockConsumer_destroy_err(mock, e) })
+                .1
+                .is_none()
+        });
+        // SAFETY: Test code: each handle is live and destroyed once, after its last use.
+        unsafe {
+            kafka_List_destroy(assignment);
+            kafka_common_TopicPartition_destroy(tp);
+        }
+    }
+
+    #[test]
+    fn the_entry_point_of_destroy_drops_the_completion_a_cb_call_owes() {
+        let (mock, consumer) = new_mock();
+        let probe = ListenerProbe::new(true);
+        // SAFETY: Test code: `consumer` is live and `probe` outlives the consumer.
+        unsafe { subscribe(consumer, &probe) };
+        let completed = AtomicI32::new(0);
+        let (assignment, tp) = partition_list(c"topic", 0);
+        // SAFETY: Test code: `mock` and `assignment` are live handles and `completed` outlives the
+        // test; the entry point, which has no error to return, drops the completion still owed;
+        // each handle is destroyed once, after its last use.
+        unsafe {
+            kafka_consumer_MockConsumer_rebalance_cb(
+                mock,
+                assignment,
+                std::ptr::null(),
+                Some(count_completion),
+                &completed as *const AtomicI32 as *mut c_void,
+            );
+            kafka_consumer_MockConsumer_destroy(mock);
+            kafka_List_destroy(assignment);
+            kafka_common_TopicPartition_destroy(tp);
+        }
+        assert_eq!(completed.load(SeqCst), 0, "dropped, not run");
+    }
+
     #[test]
     fn poll_hands_back_the_record_pointers_add_record_was_given() {
         let (mock, consumer) = new_mock();
         let (assignment, tp) = partition_list(c"topic", 0);
         // SAFETY: Test code: `consumer` and `assignment` are live handles and `e` the valid error
         // slot `ok` passes.
-        ok(|e| unsafe { kafka_consumer_Consumer_assign(consumer, assignment, e) });
+        ok(|e| unsafe { kafka_consumer_Consumer_assign(consumer, assignment, std::ptr::null(), e) });
 
         let mut zero = 0i64;
         let offsets = kafka_Map_new();
@@ -1265,7 +1440,7 @@ mod tests {
         unsafe { kafka_consumer_ConsumerRecord_destroy(record) };
 
         // SAFETY: Test code: `consumer` is live and `e` the valid error slot `ok` passes.
-        let records = ok(|e| unsafe { kafka_consumer_Consumer_poll(consumer, 0, e) });
+        let records = ok(|e| unsafe { kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), e) });
         // SAFETY: Test code: `records` is a live handle.
         assert_eq!(unsafe { kafka_consumer_ConsumerRecords_count(records) }, 1);
         // SAFETY: Test code: `records` and `tp` are live handles.
@@ -1311,13 +1486,14 @@ mod tests {
             kafka_consumer_MockConsumer_rebalance_cb(
                 mock,
                 assignment,
+                std::ptr::null(),
                 Some(count_completion),
                 &completed as *const AtomicI32 as *mut c_void,
             )
         };
         // In flight until the listener invocation is pumped and reported.
         // SAFETY: Test code: `consumer` is a live handle and `e` the valid error slot `call` passes.
-        let error = call(|e| unsafe { kafka_consumer_Consumer_commit_sync(consumer, e) })
+        let error = call(|e| unsafe { kafka_consumer_Consumer_commit_sync(consumer, std::ptr::null(), e) })
             .1
             .expect("rejected");
         assert!(error.is_local_concurrent_modification_error());
@@ -1343,7 +1519,8 @@ mod tests {
         .unzip();
         let mut out_lag = 7;
         // SAFETY: As above; `out_lag` outlives the call.
-        let (lag, lag_error) = call(|e| unsafe { kafka_consumer_Consumer_current_lag(consumer, tp, &mut out_lag, e) });
+        let (lag, lag_error) =
+            call(|e| unsafe { kafka_consumer_Consumer_current_lag(consumer, tp, &mut out_lag, std::ptr::null(), e) });
         // SAFETY: As above.
         let (metadata, metadata_error) = call(|e| unsafe { kafka_consumer_Consumer_group_metadata(consumer, e) });
         for error in errors.into_iter().chain([lag_error, metadata_error]) {
@@ -1379,7 +1556,7 @@ mod tests {
             completed.load(SeqCst) == 1
         });
         // SAFETY: Test code: `consumer` is a live handle and `e` the valid error slot `ok` passes.
-        ok(|e| unsafe { kafka_consumer_Consumer_commit_sync(consumer, e) });
+        ok(|e| unsafe { kafka_consumer_Consumer_commit_sync(consumer, std::ptr::null(), e) });
         // SAFETY: Test code: `consumer` is a live handle, `e` the valid error slot `ok` passes, and
         // the returned list is owned and destroyed once.
         unsafe {
@@ -1411,10 +1588,10 @@ mod tests {
         // SAFETY: Test code: `consumer` is a live handle, `e` the valid error slot `ok` passes, and
         // the returned records are owned and released once.
         unsafe {
-            let records = ok(|e| kafka_consumer_Consumer_poll(consumer, 250, e));
+            let records = ok(|e| kafka_consumer_Consumer_poll(consumer, 250, std::ptr::null(), e));
             kafka_consumer_ConsumerRecords_destroy(records);
-            ok(|e| crate::ffi::consumer::kafka_consumer_Consumer_enforce_rebalance(consumer, e));
-            ok(|e| crate::ffi::consumer::kafka_consumer_Consumer_close(consumer, e));
+            ok(|e| crate::ffi::consumer::kafka_consumer_Consumer_enforce_rebalance(consumer, std::ptr::null(), e));
+            ok(|e| crate::ffi::consumer::kafka_consumer_Consumer_close(consumer, std::ptr::null(), e));
         }
 
         let completed = AtomicI32::new(0);
@@ -1425,13 +1602,14 @@ mod tests {
             kafka_consumer_MockConsumer_rebalance_cb(
                 mock,
                 assignment,
+                std::ptr::null(),
                 Some(count_completion),
                 &completed as *const AtomicI32 as *mut c_void,
             )
         };
         // In flight until the listener invocation is pumped and reported: a guarded call is refused.
         // SAFETY: Test code: `consumer` is a live handle and `e` the valid error slot `call` passes.
-        let error = call(|e| unsafe { kafka_consumer_Consumer_commit_sync(consumer, e) })
+        let error = call(|e| unsafe { kafka_consumer_Consumer_commit_sync(consumer, std::ptr::null(), e) })
             .1
             .expect("rejected");
         assert!(error.is_local_concurrent_modification_error());
@@ -1492,7 +1670,7 @@ mod tests {
             .expect("no other call in flight");
 
             for expected in [0, 1] {
-                let records = ok(|e| kafka_consumer_Consumer_poll(consumer, 0, e));
+                let records = ok(|e| kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), e));
                 assert_eq!(kafka_consumer_ConsumerRecords_count(records), 0);
                 kafka_consumer_ConsumerRecords_destroy(records);
                 assert_eq!(ran.load(SeqCst), expected);
@@ -1525,7 +1703,7 @@ mod tests {
         unsafe {
             let void = Probe::default();
             fail_point::arm();
-            kafka_consumer_Consumer_commit_sync_cb(consumer, Some(on_error), void.as_opaque());
+            kafka_consumer_Consumer_commit_sync_cb(consumer, std::ptr::null(), Some(on_error), void.as_opaque());
             assert!(void.fired().is_empty(), "queued, not fired");
             assert_eq!(kafka_consumer_Consumer__execute_callbacks(consumer), 1);
             void.assert_one_panic("kafka_consumer_Consumer_commit_sync_cb", fail_point::MESSAGE);
@@ -1533,28 +1711,34 @@ mod tests {
 
             let int = Probe::default();
             fail_point::arm();
-            kafka_consumer_Consumer_position_cb(consumer, tp, Some(on_i64), int.as_opaque());
+            kafka_consumer_Consumer_position_cb(consumer, tp, std::ptr::null(), Some(on_i64), int.as_opaque());
             assert!(int.fired().is_empty(), "queued, not fired");
             assert_eq!(kafka_consumer_Consumer__execute_callbacks(consumer), 1);
             int.assert_one_panic("kafka_consumer_Consumer_position_cb", fail_point::MESSAGE);
 
             let value = Probe::default();
             fail_point::arm();
-            kafka_consumer_Consumer_poll_cb(consumer, 0, Some(on_value), value.as_opaque());
+            kafka_consumer_Consumer_poll_cb(consumer, 0, std::ptr::null(), Some(on_value), value.as_opaque());
             assert!(value.fired().is_empty(), "queued, not fired");
             assert_eq!(kafka_consumer_Consumer__execute_callbacks(consumer), 1);
             value.assert_one_panic("kafka_consumer_Consumer_poll_cb", fail_point::MESSAGE);
 
             let mock_void = Probe::default();
             fail_point::arm();
-            kafka_consumer_MockConsumer_rebalance_cb(mock, partitions, Some(on_error), mock_void.as_opaque());
+            kafka_consumer_MockConsumer_rebalance_cb(
+                mock,
+                partitions,
+                std::ptr::null(),
+                Some(on_error),
+                mock_void.as_opaque(),
+            );
             assert!(mock_void.fired().is_empty(), "queued, not fired");
             assert_eq!(kafka_consumer_Consumer__execute_callbacks(consumer), 1);
             mock_void.assert_one_panic("kafka_consumer_MockConsumer_rebalance_cb", fail_point::MESSAGE);
 
             // The panics came before the single-owner flag was taken, so the
             // consumer is still free.
-            ok(|e| kafka_consumer_Consumer_commit_sync(consumer, e));
+            ok(|e| kafka_consumer_Consumer_commit_sync(consumer, std::ptr::null(), e));
             for probe in [&void, &int, &value, &mock_void] {
                 assert_eq!(probe.fired().len(), 1, "no second completion");
             }
@@ -1576,11 +1760,11 @@ mod tests {
             with_mock(mock, |m| m.schedule_poll_task(Box::new(|_| panic!("poll task panicked"))))
                 .expect("no other call in flight");
             let probe = Probe::default();
-            kafka_consumer_Consumer_poll_cb(consumer, 0, Some(on_value), probe.as_opaque());
+            kafka_consumer_Consumer_poll_cb(consumer, 0, std::ptr::null(), Some(on_value), probe.as_opaque());
             drain_one(consumer, &probe);
             probe.assert_one_panic("kafka_consumer_Consumer_poll_cb", "poll task panicked");
 
-            let records = ok(|e| kafka_consumer_Consumer_poll(consumer, 0, e));
+            let records = ok(|e| kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), e));
             kafka_consumer_ConsumerRecords_destroy(records);
             kafka_consumer_MockConsumer_destroy(mock);
         }
@@ -1599,10 +1783,16 @@ mod tests {
             let handle = kafka_consumer_Consumer_handle(consumer);
             let queued = Probe::default();
             fail_point::arm();
-            kafka_consumer_ConsumerHandle_pause_cb(handle, partitions, Some(on_error), queued.as_opaque());
+            kafka_consumer_ConsumerHandle_pause_cb(
+                handle,
+                partitions,
+                std::ptr::null(),
+                Some(on_error),
+                queued.as_opaque(),
+            );
             let int = Probe::default();
             fail_point::arm();
-            kafka_consumer_ConsumerHandle_position_cb(handle, tp, Some(on_i64), int.as_opaque());
+            kafka_consumer_ConsumerHandle_position_cb(handle, tp, std::ptr::null(), Some(on_i64), int.as_opaque());
             assert!(queued.fired().is_empty() && int.fired().is_empty(), "queued, not fired");
             assert_eq!(kafka_consumer_Consumer__execute_callbacks(consumer), 2);
             queued.assert_one_panic("kafka_consumer_ConsumerHandle_pause_cb", fail_point::MESSAGE);
@@ -1611,7 +1801,13 @@ mod tests {
 
             let inline = Probe::default();
             fail_point::arm();
-            kafka_consumer_ConsumerHandle_pause_cb(handle, partitions, Some(on_error), inline.as_opaque());
+            kafka_consumer_ConsumerHandle_pause_cb(
+                handle,
+                partitions,
+                std::ptr::null(),
+                Some(on_error),
+                inline.as_opaque(),
+            );
             inline.assert_one_panic("kafka_consumer_ConsumerHandle_pause_cb", fail_point::MESSAGE);
             assert_eq!(queued.fired().len() + int.fired().len(), 2, "no second completion");
 
@@ -1632,7 +1828,7 @@ mod tests {
         unsafe {
             let handle = kafka_consumer_Consumer_handle(consumer);
             fail_point::arm();
-            let error = call(|e| kafka_consumer_ConsumerHandle_pause(handle, partitions, e))
+            let error = call(|e| kafka_consumer_ConsumerHandle_pause(handle, partitions, std::ptr::null(), e))
                 .1
                 .expect("the panic");
             assert!(error.is_local_illegal_state_error(), "{error:?}");
@@ -1645,12 +1841,12 @@ mod tests {
             );
 
             // Disarmed: the mock's handle answers as it always does.
-            let error = call(|e| kafka_consumer_ConsumerHandle_pause(handle, partitions, e))
+            let error = call(|e| kafka_consumer_ConsumerHandle_pause(handle, partitions, std::ptr::null(), e))
                 .1
                 .expect("mock error");
             assert!(!error.message().starts_with("Rust panic"), "{error:?}");
             // The consumer is free.
-            ok(|e| kafka_consumer_Consumer_commit_sync(consumer, e));
+            ok(|e| kafka_consumer_Consumer_commit_sync(consumer, std::ptr::null(), e));
 
             kafka_consumer_MockConsumer_destroy(mock);
             kafka_consumer_ConsumerHandle_destroy(handle);
@@ -1669,7 +1865,7 @@ mod tests {
         unsafe {
             with_mock(mock, |m| m.schedule_poll_task(Box::new(|_| panic!("poll task panicked"))))
                 .expect("no other call in flight");
-            let (records, error) = call(|e| kafka_consumer_Consumer_poll(consumer, 0, e));
+            let (records, error) = call(|e| kafka_consumer_Consumer_poll(consumer, 0, std::ptr::null(), e));
             assert!(records.is_null(), "the failure value");
             let error = error.expect("the panic");
             assert_eq!(
@@ -1716,7 +1912,7 @@ mod tests {
         let (assignment, tp) = partition_list(c"topic", 0);
         // SAFETY: Test code: `consumer` and `assignment` are live handles and `e` the valid error
         // slot `ok` passes.
-        ok(|e| unsafe { kafka_consumer_Consumer_assign(consumer, assignment, e) });
+        ok(|e| unsafe { kafka_consumer_Consumer_assign(consumer, assignment, std::ptr::null(), e) });
         let mut end = 10i64;
         let offsets = kafka_Map_new();
         // SAFETY: Test code: `offsets`, `tp` and `mock` are live handles, `end` outlives the call,
@@ -1727,12 +1923,13 @@ mod tests {
             kafka_Map_destroy(offsets);
         }
         // SAFETY: Test code: `consumer` and `tp` are live handles and `e` the valid error slot.
-        ok(|e| unsafe { kafka_consumer_Consumer_seek_with_offset(consumer, tp, 15, e) });
+        ok(|e| unsafe { kafka_consumer_Consumer_seek_with_offset(consumer, tp, 15, std::ptr::null(), e) });
 
         let mut out_lag = 0;
         // SAFETY: Test code: `consumer` and `tp` are live handles, `out_lag` outlives the call and
         // `e` is the valid error slot.
-        let present = ok(|e| unsafe { kafka_consumer_Consumer_current_lag(consumer, tp, &mut out_lag, e) });
+        let present =
+            ok(|e| unsafe { kafka_consumer_Consumer_current_lag(consumer, tp, &mut out_lag, std::ptr::null(), e) });
         assert_eq!((present, out_lag), (1, -5));
 
         let fired = Mutex::new(Vec::new());
@@ -1742,6 +1939,7 @@ mod tests {
             kafka_consumer_Consumer_current_lag_cb(
                 consumer,
                 tp,
+                std::ptr::null(),
                 Some(record_lag),
                 &fired as *const Mutex<Vec<(i8, i64, bool)>> as *mut c_void,
             );
@@ -1760,26 +1958,473 @@ mod tests {
         }
     }
 
+    /// A destroy inside a tokio runtime returns at once and fires nothing: the
+    /// queued `close_cb` completion is dropped, and the runtime stops.
     #[test]
-    fn destroy_inside_a_tokio_runtime_tears_down_on_its_own_thread() {
-        use crate::ffi::common::teardown_probe::{Fired, on_fired};
-        use crate::ffi::consumer::kafka_consumer_Consumer_close_cb;
-        let fired = Fired::new();
+    fn destroy_inside_a_tokio_runtime_returns_at_once_and_fires_nothing() {
+        use crate::ffi::common::release_probe::{Fired, on_fired, wait_stopped};
+        use crate::ffi::consumer::{ConsumerClassHandle, kafka_consumer_Consumer_close_cb};
+        let fired = Fired::default();
         // SAFETY: Test code: the strategy is a NUL-terminated literal and `e` the valid slot `ok`
         // hands in.
         let mock = ok(|e| unsafe { kafka_consumer_MockConsumer_new(c"earliest".as_ptr(), e) });
         // SAFETY: Test code: the mock is live until it is destroyed, once, inside the runtime;
-        // `fired` outlives the completion it waits for.
-        unsafe {
+        // `fired` outlives the client's runtime.
+        let stopped = unsafe {
             kafka_consumer_Consumer_close_cb(
                 kafka_consumer_MockConsumer__as_Consumer(mock),
+                std::ptr::null(),
                 Some(on_fired),
                 fired.as_opaque(),
             );
+            let stopped = (*(mock as *const ConsumerClassHandle)).runtime_for_test();
             let mock = mock as usize;
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             runtime.block_on(async move { kafka_consumer_MockConsumer_destroy(mock as *mut _) });
+            stopped
+        };
+        wait_stopped(stopped);
+        assert_eq!(fired.count(), 0, "no callback runs after the destroy");
+    }
+
+    /// A `rebalance_cb` cancelled while its listener invocation is queued keeps
+    /// the consumer until the listener reported: a `subscribe` that would
+    /// replace (and so release) the listener is refused as concurrent meanwhile,
+    /// the queued invocation reaches the listener before its release, and the
+    /// operation, which completed, reports success.
+    #[test]
+    fn a_cancelled_rebalance_cb_keeps_the_listener_until_it_reported() {
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        let (mock, consumer) = new_mock();
+        let first = ListenerProbe::new(false);
+        let second = ListenerProbe::new(true);
+        // SAFETY: Test code: `consumer` is live and `first` outlives the consumer.
+        unsafe { subscribe(consumer, &first) };
+        let completed = AtomicI32::new(0);
+        let (assignment, tp) = partition_list(c"topic", 0);
+        let token = kafka_CancellationToken_new();
+        // SAFETY: Test code: `mock`, `assignment` and `token` are live handles and `completed`
+        // outlives the completion.
+        unsafe {
+            kafka_consumer_MockConsumer_rebalance_cb(
+                mock,
+                assignment,
+                token,
+                Some(count_completion),
+                &completed as *const AtomicI32 as *mut c_void,
+            );
+            kafka_CancellationToken_cancel(token);
         }
-        assert_eq!(fired.wait(), (Some("kafka-consumer-destroy".to_string()), true));
+        // The cancelled operation still holds the consumer: replacing the listener is refused.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            second.consumer.store(consumer, SeqCst);
+            let listener = kafka_consumer_ConsumerRebalanceListener_new(
+                second.as_self(),
+                Some(probe_revoked),
+                Some(probe_assigned),
+                None,
+            );
+            let topics = kafka_List_new();
+            // SAFETY: Test code: live handles, a static literal and the valid error slot `call` passes.
+            let ((), error) = call(|e| unsafe {
+                kafka_List_add(topics, c"topic".as_ptr() as *mut c_void);
+                kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, std::ptr::null(), e)
+            });
+            // SAFETY: Test code: each handle is live and destroyed once.
+            unsafe {
+                kafka_List_destroy(topics);
+                kafka_consumer_ConsumerRebalanceListener_destroy(listener);
+            }
+            let error = error.expect("the listener cannot be replaced while its invocation is pending");
+            assert!(error.is_local_concurrent_modification_error(), "{error:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(first.assigned.load(SeqCst), 0, "queued until the pump runs it");
+        // SAFETY: Test code: `consumer` is a live handle.
+        unsafe { kafka_consumer_Consumer__execute_callbacks(consumer) };
+        assert_eq!(
+            first.assigned.load(SeqCst),
+            1,
+            "the queued invocation reached the listener it was for"
+        );
+        assert_eq!(completed.load(SeqCst), 0, "the operation waits for the report");
+        // SAFETY: Test code: the consumer issued the pending id; a success report.
+        unsafe {
+            kafka_consumer_Consumer__set_callback_result(
+                consumer,
+                first.pending_id.load(SeqCst),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        wait_until("the completion", || {
+            // SAFETY: Test code: `consumer` is a live handle.
+            unsafe { kafka_consumer_Consumer__execute_callbacks(consumer) };
+            completed.load(SeqCst) == 1
+        });
+        // Released, the consumer takes the new listener.
+        // SAFETY: Test code: `consumer` is live and `second` outlives the consumer.
+        unsafe { subscribe(consumer, &second) };
+        // SAFETY: Test code: each handle is live and destroyed once, after its last use.
+        unsafe {
+            kafka_CancellationToken_destroy(token);
+            kafka_List_destroy(assignment);
+            kafka_common_TopicPartition_destroy(tp);
+            kafka_consumer_MockConsumer_destroy(mock);
+        }
+    }
+
+    /// A `ConsumerHandle` operation cancelled while the `OffsetCommitCallback`
+    /// it invoked has not reported waits for the report; the commit then
+    /// completes, so the operation reports success.
+    #[test]
+    fn a_cancelled_consumer_handle_operation_waits_for_its_commit_callback() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::ffi::cancellation_token::{
+            kafka_CancellationToken_cancel, kafka_CancellationToken_destroy, kafka_CancellationToken_new,
+        };
+        use crate::ffi::consumer::consumer_handle::kafka_consumer_ConsumerHandle_commit_async_with_callback;
+        use crate::ffi::consumer::offset_commit_callback::kafka_consumer_OffsetCommitCallback_new;
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn report_late(
+            self_: *mut c_void,
+            _offsets: *const kafka_Map_t,
+            _error: *const kafka_common_Error_t,
+            _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+            callback_id: i64,
+        ) {
+            let consumer = SendPtr(self_);
+            thread::spawn(move || {
+                let consumer = consumer;
+                thread::sleep(Duration::from_millis(400));
+                REPORTED.store(true, SeqCst);
+                // SAFETY: Test code: the consumer that invoked the callback, live until the test
+                // destroys it after the report; a success report.
+                unsafe {
+                    kafka_consumer_Consumer__set_callback_result(
+                        consumer.get() as *const kafka_consumer_Consumer_t,
+                        callback_id,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                };
+            });
+        }
+        let (mock, consumer) = new_mock();
+        let token = kafka_CancellationToken_new();
+        let token_ptr = SendPtr(token.cast());
+        let canceller = thread::spawn(move || {
+            let token_ptr = token_ptr;
+            thread::sleep(Duration::from_millis(50));
+            // SAFETY: Test code: the token outlives this thread, joined before it is destroyed.
+            unsafe { kafka_CancellationToken_cancel(token_ptr.get() as *const _) };
+        });
+        // SAFETY: Test code: every handle is live until destroyed below; `err` a valid slot.
+        unsafe {
+            let handle = kafka_consumer_Consumer_handle(consumer);
+            let callback = kafka_consumer_OffsetCommitCallback_new(consumer.cast(), Some(report_late));
+            let ((), error) =
+                call(|e| kafka_consumer_ConsumerHandle_commit_async_with_callback(handle, callback, token, e));
+            canceller.join().unwrap();
+            assert!(REPORTED.load(SeqCst), "the operation returned before its callback reported");
+            assert!(error.is_none(), "the commit completed: {error:?}");
+            kafka_CancellationToken_destroy(token);
+            kafka_consumer_ConsumerHandle_destroy(handle);
+            kafka_consumer_MockConsumer_destroy(mock);
+        }
+    }
+
+    /// A C listener receives the token of the call that runs it, and `NULL`
+    /// from a call without one, in the blocking form as in the `_cb` twin.
+    #[test]
+    fn a_listener_receives_the_token_of_the_call_that_runs_it() {
+        use crate::ffi::cancellation_token::{kafka_CancellationToken_destroy, kafka_CancellationToken_new};
+        let (mock, consumer) = new_mock();
+        let probe = ListenerProbe::new(true);
+        // SAFETY: Test code: `consumer` is live and `probe` outlives the consumer.
+        unsafe { subscribe(consumer, &probe) };
+        let (assignment, tp) = partition_list(c"topic", 0);
+        let token = kafka_CancellationToken_new();
+        // SAFETY: Test code: `mock`, `assignment` and `token` are live handles, `e` the valid error
+        // slot `ok` passes, and `completed` outlives the completion.
+        unsafe {
+            ok(|e| kafka_consumer_MockConsumer_rebalance(mock, assignment, token, e));
+            assert_eq!(
+                probe.token.load(SeqCst).cast_const(),
+                token.cast_const(),
+                "the blocking call's token"
+            );
+            ok(|e| kafka_consumer_MockConsumer_rebalance(mock, assignment, ptr::null(), e));
+            assert!(probe.token.load(SeqCst).is_null(), "no token: NULL");
+            let completed = AtomicI32::new(0);
+            kafka_consumer_MockConsumer_rebalance_cb(
+                mock,
+                assignment,
+                token,
+                Some(count_completion),
+                &completed as *const AtomicI32 as *mut c_void,
+            );
+            wait_until("the completion", || {
+                kafka_consumer_Consumer__execute_callbacks(consumer);
+                completed.load(SeqCst) == 1
+            });
+            assert_eq!(
+                probe.token.load(SeqCst).cast_const(),
+                token.cast_const(),
+                "the _cb twin's token"
+            );
+            kafka_CancellationToken_destroy(token);
+            kafka_List_destroy(assignment);
+            kafka_common_TopicPartition_destroy(tp);
+            kafka_consumer_MockConsumer_destroy(mock);
+        }
+    }
+
+    /// A listener or commit callback that tries to destroy its mock from
+    /// inside itself, once, on the method named `destroy_in`, recording what
+    /// the destroy reported, and reporting success from every method.
+    struct DestroyingProbe {
+        mock: AtomicPtr<kafka_consumer_MockConsumer_t>,
+        consumer: AtomicPtr<kafka_consumer_Consumer_t>,
+        destroy_in: &'static str,
+        fired: AtomicI32,
+        /// The destroy's error message, empty for a destroy that went through.
+        refusal: std::sync::Mutex<Option<String>>,
+    }
+
+    impl DestroyingProbe {
+        fn new(
+            mock: *mut kafka_consumer_MockConsumer_t,
+            consumer: *mut kafka_consumer_Consumer_t,
+            destroy_in: &'static str,
+        ) -> Self {
+            Self {
+                mock: AtomicPtr::new(mock),
+                consumer: AtomicPtr::new(consumer),
+                destroy_in,
+                fired: AtomicI32::new(0),
+                refusal: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn as_self(&self) -> *mut c_void {
+            self as *const Self as *mut c_void
+        }
+
+        /// Tries to destroy the mock when `method` is the one to destroy in,
+        /// then reports success.
+        ///
+        /// # Safety
+        ///
+        /// Test code: the mock is live while its methods run.
+        unsafe fn saw(&self, method: &str, callback_id: i64) {
+            if method == self.destroy_in {
+                self.fired.fetch_add(1, SeqCst);
+                let mock = self.mock.swap(ptr::null_mut(), SeqCst);
+                if !mock.is_null() {
+                    // SAFETY: Per this function's `# Safety`, `mock` is live, and the slot `call`
+                    // passes is valid.
+                    let error = call(|e| unsafe { kafka_consumer_MockConsumer_destroy_err(mock, e) }).1;
+                    *self.refusal.lock().unwrap() = Some(error.map_or_else(String::new, |error| {
+                        assert!(error.is_local_illegal_state_error(), "{error:?}");
+                        error.message().to_owned()
+                    }));
+                }
+            }
+            // SAFETY: Per this function's `# Safety`: a success report on the live consumer.
+            unsafe {
+                kafka_consumer_Consumer__set_callback_result(
+                    self.consumer.load(SeqCst),
+                    callback_id,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+        }
+
+        /// Asserts the destroy was refused from inside `call`, a call on the
+        /// mock.
+        fn assert_refused_inside(&self, call: &str) {
+            assert_eq!(self.fired.load(SeqCst), 1, "the call ran the destroying method");
+            assert_eq!(
+                self.refusal.lock().unwrap().take().expect("the method tried the destroy"),
+                format!(
+                    "kafka_consumer_MockConsumer_destroy called from inside {call} on the same client: a client may \
+                     not be destroyed from inside one of its own calls, callbacks or functions: destroy it once that \
+                     call returned"
+                )
+            );
+        }
+    }
+
+    /// Destroys `mock` once the call returned, which goes through, and waits
+    /// for its runtime to stop.
+    fn destroy_after_the_call(
+        mock: *mut kafka_consumer_MockConsumer_t,
+        stopped: std::sync::Weak<crate::ffi::common::ClientRuntime>,
+    ) {
+        // SAFETY: Test code: `mock` is live and not used afterwards; `e` is a valid slot.
+        ok(|e| unsafe { kafka_consumer_MockConsumer_destroy_err(mock, e) });
+        crate::ffi::common::release_probe::wait_stopped(stopped);
+    }
+
+    unsafe extern "C" fn destroying_revoked(
+        self_: *mut c_void,
+        _partitions: *const kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        // SAFETY: Test code: `self_` is the test's `DestroyingProbe`, alive until the mock's runtime
+        // stopped.
+        unsafe { (*(self_ as *const DestroyingProbe)).saw("revoked", callback_id) };
+    }
+
+    unsafe extern "C" fn destroying_assigned(
+        self_: *mut c_void,
+        _partitions: *const kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        // SAFETY: as `destroying_revoked`.
+        unsafe { (*(self_ as *const DestroyingProbe)).saw("assigned", callback_id) };
+    }
+
+    unsafe extern "C" fn destroying_lost(
+        self_: *mut c_void,
+        _partitions: *const kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        // SAFETY: as `destroying_revoked`.
+        unsafe { (*(self_ as *const DestroyingProbe)).saw("lost", callback_id) };
+    }
+
+    unsafe extern "C" fn destroying_commit_complete(
+        self_: *mut c_void,
+        _offsets: *const kafka_Map_t,
+        _error: *const kafka_common_Error_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
+        // SAFETY: as `destroying_revoked`.
+        unsafe { (*(self_ as *const DestroyingProbe)).saw("commit", callback_id) };
+    }
+
+    /// Subscribes the consumer to `topic` with the destroying listener.
+    unsafe fn subscribe_destroying(consumer: *mut kafka_consumer_Consumer_t, probe: &DestroyingProbe) {
+        let listener = kafka_consumer_ConsumerRebalanceListener_new(
+            probe.as_self(),
+            Some(destroying_revoked),
+            Some(destroying_assigned),
+            Some(destroying_lost),
+        );
+        let topics = kafka_List_new();
+        // SAFETY: Test code: live handles, a static literal, and the valid error slot `ok` passes;
+        // each handle is destroyed once.
+        unsafe {
+            kafka_List_add(topics, c"topic".as_ptr() as *mut c_void);
+            ok(|e| kafka_consumer_Consumer_subscribe_with_topics_listener(consumer, topics, listener, ptr::null(), e));
+            kafka_List_destroy(topics);
+            kafka_consumer_ConsumerRebalanceListener_destroy(listener);
+        }
+    }
+
+    /// A listener that a blocking `rebalance` runs on the calling thread may
+    /// not destroy the mock: the destroy is refused, the call returns its own
+    /// outcome with the handle still valid, and the mock is destroyed once the
+    /// call returned.
+    #[test]
+    fn a_listener_run_by_a_blocking_rebalance_may_not_destroy_its_consumer() {
+        let (mock, consumer) = new_mock();
+        let probe = DestroyingProbe::new(mock, consumer, "assigned");
+        // SAFETY: Test code: `consumer` is live and `probe` outlives the mock's runtime.
+        unsafe { subscribe_destroying(consumer, &probe) };
+        // SAFETY: Test code: `mock` is a live handle.
+        let stopped = unsafe { (*(mock as *const ConsumerClassHandle)).runtime_for_test() };
+        let (assignment, tp) = partition_list(c"topic", 0);
+        // SAFETY: Test code: `mock` and `assignment` are live for the call and `e` a valid slot.
+        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, ptr::null(), e) });
+        probe.assert_refused_inside("kafka_consumer_MockConsumer_rebalance");
+        destroy_after_the_call(mock, stopped);
+        // SAFETY: Test code: each handle is live and destroyed once.
+        unsafe {
+            kafka_List_destroy(assignment);
+            kafka_common_TopicPartition_destroy(tp);
+        }
+    }
+
+    /// The same for a blocking `lose_partitions`.
+    #[test]
+    fn a_listener_run_by_a_blocking_lose_partitions_may_not_destroy_its_consumer() {
+        let (mock, consumer) = new_mock();
+        let probe = DestroyingProbe::new(mock, consumer, "lost");
+        // SAFETY: Test code: `consumer` is live and `probe` outlives the mock's runtime.
+        unsafe { subscribe_destroying(consumer, &probe) };
+        // SAFETY: Test code: `mock` is a live handle.
+        let stopped = unsafe { (*(mock as *const ConsumerClassHandle)).runtime_for_test() };
+        let (assignment, tp) = partition_list(c"topic", 0);
+        // SAFETY: Test code: `mock` and `assignment` are live for the calls and `e` a valid slot.
+        ok(|e| unsafe { kafka_consumer_MockConsumer_rebalance(mock, assignment, ptr::null(), e) });
+        // SAFETY: as above.
+        ok(|e| unsafe { kafka_consumer_MockConsumer_lose_partitions(mock, assignment, ptr::null(), e) });
+        probe.assert_refused_inside("kafka_consumer_MockConsumer_lose_partitions");
+        destroy_after_the_call(mock, stopped);
+        // SAFETY: Test code: each handle is live and destroyed once.
+        unsafe {
+            kafka_List_destroy(assignment);
+            kafka_common_TopicPartition_destroy(tp);
+        }
+    }
+
+    /// A commit callback that a blocking `commit_async` runs on the calling
+    /// thread (Java's `MockConsumer.commitAsync` calls it inline) may not
+    /// destroy the mock either.
+    #[test]
+    fn a_commit_callback_run_by_a_blocking_commit_may_not_destroy_its_consumer() {
+        use crate::ffi::consumer::kafka_consumer_Consumer_commit_async_with_callback;
+        use crate::ffi::consumer::offset_commit_callback::kafka_consumer_OffsetCommitCallback_new;
+        let (mock, consumer) = new_mock();
+        let probe = DestroyingProbe::new(mock, consumer, "commit");
+        // SAFETY: Test code: `mock` is a live handle.
+        let stopped = unsafe { (*(mock as *const ConsumerClassHandle)).runtime_for_test() };
+        let callback = kafka_consumer_OffsetCommitCallback_new(probe.as_self(), Some(destroying_commit_complete));
+        // SAFETY: Test code: `consumer` and `callback` are live for the call and `e` a valid slot.
+        ok(|e| unsafe { kafka_consumer_Consumer_commit_async_with_callback(consumer, callback, ptr::null(), e) });
+        // SAFETY: Test code: the registration was copied by the call; the handle is destroyed once.
+        unsafe { crate::ffi::consumer::offset_commit_callback::kafka_consumer_OffsetCommitCallback_destroy(callback) };
+        probe.assert_refused_inside("kafka_consumer_Consumer_commit_async_with_callback");
+        destroy_after_the_call(mock, stopped);
+    }
+
+    /// A commit callback that a blocking `ConsumerHandle` call runs on the
+    /// calling thread runs inside a call on the consumer too, made through
+    /// another handle: its destroy is refused the same way.
+    #[test]
+    fn a_commit_callback_run_by_a_consumer_handle_call_may_not_destroy_its_consumer() {
+        use crate::ffi::consumer::consumer_handle::{
+            kafka_consumer_ConsumerHandle_commit_async_with_callback, kafka_consumer_ConsumerHandle_destroy,
+        };
+        use crate::ffi::consumer::kafka_consumer_Consumer_handle;
+        use crate::ffi::consumer::offset_commit_callback::kafka_consumer_OffsetCommitCallback_new;
+        let (mock, consumer) = new_mock();
+        let probe = DestroyingProbe::new(mock, consumer, "commit");
+        // SAFETY: Test code: `mock` is a live handle.
+        let stopped = unsafe { (*(mock as *const ConsumerClassHandle)).runtime_for_test() };
+        // SAFETY: Test code: `consumer` is live.
+        let handle = unsafe { kafka_consumer_Consumer_handle(consumer) };
+        let callback = kafka_consumer_OffsetCommitCallback_new(probe.as_self(), Some(destroying_commit_complete));
+        // SAFETY: Test code: `handle` and `callback` are live for the call and `e` a valid slot.
+        ok(|e| unsafe { kafka_consumer_ConsumerHandle_commit_async_with_callback(handle, callback, ptr::null(), e) });
+        // SAFETY: Test code: each handle is destroyed once; the callback registration was copied.
+        unsafe {
+            crate::ffi::consumer::offset_commit_callback::kafka_consumer_OffsetCommitCallback_destroy(callback);
+            kafka_consumer_ConsumerHandle_destroy(handle);
+        }
+        probe.assert_refused_inside("kafka_consumer_ConsumerHandle_commit_async_with_callback");
+        destroy_after_the_call(mock, stopped);
     }
 }

@@ -28,8 +28,8 @@ namespace Confluent.Kafka.UnitTests.Interop;
 
 /// <summary>
 /// Tests the consumer handle's lifetime: create and dispose, the teardown order (refuse new calls, wait for the calls
-/// in flight, close, destroy on the closing thread), the failed construction, and the leak warning of a consumer never
-/// closed.
+/// in flight, close), the failed construction, and the destroy, which the garbage collector runs once nothing refers
+/// to the consumer, closed or not, never the closing thread.
 /// </summary>
 public sealed class SafeConsumerHandleTests
 {
@@ -43,7 +43,7 @@ public sealed class SafeConsumerHandleTests
     private static readonly TimeSpan s_deadline = TimeSpan.FromSeconds(30);
 
     [Fact]
-    public void MockConsumer_Create_ThenDispose_DestroysOnTheClosingThread()
+    public void MockConsumer_Create_ThenDispose_ClosesWithoutADestroy()
     {
         NativeConsumer consumer = NativeConsumer.CreateMock();
         SafeConsumerHandle handle = consumer.Handle;
@@ -51,15 +51,14 @@ public sealed class SafeConsumerHandleTests
         Assert.False(handle.IsInvalid);
         DestroyProbe probe = DestroyProbe.Attach(handle);
 
-        Thread closer = RunOnThread(consumer.Dispose);
+        RunOnThread(consumer.Dispose);
 
-        Assert.True(handle.IsClosed);
-        Assert.Equal(1, probe.Count);
-        Assert.Equal(closer.ManagedThreadId, probe.ThreadId);
+        Assert.False(handle.IsClosed);
+        Assert.Equal(0, probe.Count);
     }
 
     [Fact]
-    public void KafkaConsumer_Create_ThenDispose_DestroysOnTheClosingThread()
+    public void KafkaConsumer_Create_ThenDispose_ClosesWithoutADestroy()
     {
         NativeConsumer consumer = NativeConsumer.Create(Config());
         SafeConsumerHandle handle = consumer.Handle;
@@ -67,44 +66,42 @@ public sealed class SafeConsumerHandleTests
         Assert.False(handle.IsInvalid);
         DestroyProbe probe = DestroyProbe.Attach(handle);
 
-        Thread closer = RunOnThread(consumer.Dispose);
+        RunOnThread(consumer.Dispose);
 
-        Assert.True(handle.IsClosed);
-        Assert.Equal(1, probe.Count);
-        Assert.Equal(closer.ManagedThreadId, probe.ThreadId);
+        Assert.False(handle.IsClosed);
+        Assert.Equal(0, probe.Count);
     }
 
     [Fact]
-    public void KafkaConsumer_Close_DestroysOnTheClosingThread_ThenDisposeIsSafe()
+    public void KafkaConsumer_Close_ClosesWithoutADestroy_ThenDisposeIsSafe()
     {
         NativeConsumer consumer = NativeConsumer.Create(Config());
         SafeConsumerHandle handle = consumer.Handle;
         DestroyProbe probe = DestroyProbe.Attach(handle);
 
-        Thread closer = RunOnThread(consumer.CloseSync);
-        Assert.True(handle.IsClosed);
-        Assert.Equal(1, probe.Count);
-        Assert.Equal(closer.ManagedThreadId, probe.ThreadId);
+        RunOnThread(consumer.CloseSync);
+        Assert.False(handle.IsClosed);
+        Assert.Equal(0, probe.Count);
 
         TestTimeout.Run(consumer.Dispose, s_deadline);
         TestTimeout.Run(consumer.CloseSync, s_deadline);
-        Assert.Equal(1, probe.Count);
+        Assert.Equal(0, probe.Count);
     }
 
     [Fact]
-    public void Dispose_CalledTwice_DestroysOnce()
+    public void Dispose_CalledTwice_ThenCollected_DestroysOnce()
     {
-        NativeConsumer consumer = NativeConsumer.CreateMock();
-        DestroyProbe probe = DestroyProbe.Attach(consumer.Handle);
+        DestroyProbe probe = DisposedTwice();
 
-        TestTimeout.Run(consumer.Dispose, s_deadline);
-        TestTimeout.Run(consumer.Dispose, s_deadline);
+        Assert.Equal(0, probe.Count);
+        Collect(() => probe.Count > 0);
 
         Assert.Equal(1, probe.Count);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, probe.ThreadId);
     }
 
     [Fact]
-    public async Task DisposeAsync_ThenDispose_DestroysOnce()
+    public async Task DisposeAsync_ThenDispose_DestroysNothing()
     {
         NativeConsumer consumer = NativeConsumer.CreateMock();
         DestroyProbe probe = DestroyProbe.Attach(consumer.Handle);
@@ -112,7 +109,7 @@ public sealed class SafeConsumerHandleTests
         await TestTimeout.Run(() => consumer.DisposeAsync().AsTask(), s_deadline);
         TestTimeout.Run(consumer.Dispose, s_deadline);
 
-        Assert.Equal(1, probe.Count);
+        Assert.Equal(0, probe.Count);
         Assert.Throws<IllegalStateException>(() => consumer.Handle);
     }
 
@@ -173,7 +170,7 @@ public sealed class SafeConsumerHandleTests
     }
 
     [Fact]
-    public void Dispose_WaitsForACallInFlight_ThenDestroysOnTheClosingThread()
+    public void Dispose_WaitsForACallInFlight_ThenCloses()
     {
         NativeConsumer consumer = NativeConsumer.CreateMock();
         SafeConsumerHandle handle = consumer.Handle;
@@ -194,13 +191,12 @@ public sealed class SafeConsumerHandleTests
 
         Assert.True(closer.Join(s_deadline));
         Assert.Null(closeFailure);
-        Assert.True(handle.IsClosed);
-        Assert.Equal(1, probe.Count);
-        Assert.Equal(closer.ManagedThreadId, probe.ThreadId);
+        Assert.False(handle.IsClosed);
+        Assert.Equal(0, probe.Count);
     }
 
     [Fact]
-    public void Close_WaitsForACallInFlight_ThenDestroysOnTheClosingThread()
+    public void Close_WaitsForACallInFlight_ThenCloses()
     {
         NativeConsumer consumer = NativeConsumer.CreateMock();
         SafeConsumerHandle handle = consumer.Handle;
@@ -221,13 +217,12 @@ public sealed class SafeConsumerHandleTests
 
         Assert.True(closer.Join(s_deadline));
         Assert.Null(closeFailure);
-        Assert.True(handle.IsClosed);
-        Assert.Equal(1, probe.Count);
-        Assert.Equal(closer.ManagedThreadId, probe.ThreadId);
+        Assert.False(handle.IsClosed);
+        Assert.Equal(0, probe.Count);
     }
 
     [Fact]
-    public void Dispose_WhileOtherThreadsCreateCoreHandlesInsideAUse_DestroysOnTheClosingThreadBeforeItReturns()
+    public void Dispose_WhileOtherThreadsCreateCoreHandlesInsideAUse_RefusesThemOnceItReturns_WithoutADestroy()
     {
         for (int round = 0; round < HandleRaceRounds; round++)
         {
@@ -276,7 +271,6 @@ public sealed class SafeConsumerHandleTests
 
             consumer.Dispose();
             int destroysWhenDisposeReturned = probe.Count;
-            int destroyThread = probe.ThreadId;
 
             foreach (Thread creator in creators)
             {
@@ -284,30 +278,22 @@ public sealed class SafeConsumerHandleTests
             }
 
             Assert.Null(creatorFailure);
-            Assert.Equal(1, destroysWhenDisposeReturned);
-            Assert.Equal(Environment.CurrentManagedThreadId, destroyThread);
+            Assert.Equal(0, destroysWhenDisposeReturned);
         }
     }
 
-    [Fact]
-    public void Finalization_LeaksWithOneWarning()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AConsumerNeverClosed_IsDestroyedOnceByTheCollector(bool mock)
     {
-        using TraceCapture trace = TraceCapture.Start();
+        (WeakReference handle, DestroyProbe probe) = Abandon(mock);
 
-        (WeakReference handle, DestroyProbe probe, string marker) = Abandon();
-        for (int attempt = 0; attempt < 10 && trace.LinesContaining(marker).Count == 0; attempt++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
+        Collect(() => probe.Count > 0);
 
         Assert.False(handle.IsAlive);
-        string line = Assert.Single(trace.LinesContaining(marker));
-        Assert.Contains(
-            "Confluent.Kafka: " + marker + " was released without Close or Dispose; the native client is leaked.",
-            line,
-            StringComparison.Ordinal);
-        Assert.Equal(0, probe.Count);
+        Assert.Equal(1, probe.Count);
+        Assert.NotEqual(Environment.CurrentManagedThreadId, probe.ThreadId);
     }
 
     private static Dictionary<string, object?> Config() => new Dictionary<string, object?>
@@ -317,37 +303,43 @@ public sealed class SafeConsumerHandleTests
     };
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static (WeakReference Handle, DestroyProbe Probe, string Marker) Abandon()
+    private static (WeakReference Handle, DestroyProbe Probe) Abandon(bool mock)
     {
-        NativeConsumer consumer = NativeConsumer.CreateMock();
+        NativeConsumer consumer = mock ? NativeConsumer.CreateMock() : NativeConsumer.Create(Config());
         SafeConsumerHandle handle = consumer.Handle;
-        DestroyProbe probe = DestroyProbe.Attach(handle);
-        bool added = false;
-        IntPtr classPointer;
-        try
-        {
-            classPointer = handle.DangerousAddRefClass(ref added);
-        }
-        finally
-        {
-            if (added)
-            {
-                handle.DangerousRelease();
-            }
-        }
-
-        string marker = nameof(SafeMockConsumerHandle) + " 0x" + classPointer.ToInt64().ToString("X");
-        return (new WeakReference(handle), probe, marker);
+        return (new WeakReference(handle), DestroyProbe.Attach(handle));
     }
 
-    private static Thread RunOnThread(Action action)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static DestroyProbe DisposedTwice()
+    {
+        NativeConsumer consumer = NativeConsumer.CreateMock();
+        DestroyProbe probe = DestroyProbe.Attach(consumer.Handle);
+        TestTimeout.Run(consumer.Dispose, s_deadline);
+        TestTimeout.Run(consumer.Dispose, s_deadline);
+        return probe;
+    }
+
+    private static void Collect(Func<bool> done)
+    {
+        DateTime deadline = DateTime.UtcNow + s_deadline;
+        while (!done() && DateTime.UtcNow < deadline)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            Thread.Sleep(1);
+        }
+
+        Assert.True(done(), "the collector did not destroy the consumer");
+    }
+
+    private static void RunOnThread(Action action)
     {
         Exception? failure = null;
         Thread thread = new Thread(() => failure = Record(action));
         thread.Start();
         Assert.True(thread.Join(s_deadline));
         Assert.Null(failure);
-        return thread;
     }
 
     private static Exception? Record(Action action)
@@ -391,7 +383,7 @@ public sealed class SafeConsumerHandleTests
 
         internal static DestroyProbe Attach(SafeConsumerHandle handle)
         {
-            FieldInfo field = typeof(SafeConsumerHandle).GetField("_afterDestroy", BindingFlags.NonPublic | BindingFlags.Instance)
+            FieldInfo field = typeof(SafeClientHandle).GetField("_afterDestroy", BindingFlags.NonPublic | BindingFlags.Instance)
                 ?? throw new InvalidOperationException(nameof(SafeConsumerHandle) + " has no field _afterDestroy.");
             Action? release = (Action?)field.GetValue(handle);
             DestroyProbe probe = new DestroyProbe();

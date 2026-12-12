@@ -49,6 +49,11 @@ impl PayloadClass for RecordTooLargeError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `RecordTooLargeException` error, or `NULL` when the error is another
+/// class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -80,6 +85,10 @@ pub unsafe extern "C" fn kafka_common_Error_record_too_large_error(
 ///
 /// - `message` - The detail message.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `message` must be a valid NUL-terminated string. The returned handle is owned, freed with
@@ -97,6 +106,10 @@ pub unsafe extern "C" fn kafka_common_RecordTooLargeError_new(
 
 /// `new RecordTooLargeException()` with Java's default message.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_RecordTooLargeError_destroy`.
@@ -112,6 +125,10 @@ pub extern "C" fn kafka_common_RecordTooLargeError_with_default_message() -> *mu
 ///
 /// - `message` - The detail message.
 /// - `source` - The cause of the error.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -142,6 +159,10 @@ pub unsafe extern "C" fn kafka_common_RecordTooLargeError_with_source(
 /// - `record_too_large_partitions` - The partitions whose records were too large, with their
 ///   offsets: `const kafka_common_TopicPartition_t *` keys and `const int64_t *` values, or
 ///   `NULL`.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -177,6 +198,12 @@ pub unsafe extern "C" fn kafka_common_RecordTooLargeError_with_record_too_large_
 /// `int64_t *`, ordered by topic then partition, or `NULL` when Java's field is null (not an
 /// empty map).
 ///
+/// # Returns
+///
+/// `recordTooLargePartitions()`: a map of `kafka_common_TopicPartition_t *` to
+/// `int64_t *`, ordered by topic then partition, or `NULL` when Java's field is null (not an
+/// empty map).
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-too-large handle. The returned map is owned, freed with
@@ -198,6 +225,10 @@ pub unsafe extern "C" fn kafka_common_RecordTooLargeError_record_too_large_parti
 
 /// Returns the detail message of the error.
 ///
+/// # Returns
+///
+/// The detail message of the error.
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-too-large handle.
@@ -217,6 +248,10 @@ pub unsafe extern "C" fn kafka_common_RecordTooLargeError_message(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-too-large handle.
@@ -235,6 +270,10 @@ pub unsafe extern "C" fn kafka_common_RecordTooLargeError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

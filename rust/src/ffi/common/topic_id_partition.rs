@@ -70,6 +70,10 @@ fn boxed(tip: TopicIdPartition) -> *mut kafka_common_TopicIdPartition_t {
 /// - `topic_id` - the topic id
 /// - `topic_partition` - the topic partition
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("topicId can not be null") if `topic_id` is `NULL`.
@@ -111,6 +115,10 @@ pub unsafe extern "C" fn kafka_common_TopicIdPartition_new(
 /// - `partition` - the partition id
 /// - `topic` - the topic name, empty or `NULL` if unknown
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("topicId can not be null") if `topic_id` is `NULL`.
@@ -142,9 +150,11 @@ pub unsafe extern "C" fn kafka_common_TopicIdPartition_with_partition_topic(
     ))
 }
 
+/// Returns the topic id.
+///
 /// # Returns
 ///
-/// Universally unique id representing this topic partition.
+/// The topic's unique id.
 ///
 /// # Safety
 ///
@@ -160,9 +170,11 @@ pub unsafe extern "C" fn kafka_common_TopicIdPartition_topic_id(
     box_uuid(unsafe { inner_ref(self_, "self_") }.tip.topic_id())
 }
 
+/// Returns the topic name.
+///
 /// # Returns
 ///
-/// the topic name, or an empty string if it is unknown.
+/// The topic name, or empty if unknown.
 ///
 /// # Safety
 ///
@@ -180,6 +192,8 @@ pub unsafe extern "C" fn kafka_common_TopicIdPartition_topic(
     unsafe { inner_ref(self_, "self_") }.topic_partition.topic_ptr()
 }
 
+/// `TopicIdPartition.partition()`.
+///
 /// # Returns
 ///
 /// the partition id.
@@ -195,9 +209,11 @@ pub unsafe extern "C" fn kafka_common_TopicIdPartition_partition(self_: *const k
     unsafe { inner_ref(self_, "self_") }.tip.partition()
 }
 
+/// Returns the partition.
+///
 /// # Returns
 ///
-/// Topic partition representing this instance.
+/// The topic partition.
 ///
 /// # Safety
 ///
@@ -216,6 +232,10 @@ pub unsafe extern "C" fn kafka_common_TopicIdPartition_topic_partition(
 }
 
 /// Returns `topicId:topic-partition`.
+///
+/// # Returns
+///
+/// `topicId:topic-partition`.
 ///
 /// # Safety
 ///

@@ -48,6 +48,11 @@ impl PayloadClass for ConsumerRetriableCommitFailedError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `RetriableCommitFailedException` error, or `NULL` when the error is
+/// another class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -81,6 +86,10 @@ pub unsafe extern "C" fn kafka_common_Error_consumer_retriable_commit_failed(
 ///
 /// - `message` - The detail message
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `message` must be a valid NUL-terminated string. The returned handle is owned, freed with
@@ -97,6 +106,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerRetriableCommitFailedError_new(
 }
 
 /// `new RetriableCommitFailedException()` with Java's default message.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -115,6 +128,10 @@ pub extern "C" fn kafka_common_ConsumerRetriableCommitFailedError_with_default_m
 ///
 /// - `source` - The cause of the error.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `source` must be an owned error handle not yet destroyed; it is consumed, so the caller must
@@ -132,6 +149,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerRetriableCommitFailedError_with_so
 }
 
 /// Returns the detail message of the error.
+///
+/// # Returns
+///
+/// The detail message of the error.
 ///
 /// # Safety
 ///
@@ -152,6 +173,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerRetriableCommitFailedError_message
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid retriable-commit-failed handle.
@@ -170,6 +195,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerRetriableCommitFailedError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

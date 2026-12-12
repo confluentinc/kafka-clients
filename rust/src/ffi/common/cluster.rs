@@ -132,6 +132,10 @@ pub(crate) unsafe fn cluster_ref<'a>(cluster: *const kafka_common_Cluster_t, par
 /// - `unauthorized_topics` - the topics the client is not authorized to access
 /// - `internal_topics` - the internal topics
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `cluster_id` must be `NULL` or a valid NUL-terminated string. Each list must be a valid list
@@ -181,6 +185,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_new(
 /// - `unauthorized_topics` - the topics the client is not authorized to access
 /// - `internal_topics` - the internal topics
 /// - `controller` - the controller node, or `NULL`
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -235,6 +243,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_with_controller(
 /// - `invalid_topics` - the topics with an invalid name
 /// - `internal_topics` - the internal topics
 /// - `controller` - the controller node, or `NULL`
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -295,6 +307,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_with_invalid_topics_controller(
 /// - `internal_topics` - the internal topics
 /// - `controller` - the controller node, or `NULL`
 /// - `topic_ids` - the topic ids by topic name
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -484,9 +500,11 @@ pub unsafe extern "C" fn kafka_common_Cluster_with_partitions(
     box_cluster(unsafe { inner_ref(self_, "self_") }.cluster.with_partitions(partitions))
 }
 
+/// Returns the nodes.
+///
 /// # Returns
 ///
-/// The known set of nodes
+/// The known nodes.
 ///
 /// # Safety
 ///
@@ -779,6 +797,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_topics(self_: *const kafka_common_
 
 /// Returns the topics the client is not authorized to access, sorted.
 ///
+/// # Returns
+///
+/// The topics the client is not authorized to access, sorted.
+///
 /// # Safety
 ///
 /// `self_` must be a valid cluster handle.
@@ -801,6 +823,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_unauthorized_topics(
 }
 
 /// Returns the topics with an invalid name, sorted.
+///
+/// # Returns
+///
+/// The topics with an invalid name, sorted.
 ///
 /// # Safety
 ///
@@ -825,6 +851,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_invalid_topics(
 
 /// Returns the internal topics, sorted.
 ///
+/// # Returns
+///
+/// The internal topics, sorted.
+///
 /// # Safety
 ///
 /// `self_` must be a valid cluster handle.
@@ -848,6 +878,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_internal_topics(
 
 /// Returns 1 if this is a bootstrap cluster, else 0.
 ///
+/// # Returns
+///
+/// 1 if this is a bootstrap cluster, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid cluster handle.
@@ -860,6 +894,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_is_bootstrap_configured(self_: *co
 }
 
 /// Returns the cluster's id resource.
+///
+/// # Returns
+///
+/// The cluster's id resource.
 ///
 /// # Safety
 ///
@@ -879,6 +917,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_cluster_resource(
 
 /// Returns the controller node, or `NULL` when unknown.
 ///
+/// # Returns
+///
+/// The controller node, or `NULL` when unknown.
+///
 /// # Safety
 ///
 /// `self_` must be a valid cluster handle.
@@ -896,6 +938,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_controller(
 }
 
 /// Returns the ids of the known topics, sorted by their bits.
+///
+/// # Returns
+///
+/// The ids of the known topics, sorted by their bits.
 ///
 /// # Safety
 ///
@@ -916,6 +962,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_topic_ids(self_: *const kafka_comm
 /// # Parameters
 ///
 /// - `topic` - the topic name, or `NULL`, which names no topic
+///
+/// # Returns
+///
+/// The id of `topic`, or `Uuid.ZERO_UUID` for an unknown topic.
 ///
 /// # Safety
 ///
@@ -943,6 +993,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_topic_id(
 ///
 /// - `topic_id` - the topic id
 ///
+/// # Returns
+///
+/// The name of the topic with id `topic_id`, or `NULL` for an unknown id.
+///
 /// # Safety
 ///
 /// `self_` must be a valid cluster handle and `topic_id` a valid uuid
@@ -966,6 +1020,10 @@ pub unsafe extern "C" fn kafka_common_Cluster_topic_name(
 }
 
 /// Returns `Cluster(id = <id>, nodes = <nodes>, partitions = <partitions>, controller = <controller>)`.
+///
+/// # Returns
+///
+/// `Cluster(id = <id>, nodes = <nodes>, partitions = <partitions>, controller = <controller>)`.
 ///
 /// # Safety
 ///
