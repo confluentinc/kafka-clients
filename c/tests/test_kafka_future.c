@@ -266,7 +266,6 @@ static void test_then_apply_runs_the_function_once_when_the_source_completes(voi
 
     TEST_ASSERT_TRUE(complete_next(mock));
     TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(source));
-    TEST_ASSERT_EQUAL_INT32(0, kafka_producer_Producer__pending_callbacks(producer));
     TEST_ASSERT_EQUAL_INT(1, reader.calls);
     TEST_ASSERT_EQUAL_INT8(1, kafka_common_KafkaFuture_is_done(derived));
     for (int i = 0; i < 3; i++) {

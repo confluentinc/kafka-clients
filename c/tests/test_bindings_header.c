@@ -446,7 +446,7 @@ static void test_destroy_inside_a_callback_of_a_future_get_is_refused(void) {
     kafka_common_Error_destroy_err(state.refusal, &read_err);
     assert_ok(read_err);
     /* The handle stays valid, and nothing is left to report. */
-    TEST_ASSERT_EQUAL_INT32(0, kafka_producer_Producer__pending_callbacks_err(state.view, &err));
+    TEST_ASSERT_EQUAL_INT32(0, kafka_producer_Producer__execute_callbacks_err(state.view, &err));
     assert_ok(err);
     kafka_common_KafkaFuture_destroy_err(future, &err);
     assert_ok(err);

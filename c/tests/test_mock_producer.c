@@ -83,20 +83,22 @@ static void fixture_init(fixture_t *f, int8_t auto_complete) {
     callback_pump_install(&f->pump, f->producer);
 }
 
-/* Destroys the mock once `__pending_callbacks` reads `owed`
- * (`callback_pump_settle`, test_support.h): a notify hook may still run on a
- * Rust thread after the callbacks it announced ran here, and a destroy while
- * it runs aborts. `owed` is 0, every callback then running here first, except
- * in a test that destroys with callbacks pending on purpose, which the
- * destroy drops. */
-static void fixture_destroy_owing(fixture_t *f, int32_t owed) {
-    TEST_ASSERT_TRUE(callback_pump_settle(&f->pump, owed));
-    kafka_producer_MockProducer_destroy(f->mock);
+/* Destroys the mock as a binding does (`callback_pump_destroy_client`,
+ * test_support.h): a notify hook may still run on a Rust thread after the
+ * callbacks it announced ran here, and a destroy while it runs is refused,
+ * as one with callbacks still owed is; every callback runs here first. */
+static void fixture_destroy(fixture_t *f) {
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&f->pump, f->mock, destroy_err_mock_producer));
     callback_pump_destroy(&f->pump);
 }
 
-static void fixture_destroy(fixture_t *f) {
-    fixture_destroy_owing(f, 0);
+/* Destroys the mock with callbacks queued on purpose, which the `_destroy`
+ * drops, once the notify hook call that announced them has returned
+ * (`client_owes_callbacks_only`, test_support.h). */
+static void fixture_destroy_owing(fixture_t *f) {
+    TEST_ASSERT_TRUE(client_owes_callbacks_only(f->mock, destroy_err_mock_producer));
+    kafka_producer_MockProducer_destroy(f->mock);
+    callback_pump_destroy(&f->pump);
 }
 
 static const uint8_t KEY_BYTES[] = "my-key";
@@ -679,7 +681,6 @@ void test_send_async_then_destroy(void) {
         memset(&result, 0, sizeof(result));
         send_cb_one(f.producer, "topic", -1, &result);
         TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
-        TEST_ASSERT_EQUAL_INT32(0, kafka_producer_Producer__pending_callbacks(f.producer));
         fixture_destroy(&f);
         TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
         if (result.future != NULL) {
@@ -701,9 +702,9 @@ void test_destroy_with_pending_cb_drops_it(void) {
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&flushed.fired));
 
-    /* The queued completion; the hook that announced it has returned once
-     * this reads 1. */
-    fixture_destroy_owing(&f, 1);
+    /* The queued completion is all the mock owes once the hook that
+     * announced it has returned. */
+    fixture_destroy_owing(&f);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&flushed.fired));
 }
 

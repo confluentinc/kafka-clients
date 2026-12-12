@@ -350,9 +350,8 @@ static void test_kafka_consumer_poll_cb_interrupted_by_wakeup(void) {
     kafka_List_t *subs = consumer_subscription(consumer);
     TEST_ASSERT_EQUAL_INT32(1, kafka_List_size(subs));
     kafka_List_destroy(subs);
-    /* A notify hook may still be running; a destroy while it runs aborts. */
-    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 0));
-    kafka_consumer_KafkaConsumer_destroy(kc);
+    /* A notify hook may still be running; a destroy while it runs is refused. */
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&pump, kc, destroy_err_kafka_consumer));
     callback_pump_destroy(&pump);
 }
 

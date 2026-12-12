@@ -60,20 +60,22 @@ static void fixture_init(fixture_t *f) {
     consumer_callback_pump_install(&f->pump, f->consumer);
 }
 
-/* Destroys the mock once `__pending_callbacks` reads `owed`
- * (`callback_pump_settle`, test_support.h): a notify hook may still run on a
- * Rust thread after the callbacks it announced ran here, and a destroy while
- * it runs aborts. `owed` is 0, every callback then running here first, except
- * in a test that destroys with callbacks pending on purpose, which the
- * destroy drops. */
-static void fixture_destroy_owing(fixture_t *f, int32_t owed) {
-    TEST_ASSERT_TRUE(callback_pump_settle(&f->pump, owed));
-    kafka_consumer_MockConsumer_destroy(f->mock);
+/* Destroys the mock as a binding does (`callback_pump_destroy_client`,
+ * test_support.h): a notify hook may still run on a Rust thread after the
+ * callbacks it announced ran here, and a destroy while it runs is refused,
+ * as one with callbacks still owed is; every callback runs here first. */
+static void fixture_destroy(fixture_t *f) {
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&f->pump, f->mock, destroy_err_mock_consumer));
     callback_pump_destroy(&f->pump);
 }
 
-static void fixture_destroy(fixture_t *f) {
-    fixture_destroy_owing(f, 0);
+/* Destroys the mock with callbacks queued on purpose, which the `_destroy`
+ * drops, once the notify hook call that announced them has returned
+ * (`client_owes_callbacks_only`, test_support.h). */
+static void fixture_destroy_owing(fixture_t *f) {
+    TEST_ASSERT_TRUE(client_owes_callbacks_only(f->mock, destroy_err_mock_consumer));
+    kafka_consumer_MockConsumer_destroy(f->mock);
+    callback_pump_destroy(&f->pump);
 }
 
 /* A one-element list of the (topic, partition) pair; the caller owns both the
@@ -1436,8 +1438,8 @@ static void test_mock_consumer_destroy_drops_pending_completion(void) {
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
 
     /* Never pumped: `destroy` drops it. The hook that announced it has
-     * returned once `__pending_callbacks` reads 1. */
-    fixture_destroy_owing(&f, 1);
+     * returned once the `_err` twin refuses for the callback owed alone. */
+    fixture_destroy_owing(&f);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
     completion_free(&result);
 }

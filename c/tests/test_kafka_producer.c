@@ -87,9 +87,8 @@ static void close_and_destroy(kafka_producer_KafkaProducer_t *producer) {
     kafka_common_Error_t *err = NULL;
     kafka_producer_Producer_close(view, NULL, &err);
     TEST_ASSERT_NULL(err);
-    /* A notify hook may still be running; a destroy while it runs aborts. */
-    TEST_ASSERT_TRUE(wait_pending_callbacks(view, callback_pump_execute_producer, callback_pump_pending_producer, 0));
-    kafka_producer_KafkaProducer_destroy(producer);
+    /* A notify hook may still be running; a destroy while it runs is refused. */
+    TEST_ASSERT_TRUE(client_destroy_settled(view, callback_pump_execute_producer, producer, destroy_err_kafka_producer));
 }
 
 static const char *const BOOTSTRAP_ONLY[] = { "bootstrap.servers", "localhost:9092", NULL };
@@ -322,8 +321,7 @@ void test_close_with_negative_timeout_is_rejected(void) {
     err = NULL;
     kafka_producer_Producer_close_with_timeout(view, 0, NULL, &err);
     TEST_ASSERT_NULL(err);
-    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 0));
-    kafka_producer_KafkaProducer_destroy(producer);
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&pump, producer, destroy_err_kafka_producer));
     callback_pump_destroy(&pump);
 }
 
@@ -905,7 +903,7 @@ void test_transaction_control_guard_rejects_concurrent_calls(void) {
     }
     /* Pump, don't sample: the completion is only *queued*, so it is observed
      * by running the vector on this thread. destroy() runs nothing, so what
-     * is still queued after the close runs here first (`callback_pump_settle`),
+     * is still queued after the close runs here first (`callback_pump_destroy_client`),
      * and the producer's event loop ends by itself. */
     int send_completion_fired = callback_pump_until(&pump, &txn_guard_sends_fired, 1);
 
@@ -918,8 +916,7 @@ void test_transaction_control_guard_rejects_concurrent_calls(void) {
      * and is what Java's `close(Duration)` does once the timeout elapses. */
     kafka_common_Error_t *close_err = NULL;
     kafka_producer_Producer_close_with_timeout(view, 2000, NULL, &close_err);
-    int settled = callback_pump_settle(&pump, 0);
-    kafka_producer_KafkaProducer_destroy(producer);
+    int settled = callback_pump_destroy_client(&pump, producer, destroy_err_kafka_producer);
     callback_pump_destroy(&pump);
 
     TEST_ASSERT_NULL(close_err);

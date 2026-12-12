@@ -83,12 +83,12 @@ static void fixture_init(fixture_t *f, int32_t num_brokers) {
     admin_callback_pump_install(&f->pump, f->admin);
 }
 
-/* Destroys the mock once it owes nothing (`callback_pump_settle`,
+/* Destroys the mock as a binding does (`callback_pump_destroy_client`,
  * test_support.h): a notify hook may still run on a Rust thread after its
- * completion ran here, and a destroy while it runs aborts. */
+ * completion ran here, and a destroy while it runs is refused, as one with
+ * callbacks still owed is. */
 static void fixture_destroy(fixture_t *f) {
-    TEST_ASSERT_TRUE(callback_pump_settle(&f->pump, 0));
-    kafka_admin_MockAdminClient_destroy(f->mock);
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&f->pump, f->mock, destroy_err_mock_admin));
     callback_pump_destroy(&f->pump);
 }
 
@@ -1014,9 +1014,10 @@ static void test_mock_admin_destroy_drops_pending_close_callback(void) {
     /* Wait for the completion to be queued, without running it. */
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
-    /* The queued completion; the hook that announced it has returned once
-     * this reads 1. */
-    TEST_ASSERT_TRUE(callback_pump_settle(&f.pump, 1));
+    /* The queued completion is all the mock owes once the hook that
+     * announced it has returned: the twin refuses for it, the destroy drops
+     * it. */
+    TEST_ASSERT_TRUE(client_owes_callbacks_only(f.mock, destroy_err_mock_admin));
     kafka_admin_MockAdminClient_destroy(f.mock);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
     callback_pump_destroy(&f.pump);

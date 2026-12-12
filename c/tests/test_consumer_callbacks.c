@@ -70,20 +70,22 @@ static void fixture_init(fixture_t *f) {
     consumer_callback_pump_install(&f->pump, f->consumer);
 }
 
-/* Destroys the mock once `__pending_callbacks` reads `owed`
- * (`callback_pump_settle`, test_support.h): a notify hook may still run on a
- * Rust thread after the callbacks it announced ran here, and a destroy while
- * it runs aborts. `owed` is 0, every callback then running here first, except
- * in a test that destroys with callbacks pending on purpose, which the
- * destroy drops. */
-static void fixture_destroy_owing(fixture_t *f, int32_t owed) {
-    TEST_ASSERT_TRUE(callback_pump_settle(&f->pump, owed));
-    kafka_consumer_MockConsumer_destroy(f->mock);
+/* Destroys the mock as a binding does (`callback_pump_destroy_client`,
+ * test_support.h): a notify hook may still run on a Rust thread after the
+ * callbacks it announced ran here, and a destroy while it runs is refused,
+ * as one with callbacks still owed is; every callback runs here first. */
+static void fixture_destroy(fixture_t *f) {
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&f->pump, f->mock, destroy_err_mock_consumer));
     callback_pump_destroy(&f->pump);
 }
 
-static void fixture_destroy(fixture_t *f) {
-    fixture_destroy_owing(f, 0);
+/* Destroys the mock with callbacks queued on purpose, which the `_destroy`
+ * drops, once the notify hook call that announced them has returned
+ * (`client_owes_callbacks_only`, test_support.h). */
+static void fixture_destroy_owing(fixture_t *f) {
+    TEST_ASSERT_TRUE(client_owes_callbacks_only(f->mock, destroy_err_mock_consumer));
+    kafka_consumer_MockConsumer_destroy(f->mock);
+    callback_pump_destroy(&f->pump);
 }
 
 /* A list of `count` partitions of `topic` (0..count-1); the caller frees the
@@ -1127,9 +1129,8 @@ static void test_consumer_handle_outside_a_callback_is_concurrent_modification(v
 
     tp_list_destroy(list);
     kafka_consumer_ConsumerHandle_destroy(h);
-    /* A notify hook may still be running; a destroy while it runs aborts. */
-    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 0));
-    kafka_consumer_KafkaConsumer_destroy(kc);
+    /* A notify hook may still be running; a destroy while it runs is refused. */
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&pump, kc, destroy_err_kafka_consumer));
     callback_pump_destroy(&pump);
 }
 
@@ -1780,9 +1781,10 @@ static void test_destroy_drops_pending_rebalance_cb_listener_and_completion(void
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&probe.assigned));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&completion.fired));
-    /* The queued listener invocation and the completion the call still owes;
-     * the hook that announced the invocation has returned once this reads 2. */
-    fixture_destroy_owing(&f, 2); /* never pumped */
+    /* The queued listener invocation and the completion the call still owes
+     * are all the mock owes once the hook that announced the invocation has
+     * returned. */
+    fixture_destroy_owing(&f); /* never pumped */
 
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&probe.assigned));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&completion.fired));

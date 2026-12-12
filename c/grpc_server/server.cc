@@ -65,6 +65,20 @@ extern "C" {
 // leaves to confluent_kafka_bindings.h. This header declares them under their
 // own names for this repository's tests.
 #include "confluent_kafka_bindings_only.h"
+// The `_err` twin of each client's `_destroy`, which confluent_kafka_bindings.h
+// declares for a language binding: it fails, the handle staying valid, while
+// the client still owes callbacks, where `_destroy` drops them.
+void kafka_producer_KafkaProducer_destroy_err(kafka_producer_KafkaProducer_t* self_,
+                                              kafka_common_Error_t** out_err);
+void kafka_producer_MockProducer_destroy_err(kafka_producer_MockProducer_t* self_,
+                                             kafka_common_Error_t** out_err);
+void kafka_consumer_KafkaConsumer_destroy_err(kafka_consumer_KafkaConsumer_t* self_,
+                                              kafka_common_Error_t** out_err);
+void kafka_consumer_MockConsumer_destroy_err(kafka_consumer_MockConsumer_t* self_,
+                                             kafka_common_Error_t** out_err);
+void kafka_admin_Admin_destroy_err(kafka_admin_Admin_t* self_, kafka_common_Error_t** out_err);
+void kafka_admin_MockAdminClient_destroy_err(kafka_admin_MockAdminClient_t* self_,
+                                             kafka_common_Error_t** out_err);
 }
 
 #include "producer_service.grpc.pb.h"
@@ -878,18 +892,34 @@ class GroupMetadataStore {
   std::atomic<uint64_t> next_id_{1};
 };
 
-// Runs a client's queued callbacks on this thread until it owes none
-// (`__pending_callbacks` reads 0): `_destroy` runs no callback and drops the
-// ones still pending, so a destroy after a close drains here first. A
-// completion still on its way (a `_cb` task finishing after the close) is
-// waited for in short sleeps; nothing is queued once the count reads 0.
-template <typename View, typename Execute, typename Pending>
-void drain_owed(View* view, Execute execute, Pending pending) {
-  while (true) {
-    if (execute(view) > 0) continue;
-    if (pending(view) == 0) return;
+// Destroys a client as a language binding does: runs its queued callbacks on
+// this thread and calls the `_err` twin of its `_destroy`, which fails, the
+// handle staying valid, while the client still owes callbacks (queued, running,
+// or still to be queued by a `_cb` task finishing after the close). A refused
+// destroy is tried again after the next run, in short sleeps, so each callback
+// fires exactly once. After `kDestroyRetryLimit` the plain `_destroy` frees the
+// handle and drops what is still owed, so a client that cannot settle does not
+// hang its RPC.
+constexpr auto kDestroyRetryLimit = std::chrono::seconds(60);
+
+template <typename View, typename Execute, typename Handle, typename DestroyErr, typename Destroy>
+void destroy_settled(View* view, Execute execute, Handle* handle, DestroyErr destroy_err,
+                     Destroy destroy) {
+  const auto deadline = std::chrono::steady_clock::now() + kDestroyRetryLimit;
+  std::string refusal;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (view != nullptr) execute(view);
+    kafka_common_Error_t* refused = nullptr;
+    destroy_err(handle, &refused);
+    if (refused == nullptr) return;
+    const char* message = kafka_common_Error_message(refused);
+    refusal = message != nullptr ? message : "";
+    kafka_common_Error_destroy(refused);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+  std::cerr << "destroy still refused after " << kDestroyRetryLimit.count()
+            << " s, dropping what the client owes: " << refusal << std::endl;
+  destroy(handle);
 }
 
 // A producer as CreateProducer built it: the owning class handle (exactly one
@@ -903,16 +933,20 @@ struct ProducerHandle {
   kafka_producer_MockProducer_t* mock = nullptr;
   const kafka_producer_Producer_t* view = nullptr;
 
-  // Frees the class handle; the view is invalid afterwards. `_destroy` runs
-  // no callback, so the callbacks still queued on the producer are run first,
-  // so each delivery callback fires exactly once.
+  // Frees the class handle; the view is invalid afterwards. The destroy runs
+  // the callbacks the producer still owes first (`destroy_settled`), so each
+  // delivery callback fires exactly once.
   void destroy() {
-    if (view != nullptr) {
-      drain_owed(view, kafka_producer_Producer__execute_callbacks,
-                 kafka_producer_Producer__pending_callbacks);
+    if (kafka != nullptr) {
+      destroy_settled(view, kafka_producer_Producer__execute_callbacks, kafka,
+                      kafka_producer_KafkaProducer_destroy_err,
+                      kafka_producer_KafkaProducer_destroy);
     }
-    if (kafka != nullptr) kafka_producer_KafkaProducer_destroy(kafka);
-    if (mock != nullptr) kafka_producer_MockProducer_destroy(mock);
+    if (mock != nullptr) {
+      destroy_settled(view, kafka_producer_Producer__execute_callbacks, mock,
+                      kafka_producer_MockProducer_destroy_err,
+                      kafka_producer_MockProducer_destroy);
+    }
     kafka = nullptr;
     mock = nullptr;
     view = nullptr;
@@ -1468,18 +1502,22 @@ struct ConsumerEntry {
   kafka_consumer_MockConsumer_t* mock = nullptr;
   kafka_consumer_Consumer_t* view = nullptr;
 
-  // Frees the class handle; the view is invalid afterwards. `_destroy` runs no
-  // callback (and closes, in the background, a consumer close() never ran), so
-  // the callbacks still queued are run first — none here, since this server
-  // only uses the blocking entry points, whose listener / commit callbacks
-  // fire inline.
+  // Frees the class handle; the view is invalid afterwards. The destroy (which
+  // also closes, in the background, a consumer close() never ran) runs the
+  // callbacks the consumer still owes first (`destroy_settled`) — none here,
+  // since this server only uses the blocking entry points, whose listener /
+  // commit callbacks fire inline.
   void destroy() {
-    if (view != nullptr) {
-      drain_owed(view, kafka_consumer_Consumer__execute_callbacks,
-                 kafka_consumer_Consumer__pending_callbacks);
+    if (kafka != nullptr) {
+      destroy_settled(view, kafka_consumer_Consumer__execute_callbacks, kafka,
+                      kafka_consumer_KafkaConsumer_destroy_err,
+                      kafka_consumer_KafkaConsumer_destroy);
     }
-    if (kafka != nullptr) kafka_consumer_KafkaConsumer_destroy(kafka);
-    if (mock != nullptr) kafka_consumer_MockConsumer_destroy(mock);
+    if (mock != nullptr) {
+      destroy_settled(view, kafka_consumer_Consumer__execute_callbacks, mock,
+                      kafka_consumer_MockConsumer_destroy_err,
+                      kafka_consumer_MockConsumer_destroy);
+    }
     kafka = nullptr;
     mock = nullptr;
     view = nullptr;
@@ -3402,15 +3440,15 @@ struct AdminEntry {
   kafka_admin_Admin_t* owned = nullptr;
   const kafka_admin_Admin_t* view = nullptr;
 
-  // `_destroy` runs no callback: the ones still queued are run first.
+  // The destroy runs the callbacks the client still owes first
+  // (`destroy_settled`).
   void destroy() {
-    if (view != nullptr) {
-      drain_owed(view, kafka_admin_Admin__execute_callbacks, kafka_admin_Admin__pending_callbacks);
-    }
     if (mock != nullptr) {
-      kafka_admin_MockAdminClient_destroy(mock);
+      destroy_settled(view, kafka_admin_Admin__execute_callbacks, mock,
+                      kafka_admin_MockAdminClient_destroy_err, kafka_admin_MockAdminClient_destroy);
     } else if (owned != nullptr) {
-      kafka_admin_Admin_destroy(owned);
+      destroy_settled(view, kafka_admin_Admin__execute_callbacks, owned,
+                      kafka_admin_Admin_destroy_err, kafka_admin_Admin_destroy);
     }
     mock = nullptr;
     owned = nullptr;
@@ -6200,9 +6238,8 @@ kafka_common_Error_t* chaos_shutdown_producer(kafka_producer_KafkaProducer_t* ka
   } else {
     kafka_producer_Producer_close(producer, nullptr, &err);
   }
-  drain_owed(producer, kafka_producer_Producer__execute_callbacks,
-             kafka_producer_Producer__pending_callbacks);
-  kafka_producer_KafkaProducer_destroy(kafka);
+  destroy_settled(producer, kafka_producer_Producer__execute_callbacks, kafka,
+                  kafka_producer_KafkaProducer_destroy_err, kafka_producer_KafkaProducer_destroy);
   return err;
 }
 

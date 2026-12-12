@@ -103,9 +103,8 @@ static kafka_admin_Admin_t *create_admin_no_broker(void) {
 /* Closes with the short timeout and destroys the handle. */
 static void close_and_destroy(kafka_admin_Admin_t *admin) {
     kafka_admin_Admin_close_with_timeout(admin, RPC_TIMEOUT_MS, NULL);
-    /* A notify hook may still be running; a destroy while it runs aborts. */
-    TEST_ASSERT_TRUE(wait_pending_callbacks(admin, callback_pump_execute_admin, callback_pump_pending_admin, 0));
-    kafka_admin_Admin_destroy(admin);
+    /* A notify hook may still be running; a destroy while it runs is refused. */
+    TEST_ASSERT_TRUE(client_destroy_settled(admin, callback_pump_execute_admin, admin, destroy_err_admin));
 }
 
 /* Awaits an owned future whose outcome is not known in advance (a broker may
@@ -247,8 +246,7 @@ static void test_kafka_admin_close_async(void) {
     TEST_ASSERT_TRUE(atomic_load(&pump.notified) >= 1);
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&r.fired));
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&pump));
-    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 0));
-    kafka_admin_Admin_destroy(admin);
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&pump, admin, destroy_err_admin));
     callback_pump_destroy(&pump);
 }
 
@@ -263,9 +261,10 @@ static void test_kafka_admin_destroy_drops_pending_close_callback(void) {
     kafka_admin_Admin_close_cb(admin, NULL, on_closed, &r);
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&r.fired));
-    /* The queued completion; the hook that announced it has returned once
-     * this reads 1. */
-    TEST_ASSERT_TRUE(callback_pump_settle(&pump, 1));
+    /* The queued completion is all the client owes once the hook that
+     * announced it has returned: the twin refuses for it, the destroy drops
+     * it. */
+    TEST_ASSERT_TRUE(client_owes_callbacks_only(admin, destroy_err_admin));
     kafka_admin_Admin_destroy(admin);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&r.fired));
     callback_pump_destroy(&pump);

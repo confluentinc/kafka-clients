@@ -31,8 +31,11 @@
  * A client may be destroyed only when none of its functions runs, and the
  * notify hook is one: it runs on a Rust thread and may still be running just
  * after it signalled the pump, so a `_destroy` right after a drain can abort.
- * `__pending_callbacks` counts a hook call until it returned, so a test waits
- * for it (`wait_pending_callbacks`, `callback_pump_settle`) before it destroys.
+ * A test that uses the queue therefore destroys its client as a binding
+ * does, with the `_err` twin of the `_destroy`, which fails, leaving the
+ * handle valid, while a hook call runs or the client still owes callbacks:
+ * `client_destroy_settled` and `callback_pump_destroy_client` run what is
+ * queued and try again until it is accepted.
  */
 
 #ifndef CONFLUENT_KAFKA_TEST_SUPPORT_H
@@ -48,6 +51,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include "unity.h"
 
@@ -74,7 +78,6 @@ static inline int wait_for(atomic_int *flag, int expected) {
 typedef struct {
     const void *client;                        /* the producer, consumer or admin view */
     int32_t (*execute)(const void *client);    /* its `__execute_callbacks` */
-    int32_t (*pending)(const void *client);    /* its `__pending_callbacks` */
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     int signalled;        /* notify firings not yet consumed by a pump */
@@ -105,24 +108,10 @@ static inline int32_t callback_pump_execute_admin(const void *client) {
     return kafka_admin_Admin__execute_callbacks((const kafka_admin_Admin_t *)client);
 }
 
-static inline int32_t callback_pump_pending_producer(const void *client) {
-    return kafka_producer_Producer__pending_callbacks((const kafka_producer_Producer_t *)client);
-}
-
-static inline int32_t callback_pump_pending_consumer(const void *client) {
-    return kafka_consumer_Consumer__pending_callbacks((const kafka_consumer_Consumer_t *)client);
-}
-
-static inline int32_t callback_pump_pending_admin(const void *client) {
-    return kafka_admin_Admin__pending_callbacks((const kafka_admin_Admin_t *)client);
-}
-
 static inline void callback_pump_init(callback_pump_t *pump, const void *client,
-                                      int32_t (*execute)(const void *client),
-                                      int32_t (*pending)(const void *client)) {
+                                      int32_t (*execute)(const void *client)) {
     pump->client = client;
     pump->execute = execute;
-    pump->pending = pending;
     pthread_mutex_init(&pump->mutex, NULL);
     pthread_cond_init(&pump->cond, NULL);
     pump->signalled = 0;
@@ -134,7 +123,7 @@ static inline void callback_pump_init(callback_pump_t *pump, const void *client,
  * outlive the producer handle (or be uninstalled with a different hook). */
 static inline void callback_pump_install(callback_pump_t *pump,
                                          const kafka_producer_Producer_t *producer) {
-    callback_pump_init(pump, producer, callback_pump_execute_producer, callback_pump_pending_producer);
+    callback_pump_init(pump, producer, callback_pump_execute_producer);
     kafka_producer_Producer__set_callbacks_notify(producer, callback_pump_notify, pump);
 }
 
@@ -143,7 +132,7 @@ static inline void callback_pump_install(callback_pump_t *pump,
  * view). */
 static inline void consumer_callback_pump_install(callback_pump_t *pump,
                                                   const kafka_consumer_Consumer_t *consumer) {
-    callback_pump_init(pump, consumer, callback_pump_execute_consumer, callback_pump_pending_consumer);
+    callback_pump_init(pump, consumer, callback_pump_execute_consumer);
     kafka_consumer_Consumer__set_callbacks_notify(consumer, callback_pump_notify, pump);
 }
 
@@ -151,7 +140,7 @@ static inline void consumer_callback_pump_install(callback_pump_t *pump,
  * `kafka_admin_Admin_t` (a KafkaAdminClient's handle or a mock's `__as_Admin`
  * view). */
 static inline void admin_callback_pump_install(callback_pump_t *pump, const kafka_admin_Admin_t *admin) {
-    callback_pump_init(pump, admin, callback_pump_execute_admin, callback_pump_pending_admin);
+    callback_pump_init(pump, admin, callback_pump_execute_admin);
     kafka_admin_Admin__set_callbacks_notify(admin, callback_pump_notify, pump);
 }
 
@@ -219,44 +208,110 @@ static inline int callback_pump_until(callback_pump_t *pump, atomic_int *flag, i
     return 1;
 }
 
-/* Waits (at most CALLBACK_PUMP_TIMEOUT_MS) until `pending(client)`, the
- * client's `__pending_callbacks`, reads `owed`; a client is then safe to
- * destroy, no notify hook call being left in it. With `owed` 0 it runs what
- * is queued with `execute` on this thread meanwhile, so every callback fires
- * once before the destroy; with `owed` above 0 (a test destroying with work
- * pending on purpose) it runs nothing, and `owed` is what the destroy drops.
- * Returns 1 once it reads `owed`, 0 on timeout. Call it once the client is
- * closed, or owes nothing a close would end, and with no call of the test's
- * own into the client in flight. */
-static inline int wait_pending_callbacks(const void *client, int32_t (*execute)(const void *client),
-                                         int32_t (*pending)(const void *client), int32_t owed) {
-    for (int i = 0; i < CALLBACK_PUMP_TIMEOUT_MS; i++) {
-        if (owed == 0) {
-            execute(client);
-        }
-        if (pending(client) == owed) {
-            return 1;
-        }
-        struct timespec pause = {0, 1000 * 1000}; /* 1ms */
-        nanosleep(&pause, NULL);
-    }
-    return pending(client) == owed;
+/* The `_err` twins of the clients' `_destroy`, which
+ * confluent_kafka_bindings.h declares: that header cannot be included next to
+ * confluent_kafka.h, so the tests of the queue declare the six they destroy
+ * their clients with. A twin stores the error in `*out_err`, which must point
+ * at NULL, where the `_destroy` itself aborts, and the handle stays valid. */
+void kafka_producer_KafkaProducer_destroy_err(kafka_producer_KafkaProducer_t *self_, kafka_common_Error_t **out_err);
+void kafka_producer_MockProducer_destroy_err(kafka_producer_MockProducer_t *self_, kafka_common_Error_t **out_err);
+void kafka_consumer_KafkaConsumer_destroy_err(kafka_consumer_KafkaConsumer_t *self_, kafka_common_Error_t **out_err);
+void kafka_consumer_MockConsumer_destroy_err(kafka_consumer_MockConsumer_t *self_, kafka_common_Error_t **out_err);
+void kafka_admin_Admin_destroy_err(kafka_admin_Admin_t *self_, kafka_common_Error_t **out_err);
+void kafka_admin_MockAdminClient_destroy_err(kafka_admin_MockAdminClient_t *self_, kafka_common_Error_t **out_err);
+
+/* One of those twins over an untyped handle, for the helpers below. */
+typedef void (*client_destroy_err_fn)(void *handle, kafka_common_Error_t **out_err);
+
+static inline void destroy_err_kafka_producer(void *handle, kafka_common_Error_t **out_err) {
+    kafka_producer_KafkaProducer_destroy_err((kafka_producer_KafkaProducer_t *)handle, out_err);
 }
 
-/* `wait_pending_callbacks` on the pump's client; what it runs is added to
- * `executed`. */
-static inline int callback_pump_settle(callback_pump_t *pump, int32_t owed) {
+static inline void destroy_err_mock_producer(void *handle, kafka_common_Error_t **out_err) {
+    kafka_producer_MockProducer_destroy_err((kafka_producer_MockProducer_t *)handle, out_err);
+}
+
+static inline void destroy_err_kafka_consumer(void *handle, kafka_common_Error_t **out_err) {
+    kafka_consumer_KafkaConsumer_destroy_err((kafka_consumer_KafkaConsumer_t *)handle, out_err);
+}
+
+static inline void destroy_err_mock_consumer(void *handle, kafka_common_Error_t **out_err) {
+    kafka_consumer_MockConsumer_destroy_err((kafka_consumer_MockConsumer_t *)handle, out_err);
+}
+
+static inline void destroy_err_admin(void *handle, kafka_common_Error_t **out_err) {
+    kafka_admin_Admin_destroy_err((kafka_admin_Admin_t *)handle, out_err);
+}
+
+static inline void destroy_err_mock_admin(void *handle, kafka_common_Error_t **out_err) {
+    kafka_admin_MockAdminClient_destroy_err((kafka_admin_MockAdminClient_t *)handle, out_err);
+}
+
+/* Destroys the client behind `handle` as a binding does: runs what is queued
+ * with `execute` on this thread, tries `destroy_err`, and again each
+ * millisecond (at most CALLBACK_PUMP_TIMEOUT_MS) while it is refused: a
+ * notify hook call still runs, or the client still owes callbacks. So every
+ * callback fires once before the destroy. Returns 1 once the client is
+ * destroyed, 0 on timeout, the handle then still valid. Call it once the
+ * client is closed, or owes nothing a close would end, and with no call of
+ * the test's own into the client in flight. */
+static inline int client_destroy_settled(const void *client, int32_t (*execute)(const void *client), void *handle,
+                                         client_destroy_err_fn destroy_err) {
     for (int i = 0; i < CALLBACK_PUMP_TIMEOUT_MS; i++) {
-        if (owed == 0) {
-            callback_pump_execute(pump);
+        execute(client);
+        kafka_common_Error_t *refused = NULL;
+        destroy_err(handle, &refused);
+        if (refused == NULL) {
+            return 1;
         }
-        if (pump->pending(pump->client) == owed) {
+        kafka_common_Error_destroy(refused);
+        struct timespec pause = {0, 1000 * 1000}; /* 1ms */
+        nanosleep(&pause, NULL);
+    }
+    return 0;
+}
+
+/* `client_destroy_settled` on the pump's client; what it runs is added to
+ * `executed`. */
+static inline int callback_pump_destroy_client(callback_pump_t *pump, void *handle,
+                                               client_destroy_err_fn destroy_err) {
+    for (int i = 0; i < CALLBACK_PUMP_TIMEOUT_MS; i++) {
+        callback_pump_execute(pump);
+        kafka_common_Error_t *refused = NULL;
+        destroy_err(handle, &refused);
+        if (refused == NULL) {
+            return 1;
+        }
+        kafka_common_Error_destroy(refused);
+        struct timespec pause = {0, 1000 * 1000}; /* 1ms */
+        nanosleep(&pause, NULL);
+    }
+    return 0;
+}
+
+/* For a test that destroys with callbacks queued on purpose, which the
+ * `_destroy` itself drops: waits (at most CALLBACK_PUMP_TIMEOUT_MS), running
+ * nothing, until `destroy_err` is refused for the callbacks the client owes
+ * alone, so the notify hook call that announced them has returned and the
+ * `_destroy` that follows does not abort for it. Returns 1 then, the handle
+ * still valid; 0 on timeout, or when the twin destroyed the client because it
+ * owed nothing. */
+static inline int client_owes_callbacks_only(void *handle, client_destroy_err_fn destroy_err) {
+    for (int i = 0; i < CALLBACK_PUMP_TIMEOUT_MS; i++) {
+        kafka_common_Error_t *refused = NULL;
+        destroy_err(handle, &refused);
+        if (refused == NULL) {
+            return 0;
+        }
+        int owes = strstr(kafka_common_Error_message(refused), " called while the client still owes ") != NULL;
+        kafka_common_Error_destroy(refused);
+        if (owes) {
             return 1;
         }
         struct timespec pause = {0, 1000 * 1000}; /* 1ms */
         nanosleep(&pause, NULL);
     }
-    return pump->pending(pump->client) == owed;
+    return 0;
 }
 
 /* Fails the test with the error's message when a fallible call stored an
