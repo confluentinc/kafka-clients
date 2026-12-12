@@ -1,0 +1,14 @@
+{
+  "name": "confluent-kafka-c-schemaregistry-examples",
+  "version": "1.0.0",
+  "description": "The dependencies of libschemaregistry built without Data Contract rules (SCHEMAREGISTRY_WITH_RULES=OFF), which the C Schema Registry examples link: libschemaregistry's own vcpkg.json also lists the KMS SDKs the rules need.",
+  "dependencies": [
+    "abseil",
+    "avro-cpp",
+    "cpr",
+    "jsoncons",
+    "nlohmann-json",
+    "openssl",
+    "protobuf"
+  ]
+}

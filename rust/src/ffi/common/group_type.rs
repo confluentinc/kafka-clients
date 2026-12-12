@@ -36,11 +36,11 @@ pub struct kafka_common_GroupType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_GroupType_e {
-    kafka_common_GroupType_UNKNOWN,
-    kafka_common_GroupType_CONSUMER,
-    kafka_common_GroupType_CLASSIC,
-    kafka_common_GroupType_SHARE,
-    kafka_common_GroupType_STREAMS,
+    kafka_common_GroupType_UNKNOWN = 0,
+    kafka_common_GroupType_CONSUMER = 1,
+    kafka_common_GroupType_CLASSIC = 2,
+    kafka_common_GroupType_SHARE = 3,
+    kafka_common_GroupType_STREAMS = 4,
 }
 
 /// The value an `_err` twin returning [`kafka_common_GroupType_e`] returns beside the error it
@@ -93,6 +93,10 @@ pub(crate) unsafe fn value_of(group_type: *const kafka_common_GroupType_t, param
 }
 
 /// Returns `GroupType.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupType.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupType_unknown() -> *const kafka_common_GroupType_t {
@@ -100,6 +104,10 @@ pub extern "C" fn kafka_common_GroupType_unknown() -> *const kafka_common_GroupT
 }
 
 /// Returns `GroupType.CONSUMER`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupType.CONSUMER`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupType_consumer() -> *const kafka_common_GroupType_t {
@@ -107,6 +115,10 @@ pub extern "C" fn kafka_common_GroupType_consumer() -> *const kafka_common_Group
 }
 
 /// Returns `GroupType.CLASSIC`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupType.CLASSIC`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupType_classic() -> *const kafka_common_GroupType_t {
@@ -114,6 +126,10 @@ pub extern "C" fn kafka_common_GroupType_classic() -> *const kafka_common_GroupT
 }
 
 /// Returns `GroupType.SHARE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupType.SHARE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupType_share() -> *const kafka_common_GroupType_t {
@@ -121,6 +137,10 @@ pub extern "C" fn kafka_common_GroupType_share() -> *const kafka_common_GroupTyp
 }
 
 /// Returns `GroupType.STREAMS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupType.STREAMS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_GroupType_streams() -> *const kafka_common_GroupType_t {
@@ -128,6 +148,10 @@ pub extern "C" fn kafka_common_GroupType_streams() -> *const kafka_common_GroupT
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -143,6 +167,11 @@ pub unsafe extern "C" fn kafka_common_GroupType__enum(
 }
 
 /// Returns the name of this enum constant, exactly as declared in Java (`CONSUMER`), Java's
+/// `Enum.name()`. The text `kafka_common_GroupType_parse` reads (`Consumer`) is `kafka_common_GroupType_to_string`'s.
+///
+/// # Returns
+///
+/// The name of this enum constant, exactly as declared in Java (`CONSUMER`), Java's
 /// `Enum.name()`. The text `kafka_common_GroupType_parse` reads (`Consumer`) is `kafka_common_GroupType_to_string`'s.
 ///
 /// # Safety
@@ -181,6 +210,10 @@ pub unsafe extern "C" fn kafka_common_GroupType_parse(name: *const c_char) -> *c
 }
 
 /// Returns the type's name, the text the broker sends and `kafka_common_GroupType_parse` reads (`Consumer`).
+///
+/// # Returns
+///
+/// The type's name, the text the broker sends and `kafka_common_GroupType_parse` reads (`Consumer`).
 ///
 /// # Safety
 ///

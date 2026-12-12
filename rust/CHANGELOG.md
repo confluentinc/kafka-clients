@@ -2,6 +2,40 @@
 
 All notable changes to the `confluent-kafka` crate are documented in this file.
 
+## [Unreleased]
+
+### C FFI
+
+- **Breaking:** `confluent_kafka.h` is the API for C programs and declares
+  the blocking functions and synchronous callbacks only. The `_cb` functions
+  with their `_cb_t` typedefs, the callback queue (`<Client>__execute_callbacks`,
+  `__set_callbacks_notify`) and the asynchronous
+  delivery callback and future function are declared by
+  `confluent_kafka_bindings.h` alone. `kafka_producer_Callback_new` and
+  `kafka_common_KafkaFuture_BaseFunction_new` register a synchronous
+  implementation, complete when it returns and called where the record or the
+  future completes; `kafka_producer_Callback_new_async` (reporting through
+  `kafka_producer_Producer__set_callback_result`) and
+  `kafka_common_KafkaFuture_BaseFunction_new_async` (reporting through
+  `kafka_common_KafkaFuture_BaseFunction__set_callback_result`) register one
+  that receives a `callback_id` and is run by `__execute_callbacks`. A
+  synchronous implementation returns its result (`void` for `onCompletion`)
+  and stores a failure in a trailing `out_err`; a delivery callback's failure
+  is Java's `onCompletion` throwing: logged on the I/O task, and the error of
+  the `send` or of the `MockProducer` completion that ran the callback
+  (`kafka_producer_MockProducer_complete_next` and `_error_next` take an
+  `out_err` for it). A
+  synchronous `Callback` handle is not consumed by a send: one handle serves
+  every record, each carrying its context in
+  `kafka_producer_ProducerRecord__set_opaque`, read back with
+  `kafka_producer_RecordMetadata__opaque`. A C program closes a client and
+  destroys it, with no callbacks to pump in between; a binding's
+  `_destroy_err` fails, leaving the handle valid, while the client still owes
+  callbacks, so a binding pumps `__execute_callbacks` until the client is
+  destroyed. The consumer's listener
+  and commit callback and the C serializers and deserializers keep reporting
+  with a `callback_id`, in both headers.
+
 ## [1.1.0] - 2026-11-30
 
 ### Producer

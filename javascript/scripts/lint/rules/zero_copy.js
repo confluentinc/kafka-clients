@@ -432,7 +432,7 @@ module.exports = {
     }
     // The delivery callback: the `_fn_t` argument of a `..._Callback_new`.
     for (const c of onPath) {
-      if (!/_Callback_new(_err)?$/.test(c.name) || !model.header.has(c.name)) continue;
+      if (!/_Callback_new(_async)?(_err)?$/.test(c.name) || !model.header.has(c.name)) continue;
       const params = model.header.get(c.name).params;
       params.forEach((param, i) => {
         if (!/_fn_t$/.test(param.type) || !c.args[i]) return;

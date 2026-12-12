@@ -44,6 +44,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 use crate::common::metrics::sensor::record_or_log;
 use crate::{kafka_debug, kafka_error, kafka_info, kafka_trace, kafka_warn};
@@ -423,6 +424,10 @@ impl SenderMetrics {
 pub struct Sender<C: KafkaClient> {
     /// The client for sending requests to the Kafka cluster.
     client: C,
+    /// The client's wake-up (`KafkaClient::wakeup_notify`), which a CPU pool job pokes when the
+    /// last pending compression of a node finishes (`RecordAccumulator::prepare_drain`). Rust-only:
+    /// Java compresses inside the drain.
+    compression_wakeup: Arc<Notify>,
     /// The record accumulator that batches records.
     accumulator: Arc<RecordAccumulator>,
     /// The metadata for the client.
@@ -724,6 +729,7 @@ impl<C: KafkaClient> Sender<C> {
         .expect("registering sender sensors");
 
         Self {
+            compression_wakeup: client.wakeup_notify(),
             client,
             accumulator,
             metadata,
@@ -919,6 +925,8 @@ impl<C: KafkaClient> Sender<C> {
         while self.running.load(Ordering::Acquire) {
             self.run_once_logging_errors().await;
         }
+        #[cfg(test)]
+        shutdown_hold::hold(self.log_context.prefix()).await;
 
         kafka_debug!(
             self.log_context,
@@ -2040,6 +2048,24 @@ impl<C: KafkaClient> Sender<C> {
         }
         result.ready_nodes = ready_nodes;
 
+        // Rust-only: start compressing, on the CPU pool, the batches the drain will take, so that
+        // the drain counts their compressed sizes against `max.request.size` without compressing
+        // them on this task (`RecordAccumulator::prepare_drain`). A node whose batches are still
+        // compressing is not drainable yet, like a node whose connection is not ready: it is
+        // left out of this drain, and the job that finishes its compression wakes this task's
+        // poll, so the next pass drains it. Its latency stats stay those of a ready node, as in
+        // Java, which compresses inside the drain.
+        let pending_compressions = self.accumulator.prepare_drain(
+            &metadata_snapshot,
+            &result.ready_nodes,
+            self.max_request_size,
+            now,
+            &self.compression_wakeup,
+        );
+        if !pending_compressions.is_empty() {
+            result.ready_nodes.retain(|node| !pending_compressions.contains_key(&node.id()));
+        }
+
         // Create produce requests
         let mut batches =
             self.accumulator
@@ -3064,6 +3090,39 @@ struct RequestBatchInfo {
     identity: Arc<ProduceRequestResult>,
 }
 
+/// A test hook standing for the waits a force close does not end, Java's too
+/// (`NetworkClientUtils#awaitReady`, the retry sleep of
+/// `Sender#maybeSendAndPollTransactionalRequest`): the sender of a producer
+/// whose log prefix contains a registered fragment sleeps for its time once its
+/// main loop ends, before it aborts what it holds.
+#[cfg(test)]
+pub(crate) mod shutdown_hold {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// The registered fragments and their times.
+    static HOLDS: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+    /// Holds the sender of every producer whose `client.id` is `client_id` for
+    /// `time` once its main loop ends.
+    pub(crate) fn register(client_id: &str, time: Duration) {
+        HOLDS.lock().unwrap().push((format!("clientId={client_id}]"), time));
+    }
+
+    /// Sleeps for the time registered for `prefix`, if any.
+    pub(crate) async fn hold(prefix: &str) {
+        let time = HOLDS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(fragment, _)| prefix.contains(fragment.as_str()))
+            .map(|(_, time)| *time);
+        if let Some(time) = time {
+            tokio::time::sleep(time).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Builds a test's `TransactionManager` over the context's own `Metadata`.
@@ -3484,7 +3543,7 @@ mod tests {
         }
 
         /// Append a record to the accumulator for the given partition.
-        async fn append_to_accumulator(&self, tp: &TopicPartition) -> Arc<FutureRecordMetadata> {
+        async fn append_to_accumulator(&self, tp: &TopicPartition) -> FutureRecordMetadata {
             self.append_to_accumulator_with(tp, self.time.milliseconds(), "key", "value")
                 .await
         }
@@ -3496,7 +3555,7 @@ mod tests {
             timestamp: i64,
             key: &str,
             value: &str,
-        ) -> Arc<FutureRecordMetadata> {
+        ) -> FutureRecordMetadata {
             let cluster = self.metadata.fetch();
             let result = self
                 .accumulator
@@ -4385,6 +4444,62 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.error(), Errors::RequestTimedOut);
+    }
+
+    /// An in-flight batch that expires on the delivery timeout calls the
+    /// inline callback of each of its records once, with the sentinel
+    /// metadata and the timeout error.
+    #[tokio::test]
+    async fn inline_callbacks_fire_once_when_an_in_flight_batch_expires() {
+        use crate::producer::callback::RecordingInlineTarget;
+        let mut ctx = SenderTestContext::with_options(true, i32::MAX);
+        let tp0 = ctx.tp0.clone();
+        let target = Arc::new(RecordingInlineTarget::default());
+        let cluster = ctx.metadata.fetch();
+        for id in 0..3 {
+            ctx.accumulator
+                .append(
+                    tp0.topic(),
+                    tp0.partition(),
+                    ctx.time.milliseconds(),
+                    Some(b"key".as_slice()),
+                    Some(b"value".as_slice()),
+                    &[],
+                    Some(RecordingInlineTarget::callback(&target, id)),
+                    MAX_BLOCK_TIMEOUT,
+                    ctx.time.milliseconds(),
+                    &cluster,
+                )
+                .await
+                .expect("append should succeed");
+        }
+        ctx.sender.run_once().await.expect("run_once"); // connect
+        ctx.sender.run_once().await.expect("run_once"); // send request
+        assert_eq!(ctx.sender.in_flight_batches(&tp0).len(), 1);
+        assert!(target.sorted_calls().is_empty());
+
+        ctx.time.sleep(DELIVERY_TIMEOUT_MS as i64);
+        ctx.sender.run_once().await.expect("run_once"); // expire the batch
+        ctx.sender.run_once().await.expect("run_once"); // a later pass fires nothing again
+
+        let calls = target.sorted_calls();
+        assert_eq!(vec![0, 1, 2], calls.iter().map(|(id, _, _)| *id).collect::<Vec<_>>());
+        for (id, metadata, error) in &calls {
+            let metadata = metadata.as_ref().expect("the sentinel metadata");
+            assert_eq!(
+                crate::producer::RecordMetadata::INVALID_OFFSET,
+                metadata.offset(),
+                "record {id}"
+            );
+            assert_eq!(
+                Some(format!(
+                    "Expiring 3 record(s) for {tp0}:{DELIVERY_TIMEOUT_MS} ms has passed since batch creation. \
+                     The request has not been sent, or no server response has been received yet."
+                )),
+                *error,
+                "record {id}"
+            );
+        }
     }
 
     /// Translated from Java `SenderTest.testWhenFirstBatchExpireNoSendSecondBatchIfGuaranteeOrder()`.
@@ -9538,7 +9653,7 @@ mod tests {
     /// null, null, MAX_BLOCK_TIMEOUT, nowMs, cluster)` — a value half
     /// the batch size, so two of them make a batch the broker will reject and the
     /// client must split.
-    async fn append_half_batch(ctx: &SenderTestContext, tp: &TopicPartition, key: &str) -> Arc<FutureRecordMetadata> {
+    async fn append_half_batch(ctx: &SenderTestContext, tp: &TopicPartition, key: &str) -> FutureRecordMetadata {
         let cluster = ctx.metadata.fetch();
         let value = vec![0u8; (16 * 1024) / 2];
         ctx.accumulator
@@ -9797,6 +9912,397 @@ mod tests {
         initialize_idempotent_producer_id(&mut ctx, 123_456, 0).await;
 
         drive_split_batch_and_send(&mut ctx, ProducerIdAndEpoch::new(123_456, 0), &tp).await;
+    }
+
+    /// Appends `count` compressible records to `tp` of the split rig, returning their futures.
+    #[cfg(feature = "gzip")]
+    async fn append_compressible(
+        ctx: &SenderTestContext,
+        tp: &TopicPartition,
+        count: usize,
+    ) -> Vec<FutureRecordMetadata> {
+        let cluster = ctx.metadata.fetch();
+        let mut futures = Vec::with_capacity(count);
+        for i in 0..count {
+            let value = format!("value-{i}-{}", "abcd".repeat(64)).into_bytes();
+            let appended = ctx
+                .accumulator
+                .append(
+                    tp.topic(),
+                    tp.partition(),
+                    0,
+                    Some(b"key"),
+                    Some(&value),
+                    &[],
+                    None,
+                    MAX_BLOCK_TIMEOUT,
+                    ctx.time.milliseconds(),
+                    &cluster,
+                )
+                .await
+                .expect("append should succeed");
+            futures.push(appended.future.unwrap());
+        }
+        futures
+    }
+
+    /// Releases the compression [`hold_next_compression`] holds when dropped, also on a failed
+    /// assertion, so the pool thread is not left waiting.
+    #[cfg(feature = "gzip")]
+    struct ReleaseCompression(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    #[cfg(feature = "gzip")]
+    impl Drop for ReleaseCompression {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    /// Holds the next compression created on this thread on its pool thread until the returned
+    /// guard is dropped.
+    #[cfg(feature = "gzip")]
+    fn hold_next_compression() -> ReleaseCompression {
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let held = Arc::clone(&gate);
+        crate::common::record::internal::PendingCompression::hold_next_start_on_this_thread(Arc::new(move || {
+            let (released, condvar) = &*held;
+            let _released = condvar.wait_while(released.lock().unwrap(), |released| !*released).unwrap();
+        }));
+        ReleaseCompression(gate)
+    }
+
+    /// Whether the compression of the head batch of `tp` has finished.
+    #[cfg(feature = "gzip")]
+    fn head_compressed(ctx: &SenderTestContext, tp: &TopicPartition) -> bool {
+        ctx.accumulator.with_deque_for_test(tp, |deque| {
+            deque
+                .front()
+                .and_then(|batch| batch.pending_compression().map(|compression| compression.is_done()))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Waits for the Sender's wake-up until `done`, failing when no poke comes within 10 s.
+    #[cfg(feature = "gzip")]
+    async fn wait_for_wakeup_until(wake: &Notify, mut done: impl FnMut() -> bool, what: &str) {
+        while !done() {
+            tokio::time::timeout(std::time::Duration::from_secs(10), wake.notified())
+                .await
+                .unwrap_or_else(|_| panic!("no wake-up while waiting for {what}"));
+        }
+    }
+
+    /// The split rig with one compression job per batch, the producer id initialised, five
+    /// compressible records appended to each partition, and the first compression the next pass
+    /// creates held on the pool. Returns the context, the guard that
+    /// releases the held compression and the futures of each partition's records.
+    #[cfg(feature = "gzip")]
+    async fn held_compression_context() -> (SenderTestContext, ReleaseCompression, [Vec<FutureRecordMetadata>; 2]) {
+        let mut ctx = split_batch_and_send_context(Box::new(idempotent_transaction_manager));
+        ctx.accumulator.set_compression_group_min_bytes_for_test(0);
+        initialize_idempotent_producer_id(&mut ctx, 123_456, 0).await;
+        let (tp0, tp1) = (ctx.tp0.clone(), ctx.tp1.clone());
+        let futures = [
+            append_compressible(&ctx, &tp0, 5).await,
+            append_compressible(&ctx, &tp1, 5).await,
+        ];
+        let release = hold_next_compression();
+        (ctx, release, futures)
+    }
+
+    /// The Sender's pass that starts the compressions, then the wait for the free node's job:
+    /// returns `(free, held)`, the partitions whose head compression finished and is held.
+    #[cfg(feature = "gzip")]
+    async fn start_compressions_and_wait_for_the_free_node(
+        ctx: &mut SenderTestContext,
+    ) -> (TopicPartition, TopicPartition) {
+        let (tp0, tp1) = (ctx.tp0.clone(), ctx.tp1.clone());
+        let wake = ctx.sender.client().wakeup_notify();
+        // Every compression starts in this pass, so neither node is drainable yet: the Sender
+        // does not wait for them.
+        ctx.sender.run_once().await.expect("run_once");
+        assert_eq!(
+            0,
+            ctx.sender.client().in_flight_request_count(),
+            "no node waits for a compression"
+        );
+        for tp in [&tp0, &tp1] {
+            let closed = ctx
+                .accumulator
+                .with_deque_for_test(tp, |deque| deque.front().unwrap().pending_compression().is_some());
+            assert!(closed, "{tp}'s batch closed and its compression started in this pass");
+        }
+        wait_for_wakeup_until(
+            &wake,
+            || head_compressed(ctx, &tp0) || head_compressed(ctx, &tp1),
+            "the free node",
+        )
+        .await;
+        if head_compressed(ctx, &tp0) {
+            (tp0, tp1)
+        } else {
+            (tp1, tp0)
+        }
+    }
+
+    /// The node of the split rig leading `tp`: partition `n` is on broker `n`.
+    #[cfg(feature = "gzip")]
+    fn split_leader(tp: &TopicPartition) -> Node {
+        Node::new(tp.partition(), "localhost".to_string(), 1969 + tp.partition())
+    }
+
+    /// With compression on, the Sender compresses every batch it drains on the CPU pool before
+    /// `drain` runs (`RecordAccumulator::prepare_drain`), so `drain` compresses none on the Sender
+    /// task, when the batches stage enough bytes for a pool job: the pass that starts the jobs
+    /// leaves the nodes undrained, each job pokes the Sender's wake-up when it finishes, and a
+    /// later pass sends. When they stage fewer, it starts no job and `drain` compresses them on
+    /// the Sender task in the first pass.
+    ///
+    /// Not a translation of a Java test: the preparation is Rust-only. Uses the gzip rig of the
+    /// split tests (two brokers, one partition each), serialised with them as it shares their
+    /// topic's compression ratio estimate.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn test_compressed_batches_are_compressed_before_drain() {
+        let _serialised = SPLIT_BATCH_AND_SEND_LOCK.lock().await;
+        for (min_bytes, compressed_by_drain) in [(0, 0), (RecordAccumulator::COMPRESSION_GROUP_MIN_BYTES, 2)] {
+            let mut ctx = split_batch_and_send_context(Box::new(idempotent_transaction_manager));
+            ctx.accumulator.set_compression_group_min_bytes_for_test(min_bytes);
+            initialize_idempotent_producer_id(&mut ctx, 123_456, 0).await;
+
+            let (tp0, tp1) = (ctx.tp0.clone(), ctx.tp1.clone());
+            let mut futures = append_compressible(&ctx, &tp0, 5).await;
+            futures.extend(append_compressible(&ctx, &tp1, 5).await);
+
+            let inline_takes = crate::common::record::internal::PendingCompression::inline_takes_on_this_thread();
+            crate::common::record::internal::PendingCompression::take_started_groups_on_this_thread();
+            let wake = ctx.sender.client().wakeup_notify();
+            let mut sending_passes = 0;
+            while ctx.sender.client().in_flight_request_count() < 2 {
+                ctx.sender.run_once().await.expect("run_once");
+                sending_passes += 1;
+                assert!(sending_passes <= 3, "the nodes are drained once compressed");
+                if ctx.sender.client().in_flight_request_count() < 2 {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), wake.notified())
+                        .await
+                        .expect("a finished compression wakes the Sender");
+                }
+            }
+            if compressed_by_drain > 0 {
+                assert_eq!(1, sending_passes, "sent in the first pass");
+            } else {
+                assert!(sending_passes >= 2, "the pass that starts the jobs sends nothing");
+            }
+            assert_eq!(ctx.sender.in_flight_batches(&tp0).len(), 1);
+            assert_eq!(ctx.sender.in_flight_batches(&tp1).len(), 1);
+            assert_eq!(
+                inline_takes + compressed_by_drain,
+                crate::common::record::internal::PendingCompression::inline_takes_on_this_thread(),
+                "batches drain compressed on the Sender task, minimum {min_bytes}"
+            );
+            let jobs = crate::common::record::internal::PendingCompression::take_started_groups_on_this_thread();
+            if compressed_by_drain == 0 {
+                assert_eq!(vec![1, 1], jobs, "a job per batch");
+            } else {
+                assert!(jobs.is_empty(), "no job below the minimum: {jobs:?}");
+            }
+            for tp in [&tp0, &tp1] {
+                let batch = &ctx.sender.in_flight_batches(tp)[0];
+                assert_eq!(5, batch.record_count);
+                assert_eq!(CompressionType::Gzip, batch.records_builder.compression().compression_type());
+            }
+            assert!(futures.iter().all(|future| !future.is_done()));
+        }
+    }
+
+    /// A node whose batch is still compressing is not drainable, and does not hold back the
+    /// other node: the other node's request is sent in the pass after its own compression
+    /// finished, while the held one is not; the held node does not make the Sender poll
+    /// without waiting; and when its job finishes, the job pokes the Sender's wake-up and the
+    /// next pass sends its request, its batch compressed on the pool too.
+    ///
+    /// Not a translation of a Java test: the preparation is Rust-only. Uses the gzip rig of the
+    /// split tests.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn test_a_node_whose_batch_is_compressing_does_not_hold_back_the_other() {
+        let _serialised = SPLIT_BATCH_AND_SEND_LOCK.lock().await;
+        let (mut ctx, release, futures) = held_compression_context().await;
+        let wake = ctx.sender.client().wakeup_notify();
+        let inline_takes = crate::common::record::internal::PendingCompression::inline_takes_on_this_thread();
+        let (free, held) = start_compressions_and_wait_for_the_free_node(&mut ctx).await;
+
+        ctx.sender.run_once().await.expect("run_once");
+        assert_eq!(1, ctx.sender.client().in_flight_request_count(), "the free node is sent alone");
+        assert_eq!(1, ctx.sender.in_flight_batches(&free).len());
+        assert!(ctx.sender.in_flight_batches(&held).is_empty());
+        assert!(!head_compressed(&ctx, &held), "still held");
+        // The held node alone does not make the Sender poll without waiting.
+        let poll_timeout = ctx
+            .sender
+            .send_producer_data(ctx.time.milliseconds())
+            .await
+            .expect("send_producer_data");
+        assert!(poll_timeout > 0, "poll timeout {poll_timeout}");
+        assert_eq!(1, ctx.sender.client().in_flight_request_count());
+
+        drop(release);
+        wait_for_wakeup_until(&wake, || head_compressed(&ctx, &held), "the held node").await;
+        ctx.sender.run_once().await.expect("run_once");
+        assert_eq!(2, ctx.sender.client().in_flight_request_count(), "the held node is sent");
+        assert_eq!(1, ctx.sender.in_flight_batches(&held).len());
+        assert_eq!(
+            inline_takes,
+            crate::common::record::internal::PendingCompression::inline_takes_on_this_thread(),
+            "no batch compressed on the Sender task"
+        );
+
+        for tp in [&free, &held] {
+            let response = split_produce_response(tp, Errors::None, 0);
+            ctx.sender.client_mut().respond_from(response, &split_leader(tp));
+        }
+        ctx.sender.run_once().await.expect("run_once");
+        for future in futures.iter().flatten() {
+            assert!(future.is_done());
+            future.get().await.expect("the record is acknowledged");
+        }
+    }
+
+    /// A flush completes while a node's batch is still compressing when it begins: the Sender
+    /// keeps sending the other node's batch, then the held one once compressed.
+    ///
+    /// Not a translation of a Java test: the preparation is Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn test_a_flush_completes_while_a_compression_is_pending() {
+        let _serialised = SPLIT_BATCH_AND_SEND_LOCK.lock().await;
+        let (mut ctx, release, futures) = held_compression_context().await;
+        let wake = ctx.sender.client().wakeup_notify();
+        ctx.accumulator.begin_flush();
+        let (free, held) = start_compressions_and_wait_for_the_free_node(&mut ctx).await;
+        ctx.sender.run_once().await.expect("run_once");
+        let response = split_produce_response(&free, Errors::None, 0);
+        ctx.sender.client_mut().respond_from(response, &split_leader(&free));
+        ctx.sender.run_once().await.expect("run_once");
+        assert!(ctx.accumulator.has_incomplete(), "the held batch is not sent yet");
+
+        drop(release);
+        wait_for_wakeup_until(&wake, || head_compressed(&ctx, &held), "the held node").await;
+        ctx.sender.run_once().await.expect("run_once");
+        let response = split_produce_response(&held, Errors::None, 0);
+        ctx.sender.client_mut().respond_from(response, &split_leader(&held));
+        ctx.sender.run_once().await.expect("run_once");
+        tokio::time::timeout(std::time::Duration::from_secs(10), ctx.accumulator.await_flush_completion())
+            .await
+            .expect("the flush completes")
+            .expect("not interrupted");
+        assert!(futures.iter().flatten().all(|future| future.is_done()));
+    }
+
+    /// A graceful close sends a batch whose compression is still pending when it begins: the
+    /// Sender's close loop goes on until the job finishes and the batch is sent and answered.
+    ///
+    /// Not a translation of a Java test: the preparation is Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn test_a_graceful_close_sends_a_batch_whose_compression_is_pending() {
+        let _serialised = SPLIT_BATCH_AND_SEND_LOCK.lock().await;
+        let (mut ctx, release, futures) = held_compression_context().await;
+        let (free, held) = start_compressions_and_wait_for_the_free_node(&mut ctx).await;
+        for tp in [&free, &held] {
+            ctx.sender
+                .client_mut()
+                .prepare_response(split_produce_response(tp, Errors::None, 0));
+        }
+
+        ctx.sender.initiate_close();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(ctx.sender.run());
+            let _ = done_tx.send(ctx);
+        });
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+            "the close waits for the held batch"
+        );
+        drop(release);
+        let _ctx = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the close completes once the batch is compressed");
+        for future in futures.iter().flatten() {
+            future.get().await.expect("the record is acknowledged");
+        }
+    }
+
+    /// A forced close aborts a batch whose compression is still pending.
+    ///
+    /// Not a translation of a Java test: the preparation is Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn test_a_forced_close_aborts_a_batch_whose_compression_is_pending() {
+        let _serialised = SPLIT_BATCH_AND_SEND_LOCK.lock().await;
+        let (mut ctx, release, futures) = held_compression_context().await;
+        let (free, held) = start_compressions_and_wait_for_the_free_node(&mut ctx).await;
+        let held_index = usize::from(held == ctx.tp1);
+        let free_index = 1 - held_index;
+        ctx.sender.run_once().await.expect("run_once");
+        let response = split_produce_response(&free, Errors::None, 0);
+        ctx.sender.client_mut().respond_from(response, &split_leader(&free));
+        ctx.sender.run_once().await.expect("run_once");
+
+        // The abort waits for the running compression of the held batch, at most that batch's.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(release);
+        });
+        ctx.sender.force_close();
+        tokio::time::timeout(std::time::Duration::from_secs(10), ctx.sender.run())
+            .await
+            .expect("the forced close completes");
+        releaser.join().unwrap();
+        for future in &futures[free_index] {
+            future.get().await.expect("the free node's record is acknowledged");
+        }
+        for future in &futures[held_index] {
+            assert!(future.is_done());
+            assert!(future.get().await.is_err(), "the held batch is aborted");
+        }
+    }
+
+    /// A batch whose compression is still pending expires at the delivery timeout through the
+    /// accumulator's expiry, like any batch left in its deque.
+    ///
+    /// Not a translation of a Java test: the preparation is Rust-only.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn test_a_batch_whose_compression_is_pending_expires() {
+        let _serialised = SPLIT_BATCH_AND_SEND_LOCK.lock().await;
+        let (mut ctx, release, futures) = held_compression_context().await;
+        let (free, held) = start_compressions_and_wait_for_the_free_node(&mut ctx).await;
+        let held_index = usize::from(held == ctx.tp1);
+        ctx.sender.run_once().await.expect("run_once");
+        let response = split_produce_response(&free, Errors::None, 0);
+        ctx.sender.client_mut().respond_from(response, &split_leader(&free));
+        ctx.sender.run_once().await.expect("run_once");
+        assert!(!head_compressed(&ctx, &held));
+
+        // `deliveryTimeoutMs = 3000` in the rig. Failing the batch waits for its running
+        // compression, at most that batch's.
+        ctx.time.sleep(3001);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(release);
+        });
+        ctx.sender.run_once().await.expect("run_once");
+        releaser.join().unwrap();
+        assert_eq!(0, ctx.accumulator.deque_size(&held), "expired from its deque");
+        for future in &futures[held_index] {
+            assert!(future.is_done());
+            let error = future.get().await.expect_err("the batch expired");
+            assert_eq!(Errors::RequestTimedOut, error.error(), "{error}");
+        }
     }
 
     /// Translated from `SenderTest#testTransactionalSplitBatchAndSend`.
@@ -11900,7 +12406,7 @@ mod tests {
     }
 
     /// `assertProduceFutureFailed(future)`.
-    async fn assert_produce_future_failed(future: &Arc<FutureRecordMetadata>) {
+    async fn assert_produce_future_failed(future: &FutureRecordMetadata) {
         assert!(future.is_done());
         future.get().await.expect_err("Expected produce future to throw");
     }
@@ -12169,7 +12675,7 @@ mod tests {
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| result.is_completed()).await;
         }
         {
-            let send_future = Arc::clone(&send_future);
+            let send_future = send_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| send_future.is_done()).await;
         }
     }
@@ -12207,7 +12713,7 @@ mod tests {
         assert!(manager.lock().unwrap().is_send_to_partition_allowed(&tp0));
         assert!(!response_future.is_done());
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -12285,7 +12791,7 @@ mod tests {
         prepare_produce_response(&mut ctx, Errors::InvalidProducerIdMapping, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         assert!(!response_future.is_done());
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(ctx.transaction_manager().lock().unwrap().has_fatal_error());
@@ -12447,7 +12953,7 @@ mod tests {
         assert!(manager.lock().unwrap().has_abortable_error());
         let abort_result = begin_abort(&ctx);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert_produce_future_failed(&response_future).await;
@@ -12483,7 +12989,7 @@ mod tests {
         begin_commit(&ctx);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         response_future.get().await.expect("the send succeeded");
@@ -12732,7 +13238,7 @@ mod tests {
         begin_commit(&ctx);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let next_transaction_future = Arc::clone(&next_transaction_future);
+            let next_transaction_future = next_transaction_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| next_transaction_future.is_done()).await;
         }
         next_transaction_future.get().await.expect("the send succeeded");
@@ -12780,7 +13286,7 @@ mod tests {
 
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -12856,7 +13362,7 @@ mod tests {
 
         // Finally we get to the produce.
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(second_response_future.is_done());
@@ -12908,7 +13414,7 @@ mod tests {
 
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let authorized_topic_produce_future = Arc::clone(&authorized_topic_produce_future);
+            let authorized_topic_produce_future = authorized_topic_produce_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| authorized_topic_produce_future.is_done()).await;
         }
 
@@ -12951,7 +13457,7 @@ mod tests {
         begin_commit(&ctx);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let next_transaction_future = Arc::clone(&next_transaction_future);
+            let next_transaction_future = next_transaction_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| next_transaction_future.is_done()).await;
         }
         next_transaction_future.get().await.expect("the send succeeded");
@@ -13014,7 +13520,7 @@ mod tests {
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| commit_result.is_completed()).await;
         }
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -13051,7 +13557,7 @@ mod tests {
         ctx.sender.run_once().await.expect("run_once");
 
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(ctx.transaction_manager().lock().unwrap().has_error());
@@ -13174,7 +13680,7 @@ mod tests {
         send_produce_response(&mut ctx, Errors::OutOfOrderSequenceNumber, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         prepare_end_txn_response(&mut ctx, Errors::None, TransactionResult::Abort, TXN_PRODUCER_ID, TXN_EPOCH);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -13240,7 +13746,7 @@ mod tests {
         // Now the produce response returns.
         send_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(!ctx.accumulator.has_undrained());
@@ -13303,7 +13809,7 @@ mod tests {
         // Now the produce response returns.
         send_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         assert!(!ctx.accumulator.has_undrained());
@@ -13474,7 +13980,7 @@ mod tests {
             .await;
         }
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
     }
@@ -13817,7 +14323,7 @@ mod tests {
         }
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
         // The retried batch for an already-added partition still succeeds.
@@ -13867,7 +14373,7 @@ mod tests {
     ///
     /// The message is asserted too, because it is the whole content of the claim that the
     /// batch expired rather than failing for some other timed-out reason.
-    async fn assert_produce_future_expired(future: &Arc<FutureRecordMetadata>, expected_message: &str) {
+    async fn assert_produce_future_expired(future: &FutureRecordMetadata, expected_message: &str) {
         let error = future.get().await.expect_err("the queued batch should have been expired");
         assert_eq!(
             error.error(),
@@ -13917,7 +14423,7 @@ mod tests {
         disconnect_and_backoff_node0(&mut ctx, Some(100));
 
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -13969,11 +14475,11 @@ mod tests {
         disconnect_and_backoff_node0(&mut ctx, Some(100));
 
         {
-            let first_batch_response = Arc::clone(&first_batch_response);
+            let first_batch_response = first_batch_response.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| first_batch_response.is_done()).await;
         }
         {
-            let second_batch_response = Arc::clone(&second_batch_response);
+            let second_batch_response = second_batch_response.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| second_batch_response.is_done()).await;
         }
 
@@ -14023,7 +14529,7 @@ mod tests {
         // We should try to flush the produce, but expire it instead without sending
         // anything.
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14140,7 +14646,7 @@ mod tests {
         disconnect_and_backoff_node0(&mut ctx, Some(100));
 
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14175,7 +14681,7 @@ mod tests {
         let response_future = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14220,7 +14726,7 @@ mod tests {
         maybe_add_partition(&ctx, &tp0);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14292,21 +14798,21 @@ mod tests {
             .await; // Send AddPartitionsRequest
         }
         {
-            let response_future0 = Arc::clone(&response_future0);
+            let response_future0 = response_future0.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future0.is_done()).await;
         }
 
         let response_future1 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future1 = Arc::clone(&response_future1);
+            let response_future1 = response_future1.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future1.is_done()).await;
         }
 
         let response_future2 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::TopicAuthorizationFailed, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let response_future2 = Arc::clone(&response_future2);
+            let response_future2 = response_future2.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future2.is_done()).await; // Receive abortable error
         }
 
@@ -14370,7 +14876,7 @@ mod tests {
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp1);
         let manager = ctx.transaction_manager();
         {
-            let future = Arc::clone(&success_partition_response_future);
+            let future = success_partition_response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
         assert!(manager.lock().unwrap().transaction_contains_partition(&tp1));
@@ -14380,7 +14886,7 @@ mod tests {
         prepare_add_partitions_to_txn_response(&mut ctx, Errors::None, &tp0, TXN_EPOCH, TXN_PRODUCER_ID);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let future = Arc::clone(&response_future0);
+            let future = response_future0.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
         assert!(manager.lock().unwrap().transaction_contains_partition(&tp0));
@@ -14388,7 +14894,7 @@ mod tests {
         let response_future1 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, TXN_EPOCH, &tp0);
         {
-            let future = Arc::clone(&response_future1);
+            let future = response_future1.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14402,7 +14908,7 @@ mod tests {
             0,
         );
         {
-            let future = Arc::clone(&response_future2);
+            let future = response_future2.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14470,14 +14976,14 @@ mod tests {
         let response_future0 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(ctx, Errors::None, TXN_PRODUCER_ID, initial_epoch, &tp0);
         {
-            let future = Arc::clone(&response_future0);
+            let future = response_future0.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
         let response_future1 = ctx.append_to_accumulator(&tp0).await;
         prepare_produce_response(ctx, Errors::None, TXN_PRODUCER_ID, initial_epoch, &tp0);
         {
-            let future = Arc::clone(&response_future1);
+            let future = response_future1.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14503,7 +15009,7 @@ mod tests {
             },
         }
         {
-            let future = Arc::clone(&response_future2);
+            let future = response_future2.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| future.is_done()).await;
         }
 
@@ -14612,7 +15118,7 @@ mod tests {
         prepare_add_partitions_to_txn_response(&mut ctx, Errors::None, &tp0, initial_epoch, TXN_PRODUCER_ID);
         prepare_produce_response(&mut ctx, Errors::None, TXN_PRODUCER_ID, initial_epoch, &tp0);
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14678,7 +15184,7 @@ mod tests {
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| commit_result.is_completed()).await;
         }
         {
-            let response_future = Arc::clone(&response_future);
+            let response_future = response_future.clone();
             ProducerTestUtils::run_until(&mut ctx.sender, move |_| response_future.is_done()).await;
         }
 
@@ -14898,7 +15404,7 @@ mod tests {
     }
 
     /// `SenderTest.assertFutureFailure(future, Class)`.
-    async fn assert_future_failure(future: &Arc<FutureRecordMetadata>, expected: Errors) {
+    async fn assert_future_failure(future: &FutureRecordMetadata, expected: Errors) {
         assert!(future.is_done());
         let error = future.get().await.expect_err("Future should have raised");
         assert_eq!(error.error(), expected, "Unexpected cause {error}");

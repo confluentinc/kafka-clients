@@ -23,12 +23,15 @@
 //! [`kafka_producer_RecordMetadata_new`] are the caller's.
 
 use crate::ffi::precondition::require_ref;
-use std::ffi::{CString, c_char};
+use std::ffi::{CStr, c_char};
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use crate::common::TopicPartition;
 use crate::ffi::common::topic_partition::{kafka_common_TopicPartition_t, topic_partition_ref};
 use crate::ffi::ffi_guard;
-use crate::ffi::util::{into_c_string, owned_c_string};
+use crate::ffi::kafka_future::FfiValue;
+use crate::ffi::util::{interned_c_string, into_c_string};
 use crate::producer::RecordMetadata;
 
 /// Opaque handle to a [`RecordMetadata`].
@@ -39,19 +42,49 @@ pub struct kafka_producer_RecordMetadata_t {
 
 pub(crate) struct RecordMetadataInner {
     metadata: RecordMetadata,
-    topic_c: CString,
+    /// The topic getter's C string, set by its first call: a delivery
+    /// callback that does not read the topic allocates none, and one that does
+    /// shares the string with the handles read before it on its thread.
+    topic_c: OnceLock<Arc<CStr>>,
+    /// The opaque of the record it describes
+    /// (`kafka_producer_ProducerRecord__set_opaque`), as an address; 0 when
+    /// none was set.
+    opaque: usize,
 }
 
 impl RecordMetadataInner {
     fn new(metadata: RecordMetadata) -> Self {
-        let topic_c = owned_c_string(metadata.topic());
-        Self { metadata, topic_c }
+        Self::with_opaque(metadata, 0)
+    }
+
+    /// The metadata of a record sent with `opaque`.
+    pub(crate) fn with_opaque(metadata: RecordMetadata, opaque: usize) -> Self {
+        Self { metadata, topic_c: OnceLock::new(), opaque }
+    }
+
+    /// The value as a handle borrowed from it, valid while it lives and does
+    /// not move.
+    pub(crate) fn as_handle(&self) -> *const kafka_producer_RecordMetadata_t {
+        std::ptr::from_ref(self).cast()
     }
 }
 
 /// Boxes metadata into an owned handle.
 pub(crate) fn box_record_metadata(metadata: RecordMetadata) -> *mut kafka_producer_RecordMetadata_t {
     Box::into_raw(Box::new(RecordMetadataInner::new(metadata))) as *mut kafka_producer_RecordMetadata_t
+}
+
+/// A record's metadata as the value of its C future, built once per record:
+/// the delivery callback borrows the handle for its call and the future hands
+/// out the same one, which the last of the two to go frees.
+///
+/// The handle lives in the value's own allocation ([`FfiValue::owned`]), so a
+/// record's metadata costs one allocation. Its accessors read it through the
+/// same `RecordMetadataInner` pointer as a boxed handle's. The handle carries
+/// `opaque`, the record's own
+/// (`kafka_producer_RecordMetadata__opaque`).
+pub(crate) fn shared_record_metadata_with_opaque(metadata: RecordMetadata, opaque: usize) -> Arc<FfiValue> {
+    FfiValue::owned(RecordMetadataInner::with_opaque(metadata, opaque))
 }
 
 /// The metadata behind a handle.
@@ -76,11 +109,12 @@ pub(crate) unsafe fn record_metadata_ref<'a>(
 /// `metadata` must be a live handle, kept alive for `'a`.
 unsafe fn inner<'a>(metadata: *const kafka_producer_RecordMetadata_t, param: &'static str) -> &'a RecordMetadataInner {
     // SAFETY: Per this function's `# Safety`, `metadata` is a live handle kept alive for `'a`.
-    // Every `kafka_producer_RecordMetadata_t` is the `Box::into_raw` of a `RecordMetadataInner` in
-    // `box_record_metadata`, whoever owns it (the caller of `kafka_producer_RecordMetadata_new`, a
-    // send future, or a queued delivery-callback job), so the cast targets a live, correctly typed
-    // value. Nothing writes a `RecordMetadataInner` after it is built, so the shared reference is
-    // sound.
+    // Every `kafka_producer_RecordMetadata_t` points at a `RecordMetadataInner`: the
+    // `Box::into_raw` of `box_record_metadata` (the caller of `kafka_producer_RecordMetadata_new`
+    // owns it) or the payload of the `FfiValue::owned` that `shared_record_metadata_with_opaque` builds (a send
+    // future and the delivery callback share it), so the cast targets a live, correctly typed
+    // value. Nothing writes a `RecordMetadataInner` after it is built, but for its `OnceLock`, which
+    // is `Sync`, so the shared reference is sound.
     unsafe { require_ref::<_, RecordMetadataInner>(metadata, param) }
 }
 
@@ -94,6 +128,10 @@ unsafe fn inner<'a>(metadata: *const kafka_producer_RecordMetadata_t, param: &'s
 /// - `timestamp` - the timestamp
 /// - `serialized_key_size` - the key size, or -1
 /// - `serialized_value_size` - the value size, or -1
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -193,6 +231,9 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_timestamp(self_: *const k
     unsafe { record_metadata_ref(self_, "self_") }.timestamp()
 }
 
+/// Returns the size of the serialized, uncompressed key in bytes. If key is null, the
+/// returned size is -1.
+///
 /// # Returns
 ///
 /// The size of the serialized, uncompressed key in bytes. If key is null, the
@@ -211,6 +252,9 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_serialized_key_size(
     unsafe { record_metadata_ref(self_, "self_") }.serialized_key_size()
 }
 
+/// Returns the size of the serialized, uncompressed value in bytes. If value is null, the
+/// returned size is -1.
+///
 /// # Returns
 ///
 /// The size of the serialized, uncompressed value in bytes. If value is null, the
@@ -229,6 +273,8 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_serialized_value_size(
     unsafe { record_metadata_ref(self_, "self_") }.serialized_value_size()
 }
 
+/// Returns the topic the record was appended to
+///
 /// # Returns
 ///
 /// The topic the record was appended to
@@ -242,11 +288,15 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_topic(
     self_: *const kafka_producer_RecordMetadata_t,
 ) -> *const c_char {
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `inner` requires. The
-    // pointer returned points into the handle's `topic_c`, which is neither moved nor written while
-    // the handle lives, so it stays valid until the handle is freed, as the rustdoc states.
-    unsafe { inner(self_, "self_") }.topic_c.as_ptr()
+    // pointer returned points into the handle's `topic_c`, set once and neither moved nor written
+    // after while the handle lives, so it stays valid until the handle is freed, as the rustdoc
+    // states.
+    let inner = unsafe { inner(self_, "self_") };
+    inner.topic_c.get_or_init(|| interned_c_string(inner.metadata.topic())).as_ptr()
 }
 
+/// Returns the partition the record was sent to
+///
 /// # Returns
 ///
 /// The partition the record was sent to
@@ -260,6 +310,28 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_partition(self_: *const k
     // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `record_metadata_ref`
     // requires; the reference is used only within this call.
     unsafe { record_metadata_ref(self_, "self_") }.partition()
+}
+
+/// The opaque of the record this metadata describes, as
+/// `kafka_producer_ProducerRecord__set_opaque` set it on the record before it
+/// was sent. No Java counterpart: a Java callback captures its record's
+/// context, while one C callback serves many records and reads it here.
+///
+/// # Returns
+///
+/// The record's opaque, `NULL` when none was set.
+///
+/// # Safety
+///
+/// `self_` must be a live handle.
+#[ffi_guard]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kafka_producer_RecordMetadata__opaque(
+    self_: *const kafka_producer_RecordMetadata_t,
+) -> *mut std::ffi::c_void {
+    // SAFETY: Per this function's `# Safety`, `self_` is a live handle, as `inner` requires; the
+    // reference is used only within this call.
+    unsafe { inner(self_, "self_") }.opaque as *mut std::ffi::c_void
 }
 
 /// `RecordMetadata.toString()`.
@@ -295,11 +367,11 @@ pub unsafe extern "C" fn kafka_producer_RecordMetadata_to_string(
 pub unsafe extern "C" fn kafka_producer_RecordMetadata_destroy(self_: *mut kafka_producer_RecordMetadata_t) {
     if !self_.is_null() {
         // SAFETY: `self_` is non-null (checked above) and, per this function's `# Safety`, an
-        // owned handle not yet destroyed. Every handle is the `Box::into_raw` of
-        // `box_record_metadata`; an owned one is held by the C caller of
-        // `kafka_producer_RecordMetadata_new`, or by the send future or queued delivery-callback
-        // job that frees it here, so `Box::from_raw` reclaims it exactly once. A handle borrowed
-        // from a future or a delivery callback is never passed here, as the rustdoc states.
+        // owned handle not yet destroyed. The only owned handles are those of
+        // `kafka_producer_RecordMetadata_new`, each the `Box::into_raw` of `box_record_metadata`,
+        // so `Box::from_raw` reclaims it exactly once. A handle borrowed from a future or a
+        // delivery callback (an `FfiValue` payload, freed with its value) is never passed here, as
+        // the rustdoc states.
         drop(unsafe { Box::from_raw(self_ as *mut RecordMetadataInner) });
     }
 }
@@ -340,6 +412,31 @@ mod tests {
             kafka_producer_RecordMetadata_destroy(unknown);
             kafka_producer_RecordMetadata_destroy(std::ptr::null_mut());
             kafka_common_TopicPartition_destroy(tp);
+        }
+    }
+
+    #[test]
+    fn topic_strings_are_shared_on_one_thread_and_outlive_a_switch() {
+        let a = box_topic_partition(TopicPartition::new("topic-a", 0));
+        let b = box_topic_partition(TopicPartition::new("topic-b", 0));
+        // SAFETY: Test code: `a` and `b` are owned handles destroyed once at the end; each
+        // metadata handle is destroyed once after its last use, and each borrowed topic is read
+        // while its handle lives.
+        unsafe {
+            let first = kafka_producer_RecordMetadata_new(a, 1, 0, -1, -1, -1);
+            let second = kafka_producer_RecordMetadata_new(a, 2, 0, -1, -1, -1);
+            let other = kafka_producer_RecordMetadata_new(b, 3, 0, -1, -1, -1);
+            let first_topic = kafka_producer_RecordMetadata_topic(first);
+            assert_eq!(kafka_producer_RecordMetadata_topic(second), first_topic, "one string per topic");
+            assert_eq!(c_str_to_string(kafka_producer_RecordMetadata_topic(other)), "topic-b");
+            // The cache moved on to topic-b; first's string is its own handle's to keep.
+            assert_eq!(c_str_to_string(first_topic), "topic-a");
+            kafka_producer_RecordMetadata_destroy(second);
+            assert_eq!(c_str_to_string(kafka_producer_RecordMetadata_topic(first)), "topic-a");
+            kafka_producer_RecordMetadata_destroy(first);
+            kafka_producer_RecordMetadata_destroy(other);
+            kafka_common_TopicPartition_destroy(a);
+            kafka_common_TopicPartition_destroy(b);
         }
     }
 }

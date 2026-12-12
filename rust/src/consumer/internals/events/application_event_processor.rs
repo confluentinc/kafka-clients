@@ -1168,9 +1168,10 @@ impl ApplicationEventProcessor {
     fn process_apply_assignment(
         &mut self,
         handle: super::CompletableEventHandle<()>,
-        assigned_partitions: HashSet<TopicPartition>,
+        assigned_partitions: Vec<TopicPartition>,
         added_partitions: Vec<TopicPartition>,
     ) {
+        let assigned_partitions: HashSet<TopicPartition> = assigned_partitions.into_iter().collect();
         let membership_arc = {
             let rm_guard = self.lock_request_managers();
             rm_guard

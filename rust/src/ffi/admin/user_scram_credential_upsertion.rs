@@ -111,6 +111,10 @@ unsafe fn bytes_to_vec(bytes: kafka_Bytes_t) -> Vec<u8> {
 /// - `credential_info` - the mechanism and iterations to be used
 /// - `password` - the password
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Translation notes
 ///
 /// The password is the UTF-8 bytes of the string.
@@ -151,6 +155,10 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialUpsertion_with_str(
 /// - `credential_info` - the mechanism and iterations to be used
 /// - `password` - the password
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `user` must be a valid NUL-terminated string, `credential_info` a valid
@@ -190,6 +198,10 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialUpsertion_with_bytes(
 /// - `password` - the password
 /// - `salt` - the salt to be used
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// As [`kafka_admin_UserScramCredentialUpsertion_with_bytes`], plus `salt` a
@@ -225,9 +237,11 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialUpsertion_with_salt(
     ))
 }
 
+/// Returns the user.
+///
 /// # Returns
 ///
-/// the always non-`NULL` user
+/// The user, never `NULL`.
 ///
 /// # Safety
 ///
@@ -244,9 +258,11 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialUpsertion_user(
     unsafe { inner_ref(self_, "self_") }.user_c.as_ptr()
 }
 
+/// Returns the info.
+///
 /// # Returns
 ///
-/// the mechanism and iterations
+/// Mechanism and iterations.
 ///
 /// # Safety
 ///
@@ -263,6 +279,8 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialUpsertion_credential_inf
     scram_credential_info_ptr(unsafe { user_scram_credential_upsertion_ref(self_, "self_") }.credential_info())
 }
 
+/// `UserScramCredentialUpsertion.salt()`.
+///
 /// # Returns
 ///
 /// the salt
@@ -282,6 +300,8 @@ pub unsafe extern "C" fn kafka_admin_UserScramCredentialUpsertion_salt(
     kafka_Bytes_t::from_slice(unsafe { user_scram_credential_upsertion_ref(self_, "self_") }.salt())
 }
 
+/// `UserScramCredentialUpsertion.password()`.
+///
 /// # Returns
 ///
 /// the password

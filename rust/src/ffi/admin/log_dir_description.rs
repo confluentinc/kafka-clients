@@ -156,6 +156,10 @@ unsafe fn map_replica_infos(map: *const kafka_Map_t, param: &'static str) -> Has
 ///   `const kafka_common_TopicPartition_t *` to `const kafka_admin_ReplicaInfo_t *`, copied;
 ///   must not be `NULL`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `replica_infos` is `NULL`
@@ -197,6 +201,10 @@ pub unsafe extern "C" fn kafka_admin_LogDirDescription_new(
 ///   must not be `NULL`.
 /// - `total_bytes` - the total size of the volume, `-1` (`UNKNOWN_VOLUME_BYTES`) for none.
 /// - `usable_bytes` - the usable size of the volume, `-1` (`UNKNOWN_VOLUME_BYTES`) for none.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -243,6 +251,10 @@ pub unsafe extern "C" fn kafka_admin_LogDirDescription_with_total_bytes_usable_b
 /// - `usable_bytes` - the usable size of the volume, `-1` (`UNKNOWN_VOLUME_BYTES`) for none.
 /// - `is_cordoned` - 1 if the log directory is cordoned, else 0.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `replica_infos` is `NULL`
@@ -280,6 +292,11 @@ pub unsafe extern "C" fn kafka_admin_LogDirDescription_with_total_bytes_usable_b
 ///
 /// - KafkaStorageError - The log directory is offline.
 /// - UnknownServerError - The server experienced an unexpected error when processing the request.
+///
+/// # Returns
+///
+/// `ApiError` if the log directory is offline or an error occurred, otherwise returns
+/// `NULL`.
 ///
 /// # Safety
 ///
@@ -400,6 +417,10 @@ pub unsafe extern "C" fn kafka_admin_LogDirDescription_is_cordoned(
 }
 
 /// Returns the text form of the description.
+///
+/// # Returns
+///
+/// The text form of the description.
 ///
 /// # Safety
 ///

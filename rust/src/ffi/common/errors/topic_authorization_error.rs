@@ -48,6 +48,11 @@ impl PayloadClass for TopicAuthorizationError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `TopicAuthorizationException` error, or `NULL` when the error is
+/// another class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -80,6 +85,10 @@ pub unsafe extern "C" fn kafka_common_Error_topic_authorization_error(
 /// - `unauthorized_topics` - The topics not authorized, as `const char *` elements; `NULL` reads
 ///   as empty.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `unauthorized_topics` must be `NULL` or a valid list of NUL-terminated
@@ -105,6 +114,10 @@ pub unsafe extern "C" fn kafka_common_TopicAuthorizationError_new(
 /// `new TopicAuthorizationException(String message)` with Java's default
 /// message and no topics.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_TopicAuthorizationError_destroy`.
@@ -123,6 +136,10 @@ pub extern "C" fn kafka_common_TopicAuthorizationError_with_default_message()
 /// - `unauthorized_topics` - The topics not authorized, as `const char *` elements; `NULL` reads
 ///   as empty.
 /// - `message` - The detail message.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -181,6 +198,10 @@ pub unsafe extern "C" fn kafka_common_TopicAuthorizationError_unauthorized_topic
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid topic-authorization handle.
@@ -199,6 +220,10 @@ pub unsafe extern "C" fn kafka_common_TopicAuthorizationError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

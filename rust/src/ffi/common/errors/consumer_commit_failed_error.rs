@@ -49,6 +49,11 @@ impl PayloadClass for ConsumerCommitFailedError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `CommitFailedException` error, or `NULL` when the error is another
+/// class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -80,6 +85,10 @@ pub unsafe extern "C" fn kafka_common_Error_consumer_commit_failed(
 ///
 /// - `message` - The error message
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `message` must be a valid NUL-terminated string.
@@ -99,6 +108,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerCommitFailedError_new(
 
 /// `new CommitFailedException()` with Java's default message.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -111,6 +124,10 @@ pub extern "C" fn kafka_common_ConsumerCommitFailedError_with_default_message()
 }
 
 /// Returns the detail message of the error.
+///
+/// # Returns
+///
+/// The detail message of the error.
 ///
 /// # Safety
 ///
@@ -130,6 +147,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerCommitFailedError_message(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid commit-failed handle.
@@ -148,6 +169,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerCommitFailedError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

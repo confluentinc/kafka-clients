@@ -1772,7 +1772,7 @@ public interface IAsyncAdmin : IAsyncDisposable, IDisposable
     /// <summary>
     /// Closes the client, waiting without a bound until the operations in flight have completed — Java's
     /// <c>close()</c>. Idempotent. On <see cref="AsyncMockAdminClient"/> it does nothing, as Java's mock;
-    /// <see cref="IAsyncDisposable.DisposeAsync"/> frees the mock.
+    /// <see cref="IAsyncDisposable.DisposeAsync"/> closes the mock, which the garbage collector then destroys.
     /// </summary>
     /// <param name="cancellationToken">
     /// Ends only the caller's wait, with <see cref="OperationCanceledException"/>: the close goes on, and the client is

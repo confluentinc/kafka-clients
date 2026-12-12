@@ -51,6 +51,11 @@ impl PayloadClass for ConsumerOffsetOutOfRangeError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of an `OffsetOutOfRangeException` error, or `NULL` when the error is another
+/// class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -86,6 +91,10 @@ pub unsafe extern "C" fn kafka_common_Error_consumer_offset_out_of_range(
 /// - `offset_out_of_range_partitions` - Map of partition to the out-of-range offset, with
 ///   `const kafka_common_TopicPartition_t *` keys and `const int64_t *` values
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `offset_out_of_range_partitions` must be `NULL` or a valid map of the
@@ -116,6 +125,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerOffsetOutOfRangeError_new(
 ///
 /// - `message` - The detail message
 /// - `offset_out_of_range_partitions` - Map of partition to the out-of-range offset
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -178,6 +191,11 @@ pub unsafe extern "C" fn kafka_common_ConsumerOffsetOutOfRangeError_partitions(
 /// Returns the map of partition to the out-of-range offset (`offsetOutOfRangePartitions()`):
 /// `kafka_common_TopicPartition_t *` to `int64_t *`, ordered by topic then partition.
 ///
+/// # Returns
+///
+/// The map of partition to the out-of-range offset (`offsetOutOfRangePartitions()`):
+/// `kafka_common_TopicPartition_t *` to `int64_t *`, ordered by topic then partition.
+///
 /// # Safety
 ///
 /// `self_` must be a valid offset-out-of-range handle. The returned map is owned, freed with
@@ -200,6 +218,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerOffsetOutOfRangeError_offset_out_o
 
 /// Returns the detail message of the error.
 ///
+/// # Returns
+///
+/// The detail message of the error.
+///
 /// # Safety
 ///
 /// `self_` must be a valid offset-out-of-range handle.
@@ -219,6 +241,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerOffsetOutOfRangeError_message(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid offset-out-of-range handle.
@@ -237,6 +263,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerOffsetOutOfRangeError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

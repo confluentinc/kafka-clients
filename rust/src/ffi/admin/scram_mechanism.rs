@@ -38,9 +38,9 @@ pub struct kafka_admin_ScramMechanism_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_ScramMechanism_e {
-    kafka_admin_ScramMechanism_UNKNOWN,
-    kafka_admin_ScramMechanism_SCRAM_SHA_256,
-    kafka_admin_ScramMechanism_SCRAM_SHA_512,
+    kafka_admin_ScramMechanism_UNKNOWN = 0,
+    kafka_admin_ScramMechanism_SCRAM_SHA_256 = 1,
+    kafka_admin_ScramMechanism_SCRAM_SHA_512 = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_ScramMechanism_e`] returns beside the error it
@@ -95,6 +95,10 @@ pub(crate) unsafe fn scram_mechanism_value_of(
 }
 
 /// Returns `ScramMechanism.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ScramMechanism.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ScramMechanism_unknown() -> *const kafka_admin_ScramMechanism_t {
@@ -102,6 +106,10 @@ pub extern "C" fn kafka_admin_ScramMechanism_unknown() -> *const kafka_admin_Scr
 }
 
 /// Returns `ScramMechanism.SCRAM_SHA_256`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ScramMechanism.SCRAM_SHA_256`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ScramMechanism_scram_sha_256() -> *const kafka_admin_ScramMechanism_t {
@@ -109,6 +117,10 @@ pub extern "C" fn kafka_admin_ScramMechanism_scram_sha_256() -> *const kafka_adm
 }
 
 /// Returns `ScramMechanism.SCRAM_SHA_512`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ScramMechanism.SCRAM_SHA_512`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ScramMechanism_scram_sha_512() -> *const kafka_admin_ScramMechanism_t {
@@ -116,6 +128,10 @@ pub extern "C" fn kafka_admin_ScramMechanism_scram_sha_512() -> *const kafka_adm
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -132,6 +148,10 @@ pub unsafe extern "C" fn kafka_admin_ScramMechanism__enum(
 
 /// Returns the constant's name, as Java's inherited `Enum.toString()`.
 ///
+/// # Returns
+///
+/// The constant's name, as Java's inherited `Enum.toString()`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module. The returned string is owned, freed with
@@ -146,6 +166,8 @@ pub unsafe extern "C" fn kafka_admin_ScramMechanism_to_string(
     into_c_string(&unsafe { scram_mechanism_value_of(self_, "self_") }.to_string())
 }
 
+/// Returns the mechanism of a type indicator.
+///
 /// # Parameters
 ///
 /// - `type` - the type indicator
@@ -213,6 +235,8 @@ pub unsafe extern "C" fn kafka_admin_ScramMechanism_mechanism_name(
     MECHANISM_NAMES[enum_of(unsafe { scram_mechanism_value_of(self_, "self_") }) as usize].as_ptr()
 }
 
+/// Returns the type indicator.
+///
 /// # Returns
 ///
 /// the type indicator for this SASL SCRAM mechanism

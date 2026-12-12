@@ -92,6 +92,10 @@ pub(crate) unsafe fn destroy_transaction_description_element(element: *mut c_voi
 ///   none.
 /// - `topic_partitions` - the partitions in the transaction.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `topic_partitions` is `NULL`
@@ -131,6 +135,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_new(
 
 /// Returns the broker id of the transaction coordinator.
 ///
+/// # Returns
+///
+/// The broker id of the transaction coordinator.
+///
 /// # Safety
 ///
 /// `self_` must be a valid transaction-description handle.
@@ -145,6 +153,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_coordinator_id(
 }
 
 /// Returns the state of the transaction.
+///
+/// # Returns
+///
+/// The state of the transaction.
 ///
 /// # Safety
 ///
@@ -162,6 +174,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_state(
 
 /// Returns the producer id of the transaction.
 ///
+/// # Returns
+///
+/// The producer id of the transaction.
+///
 /// # Safety
 ///
 /// `self_` must be a valid transaction-description handle.
@@ -176,6 +192,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_producer_id(
 }
 
 /// Returns the producer epoch of the transaction.
+///
+/// # Returns
+///
+/// The producer epoch of the transaction.
 ///
 /// # Safety
 ///
@@ -192,6 +212,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_producer_epoch(
 
 /// Returns the transaction timeout, in milliseconds.
 ///
+/// # Returns
+///
+/// The transaction timeout, in milliseconds.
+///
 /// # Safety
 ///
 /// `self_` must be a valid transaction-description handle.
@@ -206,6 +230,11 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_transaction_timeout_
 }
 
 /// Returns the start time of the transaction, in milliseconds, or `-1` for
+/// `OptionalLong.empty()`.
+///
+/// # Returns
+///
+/// The start time of the transaction, in milliseconds, or `-1` for
 /// `OptionalLong.empty()`.
 ///
 /// # Safety
@@ -225,6 +254,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_transaction_start_ti
 
 /// Returns the partitions in the transaction, ordered by topic then partition.
 ///
+/// # Returns
+///
+/// The partitions in the transaction, ordered by topic then partition.
+///
 /// # Safety
 ///
 /// `self_` must be a valid transaction-description handle. The returned list of
@@ -240,6 +273,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionDescription_topic_partitions(
 }
 
 /// Returns the text form of the description.
+///
+/// # Returns
+///
+/// The text form of the description.
 ///
 /// # Safety
 ///

@@ -54,7 +54,7 @@ public sealed class ConsumerAsyncCancelTests
         using IDisposable nativeDisposal = TestTimeout.Disposal(native);
         ConsumerCompletion<string?> completion = new ConsumerCompletion<string?>((_, _) => Thread.CurrentThread.Name);
 
-        NativeMethods.ConsumerUnsubscribeCb(native.Handle, ConsumerCompletion.Void, completion.Root());
+        NativeMethods.ConsumerUnsubscribeCb(native.Handle, IntPtr.Zero, ConsumerCompletion.Void, completion.Root());
 
         Assert.Equal("confluent-kafka-consumer-pump", await WithDeadline(completion.Result));
     }
@@ -432,7 +432,7 @@ public sealed class ConsumerAsyncCancelTests
     private static Exception? PollTheCore(SafeConsumerHandle handle)
     {
         IntPtr outErr = IntPtr.Zero;
-        IntPtr records = NativeMethods.ConsumerPoll(handle, 0, ref outErr);
+        IntPtr records = NativeMethods.ConsumerPoll(handle, 0, IntPtr.Zero, ref outErr);
         Exception? error = KafkaException.FromFfiError(outErr, owned: true);
         IntPtr destroyErr = IntPtr.Zero;
         NativeMethods.ConsumerRecordsDestroy(records, ref destroyErr);
