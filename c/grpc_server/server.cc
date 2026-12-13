@@ -6213,10 +6213,11 @@ extern "C" void chaos_on_producer_closed(kafka_common_Error_t* error, void* opaq
 // + wait.) Without a pump (it could not be started) the blocking close is used
 // and the drain below runs the callbacks instead.
 //
-// After the pump is joined, a last drain on this thread runs anything still
-// queued -- nothing on the normal path -- and `_destroy` would run whatever
-// remained (each callback fires exactly once either way). The notify hook stays
-// installed until `_destroy`; it only sets a flag nobody waits for any more.
+// After the pump is joined, destroy_settled runs anything still queued on this
+// thread -- nothing on the normal path -- and retries the `_err` twin of
+// `_destroy` until the producer owes no callback, so each callback fires exactly
+// once; the plain `_destroy` it falls back to runs none. The notify hook stays
+// installed until the destroy; it only sets a flag nobody waits for any more.
 kafka_common_Error_t* chaos_shutdown_producer(kafka_producer_KafkaProducer_t* kafka,
                                               const kafka_producer_Producer_t* producer,
                                               ChaosProducerState* state, std::thread& pump) {
