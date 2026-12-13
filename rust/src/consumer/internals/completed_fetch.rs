@@ -1463,10 +1463,11 @@ impl ChunkDecode {
     /// which it claims now, are the cursor's to read.
     ///
     /// The cursor awaits a running job before it takes a batch the job reads
-    /// ([`Self::claim_unless_running`], [`Self::wait`]), so no path of the
-    /// cursor finds the job running here; were one to, the cursor would read
-    /// the batch itself, and the job's reading of it would be dropped unseen
-    /// when the cursor lets go of it.
+    /// ([`Self::claim_unless_running`], [`Self::wait`]), so it finds the job
+    /// running here only for a batch it claimed before the job started, which
+    /// the job does not read. Were it to take, from a running job, a batch the
+    /// job reads, it would read the batch itself, and the job's reading of it
+    /// would stay unseen until the whole chunk is let go.
     fn take(&self, index: usize) -> Taken {
         let mut state = self.lock();
         if index < state.claimed || matches!(state.phase, ChunkPhase::Running) {
