@@ -814,11 +814,14 @@ impl KafkaAdminClient {
 
     /// Spawns the background task.
     fn spawn<C: KafkaClient + Send + 'static>(&self, runnable: AdminClientRunnable<C>) {
-        let stopped = self.shared.io_task_stopped.clone();
+        // Cancels `io_task_stopped` when the task ends, however it ends, also when it is dropped
+        // before its first poll: the guard exists before the spawn, and the task owns it. It is
+        // dropped after the runnable and its network client: a task dropped unpolled drops the
+        // pair in order, and a running task binds the guard first.
+        let task = (runnable, self.shared.io_task_stopped.clone().drop_guard());
         let handle = tokio::task::spawn(async move {
-            // Cancels `io_task_stopped` when the task ends, however it ends; declared first, so it
-            // is dropped last, after the runnable and its network client.
-            let _stopped = stopped.drop_guard();
+            let (runnable, stopped) = task;
+            let _stopped = stopped;
             let mut runnable = runnable;
             runnable.run().await;
         });
@@ -6174,6 +6177,20 @@ mod tests {
         let (admin, runnable) =
             KafkaAdminClient::create_for_test(client, cluster, &config, Arc::clone(&time) as Arc<dyn Time>);
         (admin, runnable, time, nodes)
+    }
+
+    /// `io_task_stopped` is cancelled however the I/O task ends, also when the task is dropped
+    /// with its runtime before its first poll: the task owns the guard from the spawn. The task
+    /// is spawned inside `block_on`, which returns before the runtime polls it.
+    #[test]
+    fn test_io_task_stopped_is_cancelled_when_the_task_is_dropped_before_its_first_poll() {
+        let (admin, runnable, _time, _nodes) = env();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async { admin.spawn(runnable) });
+        let stopped = admin.shared.io_task_stopped.clone();
+        assert!(!stopped.is_cancelled(), "the I/O task has not ended");
+        drop(runtime);
+        assert!(stopped.is_cancelled(), "the I/O task was dropped with its runtime");
     }
 
     /// Translated from `KafkaAdminClientTest.testGenerateClientId`.

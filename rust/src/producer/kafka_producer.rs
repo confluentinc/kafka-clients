@@ -1556,11 +1556,14 @@ impl<K, V> KafkaProducer<K, V> {
         let io_thread_name = format!("{} | {}", Self::NETWORK_THREAD_PREFIX, config.client_id);
         let task_log_context = log_context.clone();
         let sender_stopped = CancellationToken::new();
-        let stopped = sender_stopped.clone();
+        // Cancels `sender_stopped` when the task ends, however it ends, also when it is dropped
+        // before its first poll: the guard exists before the spawn, and the task owns it. It is
+        // dropped after the sender and its network client: a task dropped unpolled drops the
+        // pair in order, and a running task binds the guard first.
+        let task = (sender, sender_stopped.clone().drop_guard());
         let sender_handle = tokio::task::spawn(async move {
-            // Cancels `sender_stopped` when the task ends, however it ends; declared first, so it
-            // is dropped last, after the sender and its network client.
-            let _stopped = stopped.drop_guard();
+            let (sender, stopped) = task;
+            let _stopped = stopped;
             let mut sender = sender;
             kafka_debug!(task_log_context, "Starting {} I/O task", io_thread_name);
             sender.run().await;
@@ -4194,6 +4197,25 @@ mod tests {
 
         producer.close().await.unwrap();
         producer.close().await.unwrap();
+    }
+
+    /// `sender_stopped` is cancelled however the sender task ends, also when the task is
+    /// dropped with its runtime before its first poll: the task owns the guard from the spawn.
+    /// The producer is built inside `block_on`, which returns as soon as the build is done,
+    /// before the runtime polls the spawned task.
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn test_sender_stopped_is_cancelled_when_the_task_is_dropped_before_its_first_poll() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let producer = runtime.block_on(async {
+            let config = ProducerConfig::new(&guard_props(&[])).expect("valid config");
+            KafkaProducer::<String, String>::new(config, StringSerializer, StringSerializer).expect("constructs")
+        });
+        let stopped = producer.sender_stopped();
+        assert!(!stopped.is_cancelled(), "the sender task has not ended");
+        drop(runtime);
+        assert!(stopped.is_cancelled(), "the sender task was dropped with its runtime");
+        drop(producer);
     }
 
     /// Translated from `KafkaProducerTest.closeWithNegativeTimestampShouldThrow`.

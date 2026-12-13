@@ -1229,12 +1229,14 @@ impl<K: KafkaClient + Send + 'static> ConsumerNetworkThread<K> {
         stopped: tokio_util::sync::CancellationToken,
     ) -> (tokio::sync::oneshot::Receiver<()>, std::thread::JoinHandle<()>) {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        // Cancels `stopped` when the thread ends, however it ends, also when the thread never
+        // starts: the guard exists before the spawn, and the closure owns it. The thread binds it
+        // first, so it is dropped last, after the thread's runtime.
+        let stopped = stopped.drop_guard();
         let thread_handle = std::thread::Builder::new()
             .name("kafka-consumer-io".into())
             .spawn(move || {
-                // Cancels `stopped` when the thread ends, however it ends; declared first, so it
-                // is dropped last, after the thread's runtime.
-                let _stopped = stopped.drop_guard();
+                let _stopped = stopped;
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
