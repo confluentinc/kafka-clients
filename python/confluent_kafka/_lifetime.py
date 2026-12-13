@@ -68,8 +68,10 @@ Java's daemon I/O thread when the JVM exits without ``close()``.
 
 from __future__ import annotations
 
+import builtins
 import logging
 import queue
+import sys
 import threading
 import time
 import weakref
@@ -168,10 +170,13 @@ class _Retries:
     ``_token`` without blocking. The token is held for as long as a helper
     runs, and only that helper takes from the queue and keeps the pending
     list. A helper that finds nothing pending releases the token first, then
-    looks at the queue once more: a refusal put after that look wins the
-    token and starts a helper; one put before it is seen, and the helper
-    takes the token back if no new helper has. No refusal is left unretried
-    in either order, and nothing a finalizer runs can block."""
+    looks at the queue once more. A refusal put after that look finds the
+    token free (or held by a helper that will take it); one put before the
+    look is seen, and the helper takes the token back unless an ``add`` got
+    it first and starts a helper of its own. Either way some helper takes
+    every queued refusal, and nothing a finalizer runs can block. The one
+    exception is a ``Thread.start()`` that fails: the refusals then stay
+    queued with the token free until the next refusal's ``add``."""
 
     __slots__ = ("_owed", "_queue", "_token")
 
@@ -196,17 +201,16 @@ class _Retries:
         try:
             threading.Thread(target=self._run, name="confluent-kafka-destroy",
                              daemon=True).start()
-        except RuntimeError:  # interpreter shutdown: the process ends anyway
-            self._drop_queued()
+        except RuntimeError as error:
+            # The refusals stay queued and the token is free, so the next
+            # refusal's add starts a helper that takes them. At interpreter
+            # shutdown the process ends anyway; otherwise (a thread limit)
+            # they wait for that next refusal, which is worth a warning.
             self._token.release()
-
-    def _drop_queued(self) -> None:
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                return
-            self._owed.pop()
+            if not _at_shutdown(error):
+                _LOG.warning("Could not start the thread that retries the refused destroys of "
+                             "collected clients (%s); the next refused destroy starts it again",
+                             error)
 
     def _settle(self) -> None:
         """One destroy accepted, or dropped because it raised."""
@@ -244,6 +248,16 @@ class _Retries:
                 except Exception:  # noqa: BLE001 - a helper thread has no caller
                     _LOG.exception("Error destroying a collected client")
                 self._settle()
+
+
+def _at_shutdown(error: RuntimeError) -> bool:
+    """Whether ``Thread.start()`` failed because the interpreter is shutting
+    down (3.13+ raise ``PythonFinalizationError``, 3.12 a ``RuntimeError``
+    saying so) rather than because the OS refused a thread."""
+    finalization = getattr(builtins, "PythonFinalizationError", None)
+    return (sys.is_finalizing()
+            or (finalization is not None and isinstance(error, finalization))
+            or "interpreter shutdown" in str(error))
 
 
 _retries = _Retries()

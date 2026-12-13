@@ -1151,3 +1151,59 @@ def test_a_collection_on_the_destroy_helper_does_not_stop_it() -> None:
         pytest.fail("the steered collection did not end in 30 s", pytrace=False)
     if result.returncode != 0:
         pytest.fail(f"exit {result.returncode}: {result.stdout}{result.stderr}", pytrace=False)
+
+
+def test_a_helper_that_cannot_start_leaves_the_refusals_to_the_next_one(
+        monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    # A thread limit makes Thread.start() raise "can't start new thread" while
+    # the process goes on: the refusal stays queued, a WARNING says so, and the
+    # next refusal's helper retries both.
+    import types
+
+    from confluent_kafka import _lifetime
+
+    fail = [True]
+
+    class FlakyThread(threading.Thread):
+        def start(self) -> None:
+            if fail[0]:
+                fail[0] = False
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    retries = _lifetime._Retries()  # noqa: SLF001
+    monkeypatch.setattr(_lifetime, "_retries", retries)
+    monkeypatch.setattr(_lifetime, "threading",
+                        types.SimpleNamespace(Thread=FlakyThread, Lock=threading.Lock))
+    release = threading.Event()
+    accepted: list[str] = []
+    both = threading.Event()
+
+    def refused_until_release(name: str) -> Callable[[], bool]:
+        def destroy() -> bool:
+            if not release.is_set():
+                return False
+            accepted.append(name)
+            if len(accepted) == 2:
+                both.set()
+            return True
+        return destroy
+
+    with caplog.at_level("WARNING", logger="confluent_kafka"):
+        first = _Owner()
+        _lifetime.attach_destroy(first, refused_until_release("first"), lambda: None)
+        del first
+        gc.collect()
+        assert retries.busy()
+        assert not fail[0]
+        second = _Owner()
+        _lifetime.attach_destroy(second, refused_until_release("second"), lambda: None)
+        del second
+        gc.collect()
+        release.set()
+        assert both.wait(WAIT)
+    assert sorted(accepted) == ["first", "second"]
+    _wait_for(lambda: not retries.busy())
+    assert [r.getMessage() for r in caplog.records] == [
+        "Could not start the thread that retries the refused destroys of collected clients "
+        "(can't start new thread); the next refused destroy starts it again"]
