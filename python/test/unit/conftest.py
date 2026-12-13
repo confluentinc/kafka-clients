@@ -42,24 +42,53 @@ _SESSION_SETTLE_S = 10.0
 _XFAIL_LEFTOVERS: dict[str, Any] = {"clients": 0, "threads": set()}
 
 
-def _settled_counters() -> tuple[int, int, int]:
+# The first settle check that timed out (``settle_counters``): what it saw,
+# and whether a test already failed with it. Later checks do not wait again.
+_SETTLE_TIMEOUT: dict[str, Any] = {"message": None, "reported": False}
+
+
+def settle_counters() -> tuple[tuple[int, int, int], str | None]:
     """The lifetime counters once the clients earlier tests dropped are
     destroyed and freed (bounded by ``_SESSION_SETTLE_S``): a closed client's
     pump runs until its destroy, and its struct is freed when the pump lets go
     of it, so a count taken earlier would credit those frees to the test. A
     destroy the core refused is retried with a backoff that can leave the
     counters unchanged for longer than one sample interval, so the counters
-    count as settled only once no refused destroy is still to be retried."""
+    count as settled only once no refused destroy is still to be retried.
+
+    Returns the counters and, from the first check that timed out, what it
+    saw; that check is the only one that waits for it: the later ones sample
+    once and return, and the session check reports it if no test did."""
+    if _SETTLE_TIMEOUT["message"] is not None:
+        gc.collect()
+        return _lib._lifetime_counters(), None  # noqa: SLF001
     deadline = time.monotonic() + _SESSION_SETTLE_S
     previous = None
     while True:
         gc.collect()
         now = _lib._lifetime_counters()  # noqa: SLF001
-        settled = now == previous and now[1] == now[2] and not _lifetime._retries.busy()  # noqa: SLF001
-        if settled or time.monotonic() > deadline:
-            return now
+        busy = _lifetime._retries.busy()  # noqa: SLF001
+        if now == previous and now[1] == now[2] and not busy:
+            return now, None
+        if time.monotonic() > deadline:
+            created, destroyed, freed = now
+            counters = f"created {created}, destroyed {destroyed}, freed {freed}"
+            if busy:
+                message = (f"a collected client's destroy is still refused after "
+                           f"{_SESSION_SETTLE_S:.0f} s: the destroy helper thread is still "
+                           f"retrying it ({counters})")
+            else:
+                message = (f"the lifetime counters did not settle in {_SESSION_SETTLE_S:.0f} s "
+                           f"({counters})")
+            _SETTLE_TIMEOUT["message"] = message
+            return now, message
         previous = now
         time.sleep(0.05)
+
+
+def _settled_counters() -> tuple[int, int, int]:
+    """``settle_counters``' counters; a timeout is left to the session check."""
+    return settle_counters()[0]
 
 
 @pytest.fixture(autouse=True)
@@ -85,6 +114,10 @@ def no_client_outlives_the_session() -> Iterator[None]:
     an xfail-marked test left, ``_xfail_leftovers``)."""
     baseline = {t.ident for t in threading.enumerate()}
     yield
+    if _SETTLE_TIMEOUT["message"] is not None and not _SETTLE_TIMEOUT["reported"]:
+        # A settle check of an xfail-marked test timed out, and no test failed with it.
+        pytest.fail(f"a settle check timed out during the session: {_SETTLE_TIMEOUT['message']}",
+                    pytrace=False)
     deadline = time.monotonic() + _SESSION_SETTLE_S
     while True:
         gc.collect()

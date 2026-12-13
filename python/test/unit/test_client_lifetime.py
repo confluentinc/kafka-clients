@@ -65,6 +65,7 @@ from confluent_kafka.producer import (
     AsyncKafkaProducer, KafkaProducer, ProducerRecord, RecordMetadata,
 )
 
+from .conftest import _SETTLE_TIMEOUT, settle_counters
 from .test_producer_send_path import ACKNOWLEDGED, NOT_IN_A_TRANSACTION, FakeSendCb
 
 UNREACHABLE = {"bootstrap.servers": "127.0.0.1:59999", "max.block.ms": 100}
@@ -85,17 +86,13 @@ def _quiet_counters() -> None:
     """Start once the clients earlier tests dropped are collected and
     destroyed, so the counters move only with this test's clients: none of
     their destroys is still to be retried, as a backed-off retry can leave the
-    counters unchanged for longer than one sample interval."""
-    deadline = time.monotonic() + WAIT
-    previous = None
-    while True:
-        gc.collect()
-        now = _counters()
-        if now == previous and now[1] == now[2] and not _lifetime._retries.busy():  # noqa: SLF001
-            return
-        assert time.monotonic() < deadline
-        previous = now
-        time.sleep(0.05)
+    counters unchanged for longer than one sample interval. The first check
+    that times out fails its test with what it saw; the later ones do not
+    wait (``conftest.settle_counters``)."""
+    _, timed_out = settle_counters()
+    if timed_out is not None:
+        _SETTLE_TIMEOUT["reported"] = True
+        pytest.fail(timed_out, pytrace=False)
 
 
 def _collect() -> float:
@@ -1062,8 +1059,9 @@ def test_a_refused_destroy_keeps_the_retries_busy_until_accepted() -> None:
     # is still to be retried.
     from confluent_kafka import _lifetime
 
+    if _SETTLE_TIMEOUT["message"] is not None:
+        pytest.skip("another destroy is still refused, so busy() cannot turn False")
     retries = _lifetime._retries  # noqa: SLF001
-    assert not retries.busy()
     release = threading.Event()
     accepted = threading.Event()
 
