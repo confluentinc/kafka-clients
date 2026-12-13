@@ -69,6 +69,7 @@ Java's daemon I/O thread when the JVM exits without ``close()``.
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 import weakref
@@ -154,68 +155,95 @@ class _Refused:
 class _Retries:
     """The destroys the core refused for the moment, retried on one daemon
     helper thread, each when its backed-off wait is over (``_Refused``); the
-    thread ends once none is left. It waits on a condition, which releases the
+    thread ends once none is left, and the next refusal starts another. The
+    helper waits on the hand-over queue with a timeout, which releases the
     GIL, and a new refusal wakes it, so its first attempt is not delayed by
-    the longer wait of an older one."""
+    the longer wait of an older one.
 
-    __slots__ = ("_cond", "_pending", "_running")
+    ``add`` runs in a finalizer, so on whatever thread runs a collection or
+    drops a client: the helper thread too, in the middle of any allocation it
+    makes. So ``add`` takes no lock that could already be held: it counts the
+    destroy in ``_owed``, puts it on ``_queue`` (``queue.SimpleQueue.put`` is
+    reentrant and safe in a finalizer) and starts a helper only if it wins
+    ``_token`` without blocking. The token is held for as long as a helper
+    runs, and only that helper takes from the queue and keeps the pending
+    list. A helper that finds nothing pending releases the token first, then
+    looks at the queue once more: a refusal put after that look wins the
+    token and starts a helper; one put before it is seen, and the helper
+    takes the token back if no new helper has. No refusal is left unretried
+    in either order, and nothing a finalizer runs can block."""
+
+    __slots__ = ("_owed", "_queue", "_token")
 
     def __init__(self) -> None:
-        self._cond = threading.Condition(threading.Lock())
-        self._pending: list[_Refused] = []
-        self._running = False
+        self._queue: queue.SimpleQueue[_Refused] = queue.SimpleQueue()
+        self._token = threading.Lock()
+        # One item per destroy refused and not yet accepted or dropped:
+        # list.append and list.pop are atomic and take no lock of ours.
+        self._owed: list[None] = []
+
+    def busy(self) -> bool:
+        """Whether a refused destroy is still to be retried: from its
+        ``add`` until it is accepted, or dropped because it raised. Reads
+        without a lock, so it answers even if the helper is stuck."""
+        return bool(self._owed)
 
     def add(self, refused: _Refused) -> None:
-        with self._cond:
-            self._pending.append(refused)
-            if self._running:
-                self._cond.notify()
-                return
-            self._running = True
+        self._owed.append(None)
+        self._queue.put(refused)
+        if not self._token.acquire(blocking=False):
+            return  # the running helper takes it
         try:
             threading.Thread(target=self._run, name="confluent-kafka-destroy",
                              daemon=True).start()
         except RuntimeError:  # interpreter shutdown: the process ends anyway
-            with self._cond:
-                self._running = False
-                self._pending.clear()
+            self._drop_queued()
+            self._token.release()
 
-    def busy(self) -> bool:
-        """Whether a refused destroy is still to be retried: pending, or being
-        attempted on the helper thread."""
-        with self._cond:
-            return self._running
-
-    def _due(self) -> list[_Refused]:
-        """Wait until at least one pending destroy is due, then take the due
-        ones off the list. The condition is held."""
+    def _drop_queued(self) -> None:
         while True:
-            now = time.monotonic()
-            due = min(refused.due for refused in self._pending)
-            if due <= now:
-                break
-            self._cond.wait(due - now)
-        batch = [refused for refused in self._pending if refused.due <= now]
-        self._pending = [refused for refused in self._pending if refused.due > now]
-        return batch
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                return
+            self._owed.pop()
+
+    def _settle(self) -> None:
+        """One destroy accepted, or dropped because it raised."""
+        self._owed.pop()
 
     def _run(self) -> None:
+        """The helper thread, holding ``_token`` until it returns."""
+        pending: list[_Refused] = []
         while True:
-            with self._cond:
-                batch = self._due()
-            left: list[_Refused] = []
-            for refused in batch:
+            if not pending:
+                self._token.release()
+                if self._queue.empty() or not self._token.acquire(blocking=False):
+                    return
+            else:
+                wait = min(refused.due for refused in pending) - time.monotonic()
+                if wait > 0:
+                    try:
+                        pending.append(self._queue.get(timeout=wait))
+                    except queue.Empty:
+                        pass
+            while True:
+                try:
+                    pending.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            now = time.monotonic()
+            due = [refused for refused in pending if refused.due <= now]
+            pending = [refused for refused in pending if refused.due > now]
+            for refused in due:
                 try:
                     if not refused.attempt():
                         refused.back_off(time.monotonic())
-                        left.append(refused)
+                        pending.append(refused)
+                        continue
                 except Exception:  # noqa: BLE001 - a helper thread has no caller
                     _LOG.exception("Error destroying a collected client")
-            with self._cond:
-                self._pending.extend(left)
-                if not self._pending:
-                    self._running = False
-                    return
+                self._settle()
 
 
 _retries = _Retries()

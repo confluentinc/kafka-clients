@@ -1083,3 +1083,73 @@ def test_a_refused_destroy_keeps_the_retries_busy_until_accepted() -> None:
     release.set()
     assert accepted.wait(WAIT)
     _wait_for(lambda: not retries.busy())
+
+
+# A collection steered onto the destroy helper thread, in a child process so
+# that a deadlock there cannot hang the session: automatic collection is off
+# while the garbage is made, then the threshold is 1 and the main thread only
+# sleeps, so the helper's next allocation runs the collection, which finalizes
+# owners in reference cycles whose destroys are refused.
+_STEERED_COLLECTION = """
+import gc, os, sys, threading, time
+from confluent_kafka import _lifetime
+
+class Owner:
+    pass
+
+release = threading.Event()
+accepted = []
+lock = threading.Lock()
+
+def destroy():
+    if not release.is_set():
+        return False
+    with lock:
+        accepted.append(1)
+    return True
+
+gc.disable()
+first = Owner()
+_lifetime.attach_destroy(first, destroy, lambda: None)
+del first
+for _ in range(3):
+    owner = Owner()
+    owner.me = owner
+    _lifetime.attach_destroy(owner, destroy, lambda: None)
+    del owner
+gc.set_threshold(1)
+gc.enable()
+time.sleep(1.0)
+gc.set_threshold(700)
+release.set()
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    gc.collect()
+    if len(accepted) == 4:
+        break
+    time.sleep(0.01)
+if len(accepted) != 4:
+    print(f"{len(accepted)} of 4 refused destroys accepted 5 s after the refusals ended: "
+          "the destroy helper thread is stuck", flush=True)
+    os._exit(1)
+cycle = Owner()
+cycle.me = cycle
+del cycle
+if gc.collect() == 0:
+    print("gc.collect() no longer collects a reference cycle", flush=True)
+    os._exit(1)
+os._exit(0)
+"""
+
+
+def test_a_collection_on_the_destroy_helper_does_not_stop_it() -> None:
+    import subprocess
+
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    try:
+        result = subprocess.run([sys.executable, "-c", _STEERED_COLLECTION], env=env,
+                                capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the steered collection did not end in 30 s", pytrace=False)
+    if result.returncode != 0:
+        pytest.fail(f"exit {result.returncode}: {result.stdout}{result.stderr}", pytrace=False)
