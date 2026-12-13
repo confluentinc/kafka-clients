@@ -180,6 +180,12 @@ class _Retries:
                 self._running = False
                 self._pending.clear()
 
+    def busy(self) -> bool:
+        """Whether a refused destroy is still to be retried: pending, or being
+        attempted on the helper thread."""
+        with self._cond:
+            return self._running
+
     def _due(self) -> list[_Refused]:
         """Wait until at least one pending destroy is due, then take the due
         ones off the list. The condition is held."""

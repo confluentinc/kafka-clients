@@ -25,6 +25,8 @@ from typing import Any
 import _confluentkafka as _lib  # type: ignore[import-not-found]
 import pytest
 
+from confluent_kafka import _lifetime
+
 # How long a held completion waits for its release.
 _HOLD_TIMEOUT = 10.0
 
@@ -44,13 +46,17 @@ def _settled_counters() -> tuple[int, int, int]:
     """The lifetime counters once the clients earlier tests dropped are
     destroyed and freed (bounded by ``_SESSION_SETTLE_S``): a closed client's
     pump runs until its destroy, and its struct is freed when the pump lets go
-    of it, so a count taken earlier would credit those frees to the test."""
+    of it, so a count taken earlier would credit those frees to the test. A
+    destroy the core refused is retried with a backoff that can leave the
+    counters unchanged for longer than one sample interval, so the counters
+    count as settled only once no refused destroy is still to be retried."""
     deadline = time.monotonic() + _SESSION_SETTLE_S
     previous = None
     while True:
         gc.collect()
         now = _lib._lifetime_counters()  # noqa: SLF001
-        if (now == previous and now[1] == now[2]) or time.monotonic() > deadline:
+        settled = now == previous and now[1] == now[2] and not _lifetime._retries.busy()  # noqa: SLF001
+        if settled or time.monotonic() > deadline:
             return now
         previous = now
         time.sleep(0.05)

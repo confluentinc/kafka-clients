@@ -53,7 +53,7 @@ from typing import Any
 import _confluentkafka as _lib  # type: ignore[import-not-found]
 import pytest
 
-from confluent_kafka import ExecutionError, IllegalStateError
+from confluent_kafka import ExecutionError, IllegalStateError, _lifetime
 from confluent_kafka.admin import Admin, AsyncAdmin, ListTopicsOptions
 from confluent_kafka.common import TopicPartition
 from confluent_kafka.common.errors import InvalidGroupIdError
@@ -83,13 +83,15 @@ def _counters() -> tuple[int, int, int]:
 @pytest.fixture(autouse=True)
 def _quiet_counters() -> None:
     """Start once the clients earlier tests dropped are collected and
-    destroyed, so the counters move only with this test's clients."""
+    destroyed, so the counters move only with this test's clients: none of
+    their destroys is still to be retried, as a backed-off retry can leave the
+    counters unchanged for longer than one sample interval."""
     deadline = time.monotonic() + WAIT
     previous = None
     while True:
         gc.collect()
         now = _counters()
-        if now == previous and now[1] == now[2]:
+        if now == previous and now[1] == now[2] and not _lifetime._retries.busy():  # noqa: SLF001
             return
         assert time.monotonic() < deadline
         previous = now
@@ -1051,3 +1053,33 @@ def test_a_long_refusal_is_retried_a_few_times_a_second() -> None:
     gc.collect()
     assert accepted.wait(WAIT)
     assert 2 <= len(attempts) <= 40, len(attempts)
+
+
+def test_a_refused_destroy_keeps_the_retries_busy_until_accepted() -> None:
+    # What the settle checks (_quiet_counters, conftest's _settled_counters)
+    # wait for: a backed-off retry can leave the counters unchanged for longer
+    # than their sample interval, so they also wait until no refused destroy
+    # is still to be retried.
+    from confluent_kafka import _lifetime
+
+    retries = _lifetime._retries  # noqa: SLF001
+    assert not retries.busy()
+    release = threading.Event()
+    accepted = threading.Event()
+
+    def destroy() -> bool:
+        if not release.is_set():
+            return False
+        accepted.set()
+        return True
+
+    owner = _Owner()
+    _lifetime.attach_destroy(owner, destroy, lambda: None)
+    del owner
+    gc.collect()
+    # Refused for as long as the test holds the release, past the backoff cap.
+    time.sleep(2 * _lifetime._RETRY_MAX_S)  # noqa: SLF001
+    assert retries.busy()
+    release.set()
+    assert accepted.wait(WAIT)
+    _wait_for(lambda: not retries.busy())
