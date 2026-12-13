@@ -56,12 +56,13 @@ def settle_counters() -> tuple[tuple[int, int, int], str | None]:
     counters unchanged for longer than one sample interval, so the counters
     count as settled only once no refused destroy is still to be retried.
 
-    Returns the counters and, from the first check that timed out, what it
-    saw; that check is the only one that waits for it: the later ones sample
-    once and return, and the session check reports it if no test did."""
+    Returns the counters and, once a check has timed out, what that check
+    saw; it is the only one that waits for it: the later ones sample once and
+    return it again, so a lifetime test reports it if an xfail-marked test's
+    check saw it first, and the session check reports it if no test did."""
     if _SETTLE_TIMEOUT["message"] is not None:
         gc.collect()
-        return _lib._lifetime_counters(), None  # noqa: SLF001
+        return _lib._lifetime_counters(), _SETTLE_TIMEOUT["message"]  # noqa: SLF001
     deadline = time.monotonic() + _SESSION_SETTLE_S
     previous = None
     while True:
@@ -105,19 +106,29 @@ def _xfail_leftovers(request: pytest.FixtureRequest) -> Iterator[None]:
     _XFAIL_LEFTOVERS["threads"] |= {t.ident for t in threading.enumerate()} - threads
 
 
+# The threads alive when the session's tests started, recorded by
+# ``_session_baseline``; ``None`` when no test ran.
+_SESSION_BASELINE: dict[str, set[int | None] | None] = {"threads": None}
+
+
 @pytest.fixture(scope="session", autouse=True)
-def no_client_outlives_the_session() -> Iterator[None]:
+def _session_baseline() -> None:
+    _SESSION_BASELINE["threads"] = {t.ident for t in threading.enumerate()}
+
+
+def _session_check() -> str | None:
     """Every native client the session created is destroyed and freed by its
     end, once nothing refers to it (the garbage collector destroys a client,
     never ``close()``: ``confluent_kafka._lifetime``), and the threads the
     clients started have ended, back to the session's baseline (but for what
-    an xfail-marked test left, ``_xfail_leftovers``)."""
-    baseline = {t.ident for t in threading.enumerate()}
-    yield
+    an xfail-marked test left, ``_xfail_leftovers``); and no settle check timed
+    out without a test failing with it. What went wrong, or ``None``."""
+    baseline = _SESSION_BASELINE["threads"]
+    if baseline is None:
+        return None
     if _SETTLE_TIMEOUT["message"] is not None and not _SETTLE_TIMEOUT["reported"]:
         # A settle check of an xfail-marked test timed out, and no test failed with it.
-        pytest.fail(f"a settle check timed out during the session: {_SETTLE_TIMEOUT['message']}",
-                    pytrace=False)
+        return f"a settle check timed out during the session: {_SETTLE_TIMEOUT['message']}"
     deadline = time.monotonic() + _SESSION_SETTLE_S
     while True:
         gc.collect()
@@ -126,12 +137,29 @@ def no_client_outlives_the_session() -> Iterator[None]:
         extra = [t for t in threading.enumerate() if t.ident not in baseline
                  and t.ident not in _XFAIL_LEFTOVERS["threads"] and t.is_alive()]
         if destroyed == freed and created - freed <= allowed and not extra:
-            return
+            return None
         if time.monotonic() > deadline:
-            pytest.fail(f"clients outlived the session: created {created}, destroyed {destroyed}, "
-                        f"freed {freed} (xfail tests may leave {allowed}); threads left: "
-                        f"{[t.name for t in extra]}", pytrace=False)
+            return (f"clients outlived the session: created {created}, destroyed {destroyed}, "
+                    f"freed {freed} (xfail tests may leave {allowed}); threads left: "
+                    f"{[t.name for t in extra]}")
         time.sleep(0.05)
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Runs ``_session_check`` once every test is torn down. A hook, not a
+    session fixture's teardown: pytest reports that teardown as the last
+    test's, and an xfail-marked last test would turn the failure into an
+    XFAIL."""
+    problem = _session_check()
+    if problem is None:
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.ensure_newline()
+        reporter.write_line(f"SESSION CHECK FAILED: {problem}", red=True, bold=True)
+    else:
+        sys.stderr.write(f"SESSION CHECK FAILED: {problem}\n")
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture(autouse=True)

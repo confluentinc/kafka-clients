@@ -87,10 +87,11 @@ def _quiet_counters() -> None:
     destroyed, so the counters move only with this test's clients: none of
     their destroys is still to be retried, as a backed-off retry can leave the
     counters unchanged for longer than one sample interval. The first check
-    that times out fails its test with what it saw; the later ones do not
-    wait (``conftest.settle_counters``)."""
+    that times out fails its test with what it saw, as does the first one
+    after an xfail-marked test's check timed out; the later ones do not wait
+    (``conftest.settle_counters``)."""
     _, timed_out = settle_counters()
-    if timed_out is not None:
+    if timed_out is not None and not _SETTLE_TIMEOUT["reported"]:
         _SETTLE_TIMEOUT["reported"] = True
         pytest.fail(timed_out, pytrace=False)
 
@@ -1106,6 +1107,15 @@ def destroy():
         accepted.append(1)
     return True
 
+# The collections the steering puts on the helper: none would mean this
+# script no longer exercises the path.
+on_helper = []
+
+def probe(phase, info):
+    if phase == "start" and threading.current_thread().name == "confluent-kafka-destroy":
+        on_helper.append(1)
+
+gc.callbacks.append(probe)
 gc.disable()
 first = Owner()
 _lifetime.attach_destroy(first, destroy, lambda: None)
@@ -1119,6 +1129,7 @@ gc.set_threshold(1)
 gc.enable()
 time.sleep(1.0)
 gc.set_threshold(700)
+gc.callbacks.remove(probe)
 release.set()
 deadline = time.monotonic() + 5.0
 while time.monotonic() < deadline:
@@ -1126,6 +1137,9 @@ while time.monotonic() < deadline:
     if len(accepted) == 4:
         break
     time.sleep(0.01)
+if not on_helper:
+    print("no collection ran on the destroy helper thread: the steering missed it", flush=True)
+    os._exit(1)
 if len(accepted) != 4:
     print(f"{len(accepted)} of 4 refused destroys accepted 5 s after the refusals ended: "
           "the destroy helper thread is stuck", flush=True)
