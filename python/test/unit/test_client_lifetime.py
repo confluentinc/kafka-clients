@@ -825,10 +825,11 @@ def test_an_unclosed_asyncio_consumer_its_listener_refers_to_is_collected_and_de
         await c.subscribe(topics=["topic"], callback=_Listener(c))
         ref = weakref.ref(c)
         del c
-        gc.collect()
         return ref
 
-    assert asyncio.run(body())() is None
+    # Collected once the loop that ran it holds nothing of it any more.
+    ref = asyncio.run(body())
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
     _wait_for(lambda: _counters()[1] == destroyed + 1)
 
 
@@ -861,10 +862,10 @@ def test_an_unclosed_asyncio_consumer_a_failed_commit_callback_refers_to_is_coll
         refused.value.__traceback__ = None
         ref = weakref.ref(c)
         del c, refused
-        gc.collect()
         return ref
 
-    assert asyncio.run(body())() is None
+    ref = asyncio.run(body())
+    _wait_for(lambda: (gc.collect(), ref() is None)[1])
     _wait_for(lambda: _counters()[1] == destroyed + 1)
 
 
