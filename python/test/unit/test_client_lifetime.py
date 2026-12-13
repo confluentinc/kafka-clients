@@ -1013,3 +1013,41 @@ def test_a_destroy_refused_too_long_warns_once(
         "A collected client's destroy has been refused for more than 0 s (it still owes "
         "callbacks, or one of its calls or hooks still runs); retrying"]
 
+
+def test_a_refused_destroy_backs_off_from_a_millisecond_to_the_cap() -> None:
+    # Each wait is twice the last, from _RETRY_S up to _RETRY_MAX_S.
+    from confluent_kafka import _lifetime
+
+    refused = _lifetime._Refused(lambda: False, lambda: None)  # noqa: SLF001
+    delays = [refused.delay]
+    for _ in range(9):
+        refused.back_off(0.0)
+        delays.append(refused.delay)
+        assert refused.due == refused.delay
+    assert delays == [0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.064, 0.064, 0.064]
+    assert _lifetime._RETRY_S == 0.001  # noqa: SLF001
+    assert _lifetime._RETRY_MAX_S == 0.064  # noqa: SLF001
+
+
+def test_a_long_refusal_is_retried_a_few_times_a_second() -> None:
+    # A refusal lasting half a second: with the backoff, the helper tries
+    # about a dozen times (a slower machine, fewer), not every millisecond.
+    from confluent_kafka import _lifetime
+
+    attempts: list[float] = []
+    accepted = threading.Event()
+    refused_until = time.monotonic() + 0.5
+
+    def destroy() -> bool:
+        attempts.append(time.monotonic())
+        if attempts[-1] < refused_until:
+            return False
+        accepted.set()
+        return True
+
+    owner = _Owner()
+    _lifetime.attach_destroy(owner, destroy, lambda: None)
+    del owner
+    gc.collect()
+    assert accepted.wait(WAIT)
+    assert 2 <= len(attempts) <= 40, len(attempts)

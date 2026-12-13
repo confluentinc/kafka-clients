@@ -50,10 +50,13 @@ Python waits for: a forced close's completion, a late completion whose waiter
 is gone), while one of the extension's functions (the notify hook) runs on one
 of the client's threads, or inside a call or a callback of the same client (a
 drain of its callbacks included); the finalizer does not wait for that: it
-hands the destroy to a helper thread, which, every millisecond until the
-destroy is accepted, runs the client's queued callbacks (its
-``__execute_callbacks``: the handle stays valid after a refused destroy, and
-once the client is collected nothing else runs them) and tries again. A
+hands the destroy to a helper thread, which, until the destroy is accepted,
+runs the client's queued callbacks (its ``__execute_callbacks``: the handle
+stays valid after a refused destroy, and once the client is collected nothing
+else runs them) and tries again: first after a millisecond, then backing off,
+each wait twice the last, up to ``_RETRY_MAX_S``, so a short refusal (a hook
+call in flight) ends at once and a long one (an operation the core keeps
+until its timeout) costs a few wake-ups a second. A
 destroy still refused after ``_WARN_AFTER_S`` is logged once at WARNING on the
 ``confluent_kafka`` logger, and retried all the same.
 
@@ -76,8 +79,10 @@ __all__ = ["attach_destroy"]
 
 _LOG = logging.getLogger("confluent_kafka")
 
-# How long the helper thread waits between two attempts at a refused destroy.
+# How long the helper thread waits before its first attempt at a refused
+# destroy; each later wait is twice the last, up to _RETRY_MAX_S.
 _RETRY_S = 0.001
+_RETRY_MAX_S = 0.064
 
 # How long a destroy may stay refused before the helper logs it, once.
 _WARN_AFTER_S = 5.0
@@ -111,13 +116,22 @@ class _Refused:
     """A destroy the core refused, with the drain run before each retry and
     when it was first refused."""
 
-    __slots__ = ("destroy", "drain", "since", "warned")
+    __slots__ = ("delay", "destroy", "drain", "due", "since", "warned")
 
     def __init__(self, destroy: Callable[[], bool], drain: Callable[[], object]) -> None:
         self.destroy = destroy
         self.drain = drain
         self.since = time.monotonic()
         self.warned = False
+        # The wait before the next attempt, and when that attempt is due.
+        self.delay = _RETRY_S
+        self.due = self.since + self.delay
+
+    def back_off(self, now: float) -> None:
+        """Schedule the next attempt after a refused one: twice the last
+        wait, at most ``_RETRY_MAX_S``."""
+        self.delay = min(self.delay * 2, _RETRY_MAX_S)
+        self.due = now + self.delay
 
     def attempt(self) -> bool:
         """Run the client's queued callbacks, then try the destroy again;
@@ -139,42 +153,59 @@ class _Refused:
 
 class _Retries:
     """The destroys the core refused for the moment, retried on one daemon
-    helper thread, which ends once none is left."""
+    helper thread, each when its backed-off wait is over (``_Refused``); the
+    thread ends once none is left. It waits on a condition, which releases the
+    GIL, and a new refusal wakes it, so its first attempt is not delayed by
+    the longer wait of an older one."""
 
-    __slots__ = ("_lock", "_pending", "_running")
+    __slots__ = ("_cond", "_pending", "_running")
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._cond = threading.Condition(threading.Lock())
         self._pending: list[_Refused] = []
         self._running = False
 
     def add(self, refused: _Refused) -> None:
-        with self._lock:
+        with self._cond:
             self._pending.append(refused)
             if self._running:
+                self._cond.notify()
                 return
             self._running = True
         try:
             threading.Thread(target=self._run, name="confluent-kafka-destroy",
                              daemon=True).start()
         except RuntimeError:  # interpreter shutdown: the process ends anyway
-            with self._lock:
+            with self._cond:
                 self._running = False
                 self._pending.clear()
 
+    def _due(self) -> list[_Refused]:
+        """Wait until at least one pending destroy is due, then take the due
+        ones off the list. The condition is held."""
+        while True:
+            now = time.monotonic()
+            due = min(refused.due for refused in self._pending)
+            if due <= now:
+                break
+            self._cond.wait(due - now)
+        batch = [refused for refused in self._pending if refused.due <= now]
+        self._pending = [refused for refused in self._pending if refused.due > now]
+        return batch
+
     def _run(self) -> None:
         while True:
-            time.sleep(_RETRY_S)
-            with self._lock:
-                batch, self._pending = self._pending, []
+            with self._cond:
+                batch = self._due()
             left: list[_Refused] = []
             for refused in batch:
                 try:
                     if not refused.attempt():
+                        refused.back_off(time.monotonic())
                         left.append(refused)
                 except Exception:  # noqa: BLE001 - a helper thread has no caller
                     _LOG.exception("Error destroying a collected client")
-            with self._lock:
+            with self._cond:
                 self._pending.extend(left)
                 if not self._pending:
                     self._running = False
