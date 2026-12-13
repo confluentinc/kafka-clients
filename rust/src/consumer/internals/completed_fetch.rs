@@ -1108,7 +1108,10 @@ enum BatchRead {
     /// The codec failed to open the stream.
     OpenFailed(io::Error),
     /// The job panicked on the batch: resumed on the cursor's task when it
-    /// installs the batch.
+    /// installs the batch, so `poll()` panics (an `IllegalStateError` through
+    /// the C FFI). Deliberate: a panic there is a bug of the decoding ahead,
+    /// which stays loud rather than being hidden by the cursor reading the
+    /// batch itself.
     Panicked(Box<dyn Any + Send + 'static>),
 }
 
