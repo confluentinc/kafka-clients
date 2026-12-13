@@ -1681,7 +1681,7 @@ struct DecodableBatch {
 /// cursor or, given up, its memory is freed ([`ChunkDecode`]). A fetch,
 /// whether it waits in the buffer or is being read, holds one slot per chunk
 /// it decodes ahead, up to the budget's [`Self::max_chunks`]; a fetch parked
-/// because its partition is paused holds none. The budget also carries the
+/// because its partition is paused holds no slot. The budget also carries the
 /// smallest chunk decoded ahead ([`DECODE_AHEAD_MIN_CHUNK_BYTES`] for a
 /// consumer), so a test sets the whole policy.
 ///
@@ -1694,8 +1694,16 @@ struct DecodableBatch {
 /// however the slots are spread over the fetches: with 8 threads, 32 MiB plus
 /// 8 decoders. On top of it come the
 /// batches the application has installed, one per fetch it has read (the
-/// stream's decoder and read buffer, and up to [`DECODE_AHEAD_MAX_BYTES`] of
-/// chunk not yet handed out), and the chunks of the records it holds.
+/// stream's decoder and read buffer, or the whole chunk of a batch decoded
+/// ahead, at most [`DECODE_AHEAD_MAX_BYTES`]), and the chunks of the records
+/// it holds.
+///
+/// The budget does not count a paused partition's installed batch either: each
+/// paused partition whose cursor stands in a batch decoded ahead keeps that
+/// batch's whole chunk, at most [`DECODE_AHEAD_MAX_BYTES`] plus one record,
+/// until it is resumed and read past the batch
+/// ([`CompletedFetch::park_decode_ahead`]), so this grows with the number of
+/// partitions paused that way.
 pub(crate) struct DecodeBudget {
     free: AtomicUsize,
     /// The smallest chunk of batches decoded ahead, by their size on the
@@ -2090,6 +2098,12 @@ impl CompletedFetch {
     /// for the fetches the application reads, and decodes nothing ahead until
     /// the application reads the fetch again (`fetch_records`). The batch the
     /// cursor has installed is kept, so no record is lost or read twice.
+    ///
+    /// When that batch was decoded ahead, its records are a slice of its
+    /// chunk's output, so the parked fetch keeps the whole chunk until the
+    /// partition is resumed and the cursor reads past the batch: at most
+    /// [`DECODE_AHEAD_MAX_BYTES`] plus one record per paused partition, which
+    /// the [`DecodeBudget`] does not count, as its slot has come back.
     pub(crate) fn park_decode_ahead(&mut self) {
         self.clear_decodes();
         self.decode_parked = true;
