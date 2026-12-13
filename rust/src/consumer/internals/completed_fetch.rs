@@ -1197,6 +1197,17 @@ struct ChunkState {
 /// cursor claimed, so the cursor never blocks on a pool thread, and
 /// [`Self::take`] never waits. The mutex is a leaf lock, and the job runs
 /// outside it.
+///
+/// That wait is for the whole job, not for the one batch: the job publishes
+/// its batches only when it ends. So `poll()` can wait for a running chunk
+/// even when it already holds records and needs only one more, or has a
+/// zero timeout, and a `wakeup()` waits as long, since neither is raced
+/// against the wait. The wait is bounded by one chunk's decoding, at most
+/// [`DECODE_AHEAD_MAX_BYTES`] of output plus one record (a few milliseconds of
+/// gzip), at most once per chunk, and it never hangs. A checksum failure of
+/// the chunk's first batch is likewise reported only once the job has ended.
+/// Java decodes inline, only as far as the records `poll()` returns, so its
+/// overrun of the timeout is at most that decoding.
 struct ChunkDecode {
     state: Mutex<ChunkState>,
     inputs: Vec<DecodeInput>,
@@ -2449,7 +2460,9 @@ impl CompletedFetch {
                     // `advance_to_next_fetched_record` comes back here
                     // whenever it reaches such a batch, after skipping control
                     // records, records before the fetch offset or an aborted
-                    // batch.
+                    // batch. This waits for the chunk's whole job, whatever
+                    // the poll's timeout and with no `wakeup()` raced against
+                    // it: at most one chunk's decoding ([`ChunkDecode`]).
                     if let Some(pending) = self.pending_decode_of_next_batch() {
                         pending.wait().await;
                     }
