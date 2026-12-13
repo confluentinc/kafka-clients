@@ -94,6 +94,9 @@ typedef struct {
     CallbackQueue queue;                       // notify hook, tsfn, drain, liveness
     int destroying;                            // KafkaProducer_destroy_err began: no report from now on
     SendCtx* orphans;                          // contexts of sends that failed at hand-over
+    // A close made outside the drain completed: the core joined its I/O task,
+    // so no orphan's delivery callback can fire any more (close_on_complete).
+    int orphans_settled;
     SendCtx* awaiting;                         // contexts whose callback's Promise has not settled
     SendCtx* current;                          // the context whose callback runs, or whose Promise is awaited
     SendCtx* run_head;                         // the callbacks waiting for their turn, in completion order
@@ -167,6 +170,9 @@ typedef struct {
 typedef struct {
     Producer* p;
     napi_ref done;                             // JS (error | null, closedNow) => void
+    // Made inside the drain, from a callback: the core then closes without
+    // joining its I/O task, which aborts the records left on its own.
+    int in_drain;
 } CloseCtx;
 
 typedef struct {
@@ -604,15 +610,15 @@ static void send_on_handover(kafka_common_KafkaFuture_t* value, kafka_common_Err
             ctx->orphaned = 1;
             ctx->next = p->orphans;
             p->orphans = ctx;
-            // Refused once the core reported the close: no delivery callback
+            // Refused once a joining close completed: no delivery callback
             // can fire for it any more, so its JS function is dropped now, as
-            // close_on_complete drops the others'. On an open producer it may
-            // still fire, and is held through the handle object from now on
+            // close_on_complete drops the others'. Otherwise it may still
+            // fire, and is held through the handle object from now on
             // (orphan_hold): either way its closure, which holds the
             // KafkaProducer, keeps no producer from being collected and
             // destroyed. One that fired and waits for its turn keeps its
             // function, strongly: it still runs.
-            if (cbq_is_closed(&p->queue) && !ctx->queued) on_complete_drop(env, ctx);
+            if (p->orphans_settled && !ctx->queued) on_complete_drop(env, ctx);
             else if (!ctx->queued) orphan_hold(env, p, ctx);
         } else if (ctx->handover_failed) {
             send_ctx_free(env, ctx);
@@ -1539,15 +1545,23 @@ static void close_on_complete(kafka_common_Error_t* error, void* opaque) {
         rejected = !shut;
     }
     int closed_now = rejected || p->queue.finalizing ? 0 : cbq_closed(env, &p->queue);
-    // The close completed every record the accumulator held, so no orphan's
-    // delivery callback can fire any more: their JS functions, whose closures
-    // hold the KafkaProducer, are dropped, so the closed producer can be
-    // collected and destroyed. One whose callback fired and waits for its turn
-    // keeps its function: it still runs. Each context stays on the list until
-    // destroy.
-    if (closed_now)
+    // A close made outside the drain joined the I/O task, so it completed
+    // every record the accumulator held and no orphan's delivery callback can
+    // fire any more: their JS functions, whose closures hold the
+    // KafkaProducer, are dropped, so the closed producer can be collected and
+    // destroyed. One whose callback fired and waits for its turn keeps its
+    // function: it still runs. Each context stays on the list until destroy.
+    // A close made inside the drain (from a callback) did not join: the
+    // sender aborts the records left after its completion, and an orphan's
+    // callback is still owed until its abort is reported, so the orphans keep
+    // their functions (held through the handle object, orphan_hold, so they
+    // keep no producer from the collector) until a close made outside the
+    // drain completes.
+    if (!rejected && !p->queue.finalizing && !ctx->in_drain && cbq_is_closed(&p->queue)) {
+        p->orphans_settled = 1;
         for (SendCtx* o = p->orphans; o != NULL; o = o->next)
             if (!o->queued) on_complete_drop(env, o);
+    }
     if (!p->queue.finalizing) {
         napi_value argv[2];
         argv[0] = error_take_to_js(env, error);
@@ -1608,6 +1622,9 @@ napi_value js_producer_close(napi_env env, napi_callback_info info) {
         return NULL;
     }
     ctx->p = p;
+    // What the core reads as a close from a callback: one made while the drain
+    // runs a completion (close_on_complete).
+    ctx->in_drain = p->queue.draining;
     if (napi_create_reference(env, argv[2], 1, &ctx->done) != napi_ok) {
         free(ctx);
         js_throw_last_napi_error(env, "napi_create_reference");

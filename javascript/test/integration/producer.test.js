@@ -1423,6 +1423,76 @@ async function warmedProducer(what) {
   120000,
 );
 
+// Java's KafkaProducer#doSend appends the record before
+// TransactionManager#maybeAddPartition refuses it (a transactional send
+// before initTransactions): send() throws, but the record stays in the
+// accumulator and its callback is still owed, once. A close() made in another
+// send callback's synchronous part does not join the I/O thread, which then
+// aborts that record: its callback still runs, with "Producer is closed
+// forcefully.". The closing callback is a record too large for
+// max.request.size, an ApiException doSend hands to the callback.
+(SKIP ? test.skip : test)(
+  'a close() in a send callback still runs the owed callback of a send refused after its append',
+  async () => {
+    const { IllegalStateError } = require('@confluentinc/kafka-javascript');
+    const { KafkaError } = require('@confluentinc/kafka-javascript/common');
+    const topic = await createdTopic('refused-after-append');
+    const producer = new KafkaProducer({
+      configs: {
+        'bootstrap.servers': BOOTSTRAP,
+        'transactional.id': freshTopic('refused-after-append'),
+        'max.request.size': 1024,
+      },
+    });
+    /** @type {Promise<void> | undefined} */
+    let closing;
+    /** @type {(Error | null)[]} */
+    const closingCalls = [];
+    /** @type {(Error | null)[]} */
+    const owedCalls = [];
+    /** @type {() => void} */
+    let owedRanNow = () => {};
+    const owedRan = new Promise((resolve) => {
+      owedRanNow = () => resolve(undefined);
+    });
+    // Appended, then refused: its callback is owed.
+    await assert.rejects(
+      producer.send({
+        record: new ProducerRecord({ topic, partition: 0, key: null, value: Buffer.from('owed') }),
+        callback: ({ exception }) => {
+          owedCalls.push(exception);
+          owedRanNow();
+        },
+      }),
+      (e) => {
+        assert.ok(e instanceof IllegalStateError, String(e));
+        return true;
+      },
+    );
+    // Refused before the append, through its callback, which closes the
+    // producer in its synchronous part.
+    await producer.send({
+      record: new ProducerRecord({ topic, partition: 0, key: null, value: Buffer.alloc(4096) }),
+      callback: ({ exception }) => {
+        closingCalls.push(exception);
+        closing = producer.close();
+      },
+    });
+    await Promise.race([owedRan, new Promise((resolve) => setTimeout(resolve, 30000))]);
+    assert.ok(closing);
+    await closing;
+    assert.equal(closingCalls.length, 1);
+    assert.equal(owedCalls.length, 1, 'the owed callback did not run');
+    assert.ok(owedCalls[0] instanceof KafkaError, String(owedCalls[0]));
+    assert.equal(owedCalls[0].message, 'Producer is closed forcefully.');
+    // Each callback ran once: nothing more arrives after the close.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(closingCalls.length, 1);
+    assert.equal(owedCalls.length, 1);
+  },
+  120000,
+);
+
 // BaseProducerSendTest's and PlaintextProducerSendTest's lingering-record
 // tests (Apache Kafka 4.4.0), with Java's createProducer(lingerMs =
 // Int.MaxValue, deliveryTimeoutMs = Int.MaxValue): nothing leaves the
