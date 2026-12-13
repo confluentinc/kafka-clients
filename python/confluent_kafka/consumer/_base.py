@@ -60,6 +60,7 @@ import asyncio
 import contextlib
 import contextvars
 import inspect
+import itertools
 import logging
 import math
 import threading
@@ -329,6 +330,11 @@ class _NativeConsumer:
             _lib.Consumer__execute_callbacks(self.h)
 
 
+# The keys of the consumers' callback registrations (_ListenerAdapter,
+# _CommitAdapter): next() on a count is atomic under the GIL.
+_REGISTRATION_KEYS = itertools.count()
+
+
 class _ListenerAdapter:
     """What the C listener trampolines call: ``_on_revoked`` / ``_on_assigned``
     / ``_on_lost(partitions, callback_id)``, the partitions as
@@ -339,14 +345,27 @@ class _ListenerAdapter:
     ``kafka_consumer_Consumer__set_callback_result``), or raises its exception,
     which the trampoline reports to the core.
 
-    The C registration owns the adapter, so it holds the consumer weakly: a
-    strong reference would keep the consumer alive until it is closed."""
+    The C registration owns the adapter, a reference the garbage collector
+    cannot see, so the adapter holds neither the consumer nor the listener: it
+    holds the consumer weakly and finds the listener there, under its key
+    (``_ConsumerState._registered_listeners``). A listener that refers to the
+    consumer, as one committing from ``on_partitions_revoked`` does, then makes
+    a cycle the collector sees, and an unclosed consumer nothing else refers to
+    is still collected and destroyed. The listener stays registered as long as
+    the C registration holds the adapter: freeing it (a later subscribe
+    replacing the registration, ``close()`` releasing the callbacks) lets go of
+    the listener."""
 
-    __slots__ = ("_listener", "_state")
+    __slots__ = ("_key", "_state")
 
-    def __init__(self, listener: ConsumerRebalanceListener, state: _ConsumerState) -> None:
-        self._listener = listener
+    def __init__(self, key: int, state: _ConsumerState) -> None:
+        self._key = key
         self._state = weakref.ref(state)
+
+    def __del__(self) -> None:
+        state = self._state()
+        if state is not None:
+            state._registered_listeners.pop(self._key, None)
 
     def _on_revoked(self, raw: list[tuple[str, int]], callback_id: int) -> bool | None:
         return self._invoke(_REVOKED, raw, callback_id)
@@ -362,7 +381,46 @@ class _ListenerAdapter:
         state = self._state()
         if state is None:  # the consumer is gone: nothing can wait for it
             return None
-        return state._run_listener(self._listener, method, partitions, callback_id)
+        listener = state._registered_listeners.get(self._key)
+        if listener is None:  # released: as a listener that returned at once
+            return None
+        return state._run_listener(listener, method, partitions, callback_id)
+
+
+class _CommitAdapter:
+    """What the C commit trampoline calls, ``(offsets, error, callback_id)``,
+    once, when the commit completes (``_ConsumerState._wrap_commit_callback``).
+
+    The C context owns the adapter until the callback fired, and parks it until
+    the consumer is destroyed when the commit failed: a reference the garbage
+    collector cannot see. So, as ``_ListenerAdapter``, it holds the consumer
+    weakly and finds the user's callback there, under its key
+    (``_ConsumerState._registered_commit_callbacks``), which it takes when it
+    fires and drops when the C context frees it (``close()`` releasing a parked
+    one included): a callback that refers to the consumer keeps it from nothing."""
+
+    __slots__ = ("_key", "_state", "_empty_offsets")
+
+    def __init__(self, key: int, state: _ConsumerState, empty_offsets: bool) -> None:
+        self._key = key
+        self._state = weakref.ref(state)
+        self._empty_offsets = empty_offsets
+
+    def __del__(self) -> None:
+        state = self._state()
+        if state is not None:
+            state._registered_commit_callbacks.pop(self._key, None)
+
+    def __call__(self, raw_offsets: dict[Any, Any], error_handle: int,
+                 callback_id: int) -> bool | None:
+        state = self._state()
+        if state is None:  # the consumer is gone: nothing waits for it
+            return None
+        callback = state._registered_commit_callbacks.pop(self._key, None)
+        if callback is None:  # released: as a callback that returned at once
+            return None
+        return state._run_commit_callback(callback, self._empty_offsets, raw_offsets,
+                                          error_handle, callback_id)
 
 
 def _duration_millis(timeout: Duration) -> int:
@@ -564,6 +622,12 @@ class _ConsumerState:
         # another thread holds one, as Java's acquire()).
         self._use_threads: dict[int, int] = {}
         self._listener: ConsumerRebalanceListener | None = None
+        # The listeners and commit callbacks the C registrations call, by
+        # registration key: the C contexts own only adapters holding the
+        # consumer weakly (_ListenerAdapter, _CommitAdapter), so a callable
+        # that refers to the consumer does not keep it from the collector.
+        self._registered_listeners: dict[int, ConsumerRebalanceListener] = {}
+        self._registered_commit_callbacks: dict[int, Callable[..., object]] = {}
         self._key_deserializer: Deserializer[Any] = bytes_deserializer()
         self._value_deserializer: Deserializer[Any] = bytes_deserializer()
         # How poll() calls them, chosen once (_kwargs.serde_caller).
@@ -915,7 +979,14 @@ class _ConsumerState:
     # ---- the listener and the commit callback ------------------------------
     def _listener_adapter(self, listener: ConsumerRebalanceListener | None
                           ) -> _ListenerAdapter | None:
-        return None if listener is None else _ListenerAdapter(listener, self)
+        """The adapter the C registration of ``listener`` owns; the listener
+        stays on the consumer until the registration frees the adapter
+        (``_ListenerAdapter``)."""
+        if listener is None:
+            return None
+        key = next(_REGISTRATION_KEYS)
+        self._registered_listeners[key] = listener
+        return _ListenerAdapter(key, self)
 
     def _run_listener(self, listener: ConsumerRebalanceListener, method: int,
                       partitions: set[TopicPartition], callback_id: int) -> bool | None:
@@ -1085,35 +1156,36 @@ class _ConsumerState:
         if not callable(callback):
             raise TypeError("callback must be callable")
         require_kwargs(callback, "callback")
-        # The C context owns the adapter until the callback fires, so it holds
-        # the consumer weakly: consumer callbacks keep nothing alive.
-        ref = weakref.ref(self)
+        # The C context owns the adapter until the callback fires, so the
+        # adapter holds neither the consumer nor the callback (_CommitAdapter):
+        # consumer callbacks keep nothing alive.
+        key = next(_REGISTRATION_KEYS)
+        self._registered_commit_callbacks[key] = callback
+        return _CommitAdapter(key, self, empty_offsets)
 
-        def adapter(raw_offsets: dict[Any, Any], error_handle: int,
-                    callback_id: int) -> bool | None:
-            state = ref()
-            if state is None:  # the consumer is gone: nothing waits for it
-                return None
-            offsets: dict[TopicPartition, OffsetAndMetadata] | None = None
-            if not error_handle and not empty_offsets:
-                offsets = {tp: oam for tp, oam in to_offset_map(raw_offsets).items()
-                           if oam is not None}
-            exception = from_ffi_error(error_handle, owned=False) if error_handle else None
-            token = state._enter_callback()
-            try:
-                result: object = callback(offsets=offsets, exception=cast(Exception, exception))
-                if inspect.isawaitable(result):
-                    if state._defer_callback(cast("Awaitable[object]", result), callback_id):
-                        return True
-                    close = getattr(result, "close", None)
-                    if callable(close):
-                        close()
-                    raise TypeError("a coroutine OffsetCommitCallback requires an AsyncConsumer")
-            finally:
-                state._exit_callback(token)
-            return None
-
-        return adapter
+    def _run_commit_callback(self, callback: Callable[..., object], empty_offsets: bool,
+                             raw_offsets: dict[Any, Any], error_handle: int,
+                             callback_id: int) -> bool | None:
+        """Run a commit callback for its completion (``_CommitAdapter``), as
+        ``_wrap_commit_callback`` describes."""
+        offsets: dict[TopicPartition, OffsetAndMetadata] | None = None
+        if not error_handle and not empty_offsets:
+            offsets = {tp: oam for tp, oam in to_offset_map(raw_offsets).items()
+                       if oam is not None}
+        exception = from_ffi_error(error_handle, owned=False) if error_handle else None
+        token = self._enter_callback()
+        try:
+            result: object = callback(offsets=offsets, exception=cast(Exception, exception))
+            if inspect.isawaitable(result):
+                if self._defer_callback(cast("Awaitable[object]", result), callback_id):
+                    return True
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()
+                raise TypeError("a coroutine OffsetCommitCallback requires an AsyncConsumer")
+        finally:
+            self._exit_callback(token)
+        return None
 
     # ---- waiting calls ----------------------------------------------------
     def _refuse_inside_callback(self) -> None:

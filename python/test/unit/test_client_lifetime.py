@@ -55,8 +55,12 @@ import pytest
 
 from confluent_kafka import ExecutionError, IllegalStateError
 from confluent_kafka.admin import Admin, AsyncAdmin, ListTopicsOptions
+from confluent_kafka.common import TopicPartition
+from confluent_kafka.common.errors import InvalidGroupIdError
 from confluent_kafka.common.errors import TimeoutError as KafkaTimeoutError
-from confluent_kafka.consumer import AsyncKafkaConsumer, KafkaConsumer
+from confluent_kafka.consumer import (
+    AsyncKafkaConsumer, ConsumerRebalanceListener, KafkaConsumer, OffsetAndMetadata,
+)
 from confluent_kafka.producer import (
     AsyncKafkaProducer, KafkaProducer, ProducerRecord, RecordMetadata,
 )
@@ -774,6 +778,154 @@ def test_close_twice_is_harmless_and_the_client_is_still_destroyed(name: str) ->
 
 
 # ===========================================================================
+# Consumer callbacks that refer to the consumer
+# ===========================================================================
+
+
+class _Listener(ConsumerRebalanceListener):
+    """A listener that refers to its consumer, as Java's canonical one that
+    commits from ``onPartitionsRevoked`` does."""
+
+    def __init__(self, consumer: Any) -> None:
+        self.consumer = consumer
+        self.revoked: list[set[TopicPartition]] = []
+
+    def on_partitions_revoked(self, partitions: set[TopicPartition]) -> None:
+        self.revoked.append(set(partitions))
+
+    def on_partitions_assigned(self, partitions: set[TopicPartition]) -> None:
+        pass
+
+
+NO_GROUP = {key: value for key, value in CONSUMER.items() if key != "group.id"}
+OFFSETS = {TopicPartition(topic="topic", partition=0): OffsetAndMetadata(offset=1)}
+
+
+def test_an_unclosed_consumer_its_listener_refers_to_is_collected_and_destroyed() -> None:
+    # The C registration holds the listener's adapter, a reference the
+    # collector cannot see: the adapter finds the listener on the consumer, so
+    # a listener that refers to the consumer makes a cycle the collector sees.
+    gc.collect()
+    _, destroyed, _ = _counters()
+    c = KafkaConsumer(configs=CONSUMER)
+    c.subscribe(topics=["topic"], callback=_Listener(c))
+    ref = weakref.ref(c)
+    del c
+    gc.collect()
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_an_unclosed_asyncio_consumer_its_listener_refers_to_is_collected_and_destroyed() -> None:
+    gc.collect()
+    _, destroyed, _ = _counters()
+
+    async def body() -> weakref.ReferenceType[Any]:
+        c = AsyncKafkaConsumer(configs=CONSUMER)
+        await c.subscribe(topics=["topic"], callback=_Listener(c))
+        ref = weakref.ref(c)
+        del c
+        gc.collect()
+        return ref
+
+    assert asyncio.run(body())() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_an_unclosed_consumer_a_failed_commit_callback_refers_to_is_collected_and_destroyed(
+        ) -> None:
+    # Without group.id the commit fails: its C context parks the callback's
+    # adapter until the destroy, and the callback refers to the consumer.
+    gc.collect()
+    _, destroyed, _ = _counters()
+    c = KafkaConsumer(configs=NO_GROUP)
+    with pytest.raises(InvalidGroupIdError) as refused:
+        c.commit_nowait(offsets=OFFSETS, callback=lambda consumer=c, **kwargs: None)
+    refused.value.__traceback__ = None
+    ref = weakref.ref(c)
+    del c, refused
+    gc.collect()
+    assert ref() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_an_unclosed_asyncio_consumer_a_failed_commit_callback_refers_to_is_collected_and_destroyed(
+        ) -> None:
+    gc.collect()
+    _, destroyed, _ = _counters()
+
+    async def body() -> weakref.ReferenceType[Any]:
+        c = AsyncKafkaConsumer(configs=NO_GROUP)
+        with pytest.raises(InvalidGroupIdError) as refused:
+            await c.commit_nowait(offsets=OFFSETS, callback=lambda consumer=c, **kwargs: None)
+        refused.value.__traceback__ = None
+        ref = weakref.ref(c)
+        del c, refused
+        gc.collect()
+        return ref
+
+    assert asyncio.run(body())() is None
+    _wait_for(lambda: _counters()[1] == destroyed + 1)
+
+
+def test_a_listener_adapter_runs_its_listener_until_its_registration_lets_go() -> None:
+    # The adapter reaches the listener through the consumer while the C
+    # registration holds it, and lets go of it when the registration frees it.
+    c = KafkaConsumer(configs=CONSUMER)
+    try:
+        listener = _Listener(c)
+        adapter = c._listener_adapter(listener)  # noqa: SLF001
+        assert adapter is not None
+        assert adapter._on_revoked([("topic", 0)], 1) is None  # noqa: SLF001
+        assert listener.revoked == [{TopicPartition(topic="topic", partition=0)}]
+        assert list(c._registered_listeners.values()) == [listener]  # noqa: SLF001
+        del adapter
+        assert c._registered_listeners == {}  # noqa: SLF001
+    finally:
+        c.close()
+
+
+def test_close_lets_go_of_the_listener_and_of_a_failed_commit_callback() -> None:
+    # close() releases every callback the consumer holds: the C registrations
+    # free their adapters, which let go of what they registered.
+    c = KafkaConsumer(configs=CONSUMER)
+    c.subscribe(topics=["topic"], callback=_Listener(c))
+    assert len(c._registered_listeners) == 1  # noqa: SLF001
+    c.close()
+    assert c._registered_listeners == {}  # noqa: SLF001
+    c = KafkaConsumer(configs=NO_GROUP)
+    with pytest.raises(InvalidGroupIdError) as refused:
+        c.commit_nowait(offsets=OFFSETS, callback=lambda consumer=c, **kwargs: None)
+    refused.value.__traceback__ = None  # its frames hold the adapter
+    del refused
+    assert len(c._registered_commit_callbacks) == 1  # noqa: SLF001
+    c.close()
+    assert c._registered_commit_callbacks == {}  # noqa: SLF001
+
+
+def test_a_commit_adapter_runs_its_callback_once_and_lets_go_of_it() -> None:
+    c = KafkaConsumer(configs=CONSUMER)
+    try:
+        fired: list[object] = []
+        adapter = c._wrap_commit_callback(  # noqa: SLF001
+            lambda *, offsets, exception, consumer=c, **kwargs: fired.append(offsets))
+        assert adapter is not None
+        assert len(c._registered_commit_callbacks) == 1  # noqa: SLF001
+        assert adapter({}, 0, 1) is None
+        assert fired == [{}]
+        assert c._registered_commit_callbacks == {}  # noqa: SLF001
+        # Fired once: a second completion runs nothing.
+        assert adapter({}, 0, 1) is None
+        assert fired == [{}]
+        unfired = c._wrap_commit_callback(lambda **kwargs: None)  # noqa: SLF001
+        assert len(c._registered_commit_callbacks) == 1  # noqa: SLF001
+        del unfired
+        assert c._registered_commit_callbacks == {}  # noqa: SLF001
+    finally:
+        c.close()
+
+
+# ===========================================================================
 # The finalizer's helper (_lifetime): drain, retry, warn once
 # ===========================================================================
 
@@ -859,3 +1011,4 @@ def test_a_destroy_refused_too_long_warns_once(
     assert [r.getMessage() for r in warnings] == [
         "A collected client's destroy has been refused for more than 0 s (it still owes "
         "callbacks, or one of its calls or hooks still runs); retrying"]
+
