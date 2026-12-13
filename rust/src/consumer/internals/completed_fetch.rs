@@ -118,7 +118,7 @@ use std::io::{self, BufRead, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Buf;
 use log::{debug, error};
@@ -1190,18 +1190,18 @@ struct ChunkState {
 /// When the cursor reaches a batch of a chunk no pool thread has started yet,
 /// queued behind other jobs, it claims the batch
 /// ([`Self::claim_unless_running`]) and reads it itself, as when nothing was
-/// decoded ahead; the job, when it starts, begins after it. A chunk a pool
-/// thread runs is awaited by the fetch's `fetch_records` ([`Self::wait`])
-/// before it installs the batch, so it never blocks on a pool thread; the
-/// synchronous [`Self::take`] still waits for a running job, which no path of
-/// the cursor reaches. The mutex is a leaf lock, and the job runs outside it.
+/// decoded ahead; the job, when it starts, begins after it, so a batch the
+/// cursor claimed stays the cursor's whatever the job does next. A chunk a
+/// pool thread runs is awaited by the fetch's `fetch_records`
+/// ([`Self::wait`]) before it installs the batch, unless the batch is one the
+/// cursor claimed, so the cursor never blocks on a pool thread, and
+/// [`Self::take`] never waits. The mutex is a leaf lock, and the job runs
+/// outside it.
 struct ChunkDecode {
     state: Mutex<ChunkState>,
     inputs: Vec<DecodeInput>,
     /// The fetch's pool, which the streams' read buffers come from.
     buffer_supplier: Arc<BufferSupplier>,
-    /// Wakes the synchronous [`take`](Self::take) waiting for a running job.
-    finished: Condvar,
     /// Wakes the asynchronous [`wait`](Self::wait).
     notify: Notify,
     /// The consumer's [`DecodeBudget`] slot the chunk holds, given back once
@@ -1242,7 +1242,6 @@ impl ChunkDecode {
             state: Mutex::new(ChunkState { phase: ChunkPhase::Queued, claimed: 0, let_go: 0 }),
             inputs,
             buffer_supplier,
-            finished: Condvar::new(),
             notify: Notify::new(),
             slot: Mutex::new(slot),
             #[cfg(test)]
@@ -1338,7 +1337,6 @@ impl ChunkDecode {
             drop(output);
             self.release_slot();
         }
-        self.finished.notify_all();
         self.notify.notify_waiters();
     }
 
@@ -1422,8 +1420,10 @@ impl ChunkDecode {
     ///
     /// # Returns
     ///
-    /// Whether a pool thread is running the job, which the cursor then waits
-    /// for ([`Self::wait`]).
+    /// Whether a pool thread is running the job and will read the batch,
+    /// which the cursor then waits for ([`Self::wait`]). A batch the cursor
+    /// claimed earlier is not the job's, which began after it, so the cursor
+    /// reads it without waiting.
     fn claim_unless_running(&self, index: usize) -> bool {
         let mut state = self.lock();
         match state.phase {
@@ -1438,7 +1438,7 @@ impl ChunkDecode {
                 }
                 false
             },
-            ChunkPhase::Running => true,
+            ChunkPhase::Running => index >= state.claimed,
             ChunkPhase::Done(..) | ChunkPhase::GivenUp => false,
         }
     }
@@ -1458,19 +1458,25 @@ impl ChunkDecode {
         }
     }
 
-    /// Takes what the job made of batch `index`, blocking the thread while
-    /// the job runs; a batch of a chunk no pool thread has started is claimed.
+    /// Takes what the job made of batch `index`, without waiting: a batch the
+    /// cursor claimed, and a batch of a chunk no pool thread has started,
+    /// which it claims now, are the cursor's to read.
+    ///
+    /// The cursor awaits a running job before it takes a batch the job reads
+    /// ([`Self::claim_unless_running`], [`Self::wait`]), so no path of the
+    /// cursor finds the job running here; were one to, the cursor would read
+    /// the batch itself, and the job's reading of it would be dropped unseen
+    /// when the cursor lets go of it.
     fn take(&self, index: usize) -> Taken {
         let mut state = self.lock();
-        while matches!(state.phase, ChunkPhase::Running) {
-            state = self.finished.wait(state).unwrap_or_else(PoisonError::into_inner);
+        if index < state.claimed || matches!(state.phase, ChunkPhase::Running) {
+            return Taken::Claimed;
         }
         if matches!(state.phase, ChunkPhase::Queued) {
             drop(state);
             self.claim_unless_running(index);
             return Taken::Claimed;
         }
-        let claimed = state.claimed;
         match &mut state.phase {
             ChunkPhase::Done(output) if index >= output.first => {
                 #[cfg(test)]
@@ -1482,7 +1488,6 @@ impl ChunkDecode {
                     None => Taken::LeftToCursor,
                 }
             },
-            _ if index < claimed => Taken::Claimed,
             ChunkPhase::Done(..) => Taken::Claimed,
             _ => Taken::LeftToCursor,
         }
@@ -2108,8 +2113,9 @@ impl CompletedFetch {
     }
 
     /// The decoding of the batch the cursor installs next, when a pool thread
-    /// runs it: `fetch_records` waits for it ([`ChunkDecode::wait`]) rather
-    /// than [`Self::load_next_batch`] blocking on it. Only the first decoding
+    /// runs it and reads that batch: `fetch_records` waits for it
+    /// ([`ChunkDecode::wait`]) rather than [`Self::load_next_batch`] reading
+    /// the batch a second time. Only the first decoding
     /// held is waited for; those after it finish in their slots meanwhile.
     /// One no pool thread has started is claimed here instead
     /// ([`ChunkDecode::claim_unless_running`]), and the cursor reads the
@@ -2687,7 +2693,7 @@ impl CompletedFetch {
             if needs_new_batch {
                 self.maybe_close_record_stream();
                 // The next batch is still decoding on the CPU pool: the caller
-                // waits for it rather than `load_next_batch` blocking on it.
+                // waits for it rather than `load_next_batch` reading it again.
                 if self.pending_decode_of_next_batch().is_some() {
                     return Ok(Advance::AwaitDecode);
                 }
@@ -3665,7 +3671,7 @@ mod tests {
     use crate::consumer::internals::FetchBuffer;
     use crate::consumer::internals::FetchMetricsManager;
     use crate::fetch_response_data::PartitionData;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
 
     impl CompletedFetch {
         /// Java's `fetchRecords`, returning the list: drives
@@ -7351,11 +7357,11 @@ mod tests {
     /// A fetch whose next compressed batch follows a batch the cursor skips (a
     /// control batch, read and dropped, or an aborted transaction's, dropped
     /// unread under READ_COMMITTED) waits for that batch's running decoding in
-    /// `fetch_records`, returning control to its caller, rather than blocking
-    /// on it ([`ChunkDecode::take`]) or reading the batch itself. The
-    /// decoding is started once the cursor stands before the skipped batch,
-    /// and held running on the pool until well after the call is polled, so
-    /// a call that blocked would come back done.
+    /// `fetch_records`, returning control to its caller, rather than reading
+    /// the batch itself. The decoding is started once the cursor stands
+    /// before the skipped batch, and held running on the pool until well
+    /// after the call is polled, so a call that did not wait would come back
+    /// done.
     #[test]
     fn test_a_batch_after_a_skipped_batch_is_awaited_not_blocked_on() {
         const PRODUCER_ID: i64 = 42;
@@ -8748,6 +8754,114 @@ mod tests {
         assert_eq!(0, ran.load(std::sync::atomic::Ordering::SeqCst), "the pool thread did nothing");
         assert!(matches!(pending.lock().phase, ChunkPhase::GivenUp));
         assert!(matches!(pending.take(0), Taken::Claimed), "still the cursor's");
+    }
+
+    /// A queued chunk of three batches, decoding in a slot of a budget of its
+    /// own, with `hook` as its test hook.
+    fn three_batch_chunk(compression: &Compression, hook: Arc<dyn Fn() + Send + Sync>) -> Arc<ChunkDecode> {
+        let (buf, mut starts) = batches_with_starts(3, 3, compression);
+        starts.push(buf.len());
+        let inputs = starts.windows(2).map(|at| decode_input(&buf[at[0]..at[1]])).collect();
+        let slot = DecodeBudget::with_slots(1).try_acquire().expect("a free slot");
+        let pool = Arc::new(BufferSupplier::create());
+        Arc::new(with_decode_hook(hook, || ChunkDecode::new(inputs, pool, Some(slot))))
+    }
+
+    /// `take(index)` run on another thread, so a take that blocked fails the
+    /// test instead of hanging it: whether it returned what the job read
+    /// (`Some(true)`), the batch for the cursor to read (`Some(false)`), or
+    /// nothing within ten seconds (`None`).
+    fn take_without_blocking(pending: &Arc<ChunkDecode>, index: usize) -> Option<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let taking = Arc::clone(pending);
+        std::thread::spawn(move || {
+            let decoded = match taking.take(index) {
+                Taken::Decoded(BatchDecoded { read: BatchRead::Records(..), .. }) => true,
+                Taken::Decoded(..) => panic!("batch {index} was not read whole"),
+                Taken::Claimed | Taken::LeftToCursor => false,
+            };
+            let _ = tx.send(decoded);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    }
+
+    /// A batch the cursor claimed in a chunk of several batches stays the
+    /// cursor's when a pool thread starts the job afterwards: the job begins
+    /// after it, the cursor neither waits for the job
+    /// ([`ChunkDecode::claim_unless_running`]) nor blocks on it
+    /// ([`ChunkDecode::take`]), and the batches after it are the job's.
+    #[test]
+    fn test_chunk_decode_claimed_batch_of_a_chunk_started_later_is_the_cursors() {
+        for compression in pooled_codecs() {
+            let gate = Arc::new(DecodeGate::default());
+            let pending = three_batch_chunk(&compression, gate.hook());
+            assert!(!pending.claim_unless_running(0), "{compression:?}: queued, so claimed");
+            let job = {
+                let pending = Arc::clone(&pending);
+                std::thread::spawn(move || pending.run())
+            };
+            gate.wait_entered();
+            assert!(matches!(pending.lock().phase, ChunkPhase::Running), "{compression:?}");
+            assert!(
+                !pending.claim_unless_running(0),
+                "{compression:?}: the claimed batch is not awaited"
+            );
+            let taken = take_without_blocking(&pending, 0);
+            assert!(
+                pending.claim_unless_running(1),
+                "{compression:?}: the next batch is the running job's"
+            );
+            gate.release();
+            job.join().unwrap();
+            assert_eq!(
+                Some(false),
+                taken,
+                "{compression:?}: the claimed batch, at once, for the cursor"
+            );
+            assert_eq!(Some(true), take_without_blocking(&pending, 1), "{compression:?}");
+            assert_eq!(Some(true), take_without_blocking(&pending, 2), "{compression:?}");
+        }
+    }
+
+    /// The claim, in every order against the job: claimed and then run to the
+    /// end, the job reads only the batches after the claim; run first, the
+    /// batch is the running job's, which the cursor awaits and then takes; run
+    /// to the end first, the batch is taken, never claimed.
+    #[test]
+    fn test_chunk_decode_claim_in_every_order_against_the_job() {
+        for compression in pooled_codecs() {
+            // Claimed, then run to the end.
+            let pending = three_batch_chunk(&compression, Arc::new(|| {}));
+            assert!(!pending.claim_unless_running(0));
+            pending.run();
+            assert!(!pending.claim_unless_running(0), "{compression:?}: done");
+            assert_eq!(Some(false), take_without_blocking(&pending, 0), "{compression:?}");
+            assert_eq!(Some(true), take_without_blocking(&pending, 1), "{compression:?}");
+            assert_eq!(Some(true), take_without_blocking(&pending, 2), "{compression:?}");
+
+            // Run first, then claimed while running.
+            let gate = Arc::new(DecodeGate::default());
+            let pending = three_batch_chunk(&compression, gate.hook());
+            let job = {
+                let pending = Arc::clone(&pending);
+                std::thread::spawn(move || pending.run())
+            };
+            gate.wait_entered();
+            assert!(
+                pending.claim_unless_running(0),
+                "{compression:?}: the running job reads batch 0, so the cursor waits for it"
+            );
+            gate.release();
+            block_on(pending.wait());
+            job.join().unwrap();
+            assert_eq!(Some(true), take_without_blocking(&pending, 0), "{compression:?}");
+
+            // Done, then claimed.
+            let pending = three_batch_chunk(&compression, Arc::new(|| {}));
+            pending.run();
+            assert!(!pending.claim_unless_running(0), "{compression:?}: done");
+            assert_eq!(Some(true), take_without_blocking(&pending, 0), "{compression:?}");
+        }
     }
 
     /// [`ChunkDecode::wait`] returns once a running job finishes, and
