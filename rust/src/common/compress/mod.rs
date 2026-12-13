@@ -604,6 +604,32 @@ mod tests {
         assert_eq!(compressed_in_one_write(&compression, &data), writer.finish().unwrap());
     }
 
+    /// The frame descriptor of a frame written in one large write: 64 KiB independent blocks
+    /// with no block or content checksum and no content size, the frame Java's
+    /// `Lz4BlockOutputStream` writes by default, and the bytes many small writes give.
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_lz4_one_large_write_uses_64_kib_blocks() {
+        let compression = Compression::lz4().build();
+        let data = large_input();
+        for len in [16 * 1024, 100 * 1024, 300 * 1024, data.len()] {
+            let one_write = compressed_in_one_write(&compression, &data[..len]);
+            assert_eq!([0x04, 0x22, 0x4D, 0x18], one_write[..4], "magic, {len} bytes");
+            // FLG: version 01, independent blocks, no checksums, no content size.
+            assert_eq!(0x60, one_write[4], "FLG, {len} bytes");
+            // BD: block maximum size code 4, 64 KiB.
+            assert_eq!(4, one_write[5] >> 4 & 0x07, "BD, {len} bytes");
+            assert_eq!(compressed_in_small_writes(&compression, &data[..len]), one_write, "{len} bytes");
+            let mut decompressed = Vec::new();
+            compression
+                .wrap_for_input(one_write.as_slice(), TEST_MESSAGE_VERSION)
+                .unwrap()
+                .read_to_end(&mut decompressed)
+                .unwrap();
+            assert_eq!(data[..len], decompressed[..]);
+        }
+    }
+
     #[cfg(feature = "lz4")]
     #[test]
     fn test_lz4_round_trip() {

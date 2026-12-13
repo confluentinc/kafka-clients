@@ -2946,6 +2946,104 @@ mod staged_compression_tests {
         writer.finish().unwrap()
     }
 
+    /// A builder holding `size / 1000` records with 1000-byte values, half of each value
+    /// compressible: a little more than `size` bytes staged, the same records whatever the codec.
+    fn large_batch(compression: &Compression, size: usize) -> MemoryRecordsBuilder {
+        let limit = 2 * size;
+        let mut builder = MemoryRecordsBuilder::with_default(
+            BytesMut::with_capacity(limit),
+            0,
+            RecordBatch::CURRENT_MAGIC_VALUE,
+            compression.clone(),
+            TimestampType::CreateTime,
+            0,
+            RecordBatch::NO_TIMESTAMP,
+            RecordBatch::NO_PRODUCER_ID,
+            RecordBatch::NO_PRODUCER_EPOCH,
+            RecordBatch::NO_SEQUENCE,
+            false,
+            false,
+            RecordBatch::NO_PARTITION_LEADER_EPOCH,
+            limit,
+        );
+        let mut state = 0x9E37_79B9_u32;
+        let mut value = vec![0u8; 1000];
+        for i in 0..(size / 1000) as i64 {
+            for (j, byte) in value.iter_mut().enumerate() {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *byte = if j % 2 == 0 { b'v' } else { state as u8 };
+            }
+            builder.append(1_700_000_000_000 + i, Some(&i.to_be_bytes()), Some(&value), &[]);
+        }
+        builder
+    }
+
+    /// `records` (a batch's records, uncompressed) written through a fresh encoder one record
+    /// at a time, its length varint and its body apart, as records reached the codec before
+    /// they were staged.
+    fn compressed_record_by_record(compression: &Compression, mut records: &[u8]) -> Vec<u8> {
+        let mut writer = compression
+            .wrap_for_output(Vec::new(), RecordBatch::CURRENT_MAGIC_VALUE)
+            .unwrap();
+        while !records.is_empty() {
+            let (mut raw, mut shift, mut prefix) = (0u64, 0, 0);
+            loop {
+                let byte = records[prefix];
+                raw |= u64::from(byte & 0x7F) << shift;
+                shift += 7;
+                prefix += 1;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+            let body = ((raw >> 1) as i64 ^ -((raw & 1) as i64)) as usize;
+            writer.write_all(&records[..prefix]).unwrap();
+            writer.write_all(&records[prefix..prefix + body]).unwrap();
+            records = &records[prefix + body..];
+        }
+        writer.finish().unwrap()
+    }
+
+    /// A large staged batch compresses to the bytes the records give written one by one, on the
+    /// pool and on the caller: snappy cuts a block every 32 KiB of the stream and lz4 writes
+    /// 64 KiB blocks, whatever the size of the staged batch.
+    #[tokio::test]
+    async fn test_large_staged_batch_matches_the_records_written_one_by_one() {
+        let snappy_and_lz4 = compressions().into_iter().filter(|compression| {
+            matches!(compression.compression_type(), CompressionType::Snappy | CompressionType::Lz4)
+        });
+        for compression in snappy_and_lz4 {
+            for size in [300 * 1024, 1024 * 1024 + 4321] {
+                let mut plain = large_batch(&Compression::none().build(), size);
+                let plain = plain.build();
+                let header = AbstractRecords::record_batch_header_size_in_bytes(
+                    RecordBatch::CURRENT_MAGIC_VALUE,
+                    CompressionType::None,
+                );
+                let expected = compressed_record_by_record(&compression, &plain.buffer()[header..]);
+                if compression.compression_type() == CompressionType::Lz4 {
+                    assert_eq!(4, expected[5] >> 4 & 0x07, "64 KiB blocks, {size} bytes");
+                }
+
+                for pooled in [true, false] {
+                    let mut builder = large_batch(&compression, size);
+                    if pooled {
+                        builder.close_for_record_appends();
+                        builder.pending_compression().expect("compressing").wait().await;
+                    }
+                    let header = builder.batch_header_size_in_bytes;
+                    let records = builder.build();
+                    assert!(
+                        expected[..] == records.buffer()[header..],
+                        "{compression:?}, {size} bytes, pooled {pooled}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Closed without closing for appends first: `close()` compresses the staged records on the
     /// caller, and the batch decodes to the records appended. The record bytes after the header
     /// are those one write through the codec gives, and they decompress to the uncompressed
