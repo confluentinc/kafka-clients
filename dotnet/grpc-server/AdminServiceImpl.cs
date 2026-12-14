@@ -111,7 +111,7 @@ internal sealed class AdminServiceImpl : Proto.AdminService.AdminServiceBase, ID
         }
         finally
         {
-            // A mock's Close does nothing, as Java's mock; Dispose frees the removed client.
+            // A mock's Close does nothing, as Java's mock; Dispose closes the removed client.
             admin.Dispose();
         }
     }

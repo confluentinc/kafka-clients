@@ -155,10 +155,10 @@ The JavaScript client, npm package `@confluentinc/kafka-javascript` in `javascri
   - The producer and the admin client take any number of calls at once. The consumer takes one call at a time: the binding passes the core's error through, with no tracking and no async locks of its own, and `wakeup()`, `metrics()` and the callback window are exempt. The busy message is the FFI's, unchanged: "KafkaConsumer is not safe for multi-threaded access." for an overlapping consumer call, and, for a `ConsumerHandle` call outside a callback, the core's longer message, which starts with the same sentence. `close()` during a pending `poll()` fails, as in Java, so the app calls `wakeup()`, lets its loop exit, and then awaits `close()` (Q48).
   - A client stays in the thread that created it. The preview doesn't support clients in worker threads, because a worker that ends with its client still open, through `worker.terminate()`, `process.exit()` or an uncaught error, may crash the whole process until the cleanup hook under Future improvements exists. The binding doesn't refuse a client in a worker and keeps no check for it, so the rules above still say how one behaves. The docs say: "The preview doesn't support clients in worker threads. Create clients in the main thread, and send plain data to and from workers." They also show how to turn `Buffer` and `Headers` values into plain data (Q16, Q21).
 - **Lifetime**
-  - No finalizer closes or destroys a client that's still open. The Node-API finalizer only calls `_destroy` for a client that's already closed (Implementation over the FFI), and `close()` releases the registrations, on the JavaScript thread. A client that's never closed runs until the process exits. Nothing warns about it, as in Java: the client keeps Node running (below), so Node never gets to the point where a warning could print. Apps use `await client.close()` or `await using` (Q21, Q61).
+  - No finalizer closes a client. The Node-API finalizer calls `_destroy` once the client is garbage-collected, closed or not (Implementation over the FFI): the core finishes by itself one that's still open (a producer sends its records, a consumer leaves its group). `close()` releases the registrations, on the JavaScript thread. A client isn't collected while one of its calls waits for its answer, one of its futures is pending or a delivery callback hasn't run. A client that's never closed runs until it's collected or the process exits. Nothing warns about it, as in Java. Apps use `await client.close()` or `await using` (Q21, Q61).
   - `await KafkaProducer.create(...)` and `await KafkaConsumer.create(...)` build a client whose serde config functions may return a Promise, as a Schema Registry serde's may, while the constructor takes only synchronous ones *(js-only, by rule 3: a constructor can't wait, and a static `create()` that returns a Promise is JavaScript's usual way to build an object that must wait)*. `create()` takes the constructor's arguments, awaits each serde config function in turn, the key's first, as Java builds the key's serde first, and then builds the client as the constructor does. It makes no network call of its own. `new KafkaProducer(...)` and `new KafkaConsumer(...)` stay, for clients whose serdes don't wait. For a TypeScript caller, `create()` takes the constructor's types and returns a Promise of the client, so `tsc` reports a forgotten `await` as a missing method, such as `send`; a plain JavaScript caller then gets JavaScript's own `TypeError`, such as `producer.send is not a function`. The admin client takes no serdes: `Admin.create()` is Java's factory and stays synchronous, and the docs say why the two `create()`s differ. The mocks take no serde config keys, so they have no `create()` (Q50, Q53).
   - When building a client fails after a serde config function has returned, the client closes the serdes that those functions returned, as Java's constructors close what they've built. A serde config function that throws, or whose Promise rejects, fails the build with `KafkaError('Failed to construct kafka producer')`, or `KafkaError('Failed to construct kafka consumer')`, whose `cause` is the failure, as Java's constructors wrap it: the constructor throws it, and `create()` rejects with it. The `ConfigError`s of the serde config keys (Serialization) aren't wrapped, as Java's `ConfigException` from reading the config isn't. A Promise that the constructor refuses is still handled: the client closes the serde it resolves to, and its rejection isn't left unhandled. Errors carry no types, so all of this is run-time behaviour for TypeScript and plain JavaScript callers alike (Q50, Q53).
-  - A client keeps Node running from the moment it's created until `close()` closes it and every call made on it has had its answer, as KafkaJS and 1.x do from `connect()` to `disconnect()`, so a call made after `close()` still settles. The binding leaves the client's thread-safe function referenced, as Node-API creates it, and calls `napi_unref_threadsafe_function` only then. Node-API doesn't count references, so the binding counts the calls still waiting itself. In a worker, it keeps the worker running the same way. A script that forgets `close()` never exits on its own *(deviation: Java's client threads are daemon threads, so a program can exit with a client still open. Why: Node exits in the middle of an `await` when nothing holds it, so this way no pending send or poll is cut off, as with KafkaJS and 1.x)* (Q21).
+  - A client keeps Node running from the moment it's created until `close()` closes it and every call made on it has had its answer, as KafkaJS and 1.x do from `connect()` to `disconnect()`, so a call made after `close()` still settles. The binding leaves the client's thread-safe function referenced, as Node-API creates it, and calls `napi_unref_threadsafe_function` only then. Node-API doesn't count references, so the binding counts the calls still waiting itself. In a worker, it keeps the worker running the same way. A script that forgets `close()` doesn't exit on its own until its client is garbage-collected and destroyed *(deviation: Java's client threads are daemon threads, so a program can exit with a client still open. Why: Node exits in the middle of an `await` when nothing holds it, so this way no pending send or poll is cut off, as with KafkaJS and 1.x)* (Q21).
 - **Implementation over the FFI**
   - Only `KafkaProducer`, `KafkaConsumer`, the admin client and the three mocks call the addon, because the mocks wrap the FFI's mocks (Q62). Value types, records, enums, errors, `*Options`, `*Result`, serdes, `Headers` and `RecordHeader` are plain TypeScript, translated from the Java source. Two things outside the clients call the addon. A consumed record's `Headers` copies its headers out of the native record, once, on its first read or change (Q31, Q57). The `MetricNameMap` that `metrics()` returns, and its `KafkaMetric`s, read the native metrics view each time they're read, so the map and its values stay live, as Java's are. The map and each metric free their native handles when they're garbage-collected.
   - The binding adds no FFI entry points, and it follows the naming rules of §2 and §4. When an entry point is missing, its overload is left out and listed in the docs (Q3, Q58).
@@ -184,7 +184,7 @@ The JavaScript client, npm package `@confluentinc/kafka-javascript` in `javascri
   | A key or value on consume | A `Buffer` over the record's bytes, with no copy, holding the native record until it's garbage collected, or a copy where external buffers are refused (Q24). |
 
   - As in Python, the binding makes no checks of its own except a listed few, each with a Why and a Goes when, and they run in Python's order: the form of the arguments first, then the rest. Of Python's five, two stay as temporary ones: the `group.id` check for `groupMetadata()` and `committed(null)`, and the negative-timeout check, for the admin client's `close` only. The other three are left to the FFI and the core: Java's null checks (Q35), config value types (Q52) and a closed client (Q61), and so is a negative timeout anywhere else (Q35). JavaScript adds run-time type checks that TypeScript can't enforce, unknown option keys, the checks on the serde config keys (Q53), a string key or value given without a serializer (Q24, Q27), the form of a header given as a `[key, value]` pair (Q31), the `new.target` check of an abstract class (Q16, Q32), the 2^53 check on a `number` given for a Java `long`, the range check on a `number` given for a narrower integer type (Q23, Q58, Q60), and the mark of a send callback, for `flush()` and `close()` (Q46).
-  - The binding keeps no closed flag. A call after `close()` goes to the FFI, and the error is the core's, with Java's message, as in `IllegalStateError('This consumer has already been closed.')`: a synchronous method throws it, and an async one rejects with it. `close()` doesn't free the native handle. The Node-API finalizer calls `_destroy`, and only for a client that's already closed, so a late call never touches freed memory, and the finalizer never closes a client (Q21). Python's deviations for the admin calls, `flush`, `partitionsFor` and `metrics` don't carry over, because those calls behave as the core does. `send()` on a closed producer runs the serializer before the core's error *(deviation: Java checks before it serializes. Why: the binding keeps no state, and the serializer runs in JavaScript before the call reaches the core)*. Some consumer methods panic with the closed message in the core instead of returning it, and whether the FFI turns that panic into `IllegalStateError` isn't checked yet (Q61).
+  - The binding keeps no closed flag and writes no closed message: its one use of Java's text is the comparison with the core's error in `handover_owes_callback`, which tells whether a refused send's callback is still owed. A call after `close()` goes to the FFI, and the error is the core's, with Java's message, as in `IllegalStateError('This consumer has already been closed.')`: a synchronous method throws it, and an async one rejects with it. `close()` doesn't free the native handle. The Node-API finalizer calls `_destroy`, for a client closed or not, only once no JavaScript can reach it, so a late call never touches freed memory, and the finalizer never closes a client: the core finishes one still open (Q21). Python's deviations for the admin calls, `flush`, `partitionsFor` and `metrics` don't carry over, because those calls behave as the core does. `send()` on a closed producer runs the serializer before the core's error *(deviation: Java checks before it serializes. Why: the binding keeps no state, and the serializer runs in JavaScript before the call reaches the core)*. Some consumer methods panic with the closed message in the core instead of returning it, and whether the FFI turns that panic into `IllegalStateError` isn't checked yet (Q61).
   - The mocks wrap the FFI's mocks, as .NET does, and aren't translations of Java's. The binding passes each JavaScript key and value through as the FFI's `void *`, which the FFI's mock keeps without reading, so `history()` returns the app's own records, which .NET's wrapper doesn't offer. The binding holds a reference to each key and value the mock keeps until `clear()` or the mock is destroyed, and it still calls the serializers on every send, as Java's mock does. A method that the Java mock doesn't support fails with `UnsupportedOperationError` and Java's message, now from the core (Q62).
   - During the preview, the client warns through `process.emitWarning` with the type `ExperimentalWarning`, which `--no-warnings` silences. It warns once per process, not once per client as Python does, and the mocks stay silent *(deviation, as in Python. Goes when: GA, in 4.5.0)*. The text is Python's `PREVIEW_WARNING`, with "JavaScript" in place of "Python": "The JavaScript client is in preview and not yet recommended for production use. The public API is not stable before the GA release and may change. We welcome your feedback while the design is still open" (Q63).
 - **Documentation**
@@ -384,7 +384,7 @@ These decide every question, in this order:
    drain (a `send()` from a delivery callback) or once destroy began is a
    no-op. The binding never calls `_destroy` from inside a drain, nor from a
    completion or a call: only the handle object's finalizer destroys a
-   producer, and only a closed one (rule 10).
+   producer, closed or not (rule 10).
 
    **Cooperative scheduling.** The rule is the JS conventions' (Threads and
    callbacks): every 64th send that is accepted at once, and the first send
@@ -598,25 +598,34 @@ These decide every question, in this order:
    error and metadata a delivery callback receives are borrowed: copied,
    never destroyed. If a send fails at hand-over, its per-record context stays
    on the producer's orphan list until after destroy (the delivery callback
-   may still fire, once).
+   may still fire, once). When the core still owes that callback
+   (`handover_owes_callback`, as Python's `callback_owed` and .NET's
+   `CallbackOwed`: an `IllegalStateError` or a bare `KafkaError` that is not
+   a closed-producer refusal), its function stays strongly referenced until
+   the delivery runs or a joining close completes, so the producer is not
+   collected before; any other refusal's function is held weakly, through the
+   handle object.
 10. **Closed state and teardown** (JS conventions, Lifetime and
     Implementation over the FFI, Q21, Q61): `close()` goes to `close_cb` /
     `close_with_timeout_cb` every time, a second close included, and does not
     free the native handle. Its completion (`close_on_complete`) records the
     core's answer: any outcome but a rejected timeout closed the producer, so
     `cbq_closed` lets Node go once no call made on the producer waits for its
-    answer ("Threads and liveness"), makes the queue's reference on the
-    handle object weak, and drops the `on_complete` function of every send
-    context parked on the orphan list (a hand-over refused after the close
-    drops its own at once): no delivery callback can
-    fire for those records any more, and the functions' closures hold the
-    `KafkaProducer`, which would never be collected. The handle object's Node-API
+    answer ("Threads and liveness"), and, when the close was made outside the
+    drain (it joined the I/O task), drops the `on_complete` function of every
+    send context parked on the orphan list whose callback has not fired yet
+    (a hand-over refused after that close drops its own at once): no delivery
+    callback can fire for those records any more, and the functions' closures
+    hold the `KafkaProducer`, which would never be collected. A close made
+    inside the drain settles no orphan: each keeps its function until its
+    delivery runs or a close made outside the drain completes. The handle
+    object's Node-API
     finalizer (`producer_finalize`) then calls `KafkaProducer_destroy_err`,
-    on the JS thread, outside a drain, running no JS (`finalizing`), only for
-    a producer that `cbq_is_closed` says is closed, and releases the
-    threadsafe function, whose finalizer frees the notify opaque. No
-    finalizer closes or destroys an open producer: only an environment
-    teardown finalizes one (the reference is strong until the close), and it
+    on the JS thread, outside a drain, running no JS (`finalizing`), for a
+    producer closed or not (the core closes by itself one still open), and
+    releases the threadsafe function, whose finalizer frees the notify opaque.
+    A producer with a call still waiting (`cbq_in_flight`) is finalized only
+    by an environment teardown (the call holds the handle object), which
     leaves the producer to the core and its memory to the process. So a late
     call never touches freed memory: the handle is destroyed only once no JS
     can reach it.
@@ -667,7 +676,8 @@ binding:
   with no call waiting lets Node exit right after its last answer ran. The
   threadsafe function is not released then: the completions of calls made
   after the close still run, and each such call holds Node until it has. A
-  script that never calls `close()` never exits on its own.
+  script that never calls `close()` doesn't exit on its own until its
+  producer is garbage-collected and destroyed.
 - A closed client holds Node only while a call made on it is still waiting
   for its answer, as the JS conventions' Lifetime rule says: the binding
   calls `napi_unref_threadsafe_function` only then, and counts the calls
@@ -676,11 +686,11 @@ binding:
   `partitionsFor()` on a closed `KafkaProducer` or `MockProducer` settles,
   as each of Java's returns (`DECISIONS.md`, entry 33;
   `javascript/design/current/producer/PLAN-close-liveness.md`).
-- The handle object is held by a strong reference from its creation until
-  the close (`cbq_attach` / `cbq_closed`), so garbage collection never
-  finalizes an open producer, even once the `KafkaProducer` object is
-  collected; after the close the reference is weak, and the finalizer
-  destroys the closed producer (rule 10). A construction that fails once the
+- The handle object is held by a weak reference (`cbq_attach`), made strong
+  only while a call of the producer waits for its answer
+  (`cbq_hold_update`), so garbage collection never finalizes a producer with
+  a call unanswered; the finalizer destroys the producer, closed or not
+  (rule 10). A construction that fails once the
   handle object exists drops the reference (`cbq_detach`), so the finalizer
   frees the struct.
 - A producer never closed gets no warning. The code once counted the open
@@ -689,8 +699,8 @@ binding:
   one is open and the warning could never print. A review comment on Q21 says the case "should not happen, because
   producer is alive", so the dead code was removed (`DECISIONS.md`, entry
   35), and the admin client gets none either, as the JS conventions'
-  Lifetime rule says: a client that's never closed runs until the process
-  exits, and nothing warns about it.
+  Lifetime rule says: a client that's never closed runs until it's collected
+  or the process exits, and nothing warns about it.
 - Clients in worker threads are not supported in the preview (JS
   conventions, Threads and callbacks); the binding keeps no check for one. A
   worker ended with its producer open (`worker.terminate()`,
@@ -1207,8 +1217,9 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   `send`, `flush`, `close`, `partitionsFor` and `metrics` go through the
   producer's `_cb` twins and drain, with the same lifetime rules (rules 3, 5,
   6, 10: no closed flag, `close()` keeps the handle, the finalizer destroys
-  only a closed mock, which `MockProducer_closed` decides, as a close that
-  threw `closeException` leaves Java's mock open), each `_cb` call counted as
+  a mock closed or not, and `MockProducer_closed` decides whether a close
+  closed it, as a close that threw `closeException` leaves Java's mock open),
+  each `_cb` call counted as
   a producer's, so a call made on a closed mock holds Node until its answer
   ("Threads and liveness"). Its constructors are
   Java's `()` and `{ autoComplete, partitioner, keySerializer,
@@ -1226,9 +1237,9 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   the core's mock reports partition 0 and Java's offsets whatever the record
   says, as Java's empty-cluster mock sends to partition 0. A waiting send's
   delivery function is held by the `MockProducer` (`#pending`) and only
-  weakly by the addon, so a closed mock nothing references is collected and
-  destroyed, its sends pending at the close or dropped by `clear()` freed
-  then (`Producer.mock_pending`), while a `completeNext()` after `close()`
+  weakly by the addon, so a mock nothing references, closed or not, is
+  collected and destroyed, its sends still pending or dropped by `clear()`
+  freed then (`Producer.mock_pending`), while a `completeNext()` after `close()`
   still runs the callback, as Java's does; an error given to the mock is
   released once the core holds no copy of it (`injected_errors_sweep`, run
   by every mock call). The serializers run in
@@ -1688,7 +1699,7 @@ adds:
   `IllegalArgumentError("The timeout cannot be negative.")` and the client
   stays open (`calls.close`'s `negativeRefused`), a temporary check until the
   FFI's `close_timeout()` returns Java's error; and it keeps the handle, and the handle
-  object's finalizer (`admin_finalize`) destroys only a closed client
+  object's finalizer (`admin_finalize`) destroys the client, closed or not
   (`admin_destroy`), running no JS. Each RPC is one native function
   (`adminCreateTopics`, ...): it reads plain JS values, builds the C inputs
   by the FFI tables (a `kafka_List_t` or `kafka_Map_t`, a value class

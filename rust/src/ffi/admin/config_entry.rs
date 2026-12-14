@@ -50,15 +50,15 @@ pub struct kafka_admin_ConfigEntry_ConfigSource_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_ConfigEntry_ConfigSource_e {
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_TOPIC_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_LOGGER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_DEFAULT_BROKER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_CLIENT_METRICS_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_GROUP_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_STATIC_BROKER_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_DEFAULT_CONFIG,
-    kafka_admin_ConfigEntry_ConfigSource_UNKNOWN,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_TOPIC_CONFIG = 0,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_LOGGER_CONFIG = 1,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_BROKER_CONFIG = 2,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_DEFAULT_BROKER_CONFIG = 3,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_CLIENT_METRICS_CONFIG = 4,
+    kafka_admin_ConfigEntry_ConfigSource_DYNAMIC_GROUP_CONFIG = 5,
+    kafka_admin_ConfigEntry_ConfigSource_STATIC_BROKER_CONFIG = 6,
+    kafka_admin_ConfigEntry_ConfigSource_DEFAULT_CONFIG = 7,
+    kafka_admin_ConfigEntry_ConfigSource_UNKNOWN = 8,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_ConfigEntry_ConfigSource_e`] returns beside the error it
@@ -137,6 +137,10 @@ pub(crate) unsafe fn config_source_value_of(
 }
 
 /// Returns `ConfigSource.DYNAMIC_TOPIC_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.DYNAMIC_TOPIC_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_topic_config()
@@ -145,6 +149,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_topic_config()
 }
 
 /// Returns `ConfigSource.DYNAMIC_BROKER_LOGGER_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.DYNAMIC_BROKER_LOGGER_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_broker_logger_config()
@@ -153,6 +161,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_broker_logger_con
 }
 
 /// Returns `ConfigSource.DYNAMIC_BROKER_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.DYNAMIC_BROKER_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_broker_config()
@@ -161,6 +173,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_broker_config()
 }
 
 /// Returns `ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_default_broker_config()
@@ -169,6 +185,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_default_broker_co
 }
 
 /// Returns `ConfigSource.DYNAMIC_CLIENT_METRICS_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.DYNAMIC_CLIENT_METRICS_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_client_metrics_config()
@@ -177,6 +197,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_client_metrics_co
 }
 
 /// Returns `ConfigSource.DYNAMIC_GROUP_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.DYNAMIC_GROUP_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_group_config()
@@ -185,6 +209,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_dynamic_group_config()
 }
 
 /// Returns `ConfigSource.STATIC_BROKER_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.STATIC_BROKER_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_static_broker_config()
@@ -193,6 +221,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_static_broker_config()
 }
 
 /// Returns `ConfigSource.DEFAULT_CONFIG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.DEFAULT_CONFIG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_default_config() -> *const kafka_admin_ConfigEntry_ConfigSource_t
@@ -201,6 +233,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_default_config() -> *cons
 }
 
 /// Returns `ConfigSource.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigSource.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_unknown() -> *const kafka_admin_ConfigEntry_ConfigSource_t {
@@ -208,6 +244,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigSource_unknown() -> *const kafka
 }
 
 /// Returns the C enumerator of a source singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a source singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -223,6 +263,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_ConfigSource__enum(
 }
 
 /// Returns the Java constant name, as `ConfigSource.toString()`.
+///
+/// # Returns
+///
+/// The Java constant name, as `ConfigSource.toString()`.
 ///
 /// # Safety
 ///
@@ -252,16 +296,16 @@ pub struct kafka_admin_ConfigEntry_ConfigType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_admin_ConfigEntry_ConfigType_e {
-    kafka_admin_ConfigEntry_ConfigType_UNKNOWN,
-    kafka_admin_ConfigEntry_ConfigType_BOOLEAN,
-    kafka_admin_ConfigEntry_ConfigType_STRING,
-    kafka_admin_ConfigEntry_ConfigType_INT,
-    kafka_admin_ConfigEntry_ConfigType_SHORT,
-    kafka_admin_ConfigEntry_ConfigType_LONG,
-    kafka_admin_ConfigEntry_ConfigType_DOUBLE,
-    kafka_admin_ConfigEntry_ConfigType_LIST,
-    kafka_admin_ConfigEntry_ConfigType_CLASS,
-    kafka_admin_ConfigEntry_ConfigType_PASSWORD,
+    kafka_admin_ConfigEntry_ConfigType_UNKNOWN = 0,
+    kafka_admin_ConfigEntry_ConfigType_BOOLEAN = 1,
+    kafka_admin_ConfigEntry_ConfigType_STRING = 2,
+    kafka_admin_ConfigEntry_ConfigType_INT = 3,
+    kafka_admin_ConfigEntry_ConfigType_SHORT = 4,
+    kafka_admin_ConfigEntry_ConfigType_LONG = 5,
+    kafka_admin_ConfigEntry_ConfigType_DOUBLE = 6,
+    kafka_admin_ConfigEntry_ConfigType_LIST = 7,
+    kafka_admin_ConfigEntry_ConfigType_CLASS = 8,
+    kafka_admin_ConfigEntry_ConfigType_PASSWORD = 9,
 }
 
 /// The value an `_err` twin returning [`kafka_admin_ConfigEntry_ConfigType_e`] returns beside the error it
@@ -326,6 +370,10 @@ pub(crate) unsafe fn config_type_value_of(
 }
 
 /// Returns `ConfigType.UNKNOWN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.UNKNOWN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_unknown() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -333,6 +381,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_unknown() -> *const kafka_a
 }
 
 /// Returns `ConfigType.BOOLEAN`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.BOOLEAN`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_boolean() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -340,6 +392,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_boolean() -> *const kafka_a
 }
 
 /// Returns `ConfigType.STRING`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.STRING`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_string() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -347,6 +403,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_string() -> *const kafka_ad
 }
 
 /// Returns `ConfigType.INT`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.INT`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_int() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -354,6 +414,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_int() -> *const kafka_admin
 }
 
 /// Returns `ConfigType.SHORT`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.SHORT`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_short() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -361,6 +425,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_short() -> *const kafka_adm
 }
 
 /// Returns `ConfigType.LONG`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.LONG`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_long() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -368,6 +436,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_long() -> *const kafka_admi
 }
 
 /// Returns `ConfigType.DOUBLE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.DOUBLE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_double() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -375,6 +447,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_double() -> *const kafka_ad
 }
 
 /// Returns `ConfigType.LIST`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.LIST`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_list() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -382,6 +458,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_list() -> *const kafka_admi
 }
 
 /// Returns `ConfigType.CLASS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.CLASS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_class() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -389,6 +469,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_class() -> *const kafka_adm
 }
 
 /// Returns `ConfigType.PASSWORD`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `ConfigType.PASSWORD`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_password() -> *const kafka_admin_ConfigEntry_ConfigType_t {
@@ -396,6 +480,10 @@ pub extern "C" fn kafka_admin_ConfigEntry_ConfigType_password() -> *const kafka_
 }
 
 /// Returns the C enumerator of a type singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a type singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -411,6 +499,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_ConfigType__enum(
 }
 
 /// Returns the Java constant name, as `ConfigType.toString()`.
+///
+/// # Returns
+///
+/// The Java constant name, as `ConfigType.toString()`.
 ///
 /// # Safety
 ///
@@ -532,6 +624,10 @@ unsafe fn list_config_synonyms(list: *const kafka_List_t, param: &'static str) -
 
 /// Returns the name of this configuration.
 ///
+/// # Returns
+///
+/// The name of this configuration.
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-synonym handle. The string is borrowed, valid as long as the
@@ -548,6 +644,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_ConfigSynonym_name(
 }
 
 /// Returns the value of this configuration, which may be `NULL` if the configuration is sensitive.
+///
+/// # Returns
+///
+/// The value of this configuration, which may be `NULL` if the configuration is sensitive.
 ///
 /// # Safety
 ///
@@ -569,6 +669,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_ConfigSynonym_value(
 
 /// Returns the source of this configuration.
 ///
+/// # Returns
+///
+/// The source of this configuration.
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-synonym handle.
@@ -585,6 +689,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_ConfigSynonym_source(
 }
 
 /// Returns the synonym's string form, as Java's `toString()`.
+///
+/// # Returns
+///
+/// The synonym's string form, as Java's `toString()`.
 ///
 /// # Safety
 ///
@@ -1102,6 +1210,10 @@ pub(crate) unsafe fn destroy_config_entry_element(element: *mut c_void) {
 /// - `name` - the non-`NULL` config name
 /// - `value` - the config value or `NULL`
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` ("name should not be null") if `name` is `NULL`.
@@ -1135,6 +1247,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_new(
 /// - `options` - Java's parameters, as built by `kafka_admin_ConfigEntryOptionsBuilder_build`;
 ///   copied, the caller keeps its handle
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `options` must be a valid config-entry-options handle. The entry is owned by the caller, freed
@@ -1154,6 +1270,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_with_options(
 
 /// Returns the config name.
 ///
+/// # Returns
+///
+/// The config name.
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-entry handle. The string is borrowed, valid as long as the entry,
@@ -1168,6 +1288,11 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_name(self_: *const kafka_admin_
 }
 
 /// Returns the value or `NULL`. `NULL` is returned if the config is unset or if `isSensitive` is
+/// true.
+///
+/// # Returns
+///
+/// The value or `NULL`. `NULL` is returned if the config is unset or if `isSensitive` is
 /// true.
 ///
 /// # Safety
@@ -1188,6 +1313,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_value(self_: *const kafka_admin
 
 /// Returns the source of this configuration entry.
 ///
+/// # Returns
+///
+/// The source of this configuration entry.
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-entry handle.
@@ -1206,6 +1335,11 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_source(
 /// Returns whether the config value is the default (1, the source being `DEFAULT_CONFIG`) or if
 /// it's been explicitly set (0).
 ///
+/// # Returns
+///
+/// Whether the config value is the default (1, the source being `DEFAULT_CONFIG`) or if
+/// it's been explicitly set (0).
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-entry handle.
@@ -1218,6 +1352,11 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_is_default(self_: *const kafka_
 }
 
 /// Returns whether the config value is sensitive (1) or not (0). The value is always set to `NULL`
+/// by the broker if the config value is sensitive.
+///
+/// # Returns
+///
+/// Whether the config value is sensitive (1) or not (0). The value is always set to `NULL`
 /// by the broker if the config value is sensitive.
 ///
 /// # Safety
@@ -1233,6 +1372,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_is_sensitive(self_: *const kafk
 
 /// Returns whether the config is read-only and cannot be updated (1) or not (0).
 ///
+/// # Returns
+///
+/// Whether the config is read-only and cannot be updated (1) or not (0).
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-entry handle.
@@ -1245,6 +1388,12 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_is_read_only(self_: *const kafk
 }
 
 /// Returns all config values that may be used as the value of this config along with their source,
+/// in the order of precedence. The list starts with the value returned in this ConfigEntry. The list
+/// is empty if synonyms were not requested using `kafka_admin_DescribeConfigsOptions_set_include_synonyms`.
+///
+/// # Returns
+///
+/// All config values that may be used as the value of this config along with their source,
 /// in the order of precedence. The list starts with the value returned in this ConfigEntry. The list
 /// is empty if synonyms were not requested using `kafka_admin_DescribeConfigsOptions_set_include_synonyms`.
 ///
@@ -1270,6 +1419,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_synonyms(
 
 /// Returns the config data type.
 ///
+/// # Returns
+///
+/// The config data type, or `NULL` when the entry has no type.
+///
 /// # Safety
 ///
 /// `self_` must be a valid config-entry handle. The type is a borrowed singleton.
@@ -1286,6 +1439,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_type(
 }
 
 /// Returns the config documentation, or `NULL`.
+///
+/// # Returns
+///
+/// The config documentation, or `NULL`.
 ///
 /// # Safety
 ///
@@ -1306,6 +1463,10 @@ pub unsafe extern "C" fn kafka_admin_ConfigEntry_documentation(
 }
 
 /// Returns the entry's string form, as Java's `toString()`, redacting a sensitive value.
+///
+/// # Returns
+///
+/// The entry's string form, as Java's `toString()`, redacting a sensitive value.
 ///
 /// # Safety
 ///

@@ -382,8 +382,8 @@ public interface IProducer<TKey, TValue> : IDisposable
     /// Called from inside a delivery callback it does not block: it closes as for
     /// <see cref="TimeSpan.Zero"/>, and the producer is torn down after the callback returns.
     /// A <c>Send</c> whose record is still waiting for metadata or buffer memory when the producer
-    /// closes fails with the <see cref="KafkaException"/> "Producer closed while send in progress".
-    /// Its delivery callback does not run.
+    /// closes fails with the <see cref="KafkaException"/> "Producer closed while send in progress" or,
+    /// for buffer memory, "Producer closed while allocating memory". Its delivery callback does not run.
     /// </remarks>
     /// <exception cref="IllegalArgumentException"><paramref name="timeout"/> is negative, on <c>KafkaProducer</c>.</exception>
     void Close(TimeSpan timeout);

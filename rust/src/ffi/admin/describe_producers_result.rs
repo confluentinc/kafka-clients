@@ -101,6 +101,10 @@ pub(crate) unsafe fn destroy_partition_producer_state_element(element: *mut c_vo
 /// - `active_producers` - a list of `const kafka_admin_ProducerState_t *`, copied during the call;
 ///   must not be `NULL`
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `active_producers` is `NULL`
@@ -138,6 +142,10 @@ pub unsafe extern "C" fn kafka_admin_DescribeProducersResult_PartitionProducerSt
 
 /// Returns a `kafka_List_t` of owned `kafka_admin_ProducerState_t *` copies, in Java's list order.
 ///
+/// # Returns
+///
+/// A `kafka_List_t` of owned `kafka_admin_ProducerState_t *` copies, in Java's list order.
+///
 /// # Safety
 ///
 /// `self_` must be a live partition-producer-state handle.
@@ -162,6 +170,10 @@ pub unsafe extern "C" fn kafka_admin_DescribeProducersResult_PartitionProducerSt
 }
 
 /// Returns as a string.
+///
+/// # Returns
+///
+/// As a string.
 ///
 /// # Safety
 ///
@@ -277,6 +289,12 @@ unsafe fn handle<'a>(
 ///
 /// - `partition` - the partition, borrowed for the call
 ///
+/// # Returns
+///
+/// The future of the producer state of `partition`, whose `get` yields a
+/// `kafka_admin_DescribeProducersResult_PartitionProducerState_t *` owned by the future, or `NULL`
+/// on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` - `partition` was not part of the request
@@ -316,6 +334,12 @@ pub unsafe extern "C" fn kafka_admin_DescribeProducersResult_partition_result(
 }
 
 /// Returns a future; its `get` delivers a `kafka_Map_t *` (owned by the future) of
+/// `kafka_common_TopicPartition_t *` keys, ordered by topic then partition and compared by value in
+/// `kafka_Map_get`, to `kafka_admin_DescribeProducersResult_PartitionProducerState_t *` values.
+///
+/// # Returns
+///
+/// A future; its `get` delivers a `kafka_Map_t *` (owned by the future) of
 /// `kafka_common_TopicPartition_t *` keys, ordered by topic then partition and compared by value in
 /// `kafka_Map_get`, to `kafka_admin_DescribeProducersResult_PartitionProducerState_t *` values.
 ///

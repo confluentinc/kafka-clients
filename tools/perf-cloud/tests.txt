@@ -6,7 +6,7 @@
 #
 #   id      lowercase letters, digits and `-`, at most 60 characters
 #   groups  the client groups it applies to, comma-separated: rust, python,
-#           dotnet
+#           dotnet, c (the c group runs no transactional test)
 #   KEY     WORKLOAD (producer, the default, transactional or consumer) picks
 #           the harnesses; the rest are harness settings, in their units:
 #             PARTITIONS VALUE_SIZE LIMIT_RPS   required; LIMIT_RPS=0 is unbounded
@@ -17,8 +17,10 @@
 #           producer only (transactional tests always use idempotence and acks=all):
 #             ACKS (all|-1|1|0)  ENABLE_IDEMPOTENCE (true|false)
 #             BUFFER_MEMORY_ALLOCATION_STRATEGY (full|incremental): read by
-#               the Rust, Java and .NET Rust-core clients only (--clients
-#               rust,java or dotnet-sync-rust,dotnet-async-rust);
+#               the Rust, Java, Rust-core Python and .NET and C binding
+#               clients only (--clients rust,java,
+#               python-sync-rust,python-async-rust,
+#               dotnet-sync-rust,dotnet-async-rust or c-binding);
 #               incremental needs COMPRESSION_TYPE=none and BATCH_SIZE >= 16
 #           transactional only:
 #             RECORDS_PER_TRANSACTION  ABORT_RATE (0 to 1, e.g. 0.5)
@@ -37,7 +39,9 @@
 #           Unset settings take each harness's own default (these differ, e.g.
 #           MAX_IN_FLIGHT), except BUFFER_MEMORY: every producing client gets
 #           32 MiB unless the test sets it (the Rust and Java default;
-#           librdkafka's queue defaults to 1 GiB). Set them to pin them. With
+#           librdkafka's queue defaults to 1 GiB), and MAX_IN_FLIGHT for the
+#           librdkafka (C) clients, which get 1000 in a producer test with
+#           idempotence off (see the plan's note below). Set them to pin them. With
 #           the librdkafka (C) client, BATCH_SIZE must be at least 1024: below
 #           it the C harnesses use 1 MiB batches. Unset, MAX_REQUEST_SIZE is
 #           64 × BATCH_SIZE, at most 8 MiB, and must fit KEY_SIZE + VALUE_SIZE.
@@ -51,7 +55,7 @@ producer-fixed-10k-1kb-200p  rust,python,dotnet  PARTITIONS=200 VALUE_SIZE=1024 
 # Unbounded 1 KiB values: peak throughput. Rust-group clients can approach the
 # cluster's ingress limit; when PERF_CLUSTER_INGRESS_MB_S is set the report
 # flags results within 15% of it.
-producer-max-1kb-200p        rust,python,dotnet  PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024
+producer-max-1kb-200p        rust,python,dotnet,c  PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024
 
 # Transactions of 100 records at 10k msg/s of 1 KiB values: commit latency and
 # transactions/s at a fixed load.
@@ -62,7 +66,7 @@ txn-fixed-10k-1kb-200p       rust,python,dotnet  WORKLOAD=transactional PARTITIO
 consumer-fixed-10k-1kb-200p  rust,python,dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=10000
 
 # 100k msg/s of 1 KiB values (~102 MB/s): latency at a high fixed load.
-producer-fixed-100k-1kb-200p  rust,python  PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=100000 BATCH_SIZE=1024
+producer-fixed-100k-1kb-200p  rust,python,c  PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=100000 BATCH_SIZE=1024
 
 # 250k msg/s of 1 KiB values (~256 MB/s): the dotnet group's high fixed load,
 # a rate the Python clients cannot reach but the .NET clients sustain (their
@@ -71,10 +75,10 @@ producer-fixed-250k-1kb-200p  dotnet  PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=2
 
 # Unbounded lz4-compressed 1 KiB values into 36 partitions: compression's cost
 # at peak throughput.
-producer-max-1kb-36p-lz4  rust,python,dotnet  PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 COMPRESSION_TYPE=lz4
+producer-max-1kb-36p-lz4  rust,python,dotnet,c  PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 COMPRESSION_TYPE=lz4
 
 # Unbounded 1 KiB values with 100 B keys: the keyed partitioning path.
-producer-max-1kb-200p-key100b  rust,python,dotnet  PARTITIONS=200 VALUE_SIZE=1024 KEY_SIZE=100 LIMIT_RPS=0 BATCH_SIZE=1024
+producer-max-1kb-200p-key100b  rust,python,dotnet,c  PARTITIONS=200 VALUE_SIZE=1024 KEY_SIZE=100 LIMIT_RPS=0 BATCH_SIZE=1024
 
 # The keyed test with buffer.memory.allocation.strategy=incremental (KIP-1332):
 # batches take 16 KiB chunks as records arrive instead of reserving the whole
@@ -115,9 +119,11 @@ consumer-fixed-250k-1kb-200p-fetch-tuned  python,dotnet  WORKLOAD=consumer PARTI
 # A rate given in MB/s is X k msg/s of 1 KiB values (X/10 k of 10 KiB),
 # about X × 1.024 MB/s. Unset producer settings keep the harnesses' defaults,
 # which are the plan's: linger.ms 5, batch.size 1 MiB, max.request.size
-# 8 MiB, max.in.flight 1000 for the librdkafka (C) client, librdkafka's own
-# (1,000,000) for the Python librdkafka clients and the client default (5)
-# for Rust and Java; buffer.memory is 32 MiB for every client.
+# 8 MiB, max.in.flight 1000 for the librdkafka (C) clients of the rust and c
+# groups (the driver sets it when the test does not and idempotence is off),
+# librdkafka's own (1,000,000) for the Python librdkafka clients and the
+# client default (5) for Rust and Java; buffer.memory is 32 MiB for every
+# client.
 
 # Producer, fixed throughput: 500k msg/s of 1 KiB values (~512 MB/s).
 producer-fixed-500k-1kb-200p  rust  PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=500000 BATCH_SIZE=1024
@@ -157,13 +163,13 @@ producer-max-500kb-200p  dotnet  PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=0 BA
 # 5 MB/s of 1 KiB values into 36 and 200 partitions, 100 KiB values at 250
 # msg/s (~25 MB/s), and 300 MB/s of 10 KiB values per codec. The 5 MB/s
 # tests are the Python Preview's too.
-consumer-fixed-300k-1kb-36p         rust,dotnet  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=300000
-consumer-fixed-300k-1kb-200p        rust,dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=300000
-consumer-fixed-5k-1kb-36p           rust,python,dotnet  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=5000
+consumer-fixed-300k-1kb-36p         rust,dotnet,c  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=300000
+consumer-fixed-300k-1kb-200p        rust,dotnet,c  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=300000
+consumer-fixed-5k-1kb-36p           rust,python,dotnet,c  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=5000
 consumer-fixed-5k-1kb-200p          rust,python,dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=5000
 consumer-fixed-250-100kb-36p        rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=102400 LIMIT_RPS=250
 consumer-fixed-30k-10kb-36p-gzip    rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=gzip
-consumer-fixed-30k-10kb-36p-lz4     rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=lz4
+consumer-fixed-30k-10kb-36p-lz4     rust,c  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=lz4
 consumer-fixed-30k-10kb-36p-zstd    rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=zstd
 consumer-fixed-30k-10kb-36p-snappy  rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=snappy
 

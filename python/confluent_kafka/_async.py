@@ -19,8 +19,10 @@ an async client's callback pump on one thread."""
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import threading
+import weakref
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -209,7 +211,15 @@ class OffLoopPump:
     __slots__ = ("_pump", "_name", "_lock", "_running", "_again")
 
     def __init__(self, pump: Callable[[], object], name: str) -> None:
-        self._pump = pump
+        # A client's own bound method is held weakly (the client holds this
+        # object, and a cycle would keep a dropped client until a cyclic
+        # collection); the helper thread holds the client while it pumps.
+        self._pump: Callable[[], Callable[[], object] | None] = lambda: pump
+        if inspect.ismethod(pump):
+            try:
+                self._pump = weakref.WeakMethod(pump)
+            except TypeError:  # an object without weak references (__slots__)
+                pass
         self._name = name
         self._lock = threading.Lock()
         self._running = False
@@ -226,10 +236,17 @@ class OffLoopPump:
 
     def _run(self) -> None:
         while True:
+            pump = self._pump()
+            if pump is None:  # the client was collected: nothing is left to pump
+                with self._lock:
+                    self._running = False
+                    self._again = False
+                return
             try:
-                self._pump()
+                pump()
             except Exception:  # noqa: BLE001 - a helper thread has no caller
                 _LOG.exception("Error running the callback pump")
+            del pump
             with self._lock:
                 if not self._again:
                     self._running = False

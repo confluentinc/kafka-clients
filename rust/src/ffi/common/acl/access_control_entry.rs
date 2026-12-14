@@ -106,6 +106,10 @@ pub(crate) fn box_access_control_entry(entry: AccessControlEntry) -> *mut kafka_
 /// - `operation` - non-`NULL` operation, ANY is not an allowed operation
 /// - `permission_type` - non-`NULL` permission type, ANY is not an allowed type
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` if `operation` or `permission_type` is
@@ -154,6 +158,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntry_new(
 
 /// Returns the principal for this entry.
 ///
+/// # Returns
+///
+/// The principal for this entry.
+///
 /// # Safety
 ///
 /// `self_` must be a valid access-control-entry handle.
@@ -170,6 +178,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntry_principal(
 }
 
 /// Returns the host or `*` for all hosts.
+///
+/// # Returns
+///
+/// The host or `*` for all hosts.
 ///
 /// # Safety
 ///
@@ -188,6 +200,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntry_host(
 
 /// Returns the AclOperation. This method will never return `ANY`.
 ///
+/// # Returns
+///
+/// The AclOperation. This method will never return `ANY`.
+///
 /// # Safety
 ///
 /// `self_` must be a valid access-control-entry handle.
@@ -204,6 +220,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntry_operation(
 }
 
 /// Returns the AclPermissionType. This method will never return `ANY`.
+///
+/// # Returns
+///
+/// The AclPermissionType. This method will never return `ANY`.
 ///
 /// # Safety
 ///
@@ -244,6 +264,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntry_to_filter(
 
 /// Returns 1 if this AclResource has any UNKNOWN components, else 0.
 ///
+/// # Returns
+///
+/// 1 if this AclResource has any UNKNOWN components, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid access-control-entry handle.
@@ -258,6 +282,10 @@ pub unsafe extern "C" fn kafka_common_acl_AccessControlEntry_is_unknown(
 }
 
 /// Returns the text form of the entry.
+///
+/// # Returns
+///
+/// The text form of the entry.
 ///
 /// # Safety
 ///

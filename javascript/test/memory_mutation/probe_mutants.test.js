@@ -296,7 +296,7 @@ const MUTANTS = [
   {
     name: "no producer release: the handle object's finalizer keeps its unit of the producer",
     native: true,
-    edits: [['native/producer.c', '    if (!open) producer_release(p);\n', '    (void)open;\n']],
+    edits: [['native/producer.c', '    if (!left) producer_release(p);\n', '    (void)left;\n']],
     probes: [PROBES.counts, PROBES.churn],
   },
   {

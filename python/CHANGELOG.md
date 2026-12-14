@@ -18,6 +18,16 @@ Before GA the public API is not stable, and an interface may change even in a mi
 
 ### Changed
 
+- The garbage collector destroys a client's native handle, never `close()`:
+  each `KafkaProducer`, `KafkaConsumer`, `KafkaAdminClient` and asyncio peer
+  is destroyed once, when it is collected, closed or not. `close()` still
+  closes the client, runs every callback it owes and stops its threads, and a
+  call after it raises the same closed error. A client dropped without
+  `close()` keeps delivering what it took: a record future or admin future not
+  yet done and a `send()` callback not yet run keep the client alive until
+  they complete, as Java's I/O thread outlives a collected client. A client
+  still alive at interpreter exit is not destroyed; the records it still
+  buffers are lost, as with Java's daemon I/O thread.
 - A `None` for an argument Java requires reaches the Rust core, which answers
   with Java's error and message: a `NullPointerException` is Python's
   `TypeError`, with the core's message and its "null" spelled "None"

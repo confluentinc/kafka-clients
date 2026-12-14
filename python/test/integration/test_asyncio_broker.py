@@ -319,3 +319,88 @@ def test_backpressure_keeps_each_partitions_order(kafka_broker: Any, mode: str) 
         await _assert_partition_order(kafka_broker, topic, offsets)
 
     run(body)
+
+
+
+def _paused(kafka_broker: Any) -> Any:
+    """A context manager that pauses the broker container: a request then gets
+    no answer, so a record in flight stays pending."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def paused() -> Any:
+        wrapped = kafka_broker.container.get_wrapped_container()
+        wrapped.pause()
+        try:
+            yield
+        finally:
+            wrapped.unpause()
+
+    return paused()
+
+
+def test_a_cancelled_async_close_fails_the_records_it_aborts(kafka_broker: Any) -> None:
+    # Critic 139 pass 9, Issue 1: the close a cancel forces aborts the records
+    # still pending (Java's sender.forceClose()); each fails with "Producer is
+    # closed forcefully.", its callback running once, before the producer is
+    # freed (Producer_destroy runs no callback). The broker is paused, so
+    # close() is still waiting for the record at the cancel.
+    from confluent_kafka import ExecutionError
+    from confluent_kafka.producer import AsyncKafkaProducer
+
+    topic = new_topic(kafka_broker, "py-forced-close")
+
+    async def main() -> None:
+        fired: list[BaseException | None] = []
+
+        def callback(*, metadata: Any, exception: BaseException | None, **kwargs: Any) -> None:
+            fired.append(exception)
+
+        p = AsyncKafkaProducer(configs=producer_configs(kafka_broker))
+        await (await p.send(record=ProducerRecord(topic=topic, value=b"first"))).get()
+        with _paused(kafka_broker):
+            future = await p.send(record=ProducerRecord(topic=topic, value=b"v"), callback=callback)
+            task = asyncio.ensure_future(p.close())
+            await asyncio.sleep(1)
+            assert not task.done()  # the record gets no answer
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            with pytest.raises(ExecutionError) as err:
+                await asyncio.wait_for(future.get(), 10)
+        assert str(err.value.__cause__) == "Producer is closed forcefully."
+        assert len(fired) == 1
+        assert str(fired[0]) == "Producer is closed forcefully."
+
+    asyncio.run(main())
+
+
+def test_an_interrupted_sync_close_fails_the_records_it_aborts(kafka_broker: Any) -> None:
+    # The sync peer: a Ctrl+C during close() forces the close; the records it
+    # aborts fail and their callbacks run before the producer is freed, and
+    # the KeyboardInterrupt is raised once the close ended.
+    import _thread
+
+    from confluent_kafka import ExecutionError
+    from confluent_kafka.producer import KafkaProducer
+
+    topic = new_topic(kafka_broker, "py-forced-close")
+    fired: list[BaseException | None] = []
+
+    def callback(*, metadata: Any, exception: BaseException | None, **kwargs: Any) -> None:
+        fired.append(exception)
+
+    p = KafkaProducer(configs=producer_configs(kafka_broker))
+    p.send(record=ProducerRecord(topic=topic, value=b"first")).get(timeout=30)
+    with _paused(kafka_broker):
+        future = p.send(record=ProducerRecord(topic=topic, value=b"v"), callback=callback)
+        timer = threading.Timer(1, _thread.interrupt_main)
+        timer.start()
+        with pytest.raises(KeyboardInterrupt):
+            p.close()
+        timer.join()
+        with pytest.raises(ExecutionError) as err:
+            future.get(timeout=10)
+    assert str(err.value.__cause__) == "Producer is closed forcefully."
+    assert len(fired) == 1
+    assert str(fired[0]) == "Producer is closed forcefully."

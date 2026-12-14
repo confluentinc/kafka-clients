@@ -48,9 +48,9 @@ pub struct kafka_consumer_CloseOptions_GroupMembershipOperation_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_consumer_CloseOptions_GroupMembershipOperation_e {
-    kafka_consumer_CloseOptions_GroupMembershipOperation_LEAVE_GROUP,
-    kafka_consumer_CloseOptions_GroupMembershipOperation_REMAIN_IN_GROUP,
-    kafka_consumer_CloseOptions_GroupMembershipOperation_DEFAULT,
+    kafka_consumer_CloseOptions_GroupMembershipOperation_LEAVE_GROUP = 0,
+    kafka_consumer_CloseOptions_GroupMembershipOperation_REMAIN_IN_GROUP = 1,
+    kafka_consumer_CloseOptions_GroupMembershipOperation_DEFAULT = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_consumer_CloseOptions_GroupMembershipOperation_e`] returns beside the error it
@@ -127,6 +127,10 @@ fn duration_ms(timeout: i64) -> Duration {
 }
 
 /// Returns `GroupMembershipOperation.LEAVE_GROUP`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupMembershipOperation.LEAVE_GROUP`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_consumer_CloseOptions_GroupMembershipOperation_leave_group()
@@ -135,6 +139,10 @@ pub extern "C" fn kafka_consumer_CloseOptions_GroupMembershipOperation_leave_gro
 }
 
 /// Returns `GroupMembershipOperation.REMAIN_IN_GROUP`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `GroupMembershipOperation.REMAIN_IN_GROUP`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_consumer_CloseOptions_GroupMembershipOperation_remain_in_group()
@@ -144,6 +152,11 @@ pub extern "C" fn kafka_consumer_CloseOptions_GroupMembershipOperation_remain_in
 
 /// Returns `GroupMembershipOperation.DEFAULT`, a static singleton never freed:
 /// static members remain in the group, dynamic members leave.
+///
+/// # Returns
+///
+/// `GroupMembershipOperation.DEFAULT`, a static singleton never freed:
+/// static members remain in the group, dynamic members leave.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_consumer_CloseOptions_GroupMembershipOperation_default()
@@ -152,6 +165,10 @@ pub extern "C" fn kafka_consumer_CloseOptions_GroupMembershipOperation_default()
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///

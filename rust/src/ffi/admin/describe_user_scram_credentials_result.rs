@@ -74,6 +74,8 @@ unsafe fn handle<'a>(
     unsafe { result_ref(self_, param) }
 }
 
+/// Returns the future of all described users.
+///
 /// # Returns
 ///
 /// A future for the results of all described users with map keys (one per user) being consistent
@@ -142,6 +144,8 @@ pub unsafe extern "C" fn kafka_admin_DescribeUserScramCredentialsResult_users(
     }
 }
 
+/// Returns the description of one user.
+///
 /// # Parameters
 ///
 /// - `user_name` - the name of the user description being requested, or `NULL`, which names no user

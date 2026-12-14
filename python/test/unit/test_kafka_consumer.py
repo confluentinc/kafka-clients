@@ -1534,8 +1534,8 @@ def test_async_close_from_another_thread_fails_before_changing_anything(
 
 
 def test_close_races_calls_from_other_threads_without_touching_a_freed_handle() -> None:
-    # Every native call is a counted use; close() frees the handle only once
-    # none is left. Four threads hammer the consumer while it closes: each call
+    # Every native call is a counted use; close() completes only once none is
+    # left (the finalizer destroys the handle later). Four threads hammer the consumer while it closes: each call
     # either returns, meets the single-owner guard or finds it closed.
     for _ in range(20):
         consumer = new_consumer()

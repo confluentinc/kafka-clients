@@ -136,7 +136,7 @@ use super::ffi_guard;
             r#"///
 /// # Parameters
 ///
-/// - `error`: The error handle, or `NULL`.
+/// - `error` - The error handle, or `NULL`.
 ///
 /// # Returns
 ///

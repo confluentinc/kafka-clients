@@ -26,7 +26,7 @@
 /* Runs `call`, a fallible call whose `out_err` argument is `&err`, with `err`
  * a fresh NULL slot, and fails the test with its message if the call stored
  * an error there. A value the call returns is assigned inside `call`
- * (`ASSERT_OK(future = kafka_producer_Producer_send(p, r, &err))`). */
+ * (`ASSERT_OK(future = kafka_producer_Producer_send(p, r, NULL, &err))`). */
 #define ASSERT_OK(call)                       \
     do {                                      \
         kafka_common_Error_t *err = NULL;     \
@@ -59,6 +59,22 @@ typedef struct {
     callback_pump_t pump;
 } fixture_t;
 
+/* `completeNext()` for a record whose callback does not fail: the call
+ * stores no error. Returns whether there was a call to complete. */
+static int8_t complete_next(const kafka_producer_MockProducer_t *mock) {
+    int8_t completed = 0;
+    ASSERT_OK(completed = kafka_producer_MockProducer_complete_next(mock, &err));
+    return completed;
+}
+
+/* `errorNext(error)` for a record whose callback does not fail; the mock
+ * takes `error` over, and `NULL` completes the record successfully. */
+static int8_t error_next(const kafka_producer_MockProducer_t *mock, kafka_common_Error_t *error) {
+    int8_t completed = 0;
+    ASSERT_OK(completed = kafka_producer_MockProducer_error_next(mock, error, &err));
+    return completed;
+}
+
 static void fixture_init(fixture_t *f, int8_t auto_complete) {
     f->mock = kafka_producer_MockProducer_with_auto_complete(auto_complete);
     TEST_ASSERT_NOT_NULL(f->mock);
@@ -67,7 +83,20 @@ static void fixture_init(fixture_t *f, int8_t auto_complete) {
     callback_pump_install(&f->pump, f->producer);
 }
 
+/* Destroys the mock as a binding does (`callback_pump_destroy_client`,
+ * test_support.h): a notify hook may still run on a Rust thread after the
+ * callbacks it announced ran here, and a destroy while it runs is refused,
+ * as one with callbacks still owed is; every callback runs here first. */
 static void fixture_destroy(fixture_t *f) {
+    TEST_ASSERT_TRUE(callback_pump_destroy_client(&f->pump, f->mock, destroy_err_mock_producer));
+    callback_pump_destroy(&f->pump);
+}
+
+/* Destroys the mock with callbacks queued on purpose, which the `_destroy`
+ * drops, once the notify hook call that announced them has returned
+ * (`client_owes_callbacks_only`, test_support.h). */
+static void fixture_destroy_owing(fixture_t *f) {
+    TEST_ASSERT_TRUE(client_owes_callbacks_only(f->mock, destroy_err_mock_producer));
     kafka_producer_MockProducer_destroy(f->mock);
     callback_pump_destroy(&f->pump);
 }
@@ -105,7 +134,7 @@ static kafka_common_KafkaFuture_t *send_record(const kafka_producer_Producer_t *
     kafka_producer_ProducerRecord_t *record = make_record(topic, partition, key, value);
     kafka_common_KafkaFuture_t *future = NULL;
     kafka_common_Error_t *err = NULL;
-    future = kafka_producer_Producer_send(producer, record, &err);
+    future = kafka_producer_Producer_send(producer, record, NULL, &err);
     kafka_producer_ProducerRecord_destroy(record);
     TEST_ASSERT_NULL(err);
     TEST_ASSERT_NOT_NULL(future);
@@ -122,7 +151,7 @@ static void send_one(const kafka_producer_Producer_t *producer, const char *topi
 static const kafka_producer_RecordMetadata_t *get_metadata(const kafka_common_KafkaFuture_t *future) {
     void *value = NULL;
     kafka_common_Error_t *err = NULL;
-    value = kafka_common_KafkaFuture_get(future, &err);
+    value = kafka_common_KafkaFuture_get(future, NULL, &err);
     TEST_ASSERT_NULL(err);
     TEST_ASSERT_NOT_NULL(value);
     return (const kafka_producer_RecordMetadata_t *)value;
@@ -132,7 +161,7 @@ static const kafka_producer_RecordMetadata_t *get_metadata(const kafka_common_Ka
 static kafka_common_Error_t *get_error(const kafka_common_KafkaFuture_t *future) {
     void *value = NULL;
     kafka_common_Error_t *err = NULL;
-    value = kafka_common_KafkaFuture_get(future, &err);
+    value = kafka_common_KafkaFuture_get(future, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(value);
     return err;
@@ -299,7 +328,7 @@ static void on_get(void *value, kafka_common_Error_t *error, void *opaque) {
 static void send_cb_one(const kafka_producer_Producer_t *producer, const char *topic,
                         int32_t partition, send_result_t *result) {
     kafka_producer_ProducerRecord_t *record = make_record(topic, partition, NULL, &VALUE);
-    kafka_producer_Producer_send_cb(producer, record, on_send, result);
+    kafka_producer_Producer_send_cb(producer, record, NULL, on_send, result);
     kafka_producer_ProducerRecord_destroy(record);
 }
 
@@ -360,7 +389,7 @@ void test_send_null_key(void) {
     kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new("topic", &VALUE);
     TEST_ASSERT_NULL(kafka_producer_ProducerRecord_key(record));
     kafka_common_KafkaFuture_t *future = NULL;
-    ASSERT_OK(future = kafka_producer_Producer_send(f.producer, record, &err));
+    ASSERT_OK(future = kafka_producer_Producer_send(f.producer, record, NULL, &err));
     TEST_ASSERT_NOT_NULL(future);
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(future));
 
@@ -376,7 +405,7 @@ void test_send_null_value(void) {
     kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_with_key("topic", &KEY, NULL);
     TEST_ASSERT_NULL(kafka_producer_ProducerRecord_value(record));
     kafka_common_KafkaFuture_t *future = NULL;
-    ASSERT_OK(future = kafka_producer_Producer_send(f.producer, record, &err));
+    ASSERT_OK(future = kafka_producer_Producer_send(f.producer, record, NULL, &err));
     TEST_ASSERT_NOT_NULL(future);
 
     kafka_producer_ProducerRecord_destroy(record);
@@ -417,7 +446,7 @@ void test_manual_complete(void) {
     TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(second));
 
     /* Complete the earliest one. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(first));
     TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(second));
 
@@ -425,7 +454,7 @@ void test_manual_complete(void) {
     TEST_ASSERT_EQUAL_INT64(0, kafka_producer_RecordMetadata_offset(metadata));
 
     /* As in Java, `errorNext(null)` completes the next send successfully. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(f.mock, NULL));
+    TEST_ASSERT_TRUE(error_next(f.mock, NULL));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(second));
     metadata = get_metadata(second);
     TEST_ASSERT_EQUAL_INT64(1, kafka_producer_RecordMetadata_offset(metadata));
@@ -442,7 +471,7 @@ void test_manual_error(void) {
     kafka_common_KafkaFuture_t *future = send_record(f.producer, "topic", -1, NULL, NULL);
 
     /* Fail it with an error the mock takes ownership of. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(
+    TEST_ASSERT_TRUE(error_next(
         f.mock, kafka_common_Error_timeout("test error")));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(future));
 
@@ -459,8 +488,8 @@ void test_manual_error(void) {
 void test_complete_next_no_pending(void) {
     fixture_t f;
     fixture_init(&f, 0);
-    TEST_ASSERT_FALSE(kafka_producer_MockProducer_complete_next(f.mock));
-    TEST_ASSERT_FALSE(kafka_producer_MockProducer_error_next(f.mock, NULL));
+    TEST_ASSERT_FALSE(complete_next(f.mock));
+    TEST_ASSERT_FALSE(error_next(f.mock, NULL));
     fixture_destroy(&f);
 }
 
@@ -479,7 +508,7 @@ void test_send_batch(void) {
     kafka_common_KafkaFuture_t *futures[2] = { NULL, NULL };
 
     for (int i = 0; i < 2; i++) {
-        ASSERT_OK(futures[i] = kafka_producer_Producer_send(f.producer, records[i], &err));
+        ASSERT_OK(futures[i] = kafka_producer_Producer_send(f.producer, records[i], NULL, &err));
         TEST_ASSERT_NOT_NULL(futures[i]);
         TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(futures[i]));
     }
@@ -535,13 +564,13 @@ void test_close_then_send(void) {
     fixture_t f;
     fixture_init(&f, 1);
 
-    ASSERT_OK(kafka_producer_Producer_close(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_close(f.producer, NULL, &err));
     TEST_ASSERT_TRUE(kafka_producer_MockProducer_closed(f.mock));
 
     kafka_producer_ProducerRecord_t *record = make_record("topic", -1, NULL, NULL);
     kafka_common_KafkaFuture_t *future = NULL;
     kafka_common_Error_t *err = NULL;
-    future = kafka_producer_Producer_send(f.producer, record, &err);
+    future = kafka_producer_Producer_send(f.producer, record, NULL, &err);
     /* `MockProducer::send` on a closed producer returns
        `Error::local_illegal_state("MockProducer is already closed.")`, stored
        in `err`, and the call returns NULL, the failure value. */
@@ -575,7 +604,7 @@ void test_send_async_on_closed_producer_fires_callback(void) {
      * it. Refused at once, it fires inside the call, on this thread. */
     fixture_t f;
     fixture_init(&f, 1);
-    ASSERT_OK(kafka_producer_Producer_close(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_close(f.producer, NULL, &err));
 
     send_result_t result;
     memset(&result, 0, sizeof(result));
@@ -604,7 +633,7 @@ void test_flush_drains_async_queued_send(void) {
     memset(&result, 0, sizeof(result));
     send_cb_one(f.producer, "topic", -1, &result);
 
-    ASSERT_OK(kafka_producer_Producer_flush(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_flush(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
@@ -626,7 +655,7 @@ void test_close_drains_async_queued_send(void) {
     memset(&result, 0, sizeof(result));
     send_cb_one(f.producer, "topic", -1, &result);
 
-    ASSERT_OK(kafka_producer_Producer_close(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_close(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
@@ -638,17 +667,20 @@ void test_close_drains_async_queued_send(void) {
 }
 
 void test_send_async_then_destroy(void) {
-    /* B3: destroy right after a queued send must not use freed memory, and
-     * the completion must fire exactly once — destroy awaits the `_cb` tasks
-     * and runs the pending callbacks (never on a Rust thread, but on the
-     * destroying one). auto_complete=0 leaves the send itself pending, the
-     * teardown window the fix addressed. Repeated to widen the race window. */
+    /* B3: destroy right after a send whose record is still pending must not
+     * use freed memory, and the `send_cb` completion fires exactly once. The
+     * mock hands the record over inside `send_cb`, so the completion has fired
+     * and nothing is owed before the destroy; the destroy, which runs no
+     * callback, does not fire it again. auto_complete=0 leaves the record
+     * itself pending, the teardown window the fix addressed. Repeated to widen
+     * the race window. */
     for (int i = 0; i < 50; i++) {
         fixture_t f;
         fixture_init(&f, 0);
         send_result_t result;
         memset(&result, 0, sizeof(result));
         send_cb_one(f.producer, "topic", -1, &result);
+        TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
         fixture_destroy(&f);
         TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
         if (result.future != NULL) {
@@ -657,22 +689,23 @@ void test_send_async_then_destroy(void) {
     }
 }
 
-void test_destroy_with_pending_cb_fires_once(void) {
-    /* A completion still queued when the mock is destroyed is delivered by
-     * `_destroy`, exactly once: the notify hook announced it, nobody pumped. */
+void test_destroy_with_pending_cb_drops_it(void) {
+    /* A completion still queued when the mock is destroyed is dropped, never
+     * fired: `_destroy` runs no callback. The notify hook announced it,
+     * nobody pumped. */
     fixture_t f;
     fixture_init(&f, 1);
 
     op_result_t flushed;
     memset(&flushed, 0, sizeof(flushed));
-    kafka_producer_Producer_flush_cb(f.producer, on_operation, &flushed);
+    kafka_producer_Producer_flush_cb(f.producer, NULL, on_operation, &flushed);
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&flushed.fired));
 
-    fixture_destroy(&f);
-    TEST_ASSERT_EQUAL_INT(1, atomic_load(&flushed.fired));
-    TEST_ASSERT_FALSE(flushed.had_error);
-    TEST_ASSERT_TRUE(pthread_equal(pthread_self(), flushed.thread_id));
+    /* The queued completion is all the mock owes once the hook that
+     * announced it has returned. */
+    fixture_destroy_owing(&f);
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&flushed.fired));
 }
 
 // ---------------------------------------------------------------------------
@@ -687,7 +720,7 @@ void test_flush(void) {
     TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(future));
     TEST_ASSERT_FALSE(kafka_producer_MockProducer_flushed(f.mock));
 
-    ASSERT_OK(kafka_producer_Producer_flush(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_flush(f.producer, NULL, &err));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(future));
     TEST_ASSERT_TRUE(kafka_producer_MockProducer_flushed(f.mock));
 
@@ -702,12 +735,12 @@ void test_flush(void) {
 void test_error_inspection(void) {
     fixture_t f;
     fixture_init(&f, 1);
-    ASSERT_OK(kafka_producer_Producer_close(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_close(f.producer, NULL, &err));
 
     kafka_producer_ProducerRecord_t *record = make_record("topic", -1, NULL, NULL);
     kafka_common_KafkaFuture_t *future = NULL;
     kafka_common_Error_t *err = NULL;
-    future = kafka_producer_Producer_send(f.producer, record, &err);
+    future = kafka_producer_Producer_send(f.producer, record, NULL, &err);
     kafka_producer_ProducerRecord_destroy(record);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(future);
@@ -806,7 +839,7 @@ void test_error_null_safety(void) {
 static kafka_common_Error_t *trigger_error(fixture_t *f, kafka_common_Error_t *error,
                                            kafka_common_KafkaFuture_t **out_future) {
     *out_future = send_record(f->producer, "topic", -1, NULL, NULL);
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(f->mock, error));
+    TEST_ASSERT_TRUE(error_next(f->mock, error));
     return get_error(*out_future);
 }
 
@@ -993,7 +1026,7 @@ void test_send_async_with_key_and_value(void) {
     send_result_t result;
     memset(&result, 0, sizeof(result));
     kafka_producer_ProducerRecord_t *record = make_record("async-topic", 3, &KEY, &VALUE);
-    kafka_producer_Producer_send_cb(f.producer, record, on_send, &result);
+    kafka_producer_Producer_send_cb(f.producer, record, NULL, on_send, &result);
     kafka_producer_ProducerRecord_destroy(record);
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
@@ -1093,7 +1126,7 @@ void test_future_get_async(void) {
     memset(&result, 0, sizeof(result));
     /* The future belongs to the producer, so the delivery is queued on its
      * callback vector, not run inline. */
-    kafka_common_KafkaFuture_get_cb(future, on_get, &result);
+    kafka_common_KafkaFuture_get_cb(future, NULL, on_get, &result);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
@@ -1115,7 +1148,7 @@ void test_flush_async(void) {
 
     op_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_producer_Producer_flush_cb(f.producer, on_operation, &result);
+    kafka_producer_Producer_flush_cb(f.producer, NULL, on_operation, &result);
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
     TEST_ASSERT_FALSE(result.had_error);
@@ -1132,7 +1165,7 @@ void test_close_async(void) {
 
     op_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_producer_Producer_close_cb(f.producer, on_operation, &result);
+    kafka_producer_Producer_close_cb(f.producer, NULL, on_operation, &result);
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
     TEST_ASSERT_FALSE(result.had_error);
@@ -1153,7 +1186,7 @@ void test_close_with_timeout_async(void) {
 
         op_result_t result;
         memset(&result, 0, sizeof(result));
-        kafka_producer_Producer_close_with_timeout_cb(f.producer, timeouts[i], on_operation, &result);
+        kafka_producer_Producer_close_with_timeout_cb(f.producer, timeouts[i], NULL, on_operation, &result);
 
         TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
         TEST_ASSERT_FALSE(result.had_error);
@@ -1171,13 +1204,13 @@ void test_close_with_timeout(void) {
         fixture_t f;
         fixture_init(&f, 1);
 
-        ASSERT_OK(kafka_producer_Producer_close_with_timeout(f.producer, timeouts[i], &err));
+        ASSERT_OK(kafka_producer_Producer_close_with_timeout(f.producer, timeouts[i], NULL, &err));
         TEST_ASSERT_TRUE(kafka_producer_MockProducer_closed(f.mock));
 
         kafka_producer_ProducerRecord_t *record = make_record("t", -1, NULL, NULL);
         kafka_common_KafkaFuture_t *future = NULL;
         kafka_common_Error_t *err = NULL;
-        future = kafka_producer_Producer_send(f.producer, record, &err);
+        future = kafka_producer_Producer_send(f.producer, record, NULL, &err);
         TEST_ASSERT_NOT_NULL(err);
         TEST_ASSERT_EQUAL_STRING("MockProducer is already closed.", kafka_common_Error_message(err));
         TEST_ASSERT_NULL(future);
@@ -1203,12 +1236,12 @@ void test_async_callbacks_single_thread(void) {
     for (int i = 0; i < 5; i++) {
         kafka_producer_ProducerRecord_t *record = make_record("thread-topic", -1, NULL, &VALUE);
         results[i].producer = f.producer;
-        kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&results[i], on_completion);
-        ASSERT_OK(futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, &err));
+        kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&results[i], on_completion);
+        ASSERT_OK(futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err));
         kafka_producer_ProducerRecord_destroy(record);
     }
     for (int i = 0; i < 5; i++) {
-        TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+        TEST_ASSERT_TRUE(complete_next(f.mock));
     }
 
     /* The hook announces the first completion; none has fired yet. */
@@ -1243,8 +1276,8 @@ void test_callbacks_notify_fires_once_per_transition(void) {
     for (int i = 0; i < 3; i++) {
         kafka_producer_ProducerRecord_t *record = make_record("notify-topic", -1, NULL, &VALUE);
         results[i].producer = f.producer;
-        kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&results[i], on_completion);
-        ASSERT_OK(futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, &err));
+        kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&results[i], on_completion);
+        ASSERT_OK(futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err));
         kafka_producer_ProducerRecord_destroy(record);
     }
     /* Nothing completed: no transition, nothing to run. */
@@ -1252,9 +1285,9 @@ void test_callbacks_notify_fires_once_per_transition(void) {
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&f.pump));
 
     /* Three completions queued while the vector is non-empty: one notify. */
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_TRUE(callback_pump_wait_notify(&f.pump));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&f.pump.notified));
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&results[0].fired));
@@ -1271,7 +1304,7 @@ void test_callbacks_notify_fires_once_per_transition(void) {
     kafka_common_KafkaFuture_t *fourth = send_record(f.producer, "notify-topic", -1, NULL, &VALUE);
     op_result_t flushed;
     memset(&flushed, 0, sizeof(flushed));
-    kafka_producer_Producer_flush_cb(f.producer, on_operation, &flushed);
+    kafka_producer_Producer_flush_cb(f.producer, NULL, on_operation, &flushed);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &flushed.fired, 1));
     TEST_ASSERT_EQUAL_INT(2, atomic_load(&f.pump.notified));
     TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(fourth));
@@ -1404,9 +1437,9 @@ void test_transaction_commit_publishes_records(void) {
     fixture_init(&f, 1);
 
     TEST_ASSERT_FALSE(kafka_producer_MockProducer_transaction_initialized(f.mock));
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
     TEST_ASSERT_TRUE(kafka_producer_MockProducer_transaction_initialized(f.mock));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     TEST_ASSERT_TRUE(kafka_producer_MockProducer_transaction_in_flight(f.mock));
 
     send_one(f.producer, "txn-topic");
@@ -1416,7 +1449,7 @@ void test_transaction_commit_publishes_records(void) {
     TEST_ASSERT_EQUAL_INT32(1, kafka_List_size(uncommitted));
     kafka_List_destroy(uncommitted);
 
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_TRUE(kafka_producer_MockProducer_transaction_committed(f.mock));
     TEST_ASSERT_FALSE(kafka_producer_MockProducer_transaction_in_flight(f.mock));
     TEST_ASSERT_EQUAL_INT64(1, kafka_producer_MockProducer_commit_count(f.mock));
@@ -1429,18 +1462,18 @@ void test_transaction_abort_discards_records(void) {
     fixture_t f;
     fixture_init(&f, 1);
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
 
     /* First transaction commits, so the history has a known non-zero baseline. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     /* Second transaction aborts: its record never reaches the history. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
-    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, NULL, &err));
     TEST_ASSERT_TRUE(kafka_producer_MockProducer_transaction_aborted(f.mock));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
@@ -1459,14 +1492,14 @@ void test_transaction_commit_drains_async_queued_send(void) {
     send_result_t result;
     memset(&result, 0, sizeof(result));
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
 
     send_cb_one(f.producer, "txn-topic", -1, &result);
     /* Uncommitted (and possibly still queued): not in the sent history yet. */
     TEST_ASSERT_EQUAL_INT32(0, history_count(f.mock));
 
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
     TEST_ASSERT_FALSE(result.had_error);
@@ -1485,12 +1518,12 @@ void test_transaction_abort_drains_async_queued_send(void) {
     send_result_t result;
     memset(&result, 0, sizeof(result));
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
 
     send_cb_one(f.producer, "txn-topic", -1, &result);
 
-    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(0, history_count(f.mock));
     /* Handed over before the abort, so its completion arrives; it is simply
      * not committed. */
@@ -1500,9 +1533,9 @@ void test_transaction_abort_drains_async_queued_send(void) {
 
     /* A following transaction commits a synchronous record; the aborted
      * record must not reappear, so the history is exactly 1. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     fixture_destroy(&f);
@@ -1514,8 +1547,8 @@ void test_transaction_send_offsets(void) {
     group_fixture_t g;
     group_init(&g);
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
 
     offsets_fixture_t o;
@@ -1526,7 +1559,7 @@ void test_transaction_send_offsets(void) {
     offsets_add(&o, "input-topic", 1, plain);
 
     TEST_ASSERT_FALSE(kafka_producer_MockProducer_sent_offsets(f.mock));
-    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, o.map, g.group_metadata, &err));
+    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, o.map, g.group_metadata, NULL, &err));
     TEST_ASSERT_TRUE(kafka_producer_MockProducer_sent_offsets(f.mock));
     /* The map was copied during the call. */
     offsets_destroy(&o);
@@ -1545,10 +1578,10 @@ void test_transaction_send_offsets(void) {
      * is the one state where the two backends agree — see
      * test_transaction_send_offsets_zero_count_outside_transaction. */
     kafka_Map_t *empty = kafka_Map_new();
-    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, &err));
+    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, NULL, &err));
     kafka_Map_destroy(empty);
 
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     /* The commit is in the group-offsets history: one map per commit. */
@@ -1587,21 +1620,21 @@ void test_transaction_send_offsets_zero_count_outside_transaction(void) {
 
     /* Before init_transactions. */
     ASSERT_ERROR_MESSAGE(
-        kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, &err),
+        kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, NULL, &err),
         "MockProducer hasn't been initialized for transactions.");
 
     /* Initialized, but no transaction open. */
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
     ASSERT_ERROR_MESSAGE(
-        kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, &err),
+        kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, NULL, &err),
         "There is no open transaction.");
 
     /* Inside a transaction it succeeds, and stages nothing. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, empty, g.group_metadata, NULL, &err));
     TEST_ASSERT_FALSE(kafka_producer_MockProducer_sent_offsets(f.mock));
 
-    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, NULL, &err));
     kafka_Map_destroy(empty);
     group_destroy(&g);
     fixture_destroy(&f);
@@ -1634,15 +1667,15 @@ void test_transaction_send_offsets_rejection_releases_guard(void) {
 
     /* Rejected *inside* the guard: the mock's own state check fails before a
      * transaction is open. */
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
     ASSERT_ERROR_MESSAGE(
-        kafka_producer_Producer_send_offsets_to_transaction(f.producer, o.map, g.group_metadata, &err),
+        kafka_producer_Producer_send_offsets_to_transaction(f.producer, o.map, g.group_metadata, NULL, &err),
         "There is no open transaction.");
 
     /* The flag must have been released, so ordinary use continues. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, o.map, g.group_metadata, &err));
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_send_offsets_to_transaction(f.producer, o.map, g.group_metadata, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
 
     const char *group_id = kafka_consumer_ConsumerGroupMetadata_group_id(g.group_metadata);
     assert_committed(f.mock, group_id, "input-topic", 0, 11, -1, "");
@@ -1656,8 +1689,8 @@ void test_transaction_commit_error_requires_abort(void) {
     fixture_t f;
     fixture_init(&f, 1);
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
 
     /* The installed error fails the next commit; the mock takes ownership of
@@ -1667,7 +1700,7 @@ void test_transaction_commit_error_requires_abort(void) {
         f.mock, kafka_common_Error_timeout("commit timed out"));
 
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_commit_transaction(f.producer, &err);
+    kafka_producer_Producer_commit_transaction(f.producer, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_FALSE(is_txn_guard_error(err));
     TEST_ASSERT_EQUAL_INT32(kafka_common_Error_REQUEST_TIMED_OUT, kafka_common_Error__enum(err));
@@ -1692,7 +1725,7 @@ void test_transaction_commit_error_requires_abort(void) {
     kafka_producer_MockProducer_set_commit_transaction_error(
         f.mock, kafka_common_Error_transaction_aborted_message("aborted by broker"));
     err = NULL;
-    kafka_producer_Producer_commit_transaction(f.producer, &err);
+    kafka_producer_Producer_commit_transaction(f.producer, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_EQUAL_INT32(kafka_common_Error_TRANSACTION_ABORTED, kafka_common_Error__enum(err));
     TEST_ASSERT_EQUAL_STRING("aborted by broker", kafka_common_Error_message(err));
@@ -1701,13 +1734,13 @@ void test_transaction_commit_error_requires_abort(void) {
     /* Clearing (NULL) must actually remove the installed error: prove it
      * against commit_transaction itself, which is the call the hook affects. */
     kafka_producer_MockProducer_set_commit_transaction_error(f.mock, NULL);
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     /* And the transaction really was open until then, so a fresh one behaves. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
-    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     fixture_destroy(&f);
@@ -1717,13 +1750,13 @@ void test_transaction_success_does_not_require_abort(void) {
     fixture_t f;
     fixture_init(&f, 1);
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
 
     /* Begin twice: the second call is an ordinary illegal-state failure, which
      * must NOT be reported as requiring an abort. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_begin_transaction(f.producer, &err);
+    kafka_producer_Producer_begin_transaction(f.producer, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_FALSE(is_txn_guard_error(err));
     TEST_ASSERT_FALSE(kafka_common_Error_is_transaction_abortable_error(err));
@@ -1734,7 +1767,7 @@ void test_transaction_success_does_not_require_abort(void) {
     /* Null handle is defined as false, like the other error accessors. */
     TEST_ASSERT_FALSE(kafka_common_Error_is_transaction_abortable_error(NULL));
 
-    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_abort_transaction(f.producer, NULL, &err));
     fixture_destroy(&f);
 }
 
@@ -1743,16 +1776,16 @@ void test_transaction_requires_init_first(void) {
     fixture_init(&f, 1);
 
     /* Every control method fails before init_transactions has run. */
-    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_begin_transaction(f.producer, &err),
+    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err),
                          "MockProducer hasn't been initialized for transactions.");
-    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_commit_transaction(f.producer, &err),
+    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err),
                          "MockProducer hasn't been initialized for transactions.");
-    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_abort_transaction(f.producer, &err),
+    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_abort_transaction(f.producer, NULL, &err),
                          "MockProducer hasn't been initialized for transactions.");
 
     /* init twice is also an error (already initialized). */
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_init_transactions(f.producer, &err),
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_ERROR_MESSAGE(kafka_producer_Producer_init_transactions(f.producer, NULL, &err),
                          "MockProducer has already been initialized for transactions.");
 
     fixture_destroy(&f);
@@ -1766,8 +1799,8 @@ void test_transaction_commit_flushes_pending_sends(void) {
     fixture_t f;
     fixture_init(&f, 0);
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
 
     kafka_common_KafkaFuture_t *futures[3];
     for (int i = 0; i < 3; i++) {
@@ -1777,7 +1810,7 @@ void test_transaction_commit_flushes_pending_sends(void) {
     }
     TEST_ASSERT_EQUAL_INT32(0, history_count(f.mock));
 
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
 
     for (int i = 0; i < 3; i++) {
         TEST_ASSERT_TRUE(kafka_common_KafkaFuture_is_done(futures[i]));
@@ -1797,12 +1830,12 @@ void test_transaction_fenced_producer(void) {
     fixture_t f;
     fixture_init(&f, 1);
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     ASSERT_OK(kafka_producer_MockProducer_fence_producer(f.mock, &err));
 
     kafka_common_Error_t *err = NULL;
-    kafka_producer_Producer_commit_transaction(f.producer, &err);
+    kafka_producer_Producer_commit_transaction(f.producer, NULL, &err);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_EQUAL_INT32(kafka_common_Error_PRODUCER_FENCED, kafka_common_Error__enum(err));
     TEST_ASSERT_EQUAL_STRING("MockProducer is fenced.", kafka_common_Error_message(err));
@@ -1812,7 +1845,7 @@ void test_transaction_fenced_producer(void) {
     kafka_producer_ProducerRecord_t *record = make_record("topic", -1, NULL, NULL);
     kafka_common_KafkaFuture_t *future = NULL;
     err = NULL;
-    future = kafka_producer_Producer_send(f.producer, record, &err);
+    future = kafka_producer_Producer_send(f.producer, record, NULL, &err);
     kafka_producer_ProducerRecord_destroy(record);
     TEST_ASSERT_NOT_NULL(err);
     TEST_ASSERT_NULL(future);
@@ -1841,13 +1874,13 @@ void test_transaction_async_full_lifecycle(void) {
 
     op_result_t init;
     memset(&init, 0, sizeof(init));
-    kafka_producer_Producer_init_transactions_cb(f.producer, on_operation, &init);
+    kafka_producer_Producer_init_transactions_cb(f.producer, NULL, on_operation, &init);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &init.fired, 1));
     TEST_ASSERT_FALSE(init.had_error);
 
     op_result_t begin;
     memset(&begin, 0, sizeof(begin));
-    kafka_producer_Producer_begin_transaction_cb(f.producer, on_operation, &begin);
+    kafka_producer_Producer_begin_transaction_cb(f.producer, NULL, on_operation, &begin);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &begin.fired, 1));
     TEST_ASSERT_FALSE(begin.had_error);
     TEST_ASSERT_TRUE(pthread_equal(pthread_self(), begin.thread_id));
@@ -1857,7 +1890,7 @@ void test_transaction_async_full_lifecycle(void) {
 
     op_result_t commit;
     memset(&commit, 0, sizeof(commit));
-    kafka_producer_Producer_commit_transaction_cb(f.producer, on_operation, &commit);
+    kafka_producer_Producer_commit_transaction_cb(f.producer, NULL, on_operation, &commit);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &commit.fired, 1));
     TEST_ASSERT_FALSE(commit.had_error);
     TEST_ASSERT_TRUE(pthread_equal(pthread_self(), commit.thread_id));
@@ -1874,16 +1907,16 @@ void test_transaction_async_abort(void) {
 
     op_result_t init;
     memset(&init, 0, sizeof(init));
-    kafka_producer_Producer_init_transactions_cb(f.producer, on_operation, &init);
+    kafka_producer_Producer_init_transactions_cb(f.producer, NULL, on_operation, &init);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &init.fired, 1));
     TEST_ASSERT_FALSE(init.had_error);
 
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
 
     op_result_t abort;
     memset(&abort, 0, sizeof(abort));
-    kafka_producer_Producer_abort_transaction_cb(f.producer, on_operation, &abort);
+    kafka_producer_Producer_abort_transaction_cb(f.producer, NULL, on_operation, &abort);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &abort.fired, 1));
     TEST_ASSERT_FALSE(abort.had_error);
     TEST_ASSERT_EQUAL_INT32(0, history_count(f.mock));
@@ -1902,15 +1935,15 @@ void test_transaction_async_commit_drains_async_queued_send(void) {
     send_result_t record;
     memset(&record, 0, sizeof(record));
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
 
     send_cb_one(f.producer, "txn-topic", -1, &record);
     TEST_ASSERT_EQUAL_INT32(0, history_count(f.mock));
 
     op_result_t commit;
     memset(&commit, 0, sizeof(commit));
-    kafka_producer_Producer_commit_transaction_cb(f.producer, on_operation, &commit);
+    kafka_producer_Producer_commit_transaction_cb(f.producer, NULL, on_operation, &commit);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &commit.fired, 1));
     TEST_ASSERT_FALSE(commit.had_error);
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
@@ -1933,13 +1966,13 @@ void test_transaction_async_begin_drains_async_queued_send(void) {
     send_result_t record;
     memset(&record, 0, sizeof(record));
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
 
     send_cb_one(f.producer, "txn-topic", -1, &record);
 
     op_result_t begin;
     memset(&begin, 0, sizeof(begin));
-    kafka_producer_Producer_begin_transaction_cb(f.producer, on_operation, &begin);
+    kafka_producer_Producer_begin_transaction_cb(f.producer, NULL, on_operation, &begin);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &begin.fired, 1));
     TEST_ASSERT_FALSE(begin.had_error);
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
@@ -1949,7 +1982,7 @@ void test_transaction_async_begin_drains_async_queued_send(void) {
 
     send_one(f.producer, "txn-topic");
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(2, history_count(f.mock));
 
     fixture_destroy(&f);
@@ -1965,14 +1998,14 @@ void test_transaction_async_abort_drains_async_queued_send(void) {
     send_result_t record;
     memset(&record, 0, sizeof(record));
 
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
 
     send_cb_one(f.producer, "txn-topic", -1, &record);
 
     op_result_t abort;
     memset(&abort, 0, sizeof(abort));
-    kafka_producer_Producer_abort_transaction_cb(f.producer, on_operation, &abort);
+    kafka_producer_Producer_abort_transaction_cb(f.producer, NULL, on_operation, &abort);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &abort.fired, 1));
     TEST_ASSERT_FALSE(abort.had_error);
     TEST_ASSERT_EQUAL_INT32(0, history_count(f.mock));
@@ -1980,9 +2013,9 @@ void test_transaction_async_abort_drains_async_queued_send(void) {
     TEST_ASSERT_FALSE(record.had_error);
     kafka_common_KafkaFuture_destroy(record.future);
 
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
 
     fixture_destroy(&f);
@@ -2000,11 +2033,11 @@ void test_transaction_async_send_offsets(void) {
 
     op_result_t init;
     memset(&init, 0, sizeof(init));
-    kafka_producer_Producer_init_transactions_cb(f.producer, on_operation, &init);
+    kafka_producer_Producer_init_transactions_cb(f.producer, NULL, on_operation, &init);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &init.fired, 1));
     TEST_ASSERT_FALSE(init.had_error);
 
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     send_one(f.producer, "txn-topic");
 
     offsets_fixture_t o;
@@ -2018,7 +2051,7 @@ void test_transaction_async_send_offsets(void) {
     op_result_t offsets_done;
     memset(&offsets_done, 0, sizeof(offsets_done));
     kafka_producer_Producer_send_offsets_to_transaction_cb(
-        f.producer, o.map, g.group_metadata, on_operation, &offsets_done);
+        f.producer, o.map, g.group_metadata, NULL, on_operation, &offsets_done);
     offsets_destroy(&o);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &offsets_done.fired, 1));
     TEST_ASSERT_FALSE(offsets_done.had_error);
@@ -2026,7 +2059,7 @@ void test_transaction_async_send_offsets(void) {
 
     op_result_t commit;
     memset(&commit, 0, sizeof(commit));
-    kafka_producer_Producer_commit_transaction_cb(f.producer, on_operation, &commit);
+    kafka_producer_Producer_commit_transaction_cb(f.producer, NULL, on_operation, &commit);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &commit.fired, 1));
     TEST_ASSERT_FALSE(commit.had_error);
     TEST_ASSERT_EQUAL_INT32(1, history_count(f.mock));
@@ -2056,25 +2089,25 @@ void test_transaction_async_send_offsets_rejection_releases_guard(void) {
     /* Rejected inside the guard: no transaction is open. The error must be
      * the state error, not the guard rejection (which would mean the flag
      * leaked from a prior call). */
-    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_init_transactions(f.producer, NULL, &err));
     op_result_t rejected;
     memset(&rejected, 0, sizeof(rejected));
     kafka_producer_Producer_send_offsets_to_transaction_cb(
-        f.producer, o.map, g.group_metadata, on_operation, &rejected);
+        f.producer, o.map, g.group_metadata, NULL, on_operation, &rejected);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &rejected.fired, 1));
     TEST_ASSERT_TRUE(rejected.had_error);
     TEST_ASSERT_FALSE(rejected.was_guard_error);
     TEST_ASSERT_EQUAL_STRING("There is no open transaction.", rejected.message);
 
     /* The flag must have been released, so ordinary use continues. */
-    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_begin_transaction(f.producer, NULL, &err));
     op_result_t ok;
     memset(&ok, 0, sizeof(ok));
     kafka_producer_Producer_send_offsets_to_transaction_cb(
-        f.producer, o.map, g.group_metadata, on_operation, &ok);
+        f.producer, o.map, g.group_metadata, NULL, on_operation, &ok);
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &ok.fired, 1));
     TEST_ASSERT_FALSE(ok.had_error);
-    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_commit_transaction(f.producer, NULL, &err));
 
     const char *group_id = kafka_consumer_ConsumerGroupMetadata_group_id(g.group_metadata);
     assert_committed(f.mock, group_id, "input-topic", 0, 11, -1, "");
@@ -2097,10 +2130,10 @@ static kafka_common_KafkaFuture_t *send_with_callback(const kafka_producer_Produ
                                                       record_result_t *result) {
     kafka_producer_ProducerRecord_t *record = make_record(topic, partition, key, value);
     result->producer = producer;
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(result, on_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(result, on_completion);
     kafka_common_KafkaFuture_t *future = NULL;
     kafka_common_Error_t *err = NULL;
-    future = kafka_producer_Producer_send_with_callback(producer, record, callback, &err);
+    future = kafka_producer_Producer_send_with_callback(producer, record, callback, NULL, &err);
     kafka_producer_ProducerRecord_destroy(record);
     TEST_ASSERT_NULL(err);
     TEST_ASSERT_NOT_NULL(future);
@@ -2121,7 +2154,7 @@ void test_send_with_callback_fires_metadata_on_complete_next(void) {
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&f.pump));
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     /* Queued, not fired inline: the pump delivers exactly one callback. */
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
@@ -2153,7 +2186,7 @@ void test_send_with_callback_fires_error_on_error_next(void) {
     kafka_common_KafkaFuture_t *future = send_with_callback(f.producer, "cb-err-topic", -1, NULL, NULL, &result);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_error_next(f.mock, kafka_common_Error_timeout("test error")));
+    TEST_ASSERT_TRUE(error_next(f.mock, kafka_common_Error_timeout("test error")));
 
     TEST_ASSERT_TRUE(callback_pump_until(&f.pump, &result.fired, 1));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
@@ -2274,7 +2307,7 @@ void test_send_with_callback_deferred_report_from_another_thread(void) {
     result.defer = 1;
     kafka_common_KafkaFuture_t *future = send_with_callback(f.producer, "deferred-topic", 2, NULL, &VALUE, &result);
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
     /* Ran, but not reported yet. */
@@ -2306,7 +2339,7 @@ void test_flush_runs_the_delivery_callbacks_on_the_calling_thread(void) {
     kafka_common_KafkaFuture_t *future = send_with_callback(f.producer, "flush-topic", -1, NULL, &VALUE, &result);
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&result.fired));
 
-    ASSERT_OK(kafka_producer_Producer_flush(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_flush(f.producer, NULL, &err));
 
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
     TEST_ASSERT_TRUE(pthread_equal(pthread_self(), result.thread_id));
@@ -2328,7 +2361,7 @@ typedef struct {
 static void *flush_thread(void *arg) {
     flush_thread_t *t = (flush_thread_t *)arg;
     t->err = NULL;
-    kafka_producer_Producer_flush(t->producer, &(t->err));
+    kafka_producer_Producer_flush(t->producer, NULL, &(t->err));
     atomic_store(&t->returned, 1);
     return NULL;
 }
@@ -2385,7 +2418,7 @@ void test_destroy_completes_a_future_whose_callback_never_reported(void) {
     result.defer = 1;
     kafka_common_KafkaFuture_t *future = send_with_callback(f.producer, "unreported-topic", 3, NULL, &VALUE,
                                                             &result);
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
     TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(future));
@@ -2396,6 +2429,75 @@ void test_destroy_completes_a_future_whose_callback_never_reported(void) {
     const kafka_producer_RecordMetadata_t *metadata = get_metadata(future);
     TEST_ASSERT_EQUAL_INT32(3, kafka_producer_RecordMetadata_partition(metadata));
     kafka_common_KafkaFuture_destroy(future);
+}
+
+/* A synchronous callback that fails: it stores an error in `*out_err`, Java's
+ * `onCompletion` throwing. */
+static void failing_on_completion(void *self_, const kafka_producer_RecordMetadata_t *metadata,
+                                  const kafka_common_Error_t *error, kafka_common_Error_t **out_err) {
+    (void)metadata;
+    (void)error;
+    atomic_fetch_add((atomic_int *)self_, 1);
+    *out_err = kafka_common_Error_local_illegal_state("the callback failed");
+}
+
+/* Fails the test unless `*err` is the error `failing_on_completion` stored;
+ * frees it and resets the slot. */
+static void assert_callback_error(kafka_common_Error_t **err) {
+    TEST_ASSERT_NOT_NULL(*err);
+    TEST_ASSERT_TRUE(kafka_common_Error_is_local_illegal_state_error(*err));
+    TEST_ASSERT_EQUAL_STRING("the callback failed", kafka_common_Error_message(*err));
+    kafka_common_Error_destroy(*err);
+    *err = NULL;
+}
+
+/* Java's `MockProducer` calls `onCompletion` with no `try`: what the callback
+ * throws leaves `completeNext()`, `errorNext()`, `flush()` and an
+ * auto-completing `send()`, before the record's future is completed. So the C
+ * call fails with the error the synchronous callback stored, and the future
+ * stays not done. */
+void test_a_failing_synchronous_callback_fails_the_completing_call(void) {
+    fixture_t f;
+    fixture_init(&f, 0);
+    atomic_int calls = 0;
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&calls, failing_on_completion);
+    kafka_producer_ProducerRecord_t *record = kafka_producer_ProducerRecord_new("cb-topic", &VALUE);
+    kafka_common_Error_t *err = NULL;
+
+    kafka_common_KafkaFuture_t *futures[3];
+    for (int i = 0; i < 3; i++) {
+        futures[i] = kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err);
+        TEST_ASSERT_NULL(err);
+    }
+
+    TEST_ASSERT_FALSE(kafka_producer_MockProducer_complete_next(f.mock, &err));
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(1, atomic_load(&calls));
+
+    TEST_ASSERT_FALSE(
+        kafka_producer_MockProducer_error_next(f.mock, kafka_common_Error_timeout("test error"), &err));
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(2, atomic_load(&calls));
+
+    kafka_producer_Producer_flush(f.producer, NULL, &err);
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(3, atomic_load(&calls));
+
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT_FALSE(kafka_common_KafkaFuture_is_done(futures[i]));
+        kafka_common_KafkaFuture_destroy(futures[i]);
+    }
+    fixture_destroy(&f);
+
+    /* An auto-completing mock completes the record inside `send`. */
+    fixture_init(&f, 1);
+    TEST_ASSERT_NULL(kafka_producer_Producer_send_with_callback(f.producer, record, callback, NULL, &err));
+    assert_callback_error(&err);
+    TEST_ASSERT_EQUAL_INT(4, atomic_load(&calls));
+    fixture_destroy(&f);
+
+    kafka_producer_Callback_destroy(callback);
+    kafka_producer_ProducerRecord_destroy(record);
 }
 
 void test_send_with_callback_validation_error_no_callback(void) {
@@ -2472,7 +2574,7 @@ void test_send_cb_fires_inline_for_a_record_taken_at_once(void) {
     kafka_producer_ProducerRecord_t *record = make_record("topic", 2, &KEY, &VALUE);
     send_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_producer_Producer_send_cb(f.producer, record, on_send, &result);
+    kafka_producer_Producer_send_cb(f.producer, record, NULL, on_send, &result);
     kafka_producer_ProducerRecord_destroy(record);
 
     /* Taken at once: `cb` fired inside the call, on this thread, with the
@@ -2500,12 +2602,12 @@ void test_send_cb_on_closed_producer_fires_inline(void) {
      * (test_send_async_on_closed_producer_fires_callback checks the error). */
     fixture_t f;
     fixture_init(&f, 1);
-    ASSERT_OK(kafka_producer_Producer_close(f.producer, &err));
+    ASSERT_OK(kafka_producer_Producer_close(f.producer, NULL, &err));
 
     kafka_producer_ProducerRecord_t *record = make_record("topic", -1, NULL, &VALUE);
     send_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_producer_Producer_send_cb(f.producer, record, on_send, &result);
+    kafka_producer_Producer_send_cb(f.producer, record, NULL, on_send, &result);
     kafka_producer_ProducerRecord_destroy(record);
 
     TEST_ASSERT_EQUAL_INT(1, atomic_load(&result.fired));
@@ -2529,11 +2631,11 @@ void test_send_with_callback_cb_future_completes_after_the_callback_reported(voi
     record_result_t delivery;
     memset(&delivery, 0, sizeof(delivery));
     delivery.producer = f.producer;
-    kafka_producer_Callback_t *callback = kafka_producer_Callback_new(&delivery, on_completion);
+    kafka_producer_Callback_t *callback = kafka_producer_Callback_new_async(&delivery, on_completion);
     kafka_producer_ProducerRecord_t *record = make_record("cb-topic", 4, &KEY, &VALUE);
     send_result_t result;
     memset(&result, 0, sizeof(result));
-    kafka_producer_Producer_send_with_callback_cb(f.producer, record, callback, on_send, &result);
+    kafka_producer_Producer_send_with_callback_cb(f.producer, record, callback, NULL, on_send, &result);
     kafka_producer_ProducerRecord_destroy(record);
 
     /* Taken at once (the mock never waits), so `cb` fired inside the call
@@ -2546,7 +2648,7 @@ void test_send_with_callback_cb_future_completes_after_the_callback_reported(voi
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&delivery.fired));
     TEST_ASSERT_EQUAL_INT32(0, callback_pump_execute(&f.pump));
 
-    TEST_ASSERT_TRUE(kafka_producer_MockProducer_complete_next(f.mock));
+    TEST_ASSERT_TRUE(complete_next(f.mock));
     /* The delivery callback is queued, not fired inline; the pump runs it. */
     TEST_ASSERT_EQUAL_INT(0, atomic_load(&delivery.fired));
     TEST_ASSERT_EQUAL_INT32(1, callback_pump_execute(&f.pump));
@@ -2659,7 +2761,7 @@ int main(void) {
     RUN_TEST(test_flush_drains_async_queued_send);
     RUN_TEST(test_close_drains_async_queued_send);
     RUN_TEST(test_send_async_then_destroy);
-    RUN_TEST(test_destroy_with_pending_cb_fires_once);
+    RUN_TEST(test_destroy_with_pending_cb_drops_it);
 
     /* Flush */
     RUN_TEST(test_flush);
@@ -2722,6 +2824,7 @@ int main(void) {
     RUN_TEST(test_flush_runs_the_delivery_callbacks_on_the_calling_thread);
     RUN_TEST(test_flush_returns_only_after_the_callbacks_reported);
     RUN_TEST(test_destroy_completes_a_future_whose_callback_never_reported);
+    RUN_TEST(test_a_failing_synchronous_callback_fails_the_completing_call);
     RUN_TEST(test_send_with_callback_validation_error_no_callback);
 
     /* `send_cb` tries the producer first */

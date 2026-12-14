@@ -2650,7 +2650,7 @@ public sealed class AdminP14SyncCompositionTests
 
     private static IKafkaFutureImpl<T> NewFuture<T>(string flavour) => NativeAdminClient.NewFuture<T>(FlavourOf(flavour));
 
-    private static SafeAdminResultHandle NoResultHandle() => new SafeAdminResultHandle(IntPtr.Zero, NoDestroy);
+    private static SafeAdminResultHandle NoResultHandle() => new SafeAdminResultHandle(IntPtr.Zero, NoDestroy, client: null);
 
     private static void NoDestroy(IntPtr result, ref IntPtr outErr)
     {

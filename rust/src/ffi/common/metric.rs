@@ -56,13 +56,13 @@ pub struct kafka_common_MetricValue_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_MetricValue_e {
     /// `MetricValue::Double`: a measurable or double gauge reading.
-    kafka_common_MetricValue_DOUBLE,
+    kafka_common_MetricValue_DOUBLE = 0,
     /// `MetricValue::String`: a string gauge reading.
-    kafka_common_MetricValue_STRING,
+    kafka_common_MetricValue_STRING = 1,
     /// `MetricValue::Long`: a long gauge reading.
-    kafka_common_MetricValue_LONG,
+    kafka_common_MetricValue_LONG = 2,
     /// `MetricValue::Int`: an int gauge reading.
-    kafka_common_MetricValue_INT,
+    kafka_common_MetricValue_INT = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_common_MetricValue_e`] returns beside the error it
@@ -165,6 +165,10 @@ unsafe impl Sync for MetricInner {}
 
 /// Returns a name for this metric.
 ///
+/// # Returns
+///
+/// A name for this metric.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric handle. The returned name is borrowed, valid as long as the
@@ -189,6 +193,10 @@ pub unsafe extern "C" fn kafka_common_Metric_metric_name(
 
 /// Returns the value of the metric, which may be measurable or a non-measurable gauge.
 ///
+/// # Returns
+///
+/// The value of the metric, which may be measurable or a non-measurable gauge.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric handle. The returned value is owned, freed with
@@ -207,6 +215,10 @@ pub unsafe extern "C" fn kafka_common_Metric_metric_value(
 }
 
 /// Returns which variant `self_` holds.
+///
+/// # Returns
+///
+/// Which variant `self_` holds.
 ///
 /// # Safety
 ///
@@ -233,6 +245,10 @@ pub unsafe extern "C" fn kafka_common_MetricValue__enum(
 ///
 /// - `value` - The reading.
 ///
+/// # Returns
+///
+/// A double reading.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_MetricValue_destroy`.
@@ -247,6 +263,10 @@ pub extern "C" fn kafka_common_MetricValue_double(value: f64) -> *mut kafka_comm
 /// # Parameters
 ///
 /// - `value` - The reading, copied.
+///
+/// # Returns
+///
+/// A string reading.
 ///
 /// # Safety
 ///
@@ -267,6 +287,10 @@ pub unsafe extern "C" fn kafka_common_MetricValue_string(value: *const c_char) -
 ///
 /// - `value` - The reading.
 ///
+/// # Returns
+///
+/// A long reading.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_MetricValue_destroy`.
@@ -282,6 +306,10 @@ pub extern "C" fn kafka_common_MetricValue_long(value: i64) -> *mut kafka_common
 ///
 /// - `value` - The reading.
 ///
+/// # Returns
+///
+/// An int reading.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_MetricValue_destroy`.
@@ -292,6 +320,11 @@ pub extern "C" fn kafka_common_MetricValue_int(value: i32) -> *mut kafka_common_
 }
 
 /// Returns the reading when it is a double, `NaN` otherwise (a string, long or int gauge). `NaN`
+/// stands for "no double" because any finite sentinel is a legitimate reading.
+///
+/// # Returns
+///
+/// The reading when it is a double, `NaN` otherwise (a string, long or int gauge). `NaN`
 /// stands for "no double" because any finite sentinel is a legitimate reading.
 ///
 /// # Safety
@@ -310,6 +343,10 @@ pub unsafe extern "C" fn kafka_common_MetricValue_as_double(self_: *const kafka_
 }
 
 /// Returns the reading when it is a string gauge, `NULL` otherwise.
+///
+/// # Returns
+///
+/// The reading when it is a string gauge, `NULL` otherwise.
 ///
 /// # Safety
 ///
@@ -331,6 +368,11 @@ pub unsafe extern "C" fn kafka_common_MetricValue_as_string(self_: *const kafka_
 /// Returns the reading when it is a long gauge, `-1` otherwise. A long gauge may legitimately
 /// read `-1`, so check `kafka_common_MetricValue__enum` first.
 ///
+/// # Returns
+///
+/// The reading when it is a long gauge, `-1` otherwise. A long gauge may legitimately
+/// read `-1`, so check `kafka_common_MetricValue__enum` first.
+///
 /// # Safety
 ///
 /// `self_` must be a valid metric-value handle.
@@ -344,6 +386,11 @@ pub unsafe extern "C" fn kafka_common_MetricValue_as_long(self_: *const kafka_co
 }
 
 /// Returns the reading when it is an int gauge, `-1` otherwise. An int gauge may legitimately
+/// read `-1`, so check `kafka_common_MetricValue__enum` first.
+///
+/// # Returns
+///
+/// The reading when it is an int gauge, `-1` otherwise. An int gauge may legitimately
 /// read `-1`, so check `kafka_common_MetricValue__enum` first.
 ///
 /// # Safety

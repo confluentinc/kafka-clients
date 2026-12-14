@@ -47,7 +47,7 @@ from typing import Any
 
 import pytest
 
-from confluent_kafka import IllegalStateError
+from confluent_kafka import ExecutionError, IllegalStateError
 from confluent_kafka._preview import PREVIEW_WARNING
 from confluent_kafka.admin import (
     Admin,
@@ -296,7 +296,13 @@ def test_close_with_calls_in_flight(timeout: float | None) -> None:
         admin.close(timeout=timeout)
     elapsed = time.monotonic() - started
     names, all_created = listed.names(), created.all()
-    assert names.is_done() and all_created.is_done()
+    # Java's timed close is a timed join of the admin thread
+    # (KafkaAdminClient#close): the calls it aborts may complete just after it
+    # returned, so their futures are waited for, with a bound.
+    deadline = time.monotonic() + 5
+    while not (names.is_done() and all_created.is_done()):
+        assert time.monotonic() < deadline, "the calls the close aborted completed"
+        time.sleep(0.005)
     list_cause = assert_future_throws(names, KafkaTimeoutError)
     create_cause = assert_future_throws(all_created, KafkaTimeoutError)
     if timeout is None:
@@ -309,6 +315,59 @@ def test_close_with_calls_in_flight(timeout: float | None) -> None:
         assert timeout <= elapsed + 0.01 and elapsed < timeout + 2
     with pytest.raises(IllegalStateError, match=CLOSED):
         admin.list_topics()
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["awaited", "cancelled-stopped"])
+def test_async_admin_runs_when_complete_actions_on_its_loop_around_a_close(cancelled: bool) -> None:
+    """The ``when_complete`` action of a call the close aborts runs on the
+    client's loop: after an awaited ``close(timeout=…)``, the notify hook still
+    scheduling the client's callbacks there, and after a cancelled one whose
+    loop stopped meanwhile, whose close thread drains (the action then runs once
+    the loop runs again)."""
+    for _ in range(5):
+        loop = asyncio.new_event_loop()
+        on_loop: list[bool] = []
+
+        def action(value: Any, error: BaseException | None) -> None:
+            try:
+                on_loop.append(asyncio.get_running_loop() is loop)
+            except RuntimeError:
+                on_loop.append(False)
+
+        async def start() -> AsyncAdmin:
+            admin = AsyncAdmin.create(configs=UNREACHABLE)
+            _list(admin, LONG).names().when_complete(action=action)
+            return admin
+
+        async def cancelled_close(admin: AsyncAdmin) -> None:
+            closing = asyncio.ensure_future(admin.close(timeout=0.3))
+            await asyncio.sleep(0.05)
+            closing.cancel()
+            try:
+                await closing
+            except asyncio.CancelledError:
+                pass
+
+        async def until_ran() -> None:
+            deadline = time.monotonic() + 5
+            while not on_loop:
+                assert time.monotonic() < deadline, "the action ran"
+                await asyncio.sleep(0.01)
+
+        try:
+            admin = loop.run_until_complete(start())
+            if cancelled:
+                loop.run_until_complete(cancelled_close(admin))
+                # The loop is stopped: the close thread drains the aborted call.
+                time.sleep(0.6)
+            else:
+                loop.run_until_complete(admin.close(timeout=0.3))
+            loop.run_until_complete(until_ran())
+            assert on_loop == [True]
+            del admin
+        finally:
+            loop.close()
+        gc.collect()
 
 
 @pytest.mark.parametrize("timeout", [0, 0.3, None], ids=["zero", "short", "none"])
@@ -338,7 +397,8 @@ async def test_async_close_with_calls_in_flight(timeout: float | None) -> None:
 def test_close_from_a_when_complete_with_another_call_in_flight() -> None:
     """``close(timeout=0)`` from a ``when_complete`` action, on the pump thread,
     while another call is in flight: it returns, the other call is aborted with
-    its call name, and the pump thread ends."""
+    its call name (its delivery run by the pump thread, which goes on after the
+    close), and the pump thread ends once the client is collected."""
     before = _admin_threads()
     admin = _admin()
     other = _list(admin, LONG).names()
@@ -351,9 +411,11 @@ def test_close_from_a_when_complete_with_another_call_in_flight() -> None:
     _list(admin, SHORT).names().when_complete(action=action)
     assert returned.wait(WAIT)
     assert str(assert_future_throws(other, KafkaTimeoutError)) == _exited("listTopics")
-    assert _join_new_admin_threads(before) == set()
     with pytest.raises(IllegalStateError, match=CLOSED):
         admin.list_topics()
+    del admin, other
+    gc.collect()
+    assert _join_new_admin_threads(before) == set()
 
 
 async def test_async_close_from_a_when_complete() -> None:
@@ -629,7 +691,8 @@ async def test_async_cancelled_get_leaves_the_client_usable() -> None:
 def test_ctrl_c_in_close_then_a_second_close_is_harmless() -> None:
     """SIGINT during a ``close()`` that waits for a call in flight re-raises
     ``KeyboardInterrupt``; a second ``close()`` returns at once, the close goes on
-    and the call ends with its own timeout."""
+    and the call ends with its own timeout. The pump thread ends once the client
+    is collected."""
     before = _admin_threads()
     admin = _admin()
     names = _list(admin, GRACE).names()
@@ -641,10 +704,13 @@ def test_ctrl_c_in_close_then_a_second_close_is_harmless() -> None:
     with pytest.raises(IllegalStateError, match=CLOSED):
         admin.list_topics()
     assert str(assert_future_throws(names, KafkaTimeoutError)) == LIST_TIMED_OUT
+    del admin, names
+    gc.collect()
     assert _join_new_admin_threads(before) == set()
 
 
 async def test_async_cancelled_close_then_a_second_close_is_harmless() -> None:
+    before = _admin_threads()
     admin = AsyncAdmin.create(configs=UNREACHABLE)
     names = _list(admin, GRACE).names()
     closing = asyncio.ensure_future(admin.close())
@@ -659,6 +725,45 @@ async def test_async_cancelled_close_then_a_second_close_is_harmless() -> None:
     with pytest.raises(IllegalStateError, match=CLOSED):
         admin.list_topics()
     assert str(await async_assert_future_throws(names, KafkaTimeoutError)) == LIST_TIMED_OUT
+    # The cancelled close's thread ends once the close completed.
+    assert await asyncio.to_thread(_join_new_admin_threads, before) == set()
+
+
+@pytest.mark.parametrize("then", ["stopped", "closed"])
+def test_async_cancelled_close_finishes_when_its_loop_stops_before_running_the_pump(
+        then: str) -> None:
+    """A cancelled ``close()`` whose loop stops (or closes) before running the
+    pump its completion scheduled: the close's thread runs the pump itself, so
+    it ends and the client is collected, instead of waiting for good."""
+    before = _admin_threads()
+    loop = asyncio.new_event_loop()
+
+    async def cancel_the_close() -> weakref.ReferenceType[Any]:
+        admin = AsyncAdmin.create(configs=UNREACHABLE)
+        # A call pending: the close completes after its grace period, once the
+        # loop no longer runs.
+        _list(admin, GRACE)
+        closing = asyncio.ensure_future(admin.close(timeout=GRACE / 1000))
+        await asyncio.sleep(0)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        return weakref.ref(admin)
+
+    try:
+        ref = loop.run_until_complete(cancel_the_close())
+        if then == "closed":
+            loop.close()
+        # The loop no longer runs: the close's thread pumps the completion.
+        assert _join_new_admin_threads(before) == set()
+        deadline = time.monotonic() + WAIT
+        while ref() is not None:
+            assert time.monotonic() < deadline, "the client was collected"
+            gc.collect()
+            time.sleep(0.01)
+    finally:
+        if not loop.is_closed():
+            loop.close()
 
 
 # ---- 8. unread failed futures are silent -------------------------------------------
@@ -691,6 +796,137 @@ async def test_async_unread_failed_futures_are_silent(reports: _Reports) -> None
     assert all(f.is_done() for f in futures) and stage.done()
     del result, futures, stage, admin
     reports.assert_silent()
+
+
+# ---- 8b. state reads run no action ------------------------------------------------
+
+
+def _wait_done(future: Any) -> None:
+    """Waits (bounded) until ``future``'s C handle is done; ``is_done()``
+    reads the handle and settles nothing."""
+    deadline = time.monotonic() + WAIT
+    while not future.is_done():
+        assert time.monotonic() < deadline, "the call completed"
+        time.sleep(0.005)
+
+
+def _read_every_state(future: Any) -> None:
+    """Each state reader on a failed done future: they answer from the handle."""
+    with pytest.raises(ExecutionError) as raised:
+        future.get_now(value_if_absent=None)
+    assert isinstance(raised.value.__cause__, KafkaTimeoutError)
+    assert future.is_completed_exceptionally()
+    assert not future.is_cancelled()
+    assert "done=True" in str(future)
+
+
+def test_state_reads_leave_when_complete_actions_to_the_pump_thread() -> None:
+    """``get_now``, ``is_cancelled``, ``is_completed_exceptionally`` and ``str``
+    on a done future whose delivery waits behind a busy pump thread answer from
+    the handle, and its ``when_complete`` action still runs on the pump thread,
+    not on the reading thread (the Critic's pass 12, Issue 3)."""
+    admin = _admin()
+    blocking = threading.Event()
+    release = threading.Event()
+
+    def block(_v: Any, _e: BaseException | None) -> None:
+        blocking.set()
+        release.wait(WAIT)
+
+    calls = _Calls()
+    try:
+        _list(admin, SHORT).names().when_complete(action=block)
+        # A C handle future (not a Python dependant), done after the blocker.
+        target = _list(admin, SHORT + 200).names_to_listings()
+        target.when_complete(action=calls.action("target"))
+        assert blocking.wait(WAIT)
+        _wait_done(target)
+        _read_every_state(target)
+        assert calls.keys() == [], "a read ran the action"
+    finally:
+        release.set()
+    deadline = time.monotonic() + WAIT
+    while not calls.keys():
+        assert time.monotonic() < deadline, "the action ran"
+        time.sleep(0.005)
+    assert calls.threads() == {PUMP_THREAD}
+    admin.close()
+
+
+def test_async_state_reads_with_the_loop_stopped_leave_actions_to_the_loop() -> None:
+    """An ``AsyncAdmin`` future done while its loop is stopped: reads from the
+    main thread answer, and the ``when_complete`` action runs on the loop once
+    it runs again, not inside the read."""
+    loop = asyncio.new_event_loop()
+    on_loop: list[bool] = []
+
+    def action(_v: Any, _e: BaseException | None) -> None:
+        try:
+            on_loop.append(asyncio.get_running_loop() is loop)
+        except RuntimeError:
+            on_loop.append(False)
+
+    async def start() -> tuple[AsyncAdmin, Any]:
+        admin = AsyncAdmin.create(configs=UNREACHABLE)
+        target = _list(admin, SHORT).names_to_listings()
+        target.when_complete(action=action)
+        return admin, target
+
+    async def until_ran() -> None:
+        deadline = time.monotonic() + WAIT
+        while not on_loop:
+            assert time.monotonic() < deadline, "the action ran"
+            await asyncio.sleep(0.01)
+
+    try:
+        admin, target = loop.run_until_complete(start())
+        _wait_done(target)  # the loop does not run: the delivery waits for it
+        _read_every_state(target)
+        assert on_loop == [], "a read ran the action"
+        loop.run_until_complete(until_ran())
+        assert on_loop == [True]
+        loop.run_until_complete(admin.close())
+        del admin, target
+    finally:
+        loop.close()
+    gc.collect()
+
+
+async def test_async_state_reads_from_another_thread_leave_actions_to_the_loop() -> None:
+    """Reads from another thread while the loop is busy (a blocking sleep on
+    it, so the delivery waits) answer without running the action, which then
+    runs on the loop."""
+    loop = asyncio.get_running_loop()
+    admin = AsyncAdmin.create(configs=UNREACHABLE)
+    on_loop: list[bool] = []
+
+    def action(_v: Any, _e: BaseException | None) -> None:
+        try:
+            on_loop.append(asyncio.get_running_loop() is loop)
+        except RuntimeError:
+            on_loop.append(False)
+
+    target = _list(admin, SHORT).names_to_listings()
+    target.when_complete(action=action)
+    read: list[list[bool]] = []
+
+    def reader() -> None:
+        _wait_done(target)
+        _read_every_state(target)
+        read.append(list(on_loop))
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    # The loop is busy until the reader is done: nothing it scheduled runs.
+    thread.join(WAIT)
+    assert not thread.is_alive()
+    assert read == [[]], "a read ran the action"
+    deadline = time.monotonic() + WAIT
+    while not on_loop:
+        assert time.monotonic() < deadline, "the action ran"
+        await asyncio.sleep(0.01)
+    assert on_loop == [True]
+    await admin.close()
 
 
 # ---- 9. thread safety ----------------------------------------------------------------
@@ -759,19 +995,20 @@ async def test_async_many_tasks_on_one_client_each_callback_once() -> None:
 
 
 def test_close_leaves_no_thread_and_no_client() -> None:
-    """After ``close()``: no admin thread of the client is alive, and the client is
-    collected, even while its futures are still held."""
+    """After ``close()`` the client is collected, even while its futures are still
+    held, and then no admin thread of the client is alive: its pump thread runs
+    until the native client is destroyed, as it may still owe deliveries."""
     before = _admin_threads()
     admin = _admin()
     names = _list(admin, SHORT).names()
     names.when_complete(action=lambda _v, _e: None)
     assert len(_admin_threads() - before) == 1
     admin.close()
-    assert _join_new_admin_threads(before) == set()
     ref = weakref.ref(admin)
     del admin
     gc.collect()
     assert ref() is None
+    assert _join_new_admin_threads(before) == set()
     assert names.is_done()
 
 

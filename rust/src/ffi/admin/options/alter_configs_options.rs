@@ -70,6 +70,10 @@ fn boxed(options: AlterConfigsOptions) -> *mut kafka_admin_AlterConfigsOptions_t
 
 /// `new AlterConfigsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

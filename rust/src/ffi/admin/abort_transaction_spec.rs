@@ -91,6 +91,10 @@ pub(crate) fn box_abort_transaction_spec(spec: AbortTransactionSpec) -> *mut kaf
 /// - `producer_epoch` - the producer epoch of the transaction.
 /// - `coordinator_epoch` - the epoch of the transaction coordinator.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `topic_partition` must be a valid topic-partition handle. The returned handle is owned, freed
@@ -116,6 +120,10 @@ pub unsafe extern "C" fn kafka_admin_AbortTransactionSpec_new(
 
 /// Returns the partition the transaction is hanging on.
 ///
+/// # Returns
+///
+/// The partition the transaction is hanging on.
+///
 /// # Safety
 ///
 /// `self_` must be a valid abort-transaction-spec handle. The returned handle is borrowed, valid
@@ -133,6 +141,10 @@ pub unsafe extern "C" fn kafka_admin_AbortTransactionSpec_topic_partition(
 
 /// Returns the producer id of the transaction.
 ///
+/// # Returns
+///
+/// The producer id of the transaction.
+///
 /// # Safety
 ///
 /// `self_` must be a valid abort-transaction-spec handle.
@@ -147,6 +159,10 @@ pub unsafe extern "C" fn kafka_admin_AbortTransactionSpec_producer_id(
 }
 
 /// Returns the producer epoch of the transaction.
+///
+/// # Returns
+///
+/// The producer epoch of the transaction.
 ///
 /// # Safety
 ///
@@ -163,6 +179,10 @@ pub unsafe extern "C" fn kafka_admin_AbortTransactionSpec_producer_epoch(
 
 /// Returns the epoch of the transaction coordinator.
 ///
+/// # Returns
+///
+/// The epoch of the transaction coordinator.
+///
 /// # Safety
 ///
 /// `self_` must be a valid abort-transaction-spec handle.
@@ -177,6 +197,10 @@ pub unsafe extern "C" fn kafka_admin_AbortTransactionSpec_coordinator_epoch(
 }
 
 /// Returns the text form of the spec.
+///
+/// # Returns
+///
+/// The text form of the spec.
 ///
 /// # Safety
 ///

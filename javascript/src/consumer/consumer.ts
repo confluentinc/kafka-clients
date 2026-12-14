@@ -1689,8 +1689,8 @@ export interface Consumer<K = Buffer, V = Buffer> {
    *   such as a pending `poll()`, is in progress
    *
    * @remarks Java's blocking call returns a Promise here. A consumer keeps
-   * Node running until it is closed: stop the poll loop (`wakeup()`), then
-   * await `close()`.
+   * Node running until it is closed, or until it's garbage collected and
+   * destroyed: stop the poll loop (`wakeup()`), then await `close()`.
    */
   close(): Promise<void>;
   /**

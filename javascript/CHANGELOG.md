@@ -28,7 +28,8 @@ included), a bare value of no overload's type refused with
 package imported from its own path (the root's namespaces are gone), `ExecutionError` from a failed
 `get()`, errors without `code` / `errorName` / `retriable` / `apiError`,
 Java's `long` as a `bigint` (`metadata.offset`, `metadata.timestamp`,
-`record.timestamp`), keys and values borrowed until `send()` settles, a producer keeping Node running until it is closed, no garbage-collection close, and Node.js 22.14 or
+`record.timestamp`), keys and values borrowed until `send()` settles, a client keeping Node running until it is closed or collected, a client nobody closes destroyed once
+collected (without blocking, and never while a call or a pending future of it waits), and Node.js 22.14 or
 newer.
 
 ### Packaging
@@ -144,10 +145,10 @@ newer.
   callback mark, as Java's mock doesn't. A serializer's error, an
   `ApiError` or a `TypeError` included, rejects the mock's `send()` as it is,
   as Java's mock serializes with no `try`. A mock keeps Node running until
-  it is closed, and a call made on a closed mock until that call settles, as
-  on a producer. A closed mock nothing
-  references is collected with its native mock, sends still waiting
-  included, and a refused record or an error given to the mock is released
+  it is closed, or until it is garbage collected and destroyed, and a call
+  made on a closed mock until that call settles, as on a producer. A mock
+  nothing references is collected with its native mock, closed or not, sends
+  still waiting included, and a refused record or an error given to the mock is released
   as soon as the core is done with it. `partitionsFor(null)` rejects with the
   C API's `TypeError`, where Java's mock answers `[]`. Its `Cluster`
   constructor and the telemetry calls are left out.
@@ -258,12 +259,12 @@ newer.
   `cause` is `TypeError('function must not be null')` or
   `TypeError('action must not be null')`.
 - A producer keeps Node running from its creation until `close()` closes it,
-  idle or not, as KafkaJS and 1.x do from `connect()` to `disconnect()`, and
-  no garbage collection closes one: a script that never calls `close()` never
-  exits on its own. Once closed, a producer no longer holds Node, and its
-  native client is released when it is garbage collected; a call made on a
-  closed producer keeps Node running until it settles, as Java's call
-  returns.
+  idle or not, as KafkaJS and 1.x do from `connect()` to `disconnect()`, or
+  until it is garbage collected and destroyed: a script that never calls
+  `close()` doesn't exit on its own until then. Once closed, a producer no
+  longer holds Node, and its native client is released when it is garbage
+  collected; a call made on a closed producer keeps Node running until it
+  settles, as Java's call returns.
 - Serializers: `new KafkaProducer({ configs, keySerializer, valueSerializer })`
   takes a `Serializer` (`common/serialization`) for each, or `null`: an
   object `{ serialize({ topic, headers, data }), close?() }`, Java's two
@@ -400,7 +401,8 @@ newer.
   `paused()`, `groupMetadata()`, `metrics()` and `wakeup()` answer at once.
   The consumer takes one call at a time, the core's
   `ConcurrentModificationError` passed through, `wakeup()` and `metrics()`
-  excepted. A consumer keeps Node running until `close()` closes it. Every
+  excepted. A consumer keeps Node running until `close()` closes it, or
+  until it is garbage collected and destroyed. Every
   consumer sets `group.protocol: 'consumer'`: the classic protocol, Java's
   default, is refused with the core's `UnsupportedOperationError`.
 - `ConsumerRecord` and `ConsumerRecords`, Java's, a `ConsumerRecord` a frozen
@@ -483,8 +485,9 @@ newer.
   `unregisterController`, each returning its `*Result` at once, as Java's
   does, with a `KafkaFuture` per key; a failed key rejects `get()` with an
   `ExecutionError` whose `cause` is its error. `close()` (no time limit),
-  `close(timeout)` and `[Symbol.asyncDispose]`; an open admin client keeps
-  Node running, as a producer does.
+  `close(timeout)` and `[Symbol.asyncDispose]`; an admin client keeps Node
+  running until it is closed, or until it is garbage collected and destroyed,
+  as a producer does.
 - Java's `*Options` classes, built with one object of their fields or through
   Java's setters, the `*Result` classes, and the value classes, with Java's
   `equals`, `hashCode` and `toString()`, and `toJSON()`. The seven `*Description`

@@ -127,6 +127,22 @@ internal sealed class DeliveryReporter
 
     internal void BeginDestroy() => _destroying = true;
 
+    // The producer's close completed: no kept state's callback can fire any more, so none holds the producer.
+    internal void LetGoOfProducers()
+    {
+        DeliveryState[] kept;
+        lock (_kept)
+        {
+            kept = new DeliveryState[_kept.Count];
+            _kept.CopyTo(kept);
+        }
+
+        foreach (DeliveryState state in kept)
+        {
+            state.LetGoOfProducer();
+        }
+    }
+
     internal void ReleaseKept()
     {
         DeliveryState[] kept;

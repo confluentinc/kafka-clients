@@ -27,7 +27,10 @@ namespace Confluent.Kafka.Internal;
 
 /// <summary>
 /// The native core behind both admin flavours and their mocks: it owns the client handle and its drain thread,
-/// makes each RPC's C call, hands the native futures to the <c>*Result</c> factories, and runs the teardown.
+/// makes each RPC's C call, hands the native futures to the <c>*Result</c> factories, and runs the teardown. The handle
+/// is destroyed by the garbage collector once nothing refers to the client, closed or not: each future whose
+/// <c>get_cb</c> has not delivered holds the handle until it delivers, and the drain thread holds it while callbacks
+/// are queued, so the destroy, which drops them, never runs before.
 /// </summary>
 internal sealed partial class NativeAdminClient : IDisposable
 {
@@ -74,8 +77,11 @@ internal sealed partial class NativeAdminClient : IDisposable
         _isMock = isMock;
         _flavour = flavour;
         _completion = new CompletionThread(
-            flavour == AdminFlavour.Sync ? SyncDrainThreadName : AsyncDrainThreadName, DrainOf(handle, _uses));
-        handle.ReleaseAfterDestroy(_completion.ReleaseNotifyOpaque);
+            flavour == AdminFlavour.Sync ? SyncDrainThreadName : AsyncDrainThreadName,
+            DrainOf(handle, _uses),
+            CompletionThread.CallsInFlightOf(_uses),
+            KeepAliveOf(handle));
+        handle.ReleaseAfterDestroy(AfterDestroyOf(_completion));
     }
 
     internal static NativeAdminClient Create(
@@ -133,17 +139,34 @@ internal sealed partial class NativeAdminClient : IDisposable
     internal static IKafkaFutureImpl<T> NewFuture<T>(AdminFlavour flavour) =>
         flavour == AdminFlavour.Sync ? new KafkaFutureImpl<T>() : new AsyncKafkaFutureImpl<T>();
 
-    // The drain holds the handle weakly so that a client never closed can still reach its finalizer and be leaked
-    // with a warning.
+    // The handle while it is alive, which the drain thread holds while callbacks are queued.
+    private static Func<object?> KeepAliveOf(SafeAdminClientHandle handle)
+    {
+        WeakReference<SafeAdminClientHandle> weak = new WeakReference<SafeAdminClientHandle>(handle);
+        return () => weak.TryGetTarget(out SafeAdminClientHandle? target) ? target : null;
+    }
+
+    // Runs on the thread that destroyed the collected client: a drain thread still waiting, of a client never closed,
+    // is told to end, and the notify hook's handle is freed, since the hook no longer runs.
+    private static Action AfterDestroyOf(CompletionThread completion) =>
+        () =>
+        {
+            completion.Stop();
+            completion.ReleaseNotifyOpaque();
+        };
+
+    // The drain holds the handle weakly so that a client nothing refers to is collected, and destroyed.
     private static Func<int> DrainOf(SafeAdminClientHandle handle, HandleUses uses)
     {
         WeakReference<SafeAdminClientHandle> weak = new WeakReference<SafeAdminClientHandle>(handle);
         return () =>
         {
-            if (!weak.TryGetTarget(out SafeAdminClientHandle? target) || !uses.TryEnterUnlessDestroyed())
+            if (!weak.TryGetTarget(out SafeAdminClientHandle? target))
             {
                 return 0;
             }
+
+            uses.Enter();
 
             try
             {
@@ -333,11 +356,11 @@ internal sealed partial class NativeAdminClient : IDisposable
         {
             if (timeoutMs is long ms)
             {
-                NativeMethods.AdminCloseWithTimeoutCb(_handle, ms, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
+                NativeMethods.AdminCloseWithTimeoutCb(_handle, ms, IntPtr.Zero, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
             }
             else
             {
-                NativeMethods.AdminCloseCb(_handle, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
+                NativeMethods.AdminCloseCb(_handle, IntPtr.Zero, s_closeCompletion, GCHandle.ToIntPtr(gcHandle));
             }
         }
         catch
@@ -347,8 +370,9 @@ internal sealed partial class NativeAdminClient : IDisposable
         }
     }
 
-    // On the drain thread the close cannot be waited for: the teardown runs after the drain, and the destroy waits for
-    // the close and fires its completion.
+    // On the drain thread the close cannot be waited for: the teardown runs after the drain, and the close's
+    // completion runs once the close ended, drained on the thread pool, or by the destroy, which the core refuses
+    // until it ran.
     private void CloseFromCallback(long? timeoutMs)
     {
         SubmitClose(timeoutMs, () => { });
@@ -421,8 +445,7 @@ internal sealed partial class NativeAdminClient : IDisposable
     private void TearDown()
     {
         _completion.Dispose();
-        _uses.WaitForNoneThenMarkDestroyed();
-        _handle.CloseExplicitly();
+        _uses.WaitForNone();
     }
 
     // A negative timeout is sent as 0, as Java's calcDeadlineMs clamps it: the ABI reads a negative as unset.

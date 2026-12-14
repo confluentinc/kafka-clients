@@ -57,6 +57,10 @@ unsafe fn inner<'a>(
 
 /// `new RoundRobinPartitioner()`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

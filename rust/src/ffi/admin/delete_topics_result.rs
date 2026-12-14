@@ -148,6 +148,8 @@ pub unsafe extern "C" fn kafka_admin_DeleteTopicsResult_topic_name_values(
     }
 }
 
+/// Returns the overall future.
+///
 /// # Returns
 ///
 /// A future which succeeds only if all the topic deletions succeed.

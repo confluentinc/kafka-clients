@@ -171,6 +171,10 @@ unsafe fn map_replicas_assignments(map: *const kafka_Map_t, param: &'static str)
 /// - `num_partitions` - the number of partitions, `-1` for the broker default.
 /// - `replication_factor` - the replication factor, `-1` for the broker default.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `name` is `NULL`
@@ -210,6 +214,10 @@ pub unsafe extern "C" fn kafka_admin_NewTopic_with_num_partitions_replication_fa
 ///   not enforced, it is generally a good idea for all partitions to have the same number of
 ///   replicas. The first replica will be treated as the preferred leader.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `name` is `NULL`
@@ -242,6 +250,10 @@ pub unsafe extern "C" fn kafka_admin_NewTopic_with_replicas_assignments(
 }
 
 /// Returns the name of the topic to be created.
+///
+/// # Returns
+///
+/// The name of the topic to be created.
 ///
 /// # Safety
 ///
@@ -423,6 +435,10 @@ pub unsafe extern "C" fn kafka_admin_NewTopic_configs(self_: *const kafka_admin_
 }
 
 /// Returns the text form of the topic.
+///
+/// # Returns
+///
+/// The text form of the topic.
 ///
 /// # Safety
 ///

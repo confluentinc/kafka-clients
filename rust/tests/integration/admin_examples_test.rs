@@ -27,15 +27,20 @@
 //!   test-examples-dotnet`; `ADMIN_EXAMPLES_DOTNET` overrides the path of
 //!   `AdminApis.dll`. `make -C dotnet test-examples-integration-dotnet` builds
 //!   them and runs these tests against them.
+//! - `c`: the C examples, `c/examples/admin`, the programs `admin_<name>` that
+//!   `make -C c examples` builds into `c/build/examples`; `ADMIN_EXAMPLES_C`
+//!   overrides that directory. `make -C c test-examples-integration-c` builds
+//!   them and runs these tests against them.
 //!
 //! [`Language`] holds the texts that differ: the usage line, which names the
 //! program, and the names of the error classes, which follow each client's
-//! naming (`ElectionNotNeededError` in Rust, `ElectionNotNeededException` in
-//! .NET). Two more differ, and no scenario checks them: a Java built-in
-//! exception is `LocalIllegalArgumentError` in Rust and
-//! `IllegalArgumentException` in .NET, and a bare `KafkaException` prints its
-//! class in .NET but only its message in Rust, whose `KafkaError` displays
-//! only the message.
+//! naming (`ElectionNotNeededError` in Rust and C, which prints an error with
+//! `kafka_common_Error_to_string`, the C twin of its `Display`,
+//! `ElectionNotNeededException` in .NET). Two more differ, and no scenario
+//! checks them: a Java built-in exception is `LocalIllegalArgumentError` in
+//! Rust and C and `IllegalArgumentException` in .NET, and a bare
+//! `KafkaException` prints its class in .NET but only its message in Rust and
+//! C, whose `KafkaError` displays only the message.
 //!
 //! Each scenario uses the cluster its RPCs need: an authorizer for the ACLs, a
 //! transaction coordinator for the transactions, three brokers for
@@ -91,12 +96,14 @@ impl Output {
 enum Language {
     Rust,
     Dotnet,
+    C,
 }
 
 static LANGUAGE: LazyLock<Language> = LazyLock::new(|| match std::env::var("ADMIN_EXAMPLES_LANGUAGE").as_deref() {
     Err(_) | Ok("rust") => Language::Rust,
     Ok("dotnet") => Language::Dotnet,
-    Ok(other) => panic!("ADMIN_EXAMPLES_LANGUAGE must be `rust` or `dotnet`, got `{other}`"),
+    Ok("c") => Language::C,
+    Ok(other) => panic!("ADMIN_EXAMPLES_LANGUAGE must be `rust`, `dotnet` or `c`, got `{other}`"),
 });
 
 impl Language {
@@ -108,6 +115,7 @@ impl Language {
         let mut properties: Vec<_> = config.iter().collect();
         match self {
             Language::Rust => command = Command::new(rust_example_path(name)),
+            Language::C => command = Command::new(c_example_path(name)),
             Language::Dotnet => {
                 command = Command::new("dotnet");
                 let brokers = config.get("bootstrap.servers").expect("bootstrap.servers in the config");
@@ -118,8 +126,8 @@ impl Language {
         for (key, value) in properties {
             command.arg("-X").arg(format!("{key}={value}"));
         }
-        // The C FFI that the .NET examples run on logs the core's records to
-        // stderr, filtered by `RUST_LOG`; the Rust examples log nothing.
+        // The C FFI that the .NET and C examples run on logs the core's records
+        // to stderr, filtered by `RUST_LOG`; the Rust examples log nothing.
         command.env("RUST_LOG", "off");
         command
     }
@@ -128,7 +136,7 @@ impl Language {
     /// prints and a usage error follows its message with.
     fn usage(self, name: &str) -> String {
         match self {
-            Language::Rust => format!("usage: admin_{name}"),
+            Language::Rust | Language::C => format!("usage: admin_{name}"),
             Language::Dotnet => {
                 let pascal: String = name
                     .split('_')
@@ -146,7 +154,7 @@ impl Language {
     /// module docs).
     fn error(self, name: &str) -> String {
         match self {
-            Language::Rust => format!("{name}Error"),
+            Language::Rust | Language::C => format!("{name}Error"),
             Language::Dotnet => format!("{name}Exception"),
         }
     }
@@ -186,6 +194,18 @@ fn dotnet_examples_path() -> PathBuf {
         "{} not found: run `make -C dotnet test-examples-dotnet` first",
         path.display()
     );
+    path
+}
+
+/// The path of the C example `admin_<name>`: in `ADMIN_EXAMPLES_C`, or in
+/// `c/build/examples`, where `make -C c examples` builds it.
+fn c_example_path(name: &str) -> PathBuf {
+    let dir = std::env::var_os("ADMIN_EXAMPLES_C").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../c/build/examples"),
+        PathBuf::from,
+    );
+    let path = dir.join(format!("admin_{name}{}", std::env::consts::EXE_SUFFIX));
+    assert!(path.exists(), "{} not found: run `make -C c examples` first", path.display());
     path
 }
 

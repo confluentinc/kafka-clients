@@ -120,8 +120,9 @@ impl<K, V> Deserializers<K, V> {
     /// [`close`](crate::common::serialization::Deserializer::close) returns, or a
     /// panic, which is caught so one panicking deserializer does not keep the
     /// other from closing; either is logged as `closeQuietly` logs it and the
-    /// first becomes the cause. Java's `InterruptException` branch has no Rust
-    /// counterpart (no thread interruption).
+    /// first becomes the cause. A first failure that is an `InterruptError` is
+    /// returned as itself, as Java throws an `InterruptException` unwrapped (a
+    /// C deserializer reports one when the call closing it is cancelled).
     ///
     /// Async because a deserializer's `close` is (it may release a resource
     /// over the network). Nothing closes the deserializers on drop: the consumer
@@ -130,7 +131,8 @@ impl<K, V> Deserializers<K, V> {
     /// # Errors
     ///
     /// `KafkaError("Failed to close deserializers")`, its source the first
-    /// deserializer's failure, when either `close` failed.
+    /// deserializer's failure, when either `close` failed; that failure
+    /// itself when it is an `InterruptError`.
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.Deserializers#close")]
     pub(crate) async fn close(&mut self) -> Result<(), Error> {
         let mut first_error = None;
@@ -139,6 +141,7 @@ impl<K, V> Deserializers<K, V> {
         let value = AssertUnwindSafe(DynDeserializer::close(&mut *self.value)).catch_unwind().await;
         record_close_failure(&mut first_error, "value deserializer", value);
         match first_error {
+            Some(error) if error.is_interrupt_error() => Err(error),
             Some(error) => Err(Error::kafka_message_source("Failed to close deserializers", error)),
             None => Ok(()),
         }
@@ -286,5 +289,36 @@ mod tests {
         let source = Error::source(&error).expect("the failure is the source");
         assert!(source.is_serialization_error(), "the deserializer's own error: {source:?}");
         assert_eq!("value close failed", source.message());
+    }
+
+    /// A deserializer whose `close` reports an interrupt.
+    struct InterruptedOnClose(Arc<AtomicUsize>);
+
+    impl Deserializer<String> for InterruptedOnClose {
+        async fn deserialize(&self, _topic: &str, _data: &[u8]) -> Result<String, Error> {
+            Ok(String::new())
+        }
+
+        async fn close(&mut self) -> Result<(), Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Interrupt(crate::common::errors::InterruptError::new(
+                "close interrupted",
+            )))
+        }
+    }
+
+    /// Java: `if (exception instanceof InterruptException) throw (InterruptException)
+    /// exception;` (`Deserializers#close`), after both were closed.
+    #[tokio::test]
+    async fn test_close_returns_an_interrupt_as_it_is() {
+        let key = InterruptedOnClose(Arc::new(AtomicUsize::new(0)));
+        let value = FailingOnClose("value close failed", Arc::new(AtomicUsize::new(0)));
+        let (key_closes, value_closes) = (Arc::clone(&key.0), Arc::clone(&value.1));
+        let mut deserializers: Deserializers<String, String> = Deserializers::new(Box::new(key), Box::new(value));
+        let error = deserializers.close().await.expect_err("the key close was interrupted");
+        assert_eq!(1, key_closes.load(Ordering::SeqCst));
+        assert_eq!(1, value_closes.load(Ordering::SeqCst));
+        assert!(error.is_interrupt_error(), "unwrapped: {error:?}");
+        assert_eq!("close interrupted", error.message());
     }
 }

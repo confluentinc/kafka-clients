@@ -105,6 +105,10 @@ pub(crate) unsafe fn destroy_group_listing_element(element: *mut c_void) {
 /// - `protocol` - Protocol
 /// - `group_state` - Group state
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `group_id` is `NULL`
@@ -260,6 +264,10 @@ pub unsafe extern "C" fn kafka_admin_GroupListing_is_simple_consumer_group(
 }
 
 /// Returns the text form of the listing.
+///
+/// # Returns
+///
+/// The text form of the listing.
 ///
 /// # Safety
 ///
