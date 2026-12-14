@@ -496,13 +496,12 @@ struct RecordStream {
     /// [`Self::consume`] dropped: the whole record, or as much of it as the
     /// stream held.
     record: bytes::Bytes,
-    /// The chunk [`Self::read_ahead`] read records into ahead of the cursor,
-    /// on the CPU pool ([`ChunkDecode`]), held until the last of them is
-    /// handed out.
-    chunk: bytes::Bytes,
-    /// Where each record read ahead lies in `chunk`, in stream order, served
-    /// by [`Self::next_record`] before it reads the stream.
-    prefetched: VecDeque<std::ops::Range<usize>>,
+    /// The records [`Self::read_ahead`] read ahead of the cursor, on the
+    /// CPU pool ([`ChunkDecode`]), not handed out yet: a slice of the chunk
+    /// they were read into, each record its size field and as much of its
+    /// body as was read, in stream order, served by [`Self::next_record`]
+    /// before it reads the stream.
+    prefetched: bytes::Bytes,
     /// The record [`Self::read_ahead`] read last, in a buffer of its own,
     /// served after `prefetched`: one that did not fit in the chunk, or a size
     /// field the parser is to refuse.
@@ -558,8 +557,7 @@ impl RecordStream {
                 delegate_skip_to_source_stream,
             )),
             record: bytes::Bytes::new(),
-            chunk: bytes::Bytes::new(),
-            prefetched: VecDeque::new(),
+            prefetched: bytes::Bytes::new(),
             prefetched_alone: None,
             record_prefetched: false,
             eof: false,
@@ -593,9 +591,9 @@ impl RecordStream {
     /// holds its records and no codec.
     ///
     /// The records are appended to `chunk`, the output a chunk of batches
-    /// shares ([`ChunkDecode`]), and their ranges are in it; `max_bytes`
-    /// bounds the whole of it. The caller points the stream's `chunk` at it
-    /// once it is frozen.
+    /// shares ([`ChunkDecode`]); `max_bytes` bounds the whole of it. The
+    /// caller hands the stream what it appended (`prefetched`), a slice of
+    /// the chunk, once it is frozen.
     ///
     /// # Returns
     ///
@@ -605,11 +603,7 @@ impl RecordStream {
     fn read_ahead(&mut self, chunk: &mut Vec<u8>, records_count: i32, max_bytes: usize) -> bool {
         let mut records_read = 0;
         for _ in 0..records_count {
-            // Where each record lies counts against `max_bytes` too, so a
-            // batch of tiny records holds no more than one of big ones.
-            let range_count = self.prefetched.capacity().max(self.prefetched.len() + 1);
-            let ranges = Self::range_bytes(range_count);
-            if chunk.len() + ranges >= max_bytes {
+            if chunk.len() >= max_bytes {
                 break;
             }
             let field = self.read_size_field();
@@ -621,14 +615,7 @@ impl RecordStream {
             };
             let start = chunk.len();
             let total = field.length + size;
-            let room = max_bytes - ranges;
-            // The chunk leaves room for the ranges to double once more, so
-            // it is not the chunk's last growth that ends the read-ahead.
-            let chunk_room = max_bytes.saturating_sub(Self::range_bytes(2 * range_count));
-            if total > room - start
-                || !Self::grow_chunk(chunk, start + total, chunk_room)
-                || !Self::grow_ranges(&mut self.prefetched, max_bytes.saturating_sub(chunk.capacity()))
-            {
+            if total > max_bytes - start || !Self::grow_chunk(chunk, start + total, max_bytes) {
                 self.read_body(field.bytes(), size);
                 let record = std::mem::take(&mut self.record);
                 if self.error.is_none() && !record.is_empty() {
@@ -652,7 +639,6 @@ impl RecordStream {
                 chunk.truncate(start);
                 break;
             }
-            self.prefetched.push_back(start..chunk.len());
             records_read += 1;
             if self.eof {
                 break;
@@ -695,23 +681,6 @@ impl RecordStream {
         self.reader.is_none()
     }
 
-    /// The bytes `count` read-ahead ranges take.
-    fn range_bytes(count: usize) -> usize {
-        count.saturating_mul(std::mem::size_of::<std::ops::Range<usize>>())
-    }
-
-    /// Makes room in `ranges` for one more, in at most `max_bytes`: doubles
-    /// it, without going past `max_bytes`. Returns whether there is room, so a
-    /// failed allocation ends the read-ahead instead of aborting the process.
-    fn grow_ranges(ranges: &mut VecDeque<std::ops::Range<usize>>, max_bytes: usize) -> bool {
-        if ranges.len() < ranges.capacity() {
-            return true;
-        }
-        let most = max_bytes / std::mem::size_of::<std::ops::Range<usize>>();
-        let capacity = ranges.capacity().saturating_mul(2).max(16).min(most);
-        capacity > ranges.len() && ranges.try_reserve_exact(capacity - ranges.len()).is_ok()
-    }
-
     /// Makes room in `chunk` for `needed` bytes, at most `max_bytes`: doubles
     /// it, or grows it to `needed` when that is more, without going past
     /// `max_bytes`. Returns whether there is room, so a failed allocation
@@ -743,12 +712,8 @@ impl RecordStream {
     /// (`DefaultRecordBatch.StreamRecordIterator#readNext`).
     fn next_record(&mut self) -> Result<&[u8], InvalidRecordError> {
         if self.record.is_empty() {
-            if let Some(range) = self.prefetched.pop_front() {
-                self.record = self.chunk.slice(range);
-                if self.prefetched.is_empty() {
-                    // The records read ahead hold the chunk from here on.
-                    self.chunk = bytes::Bytes::new();
-                }
+            if let Some(record) = self.next_prefetched() {
+                self.record = record;
                 self.record_prefetched = true;
             } else if let Some(record) = self.prefetched_alone.take() {
                 self.record = record;
@@ -770,6 +735,26 @@ impl RecordStream {
             return Err(DefaultRecordBatch::decompression_error(e));
         }
         Ok(&self.record)
+    }
+
+    /// Splits the next record read ahead off `prefetched`: its size field,
+    /// which [`Self::read_ahead`] took only once it passed Java's checks, and
+    /// as much of the body it declares as was read, the last record read
+    /// ahead being cut short where the stream ended. The last one takes the
+    /// slice itself, so nothing is left holding the chunk.
+    fn next_prefetched(&mut self) -> Option<bytes::Bytes> {
+        if self.prefetched.is_empty() {
+            return None;
+        }
+        let length = ByteUtils::read_varint(&self.prefetched)
+            .ok()
+            .and_then(|(size, field)| usize::try_from(size).ok().map(|size| field + size))
+            .map_or(self.prefetched.len(), |length| length.min(self.prefetched.len()));
+        Some(if length == self.prefetched.len() {
+            std::mem::take(&mut self.prefetched)
+        } else {
+            self.prefetched.split_to(length)
+        })
     }
 
     /// Drops the record just read, its first `consumed` bytes. A buffer of up
@@ -962,8 +947,7 @@ impl std::fmt::Debug for RecordStream {
         // The decompressor has no `Debug` of its own.
         f.debug_struct("RecordStream")
             .field("record_len", &self.record.len())
-            .field("chunk_len", &self.chunk.len())
-            .field("prefetched", &self.prefetched.len())
+            .field("prefetched_len", &self.prefetched.len())
             .field("prefetched_alone", &self.prefetched_alone.as_ref().map(bytes::Bytes::len))
             .field("eof", &self.eof)
             .field("error", &self.error)
@@ -1362,10 +1346,10 @@ impl ChunkDecode {
         // Room for about as much as the batches take on the wire, so the
         // output does not grow through every small size.
         let _ = out.try_reserve_exact(wire.min(DECODE_AHEAD_MAX_BYTES / 2));
-        let mut ranges = VecDeque::new();
         let mut batches = Vec::with_capacity(inputs.len());
-        // Records read whole are in `out` at these ranges, until it is frozen.
-        let mut whole: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        // What each batch read ahead is in `out` at these ranges, until it is
+        // frozen: all of its records, or those read ahead of its stream.
+        let mut read: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
         for input in inputs {
             if !batches.is_empty() && self.lock().let_go >= self.inputs.len() {
                 // Given up on while running: nothing more is wanted.
@@ -1383,25 +1367,28 @@ impl ChunkDecode {
                     Ok(stream) => stream,
                     Err(e) => return BatchDecoded { checksum: Some(checksum), read: BatchRead::OpenFailed(e) },
                 };
-                stream.prefetched = std::mem::take(&mut ranges);
                 if stream.read_ahead(&mut out, input.records_count, DECODE_AHEAD_MAX_BYTES) {
-                    ranges = std::mem::take(&mut stream.prefetched);
-                    ranges.clear();
-                    whole.push((batches.len(), start..out.len()));
-                    go_on = out.len() + RecordStream::range_bytes(ranges.capacity()) < DECODE_AHEAD_MAX_BYTES;
+                    go_on = out.len() < DECODE_AHEAD_MAX_BYTES;
                     // Placeholder, replaced once `out` is frozen.
                     BatchDecoded { checksum: Some(checksum), read: BatchRead::Records(bytes::Bytes::new()) }
                 } else {
-                    go_on = stream.is_read_whole()
-                        && out.len() + RecordStream::range_bytes(stream.prefetched.capacity()) < DECODE_AHEAD_MAX_BYTES;
+                    go_on = stream.is_read_whole() && out.len() < DECODE_AHEAD_MAX_BYTES;
                     BatchDecoded { checksum: Some(checksum), read: BatchRead::Stream(Box::new(stream)) }
                 }
             }));
-            let decoded = decoded.unwrap_or_else(|payload| {
-                out.truncate(start);
-                go_on = false;
-                BatchDecoded { checksum: None, read: BatchRead::Panicked(payload) }
-            });
+            let decoded = match decoded {
+                Ok(decoded) => {
+                    if matches!(decoded.read, BatchRead::Records(..) | BatchRead::Stream(..)) {
+                        read.push((batches.len(), start..out.len()));
+                    }
+                    decoded
+                },
+                Err(payload) => {
+                    out.truncate(start);
+                    go_on = false;
+                    BatchDecoded { checksum: None, read: BatchRead::Panicked(payload) }
+                },
+            };
             batches.push(Some(decoded));
             if !go_on {
                 break;
@@ -1409,16 +1396,11 @@ impl ChunkDecode {
         }
         // Adopts the allocation; nothing is copied.
         let data = bytes::Bytes::from(out);
-        for (at, range) in whole {
-            if let Some(Some(decoded)) = batches.get_mut(at) {
-                decoded.read = BatchRead::Records(data.slice(range));
-            }
-        }
-        for decoded in batches.iter_mut().flatten() {
-            if let BatchRead::Stream(stream) = &mut decoded.read
-                && !stream.prefetched.is_empty()
-            {
-                stream.chunk = data.clone();
+        for (at, range) in read {
+            match batches.get_mut(at).and_then(Option::as_mut).map(|decoded| &mut decoded.read) {
+                Some(BatchRead::Records(records)) => *records = data.slice(range),
+                Some(BatchRead::Stream(stream)) => stream.prefetched = data.slice(range),
+                _ => {},
             }
         }
         batches
@@ -1700,7 +1682,7 @@ struct DecodableBatch {
 /// consumer), so a test sets the whole policy.
 ///
 /// Rust-only (DoD #7): Java decodes no batch ahead. Each chunk holds at most
-/// [`DECODE_AHEAD_MAX_BYTES`] of records, its read ranges included, and one
+/// [`DECODE_AHEAD_MAX_BYTES`] of records, and one
 /// record past it, plus the state and read buffer of the codec of the one
 /// batch its job stopped in (a batch read ahead whole lets go of its codec),
 /// so what a consumer's decodings not yet taken hold, those given up and
@@ -7337,17 +7319,17 @@ mod tests {
         }
     }
 
-    /// The ranges of the records read ahead count against
-    /// [`DECODE_AHEAD_MAX_BYTES`] with the chunk: a forged batch of empty
-    /// records, a zero size field each (which the read-ahead takes, the parser
-    /// refusing it later), holds no more than the cap, though its 4 Mi records
-    /// would take 64 MiB of ranges for a 4 MiB chunk. The records are
-    /// compressed in 16 KiB writes, so lz4 frames them in small blocks; zstd's
-    /// decoder state is allocated by its C library, which the tracker does not
-    /// see.
+    /// The read-ahead holds no more than [`DECODE_AHEAD_MAX_BYTES`] however
+    /// small and many the records: a forged batch of 5 Mi empty records, a
+    /// zero size field each (which the read-ahead takes, the parser refusing
+    /// it later), is read ahead up to the cap and no further, the records it
+    /// keeps track of taking nothing beyond their own bytes in the chunk. The
+    /// records are compressed in 16 KiB writes, so lz4 frames them in small
+    /// blocks; zstd's decoder state is allocated by its C library, which the
+    /// tracker does not see.
     #[test]
     fn test_read_ahead_of_empty_records_holds_no_more_than_the_cap() {
-        const DECLARED: i32 = 4 * 1024 * 1024;
+        const DECLARED: i32 = 5 * 1024 * 1024;
         /// The decoder's state, the read buffer and the stream's box.
         const DECODER: usize = 1024 * 1024;
         let header = batch_with_overridden_record_count(0, 1, DECLARED);
@@ -7366,7 +7348,7 @@ mod tests {
                     crate::AllocTrackingGuard::max_allocation(),
                 )
             };
-            let ahead = stream.prefetched.len();
+            let ahead = prefetched_records(&stream);
             assert!(
                 (100_000..DECLARED as usize).contains(&ahead),
                 "{compression:?}: {ahead} records read ahead, stopped at the cap"
@@ -7556,6 +7538,18 @@ mod tests {
             magic: batch.magic(),
             records_count: batch.records_count(),
         }
+    }
+
+    /// How many records `stream` holds read ahead, not handed out yet.
+    fn prefetched_records(stream: &RecordStream) -> usize {
+        let mut rest = &stream.prefetched[..];
+        let mut count = 0;
+        while !rest.is_empty() {
+            let (size, field) = ByteUtils::read_varint(rest).expect("a record read ahead starts with its size");
+            rest = &rest[(field + usize::try_from(size).expect("a size it passed")).min(rest.len())..];
+            count += 1;
+        }
+        count
     }
 
     /// The stream installed by the cursor, when the current batch is compressed.
@@ -8658,18 +8652,15 @@ mod tests {
             settle_decode_ahead(&cf);
             let mut read = fetch(&mut cf, 1);
             assert_eq!(1, cf.decoded_ahead_batches, "{compression:?}");
-            let ahead = installed_stream(&cf).prefetched.len() + 1;
+            let ahead = prefetched_records(installed_stream(&cf)) + 1;
             assert!(
                 ahead < RECORD_COUNT as usize,
                 "{compression:?}: the read-ahead stopped at the cap, {ahead} records"
             );
-            // The records' ranges count against the cap with their bytes.
-            let ranges = installed_stream(&cf).prefetched.capacity() * std::mem::size_of::<std::ops::Range<usize>>();
             assert!(
-                (ahead + 1) * (record_size + 1) + ranges > DECODE_AHEAD_MAX_BYTES
-                    && ahead * record_size + ranges <= DECODE_AHEAD_MAX_BYTES,
-                "{compression:?}: {ahead} records of about {record_size} bytes and {ranges} bytes of ranges fill the \
-                 read-ahead to its cap"
+                (ahead + 1) * (record_size + 1) > DECODE_AHEAD_MAX_BYTES
+                    && ahead * record_size <= DECODE_AHEAD_MAX_BYTES,
+                "{compression:?}: {ahead} records of about {record_size} bytes fill the read-ahead to its cap"
             );
             read.extend(fetch(&mut cf, ahead as i32 - 1));
             assert!(installed_stream(&cf).prefetched.is_empty(), "{compression:?}");
