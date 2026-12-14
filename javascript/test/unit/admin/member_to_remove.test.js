@@ -72,7 +72,8 @@ function checkSetSize(set, a, sameAsA, b) {
   assert.equal(set.size, 1);
   set.clear();
   assert.equal(set.size, 0);
-  assert.throws(() => set.size(), { constructor: TypeError, message: 'set.size is not a function' });
+  // The engine's TypeError, whose message JavaScriptCore (Bun) adds to.
+  assert.throws(() => set.size(), { constructor: TypeError, message: /^set\.size is not a function/ });
   assert.throws(() => {
     set.size = 5;
   }, TypeError);

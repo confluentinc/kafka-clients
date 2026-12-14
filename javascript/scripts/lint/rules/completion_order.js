@@ -108,6 +108,19 @@ const COMPLETIONS = [
   { key: 'commit_on_complete', reason: "an OffsetCommitCallback's on_complete (kafka_consumer_OffsetCommitCallback_new_err)" },
 ];
 
+/**
+ * The interfaces whose C implementation only answers getters, with no
+ * callback to run and no report to make: their methods are no delivery
+ * completion. An entry whose constructor native/ no longer calls is a
+ * finding.
+ */
+const VALUE_INTERFACES = [
+  {
+    key: 'kafka_consumer_ConsumerGroupMetadata_new_err',
+    reason: 'the group metadata sendOffsetsToTransaction registers, whose four getters return its fields (native/producer.c)',
+  },
+];
+
 /** The native functions whose function argument completes a wait on a record's future, not a delivery. */
 const WAITS = new Set(['recordFutureGet', 'adminFutureWait', 'adminFutureGet']);
 
@@ -123,6 +136,7 @@ module.exports = {
   ],
   needs: ['program', 'native', 'header'],
   COMPLETIONS,
+  VALUE_INTERFACES,
   hint:
     'Run the user callback, then record the delivery on the future, then report __set_callback_result once ' +
     '(javascript/CLAUDE.md boundary rule 6).',
@@ -133,10 +147,15 @@ module.exports = {
     let checked = 0;
     // The C completion functions: native functions passed for an `_fn_t` parameter.
     const completions = new Map();
+    const valueInterfaces = new Set();
     for (const c of calls) {
       const proto = header.get(c.name);
       // An interface's constructor (`..._new` / `..._new_err`) takes its methods as `_fn_t`s.
       if (!proto || !/_new(_err)?$/.test(c.name)) continue;
+      if (this.VALUE_INTERFACES.some((e) => e.key === c.name)) {
+        valueInterfaces.add(c.name);
+        continue;
+      }
       proto.params.forEach((p, i) => {
         if (!/_fn_t$/.test(p.type)) return;
         // A method given as `cond ? fn : NULL` (a required method that is
@@ -148,6 +167,16 @@ module.exports = {
           if (body) completions.set(bodyKey(body), body);
         }
       });
+    }
+    for (const e of this.VALUE_INTERFACES) {
+      if (!valueInterfaces.has(e.key)) {
+        findings.push({
+          kind: 'order-unused-allowance',
+          subject: e.key,
+          unusedEntry: e.key,
+          message: `is allowed as ${e.reason}, but nothing matches it any more: delete the entry`,
+        });
+      }
     }
     const raw = [];
     for (const { name } of completions.values()) {

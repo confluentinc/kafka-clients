@@ -44,6 +44,11 @@ const { IllegalArgumentError } = require('@confluentinc/kafka-javascript');
 const { SerializationError } = require('@confluentinc/kafka-javascript/common/errors');
 const { Headers } = require('@confluentinc/kafka-javascript/common/header');
 const S = require('@confluentinc/kafka-javascript/common/serialization');
+const { RUNTIME } = require('../../../_runtime');
+
+// A NaN's payload, which V8 keeps in a number and JavaScriptCore (Bun) does not.
+const NO_NAN_PAYLOAD = RUNTIME === 'bun' ? "Bun's engine keeps no NaN payload in a number" : false;
+if (NO_NAN_PAYLOAD) console.log(`skipping the NaN payload round trip: ${NO_NAN_PAYLOAD}`);
 
 const topic = 'testTopic';
 
@@ -119,7 +124,7 @@ test('floatDeserializerShouldThrowSerializationExceptionOnTooManyBytes', () => {
   assert.throws(() => deserialize(new S.FloatDeserializer(), Buffer.alloc(5)), SerializationError);
 });
 
-test('floatSerdeShouldPreserveNaNValues', () => {
+(NO_NAN_PAYLOAD ? test.skip : test)('floatSerdeShouldPreserveNaNValues', () => {
   // Java's NaNs 0x7f800001 and 0x7f800002 are signaling ones, which reading
   // them into a JavaScript number turns quiet (0x7fc00001, 0x7fc00002): a
   // number cannot hold a float's signaling NaN *(deviation, recorded in

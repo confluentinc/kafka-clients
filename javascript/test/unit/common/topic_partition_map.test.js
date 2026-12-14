@@ -134,8 +134,9 @@ test("a TopicPartitionMap's arguments are checked", () => {
   assert.throws(() => map.get('x'), { constructor: IllegalArgumentError, message: 'get() takes one of (key); got a string' });
   // @ts-expect-error a string key in the named form: the key check throws TypeError
   assert.throws(() => map.has({ key: 'x' }), { constructor: TypeError, message: 'key must be a TopicPartition or null' });
+  // The engine's TypeError, whose message JavaScriptCore (Bun) adds to.
   // @ts-expect-error size is a property, not a method
-  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => map.size(), { constructor: TypeError, message: /^map\.size is not a function/ });
   // @ts-expect-error undefined entries: the undefined check throws TypeError
   assert.throws(() => new TopicPartitionMap(undefined), {
     constructor: TypeError,
@@ -190,8 +191,9 @@ test("a TopicPartitionSet's arguments are checked", () => {
   assert.throws(() => set.add('x'), { constructor: IllegalArgumentError, message: 'add() takes one of (value); got a string' });
   // @ts-expect-error a string member in the named form: the member check throws TypeError
   assert.throws(() => set.add({ value: 'x' }), { constructor: TypeError, message: 'value must be a TopicPartition or null' });
+  // The engine's TypeError, whose message JavaScriptCore (Bun) adds to.
   // @ts-expect-error size is a property, not a method
-  assert.throws(() => set.size(), { constructor: TypeError, message: 'set.size is not a function' });
+  assert.throws(() => set.size(), { constructor: TypeError, message: /^set\.size is not a function/ });
   // @ts-expect-error a number member: the member check throws TypeError
   assert.throws(() => new TopicPartitionSet([1]), { constructor: TypeError, message: 'value must be a TopicPartition or null' });
   // @ts-expect-error a number for the values: the form check throws IllegalArgumentError

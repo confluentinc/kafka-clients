@@ -161,15 +161,21 @@ const ALLOWED = [
   { key: 'native/record.c:js_string_dup:malloc#1', reason: 'the C string of a topic, which the C API reads as one' },
   {
     key: 'native/record.c:js_bytes_cstring:malloc#1',
-    reason: "the C string of a header key, or of a configuration key or value, from encodeLikeJava's bytes",
+    reason: "the C string of a header key, of a configuration key or value, or of a group metadata string, from encodeLikeJava's bytes",
   },
   {
     key: 'native/record.c:js_bytes_cstring:memcpy#1',
-    reason: "a header key's, or a configuration key's or value's, bytes into their C string (no key or value of a record)",
+    reason:
+      "a header key's, a configuration key's or value's, or a group metadata string's bytes into their C string (no key or value of a record)",
   },
   { key: 'native/producer.c:string_or_null:malloc#1', reason: 'the message a user callback threw or rejected with' },
   { key: 'native/producer.c:js_producer_send:calloc#1', reason: "the send's context" },
   { key: 'native/producer.c:js_producer_flush:calloc#1', reason: "the flush's context" },
+  { key: 'native/producer.c:txn_ctx_new:calloc#1', reason: "one transaction call's context, not a record's" },
+  {
+    key: 'native/producer.c:group_metadata_from_js:calloc#1',
+    reason: 'the group metadata sendOffsetsToTransaction registers, copied for the core to read until the call completes',
+  },
   { key: 'native/producer.c:js_producer_partitions_for:calloc#1', reason: "one partitionsFor call's context, not a record's" },
   { key: 'native/producer.c:js_record_future_get:calloc#1', reason: "one wait's context on a record's future" },
   { key: 'native/producer.c:js_producer_close:calloc#1', reason: "the close's context" },

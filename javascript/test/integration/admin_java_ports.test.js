@@ -851,9 +851,8 @@ async function produce(topic, count) {
 
 // PlaintextAdminIntegrationTest#testDescribeClassicGroups and #testListGroups:
 // a classic group with a member, run by the broker image's console consumer
-// with group.protocol=classic in the broker's container. The broker
-// advertises localhost:<KAFKA_PORT>, which inside the container nothing
-// listens on, so a busybox nc forwards that port to the broker's own 9092.
+// with group.protocol=classic in the broker's container, through the port
+// the broker listens on and advertises inside the container as outside.
 (SKIP_CONTAINER ? test.skip : test)(
   'testDescribeClassicGroups: a classic group with a member, described and listed as a STABLE classic group',
   async () => {
@@ -866,14 +865,13 @@ async function produce(topic, count) {
     const run = `${process.pid}-${count++}`;
     try {
       await createTopics(admin, [topic], 2);
-      docker(['exec', '-d', container, 'sh', '-c', `echo $$ > /tmp/fwd-${run}.pid; exec nc -lk -p ${port} -e nc localhost 9092`]);
       docker([
         'exec',
         '-d',
         container,
         'sh',
         '-c',
-        `echo $$ > /tmp/cc-${run}.pid; exec /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 ` +
+        `echo $$ > /tmp/cc-${run}.pid; exec /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:${port} ` +
           `--topic ${topic} --group ${group} --consumer-property group.protocol=classic --consumer-property client.id=${clientId} ` +
           `--timeout-ms 60000 > /tmp/cc-${run}.out 2>&1`,
       ]);
@@ -920,7 +918,7 @@ async function produce(topic, count) {
       assert.equal(listing.isSimpleConsumerGroup(), false);
     } finally {
       try {
-        docker(['exec', container, 'sh', '-c', `kill $(cat /tmp/cc-${run}.pid) $(cat /tmp/fwd-${run}.pid) 2>/dev/null; true`]);
+        docker(['exec', container, 'sh', '-c', `kill $(cat /tmp/cc-${run}.pid) 2>/dev/null; true`]);
       } catch {
         // the container is gone
       }

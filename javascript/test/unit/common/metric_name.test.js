@@ -239,8 +239,9 @@ test("a MetricNameMap's size is a property", () => {
   assert.equal(map.size, 2);
   assert.equal(map.size > 0, true);
   assert.equal(typeof map.size, 'number');
+  // The engine's TypeError, whose message JavaScriptCore (Bun) adds to.
   // @ts-expect-error size is a property, not a method
-  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => map.size(), { constructor: TypeError, message: /^map\.size is not a function/ });
   assert.throws(() => {
     // @ts-expect-error size is read-only
     map.size = 5;

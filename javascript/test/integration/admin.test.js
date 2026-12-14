@@ -808,8 +808,8 @@ const securityAdmin = require('@confluentinc/kafka-javascript/admin');
 
 // ---- the transaction and producer calls ------------------------------------------------------
 //
-// The JavaScript producer has no transactions in the preview, so no
-// transaction is left open: fenceProducers initializes a transactional id
+// No transaction is left open (the producer's own transactions are tested in
+// transactions.test.js): fenceProducers initializes a transactional id
 // (an InitProducerId with no transaction), which listTransactions and
 // describeTransactions then see as Empty; forceTerminateTransaction fences
 // it again; an idempotent producer gives describeProducers a producer to

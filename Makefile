@@ -25,7 +25,7 @@ export MULTILANG_IMAGE_TAG
 	test test-integration-perf verify verify-commit verify-commit-checks bump-version \
 	select-tests pre-push-test-selection clean-test-selection clean \
 	build-javascript test-javascript test-javascript-except-grpc-arm test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
-	test-javascript-macos-docker verify-javascript-macos-docker \
+	test-javascript-macos-docker verify-javascript-macos-docker test-javascript-bun test-javascript-deno \
 	build-grpc-images-javascript test-integration-javascript \
 	test-integration-javascript-ssl test-integration-javascript-sasl-ssl \
 	build-grpc-native-javascript test-integration-javascript-native \
@@ -209,6 +209,16 @@ test-javascript-unit: build-javascript
 # multilanguage arm runs natively instead (see verify-javascript-macos-docker).
 test-javascript-macos-docker: build-javascript
 	$(MAKE) -C javascript test-unit test-memory
+
+# The Node.js client's unit and broker-backed tests on Bun and on Deno
+# (javascript/'s test-bun and test-deno): CI's "verify-javascript (Linux amd64)
+# — bun" and "— deno" jobs. Each needs `npm ci` in javascript/ and its runtime
+# on PATH, or BUN or DENO naming it; Node.js still builds the addon.
+test-javascript-bun: build-javascript
+	$(MAKE) -C javascript test-bun
+
+test-javascript-deno: build-javascript
+	$(MAKE) -C javascript test-deno
 
 # The Node.js client's rule linter (ESLint, javascript/eslint.config.cjs, and
 # the runner, javascript/scripts/lint_rules.js) and the format check; in

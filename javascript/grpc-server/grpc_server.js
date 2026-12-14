@@ -24,15 +24,12 @@
 //
 // ProducerService serves the producer (dist/producer, compiled from
 // src/producer), ConsumerService the consumer (dist/consumer,
-// grpc_consumer.js), every one of its RPCs, AdminService the admin client
-// (dist/admin, grpc_admin.js), and ChaosWorkloadService the chaos harness.
-// Within ProducerService, the RPCs for what the JS producer does not have yet
-// are deliberately left out, so grpc-js answers them with UNIMPLEMENTED rather
-// than this server inventing a result: InitTransactions, BeginTransaction,
-// CommitTransaction, AbortTransaction and SendOffsetsToTransaction, as there
-// is no transaction surface.
-// The tests needing them are skipped for this backend only, by JS_GRPC_SKIPS in
-// rust/Makefile, each with the condition for removing its skip.
+// grpc_consumer.js), AdminService the admin client (dist/admin,
+// grpc_admin.js), and ChaosWorkloadService the chaos harness, each every one
+// of its RPCs. SendOffsetsToTransaction names its group metadata by the id
+// ConsumerService.GroupMetadata handed out, so ProducerService reads it from
+// the ConsumerService it is built with, as Python's servers share their
+// registry.
 //
 // Everything runs on the one JS thread (the delivery callbacks too), so the
 // client maps and the callback log need no lock; ids are allocated without an
@@ -65,9 +62,11 @@ const {
   makeLoggingDeliveryCallback,
   metricToProto,
   partitionInfoToProto,
+  protoOffsetEntriesToMap,
   protoToProducerRecord,
   recordMetadataToProto,
   serverError,
+  unknownGroupMetadata,
   unknownProducer,
 } = require('./grpc_translate');
 const { AdminService } = require('./grpc_admin');
@@ -174,6 +173,15 @@ class ProducerService {
   #producers = new Map();
   #nextId = 1;
   #callbackLog = new CallbackLog();
+  #consumers;
+
+  /**
+   * @param {ConsumerService} consumers the service whose GroupMetadata ids
+   *   SendOffsetsToTransaction names
+   */
+  constructor(consumers) {
+    this.#consumers = consumers;
+  }
 
   /** The handlers, by RPC name, for grpc-js's addService. */
   handlers() {
@@ -195,7 +203,17 @@ class ProducerService {
       Close: unary(this.close),
       CloseTimeout: unary(this.closeTimeout),
       GetCallbackLog: unary(this.getCallbackLog),
+      InitTransactions: unary(this.initTransactions),
+      BeginTransaction: unary(this.beginTransaction),
+      CommitTransaction: unary(this.commitTransaction),
+      AbortTransaction: unary(this.abortTransaction),
+      SendOffsetsToTransaction: unary(this.sendOffsetsToTransaction),
     };
+  }
+
+  /** The producer this server holds under `producerId`, or undefined; for in-process callers. */
+  producerFor(producerId) {
+    return this.#producers.get(idOf(producerId));
   }
 
   async createProducer(request) {
@@ -254,6 +272,50 @@ class ProducerService {
       // cause is the delivery error, which is what the harness reads.
       return { error: kafkaErrorToProto(futureError(e)) };
     }
+  }
+
+  async initTransactions(request) {
+    return this.#transaction(request, (producer) => producer.initTransactions());
+  }
+
+  async beginTransaction(request) {
+    return this.#transaction(request, (producer) => producer.beginTransaction());
+  }
+
+  async commitTransaction(request) {
+    return this.#transaction(request, (producer) => producer.commitTransaction());
+  }
+
+  async abortTransaction(request) {
+    return this.#transaction(request, (producer) => producer.abortTransaction());
+  }
+
+  async sendOffsetsToTransaction(request) {
+    const id = idOf(request.producer_id);
+    if (!this.#producers.has(id)) return { error: unknownProducer(id) };
+    const groupMetadataId = request.group_metadata_id === undefined ? '0' : String(request.group_metadata_id);
+    const groupMetadata = this.#consumers.groupMetadataFor(groupMetadataId);
+    if (groupMetadata === undefined) return { error: unknownGroupMetadata(groupMetadataId) };
+    return this.#transaction(request, (producer) =>
+      producer.sendOffsetsToTransaction({ offsets: protoOffsetEntriesToMap(request.offsets), groupMetadata }),
+    );
+  }
+
+  /**
+   * A transaction RPC: `call` awaited on the producer `request.producer_id`
+   * names, its rejection answered as the error; an unknown producer is an
+   * error too.
+   */
+  async #transaction(request, call) {
+    const id = idOf(request.producer_id);
+    const producer = this.#producers.get(id);
+    if (producer === undefined) return { error: unknownProducer(id) };
+    try {
+      await call(producer);
+    } catch (e) {
+      return { error: kafkaErrorToProto(e) };
+    }
+    return {};
   }
 
   async flush(request) {
@@ -355,14 +417,14 @@ function main() {
   const pkg = loadProtos(protoDir);
   keepLongDeadlines();
 
-  const service = new ProducerService();
+  const consumers = new ConsumerService();
+  const service = new ProducerService(consumers);
   const chaos = new ChaosWorkloadService({ errorToProto: kafkaErrorToProto });
   const server = new grpc.Server();
   server.addService(pkg.ProducerService.service, service.handlers());
   const admin = new AdminService();
   server.addService(pkg.AdminService.service, admin.handlers());
   server.addService(pkg.ChaosWorkloadService.service, chaos.handlers());
-  const consumers = new ConsumerService();
   server.addService(pkg.ConsumerService.service, consumers.handlers());
 
   server.bindAsync(`${host}:${port}`, grpc.ServerCredentials.createInsecure(), (err, boundPort) => {

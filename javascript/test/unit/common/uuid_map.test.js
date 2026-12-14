@@ -95,8 +95,9 @@ test("a UuidMap's arguments are checked", () => {
   assert.throws(() => map.get('x'), { constructor: IllegalArgumentError, message: 'get() takes one of (key); got a string' });
   // @ts-expect-error an entry keyed by a number: the entry check throws TypeError
   assert.throws(() => new UuidMap([[1, 2]]), { constructor: TypeError, message: 'an entry must be a [Uuid, value] pair' });
+  // The engine's TypeError, whose message JavaScriptCore (Bun) adds to.
   // @ts-expect-error size is a property, not a method
-  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  assert.throws(() => map.size(), { constructor: TypeError, message: /^map\.size is not a function/ });
   // Another map's entries, a UuidMap's included.
   assert.equal(new UuidMap(new UuidMap([[Uuid.ONE_UUID, 1]])).get(Uuid.ONE_UUID), 1);
 });
@@ -121,7 +122,8 @@ function checkMapSize(map, a, sameAsA, b) {
   assert.equal(map.size, 1);
   map.clear();
   assert.equal(map.size, 0);
-  assert.throws(() => map.size(), { constructor: TypeError, message: 'map.size is not a function' });
+  // The engine's TypeError, whose message JavaScriptCore (Bun) adds to.
+  assert.throws(() => map.size(), { constructor: TypeError, message: /^map\.size is not a function/ });
   assert.throws(() => {
     map.size = 5;
   }, TypeError);

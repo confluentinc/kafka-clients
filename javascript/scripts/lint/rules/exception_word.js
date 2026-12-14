@@ -154,6 +154,72 @@ const JAVA_NAMES = new Map([
     },
   ],
   [
+    'initTransactionException',
+    {
+      reason:
+        "Java's public field MockProducer#initTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_init_transaction_exception)",
+    },
+  ],
+  [
+    'setInitTransactionException',
+    {
+      reason: "the setter of Java's public field MockProducer#initTransactionException (a Java public mutable field is a setter only)",
+    },
+  ],
+  [
+    'beginTransactionException',
+    {
+      reason:
+        "Java's public field MockProducer#beginTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_begin_transaction_exception)",
+    },
+  ],
+  [
+    'setBeginTransactionException',
+    {
+      reason: "the setter of Java's public field MockProducer#beginTransactionException (a Java public mutable field is a setter only)",
+    },
+  ],
+  [
+    'sendOffsetsToTransactionException',
+    {
+      reason:
+        "Java's public field MockProducer#sendOffsetsToTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_send_offsets_to_transaction_exception)",
+    },
+  ],
+  [
+    'setSendOffsetsToTransactionException',
+    {
+      reason:
+        "the setter of Java's public field MockProducer#sendOffsetsToTransactionException (a Java public mutable field is a setter only)",
+    },
+  ],
+  [
+    'commitTransactionException',
+    {
+      reason:
+        "Java's public field MockProducer#commitTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_commit_transaction_exception)",
+    },
+  ],
+  [
+    'setCommitTransactionException',
+    {
+      reason: "the setter of Java's public field MockProducer#commitTransactionException (a Java public mutable field is a setter only)",
+    },
+  ],
+  [
+    'abortTransactionException',
+    {
+      reason:
+        "Java's public field MockProducer#abortTransactionException, the parameter of its setter (a Java public mutable field is a setter only; Python's set_abort_transaction_exception)",
+    },
+  ],
+  [
+    'setAbortTransactionException',
+    {
+      reason: "the setter of Java's public field MockProducer#abortTransactionException (a Java public mutable field is a setter only)",
+    },
+  ],
+  [
     'DeserializationExceptionOrigin',
     {
       reason:

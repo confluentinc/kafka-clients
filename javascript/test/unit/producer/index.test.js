@@ -78,9 +78,15 @@ test("README's Headers: the record built there holds the headers given, a pair a
 });
 
 test("README's MockProducer: it runs as written and prints what its comment says", async () => {
-  const { run, error } = await runBlock(jsBlock('README.md', 'MockProducer', 'new MockProducer'));
+  const { run, error } = await runBlock(jsBlock('README.md', 'MockProducer', 'autoComplete: false'));
   assert.equal(error, undefined);
   assert.deepEqual(run.printed, ['0n true']);
+});
+
+test("README's MockProducer transactions: it runs as written and prints what its comments say", async () => {
+  const { run, error } = await runBlock(jsBlock('README.md', 'MockProducer', 'initTransactions'));
+  assert.equal(error, undefined);
+  assert.deepEqual(run.printed, ['1 0', 'true 1n 1']);
 });
 
 test("README's Errors: a retriable delivery error is caught, and any other error is thrown again as it is", async () => {

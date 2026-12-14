@@ -19,7 +19,8 @@ hashes keys with CRC-32).
 The API follows the Java client's shape (`KafkaProducer`, `ProducerRecord`,
 `RecordMetadata`, `Admin`, `KafkaFuture`), with JavaScript idioms (a `Promise`
 for a blocking call, a `KafkaFuture` whose `get()` returns a `Promise`). The
-preview covers the producer, the consumer (`KafkaConsumer`, `ConsumerRecord`,
+preview covers the producer, its transactions included ("Transactions",
+below), the consumer (`KafkaConsumer`, `ConsumerRecord`,
 `SubscriptionPattern`; "The consumer", below) and the admin client ("The admin
 client", below).
 
@@ -157,10 +158,11 @@ run; it is not published. `cargo xtask bump-version --javascript-version <v>`
 
 ### The Rust multilanguage suite
 
-The Rust integration tests' `multilanguage_test!` producer cases and
-`multilanguage_admin_test!` admin cases also run against this client, as
-their `__grpc_js` arm, through `grpc-server/grpc_server.js` (a gRPC server on
-port 50054 over `rust/multilanguage-test-server/proto`'s `ProducerService`
+The Rust integration tests' `multilanguage_test!` producer cases,
+`multilanguage_consumer_test!` consumer cases and `multilanguage_admin_test!`
+admin cases also run against this client, as their `__grpc_js` arm, through
+`grpc-server/grpc_server.js` (a gRPC server on port 50054 over
+`rust/multilanguage-test-server/proto`'s `ProducerService`, `ConsumerService`
 and `AdminService`, and the chaos harness's `ChaosWorkloadService`; it is not
 part of the published package):
 
@@ -171,10 +173,8 @@ make test-integration-javascript         # Linux only: the server in a container
 
 The native arm loads `@grpc/grpc-js` and `@grpc/proto-loader`, two of the
 devDependencies, from `javascript/node_modules` (`npm ci`);
-`make -C javascript grpc-native` checks they are there. The producer's
-transaction cases are skipped for this arm (`JS_GRPC_SKIPS` in
-`rust/Makefile`), as the producer has no transactions yet; every admin case
-runs.
+`make -C javascript grpc-native` checks they are there. Every case runs on
+this arm, the producer's transaction cases included.
 
 ## Layout
 
@@ -326,6 +326,8 @@ producer itself, as Java's do on its I/O thread:
   Java's warning ("Overriding close timeout … ms to 0 ms …") goes first to
   `process.emitWarning`. A negative timeout still rejects with "The timeout
   cannot be negative.".
+- The five transaction calls reject with a `KafkaError` naming the call, where
+  four of Java's wait on its I/O thread ("Transactions", below).
 
 The client sees the callback through a mark, kept with Node's
 `AsyncLocalStorage`, that every `await` in the callback carries, and that
@@ -336,7 +338,7 @@ while the callback is pending, and not after. Another producer's `flush()` and
 callback included, except in another producer's own callback that runs
 inside this one, from that producer's `send()` running its queued callbacks:
 that callback carries both producers' marks, so both producers' `flush()`
-are refused there. The mark costs
+are refused there. The transaction calls are refused the same way. The mark costs
 throughput only with a callback, which measured on every record at 2.6% on
 Node 22, 6.5% with Node 24's way of carrying `AsyncLocalStorage`, and 8.3%
 for an `async` callback. On Node 22, once a process has run a marked
@@ -349,7 +351,8 @@ on its I/O thread does: each completes only once its callback ran, while a
 timed `get({ timeout })` rejects with `TimeoutError`. A callback Promise that
 never settles has no time limit, as in Java: it holds its record's future,
 the callbacks of the records after it, `flush()` and `close()`,
-`close({ timeout })` included.
+`close({ timeout })` included, and a `commitTransaction()` or
+`abortTransaction()` that covers it (Transactions, below).
 
 A send callback, and a `whenComplete` action or `thenApply` function on a
 future, mostly runs later, from the code that completes the record or the
@@ -620,13 +623,60 @@ mock.setSendException(new Error('broker down')); // send() now rejects with this
 await mock.close();
 ```
 
+Its transactions are Java's mock's, over the core's mock: the five calls
+return Promises, as the producer's do, `fenceProducer()` fences the mock,
+`transactionInitialized()`, `transactionInFlight()`,
+`transactionCommitted()`, `transactionAborted()`, `sentOffsets()` and
+`commitCount()` (a `bigint`) read its state, `uncommittedRecords()` returns
+the app's own records of the transaction in flight, `uncommittedOffsets()`
+its offsets and `consumerGroupOffsetsHistory()` those of each commit, each a
+`Map` of group id to `TopicPartitionMap`, new on each call. Java's five
+error fields are setters, as `sendException` is (`setInitTransactionException`
+to `setAbortTransactionException`):
+
+```js
+const { MockProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
+
+/** @type {MockProducer<string, string>} */
+const mock = new MockProducer();
+await mock.initTransactions();
+await mock.beginTransaction();
+await mock.send(new ProducerRecord({ topic: 'orders', key: 'k', value: 'v' }));
+console.log(mock.uncommittedRecords().length, mock.history().length); // 1 0
+await mock.commitTransaction();
+console.log(mock.transactionCommitted(), mock.commitCount(), mock.history().length); // true 1n 1
+await mock.close();
+```
+
+Where the mock's transactions differ from Java's mock:
+
+- `commitTransaction()` and `abortTransaction()` flush first, as Java's do,
+  and a callback that throws or rejects then rejects them, but the
+  transaction is committed or aborted all the same, where Java's mock stops
+  at the throw with the transaction still in flight.
+- Awaited from one of the mock's own callbacks, a commit or abort never
+  settles, unless it fails first (an error set with
+  `setCommitTransactionException` or `setAbortTransactionException`): it
+  waits for that callback, where Java's mock just commits. The mock refuses
+  no transaction call in its callbacks, as Java's mock doesn't.
+- `sendOffsetsToTransaction()` with a `null` `groupMetadata` rejects with
+  `IllegalArgumentError` "Consumer group metadata could not be null", where
+  Java's mock throws `NullPointerException`.
+- A transaction call made while another is pending rejects with
+  `ConcurrentModificationError` "Transactional methods of KafkaProducer are
+  not safe for concurrent access.", as the producer's does, where Java's mock
+  answers each call from its state ("MockProducer has already been
+  initialized for transactions.", "Transaction already started", "There is
+  no open transaction.").
+- The records an abort drops stay held until `clear()`, as every record the
+  mock took is.
+
 A mock keeps Node running until it is closed, as a producer does, and a call
 made on a closed mock keeps Node running until that call settles; once closed
 and unreferenced it is collected, sends still waiting included. Left out:
 Java's constructor taking a `Cluster` (the mock's cluster is always empty, so
-the partitioner is never called), the transaction calls, and
-the telemetry and metric-subscription calls (the producer package's
-documentation lists them).
+the partitioner is never called), and the telemetry and metric-subscription
+calls (the producer package's documentation lists them).
 
 ### Data objects, enums and constructors
 
@@ -1054,6 +1104,177 @@ to `setPollException()` or `setOffsetsException()` comes back as the very
 same object, once. `rebalance()` and `losePartitions()` run the listener.
 Where the core's mock differs from Java's, it does as the core's does: the
 consumer package's documentation lists each place.
+
+## Transactions
+
+A `KafkaProducer` with a `transactional.id` writes its records in
+transactions, with Java's five calls under Java's names, each returning a
+Promise: `initTransactions()` once, then, for each transaction,
+`beginTransaction()`, the sends, and `commitTransaction()` or
+`abortTransaction()`. A consume-transform-produce loop also sends its
+consumer's offsets with `sendOffsetsToTransaction()` (Exactly once, below).
+Await each call before the next.
+
+```js
+const { KafkaError } = require('@confluentinc/kafka-javascript/common');
+const { AuthorizationError, OutOfOrderSequenceError, ProducerFencedError } = require('@confluentinc/kafka-javascript/common/errors');
+const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
+
+const producer = new KafkaProducer({
+  configs: { 'bootstrap.servers': 'localhost:9092', 'transactional.id': 'demo-txn' },
+  keySerializer: new StringSerializer(),
+  valueSerializer: new StringSerializer(),
+});
+try {
+  await producer.initTransactions();
+  await producer.beginTransaction();
+  try {
+    const keys = ['a', 'b', 'c'];
+    await Promise.all(keys.map((key) => producer.send(new ProducerRecord({ topic: 'demo', key, value: `value-${key}` }))));
+    await producer.commitTransaction();
+    console.log(`committed ${keys.length} records`);
+  } catch (e) {
+    // The producer can't go on after these: close it (below).
+    if (e instanceof ProducerFencedError || e instanceof OutOfOrderSequenceError || e instanceof AuthorizationError) throw e;
+    // Any other error of the client aborts the transaction, which may then be retried.
+    if (e instanceof KafkaError) await producer.abortTransaction();
+    throw e;
+  }
+} finally {
+  await producer.close();
+}
+```
+
+**What a transaction holds.** A send is part of the transaction once its
+`send()` Promise has resolved. `commitTransaction()` waits for its delivery,
+so there's no need to await `future.get()` first. A send whose Promise hasn't
+resolved yet may be left out. So await the sends before the commit, one by
+one or together with `Promise.all`, as above. A send still waiting in the
+client at the commit, such as one whose serializer returns a Promise, or the
+first send to a topic whose metadata the producer is still fetching, reaches
+the producer after the commit and is then a send outside a transaction
+(below).
+
+**Always await `beginTransaction()`.** It returns a Promise, where Java's
+returns at once *(deviation, as in Python)*: a send made before it has
+resolved can reach the producer before the transaction has begun, and is then
+a send outside a transaction.
+
+**A send outside a transaction**, before `initTransactions()` or between a
+commit or abort and the next `beginTransaction()`, rejects with Java's
+`IllegalStateError` ("Cannot add partition demo-0 to transaction before
+completing a call to initTransactions", or
+`Cannot add partition demo-0 to transaction while in state  READY`, with
+Java's double space). As in Java, the producer has already taken its record
+all the same, and holds it until a transaction writes to its partition: it
+is committed with the first later transaction that does, and its callback
+runs then. Until then, a commit that doesn't write there waits for it and
+rejects with `TimeoutError` after `max.block.ms`, an abort or
+`close({ timeout: 0 })` fails it ("Producer is closed forcefully."), and
+`close()` waits for it until it expires, after `delivery.timeout.ms`. A send
+before `initTransactions()` is held the same way. Don't send it again, or it
+may be written twice.
+
+**One transaction call at a time.** A transaction call made while another is
+pending rejects, two `commitTransaction()` calls in one `Promise.all`
+included, with `ConcurrentModificationError` "Transactional methods of
+KafkaProducer are not safe for concurrent access." *(deviation: Java's second
+`initTransactions()`, `commitTransaction()` or `abortTransaction()` shares
+the pending result, and another call throws `IllegalStateError`. Why: the
+client core's answer)*. The exception is a commit or abort that has ended
+and waits for its callbacks (The callbacks, below): a call made then, such
+as the next `beginTransaction()`, is not refused.
+
+**No timeout argument.** As in Java, no call takes a timeout: `max.block.ms`
+bounds each call's work with the broker, after which it rejects with Kafka's
+`TimeoutError` (`common/errors`). A `commitTransaction()` or
+`abortTransaction()` that has ended then waits for its callbacks with no time
+limit (The callbacks, below). After a timed-out `initTransactions()`,
+`commitTransaction()` or `abortTransaction()`, only that call may be retried:
+after a `commitTransaction()` that timed out, `abortTransaction()` rejects with
+`IllegalStateError` "Cannot attempt operation `abortTransaction` because the
+previous call to `commitTransaction` timed out and must be retried". A
+timeout does not mean the request never reached the broker.
+
+**Errors that close and errors that abort.** As in Java's `KafkaProducer`
+example: a `ProducerFencedError` (another producer with the same
+`transactional.id` has started, or the admin client's `fenceProducers()`
+fenced this one), an `OutOfOrderSequenceError` or an `AuthorizationError`
+leaves the producer unusable, and only `close()` is left; any other
+`KafkaError` aborts the transaction, which the app may then retry. A send
+that failed inside the transaction, such as a record too large, makes
+`commitTransaction()` reject, and `abortTransaction()` then succeeds.
+`examples/transactional_producer.js` handles them so.
+
+**The callbacks.** `commitTransaction()` resolves only once the callbacks of
+the transaction's records have run and their Promises have settled, as
+Java's returns after its callbacks; a callback that throws or rejects does
+not stop the commit. Once the commit or abort has succeeded, that wait has
+no time limit: a slow callback Promise delays the call, and one that never
+settles keeps it pending, the transaction already committed or aborted
+*(deviation: Java's callbacks run on its I/O thread before the commit ends,
+so a slow one makes `commitTransaction()` throw `TimeoutError` after
+`max.block.ms`. Why: after a successful commit or abort the client core
+waits, with no time limit, for the reports of every earlier send callback.
+Goes when: the core bounds that wait by `max.block.ms`, as Java's
+`commitTransaction()` is bounded)*. Inside one of a `KafkaProducer`'s own send callbacks,
+before or after its first `await`, and in a callback that waited for its
+turn, each of that producer's five transaction calls rejects at once with a
+`KafkaError` naming the call, on the model of Java's `flush()` text:
+"KafkaProducer.commitTransaction() invocation inside a callback is not
+permitted because it may lead to deadlock." Nothing is sent and the
+transaction is unchanged, so make the call once the callback has returned
+*(deviation: in Java four of the calls block the producer's I/O thread there
+until `max.block.ms`, and `beginTransaction()` succeeds. Why: a commit or
+abort awaited there would end the transaction and then never settle, because
+it waits for that same callback)*. A timer or Promise the callback starts is
+refused the same way while the callback is pending; another producer's
+calls, and a `MockProducer`'s, are not. What is left is the anti-pattern of
+the callback section: awaiting the future of the callback's own record, or
+of a record sent after it, waits for the callback itself (The callback,
+above).
+
+**Closing with a transaction open.** `close()`, at the end of an
+`await using` block too, aborts a transaction still open, as Java's close
+does;
+`close({ timeout: 0 })` leaves it to the transaction coordinator, which
+aborts it after `transaction.timeout.ms`, or to the next producer with the
+same `transactional.id`, whose `initTransactions()` ends it.
+
+### Exactly once
+
+`sendOffsetsToTransaction({ offsets, groupMetadata })` commits a consumer's
+offsets with the transaction: they count only if it commits. `offsets` is a
+`TopicPartitionMap` of `OffsetAndMetadata`, the next offset to read for each
+partition (`records.nextOffsets()`, or `record.offset + 1n` with the record's
+`leaderEpoch`), and `groupMetadata` is the consumer's `groupMetadata()`:
+
+<!-- snippet: fragment -->
+```js
+const records = await consumer.poll(1000);
+await producer.beginTransaction();
+await Promise.all([...records].map((record) => producer.send(new ProducerRecord({ topic: 'out', key: record.key, value: record.value }))));
+await producer.sendOffsetsToTransaction({ offsets: records.nextOffsets(), groupMetadata: consumer.groupMetadata() });
+await producer.commitTransaction();
+```
+
+The loop follows Java's rules:
+
+- The consumer has `enable.auto.commit: false` and commits nothing itself, no
+  `commitSync()` or `commitAsync()`: otherwise its offsets are committed
+  outside the transaction.
+- The group metadata comes from the consumer that read the records. After a
+  rebalance it no longer matches the group, and the transaction fails with an
+  error to abort on, such as `CommitFailedError`.
+- After an abort, the consumer seeks back to the group's committed offsets
+  (`committed()`), or the aborted input is skipped.
+- A consumer of the output that must see only committed records reads with
+  `isolation.level: 'read_committed'`, the client's default (Java's is
+  `read_uncommitted`).
+
+Any `ConsumerGroupMetadata` is taken, a `MockConsumer`'s too, as in Java.
+`examples/exactly_once.js` is the whole loop.
 
 ## The admin client
 
