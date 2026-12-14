@@ -248,7 +248,7 @@ group.id check before all").
 ## Liveness
 
 - As the producer's ("Threads and liveness"): a consumer keeps Node running from its creation until the core reports it
-  closed, and a call made on it holds Node until its answer ran, a call on a closed consumer included (line 158).
+  closed or it is collected and destroyed, and a call made on it holds Node until its answer ran, a call on a closed consumer included (line 158).
   `cbq_call_begin` is the statement right before each `_cb` call, and `cbq_call_end` the last statement of its
   completion, on every path.
 - The binding keeps no closed flag (line 184). The handle object's finalizer destroys the consumer, closed or
@@ -289,8 +289,8 @@ Java's own `IllegalStateError('This consumer has already been closed.')`. A seco
   `KafkaConsumer`, over its `MockConsumer__as_Consumer_err` view, through one construction helper for both
   (`consumer_handle_new`, as the producer's `producer_handle_new`). So its `Consumer` methods go through the same `_cb`
   twins and drain, with the same counts and lifetime (above): no closed flag, `close()` keeps the handle, the
-  finalizer destroys only a mock the core reported closed (`MockConsumer_destroy_err`), the close completion deciding
-  as for a `KafkaConsumer`, and a mock keeps Node running from its creation until `close()`. It emits no preview
+  finalizer destroys a mock closed or not (`MockConsumer_destroy_err`), the close completion deciding whether it closed
+  as for a `KafkaConsumer`, and a mock keeps Node running from its creation until `close()` or until it is collected. It emits no preview
   warning. Its own waiting calls, `rebalance` and `losePartitions`, go through `rebalance_cb` and
   `lose_partitions_cb` (`tp_call`, completed by `void_on_complete`); its other calls through their fallible or `_err`
   forms, which answer inside the call.
