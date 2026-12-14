@@ -982,7 +982,9 @@ impl SizeField {
 /// the chunk, are read by the cursor, a record at a time, as [`RecordStream`]
 /// describes, so a few kilobytes of compressed data that expand to gigabytes
 /// cost no more memory read ahead than this, plus the one record the job was
-/// reading when it got there.
+/// reading when it got there. Only the records' bytes count, nothing per
+/// record, so the smaller the records, the more of them a job reads before it
+/// stops and the longer it runs: about 420,000 records of 10 bytes.
 const DECODE_AHEAD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The smallest chunk of batches, by their size on the wire (whole batches,
@@ -1191,8 +1193,10 @@ struct ChunkState {
 /// even when it already holds records and needs only one more, or has a
 /// zero timeout, and a `wakeup()` waits as long, since neither is raced
 /// against the wait. The wait is bounded by one chunk's decoding, at most
-/// [`DECODE_AHEAD_MAX_BYTES`] of output plus one record (a few milliseconds of
-/// gzip), at most once per chunk, and it never hangs. A checksum failure of
+/// [`DECODE_AHEAD_MAX_BYTES`] of record bytes plus one record (a few
+/// milliseconds of gzip, longer the smaller the records, as the cap counts
+/// their bytes and not their number), at most once per chunk, and it never
+/// hangs. A checksum failure of
 /// the chunk's first batch is likewise reported only once the job has ended.
 /// Java decodes inline, only as far as the records `poll()` returns, so its
 /// overrun of the timeout is at most that decoding.
