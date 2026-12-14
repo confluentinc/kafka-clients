@@ -309,8 +309,8 @@ static napi_value orphans_object(napi_env env, Producer* p, int create) {
     return held;
 }
 
-// A refused send's delivery callback may still fire (send_on_handover), so
-// its function is kept until the destroy; but its closure reaches its
+// A refused send's delivery callback the core does not owe (send_on_handover)
+// may still fire in principle, so its function is kept until the destroy; but its closure reaches its
 // KafkaProducer, and a strong native reference is a GC root: kept that way,
 // one refused send would keep a producer nobody closes alive for good. From
 // the refusal on, the function is held through the handle object, as an
@@ -533,6 +533,37 @@ napi_value js_record_future_get(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+// Whether the core still owes the delivery callback of a send its hand-over
+// refused with `error` (non-NULL), as Java's KafkaProducer#doSend decides it,
+// and as Python's callback_owed and .NET's DeliveryState.CallbackOwed do: only
+// a record that reached the accumulator before maybeAddPartition threw (an
+// IllegalStateException for a send out of order with the transactional API,
+// the bare KafkaException of a producer in an error state) completes with its
+// batch, its callback firing then. A record rejected before the append (a
+// closed producer, an interrupt, a serialization, bootstrap resolution or
+// partition error) never fires it. The C API does not say which happened, so
+// the error decides: those two classes, other than a closed producer's. Read
+// only for a refused send.
+static int handover_owes_callback(const kafka_common_Error_t* error) {
+    kafka_common_Error_t* ffi_err = NULL;
+    int code = 0;
+    int8_t api = 1;
+    const char* message = NULL;
+    error_discard(FFI_SET(code, (int)kafka_common_Error__enum_err(error, &ffi_err)));
+    if (code == kafka_common_Error_UNKNOWN_SERVER_ERROR) {
+        // A bare KafkaException shares UnknownServerError's id; only the
+        // latter is an ApiException.
+        error_discard(FFI_SET(api, kafka_common_Error_is_api_error_err(error, &ffi_err)));
+        if (api) return 0;
+    } else if (code != kafka_common_Error_LOCAL_ILLEGAL_STATE) {
+        return 0;
+    }
+    error_discard(FFI_SET(message, kafka_common_Error_message_err(error, &ffi_err)));
+    if (message == NULL) return 1;
+    return strcmp(message, "Cannot perform operation after producer has been closed") != 0
+           && strcmp(message, "Producer closed while send in progress") != 0;
+}
+
 // The send's hand-over completion (kafka_producer_Producer_send_with_callback_cb_t):
 // inside send_with_callback_cb for a record taken or refused at once, else from
 // the drain, or from the finalizer's last drain; always on the JS thread. `value`, the record's
@@ -545,6 +576,8 @@ static void send_on_handover(kafka_common_KafkaFuture_t* value, kafka_common_Err
     napi_env env = p->env;
     ctx->handed_over = 1;
     ctx->handover_failed = error != NULL;
+    // Read before the error is handed to JS, and only for a refused send.
+    int owed = error != NULL && handover_owes_callback(error);
     // The FFI borrows the key and value only until this completion
     // (rust/src/ffi/producer/mod.rs, module docs): the Buffers are released
     // now, whether the record was taken or refused.
@@ -612,14 +645,19 @@ static void send_on_handover(kafka_common_KafkaFuture_t* value, kafka_common_Err
             p->orphans = ctx;
             // Refused once a joining close completed: no delivery callback
             // can fire for it any more, so its JS function is dropped now, as
-            // close_on_complete drops the others'. Otherwise it may still
-            // fire, and is held through the handle object from now on
-            // (orphan_hold): either way its closure, which holds the
-            // KafkaProducer, keeps no producer from being collected and
+            // close_on_complete drops the others'. Refused with an error after
+            // which the core still owes the callback (handover_owes_callback):
+            // its function stays held strongly, as an ordinary pending
+            // record's, so its closure roots the KafkaProducer until the
+            // delivery runs or a joining close completed, as Java's I/O thread
+            // holds a producer nobody closed; also after a close made from a
+            // callback, which did not join. Any other refusal may still fire
+            // in principle, and is held through the handle object from now on
+            // (orphan_hold), keeping no producer from being collected and
             // destroyed. One that fired and waits for its turn keeps its
             // function, strongly: it still runs.
             if (p->orphans_settled && !ctx->queued) on_complete_drop(env, ctx);
-            else if (!ctx->queued) orphan_hold(env, p, ctx);
+            else if (!ctx->queued && !owed) orphan_hold(env, p, ctx);
         } else if (ctx->handover_failed) {
             send_ctx_free(env, ctx);
         } else {
@@ -1554,9 +1592,9 @@ static void close_on_complete(kafka_common_Error_t* error, void* opaque) {
     // A close made inside the drain (from a callback) did not join: the
     // sender aborts the records left after its completion, and an orphan's
     // callback is still owed until its abort is reported, so the orphans keep
-    // their functions (held through the handle object, orphan_hold, so they
-    // keep no producer from the collector) until a close made outside the
-    // drain completes.
+    // their functions (an owed refusal's strongly, the others' through the
+    // handle object, orphan_hold, send_on_handover) until their deliveries
+    // run or a close made outside the drain completes.
     if (!rejected && !p->queue.finalizing && !ctx->in_drain && cbq_is_closed(&p->queue)) {
         p->orphans_settled = 1;
         for (SendCtx* o = p->orphans; o != NULL; o = o->next)

@@ -217,6 +217,54 @@ test('a callback Promise still pending when the closed producer is collected is 
   assert.deepEqual(out.leaks, NO_LEAKS);
 });
 
+test('a send refused by a producer closed from a callback owes no delivery: its function is held weakly and the producer is collected', () => {
+  // A close() made inside the callback drain leaves the refused sends on the
+  // orphan list. The core refuses a send after close() with Java's closed
+  // message, which owes no callback (native/producer.c
+  // handover_owes_callback, as Python's callback_owed and .NET's
+  // CallbackOwed), so the refused send's function, which holds the producer,
+  // is held only through the producer's handle object and the producer is
+  // still collected.
+  const out = probe(`
+    const { KafkaProducer, ProducerRecord } = require(D + '/producer');
+    const collected = [];
+    const registry = new FinalizationRegistry((name) => collected.push(name));
+    (async () => {
+      const hold = setInterval(() => {}, 1000);
+      const result = { calls: [] };
+      await (async () => {
+        const p = new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1', 'max.block.ms': 100 } });
+        registry.register(p, 'producer');
+        let closing;
+        await p.send({
+          record: new ProducerRecord({ topic: 'never', value: Buffer.from('v') }),
+          callback: () => {
+            result.calls.push('first');
+            closing = p.close();
+          },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await closing;
+        result.refusal = await p
+          .send({
+            record: new ProducerRecord({ topic: 'never', value: Buffer.from('v') }),
+            callback: () => result.calls.push(p ? 'refused' : 'none'),
+          })
+          .then(() => 'sent', (e) => e.message);
+      })();
+      await settle(20);
+      result.collected = collected;
+      result.leaks = leaks();
+      console.log(JSON.stringify(result));
+      clearInterval(hold);
+    })();
+  `);
+  assert.equal(out.refusal, 'Cannot perform operation after producer has been closed');
+  assert.deepEqual(out.calls, ['first']);
+  assert.deepEqual(out.collected, ['producer']);
+  assert.deepEqual(out.leaks, NO_LEAKS);
+});
+
 // The same probe on a KafkaProducer needs a broker, so that its send()
 // resolves at the hand-over well before the delivery:
 // test/integration/memory_probes.test.js.
