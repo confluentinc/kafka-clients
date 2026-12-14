@@ -1519,8 +1519,9 @@ decision 10). The parts, each decided against the Java source:
   may still fire later, once, if the record reached the accumulator (Java's `doSend` appends the
   record with its callback before `maybeAddPartition` fails; BH:38221-38227, BH:38251-38254). So an
   error from `Send` does not prove the callback will not fire. A record that `Close` fails while it
-  waits for metadata or buffer memory ("Producer closed while send in progress") fires nothing
-  (ledger 70): Java's `doSend` rethrows that `KafkaException` without the callback.
+  waits for metadata ("Producer closed while send in progress") or for buffer memory ("Producer
+  closed while allocating memory") fires nothing (ledger 70): Java's `doSend` rethrows that
+  `KafkaException` without the callback.
 - **Exactly-once, per record.** Invoked unconditionally, also for a record whose `Get` wait was
   abandoned (CLAUDE.md §9.5). The pull-pump's recorded residuals (teardown and pump-window drops)
   are gone with the pump: the core fires every accepted record's callback, at the latest during
