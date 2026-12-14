@@ -788,7 +788,8 @@ static PyTypeObject ConsumerGroupMetadataType = {
 // lifecycle lock (CLAUDE.md, Python Binding Conventions, Implementation over
 // the FFI).
 //
-// close() waits for the uses of the native handle to end before it frees it,
+// close() waits for the uses of the native handle to end (the handle itself is
+// freed by `<Client>_destroy` from the finalizer once the client is collected),
 // so a use must never stay counted after its call has ended, and the lock must
 // never stay held. Python raises a pending KeyboardInterrupt at its check
 // points: the entry of a Python function, a backward jump, the return of a
