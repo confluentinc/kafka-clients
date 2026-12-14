@@ -265,6 +265,38 @@ test('a send refused by a producer closed from a callback owes no delivery: its 
   assert.deepEqual(out.leaks, NO_LEAKS);
 });
 
+test("of the refusals the core still owes a delivery for, a closed producer's are not: each keeps no function strongly", () => {
+  // native/producer.c handover_owes_callback, through the test-only
+  // handoverOwesCallback(): the refusals made after the append (Java's
+  // maybeAddPartition: an IllegalStateError, or a bare KafkaError) are owed,
+  // and a closed producer's three, each made before the append, are not:
+  // throwIfProducerClosed's, a close racing the metadata wait, and
+  // BufferPool#allocate's refusal of a send waiting for buffer memory. The
+  // test above sends the first; the others, like an owed refusal, need a
+  // broker.
+  const out = probe(`
+    const read = (kind, message) => native.handoverOwesCallback(kind, message);
+    (async () => {
+      const result = {
+        closed: read('illegalState', 'Cannot perform operation after producer has been closed'),
+        sending: read('kafka', 'Producer closed while send in progress'),
+        allocating: read('kafka', 'Producer closed while allocating memory'),
+        notInATransaction: read('illegalState', 'Cannot add partition t-0 to transaction while in state  READY'),
+        errorState: read('kafka', 'Cannot execute transactional method because we are in an error state'),
+      };
+      await settle(2);
+      result.leaks = leaks();
+      console.log(JSON.stringify(result));
+    })();
+  `);
+  assert.equal(out.closed, false);
+  assert.equal(out.sending, false);
+  assert.equal(out.allocating, false);
+  assert.equal(out.notInATransaction, true);
+  assert.equal(out.errorState, true);
+  assert.deepEqual(out.leaks, NO_LEAKS);
+});
+
 // The same probe on a KafkaProducer needs a broker, so that its send()
 // resolves at the hand-over well before the delivery:
 // test/integration/memory_probes.test.js.

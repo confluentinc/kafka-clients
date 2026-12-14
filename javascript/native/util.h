@@ -653,6 +653,7 @@ napi_value js_producer_close(napi_env env, napi_callback_info info);
 napi_value js_producer_pump(napi_env env, napi_callback_info info);
 napi_value js_record_future_get(napi_env env, napi_callback_info info);
 napi_value js_producer_stats(napi_env env, napi_callback_info info);
+napi_value js_handover_owes_callback(napi_env env, napi_callback_info info);
 
 // metrics.c: the live view and the metrics taken from it.
 napi_value js_metrics_view_size(napi_env env, napi_callback_info info);

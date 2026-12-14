@@ -274,6 +274,7 @@ static napi_value addon_init(napi_env env, napi_value exports) {
         {"mockProducerState", NULL, js_mock_producer_state, NULL, NULL, NULL, napi_default, NULL},
         {"recordFutureGet", NULL, js_record_future_get, NULL, NULL, NULL, napi_default, NULL},
         {"producerStats", NULL, js_producer_stats, NULL, NULL, NULL, napi_default, NULL},
+        {"handoverOwesCallback", NULL, js_handover_owes_callback, NULL, NULL, NULL, napi_default, NULL},
         // consumer.c
         {"consumerCreate", NULL, js_consumer_create, NULL, NULL, NULL, napi_default, NULL},
         {"consumerPoll", NULL, js_consumer_poll, NULL, NULL, NULL, napi_default, NULL},

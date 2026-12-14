@@ -115,6 +115,14 @@ const TEST_ONLY = new Map([
     },
   ],
   [
+    'handoverOwesCallback',
+    {
+      test: 'test/memory/native_counts.test.js',
+      reason:
+        "a test-only registration: native/producer.c's reading of a refused send's error, which proves each closed-producer refusal owes no callback",
+    },
+  ],
+  [
     'faultNext',
     {
       test: 'test/unit/producer/kafka_producer.test.js',

@@ -542,7 +542,9 @@ napi_value js_record_future_get(napi_env env, napi_callback_info info) {
 // batch, its callback firing then. A record rejected before the append (a
 // closed producer, an interrupt, a serialization, bootstrap resolution or
 // partition error) never fires it. The C API does not say which happened, so
-// the error decides: those two classes, other than a closed producer's. Read
+// the error decides: those two classes, other than a closed producer's
+// (throwIfProducerClosed, a close racing the metadata wait, and
+// BufferPool#allocate's refusal of a send waiting for buffer memory). Read
 // only for a refused send.
 static int handover_owes_callback(const kafka_common_Error_t* error) {
     kafka_common_Error_t* ffi_err = NULL;
@@ -561,7 +563,57 @@ static int handover_owes_callback(const kafka_common_Error_t* error) {
     error_discard(FFI_SET(message, kafka_common_Error_message_err(error, &ffi_err)));
     if (message == NULL) return 1;
     return strcmp(message, "Cannot perform operation after producer has been closed") != 0
-           && strcmp(message, "Producer closed while send in progress") != 0;
+           && strcmp(message, "Producer closed while send in progress") != 0
+           && strcmp(message, "Producer closed while allocating memory") != 0;
+}
+
+// handoverOwesCallback(kind, message): what handover_owes_callback answers for
+// an error the core makes with `message`: kind 'illegalState' an
+// IllegalStateError, 'kafka' a bare KafkaError. Test-only: it proves which
+// refusals keep a send's function strongly, as no refusal the core still owes,
+// and no refusal of a send waiting for buffer memory, can be made without a
+// broker.
+napi_value js_handover_owes_callback(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL), NULL);
+    if (argc != 2) {
+        napi_throw_type_error(env, NULL, "handoverOwesCallback(kind, message)");
+        return NULL;
+    }
+    char* kind = js_string_dup(env, argv[0], "the kind must be a string");
+    char* message = kind != NULL ? js_string_dup(env, argv[1], "the message must be a string") : NULL;
+    if (message == NULL) {
+        free(kind);
+        return NULL;
+    }
+    kafka_common_Error_t* ffi_err = NULL;
+    kafka_common_Error_t* error = NULL;
+    kafka_common_Error_t* panic = NULL;
+    int known = 1;
+    if (strcmp(kind, "illegalState") == 0)
+        panic = FFI_SET(error, kafka_common_Error_local_illegal_state_err(message, &ffi_err));
+    else if (strcmp(kind, "kafka") == 0)
+        panic = FFI_SET(error, kafka_common_Error_kafka_message_err(message, &ffi_err));
+    else
+        known = 0;
+    free(kind);
+    free(message);
+    if (!known) {
+        napi_throw_type_error(env, NULL, "the kind must be illegalState or kafka");
+        return NULL;
+    }
+    if (panic != NULL) {
+        error_discard(error);
+        error_throw_owned(env, panic);
+        return NULL;
+    }
+    error_stat_made(error);
+    int owed = handover_owes_callback(error);
+    error_discard(error);
+    napi_value result;
+    NAPI_CHECK(env, napi_get_boolean(env, owed != 0, &result), NULL);
+    return result;
 }
 
 // The send's hand-over completion (kafka_producer_Producer_send_with_callback_cb_t):
