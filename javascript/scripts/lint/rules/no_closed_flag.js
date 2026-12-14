@@ -24,7 +24,10 @@
 //   - no member of a C struct of native/ has such a name, and no C code reads
 //     or writes one (`p->closed`) (`closed-field`);
 //   - no string literal of src/ or native/ holds one of Java's closed-client
-//     messages, which only the core may report (`closed-message`).
+//     messages, which only the core may report (`closed-message`), but for the
+//     comparisons ALLOWED names by file, C function and message: a literal
+//     there reads the core's error and produces none. An entry nothing
+//     matches any more is a finding (`closed-unused-allowance`).
 // The callback queue's `open_hold` and `cbq_is_closed` are not a closed
 // flag: they record the core's answer to let Node exit once the client is
 // closed, and no call is refused on them (javascript/CLAUDE.md boundary rule
@@ -32,7 +35,33 @@
 // checked: a closed state under another name.
 
 const { tsLiterals, cLiterals, holds } = require('../literals');
-const { scan } = require('../c_source');
+const { scan, functionBodies } = require('../c_source');
+const { applyAllowlist } = require('../c_model');
+
+/**
+ * The closed messages accepted, as `file:function:message`, with their
+ * reasons: each compares the core's error with the message and never
+ * produces it.
+ */
+const ALLOWED = [
+  {
+    key: 'native/producer.c:handover_owes_callback:Cannot perform operation after producer has been closed',
+    reason:
+      "the classification of a refused send's error, as Python's callback_owed and .NET's CallbackOwed: " +
+      "a closed producer's refusal owes no delivery callback",
+  },
+];
+
+/** The C function whose body holds line `line` of `rel`, or `null`. */
+function functionAtLine(ctx, rel, line) {
+  const spans = ctx.once(`closedFlagSpans:${rel}`, () => {
+    const text = ctx.read(rel);
+    const lineOf = (at) => text.slice(0, at).split('\n').length;
+    return [...functionBodies(text).values()].map((b) => ({ name: b.name, from: lineOf(b.bodyStart), to: lineOf(b.bodyEnd) }));
+  });
+  const span = spans.find((b) => line >= b.from && line <= b.to);
+  return span ? span.name : null;
+}
 
 /** A field name for a closed or closing state, `#` or `_` prefixes and an `is` included. */
 const CLOSED_NAME = /^[#_]*(is_?)?(closed|closing)$/i;
@@ -50,9 +79,10 @@ const CLOSED_MESSAGES = [
 
 module.exports = {
   name: 'check-no-closed-flag',
-  kinds: ['closed-field', 'closed-message'],
+  kinds: ['closed-field', 'closed-message', 'closed-unused-allowance'],
   needs: ['program'],
   CLOSED_MESSAGES,
+  ALLOWED,
   hint:
     'Keep no closed state and write no closed message: a call after close() goes to the FFI, whose error is the ' +
     "core's (javascript/CLAUDE.md, JavaScript Binding Conventions, Implementation over the FFI, Q61).",
@@ -99,17 +129,26 @@ module.exports = {
         }
       });
     }
-    for (const lit of [...tsLiterals(ctx), ...cLiterals(ctx)]) {
+    const messages = [];
+    for (const lit of tsLiterals(ctx)) {
       checked++;
       const message = CLOSED_MESSAGES.find((m) => holds(lit, m));
-      if (message) {
-        findings.push({
-          kind: 'closed-message',
-          subject: `${lit.rel}:${lit.line}`,
-          message: `writes Java's closed message "${message}": only the core reports a closed client`,
-        });
-      }
+      if (message) messages.push({ lit, message, allow: null });
     }
-    return { findings, checked };
+    for (const lit of cLiterals(ctx)) {
+      checked++;
+      const message = CLOSED_MESSAGES.find((m) => holds(lit, m));
+      if (message) messages.push({ lit, message, allow: `${lit.rel}:${functionAtLine(ctx, lit.rel, lit.line)}:${message}` });
+    }
+    for (const { lit, message, allow } of messages) {
+      findings.push({
+        kind: 'closed-message',
+        subject: `${lit.rel}:${lit.line}`,
+        allow,
+        message: `writes Java's closed message "${message}": only the core reports a closed client`,
+      });
+    }
+    const { kept, unused } = applyAllowlist(findings, this.ALLOWED, 'closed-unused-allowance');
+    return { findings: [...kept, ...unused], checked };
   },
 };
