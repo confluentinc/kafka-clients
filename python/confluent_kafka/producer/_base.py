@@ -251,12 +251,14 @@ def serialize(serializer: Callable[..., object], topic: str, data: object,
 
 
 # The messages of the errors Java's KafkaProducer#doSend throws before the
-# record reaches the accumulator (throwIfProducerClosed, and its relabelling of
-# a close racing the metadata wait) whose classes it also throws after the
-# append, from TransactionManager#maybeAddPartition.
+# record reaches the accumulator (throwIfProducerClosed, its relabelling of a
+# close racing the metadata wait, and BufferPool#allocate's refusal of a send
+# waiting for buffer memory when the producer closes) whose classes it also
+# throws after the append, from TransactionManager#maybeAddPartition.
 _CLOSED_MESSAGES = frozenset((
     "Cannot perform operation after producer has been closed",
     "Producer closed while send in progress",
+    "Producer closed while allocating memory",
 ))
 
 

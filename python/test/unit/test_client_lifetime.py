@@ -55,7 +55,7 @@ import pytest
 
 from confluent_kafka import ExecutionError, IllegalStateError, _lifetime
 from confluent_kafka.admin import Admin, AsyncAdmin, ListTopicsOptions
-from confluent_kafka.common import TopicPartition
+from confluent_kafka.common import KafkaError, TopicPartition
 from confluent_kafka.common.errors import InvalidGroupIdError
 from confluent_kafka.common.errors import TimeoutError as KafkaTimeoutError
 from confluent_kafka.consumer import (
@@ -363,21 +363,34 @@ def test_a_rethrown_record_keeps_the_producer_alive_until_its_callback_fired(
     _wait_for(lambda: _counters()[1] == destroyed + 1)
 
 
+# The refusals of a closed producer, each made before the append, so none owes
+# the record's callback: Java's throwIfProducerClosed, the relabelling of a
+# close racing the metadata wait, and BufferPool#allocate's refusal of a send
+# waiting for buffer memory when the producer closes.
+NEVER_OWED = (
+    (IllegalStateError, "Cannot perform operation after producer has been closed"),
+    (KafkaError, "Producer closed while send in progress"),
+    (KafkaError, "Producer closed while allocating memory"),
+)
+
+
+@pytest.mark.parametrize("refusal", NEVER_OWED, ids=lambda refusal: refusal[1])
 def test_a_rethrown_record_whose_callback_is_never_owed_does_not_hold_the_producer(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    # A record rejected before the append (here a close racing the metadata
-    # wait, "Producer closed while send in progress") never fires its callback,
-    # as Java's doSend: it does not hold the producer, closed or not. Nor does
-    # its callback, which refers to the producer here, as one that closes it
-    # does: the extension keeps the record's completion until the destroy, so a
-    # callback left on it would keep the producer from ever being destroyed.
-    fake = FakeSendCb(monkeypatch, "refused")
+        monkeypatch: pytest.MonkeyPatch, refusal: tuple[type, str]) -> None:
+    # A record rejected before the append (each closed-producer refusal) never
+    # fires its callback, as Java's doSend: it does not hold the producer,
+    # closed or not. Nor does its callback, which refers to the producer here,
+    # as one that closes it does: the extension keeps the record's completion
+    # until the destroy, so a callback left on it would keep the producer from
+    # ever being destroyed.
+    fake = FakeSendCb(monkeypatch, "refused", refusal)
     gc.collect()
     _, destroyed, _ = _counters()
     p = KafkaProducer(configs=UNREACHABLE)
     try:
         p.send(record=RECORD, callback=lambda producer=p, **kwargs: None)
     except Exception as refused:  # noqa: BLE001 - the refusal's class is FakeSendCb's
+        assert (type(refused), str(refused)) == refusal
         refused.__traceback__ = None
     else:
         pytest.fail("send() did not raise")
