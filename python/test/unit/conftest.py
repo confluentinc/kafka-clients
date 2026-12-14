@@ -145,21 +145,34 @@ def _session_check() -> str | None:
         time.sleep(0.05)
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     """Runs ``_session_check`` once every test is torn down. A hook, not a
     session fixture's teardown: pytest reports that teardown as the last
     test's, and an xfail-marked last test would turn the failure into an
-    XFAIL."""
-    problem = _session_check()
+    XFAIL. ``trylast``, so it runs after the runner's own hook has torn the
+    remaining fixtures down; only for a run that completed (an interrupted or
+    aborted one leaves fixtures set up, which would read as leaks); it never
+    replaces a status other than OK, and a Ctrl+C during its wait keeps the
+    run an interrupted one."""
+    if exitstatus not in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED):
+        return
+    try:
+        problem = _session_check()
+    except KeyboardInterrupt:
+        session.exitstatus = pytest.ExitCode.INTERRUPTED
+        return
     if problem is None:
         return
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
     if reporter is not None:
-        reporter.ensure_newline()
+        if reporter.verbosity <= 0:
+            reporter.write("\n")  # ends the progress line, which -v ends by itself
         reporter.write_line(f"SESSION CHECK FAILED: {problem}", red=True, bold=True)
     else:
         sys.stderr.write(f"SESSION CHECK FAILED: {problem}\n")
-    session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture(autouse=True)
