@@ -39,6 +39,7 @@ internal class DeliveryState
     // The messages of the errors Java's doSend throws before the append whose classes it also throws after it.
     private const string ClosedMessage = "Cannot perform operation after producer has been closed";
     private const string ClosedWhileSendingMessage = "Producer closed while send in progress";
+    private const string ClosedWhileAllocatingMessage = "Producer closed while allocating memory";
 
     private const string AsyncCallbackFailed =
         "Confluent.Kafka: an IAsyncCallback (OnCompletion) threw, or its task faulted or was canceled; the " +
@@ -169,7 +170,8 @@ internal class DeliveryState
             return false;
         }
 
-        return failure.Message != ClosedMessage && failure.Message != ClosedWhileSendingMessage;
+        return failure.Message != ClosedMessage && failure.Message != ClosedWhileSendingMessage
+            && failure.Message != ClosedWhileAllocatingMessage;
     }
 
     internal void Release()

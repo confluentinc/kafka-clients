@@ -50,10 +50,20 @@ public sealed class DeliveryStateFailureTests
         // Thrown before the append: never.
         { new IllegalStateException("Cannot perform operation after producer has been closed"), false },
         { new KafkaException("Producer closed while send in progress"), false },
+        { new KafkaException("Producer closed while allocating memory"), false },
         { new BootstrapResolutionException("Failed to resolve bootstrap servers"), false },
         { new InterruptException("interrupted"), false },
         { new SerializationException("bad"), false },
         { new ArgumentException("Invalid partition given with record: 7 is not in the range [0...1]."), false },
+    };
+
+    // The refusals of a closed producer, each thrown before the append: throwIfProducerClosed, the relabelling of a
+    // close racing the metadata wait, and BufferPool#allocate's refusal of a send waiting for buffer memory.
+    public static TheoryData<Exception> ClosedRefusals() => new TheoryData<Exception>
+    {
+        new IllegalStateException("Cannot perform operation after producer has been closed"),
+        new KafkaException("Producer closed while send in progress"),
+        new KafkaException("Producer closed while allocating memory"),
     };
 
     [Theory]
@@ -78,11 +88,12 @@ public sealed class DeliveryStateFailureTests
         state.Release();
     }
 
-    [Fact]
-    public void AFailedSendWhoseCallbackIsNeverOwed_LetsGoOfTheProducerAtOnce()
+    [Theory]
+    [MemberData(nameof(ClosedRefusals))]
+    public void AFailedSendWhoseCallbackIsNeverOwed_LetsGoOfTheProducerAtOnce(Exception refusal)
     {
         KafkaProducer<byte[], byte[]> producer = UnreachableProducer();
-        DeliveryState state = FailedSend(producer, new KafkaException("Producer closed while send in progress"));
+        DeliveryState state = FailedSend(producer, refusal);
 
         Assert.Null(HeldProducer(state));
         Assert.Contains(state, Kept(producer));
