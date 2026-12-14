@@ -260,12 +260,12 @@ newer.
   `cause` is `TypeError('function must not be null')` or
   `TypeError('action must not be null')`.
 - A producer keeps Node running from its creation until `close()` closes it,
-  idle or not, as KafkaJS and 1.x do from `connect()` to `disconnect()`, and
-  no garbage collection closes one: a script that never calls `close()` never
-  exits on its own. Once closed, a producer no longer holds Node, and its
-  native client is released when it is garbage collected; a call made on a
-  closed producer keeps Node running until it settles, as Java's call
-  returns.
+  idle or not, as KafkaJS and 1.x do from `connect()` to `disconnect()`, or
+  until it is garbage collected and destroyed: a script that never calls
+  `close()` doesn't exit on its own until then. Once closed, a producer no
+  longer holds Node, and its native client is released when it is garbage
+  collected; a call made on a closed producer keeps Node running until it
+  settles, as Java's call returns.
 - Serializers: `new KafkaProducer({ configs, keySerializer, valueSerializer })`
   takes a `Serializer` (`common/serialization`) for each, or `null`: an
   object `{ serialize({ topic, headers, data }), close?() }`, Java's two
