@@ -894,9 +894,9 @@ interface Native {
   // The counts of native/producer.c. Test-only.
   producerStats(): ProducerStats;
   // Whether a send refused with the error the core makes with `message`
-  // (kind 'illegalState' an IllegalStateError, 'kafka' a bare KafkaError)
+  // (kind 'illegalStateError' an IllegalStateError, 'kafkaError' a bare KafkaError)
   // still owes its delivery callback, as native/producer.c reads it. Test-only.
-  handoverOwesCallback(kind: 'illegalState' | 'kafka', message: string): boolean;
+  handoverOwesCallback(kind: 'illegalStateError' | 'kafkaError', message: string): boolean;
   // The counts of native/error.c. Test-only.
   errorStats(): ErrorStats;
   // Arms `times` (1 when left out) more failures of `step` of the addon, each

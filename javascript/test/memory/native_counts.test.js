@@ -278,11 +278,11 @@ test("of the refusals the core still owes a delivery for, a closed producer's ar
     const read = (kind, message) => native.handoverOwesCallback(kind, message);
     (async () => {
       const result = {
-        closed: read('illegalState', 'Cannot perform operation after producer has been closed'),
-        sending: read('kafka', 'Producer closed while send in progress'),
-        allocating: read('kafka', 'Producer closed while allocating memory'),
-        notInATransaction: read('illegalState', 'Cannot add partition t-0 to transaction while in state  READY'),
-        errorState: read('kafka', 'Cannot execute transactional method because we are in an error state'),
+        closed: read('illegalStateError', 'Cannot perform operation after producer has been closed'),
+        sending: read('kafkaError', 'Producer closed while send in progress'),
+        allocating: read('kafkaError', 'Producer closed while allocating memory'),
+        notInATransaction: read('illegalStateError', 'Cannot add partition t-0 to transaction while in state  READY'),
+        errorState: read('kafkaError', 'Cannot execute transactional method because we are in an error state'),
       };
       await settle(2);
       result.leaks = leaks();

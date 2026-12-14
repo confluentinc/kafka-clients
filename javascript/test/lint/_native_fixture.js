@@ -164,7 +164,7 @@ const FILES = {
   'src/producer/producer.ts': PRODUCER_TS,
   'test/unit/internal/native.test.js': "const native = require('../../../dist/internal/native');\nnative.probe();\nnative.configStats();\n",
   'test/memory/native_counts.test.js':
-    "const native = require('../../dist/internal/native');\nnative.producerStats();\nnative.errorStats();\nnative.headerStats();\nnative.handoverOwesCallback('kafka', 'm');\n",
+    "const native = require('../../dist/internal/native');\nnative.producerStats();\nnative.errorStats();\nnative.headerStats();\nnative.handoverOwesCallback('kafkaError', 'm');\n",
   'test/memory/record_read_back.test.js': "const native = require('../../dist/internal/native');\nnative.recordSpy(false);\n",
   'test/memory/metrics.test.js': "const native = require('../../dist/internal/native');\nnative.metricsStats();\n",
   'test/unit/producer/kafka_producer.test.js': "const native = require('../../../dist/internal/native');\nnative.faultNext(null);\n",

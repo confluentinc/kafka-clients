@@ -568,8 +568,8 @@ static int handover_owes_callback(const kafka_common_Error_t* error) {
 }
 
 // handoverOwesCallback(kind, message): what handover_owes_callback answers for
-// an error the core makes with `message`: kind 'illegalState' an
-// IllegalStateError, 'kafka' a bare KafkaError. Test-only: it proves which
+// an error the core makes with `message`: kind 'illegalStateError' an
+// IllegalStateError, 'kafkaError' a bare KafkaError. Test-only: it proves which
 // refusals keep a send's function strongly, as no refusal the core still owes,
 // and no refusal of a send waiting for buffer memory, can be made without a
 // broker.
@@ -591,16 +591,16 @@ napi_value js_handover_owes_callback(napi_env env, napi_callback_info info) {
     kafka_common_Error_t* error = NULL;
     kafka_common_Error_t* panic = NULL;
     int known = 1;
-    if (strcmp(kind, "illegalState") == 0)
+    if (strcmp(kind, "illegalStateError") == 0)
         panic = FFI_SET(error, kafka_common_Error_local_illegal_state_err(message, &ffi_err));
-    else if (strcmp(kind, "kafka") == 0)
+    else if (strcmp(kind, "kafkaError") == 0)
         panic = FFI_SET(error, kafka_common_Error_kafka_message_err(message, &ffi_err));
     else
         known = 0;
     free(kind);
     free(message);
     if (!known) {
-        napi_throw_type_error(env, NULL, "the kind must be illegalState or kafka");
+        napi_throw_type_error(env, NULL, "the kind must be illegalStateError or kafkaError");
         return NULL;
     }
     if (panic != NULL) {
