@@ -94,7 +94,8 @@ namespace Confluent.Kafka.Producer;
 /// when they began: a commit includes them and an abort discards them.
 /// A record still waiting inside the producer is a send in progress, and they do not wait for it.
 /// <c>Close</c> fails such a record with the <see cref="KafkaException"/> "Producer closed while send in
-/// progress", and its delivery callback does not run.
+/// progress" (waiting for metadata) or "Producer closed while allocating memory" (waiting for buffer
+/// memory), and its delivery callback does not run.
 /// </para>
 /// <para>
 /// The token passed to <c>Send</c> never cancels the record:
@@ -409,7 +410,8 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// </summary>
     /// <remarks>
     /// A <c>Send</c> whose record is still waiting for metadata or buffer memory when the producer closes
-    /// fails with the <see cref="KafkaException"/> "Producer closed while send in progress", or with
+    /// fails with the <see cref="KafkaException"/> "Producer closed while send in progress" or, for buffer
+    /// memory, "Producer closed while allocating memory", or with
     /// <see cref="OperationCanceledException"/> if its token has fired. Its delivery callback does not run.
     /// </remarks>
     /// <param name="cancellationToken">
@@ -440,8 +442,9 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// Called from inside a delivery callback it does not block: it closes as for
     /// <see cref="TimeSpan.Zero"/>, and the producer is torn down after the callback returns.
     /// A <c>Send</c> whose record is still waiting for metadata or buffer memory when the producer
-    /// closes fails with the <see cref="KafkaException"/> "Producer closed while send in progress", or
-    /// with <see cref="OperationCanceledException"/> if its token has fired. A <c>Send</c> whose record
+    /// closes fails with the <see cref="KafkaException"/> "Producer closed while send in progress" or,
+    /// for buffer memory, "Producer closed while allocating memory", or with
+    /// <see cref="OperationCanceledException"/> if its token has fired. A <c>Send</c> whose record
     /// the close has not yet handed to the producer when the timeout expires fails as a send after close
     /// does, with <see cref="IllegalStateException"/>. Neither record's delivery callback runs.
     /// </remarks>
