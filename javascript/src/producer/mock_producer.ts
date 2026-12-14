@@ -191,10 +191,10 @@ export class MockProducer<K, V> implements Producer<K, V> {
   // scheduled: each a settle function, then the value it settles with.
   #deferred: unknown[] | null = null;
   // The delivery functions of the sends still waiting for their completion.
-  // The addon holds each only weakly, so a closed mock nothing references is
-  // collected and its native mock destroyed, while a completeNext() after
-  // close() still runs the callback, as Java's does. clear() drops them, as
-  // Java's drops the completions; the addon holds one strongly once its
+  // The addon holds each only weakly, so a mock nothing references, closed or
+  // not, is collected and its native mock destroyed, while a completeNext()
+  // after close() still runs the callback, as Java's does. clear() drops
+  // them, as Java's drops the completions; the addon holds one strongly once its
   // record completed and its callback waits for its turn.
   readonly #pending = new Set<unknown>();
   // What a callback threw inside the completing call (send() with

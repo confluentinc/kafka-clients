@@ -130,7 +130,7 @@ function partitionInfoArgsOf(value: unknown): Array<PartitionInfoArgs | null> | 
  * @remarks It is the core's mock, reached through the addon as
  * `KafkaConsumer` is: every waiting method returns a Promise, and a call made
  * while another is pending rejects with `ConcurrentModificationError`. It
- * keeps Node running from its creation until `close()` closes it, as a
+ * keeps Node running from its creation until it is closed or collected, as a
  * consumer does. `poll()` returns the records `addRecord` was given, the very
  * objects.
  */

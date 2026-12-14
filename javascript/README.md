@@ -620,9 +620,10 @@ mock.setSendException(new Error('broker down')); // send() now rejects with this
 await mock.close();
 ```
 
-A mock keeps Node running until it is closed, as a producer does, and a call
-made on a closed mock keeps Node running until that call settles; once closed
-and unreferenced it is collected, sends still waiting included. Left out:
+A mock keeps Node running until it is closed, or until it's garbage collected
+and destroyed, as a producer does, and a call made on a closed mock keeps Node
+running until that call settles; once unreferenced it is collected, closed or
+not, sends still waiting included. Left out:
 Java's constructor taking a `Cluster` (the mock's cluster is always empty, so
 the partitioner is never called), the transaction calls, and
 the telemetry and metric-subscription calls (the producer package's
@@ -1033,8 +1034,8 @@ try {
 `MockConsumer` is Java's mock of the consumer, for testing code that uses
 Kafka. It implements `Consumer` and is the client core's own mock, reached
 as `KafkaConsumer` is: its waiting methods return Promises, it takes one call
-at a time, and it keeps Node running until `close()`, so a test closes every
-mock. It takes no deserializers, so its type arguments are written, as
+at a time, and it keeps Node running until `close()`, or until it's garbage
+collected and destroyed, so a test closes every mock. It takes no deserializers, so its type arguments are written, as
 Java's are:
 
 ```js
@@ -1108,7 +1109,8 @@ the producer's is (Configuration, above). The client is ready once created:
 there is no `connect()`.
 
 Like a producer, an admin client keeps Node running from its creation until
-`close()` closes it, so close every one. `close()` waits without a time
+`close()` closes it, or until it's garbage collected and destroyed, so close
+every one. `close()` waits without a time
 limit for the calls in flight, as Java's `close()` does; `close(timeout)` or
 `close({ timeout })` waits at most that long, milliseconds or a
 `Temporal.Duration`, and a negative timeout rejects with
@@ -1268,7 +1270,8 @@ Where it differs from Java's mock:
   mock spells it so), where Java's mock throws it from the call.
 - `createDelegationToken` with no renewer fails its future with
   `IllegalArgumentError`, where Java's mock throws `IndexOutOfBoundsException`.
-- Like the client, it keeps Node running until closed.
+- Like the client, it keeps Node running until closed, or until it's garbage
+  collected and destroyed.
 
 The admin package's documentation lists every deviation, and the examples
 in [`examples/admin/`](examples/README.md) call each of the 45 RPCs.

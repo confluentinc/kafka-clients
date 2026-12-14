@@ -312,8 +312,8 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    *
    * @remarks It waits for the records whose `send()` had resolved, and their
    * callbacks' Promises; it never throws. Close every producer: one keeps Node
-   * running until closed. In a callback it resolves at once, after an
-   * `await` too.
+   * running until closed or collected. In a callback it resolves at once,
+   * after an `await` too.
    */
   close(): Promise<void>;
   /**
