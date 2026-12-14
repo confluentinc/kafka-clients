@@ -336,12 +336,9 @@ newer.
   `commitTransaction()` and `abortTransaction()`, each returning a Promise,
   `beginTransaction()` included *(deviation, as in Python: Java's returns at
   once)*, and none taking a timeout, as in Java: `max.block.ms` bounds each
-  call's work with the broker. Once a commit or abort has succeeded, it
-  waits with no time limit for the callbacks of the records it covers, so a
-  callback Promise that never settles keeps it pending *(deviation: Java's
-  times out after `max.block.ms`. Why: the core waits for every earlier send
-  callback's report with no time limit. Goes when: the core bounds that wait
-  by `max.block.ms`)*.
+  call. A commit or abort also waits, within `max.block.ms` as in Java, for
+  the callbacks of the records it covers: while a callback Promise is still
+  pending after it, the call rejects with `TimeoutError` and may be retried.
   A send is part of the transaction once its `send()` Promise has resolved.
   `commitTransaction()` waits for its delivery, so there's no need to await
   `future.get()` first. A send whose Promise hasn't resolved yet may be left
@@ -357,8 +354,8 @@ newer.
   "Transactional methods of KafkaProducer are not safe for concurrent
   access.", the core's answer, where Java's second `initTransactions()`,
   `commitTransaction()` or `abortTransaction()` shares the pending result;
-  a call made while a commit or abort waits for its callbacks is not
-  refused.
+  a call made while a commit or abort waits for its callbacks rejects with
+  Java's `IllegalStateError`, as after a timeout of that commit or abort.
   Inside one of a `KafkaProducer`'s send callbacks, before or after its
   first `await`, each of the five rejects at once with a `KafkaError` naming
   the call ("KafkaProducer.commitTransaction() invocation inside a callback

@@ -1186,15 +1186,16 @@ included, with `ConcurrentModificationError` "Transactional methods of
 KafkaProducer are not safe for concurrent access." *(deviation: Java's second
 `initTransactions()`, `commitTransaction()` or `abortTransaction()` shares
 the pending result, and another call throws `IllegalStateError`. Why: the
-client core's answer)*. The exception is a commit or abort that has ended
-and waits for its callbacks (The callbacks, below): a call made then, such
-as the next `beginTransaction()`, is not refused.
+client core's answer)*. While a commit or abort still waits for its
+callbacks (The callbacks, below), another call, such as the next
+`beginTransaction()`, rejects as after a timeout of that commit or abort,
+with Java's `IllegalStateError` (No timeout argument, below).
 
 **No timeout argument.** As in Java, no call takes a timeout: `max.block.ms`
-bounds each call's work with the broker, after which it rejects with Kafka's
-`TimeoutError` (`common/errors`). A `commitTransaction()` or
-`abortTransaction()` that has ended then waits for its callbacks with no time
-limit (The callbacks, below). After a timed-out `initTransactions()`,
+bounds each call, after which it rejects with Kafka's `TimeoutError`
+(`common/errors`). For `commitTransaction()` and `abortTransaction()` that
+includes the wait for the callbacks (The callbacks, below). After a timed-out
+`initTransactions()`,
 `commitTransaction()` or `abortTransaction()`, only that call may be retried:
 after a `commitTransaction()` that timed out, `abortTransaction()` rejects with
 `IllegalStateError` "Cannot attempt operation `abortTransaction` because the
@@ -1214,15 +1215,12 @@ that failed inside the transaction, such as a record too large, makes
 **The callbacks.** `commitTransaction()` resolves only once the callbacks of
 the transaction's records have run and their Promises have settled, as
 Java's returns after its callbacks; a callback that throws or rejects does
-not stop the commit. Once the commit or abort has succeeded, that wait has
-no time limit: a slow callback Promise delays the call, and one that never
-settles keeps it pending, the transaction already committed or aborted
-*(deviation: Java's callbacks run on its I/O thread before the commit ends,
-so a slow one makes `commitTransaction()` throw `TimeoutError` after
-`max.block.ms`. Why: after a successful commit or abort the client core
-waits, with no time limit, for the reports of every earlier send callback.
-Goes when: the core bounds that wait by `max.block.ms`, as Java's
-`commitTransaction()` is bounded)*. Inside one of a `KafkaProducer`'s own send callbacks,
+not stop the commit. As in Java, `max.block.ms` bounds that wait too: while
+a callback Promise is still pending after it, `commitTransaction()` or
+`abortTransaction()` rejects with `TimeoutError`, and a retry resolves once
+the callbacks have settled. The broker may have committed or aborted the
+transaction before the timeout; a callback Promise that never settles makes
+every retry time out. Inside one of a `KafkaProducer`'s own send callbacks,
 before or after its first `await`, and in a callback that waited for its
 turn, each of that producer's five transaction calls rejects at once with a
 `KafkaError` naming the call, on the model of Java's `flush()` text:

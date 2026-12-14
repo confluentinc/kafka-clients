@@ -262,11 +262,8 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    * resolved. `commitTransaction()` waits for its delivery, so there's no
    * need to await `future.get()` first. A send whose Promise hasn't resolved
    * yet may be left out. It is refused as `initTransactions()` says, at the
-   * same time as another transaction call or in a send callback. Once it has
-   * succeeded, it waits for the callbacks with no time limit, and a call made
-   * meanwhile is not refused *(deviation: Java's times out after
-   * `max.block.ms`. Why: the core waits for every earlier callback's report.
-   * Goes when: the core bounds that wait by `max.block.ms`.)*
+   * same time as another transaction call or in a send callback. As Java's,
+   * it waits for the callbacks of its records within `max.block.ms` too.
    */
   commitTransaction(): Promise<void>;
 
@@ -310,9 +307,8 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
    * @throws `TypeError` rejects with it when it is given `undefined`
    *
    * @remarks It is refused as `initTransactions()` says, at the same time as
-   * another transaction call or in a send callback. Once it has succeeded, it
-   * waits for the callbacks as `commitTransaction()` does, with no time limit
-   * *(deviation, as for `commitTransaction()`)*.
+   * another transaction call or in a send callback. It waits for the
+   * callbacks as `commitTransaction()` does.
    */
   abortTransaction(): Promise<void>;
 
