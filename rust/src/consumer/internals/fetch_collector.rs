@@ -866,7 +866,7 @@ where
         // it = the bg-receipt -> app-delivery handoff (FetchBuffer drain depth),
         // the component of e2e latency that is NOT broker-side fetch wait.
         if let Some(created) = completed_fetch.created_at {
-            log::info!(
+            log::trace!(
                 target: "fetch_diag",
                 "app first-touch handoff_ms={} partition={}",
                 created.elapsed().as_millis(),
@@ -1593,6 +1593,32 @@ mod tests {
 
         // drain() was invoked exactly once, after the position had been advanced.
         assert_eq!(vec![DEFAULT_RECORD_COUNT as i64], *positions_at_drain_time.lock().unwrap());
+    }
+
+    /// The `fetch_diag` latency diagnostics are `TRACE`: a logger at `INFO`
+    /// neither stamps a fetch nor logs its handoff.
+    #[test]
+    fn test_fetch_diagnostics_are_off_at_info() {
+        let h = build_harness(DEFAULT_RECORD_COUNT, IsolationLevel::ReadUncommitted);
+        let partition = tp("topic-a", 0);
+        assign_and_seek(&h, &partition);
+
+        let (stamped, lines) = crate::test_log_capture::capture_logs(|| {
+            let cf = build_completed_fetch(&h, partition.clone(), 0, DEFAULT_RECORD_COUNT, None);
+            let stamped = cf.created_at.is_some();
+            h.fetch_buffer.add(cf);
+            assert_eq!(
+                DEFAULT_RECORD_COUNT as usize,
+                h.collector.collect_fetch_now(&h.fetch_buffer).unwrap().count()
+            );
+            stamped
+        });
+
+        assert!(!stamped, "the fetch was stamped for fetch_diag");
+        assert!(
+            !lines.iter().any(|(_, line)| line.contains("first-touch")),
+            "fetch_diag lines: {lines:?}"
+        );
     }
 
     /// A value deserializer that is pending, on `notify`, on the first call
