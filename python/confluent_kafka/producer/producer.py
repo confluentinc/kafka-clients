@@ -572,7 +572,9 @@ class Producer(Generic[K, V], _ProducerState):
 
         Raises ``IllegalStateError`` when send is invoked after the producer has
         been closed, and ``KafkaError("Producer closed while send in
-        progress")`` when the producer is closed while it runs. Send returns
+        progress")`` when the producer is closed while it runs, or
+        ``KafkaError("Producer closed while allocating memory")`` when it is
+        closed while the send waits for buffer memory. Send returns
         once the record is with the producer and raises what Java's ``doSend``
         rethrows: with a ``transactional.id`` configured and no transaction
         started (no ``begin_transaction()`` since ``init_transactions()`` or the
