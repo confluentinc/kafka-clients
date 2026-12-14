@@ -1237,34 +1237,6 @@ impl ChunkDecode {
         }
     }
 
-    /// The decoding of the one batch `input`, not started, holding no slot.
-    #[cfg(test)]
-    fn for_test(input: DecodeInput, buffer_supplier: &Arc<BufferSupplier>) -> Arc<Self> {
-        Arc::new(Self::new(vec![input], Arc::clone(buffer_supplier), None))
-    }
-
-    /// The decoding of the one batch `input` started on the pool alone, in a
-    /// slot of a budget of its own.
-    #[cfg(test)]
-    fn start_for_test(input: DecodeInput, buffer_supplier: &Arc<BufferSupplier>) -> Arc<Self> {
-        let slot = DecodeBudget::with_slots(1).try_acquire().expect("a free slot");
-        let chunk = Arc::new(Self::new(vec![input], Arc::clone(buffer_supplier), Some(slot)));
-        chunk.start();
-        chunk
-    }
-
-    /// The stream the job left batch `index` in, when it did not read it
-    /// whole.
-    #[cfg(test)]
-    fn take_stream_for_test(&self, index: usize) -> Box<RecordStream> {
-        match self.take(index) {
-            Some(BatchDecoded { read: BatchRead::Stream(stream), .. }) => stream,
-            Some(BatchDecoded { read: BatchRead::Records(..), .. }) => panic!("read whole"),
-            Some(..) => panic!("failed"),
-            None => panic!("read by the cursor"),
-        }
-    }
-
     /// Starts the job on the CPU pool.
     fn start(self: &Arc<Self>) {
         let chunk = Arc::clone(self);
@@ -1527,10 +1499,6 @@ struct DecodeAhead {
     /// The batch's size on the wire, so the batch after it is found from its
     /// header alone.
     size: usize,
-    /// Whether the batch is the last of its chunk, so a test can tell the
-    /// chunks apart.
-    #[cfg(test)]
-    last_of_chunk: bool,
     index: usize,
     pending: Arc<ChunkDecode>,
 }
@@ -1564,17 +1532,8 @@ impl DecodeAhead {
             .map(|(batch_start, batch)| Self::input(buffer, *batch_start, batch))
             .collect();
         let pending = Arc::new(ChunkDecode::new(inputs, Arc::clone(buffer_supplier), Some(slot)));
-        #[cfg(test)]
-        let last = chunk.len().saturating_sub(1);
         for (index, (batch_start, batch)) in chunk.into_iter().enumerate() {
-            decode_ahead.push_back(Self {
-                batch_start,
-                size: batch.size,
-                #[cfg(test)]
-                last_of_chunk: index == last,
-                index,
-                pending: Arc::clone(&pending),
-            });
+            decode_ahead.push_back(Self { batch_start, size: batch.size, index, pending: Arc::clone(&pending) });
         }
         pending.start();
     }
@@ -1721,27 +1680,6 @@ impl DecodeBudget {
     /// its cursor.
     fn with_policy(slots: usize, min_chunk_bytes: usize, max_chunks: usize) -> Arc<Self> {
         Arc::new(Self { free: AtomicUsize::new(slots), min_chunk_bytes, max_chunks: max_chunks.max(1) })
-    }
-
-    /// A budget of `slots` slots decoding ahead every compressed batch,
-    /// whatever its size, as a chunk of its own, so a test's small batches
-    /// are decoded ahead one job per batch.
-    #[cfg(test)]
-    pub(crate) fn with_slots(slots: usize) -> Arc<Self> {
-        Self::with_policy(slots, 0, usize::MAX)
-    }
-
-    /// A budget of `slots` slots decoding ahead fetches holding more than
-    /// `min_chunk_bytes`, each run as a single chunk.
-    #[cfg(test)]
-    pub(crate) fn with_slots_and_min_chunk_bytes(slots: usize, min_chunk_bytes: usize) -> Arc<Self> {
-        Self::with_policy(slots, min_chunk_bytes, 1)
-    }
-
-    /// How many slots are free.
-    #[cfg(test)]
-    pub(crate) fn free_slots_for_test(&self) -> usize {
-        self.free.load(Ordering::Acquire)
     }
 
     /// Whether a slot is free.
@@ -2096,24 +2034,6 @@ impl CompletedFetch {
     pub(crate) fn park_decode_ahead(&mut self) {
         self.clear_decodes();
         self.decode_parked = true;
-    }
-
-    /// How many batches the cursor installed from a decoding ahead.
-    #[cfg(test)]
-    pub(crate) fn decoded_ahead_batches_for_test(&self) -> usize {
-        self.decoded_ahead_batches
-    }
-
-    /// Whether a decoding ahead is held, waiting until every one held has
-    /// finished, so what they hold is settled.
-    #[cfg(test)]
-    pub(crate) fn settled_decode_ahead_for_test(&self) -> bool {
-        for ahead in &self.decode_ahead {
-            while !ahead.pending.is_done() {
-                std::thread::yield_now();
-            }
-        }
-        !self.decode_ahead.is_empty()
     }
 
     /// The decoding of the batch the cursor installs next, when a pool thread
@@ -3671,7 +3591,72 @@ mod tests {
     use crate::fetch_response_data::PartitionData;
     use std::sync::{Arc, Condvar, Mutex};
 
+    // Test helpers on the decode-ahead's types, kept out of the code they test;
+    // the `pub(crate)` ones serve the tests of `FetchBuffer` and `FetchCollector`.
+    impl ChunkDecode {
+        /// The decoding of the one batch `input`, not started, holding no slot.
+        fn for_test(input: DecodeInput, buffer_supplier: &Arc<BufferSupplier>) -> Arc<Self> {
+            Arc::new(Self::new(vec![input], Arc::clone(buffer_supplier), None))
+        }
+
+        /// The decoding of the one batch `input` started on the pool alone, in a
+        /// slot of a budget of its own.
+        fn start_for_test(input: DecodeInput, buffer_supplier: &Arc<BufferSupplier>) -> Arc<Self> {
+            let slot = DecodeBudget::with_slots(1).try_acquire().expect("a free slot");
+            let chunk = Arc::new(Self::new(vec![input], Arc::clone(buffer_supplier), Some(slot)));
+            chunk.start();
+            chunk
+        }
+
+        /// The stream the job left batch `index` in, when it did not read it
+        /// whole.
+        fn take_stream_for_test(&self, index: usize) -> Box<RecordStream> {
+            match self.take(index) {
+                Some(BatchDecoded { read: BatchRead::Stream(stream), .. }) => stream,
+                Some(BatchDecoded { read: BatchRead::Records(..), .. }) => panic!("read whole"),
+                Some(..) => panic!("failed"),
+                None => panic!("read by the cursor"),
+            }
+        }
+    }
+
+    impl DecodeBudget {
+        /// A budget of `slots` slots decoding ahead every compressed batch,
+        /// whatever its size, as a chunk of its own, so a test's small batches
+        /// are decoded ahead one job per batch.
+        pub(crate) fn with_slots(slots: usize) -> Arc<Self> {
+            Self::with_policy(slots, 0, usize::MAX)
+        }
+
+        /// A budget of `slots` slots decoding ahead fetches holding more than
+        /// `min_chunk_bytes`, each run as a single chunk.
+        pub(crate) fn with_slots_and_min_chunk_bytes(slots: usize, min_chunk_bytes: usize) -> Arc<Self> {
+            Self::with_policy(slots, min_chunk_bytes, 1)
+        }
+
+        /// How many slots are free.
+        pub(crate) fn free_slots_for_test(&self) -> usize {
+            self.free.load(Ordering::Acquire)
+        }
+    }
+
     impl CompletedFetch {
+        /// How many batches the cursor installed from a decoding ahead.
+        pub(crate) fn decoded_ahead_batches_for_test(&self) -> usize {
+            self.decoded_ahead_batches
+        }
+
+        /// Whether a decoding ahead is held, waiting until every one held has
+        /// finished, so what they hold is settled.
+        pub(crate) fn settled_decode_ahead_for_test(&self) -> bool {
+            for ahead in &self.decode_ahead {
+                while !ahead.pending.is_done() {
+                    std::thread::yield_now();
+                }
+            }
+            !self.decode_ahead.is_empty()
+        }
+
         /// Java's `fetchRecords`, returning the list: drives
         /// [`CompletedFetch::fetch_records`] to completion on this thread,
         /// parking it while the call waits for a batch decoded ahead on the
@@ -7856,7 +7841,6 @@ mod tests {
         cf.decode_ahead.push_back(DecodeAhead {
             batch_start,
             size: batch.size,
-            last_of_chunk: true,
             index: 0,
             pending: Arc::clone(&pending),
         });
@@ -9054,7 +9038,7 @@ mod tests {
         let mut chunks = vec![Vec::new()];
         for ahead in &cf.decode_ahead {
             chunks.last_mut().expect("a chunk").push(ahead.batch_start);
-            if ahead.last_of_chunk {
+            if ahead.index + 1 == ahead.pending.inputs.len() {
                 chunks.push(Vec::new());
             }
         }
