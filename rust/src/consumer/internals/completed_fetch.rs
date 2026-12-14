@@ -1645,15 +1645,17 @@ struct DecodableBatch {
 /// still running included, is at most the pool's thread count times that,
 /// however the slots are spread over the fetches: with 8 threads, 32 MiB plus
 /// 8 decoders. On top of it come the
-/// batches the application has installed, one per fetch it has read (the
-/// stream's decoder and read buffer, or the whole chunk of a batch decoded
-/// ahead, at most [`DECODE_AHEAD_MAX_BYTES`]), and the chunks of the records
-/// it holds.
+/// batches the application has installed, one per fetch it has read (a batch
+/// the cursor decompresses keeps its stream's decoder and read buffer, a
+/// batch decoded ahead its whole chunk, at most [`DECODE_AHEAD_MAX_BYTES`],
+/// and the batch the job stopped in both, plus one record), and the chunks of
+/// the records it holds.
 ///
 /// The budget does not count a paused partition's installed batch either: each
 /// paused partition whose cursor stands in a batch decoded ahead keeps that
 /// batch's whole chunk, at most [`DECODE_AHEAD_MAX_BYTES`] plus one record,
-/// until it is resumed and read past the batch
+/// and its decoder and read buffer if the job stopped in it, until it is
+/// resumed and read past the batch
 /// ([`CompletedFetch::park_decode_ahead`]), so this grows with the number of
 /// partitions paused that way.
 pub(crate) struct DecodeBudget {
@@ -2033,8 +2035,9 @@ impl CompletedFetch {
     /// When that batch was decoded ahead, its records are a slice of its
     /// chunk's output, so the parked fetch keeps the whole chunk until the
     /// partition is resumed and the cursor reads past the batch: at most
-    /// [`DECODE_AHEAD_MAX_BYTES`] plus one record per paused partition, which
-    /// the [`DecodeBudget`] does not count, as its slot has come back.
+    /// [`DECODE_AHEAD_MAX_BYTES`] plus one record per paused partition, and
+    /// the batch's decoder and read buffer if the job stopped in it, which the
+    /// [`DecodeBudget`] does not count, as its slot has come back.
     pub(crate) fn park_decode_ahead(&mut self) {
         self.clear_decodes();
         self.decode_parked = true;
