@@ -124,7 +124,7 @@ pub(crate) struct AbstractFetch {
     /// `fetch_diag` log target. RTT localizes where end-to-end latency goes:
     /// a large RTT means the broker held the fetch (fetch.max.wait.ms /
     /// fetch.min.bytes), not consumer-side processing. Opt-in via
-    /// `RUST_LOG=fetch_diag=info`; zero cost when that target is disabled.
+    /// `RUST_LOG=fetch_diag=trace`; zero cost when that target is disabled.
     fetch_sent_at: FxHashMap<i32, std::time::Instant>,
 
     /// Per-node negotiated API versions. Java's `AbstractFetch` holds this
@@ -339,7 +339,7 @@ impl AbstractFetch {
         debug!("Adding pending request for node {}", fetch_target.id());
         self.nodes_with_pending_fetch_requests.insert(fetch_target.id());
         // DIAGNOSTIC: stamp the send time so handle_fetch_success can log RTT.
-        if log::log_enabled!(target: "fetch_diag", log::Level::Info) {
+        if log::log_enabled!(target: "fetch_diag", log::Level::Trace) {
             self.fetch_sent_at.insert(fetch_target.id(), std::time::Instant::now());
         }
         builder
@@ -416,7 +416,7 @@ impl AbstractFetch {
         // payload so we can attribute end-to-end latency. A large RTT means the
         // broker held the fetch open (fetch.max.wait.ms / fetch.min.bytes), i.e.
         // the latency is broker-side wait, NOT consumer-side processing.
-        if log::log_enabled!(target: "fetch_diag", log::Level::Info) {
+        if log::log_enabled!(target: "fetch_diag", log::Level::Trace) {
             let rtt_ms = self
                 .fetch_sent_at
                 .remove(&fetch_target.id())
@@ -430,7 +430,7 @@ impl AbstractFetch {
                 .values()
                 .map(|pd| crate::common::requests::FetchResponse::records_size(pd) as i64)
                 .sum();
-            log::info!(
+            log::trace!(
                 target: "fetch_diag",
                 "fetch response node={} rtt_ms={} parts_with_data={} record_bytes={}",
                 fetch_target.id(),
