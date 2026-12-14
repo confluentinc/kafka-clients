@@ -36,7 +36,12 @@ const CLEAN = {
     '    return strcmp(message, "Cannot perform operation after producer has been closed") != 0;\n}\n',
 };
 
-/** `native/producer.c` of CLEAN with `body` added after the accepted function. */
+/**
+ * `native/producer.c` of CLEAN with `body` added after the accepted function.
+ *
+ * @param {string} body
+ * @returns {string}
+ */
 const PRODUCER_WITH = (body) => CLEAN['native/producer.c'] + body;
 
 test("a client with no closed state and no closed message passes: the queue's record of the core's answer is none", () => {
