@@ -365,7 +365,7 @@ These decide every question, in this order:
    drain (a `send()` from a delivery callback) or once destroy began is a
    no-op. The binding never calls `_destroy` from inside a drain, nor from a
    completion or a call: only the handle object's finalizer destroys a
-   producer, and only a closed one (rule 10).
+   producer, closed or not (rule 10).
 
    **Cooperative scheduling.** The rule is the JS conventions' (Threads and
    callbacks): every 64th send that is accepted at once, and the first send
@@ -1170,8 +1170,9 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   `send`, `flush`, `close`, `partitionsFor` and `metrics` go through the
   producer's `_cb` twins and drain, with the same lifetime rules (rules 3, 5,
   6, 10: no closed flag, `close()` keeps the handle, the finalizer destroys
-  only a closed mock, which `MockProducer_closed` decides, as a close that
-  threw `closeException` leaves Java's mock open), each `_cb` call counted as
+  a mock closed or not, and `MockProducer_closed` decides whether a close
+  closed it, as a close that threw `closeException` leaves Java's mock open),
+  each `_cb` call counted as
   a producer's, so a call made on a closed mock holds Node until its answer
   ("Threads and liveness"). Its constructors are
   Java's `()` and `{ autoComplete, partitioner, keySerializer,
@@ -1189,9 +1190,9 @@ waiting, Signatures, Types, Errors, Configuration). What this binding adds:
   the core's mock reports partition 0 and Java's offsets whatever the record
   says, as Java's empty-cluster mock sends to partition 0. A waiting send's
   delivery function is held by the `MockProducer` (`#pending`) and only
-  weakly by the addon, so a closed mock nothing references is collected and
-  destroyed, its sends pending at the close or dropped by `clear()` freed
-  then (`Producer.mock_pending`), while a `completeNext()` after `close()`
+  weakly by the addon, so a mock nothing references, closed or not, is
+  collected and destroyed, its sends still pending or dropped by `clear()`
+  freed then (`Producer.mock_pending`), while a `completeNext()` after `close()`
   still runs the callback, as Java's does; an error given to the mock is
   released once the core holds no copy of it (`injected_errors_sweep`, run
   by every mock call). The serializers run in
@@ -1490,7 +1491,7 @@ adds:
   `IllegalArgumentError("The timeout cannot be negative.")` and the client
   stays open (`calls.close`'s `negativeRefused`), a temporary check until the
   FFI's `close_timeout()` returns Java's error; and it keeps the handle, and the handle
-  object's finalizer (`admin_finalize`) destroys only a closed client
+  object's finalizer (`admin_finalize`) destroys the client, closed or not
   (`admin_destroy`), running no JS. Each RPC is one native function
   (`adminCreateTopics`, ...): it reads plain JS values, builds the C inputs
   by the FFI tables (a `kafka_List_t` or `kafka_Map_t`, a value class
