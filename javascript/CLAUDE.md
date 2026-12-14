@@ -677,8 +677,8 @@ binding:
   one is open and the warning could never print. A review comment on Q21 says the case "should not happen, because
   producer is alive", so the dead code was removed (`DECISIONS.md`, entry
   35), and the admin client gets none either, as the JS conventions'
-  Lifetime rule says: a client that's never closed runs until the process
-  exits, and nothing warns about it.
+  Lifetime rule says: a client that's never closed runs until it's collected
+  or the process exits, and nothing warns about it.
 - Clients in worker threads are not supported in the preview (JS
   conventions, Threads and callbacks); the binding keeps no check for one. A
   worker ended with its producer open (`worker.terminate()`,
