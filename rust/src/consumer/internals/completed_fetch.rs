@@ -1222,17 +1222,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// What [`ChunkDecode::take`] gives the cursor for a batch.
-enum Taken {
-    /// What the job made of it.
-    Decoded(BatchDecoded),
-    /// Claimed by the cursor before the job started: read by the cursor.
-    Claimed,
-    /// Left to the cursor by the job, which stopped before it: read by the
-    /// cursor.
-    LeftToCursor,
-}
-
 impl ChunkDecode {
     /// The decoding of the batches `inputs`, not started yet, holding `slot`.
     fn new(inputs: Vec<DecodeInput>, buffer_supplier: Arc<BufferSupplier>, slot: Option<DecodeSlot>) -> Self {
@@ -1268,11 +1257,10 @@ impl ChunkDecode {
     #[cfg(test)]
     fn take_stream_for_test(&self, index: usize) -> Box<RecordStream> {
         match self.take(index) {
-            Taken::Decoded(BatchDecoded { read: BatchRead::Stream(stream), .. }) => stream,
-            Taken::Decoded(BatchDecoded { read: BatchRead::Records(..), .. }) => panic!("read whole"),
-            Taken::Decoded(..) => panic!("failed"),
-            Taken::Claimed => panic!("claimed"),
-            Taken::LeftToCursor => panic!("left to the cursor"),
+            Some(BatchDecoded { read: BatchRead::Stream(stream), .. }) => stream,
+            Some(BatchDecoded { read: BatchRead::Records(..), .. }) => panic!("read whole"),
+            Some(..) => panic!("failed"),
+            None => panic!("read by the cursor"),
         }
     }
 
@@ -1454,9 +1442,10 @@ impl ChunkDecode {
         }
     }
 
-    /// Takes what the job made of batch `index`, without waiting: a batch the
-    /// cursor claimed, and a batch of a chunk no pool thread has started,
-    /// which it claims now, are the cursor's to read.
+    /// Takes what the job made of batch `index`, without waiting: `None` when
+    /// the cursor is to read the batch itself, as it claimed the batch, or
+    /// claims it now as no pool thread has started the chunk, or as the job
+    /// stopped before it.
     ///
     /// The cursor awaits a running job before it takes a batch the job reads
     /// ([`Self::claim_unless_running`], [`Self::wait`]), so it finds the job
@@ -1464,15 +1453,15 @@ impl ChunkDecode {
     /// the job does not read. Were it to take, from a running job, a batch the
     /// job reads, it would read the batch itself, and the job's reading of it
     /// would stay unseen until the whole chunk is let go.
-    fn take(&self, index: usize) -> Taken {
+    fn take(&self, index: usize) -> Option<BatchDecoded> {
         let mut state = self.lock();
         if index < state.claimed || matches!(state.phase, ChunkPhase::Running) {
-            return Taken::Claimed;
+            return None;
         }
         if matches!(state.phase, ChunkPhase::Queued) {
             drop(state);
             self.claim_unless_running(index);
-            return Taken::Claimed;
+            return None;
         }
         match &mut state.phase {
             ChunkPhase::Done(output) if index >= output.first => {
@@ -1480,14 +1469,17 @@ impl ChunkDecode {
                 if let Some(counts) = output.counts.take() {
                     counts.absorb();
                 }
-                match output.batches.get_mut(index - output.first).and_then(Option::take) {
-                    Some(decoded) => Taken::Decoded(decoded),
-                    None => Taken::LeftToCursor,
-                }
+                output.batches.get_mut(index - output.first).and_then(Option::take)
             },
-            ChunkPhase::Done(..) => Taken::Claimed,
-            _ => Taken::LeftToCursor,
+            _ => None,
         }
+    }
+
+    /// Whether the cursor claimed batch `index` before the job started, so a
+    /// test can tell a batch the cursor claimed from one the job left to it.
+    #[cfg(test)]
+    fn claimed_by_cursor(&self, index: usize) -> bool {
+        index < self.lock().claimed
     }
 
     /// Lets go of batch `index`, the fetch having installed, skipped or given
@@ -1634,7 +1626,7 @@ impl DecodeAhead {
     }
 
     /// Takes what the chunk's job made of this batch ([`ChunkDecode::take`]).
-    fn take(&self) -> Taken {
+    fn take(&self) -> Option<BatchDecoded> {
         self.pending.take(self.index)
     }
 
@@ -3144,7 +3136,7 @@ impl CompletedFetch {
             // What the chunk's job made of the batch, taken now: its checksum
             // stands in for the cursor's below, and its records are installed
             // once every check has passed. Dropped unseen on every other exit.
-            let mut taken = decoded_ahead.as_ref().map(DecodeAhead::take);
+            let mut taken = decoded_ahead.as_ref().and_then(DecodeAhead::take);
             // Phase 1: pull batch metadata + record-source descriptor out of
             // the cursor in a tight scope that drops the &mut self.cursor
             // borrow before touching the other self fields.
@@ -3224,9 +3216,7 @@ impl CompletedFetch {
                 // on `check.crcs` as in Java.
                 if config.check_crcs && batch.magic() >= RecordVersion::V2.value() {
                     let verdict = match &mut taken {
-                        Some(Taken::Decoded(BatchDecoded { checksum: Some(checksum), .. })) => {
-                            std::mem::replace(checksum, Ok(()))
-                        },
+                        Some(BatchDecoded { checksum: Some(checksum), .. }) => std::mem::replace(checksum, Ok(())),
                         _ => batch.ensure_valid(),
                     };
                     if let Err(e) = verdict {
@@ -3352,26 +3342,17 @@ impl CompletedFetch {
             let source = match source {
                 PendingRecordSource::Borrowed(range) => RecordSource::Borrowed(range),
                 PendingRecordSource::Compressed { records, compression_type } => {
-                    let read = match taken.take() {
-                        Some(Taken::Decoded(decoded)) => {
-                            #[cfg(test)]
-                            {
-                                self.decoded_ahead_batches += 1;
-                            }
-                            Some(decoded.read)
-                        },
-                        #[cfg(test)]
-                        Some(Taken::Claimed) => {
+                    let read = taken.take().map(|decoded| decoded.read);
+                    #[cfg(test)]
+                    if let Some(ahead) = &decoded_ahead {
+                        if read.is_some() {
+                            self.decoded_ahead_batches += 1;
+                        } else if ahead.pending.claimed_by_cursor(ahead.index) {
                             self.decodes_claimed += 1;
-                            None
-                        },
-                        #[cfg(test)]
-                        Some(Taken::LeftToCursor) => {
+                        } else {
                             self.decodes_left_to_cursor += 1;
-                            None
-                        },
-                        _ => None,
-                    };
+                        }
+                    }
                     let opened = match read {
                         Some(BatchRead::Records(records)) => Ok(RecordSource::Decoded(records)),
                         Some(BatchRead::Stream(stream)) => Ok(RecordSource::Stream(stream)),
@@ -8770,12 +8751,13 @@ mod tests {
         let (hook, ran) = counting_hook();
         let pending = with_decode_hook(hook, || ChunkDecode::for_test(decode_input(&buf), &pool));
         assert!(!pending.is_done());
-        assert!(matches!(pending.take(0), Taken::Claimed), "the cursor reads the batch itself");
+        assert!(pending.take(0).is_none(), "the cursor reads the batch itself");
+        assert!(pending.claimed_by_cursor(0), "claimed");
         assert!(pending.is_done(), "nothing is left for the job");
         pending.run();
         assert_eq!(0, ran.load(std::sync::atomic::Ordering::SeqCst), "the pool thread did nothing");
         assert!(matches!(pending.lock().phase, ChunkPhase::GivenUp));
-        assert!(matches!(pending.take(0), Taken::Claimed), "still the cursor's");
+        assert!(pending.take(0).is_none() && pending.claimed_by_cursor(0), "still the cursor's");
     }
 
     /// A queued chunk of three batches, decoding in a slot of a budget of its
@@ -8798,9 +8780,9 @@ mod tests {
         let taking = Arc::clone(pending);
         std::thread::spawn(move || {
             let decoded = match taking.take(index) {
-                Taken::Decoded(BatchDecoded { read: BatchRead::Records(..), .. }) => true,
-                Taken::Decoded(..) => panic!("batch {index} was not read whole"),
-                Taken::Claimed | Taken::LeftToCursor => false,
+                Some(BatchDecoded { read: BatchRead::Records(..), .. }) => true,
+                Some(..) => panic!("batch {index} was not read whole"),
+                None => false,
             };
             let _ = tx.send(decoded);
         });
@@ -8905,7 +8887,7 @@ mod tests {
         block_on(pending.wait());
         releaser.join().unwrap();
         assert!(pending.is_done());
-        let Taken::Decoded(BatchDecoded { checksum, read: BatchRead::Records(records) }) = pending.take(0) else {
+        let Some(BatchDecoded { checksum, read: BatchRead::Records(records) }) = pending.take(0) else {
             panic!("the batch was read whole");
         };
         assert!(matches!(checksum, Some(Ok(()))), "the checksum holds");
@@ -8943,7 +8925,10 @@ mod tests {
         wait_for_free_slots(&budget, 1);
         assert!(matches!(pending.lock().phase, ChunkPhase::GivenUp));
         assert_eq!(1, pooled_buffers(&pool, size), "the dropped stream gave its buffer back");
-        assert!(matches!(pending.take(0), Taken::LeftToCursor), "nothing to take");
+        assert!(
+            pending.take(0).is_none() && !pending.claimed_by_cursor(0),
+            "nothing to take, left to the cursor"
+        );
     }
 
     /// Declares a batch's first record 63 bytes long where 13 remain, by
