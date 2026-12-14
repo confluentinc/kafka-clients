@@ -750,10 +750,13 @@ are not.
 **Close every producer.** A producer keeps Node running from the moment it's
 created until `close()` closes it, as KafkaJS and 1.x do from `connect()` to
 `disconnect()`, so no pending send is cut off by Node exiting in the middle
-of an `await`. A script that never calls `close()` never exits on its own,
-even an idle one, and no garbage collection closes a producer, even once
-nothing refers to it *(deviation: Java's client threads are daemon threads,
-so a program can exit with a client still open)*. Once closed, a producer no
+of an `await`. A script that never calls `close()` doesn't exit on its own
+until the producer is garbage collected and destroyed, which the core then
+finishes (it sends the records it holds). A producer isn't collected while a
+call waits, a future is pending or a delivery callback hasn't run, and when
+it's collected is up to the garbage collector *(deviation: Java's client
+threads are daemon threads, so a program can exit with a client still
+open)*. Once closed, a producer no
 longer holds Node, and its native client is released when the producer is
 garbage collected; a call made on a closed producer keeps Node running until
 that call settles, as Java's call returns. A call made after `close()` goes to
@@ -830,8 +833,8 @@ await consumer.close();
 ```
 
 A consumer keeps Node running from its creation until `close()` closes it,
-and no garbage collection closes one, as with the producer: close every
-consumer, or `await using` it. A waiting call made on a closed consumer
+or until it's garbage collected and destroyed, as with the producer: close
+every consumer, or `await using` it. A waiting call made on a closed consumer
 rejects with Java's `IllegalStateError` "This consumer has already been
 closed.", and the synchronous getters throw an `IllegalStateError` with the
 core's text of it (Limitations). The consumer takes one call at a time, as
@@ -1312,7 +1315,7 @@ code relying on them keeps running with another meaning: check each.
 | an argument to `flush()` | it is refused: Java's `flush()` takes none |
 | a lone surrogate in a string was written as U+FFFD | it is written as `?`, as Java's `StringSerializer` writes it |
 | a string key or value was sent as UTF-8 without a serializer | it throws `TypeError` pointing to `StringSerializer`: pass `keySerializer: new StringSerializer()` / `valueSerializer: new StringSerializer()`, or bytes |
-| an idle producer let the process exit | a producer keeps Node running until `close()` closes it, and no garbage collection closes one: close every producer (or `await using` it) |
+| an idle producer let the process exit | a producer keeps Node running until `close()` closes it, or until it's garbage collected and destroyed: close every producer (or `await using` it) |
 | `KafkaFuture` had `get()`, `isDone()`, `isCompletedExceptionally()`, `isCancelled()`, `cancel()` | Java's whole `KafkaFuture`: also `get(timeout)`, `getNow`, `thenApply`, `whenComplete`, `toCompletionStage()`, `completedFuture` and `allOf`; `cancel(mayInterruptIfRunning)` takes a boolean |
 | the enums guarded their constructors with a run-time token (`RecordMetadata`'s was TypeScript `private` only) | their constructors are TypeScript `private`, with no run-time guard |
 | `KafkaFuture` guarded its constructor with a run-time token | it is an abstract class, as Java's is: `new KafkaFuture()` throws `TypeError`, and a subclass may be built |
