@@ -1620,16 +1620,19 @@ on are `DECISIONS.md` entries 56 to 61. What this binding adds:
     `IllegalStateException` (core). A `MockProducer`, on the same path,
     answers so too, where Java's mock answers each call from its state.
   - The core's `_cb` commit and abort wait, after a successful commit or
-    abort, with no time limit, for the reports of the callbacks registered
-    before they ended, even when called from a callback's synchronous part,
-    where the blocking forms skip that wait in a callback (core). So a slow
-    callback Promise delays the call and one that never settles keeps it
-    pending, where Java's commit times out after `max.block.ms`; the busy
-    flag is released before that wait, so another transaction call, such as
-    the next `beginTransaction()`, is not refused meanwhile. An awaited one in
-    a send callback therefore never settles, although the transaction ended. The
-    mark keeps a `KafkaProducer`'s apps from reaching it; a `MockProducer`,
-    which has no mark, still can, and its TSDoc says so.
+    abort, for the reports of the callbacks registered before they ended,
+    even when called from a callback's synchronous part, where the blocking
+    forms skip that wait in a callback (core). A `KafkaProducer`'s wait is
+    bounded by `max.block.ms`, as Java's commit is: while a callback Promise
+    is still pending after it the call rejects with `TimeoutError`, and a
+    retry resolves once the callbacks have settled; the busy flag is released
+    before that wait, and another transaction call made meanwhile, such as
+    the next `beginTransaction()`, rejects with Java's `IllegalStateError`
+    for a call that timed out. An awaited one in a send callback therefore
+    times out, although the transaction ended. The mark keeps a
+    `KafkaProducer`'s apps from reaching it. A `MockProducer`'s wait has no
+    time limit and it has no mark, so an awaited one in its send callback
+    never settles, and its TSDoc says so.
   - `sendOffsetsToTransaction`'s null map is reported before the
     transaction-manager and closed checks, where Java checks those first (the
     producer package's documentation), and
