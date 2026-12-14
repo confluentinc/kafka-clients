@@ -230,7 +230,7 @@ const LISTS = {
     ],
     DESTROY_CALLERS: [],
   },
-  'check-completion-order': { COMPLETIONS: [{ key: 'send_on_completion', reason: 'the record callback' }] },
+  'check-completion-order': { COMPLETIONS: [{ key: 'send_on_completion', reason: 'the record callback' }], VALUE_INTERFACES: [] },
   'check-zero-copy': { ALLOWED: [{ key: 'native/producer.c:js_send:calloc#1', reason: "the send's context" }] },
   'check-no-binding-queue': { ALLOWED: [{ key: 'native/util.h:CallbackQueue.notify_mtx', reason: "the queue's lock" }] },
 };

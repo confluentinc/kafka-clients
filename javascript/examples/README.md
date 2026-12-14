@@ -2,7 +2,9 @@
 
 Runnable programs that use the client against a real Kafka broker:
 `producer.js`, which produces one record, `consumer.js`, which reads records
-as a member of a group, and `admin/`, one example per call of the admin
+as a member of a group, `transactional_producer.js`, which produces records
+in one transaction, `exactly_once.js`, which reads, transforms and writes
+records exactly once, and `admin/`, one example per call of the admin
 client, 45 in all. They import the package by its own name
 (`require('@confluentinc/kafka-javascript/admin')`), which resolves inside
 this directory through `package.json`'s `exports`, so they run without an
@@ -72,6 +74,41 @@ until it has read that many records, prints each one, commits after each poll
 that returned records, and closes. Ctrl+C wakes the poll and ends the loop
 before the consumer is closed. Without the three arguments it prints its usage
 and exits with 2.
+
+## The transactional producer example
+
+```bash
+node javascript/examples/transactional_producer.js localhost:9092 js-demo js-demo-txn 10
+```
+
+It takes the brokers, the topic and the transactional id, and optionally how
+many records to send (10 by default), as positional arguments. It initializes
+the transactions, sends the records in one transaction, awaiting the sends
+together, commits, and prints how many records it committed. Errors follow
+Java's `KafkaProducer` example: a `ProducerFencedError`, an
+`OutOfOrderSequenceError` or an `AuthorizationError` closes the producer, and
+any other `KafkaError` aborts the transaction; either way the error is printed
+and the exit code is 1. Without the three arguments it prints its usage and
+exits with 2.
+
+## The exactly-once example
+
+```bash
+node javascript/examples/exactly_once.js localhost:9092 js-demo js-demo-upper js-demo-eos-group js-demo-eos-txn 10
+```
+
+It takes the brokers, the input and output topics, the group id and the
+transactional id, and optionally how many records to process (1 by default),
+as positional arguments. Its consumer reads the input as a member of the
+group, with `enable.auto.commit` off and `isolation.level` `read_committed`.
+For each poll that returned records, its producer writes each value
+upper-cased to the output topic and sends the poll's next offsets with the
+consumer's group metadata, in one transaction, and commits: the group's
+offsets are committed with the records, or not at all. When the transaction
+fails with an error it can abort, it aborts and seeks back to the group's
+committed offsets, so the records are processed again. It prints one line per
+record processed. Ctrl+C wakes the poll and ends the loop. Without the five
+arguments it prints its usage and exits with 2.
 
 ## The admin examples
 

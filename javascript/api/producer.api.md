@@ -45,11 +45,17 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     });
     constructor(configs: ProducerConfigs & SerdeConfigs<K, V>);
     // (undocumented)
+    abortTransaction(): Promise<void>;
+    // (undocumented)
+    beginTransaction(): Promise<void>;
+    // (undocumented)
     close(): Promise<void>;
     // (undocumented)
     close(options: CloseArgs): Promise<void>;
     // (undocumented)
     close(timeout: Duration): Promise<void>;
+    // (undocumented)
+    commitTransaction(): Promise<void>;
     static create<K = Uint8Array, V = Uint8Array>(options: {
         configs: ProducerConfigs & SerdeConfigs<K, V>;
         keySerializer?: never;
@@ -63,6 +69,8 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     static create<K = Uint8Array, V = Uint8Array>(configs: ProducerConfigs & SerdeConfigs<K, V>): Promise<KafkaProducer<K, V>>;
     // (undocumented)
     flush(): Promise<void>;
+    // (undocumented)
+    initTransactions(): Promise<void>;
     // (undocumented)
     metrics(): MetricNameMap<Metric>;
     static readonly NETWORK_THREAD_PREFIX: string;
@@ -85,6 +93,11 @@ export class KafkaProducer<K = Uint8Array, V = Uint8Array> implements Producer<K
     }): Promise<KafkaFuture<RecordMetadata>>;
     // (undocumented)
     send(record: ProducerRecord<K, V>): Promise<KafkaFuture<RecordMetadata>>;
+    // (undocumented)
+    sendOffsetsToTransaction(options: {
+        offsets: TopicPartitionMap<OffsetAndMetadata>;
+        groupMetadata: ConsumerGroupMetadata;
+    }): Promise<void>;
 }
 
 // @public
@@ -98,6 +111,10 @@ export class MockProducer<K, V> implements Producer<K, V> {
         keySerializer: Serializer<K> | null;
         valueSerializer: Serializer<V> | null;
     });
+    // (undocumented)
+    abortTransaction(): Promise<void>;
+    // (undocumented)
+    beginTransaction(): Promise<void>;
     clear(): void;
     // (undocumented)
     close(): Promise<void>;
@@ -106,15 +123,22 @@ export class MockProducer<K, V> implements Producer<K, V> {
     // (undocumented)
     close(timeout: Duration): Promise<void>;
     closed(): boolean;
+    commitCount(): bigint;
+    // (undocumented)
+    commitTransaction(): Promise<void>;
     completeNext(): boolean;
+    consumerGroupOffsetsHistory(): Array<Map<string, TopicPartitionMap<OffsetAndMetadata>>>;
     errorNext(options: {
         e: Error | null;
     }): boolean;
     errorNext(e: Error | null): boolean;
+    fenceProducer(): void;
     // (undocumented)
     flush(): Promise<void>;
     flushed(): boolean;
     history(): Array<ProducerRecord<K, V>>;
+    // (undocumented)
+    initTransactions(): Promise<void>;
     // (undocumented)
     metrics(): MetricNameMap<Metric>;
     // (undocumented)
@@ -135,14 +159,36 @@ export class MockProducer<K, V> implements Producer<K, V> {
     }): Promise<KafkaFuture<RecordMetadata>>;
     // (undocumented)
     send(record: ProducerRecord<K, V>): Promise<KafkaFuture<RecordMetadata>>;
+    // (undocumented)
+    sendOffsetsToTransaction(options: {
+        offsets: TopicPartitionMap<OffsetAndMetadata>;
+        groupMetadata: ConsumerGroupMetadata;
+    }): Promise<void>;
+    sentOffsets(): boolean;
+    setAbortTransactionException(options: {
+        abortTransactionException: Error | null;
+    }): void;
+    setAbortTransactionException(abortTransactionException: Error | null): void;
+    setBeginTransactionException(options: {
+        beginTransactionException: Error | null;
+    }): void;
+    setBeginTransactionException(beginTransactionException: Error | null): void;
     setCloseException(options: {
         closeException: Error | null;
     }): void;
     setCloseException(closeException: Error | null): void;
+    setCommitTransactionException(options: {
+        commitTransactionException: Error | null;
+    }): void;
+    setCommitTransactionException(commitTransactionException: Error | null): void;
     setFlushException(options: {
         flushException: Error | null;
     }): void;
     setFlushException(flushException: Error | null): void;
+    setInitTransactionException(options: {
+        initTransactionException: Error | null;
+    }): void;
+    setInitTransactionException(initTransactionException: Error | null): void;
     setMockMetrics(options: {
         name: MetricName;
         metric: Metric;
@@ -155,6 +201,16 @@ export class MockProducer<K, V> implements Producer<K, V> {
         sendException: Error | null;
     }): void;
     setSendException(sendException: Error | null): void;
+    setSendOffsetsToTransactionException(options: {
+        sendOffsetsToTransactionException: Error | null;
+    }): void;
+    setSendOffsetsToTransactionException(sendOffsetsToTransactionException: Error | null): void;
+    transactionAborted(): boolean;
+    transactionCommitted(): boolean;
+    transactionInFlight(): boolean;
+    transactionInitialized(): boolean;
+    uncommittedOffsets(): Map<string, TopicPartitionMap<OffsetAndMetadata>>;
+    uncommittedRecords(): Array<ProducerRecord<K, V>>;
 }
 
 // @public
@@ -163,10 +219,14 @@ export type Partitioner = unknown;
 // @public
 export interface Producer<K = Uint8Array, V = Uint8Array> {
     [Symbol.asyncDispose](): Promise<void>;
+    abortTransaction(): Promise<void>;
+    beginTransaction(): Promise<void>;
     close(): Promise<void>;
     close(options: CloseArgs): Promise<void>;
     close(timeout: Duration): Promise<void>;
+    commitTransaction(): Promise<void>;
     flush(): Promise<void>;
+    initTransactions(): Promise<void>;
     metrics(): MetricNameMap<Metric>;
     partitionsFor(options: {
         topic: string;
@@ -181,6 +241,10 @@ export interface Producer<K = Uint8Array, V = Uint8Array> {
         callback?: never;
     }): Promise<KafkaFuture<RecordMetadata>>;
     send(record: ProducerRecord<K, V>): Promise<KafkaFuture<RecordMetadata>>;
+    sendOffsetsToTransaction(options: {
+        offsets: TopicPartitionMap<OffsetAndMetadata>;
+        groupMetadata: ConsumerGroupMetadata;
+    }): Promise<void>;
 }
 
 // @public

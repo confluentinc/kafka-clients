@@ -35,6 +35,10 @@ const CALLERS = [
     'src/admin/user_scram_credential_upsertion.ts',
     "a SCRAM password given as a string, Java's UserScramCredentialUpsertion(String, ScramCredentialInfo, String) password.getBytes(UTF_8)",
   ],
+  [
+    'src/internal/transaction_calls.ts',
+    "the group metadata's group ID, member ID and group instance ID sendOffsetsToTransaction sends, as Java's request writes them",
+  ],
 ];
 
 module.exports = {
@@ -43,7 +47,8 @@ module.exports = {
   needs: ['program'],
   CALLERS,
   hint:
-    'Leave strings to the string serializer, the headers code, the config code and the SCRAM upsertion: only they call ' +
+    'Leave strings to the string serializer, the headers code, the config code, the SCRAM upsertion and the group metadata of ' +
+    'sendOffsetsToTransaction: only they call ' +
     'encodeLikeJava ' +
     '(javascript/CLAUDE.md, JavaScript Binding Conventions, Types, Q24, and Class family, Q27).',
   check(ctx) {
@@ -71,7 +76,7 @@ module.exports = {
             findings.push({
               kind: 'encode-caller',
               subject: `${rel}:${sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1}`,
-              message: `uses ${ENCODE_FUNCTION}: only the string serializer, the headers code, the config code and a SCRAM upsertion password turn strings into bytes`,
+              message: `uses ${ENCODE_FUNCTION}: only the string serializer, the headers code, the config code, a SCRAM upsertion password and the group metadata of sendOffsetsToTransaction turn strings into bytes`,
             });
           }
         }

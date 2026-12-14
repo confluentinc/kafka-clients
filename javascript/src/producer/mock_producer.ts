@@ -23,16 +23,10 @@
 //
 // Left out (Scope): Java's MockProducer(Cluster, boolean, Partitioner,
 // Serializer, Serializer), whose only extra parameter is the untranslated
-// Cluster, so the mock's cluster is always Java's Cluster.empty(). Left out by
-// request: the transaction calls (initTransactions, beginTransaction,
-// sendOffsetsToTransaction, commitTransaction, abortTransaction,
-// fenceProducer), their state (transactionInitialized, transactionInFlight,
-// transactionCommitted, transactionAborted, sentOffsets, commitCount,
-// uncommittedRecords, consumerGroupOffsetsHistory, uncommittedOffsets) and
-// their error fields. Left out for want of an FFI entry point: clientInstanceId,
-// disableTelemetry, injectTimeoutException, setClientInstanceId,
-// registerMetricForSubscription, unregisterMetricFromSubscription and
-// addedMetrics.
+// Cluster, so the mock's cluster is always Java's Cluster.empty(). Left out
+// for want of an FFI entry point: clientInstanceId, disableTelemetry,
+// injectTimeoutException, setClientInstanceId, registerMetricForSubscription,
+// unregisterMetricFromSubscription and addedMetrics.
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- src/internal/native.ts is an `export =` module, which TypeScript imports this way (the addon is loaded there alone, javascript/CLAUDE.md "Files and layout")
 import native = require('../internal/native');
@@ -42,12 +36,17 @@ import { isErrorOrNull } from '../internal/throwable';
 import { durationToMillis, isDurationOrNull } from '../internal/duration';
 import { partitionInfoOf } from '../internal/metadata';
 import { checkSerde, isThenable, SERIALIZER } from '../internal/serde';
+import { groupOffsetsOf } from '../internal/offset_entries';
+import { checkTransactionForm, sendOffsetsToTransaction, transaction, type Refusal } from '../internal/transaction_calls';
 import { KafkaFuture } from '../common/kafka_future';
 import type { Metric } from '../common/metric';
 import { MetricName } from '../common/metric_name';
 import { MetricNameMap } from '../common/metric_name_map';
 import type { PartitionInfo } from '../common/partition_info';
 import { TopicPartition } from '../common/topic_partition';
+import type { TopicPartitionMap } from '../common/topic_partition_map';
+import type { ConsumerGroupMetadata } from '../consumer/consumer_group_metadata';
+import type { OffsetAndMetadata } from '../consumer/offset_and_metadata';
 import { Headers } from '../common/header/headers';
 import type { Serializer } from '../common/serialization/serializer';
 import type { Duration } from '../duration';
@@ -85,12 +84,45 @@ const SET_PARTITIONS_FOR_FORMS = new JavaForms('setPartitionsForException', [['p
   bareTypes: { partitionsForException: isErrorOrNull },
 });
 const SET_CLOSE_FORMS = new JavaForms('setCloseException', [['closeException']], { bareTypes: { closeException: isErrorOrNull } });
+const SET_INIT_TRANSACTION_FORMS = new JavaForms('setInitTransactionException', [['initTransactionException']], {
+  bareTypes: { initTransactionException: isErrorOrNull },
+});
+const SET_BEGIN_TRANSACTION_FORMS = new JavaForms('setBeginTransactionException', [['beginTransactionException']], {
+  bareTypes: { beginTransactionException: isErrorOrNull },
+});
+const SET_SEND_OFFSETS_TO_TRANSACTION_FORMS = new JavaForms(
+  'setSendOffsetsToTransactionException',
+  [['sendOffsetsToTransactionException']],
+  {
+    bareTypes: { sendOffsetsToTransactionException: isErrorOrNull },
+  },
+);
+const SET_COMMIT_TRANSACTION_FORMS = new JavaForms('setCommitTransactionException', [['commitTransactionException']], {
+  bareTypes: { commitTransactionException: isErrorOrNull },
+});
+const SET_ABORT_TRANSACTION_FORMS = new JavaForms('setAbortTransactionException', [['abortTransactionException']], {
+  bareTypes: { abortTransactionException: isErrorOrNull },
+});
+const FENCE_PRODUCER_FORMS = new JavaForms('fenceProducer', [[]]);
+const TRANSACTION_INITIALIZED_FORMS = new JavaForms('transactionInitialized', [[]], { reader: true });
+const TRANSACTION_IN_FLIGHT_FORMS = new JavaForms('transactionInFlight', [[]], { reader: true });
+const TRANSACTION_COMMITTED_FORMS = new JavaForms('transactionCommitted', [[]], { reader: true });
+const TRANSACTION_ABORTED_FORMS = new JavaForms('transactionAborted', [[]], { reader: true });
+const SENT_OFFSETS_FORMS = new JavaForms('sentOffsets', [[]], { reader: true });
+const COMMIT_COUNT_FORMS = new JavaForms('commitCount', [[]], { reader: true });
+const UNCOMMITTED_RECORDS_FORMS = new JavaForms('uncommittedRecords', [[]], { reader: true });
+const CONSUMER_GROUP_OFFSETS_HISTORY_FORMS = new JavaForms('consumerGroupOffsetsHistory', [[]], { reader: true });
+const UNCOMMITTED_OFFSETS_FORMS = new JavaForms('uncommittedOffsets', [[]], { reader: true });
 
 // After this many sends in a row settled inside their call, the next one
 // settles once the event loop has turned (KafkaProducer's
 // FAST_PATH_YIELD_EVERY), so a loop awaiting the mock's sends lets timers
 // and I/O run.
 const FAST_PATH_YIELD_EVERY = 1000;
+
+// The mock refuses no transaction call: Java's mock makes no check of the
+// thread it is called from.
+const NO_REFUSAL: Refusal = () => null;
 
 /**
  * The callback `send` was given, or null; throws a TypeError for a non-function.
@@ -287,6 +319,100 @@ export class MockProducer<K, V> implements Producer<K, V> {
     // Outside every mark: its drains run in the context it is built in
     // (src/internal/callback_mark.ts).
     this.#handle = outsideMarks(() => native.mockProducerCreate(autoComplete));
+  }
+
+  /**
+   * @remarks The mock's transaction state is the core's mock's. A
+   * `MockProducer` refuses no transaction call in its send callbacks, as
+   * Java's mock doesn't. A transaction call made while another is pending
+   * rejects with `ConcurrentModificationError`, as the producer's does
+   * *(deviation: Java's mock answers each call from its state. Why: the
+   * core's mock takes the producer's path. Goes when: the FFI answers as Java
+   * does.)*
+   */
+  initTransactions(): Promise<void>;
+  initTransactions(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'init', options, arguments.length, NO_REFUSAL);
+  }
+
+  beginTransaction(): Promise<void>;
+  beginTransaction(options?: unknown): Promise<void> {
+    return transaction(this.#handle, 'begin', options, arguments.length, NO_REFUSAL);
+  }
+
+  /**
+   * @remarks A `null` `groupMetadata` rejects with `IllegalArgumentError`
+   * "Consumer group metadata could not be null" *(deviation: Java's mock
+   * throws `NullPointerException`. Why: the FFI checks its mandatory
+   * parameters. Goes when: the FFI's mock throws Java's error.)*
+   */
+  sendOffsetsToTransaction(options: {
+    /**
+     * The offsets to commit: the next message your application will consume
+     * for each partition.
+     */
+    offsets: TopicPartitionMap<OffsetAndMetadata>;
+    /** The consumer group metadata, from the consumer's `groupMetadata()`. */
+    groupMetadata: ConsumerGroupMetadata;
+  }): Promise<void>;
+  sendOffsetsToTransaction(options: unknown): Promise<void> {
+    return sendOffsetsToTransaction(this.#handle, options, arguments.length, NO_REFUSAL);
+  }
+
+  /**
+   * @remarks It flushes first, as Java's does, so it completes every send
+   * still waiting and settles once their callbacks ran, as `flush()` does: a
+   * callback that throws, or whose Promise rejects, rejects it. The
+   * transaction is committed all the same *(deviation: Java's stops at the
+   * throw, the transaction still in flight. Why: the core's mock commits
+   * inside the call, before the callbacks of the records it flushes run.
+   * Goes when: the core's mock runs those callbacks before it changes its
+   * state, and stops at a throw)*. Made from one of the mock's callbacks and
+   * awaited there, it never settles, as `flush()` doesn't: it waits for that
+   * callback, unless it fails first, as with `setCommitTransactionException`.
+   */
+  commitTransaction(): Promise<void>;
+  commitTransaction(options?: unknown): Promise<void> {
+    return this.#completingTransaction('commit', options, arguments.length);
+  }
+
+  /**
+   * @remarks It flushes first, as `commitTransaction()` does, and settles and
+   * rejects as it does. The transaction is aborted all the same *(deviation,
+   * as for `commitTransaction()`)*, and awaited from one of the mock's
+   * callbacks it never settles, unless it fails first, as with
+   * `setAbortTransactionException`.
+   */
+  abortTransaction(): Promise<void>;
+  abortTransaction(options?: unknown): Promise<void> {
+    return this.#completingTransaction('abort', options, arguments.length);
+  }
+
+  // commitTransaction() and abortTransaction(), which flush first as Java's
+  // do: completing calls, as flush() is, so a callback they run that throws
+  // or rejects rejects them, and they settle once the callbacks' Promises
+  // did. The form comes first, as flush()'s does.
+  #completingTransaction(op: 'commit' | 'abort', options: unknown, count: number): Promise<void> {
+    try {
+      checkTransactionForm(op, options, count);
+    } catch (error) {
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- rejects with what the check threw: an Error of the client's (typed unknown by catch)
+      return Promise.reject(error);
+    }
+    const fromCallback = this.#beginCompleting();
+    if (!fromCallback) this.#completing++;
+    const settled = (error: { readonly error: unknown } | null): Promise<void> => {
+      if (!fromCallback) this.#completing--;
+      const thrown = fromCallback ? null : this.#takeCallbackThrown();
+      return this.#awaitCallbacks(fromCallback).then(() => {
+        const failure = thrown ?? (error !== null ? error : this.#takeCallbackError());
+        if (failure !== null) throw failure.error;
+      });
+    };
+    return transaction(this.#handle, op, options, count, NO_REFUSAL).then(
+      () => settled(null),
+      (error: unknown) => settled({ error }),
+    );
   }
 
   /**
@@ -791,7 +917,7 @@ export class MockProducer<K, V> implements Producer<K, V> {
    */
   history(): Array<ProducerRecord<K, V>> {
     HISTORY_FORMS.match(undefined, arguments.length);
-    return native.mockProducerHistory(this.#handle) as Array<ProducerRecord<K, V>>;
+    return native.mockProducerHistory(this.#handle, false) as Array<ProducerRecord<K, V>>;
   }
 
   /**
@@ -970,5 +1096,268 @@ export class MockProducer<K, V> implements Producer<K, V> {
   setCloseException(options: unknown): void {
     SET_CLOSE_FORMS.match(options, arguments.length);
     native.mockProducerSetError(this.#handle, 'close', checkError(SET_CLOSE_FORMS.value(options, 'closeException'), 'closeException'));
+  }
+
+  /**
+   * Error to throw when `initTransactions` is called.
+   *
+   * @param options - the error, or null for none
+   * @throws `IllegalArgumentError` when the given parameters are not
+   *   `{initTransactionException}`
+   * @throws `TypeError` when `initTransactionException` is neither an `Error`
+   *   nor null, or `undefined`
+   *
+   * @remarks *(deviation)* A setter.
+   */
+  setInitTransactionException(options: {
+    /** Error to throw when `initTransactions` is called, or null. */
+    initTransactionException: Error | null;
+  }): void;
+  /**
+   * Error to throw when `initTransactions` is called.
+   *
+   * @param initTransactionException - The error on its own, or null for none
+   */
+  setInitTransactionException(initTransactionException: Error | null): void;
+  setInitTransactionException(options: unknown): void {
+    SET_INIT_TRANSACTION_FORMS.match(options, arguments.length);
+    const error = checkError(SET_INIT_TRANSACTION_FORMS.value(options, 'initTransactionException'), 'initTransactionException');
+    native.mockProducerSetError(this.#handle, 'initTransaction', error);
+  }
+
+  /**
+   * Error to throw when `beginTransaction` is called.
+   *
+   * @param options - the error, or null for none
+   * @throws `IllegalArgumentError` when the given parameters are not
+   *   `{beginTransactionException}`
+   * @throws `TypeError` when `beginTransactionException` is neither an `Error`
+   *   nor null, or `undefined`
+   *
+   * @remarks *(deviation)* A setter.
+   */
+  setBeginTransactionException(options: {
+    /** Error to throw when `beginTransaction` is called, or null. */
+    beginTransactionException: Error | null;
+  }): void;
+  /**
+   * Error to throw when `beginTransaction` is called.
+   *
+   * @param beginTransactionException - The error on its own, or null for none
+   */
+  setBeginTransactionException(beginTransactionException: Error | null): void;
+  setBeginTransactionException(options: unknown): void {
+    SET_BEGIN_TRANSACTION_FORMS.match(options, arguments.length);
+    const error = checkError(SET_BEGIN_TRANSACTION_FORMS.value(options, 'beginTransactionException'), 'beginTransactionException');
+    native.mockProducerSetError(this.#handle, 'beginTransaction', error);
+  }
+
+  /**
+   * Error to throw when `sendOffsetsToTransaction` is called.
+   *
+   * @param options - the error, or null for none
+   * @throws `IllegalArgumentError` when the given parameters are not
+   *   `{sendOffsetsToTransactionException}`
+   * @throws `TypeError` when `sendOffsetsToTransactionException` is neither
+   *   an `Error` nor null, or `undefined`
+   *
+   * @remarks *(deviation)* A setter.
+   */
+  setSendOffsetsToTransactionException(options: {
+    /** Error to throw when `sendOffsetsToTransaction` is called, or null. */
+    sendOffsetsToTransactionException: Error | null;
+  }): void;
+  /**
+   * Error to throw when `sendOffsetsToTransaction` is called.
+   *
+   * @param sendOffsetsToTransactionException - The error on its own, or null
+   *   for none
+   */
+  setSendOffsetsToTransactionException(sendOffsetsToTransactionException: Error | null): void;
+  setSendOffsetsToTransactionException(options: unknown): void {
+    SET_SEND_OFFSETS_TO_TRANSACTION_FORMS.match(options, arguments.length);
+    const error = checkError(
+      SET_SEND_OFFSETS_TO_TRANSACTION_FORMS.value(options, 'sendOffsetsToTransactionException'),
+      'sendOffsetsToTransactionException',
+    );
+    native.mockProducerSetError(this.#handle, 'sendOffsetsToTransaction', error);
+  }
+
+  /**
+   * Error to throw when `commitTransaction` is called.
+   *
+   * @param options - the error, or null for none
+   * @throws `IllegalArgumentError` when the given parameters are not
+   *   `{commitTransactionException}`
+   * @throws `TypeError` when `commitTransactionException` is neither an
+   *   `Error` nor null, or `undefined`
+   *
+   * @remarks *(deviation)* A setter.
+   */
+  setCommitTransactionException(options: {
+    /** Error to throw when `commitTransaction` is called, or null. */
+    commitTransactionException: Error | null;
+  }): void;
+  /**
+   * Error to throw when `commitTransaction` is called.
+   *
+   * @param commitTransactionException - The error on its own, or null for
+   *   none
+   */
+  setCommitTransactionException(commitTransactionException: Error | null): void;
+  setCommitTransactionException(options: unknown): void {
+    SET_COMMIT_TRANSACTION_FORMS.match(options, arguments.length);
+    const error = checkError(SET_COMMIT_TRANSACTION_FORMS.value(options, 'commitTransactionException'), 'commitTransactionException');
+    native.mockProducerSetError(this.#handle, 'commitTransaction', error);
+  }
+
+  /**
+   * Error to throw when `abortTransaction` is called.
+   *
+   * @param options - the error, or null for none
+   * @throws `IllegalArgumentError` when the given parameters are not
+   *   `{abortTransactionException}`
+   * @throws `TypeError` when `abortTransactionException` is neither an `Error`
+   *   nor null, or `undefined`
+   *
+   * @remarks *(deviation)* A setter.
+   */
+  setAbortTransactionException(options: {
+    /** Error to throw when `abortTransaction` is called, or null. */
+    abortTransactionException: Error | null;
+  }): void;
+  /**
+   * Error to throw when `abortTransaction` is called.
+   *
+   * @param abortTransactionException - The error on its own, or null for none
+   */
+  setAbortTransactionException(abortTransactionException: Error | null): void;
+  setAbortTransactionException(options: unknown): void {
+    SET_ABORT_TRANSACTION_FORMS.match(options, arguments.length);
+    const error = checkError(SET_ABORT_TRANSACTION_FORMS.value(options, 'abortTransactionException'), 'abortTransactionException');
+    native.mockProducerSetError(this.#handle, 'abortTransaction', error);
+  }
+
+  /**
+   * Fences this mock producer, causing it to throw `ProducerFencedError` on
+   * subsequent transactional operations.
+   *
+   * @throws `IllegalStateError` when the mock is closed ("MockProducer is
+   *   already closed.") or not initialized for transactions ("MockProducer
+   *   hasn't been initialized for transactions."), the core's
+   * @throws `ProducerFencedError` when it is already fenced
+   * @throws `IllegalArgumentError` when it is given an argument
+   * @throws `TypeError` when it is given `undefined`
+   */
+  fenceProducer(): void;
+  fenceProducer(options?: unknown): void {
+    FENCE_PRODUCER_FORMS.match(options, arguments.length);
+    native.mockProducerFence(this.#handle);
+  }
+
+  /**
+   * Checks whether transactions have been initialized for this mock
+   * producer.
+   *
+   * @returns true if transactions have been initialized, false otherwise
+   * @throws `TypeError` when it is given an argument
+   */
+  transactionInitialized(): boolean {
+    TRANSACTION_INITIALIZED_FORMS.match(undefined, arguments.length);
+    return native.mockProducerState(this.#handle, 'transactionInitialized');
+  }
+
+  /**
+   * Checks whether a transaction is currently in progress.
+   *
+   * @returns true if a transaction is in progress, false otherwise
+   * @throws `TypeError` when it is given an argument
+   */
+  transactionInFlight(): boolean {
+    TRANSACTION_IN_FLIGHT_FORMS.match(undefined, arguments.length);
+    return native.mockProducerState(this.#handle, 'transactionInFlight');
+  }
+
+  /**
+   * Checks whether the current transaction has been committed.
+   *
+   * @returns true if the transaction was committed, false otherwise
+   * @throws `TypeError` when it is given an argument
+   */
+  transactionCommitted(): boolean {
+    TRANSACTION_COMMITTED_FORMS.match(undefined, arguments.length);
+    return native.mockProducerState(this.#handle, 'transactionCommitted');
+  }
+
+  /**
+   * Checks whether the current transaction has been aborted.
+   *
+   * @returns true if the transaction was aborted, false otherwise
+   * @throws `TypeError` when it is given an argument
+   */
+  transactionAborted(): boolean {
+    TRANSACTION_ABORTED_FORMS.match(undefined, arguments.length);
+    return native.mockProducerState(this.#handle, 'transactionAborted');
+  }
+
+  /**
+   * Checks whether offsets have been sent to the current transaction.
+   *
+   * @returns true if offsets were sent in the current transaction, false
+   *   otherwise
+   * @throws `TypeError` when it is given an argument
+   */
+  sentOffsets(): boolean {
+    SENT_OFFSETS_FORMS.match(undefined, arguments.length);
+    return native.mockProducerState(this.#handle, 'sentOffsets');
+  }
+
+  /**
+   * Gets the total number of transactions committed by this mock producer.
+   *
+   * @returns The commit count, a `bigint`
+   * @throws `TypeError` when it is given an argument
+   */
+  commitCount(): bigint {
+    COMMIT_COUNT_FORMS.match(undefined, arguments.length);
+    return native.mockProducerState(this.#handle, 'commitCount');
+  }
+
+  /**
+   * Gets the list of records sent in the current transaction that have not
+   * yet been committed.
+   *
+   * @returns A list of uncommitted producer records, the app's own, a new
+   *   array
+   * @throws `TypeError` when it is given an argument
+   */
+  uncommittedRecords(): Array<ProducerRecord<K, V>> {
+    UNCOMMITTED_RECORDS_FORMS.match(undefined, arguments.length);
+    return native.mockProducerHistory(this.#handle, true) as Array<ProducerRecord<K, V>>;
+  }
+
+  /**
+   * Get the list of committed consumer group offsets since the last call to
+   * `clear()`.
+   *
+   * @returns one map of group id to offsets per commit, new each call
+   * @throws `TypeError` when it is given an argument
+   */
+  consumerGroupOffsetsHistory(): Array<Map<string, TopicPartitionMap<OffsetAndMetadata>>> {
+    CONSUMER_GROUP_OFFSETS_HISTORY_FORMS.match(undefined, arguments.length);
+    return native.mockProducerOffsets(this.#handle, true).map(groupOffsetsOf);
+  }
+
+  /**
+   * Gets the consumer group offsets sent in the current transaction that
+   * have not yet been committed.
+   *
+   * @returns A map of consumer group IDs to their uncommitted offsets, new
+   *   each call
+   * @throws `TypeError` when it is given an argument
+   */
+  uncommittedOffsets(): Map<string, TopicPartitionMap<OffsetAndMetadata>> {
+    UNCOMMITTED_OFFSETS_FORMS.match(undefined, arguments.length);
+    return groupOffsetsOf(native.mockProducerOffsets(this.#handle, false));
   }
 }

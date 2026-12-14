@@ -55,13 +55,22 @@ export TSC TS_TYPE_ROOTS
 # by jest-light-runner in plain Node.js child processes). JEST_ARGS goes to
 # Jest before the project, so a test file (`JEST_ARGS=test/unit/x.test.js`)
 # runs only that file and `-t <name>` only the tests it names. The integration tests run in band, one file
-# at a time, so two files never share the broker at once.
+# at a time, so two files never share the broker at once. TEST_RUNTIME is the
+# command that runs Jest, and so every test file, since test/jest_runner.mjs
+# starts each file's process with the executable Jest runs on: Node.js, unless
+# test-bun or test-deno sets it.
 JEST ?= node_modules/.bin/jest
 JEST_ARGS ?=
-JEST_RUN = $(NODE) $(JEST) --ci $(JEST_ARGS) --selectProjects
+TEST_RUNTIME ?= $(NODE)
+JEST_RUN = $(TEST_RUNTIME) $(JEST) --ci $(JEST_ARGS) --selectProjects
 
 # The integration test's scratch broker (test-integration starts one unless
-# KAFKA_BOOTSTRAP_SERVERS is already set).
+# KAFKA_BOOTSTRAP_SERVERS is already set). Its PLAINTEXT listener listens on
+# KAFKA_PORT inside the container too, the port it advertises: the broker
+# reaches itself at that address as well, which the transaction coordinator
+# does to write its markers, so a transaction never completes on a broker
+# whose advertised port nothing listens on inside its container. The SSL and
+# SASL brokers below do the same.
 KAFKA_IMAGE ?= apache/kafka:4.3.1
 KAFKA_CONTAINER ?= kafka-js-test
 KAFKA_PORT ?= 39092
@@ -94,7 +103,7 @@ HOST_PLATFORM = $(shell $(NODE) -p "process.platform + '-' + process.arch + (pro
 	test-integration-ssl test-integration-sasl security-certs test-memory test-memory-mutation test-asan \
 	grpc-image grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
 	test-verifiable-clients test-grpc-server test-stress soak check-api update-api docs format format-check \
-	typecheck-tests typecheck-examples
+	typecheck-tests typecheck-examples test-bun test-deno
 
 # The addon and the compiled library: the package cannot run without either.
 build: build-addon build-ts
@@ -255,9 +264,9 @@ test-integration: build
 	  $(JEST_RUN) integration --runInBand; \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -272,6 +281,32 @@ test-integration: build
 	  exit $$status; \
 	fi
 
+# The unit and broker-backed tests on Bun and on Deno, the other runtimes that
+# load Node-API addons: CI's "verify-javascript (Linux amd64) — bun" and "—
+# deno" jobs, through the root test-javascript-bun and test-javascript-deno.
+# Node.js still builds the addon and the library (`build`); Jest and every test
+# file then run on the runtime (TEST_RUNTIME). BUN and DENO are the runtimes'
+# commands.
+#   - Bun runs with --conditions=require. jest-circus's ES module entry
+#     (build/index.mjs) reads its CommonJS build through a default import,
+#     which Bun binds to the build's `default` export, because the build sets
+#     `__esModule`, where Node binds it to the whole module; jest-light-runner's
+#     worker then finds no `run`. With the `require` condition, Bun loads the
+#     CommonJS build itself. The client has no dependencies, so the condition
+#     changes only how the test tools load. test/jest_runner.mjs passes it on
+#     to the test files' processes, as it does every flag Jest runs with.
+#   - Deno runs with -A, every permission: the addon needs --allow-ffi, and the
+#     tests read and write files, reach the broker, read the environment and
+#     start processes.
+BUN ?= bun
+DENO ?= deno
+
+test-bun:
+	$(MAKE) test-unit test-integration TEST_RUNTIME='$(BUN) --conditions=require'
+
+test-deno:
+	$(MAKE) test-unit test-integration TEST_RUNTIME='$(DENO) run -A'
+
 # The memory probes have teeth (test/memory_mutation/, Jest project
 # memory-mutation): each mutant of the addon, built with node-gyp in a scratch
 # copy under MEMORY_MUTATION_DIR (default: a fresh directory under TMPDIR),
@@ -285,9 +320,9 @@ test-memory-mutation: build
 	  $(MEMORY_MUTATION_RUN); \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -338,9 +373,9 @@ test-stress: build
 	  $(JEST_RUN) stress --runInBand; \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -378,9 +413,9 @@ soak: build
 	  $(SOAK_RUN) "$$KAFKA_BOOTSTRAP_SERVERS"; \
 	else \
 	  docker rm -f $(KAFKA_CONTAINER) >/dev/null 2>&1 || true; \
-	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):9092 \
+	  docker run -d --rm --name $(KAFKA_CONTAINER) -p $(KAFKA_PORT):$(KAFKA_PORT) \
 	    -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-	    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+	    -e KAFKA_LISTENERS=PLAINTEXT://:$(KAFKA_PORT),CONTROLLER://:9093 \
 	    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$(KAFKA_PORT) \
 	    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
 	    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
@@ -445,18 +480,20 @@ security-certs:
 
 # The files the SSL broker runs: the producer's and the consumer's SSL tests,
 # the consumer's broker tests again, over the TLS listener
-# (KAFKA_TEST_LISTENER, test/integration/_security.js), and the admin client's
-# SSL test.
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), the exactly-once
+# transaction round trip over the same listener, and the admin client's SSL
+# test.
 SSL_TESTS = test/integration/ssl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
-  test/integration/admin_ssl.test.js
+  test/integration/transactions.test.js test/integration/admin_ssl.test.js
 
 # SSL on KAFKA_SSL_PORT + 1 (server authentication only) and mTLS on
-# KAFKA_SSL_PORT + 2 (ssl.client.auth required), PLAINTEXT on KAFKA_SSL_PORT.
+# KAFKA_SSL_PORT + 2 (ssl.client.auth required), PLAINTEXT on KAFKA_SSL_PORT,
+# inside the container as outside (see KAFKA_PORT).
 test-integration-ssl: build security-certs
 	@p=$(KAFKA_SSL_PORT); tls=$$((p + 1)); mtls=$$((p + 2)); \
 	docker rm -f $(KAFKA_SSL_CONTAINER) >/dev/null 2>&1 || true; \
-	docker run -d --rm --name $(KAFKA_SSL_CONTAINER) -p $$p:9092 -p $$tls:9093 -p $$mtls:9094 $(SECURITY_BROKER) \
-	  -e KAFKA_LISTENERS=PLAINTEXT://:9092,TLSONLY://:9093,MTLS://:9094,CONTROLLER://:9099 \
+	docker run -d --rm --name $(KAFKA_SSL_CONTAINER) -p $$p:$$p -p $$tls:9093 -p $$mtls:9094 $(SECURITY_BROKER) \
+	  -e KAFKA_LISTENERS=PLAINTEXT://:$$p,TLSONLY://:9093,MTLS://:9094,CONTROLLER://:9099 \
 	  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:$$p,TLSONLY://localhost:$$tls,MTLS://localhost:$$mtls \
 	  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,TLSONLY:SSL,MTLS:SSL \
 	  -e KAFKA_LISTENER_NAME_MTLS_SSL_CLIENT_AUTH=required \
@@ -470,19 +507,21 @@ test-integration-ssl: build security-certs
 
 # The files the SASL broker runs: the producer's and the consumer's SASL tests,
 # the consumer's broker tests again, over the SASL_SSL listener as admin
-# (KAFKA_TEST_LISTENER, test/integration/_security.js), the admin client's ACL,
+# (KAFKA_TEST_LISTENER, test/integration/_security.js), the exactly-once
+# transaction round trip over the same listener, the admin client's ACL,
 # authorization and delegation-token tests, and the admin examples, whose
 # token examples run against this broker's token secret (the others skip
 # without KAFKA_BOOTSTRAP_SERVERS).
 SASL_TESTS = test/integration/sasl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
-  test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
+  test/integration/transactions.test.js test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
 
 # SASL_PLAINTEXT on KAFKA_SASL_PORT + 1 and SASL_SSL on KAFKA_SASL_PORT + 2,
 # both SASL/PLAIN, PLAINTEXT on KAFKA_SASL_PORT, under the StandardAuthorizer:
 # admin, and ANONYMOUS (the PLAINTEXT listener), are super users; alice has
 # only the ACLs a test gives her. The PLAINTEXT listener listens on the same
 # port inside the container as outside, so kafka-acls.sh, run in the
-# container, reaches the address the broker advertises.
+# container, and the broker itself reach the address it advertises (see
+# KAFKA_PORT).
 test-integration-sasl: build security-certs
 	@p=$(KAFKA_SASL_PORT); plain=$$((p + 1)); tls=$$((p + 2)); \
 	docker rm -f $(KAFKA_SASL_CONTAINER) >/dev/null 2>&1 || true; \

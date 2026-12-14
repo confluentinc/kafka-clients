@@ -39,9 +39,8 @@
 //   testUpperboundCheckOfEnableIdempotence: ported here: the constructor
 //     reaches the core's postProcessParsedConfig through
 //     kafka_producer_ProducerConfig_new, as for the rejected values above.
-//   testTwoPhaseCommitIncompatibleWithTransactionTimeout: skipped:
-//     transactions are left out of the preview, by request; core:
-//     producer_config.rs, the test of the same name.
+//   testTwoPhaseCommitIncompatibleWithTransactionTimeout: ported here,
+//     through the constructor, as testUpperboundCheckOfEnableIdempotence.
 //   testValidateConfigPropertiesFile: skipped: it reads the Java docs'
 //     properties file; core: none.
 // SaslConfigsTest, 11 tests: 10 ported through the constructor, one skipped
@@ -146,6 +145,35 @@ test('ProducerConfigTest.testUpperboundCheckOfEnableIdempotence: the idempotent 
   );
   const producer = new KafkaProducer({ ...BOOTSTRAP, [ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION]: '5' });
   await producer.close({ timeout: 0 });
+});
+
+test('ProducerConfigTest.testTwoPhaseCommitIncompatibleWithTransactionTimeout: two-phase commit refuses transaction.timeout.ms', async () => {
+  const configs = {
+    ...BOOTSTRAP,
+    [ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG]: true,
+    [ProducerConfig.TRANSACTIONAL_ID_CONFIG]: 'test-txn-id',
+    [ProducerConfig.TRANSACTION_TWO_PHASE_COMMIT_ENABLE_CONFIG]: true,
+    [ProducerConfig.TRANSACTION_TIMEOUT_CONFIG]: 60000,
+  };
+  // Java asserts the message names both keys; this is its whole message, from
+  // ProducerConfig#postProcessParsedConfig.
+  assert.throws(
+    () => new KafkaProducer(configs),
+    (e) => {
+      assert.ok(e instanceof ConfigError, `${e}`);
+      assert.ok(e.message.includes(ProducerConfig.TRANSACTION_TIMEOUT_CONFIG));
+      assert.ok(e.message.includes(ProducerConfig.TRANSACTION_TWO_PHASE_COMMIT_ENABLE_CONFIG));
+      assert.equal(
+        e.message,
+        'Cannot set transaction.timeout.ms when transaction.two.phase.commit.enable is set to true. Transactions will not expire with two-phase commit enabled.',
+      );
+      return true;
+    },
+  );
+  // Verify that setting one but not the other is valid
+  const { [ProducerConfig.TRANSACTION_TIMEOUT_CONFIG]: _timeout, ...withoutTimeout } = configs;
+  await new KafkaProducer(withoutTimeout).close({ timeout: 0 });
+  await new KafkaProducer({ ...configs, [ProducerConfig.TRANSACTION_TWO_PHASE_COMMIT_ENABLE_CONFIG]: false }).close({ timeout: 0 });
 });
 
 test('ProducerConfigTest.testCaseInsensitiveSecurityProtocol: the producer takes a lowercase security.protocol', async () => {

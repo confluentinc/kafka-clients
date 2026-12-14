@@ -56,6 +56,7 @@ void js_listen(void* self_, int has_a) {
 const LISTENER_FILES = { 'confluent_kafka_bindings.h': LISTENER_H, 'native/consumer.c': LISTENER_C };
 /** @param {boolean} via - whether the listener's entries name its run */
 const listed = (via) => ({
+  VALUE_INTERFACES: [],
   COMPLETIONS: [
     ...LISTS[RULE].COMPLETIONS,
     { key: 'listener_on_a', ...(via ? { via: 'listener_run' } : {}), reason: 'the test' },
@@ -266,7 +267,7 @@ test("a callback handed to an AsyncLocalStorage's run() is the user callback run
 });
 
 test('an unlisted completion and an unused entry are findings', () => {
-  const r = runN(RULE, {}, { COMPLETIONS: [{ key: 'send_gone', reason: 'the test' }] });
+  const r = runN(RULE, {}, { COMPLETIONS: [{ key: 'send_gone', reason: 'the test' }], VALUE_INTERFACES: [] });
   assert.deepEqual(findings(r), [
     'send_on_completion: is a delivery completion the rule does not list',
     'send_gone: is allowed as the test, but nothing matches it any more: delete the entry',
@@ -278,12 +279,28 @@ test('an unlisted completion and an unused entry are findings', () => {
   void LISTS;
 });
 
+test("a value interface's methods are no completion, and an entry whose constructor nothing calls is a finding", () => {
+  const lists = { ...LISTS[RULE], VALUE_INTERFACES: [{ key: 'kafka_x_L_new_err', reason: 'the test' }] };
+  let r = runN(RULE, LISTENER_FILES, lists);
+  assert.equal(r.status, 0, r.text);
+  r = runN(RULE, {}, lists);
+  assert.deepEqual(findings(r), ['kafka_x_L_new_err: is allowed as the test, but nothing matches it any more: delete the entry']);
+  assert.deepEqual(
+    require('../../scripts/lint/rules/completion_order').VALUE_INTERFACES.map((e) => e.key),
+    ['kafka_consumer_ConsumerGroupMetadata_new_err'],
+  );
+});
+
 test('cannot run without the TypeScript program', () => {
   const r = runN(RULE, { 'tsconfig.json': undefined });
   assert.equal(r.err[1], '❌ check-completion-order: cannot run, no tsconfig.json');
 });
 
 test('no completion fails: 0 items checked', () => {
-  const r = runN(RULE, { 'native/producer.c': 'void f(void) {}\n', 'src/producer/producer.ts': 'export {};\n' }, { COMPLETIONS: [] });
+  const r = runN(
+    RULE,
+    { 'native/producer.c': 'void f(void) {}\n', 'src/producer/producer.ts': 'export {};\n' },
+    { COMPLETIONS: [], VALUE_INTERFACES: [] },
+  );
   assert.ok(r.err.includes('❌ check-completion-order: 0 item(s) checked; a rule that checks nothing cannot pass'), r.text);
 });
