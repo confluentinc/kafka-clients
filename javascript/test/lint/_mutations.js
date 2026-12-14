@@ -1108,8 +1108,8 @@ MUTATIONS.push(
       edit(
         root,
         'native/producer.c',
-        '    if (closed_now)\n        for (SendCtx* o',
-        '    cbq_call_end(env, &p->queue);\n    if (closed_now)\n        for (SendCtx* o',
+        '    if (!rejected && !p->queue.finalizing && !ctx->in_drain && cbq_is_closed(&p->queue)) {\n',
+        '    cbq_call_end(env, &p->queue);\n    if (!rejected && !p->queue.finalizing && !ctx->in_drain && cbq_is_closed(&p->queue)) {\n',
       );
     },
   },
