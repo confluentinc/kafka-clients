@@ -217,6 +217,86 @@ test('a callback Promise still pending when the closed producer is collected is 
   assert.deepEqual(out.leaks, NO_LEAKS);
 });
 
+test('a send refused by a producer closed from a callback owes no delivery: its function is held weakly and the producer is collected', () => {
+  // A close() made inside the callback drain leaves the refused sends on the
+  // orphan list. The core refuses a send after close() with Java's closed
+  // message, which owes no callback (native/producer.c
+  // handover_owes_callback, as Python's callback_owed and .NET's
+  // CallbackOwed), so the refused send's function, which holds the producer,
+  // is held only through the producer's handle object and the producer is
+  // still collected.
+  const out = probe(`
+    const { KafkaProducer, ProducerRecord } = require(D + '/producer');
+    const collected = [];
+    const registry = new FinalizationRegistry((name) => collected.push(name));
+    (async () => {
+      const hold = setInterval(() => {}, 1000);
+      const result = { calls: [] };
+      await (async () => {
+        const p = new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1', 'max.block.ms': 100 } });
+        registry.register(p, 'producer');
+        let closing;
+        await p.send({
+          record: new ProducerRecord({ topic: 'never', value: Buffer.from('v') }),
+          callback: () => {
+            result.calls.push('first');
+            closing = p.close();
+          },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await closing;
+        result.refusal = await p
+          .send({
+            record: new ProducerRecord({ topic: 'never', value: Buffer.from('v') }),
+            callback: () => result.calls.push(p ? 'refused' : 'none'),
+          })
+          .then(() => 'sent', (e) => e.message);
+      })();
+      await settle(20);
+      result.collected = collected;
+      result.leaks = leaks();
+      console.log(JSON.stringify(result));
+      clearInterval(hold);
+    })();
+  `);
+  assert.equal(out.refusal, 'Cannot perform operation after producer has been closed');
+  assert.deepEqual(out.calls, ['first']);
+  assert.deepEqual(out.collected, ['producer']);
+  assert.deepEqual(out.leaks, NO_LEAKS);
+});
+
+test("of the refusals the core still owes a delivery for, a closed producer's are not: each keeps no function strongly", () => {
+  // native/producer.c handover_owes_callback, through the test-only
+  // handoverOwesCallback(): the refusals made after the append (Java's
+  // maybeAddPartition: an IllegalStateError, or a bare KafkaError) are owed,
+  // and a closed producer's three, each made before the append, are not:
+  // throwIfProducerClosed's, a close racing the metadata wait, and
+  // BufferPool#allocate's refusal of a send waiting for buffer memory. The
+  // test above sends the first; the others, like an owed refusal, need a
+  // broker.
+  const out = probe(`
+    const read = (kind, message) => native.handoverOwesCallback(kind, message);
+    (async () => {
+      const result = {
+        closed: read('illegalStateError', 'Cannot perform operation after producer has been closed'),
+        sending: read('kafkaError', 'Producer closed while send in progress'),
+        allocating: read('kafkaError', 'Producer closed while allocating memory'),
+        notInATransaction: read('illegalStateError', 'Cannot add partition t-0 to transaction while in state  READY'),
+        errorState: read('kafkaError', 'Cannot execute transactional method because we are in an error state'),
+      };
+      await settle(2);
+      result.leaks = leaks();
+      console.log(JSON.stringify(result));
+    })();
+  `);
+  assert.equal(out.closed, false);
+  assert.equal(out.sending, false);
+  assert.equal(out.allocating, false);
+  assert.equal(out.notInATransaction, true);
+  assert.equal(out.errorState, true);
+  assert.deepEqual(out.leaks, NO_LEAKS);
+});
+
 // The same probe on a KafkaProducer needs a broker, so that its send()
 // resolves at the hand-over well before the delivery:
 // test/integration/memory_probes.test.js.
@@ -234,5 +314,64 @@ test('a future dropped before its delivery still runs its callback once, with th
   // before the delivery, everything once the closed mock is.
   assert.deepEqual(out.beforeDelivery, []);
   assert.deepEqual(out.collected, ['future 0', 'future 1', 'future 2', 'value 0', 'value 1', 'value 2']);
+  assert.deepEqual(out.leaks, NO_LEAKS);
+});
+
+test('clients nobody closes are destroyed once collected, but never while a call or a pending future holds them', () => {
+  const out = probe(`
+    const { KafkaProducer, MockProducer, ProducerRecord } = require(D + '/producer');
+    const { Admin, MockAdminClient } = require(D + '/admin');
+    const counts = () => {
+      const p = native.producerStats();
+      const a = native.adminStats();
+      return { producers: p.producersMade - p.producersFreed, admins: a.adminsMade - a.adminsFreed };
+    };
+    (async () => {
+      const hold = setInterval(() => {}, 1000);
+      // Left open, nothing waiting on them.
+      (() => {
+        new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1' } });
+        new MockProducer();
+        Admin.create({ 'bootstrap.servers': '127.0.0.1:1' });
+        new MockAdminClient();
+      })();
+      await settle();
+      const idle = counts();
+      // A call that waits holds its producer: only its Promise is kept.
+      let waiting = (() => {
+        const p = new KafkaProducer({ configs: { 'bootstrap.servers': '127.0.0.1:1', 'max.block.ms': 1500 } });
+        return p.partitionsFor('t').then(
+          () => 'answered',
+          (e) => e.name,
+        );
+      })();
+      await settle();
+      const duringCall = counts();
+      const answer = await waiting;
+      waiting = null;
+      await settle();
+      const afterCall = counts();
+      // A pending future holds its producer: only the future is kept.
+      let future = await (() => {
+        const m = new MockProducer({ autoComplete: false, partitioner: null, keySerializer: null, valueSerializer: null });
+        return m.send(new ProducerRecord({ topic: 't', value: Buffer.from('v') }));
+      })();
+      await settle();
+      const futureHeld = counts();
+      const done = future.isDone();
+      future = null;
+      await settle();
+      console.log(JSON.stringify({ idle, duringCall, answer, afterCall, futureHeld, done, leaks: leaks(), last: counts() }));
+      // Destroyed, they hold Node no more: the probe ends by itself.
+      clearInterval(hold);
+    })();
+  `);
+  assert.deepEqual(out.idle, { producers: 0, admins: 0 });
+  assert.deepEqual(out.duringCall, { producers: 1, admins: 0 });
+  assert.equal(out.answer, 'TimeoutError');
+  assert.deepEqual(out.afterCall, { producers: 0, admins: 0 });
+  assert.deepEqual(out.futureHeld, { producers: 1, admins: 0 });
+  assert.equal(out.done, false);
+  assert.deepEqual(out.last, { producers: 0, admins: 0 });
   assert.deepEqual(out.leaks, NO_LEAKS);
 });

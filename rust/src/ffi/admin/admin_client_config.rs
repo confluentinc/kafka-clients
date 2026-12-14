@@ -100,6 +100,10 @@ pub(crate) unsafe fn admin_client_config_ref<'a>(
 ///
 /// - `props` - The admin client configuration properties
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_config_error` if a value fails to parse or validate, or a SASL

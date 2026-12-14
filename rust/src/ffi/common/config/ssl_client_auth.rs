@@ -36,11 +36,11 @@ pub struct kafka_common_config_SslClientAuth_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_config_SslClientAuth_e {
     /// `SslClientAuth::Required`: Java's `REQUIRED`.
-    kafka_common_config_SslClientAuth_REQUIRED,
+    kafka_common_config_SslClientAuth_REQUIRED = 0,
     /// `SslClientAuth::Requested`: Java's `REQUESTED`.
-    kafka_common_config_SslClientAuth_REQUESTED,
+    kafka_common_config_SslClientAuth_REQUESTED = 1,
     /// `SslClientAuth::None`: Java's `NONE`.
-    kafka_common_config_SslClientAuth_NONE,
+    kafka_common_config_SslClientAuth_NONE = 2,
 }
 
 /// The value an `_err` twin returning [`kafka_common_config_SslClientAuth_e`] returns beside the error it
@@ -82,6 +82,10 @@ pub(crate) unsafe fn value_of(value: *const kafka_common_config_SslClientAuth_t,
 }
 
 /// Returns `SslClientAuth.REQUIRED`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `SslClientAuth.REQUIRED`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_SslClientAuth_required() -> *const kafka_common_config_SslClientAuth_t {
@@ -89,6 +93,10 @@ pub extern "C" fn kafka_common_config_SslClientAuth_required() -> *const kafka_c
 }
 
 /// Returns `SslClientAuth.REQUESTED`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `SslClientAuth.REQUESTED`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_SslClientAuth_requested() -> *const kafka_common_config_SslClientAuth_t {
@@ -96,6 +104,10 @@ pub extern "C" fn kafka_common_config_SslClientAuth_requested() -> *const kafka_
 }
 
 /// Returns `SslClientAuth.NONE`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `SslClientAuth.NONE`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_config_SslClientAuth_none() -> *const kafka_common_config_SslClientAuth_t {
@@ -103,6 +115,10 @@ pub extern "C" fn kafka_common_config_SslClientAuth_none() -> *const kafka_commo
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -144,6 +160,10 @@ pub unsafe extern "C" fn kafka_common_config_SslClientAuth_for_config(
 }
 
 /// Returns the constant's name.
+///
+/// # Returns
+///
+/// The constant's name.
 ///
 /// # Safety
 ///

@@ -36,13 +36,13 @@ pub struct kafka_common_acl_AclPermissionType_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_acl_AclPermissionType_e {
     /// `AclPermissionType::Unknown`: Java's `UNKNOWN`.
-    kafka_common_acl_AclPermissionType_UNKNOWN,
+    kafka_common_acl_AclPermissionType_UNKNOWN = 0,
     /// `AclPermissionType::Any`: Java's `ANY`.
-    kafka_common_acl_AclPermissionType_ANY,
+    kafka_common_acl_AclPermissionType_ANY = 1,
     /// `AclPermissionType::Deny`: Java's `DENY`.
-    kafka_common_acl_AclPermissionType_DENY,
+    kafka_common_acl_AclPermissionType_DENY = 2,
     /// `AclPermissionType::Allow`: Java's `ALLOW`.
-    kafka_common_acl_AclPermissionType_ALLOW,
+    kafka_common_acl_AclPermissionType_ALLOW = 3,
 }
 
 /// The value an `_err` twin returning [`kafka_common_acl_AclPermissionType_e`] returns beside the error it
@@ -138,6 +138,10 @@ pub extern "C" fn kafka_common_acl_AclPermissionType_allow() -> *const kafka_com
 
 /// Returns the C enumerator of a singleton, for a `switch`.
 ///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -171,6 +175,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclPermissionType_code(
 }
 
 /// Returns all permission types, in declaration order.
+///
+/// # Returns
+///
+/// All permission types, in declaration order.
 ///
 /// # Safety
 ///
@@ -230,6 +238,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclPermissionType_from_string(
 
 /// Returns 1 if this permission type is UNKNOWN, else 0.
 ///
+/// # Returns
+///
+/// 1 if this permission type is UNKNOWN, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module.
@@ -244,6 +256,10 @@ pub unsafe extern "C" fn kafka_common_acl_AclPermissionType_is_unknown(
 }
 
 /// Returns the constant's name.
+///
+/// # Returns
+///
+/// The constant's name.
 ///
 /// # Safety
 ///

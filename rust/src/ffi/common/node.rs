@@ -142,6 +142,10 @@ pub(crate) unsafe fn list_nodes(list: *const kafka_List_t, param: &'static str) 
 /// - `host` - the host name
 /// - `port` - the port
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `host` is `NULL`
@@ -169,6 +173,10 @@ pub unsafe extern "C" fn kafka_common_Node_new(id: i32, host: *const c_char, por
 /// - `host` - the host name
 /// - `port` - the port
 /// - `rack` - the rack, or `NULL` for none
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Panics
 ///
@@ -206,6 +214,10 @@ pub unsafe extern "C" fn kafka_common_Node_with_rack(
 /// - `rack` - the rack, or `NULL` for none
 /// - `is_fenced` - 1 if the node is fenced, else 0
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `host` is `NULL`
@@ -240,6 +252,11 @@ pub unsafe extern "C" fn kafka_common_Node_with_rack_is_fenced(
 
 /// Returns the shared "no node" instance (id -1, empty host, port -1), a static singleton never
 /// freed.
+///
+/// # Returns
+///
+/// The shared "no node" instance (id -1, empty host, port -1), a static singleton never
+/// freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_Node_no_node() -> *const kafka_common_Node_t {
@@ -266,6 +283,10 @@ pub unsafe extern "C" fn kafka_common_Node_is_empty(self_: *const kafka_common_N
 
 /// Returns the node id of this node.
 ///
+/// # Returns
+///
+/// The node id of this node.
+///
 /// # Safety
 ///
 /// `self_` must be a valid node handle.
@@ -278,6 +299,12 @@ pub unsafe extern "C" fn kafka_common_Node_id(self_: *const kafka_common_Node_t)
 }
 
 /// Returns the string representation of the node id.
+/// Typically, the integer id is used to serialize over the wire, the string representation is used as an
+/// identifier with NetworkClient code
+///
+/// # Returns
+///
+/// The string representation of the node id.
 /// Typically, the integer id is used to serialize over the wire, the string representation is used as an
 /// identifier with NetworkClient code
 ///
@@ -300,6 +327,10 @@ pub unsafe extern "C" fn kafka_common_Node_id_string(self_: *const kafka_common_
 
 /// Returns the host name for this node
 ///
+/// # Returns
+///
+/// The host name for this node
+///
 /// # Safety
 ///
 /// `self_` must be a valid node handle.
@@ -319,6 +350,10 @@ pub unsafe extern "C" fn kafka_common_Node_host(self_: *const kafka_common_Node_
 
 /// Returns the port for this node.
 ///
+/// # Returns
+///
+/// The port for this node.
+///
 /// # Safety
 ///
 /// `self_` must be a valid node handle.
@@ -331,6 +366,10 @@ pub unsafe extern "C" fn kafka_common_Node_port(self_: *const kafka_common_Node_
 }
 
 /// Returns 1 if this node has a defined rack, else 0.
+///
+/// # Returns
+///
+/// 1 if this node has a defined rack, else 0.
 ///
 /// # Safety
 ///
@@ -374,6 +413,10 @@ pub unsafe extern "C" fn kafka_common_Node_rack(self_: *const kafka_common_Node_
 /// This applies to broker nodes only. For controller quorum nodes, this field
 /// is not relevant and is defined to be 0.
 ///
+/// # Returns
+///
+/// Whether this node is fenced: 1 if it is, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid node handle.
@@ -386,6 +429,10 @@ pub unsafe extern "C" fn kafka_common_Node_is_fenced(self_: *const kafka_common_
 }
 
 /// Returns `host:port (id: idString rack: rack isFenced: isFenced)`.
+///
+/// # Returns
+///
+/// `host:port (id: idString rack: rack isFenced: isFenced)`.
 ///
 /// # Safety
 ///

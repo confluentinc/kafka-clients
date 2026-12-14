@@ -366,7 +366,7 @@ public sealed class NativeAbiConformanceTests
     public void ACallbackTypedefChange_IsReported()
     {
         MethodInfo import = Assert.Single(Imports(FutureGetCb));
-        string typedef = CHeader.Parse(s_headerText.Value).Functions[FutureGetCb].Parameters[1].Type.Base;
+        string typedef = CHeader.Parse(s_headerText.Value).Functions[FutureGetCb].Parameters[2].Type.Base;
         Assert.Equal("kafka_common_KafkaFuture_get_cb_t", typedef);
 
         string header = ReplaceOnce(
@@ -378,7 +378,7 @@ public sealed class NativeAbiConformanceTests
 
         string failure = Assert.Single(check.Failures);
         Assert.Equal(
-            $"delegate NativeMethods.KafkaFutureGetCallback (passed by NativeMethods.KafkaFutureGetCb -> {FutureGetCb} parameter 1 'cb' (C 'cb')): "
+            $"delegate NativeMethods.KafkaFutureGetCallback (passed by NativeMethods.KafkaFutureGetCb -> {FutureGetCb} parameter 2 'cb' (C 'cb')): "
             + "3 parameters, the header declares 4: void (int32_t, void * value, kafka_common_Error_t * error, void * opaque)",
             failure);
     }

@@ -85,6 +85,10 @@ pub(crate) fn box_resource(resource: Resource) -> *mut kafka_common_resource_Res
 /// - `resource_type` - non-`NULL` resource type
 /// - `name` - non-`NULL` resource name
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `resource_type` must be a resource-type singleton and `name` a valid
@@ -123,6 +127,10 @@ pub extern "C" fn kafka_common_resource_Resource_cluster() -> *mut kafka_common_
 
 /// Returns the resource type.
 ///
+/// # Returns
+///
+/// The resource type.
+///
 /// # Safety
 ///
 /// `self_` must be a valid resource handle.
@@ -139,6 +147,10 @@ pub unsafe extern "C" fn kafka_common_resource_Resource_resource_type(
 }
 
 /// Returns the resource name.
+///
+/// # Returns
+///
+/// The resource name.
 ///
 /// # Safety
 ///
@@ -157,6 +169,10 @@ pub unsafe extern "C" fn kafka_common_resource_Resource_name(
 
 /// Returns 1 if this Resource has any UNKNOWN components, else 0.
 ///
+/// # Returns
+///
+/// 1 if this Resource has any UNKNOWN components, else 0.
+///
 /// # Safety
 ///
 /// `self_` must be a valid resource handle.
@@ -171,6 +187,10 @@ pub unsafe extern "C" fn kafka_common_resource_Resource_is_unknown(
 }
 
 /// Returns the text form of the resource.
+///
+/// # Returns
+///
+/// The text form of the resource.
 ///
 /// # Safety
 ///

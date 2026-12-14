@@ -59,14 +59,10 @@
  * while another is pending rejects with `ConcurrentModificationError`
  * *(deviation: Java's second `initTransactions()`, `commitTransaction()` or
  * `abortTransaction()` shares the pending result. Why: the core's answer.
- * Goes when: the FFI answers as Java does)*, except while a commit or abort
- * that has succeeded waits for its callbacks. That wait has no time limit
- * *(deviation: Java's commit times out after `max.block.ms`. Why: after a
- * successful commit or abort the core waits, with no time limit, for the
- * reports of every earlier send callback, so a slow callback Promise delays
- * the call and one that never settles keeps it pending. Goes when: the core
- * bounds that wait by `max.block.ms`, as Java's `commitTransaction` is
- * bounded)*.
+ * Goes when: the FFI answers as Java does)*. A commit or abort waits for
+ * the callbacks of its records within `max.block.ms`, as Java's: while a
+ * callback Promise is still pending after it, the call rejects with
+ * `TimeoutError` and may be retried.
  * Inside one of a `KafkaProducer`'s send callbacks, before or after its first
  * `await`, the five transaction calls of that producer reject at once with a
  * `KafkaError` naming the call *(deviation: four of Java's block its I/O thread until

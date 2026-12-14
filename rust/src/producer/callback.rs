@@ -16,6 +16,9 @@
 //!
 //! Translated from `org.apache.kafka.clients.producer.Callback`.
 
+use std::cell::Cell;
+use std::sync::Arc;
+
 use crate::common::Error;
 use crate::producer::RecordMetadata;
 
@@ -117,12 +120,174 @@ where
     FunctionCallback(function)
 }
 
+thread_local! {
+    /// Whether the calling thread is inside a callback whose failure leaves
+    /// the call that runs it ([`PropagatingCallback`]).
+    static CALLBACK_FAILURE_PROPAGATES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread, until dropped, as running a callback that Java
+/// calls with no `try`, so that what it throws leaves the method calling it:
+/// the `callback.onCompletion(nullMetadata, e)` of `KafkaProducer#doSend`'s
+/// `catch (ApiException e)`, for a record that failed inside `send`, and
+/// `MockProducer.Completion#complete`. The I/O thread
+/// (`ProducerBatch#completeFutureAndFireCallbacks`) catches and logs instead,
+/// and does not enter it. A Rust callback's panic unwinds either way; the C
+/// binding reads the marker to treat an error its callback reports the same
+/// way. Entered only where a send fails and by the mock, never on the path of
+/// a record the producer takes. No Java counterpart (DoD #7): Java tells the
+/// two by where the `try` is.
+pub(crate) struct PropagatingCallback(bool);
+
+impl PropagatingCallback {
+    pub(crate) fn enter() -> Self {
+        Self(CALLBACK_FAILURE_PROPAGATES.replace(true))
+    }
+}
+
+impl Drop for PropagatingCallback {
+    /// Restores the thread's marker, also if the callback unwinds.
+    fn drop(&mut self) {
+        CALLBACK_FAILURE_PROPAGATES.set(self.0);
+    }
+}
+
+/// Whether the calling thread is inside a callback whose failure leaves the
+/// call that runs it ([`PropagatingCallback`]).
+#[cfg_attr(not(any(feature = "ffi", test)), expect(dead_code))]
+pub(crate) fn callback_failure_propagates() -> bool {
+    CALLBACK_FAILURE_PROPAGATES.get()
+}
+
+/// The words an inline delivery callback carries for one record.
+pub(crate) type InlineCallbackData = [usize; 3];
+
+/// Receives the completion of the records sent with an [`InlineCallback`]:
+/// one object for many records, each of which adds only its
+/// [`InlineCallbackData`]. No Java counterpart (DoD #7): it stands for the
+/// `Callback` object the C binding would otherwise allocate per record.
+pub(crate) trait InlineCallbackTarget: Send + Sync {
+    /// `Callback.onCompletion` for the record that carried `data`.
+    fn on_completion(&self, data: InlineCallbackData, metadata: Option<&RecordMetadata>, error: Option<&Error>);
+}
+
+/// A delivery callback that needs no allocation of its own: a shared target
+/// and the record's words. A batch keeps the target once and the words in the
+/// record's thunk (`ProducerBatch::try_append`).
+pub(crate) struct InlineCallback {
+    pub(crate) target: Arc<dyn InlineCallbackTarget>,
+    pub(crate) data: InlineCallbackData,
+}
+
+impl Callback for InlineCallback {
+    fn on_completion(self: Box<Self>, metadata: Option<&RecordMetadata>, error: Option<&Error>) {
+        self.target.on_completion(self.data, metadata, error);
+    }
+}
+
+/// The delivery callback of a record inside the producer: the user's boxed
+/// [`Callback`], or the inline form. Crate-internal; the public `send` takes
+/// a `Box<dyn Callback>`.
+pub(crate) enum RecordCallback {
+    Boxed(Box<dyn Callback>),
+    #[cfg_attr(not(any(feature = "ffi", test)), expect(dead_code))]
+    Inline(InlineCallback),
+}
+
+impl RecordCallback {
+    /// `Callback.onCompletion`.
+    pub(crate) fn on_completion(self, metadata: Option<&RecordMetadata>, error: Option<&Error>) {
+        match self {
+            RecordCallback::Boxed(callback) => callback.on_completion(metadata, error),
+            RecordCallback::Inline(callback) => callback.target.on_completion(callback.data, metadata, error),
+        }
+    }
+
+    /// The callback as a boxed [`Callback`], allocating for the inline form.
+    #[cfg_attr(not(feature = "ffi"), expect(dead_code))]
+    pub(crate) fn into_boxed(self) -> Box<dyn Callback> {
+        match self {
+            RecordCallback::Boxed(callback) => callback,
+            RecordCallback::Inline(callback) => Box::new(callback),
+        }
+    }
+}
+
+impl From<Box<dyn Callback>> for RecordCallback {
+    fn from(callback: Box<dyn Callback>) -> Self {
+        RecordCallback::Boxed(callback)
+    }
+}
+
+/// One call a [`RecordingInlineTarget`] recorded: the record's first word,
+/// its metadata and its error's message.
+#[cfg(test)]
+pub(crate) type RecordedCall = (usize, Option<RecordMetadata>, Option<String>);
+
+/// A test [`InlineCallbackTarget`] recording each call: the record's first
+/// word, its metadata and its error's message.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RecordingInlineTarget {
+    pub(crate) calls: std::sync::Mutex<Vec<RecordedCall>>,
+}
+
+#[cfg(test)]
+impl RecordingInlineTarget {
+    /// The inline callback of record `id` for `target`.
+    pub(crate) fn callback(target: &Arc<RecordingInlineTarget>, id: usize) -> RecordCallback {
+        let target: Arc<dyn InlineCallbackTarget> = Arc::clone(target) as Arc<dyn InlineCallbackTarget>;
+        RecordCallback::Inline(InlineCallback { target, data: [id, 0, 0] })
+    }
+
+    /// The calls so far, sorted by record id.
+    pub(crate) fn sorted_calls(&self) -> Vec<RecordedCall> {
+        let mut calls = self.calls.lock().unwrap().clone();
+        calls.sort_by_key(|(id, _, _)| *id);
+        calls
+    }
+}
+
+#[cfg(test)]
+impl InlineCallbackTarget for RecordingInlineTarget {
+    fn on_completion(&self, data: InlineCallbackData, metadata: Option<&RecordMetadata>, error: Option<&Error>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((data[0], metadata.cloned(), error.map(|e| e.message().to_string())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::common::TopicPartition;
+
+    /// The marker is set while a [`PropagatingCallback`] lives, nests, and is
+    /// restored when the callback unwinds, as when it returns.
+    #[test]
+    fn test_propagating_callback_marks_the_thread_until_dropped() {
+        assert!(!callback_failure_propagates());
+        {
+            let _outer = PropagatingCallback::enter();
+            assert!(callback_failure_propagates());
+            {
+                let _inner = PropagatingCallback::enter();
+                assert!(callback_failure_propagates());
+            }
+            assert!(callback_failure_propagates(), "the inner one restores the outer's");
+        }
+        assert!(!callback_failure_propagates());
+
+        let unwound = std::panic::catch_unwind(|| {
+            let _propagating = PropagatingCallback::enter();
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(unwound.is_err());
+        assert!(!callback_failure_propagates(), "restored by the unwind");
+    }
 
     #[test]
     fn new_calls_the_function_with_the_completion_arguments() {

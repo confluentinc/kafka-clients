@@ -70,6 +70,11 @@ impl PayloadClass for LocalCallbackError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a foreign callback error, or `NULL` when the error is another class or
+/// `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -103,6 +108,11 @@ pub unsafe extern "C" fn kafka_common_Error_local_callback_error(
 /// - `message` - The foreign error's text, or `NULL` for none.
 /// - `opaque` - The binding's pointer to the foreign error, handed back unchanged.
 ///
+/// # Returns
+///
+/// A new payload built from the foreign error's text and the binding's opaque pointer to
+/// it, which the payload does not own.
+///
 /// # Safety
 ///
 /// `message` must be `NULL` or a valid NUL-terminated string. `opaque` is never
@@ -120,6 +130,10 @@ pub unsafe extern "C" fn kafka_common_LocalCallbackError_new(
 }
 
 /// Returns the binding's opaque pointer, exactly as it was given.
+///
+/// # Returns
+///
+/// The binding's opaque pointer, exactly as it was given.
 ///
 /// # Safety
 ///
@@ -144,6 +158,10 @@ pub unsafe extern "C" fn kafka_common_LocalCallbackError_opaque(
 
 /// Returns the foreign error's text.
 ///
+/// # Returns
+///
+/// The foreign error's text.
+///
 /// # Safety
 ///
 /// `self_` must be a valid foreign-callback-error handle. The returned string is borrowed, valid
@@ -162,6 +180,10 @@ pub unsafe extern "C" fn kafka_common_LocalCallbackError_message(
 }
 
 /// Returns the display form of the error.
+///
+/// # Returns
+///
+/// The display form of the error.
 ///
 /// # Safety
 ///

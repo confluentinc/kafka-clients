@@ -590,7 +590,8 @@ public sealed class PublicAdminListTopicsTests
         {
             Interlocked.Increment(ref destroyed.Value);
             NativeMethods.ListTopicsResultDestroy(result, ref outErr);
-        }));
+        },
+        client: null));
     }
 
     private static bool Collected(WeakReference target, Func<bool> released)

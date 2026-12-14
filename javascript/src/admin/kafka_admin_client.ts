@@ -169,9 +169,9 @@ export type CloseArgs = {
  *
  * This class is thread-safe.
  *
- * @remarks Threads: see `Admin`. It keeps Node running until `close()`
- * *(deviation. Why: Node exits mid-`await` when nothing holds it)*: close
- * every one.
+ * @remarks Threads: see `Admin`. It keeps Node running until closed or
+ * collected *(deviation. Why: Node exits mid-`await` when nothing holds it)*:
+ * close it.
  */
 export class KafkaAdminClient implements Admin {
   readonly #handle: AdminHandle;

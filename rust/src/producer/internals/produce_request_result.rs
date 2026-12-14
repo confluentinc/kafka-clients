@@ -28,6 +28,8 @@ use tokio::sync::watch;
 use crate::common::Error;
 use crate::common::TopicPartition;
 use crate::common::record::internal::RecordBatch;
+use crate::common::utils::{SystemTime, Time};
+use crate::producer::internals::FutureRecordMetadata;
 
 /// The inner result data set when a produce request completes.
 #[derive(Clone)]
@@ -94,10 +96,39 @@ pub struct ProduceRequestResult {
     /// Java's `CompletableFuture` completes its dependants from `complete`.
     /// Empty, and so allocation-free, unless a dependant was registered.
     done_actions: Mutex<Vec<DoneAction>>,
+    /// The per-record fields of the batch's records, indexed by batch index:
+    /// what Java keeps in each record's `FutureRecordMetadata`. Holding them
+    /// here lets a record's future be this shared result plus an index, with
+    /// no allocation of its own (see [`FutureRecordMetadata`]).
+    records: Mutex<Vec<RecordSlot>>,
 }
 
 /// An action [`ProduceRequestResult::on_done`] registers.
 type DoneAction = Box<dyn FnOnce() + Send>;
+
+/// The fields of Java's `FutureRecordMetadata` that belong to one record.
+pub(crate) struct RecordSlot {
+    pub(crate) create_timestamp: i64,
+    pub(crate) serialized_key_size: i32,
+    pub(crate) serialized_value_size: i32,
+    pub(crate) time: &'static dyn Time,
+    /// Java's `nextRecordMetadata`: the record's future in a split batch.
+    pub(crate) next_record_metadata: Option<FutureRecordMetadata>,
+}
+
+impl RecordSlot {
+    /// A slot no future was created for: only filled when a caller creates
+    /// futures out of index order, which the batches never do.
+    fn unused() -> Self {
+        Self {
+            create_timestamp: RecordBatch::NO_TIMESTAMP,
+            serialized_key_size: -1,
+            serialized_value_size: -1,
+            time: &SystemTime,
+            next_record_metadata: None,
+        }
+    }
+}
 
 impl ProduceRequestResult {
     /// Create an instance of this class.
@@ -115,7 +146,33 @@ impl ProduceRequestResult {
             topic_partition,
             dependent_results: Mutex::new(Vec::new()),
             done_actions: Mutex::new(Vec::new()),
+            records: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Stores the per-record fields of the record at `batch_index`.
+    pub(crate) fn add_record(&self, batch_index: i32, slot: RecordSlot) {
+        let index = batch_index as usize;
+        let mut records = self.records.lock().unwrap();
+        if index == records.len() {
+            records.push(slot);
+        } else {
+            if index > records.len() {
+                records.resize_with(index, RecordSlot::unused);
+                records.push(slot);
+            } else {
+                records[index] = slot;
+            }
+        }
+    }
+
+    /// Runs `f` on the slot of the record at `batch_index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no record was added at `batch_index`.
+    pub(crate) fn with_record<R>(&self, batch_index: i32, f: impl FnOnce(&mut RecordSlot) -> R) -> R {
+        f(&mut self.records.lock().unwrap()[batch_index as usize])
     }
 
     /// Set the result of the produce request.

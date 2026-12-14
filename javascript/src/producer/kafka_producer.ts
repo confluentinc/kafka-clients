@@ -342,8 +342,10 @@ function serializerFailed(
  * code that called `send()` is mid-call). Records are batched and sent by the
  * client in the background; `send` resolves once the record has reached the
  * producer, with a future of the record's metadata. A producer keeps Node
- * running from its creation until `close()` closes it, and no garbage
- * collection closes one: close every producer (`close()`, or `await using`).
+ * running from its creation until `close()` closes it, or until it's garbage
+ * collected and destroyed, which no waiting call, pending future or delivery
+ * callback still to run allows: close every producer (`close()`, or
+ * `await using`).
  * *(deviation: Java's client threads are daemon threads, so a program can
  * exit with a client still open. Why: Node exits in the middle of an `await`
  * when nothing holds it, so this way no pending send is cut off.)*

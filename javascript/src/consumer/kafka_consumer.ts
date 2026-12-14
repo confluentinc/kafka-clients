@@ -94,11 +94,12 @@ let awaited: Prepared | null = null;
  * call made while `poll()` awaits a deserializer's Promise or seeks back,
  * which goes through *(deviation: Java's `poll()` holds the consumer until it
  * returns. Why: the deserializers run after the core's poll)*. A consumer
- * keeps Node running from its creation until `close()` closes it, and no
- * garbage collection closes one: close every consumer (`close()`, or `await
- * using`). *(deviation: Java's client threads are daemon threads, so a
- * program can exit with a client still open. Why: Node exits in the middle of
- * an `await` when nothing holds it, so this way no pending poll is cut off.)*
+ * keeps Node running from its creation until `close()` closes it, or until
+ * it's garbage collected and destroyed, as a producer does: close every
+ * consumer (`close()`, or `await using`). *(deviation: Java's client threads
+ * are daemon threads, so a program can exit with a client still open. Why:
+ * Node exits in the middle of an `await` when nothing holds it, so this way no
+ * pending poll is cut off.)*
  * Every consumer needs `group.protocol: 'consumer'`: the classic protocol is
  * not supported.
  */

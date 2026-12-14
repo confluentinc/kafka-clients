@@ -2169,6 +2169,13 @@ impl TransactionManager {
         self.reset_sequence_for_partition(topic_partition);
     }
 
+    /// Test seam: sets the producer id and epoch through the private
+    /// [`Self::set_producer_id_and_epoch`], so a partition's batches in flight become stale.
+    #[cfg(test)]
+    pub(crate) fn set_producer_id_and_epoch_for_test(&mut self, producer_id_and_epoch: ProducerIdAndEpoch) {
+        self.set_producer_id_and_epoch(producer_id_and_epoch);
+    }
+
     /// Moves to [`State::FatalError`].
     ///
     /// Corresponds to `transitionToFatalError(RuntimeException)`.
@@ -3431,6 +3438,20 @@ impl TransactionManager {
     #[doc(alias = "org.apache.kafka.clients.producer.internals.TransactionManager#hasInflightBatches")]
     pub(crate) fn has_inflight_batches(&mut self, topic_partition: &TopicPartition) -> bool {
         self.txn_partition_map.get_or_create(topic_partition).has_inflight_batches()
+    }
+
+    /// The entry tracking `topic_partition`, or `None` when there is none yet; never creates one.
+    ///
+    /// Rust-only: the read-only form of the lookups [`Self::has_inflight_batches`] and
+    /// [`Self::has_stale_producer_id_and_epoch`] make through `TxnPartitionMap#getOrCreate`, for
+    /// `RecordAccumulator::prepare_drain`, which looks at the partitions without draining them.
+    pub(crate) fn txn_partition_entry(&self, topic_partition: &TopicPartition) -> Option<&TxnPartitionEntry> {
+        // `contains` first: a miss in `get` formats its error message.
+        if self.txn_partition_map.contains(topic_partition) {
+            self.txn_partition_map.get(topic_partition).ok()
+        } else {
+            None
+        }
     }
 
     /// Whether `topic_partition` is still numbering under an older producer

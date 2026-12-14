@@ -39,8 +39,8 @@ pub struct kafka_common_ElectionType_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_ElectionType_e {
-    kafka_common_ElectionType_PREFERRED,
-    kafka_common_ElectionType_UNCLEAN,
+    kafka_common_ElectionType_PREFERRED = 0,
+    kafka_common_ElectionType_UNCLEAN = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_common_ElectionType_e`] returns beside the error it
@@ -82,6 +82,10 @@ pub(crate) unsafe fn value_of(election_type: *const kafka_common_ElectionType_t,
 
 /// Returns the `ElectionType.PREFERRED` singleton.
 ///
+/// # Returns
+///
+/// The `ElectionType.PREFERRED` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -93,6 +97,10 @@ pub extern "C" fn kafka_common_ElectionType_preferred() -> *const kafka_common_E
 
 /// Returns the `ElectionType.UNCLEAN` singleton.
 ///
+/// # Returns
+///
+/// The `ElectionType.UNCLEAN` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -103,6 +111,10 @@ pub extern "C" fn kafka_common_ElectionType_unclean() -> *const kafka_common_Ele
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -119,6 +131,10 @@ pub unsafe extern "C" fn kafka_common_ElectionType__enum(
 
 /// Returns the text form of the type (`toString()`): the constant's name.
 ///
+/// # Returns
+///
+/// The text form of the type (`toString()`): the constant's name.
+///
 /// # Safety
 ///
 /// `self_` must be a singleton returned by this module. The returned string is owned, freed with
@@ -132,6 +148,10 @@ pub unsafe extern "C" fn kafka_common_ElectionType_to_string(self_: *const kafka
 }
 
 /// Returns the wire-protocol value of the type (Java's `value` field).
+///
+/// # Returns
+///
+/// The wire-protocol value of the type (Java's `value` field).
 ///
 /// # Safety
 ///
@@ -149,6 +169,10 @@ pub unsafe extern "C" fn kafka_common_ElectionType_value(self_: *const kafka_com
 /// # Parameters
 ///
 /// - `value` - The wire-protocol value.
+///
+/// # Returns
+///
+/// The type whose wire-protocol value is `value` (`ElectionType.valueOf(byte value)`).
 ///
 /// # Errors
 ///
@@ -173,6 +197,10 @@ pub unsafe extern "C" fn kafka_common_ElectionType_value_of(
 }
 
 /// Returns every type in declaration order (`ElectionType.values()`).
+///
+/// # Returns
+///
+/// Every type in declaration order (`ElectionType.values()`).
 ///
 /// # Safety
 ///

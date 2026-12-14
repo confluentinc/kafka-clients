@@ -51,6 +51,11 @@ impl PayloadClass for ConsumerNoOffsetForPartitionError {
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `NoOffsetForPartitionException` error, or `NULL` when the error is
+/// another class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -84,6 +89,10 @@ pub unsafe extern "C" fn kafka_common_Error_consumer_no_offset_for_partition(
 ///
 /// - `partition` - The partition for which no offset is defined
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `partition` must be a valid topic-partition handle.
@@ -110,6 +119,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerNoOffsetForPartitionError_new(
 /// # Parameters
 ///
 /// - `partitions` - The partitions for which no offset is defined
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -159,6 +172,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerNoOffsetForPartitionError_partitio
 
 /// Returns the detail message of the error.
 ///
+/// # Returns
+///
+/// The detail message of the error.
+///
 /// # Safety
 ///
 /// `self_` must be a valid no-offset-for-partition handle.
@@ -178,6 +195,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerNoOffsetForPartitionError_message(
 
 /// Returns the cause of the error, or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error, or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid no-offset-for-partition handle.
@@ -196,6 +217,10 @@ pub unsafe extern "C" fn kafka_common_ConsumerNoOffsetForPartitionError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

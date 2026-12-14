@@ -35,6 +35,7 @@ use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::common::Cluster;
+use crate::ffi::client_gate::{CFunction, ClientGate};
 use crate::ffi::common::cluster::{box_cluster, kafka_common_Cluster_destroy, kafka_common_Cluster_t};
 use crate::ffi::common::metrics::Interface;
 use crate::ffi::ffi_guard;
@@ -114,6 +115,20 @@ pub(crate) unsafe fn take_partitioner(partitioner: *mut kafka_producer_Partition
     unsafe { Interface::take(partitioner as *mut Interface<SharedPartitioner>) }
 }
 
+/// Whether a `*mut` parameter is a C implementation, built by
+/// [`kafka_producer_Partitioner_new`], as opposed to the view of a built-in
+/// class (`__as_Partitioner`). Read before [`take_partitioner`] consumes it.
+///
+/// # Safety
+///
+/// `partitioner` must be NULL or a live handle; NULL panics with Java's
+/// `NullPointerException` text.
+pub(crate) unsafe fn partitioner_is_c(partitioner: *const kafka_producer_Partitioner_t) -> bool {
+    // SAFETY: Per this function's `# Safety`, `partitioner` is NULL or a live handle of this
+    // interface, as `is_owned` requires.
+    unsafe { Interface::is_owned(partitioner as *const Interface<SharedPartitioner>, "partitioner") }
+}
+
 /// Builds a view handle over a shared implementation; the view belongs to
 /// the class handle that caches it and is never destroyed on its own.
 pub(crate) fn partitioner_view(imp: Arc<SharedPartitioner>) -> Interface<SharedPartitioner> {
@@ -123,7 +138,23 @@ pub(crate) fn partitioner_view(imp: Arc<SharedPartitioner>) -> Interface<SharedP
 /// Adapts a shared implementation to the by-value `Box<dyn Partitioner>` the
 /// Rust producer and mock take, so the same C partitioner can be handed to
 /// several producers (Java shares the instance the same way).
-pub(crate) struct SharedPartitionerAdapter(pub(crate) Arc<SharedPartitioner>);
+///
+/// The second field is the producer's gate ([`ClientGate`]), for a C
+/// implementation only: every call of it enters the gate, after taking the
+/// partitioner's lock, so the producer's `_destroy` fails while one runs on
+/// another thread; once the producer's handle is destroyed, the C
+/// implementation is no longer called (its caller may free it), so a record
+/// still to be partitioned gets the invalid partition -1, which fails its
+/// send, and `close` does nothing.
+pub(crate) struct SharedPartitionerAdapter(pub(crate) Arc<SharedPartitioner>, pub(crate) Option<Arc<ClientGate>>);
+
+impl SharedPartitionerAdapter {
+    /// The adapter a producer holds: `gate` is the producer's gate, entered
+    /// when `is_c` (see [`partitioner_is_c`]).
+    pub(crate) fn for_producer(imp: &Arc<SharedPartitioner>, is_c: bool, gate: &Arc<ClientGate>) -> Self {
+        Self(Arc::clone(imp), is_c.then(|| Arc::clone(gate)))
+    }
+}
 
 impl Partitioner<GenericValue, GenericValue> for SharedPartitionerAdapter {
     fn configure(&mut self, configs: &HashMap<String, String>) {
@@ -139,18 +170,27 @@ impl Partitioner<GenericValue, GenericValue> for SharedPartitionerAdapter {
         value_bytes: Option<&[u8]>,
         cluster: &Cluster,
     ) -> i32 {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).partition(
-            topic,
-            key,
-            key_bytes,
-            value,
-            value_bytes,
-            cluster,
-        )
+        let partitioner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _entered = match &self.1 {
+            Some(gate) => match gate.enter(CFunction::Partitioner) {
+                Some(entered) => Some(entered),
+                None => return -1,
+            },
+            None => None,
+        };
+        partitioner.partition(topic, key, key_bytes, value, value_bytes, cluster)
     }
 
     fn close(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).close();
+        let partitioner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _entered = match &self.1 {
+            Some(gate) => match gate.enter(CFunction::Partitioner) {
+                Some(entered) => Some(entered),
+                None => return,
+            },
+            None => None,
+        };
+        partitioner.close();
     }
 }
 
@@ -548,7 +588,7 @@ mod tests {
         // SAFETY: Test code: `handle` is the owned handle above, not used again after
         // `take_partitioner` frees it.
         let shared = unsafe { take_partitioner(handle) };
-        let mut adapter = SharedPartitionerAdapter(Arc::clone(&shared));
+        let mut adapter = SharedPartitionerAdapter(Arc::clone(&shared), None);
         adapter.configure(&HashMap::new());
         let key = GenericValue::new(&7i32 as *const i32 as *mut c_void);
         assert_eq!(adapter.partition("topic", Some(&key), Some(b"ab"), None, None, &cluster()), 3);

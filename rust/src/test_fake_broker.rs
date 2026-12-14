@@ -77,13 +77,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::AddPartitionsToTxnRequestData;
+use crate::AddPartitionsToTxnResponseData;
 use crate::ApiVersionsRequestData;
 use crate::ConsumerGroupHeartbeatRequestData;
 use crate::ConsumerGroupHeartbeatResponseData;
+use crate::EndTxnRequestData;
+use crate::EndTxnResponseData;
 use crate::FetchRequestData;
 use crate::FetchResponseData;
 use crate::FindCoordinatorRequestData;
 use crate::FindCoordinatorResponseData;
+use crate::InitProducerIdResponseData;
 use crate::ListOffsetsRequestData;
 use crate::ListOffsetsResponseData;
 use crate::MetadataResponseData;
@@ -93,6 +98,7 @@ use crate::ProduceRequestData;
 use crate::ProduceResponseData;
 use crate::SaslAuthenticateResponseData;
 use crate::SaslHandshakeResponseData;
+use crate::add_partitions_to_txn_response_data::{AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult};
 use crate::api_message_type::ListenerType;
 use crate::common::Uuid;
 use crate::common::compress::Compression;
@@ -165,6 +171,9 @@ struct Shared {
     /// Whether `Produce` requests are acknowledged
     /// ([`FakeBroker::start_acknowledging_produce`]).
     acknowledge_produce: bool,
+    /// Whether the fake acts as the transaction coordinator
+    /// ([`FakeBroker::start_transactional`]).
+    transactions: bool,
     /// The member epoch of every `ConsumerGroupHeartbeat` received, in arrival
     /// order (only recorded when acting as the group coordinator).
     heartbeat_epochs: Mutex<Vec<i32>>,
@@ -185,8 +194,13 @@ struct Shared {
     connections: Mutex<Vec<JoinHandle<()>>>,
     /// How many `OffsetFetch` requests arrived.
     offset_fetch_requests: AtomicUsize,
+    /// How many records the acknowledged `Produce` requests carried, by their
+    /// batches' record counts.
+    produced_records: AtomicUsize,
     /// The committed offset `OffsetFetch` returns for every partition.
     committed_offset: Mutex<i64>,
+    /// The `committed` field of every `EndTxn` answered, in arrival order.
+    end_txns: Mutex<Vec<bool>>,
 }
 
 /// A request read from a connection, waiting for its turn to be answered.
@@ -218,22 +232,37 @@ impl FakeBroker {
     /// Binds `127.0.0.1:0` and serves every accepted connection. Metadata
     /// responses carry `cluster_id` and a single-partition `topic`.
     pub(crate) async fn start(cluster_id: &str, topic: &str) -> Self {
-        Self::start_inner(cluster_id, topic, false, false).await
+        Self::start_inner(cluster_id, topic, false, false, false).await
     }
 
     /// As [`Self::start`], and also acknowledges every `Produce` request that
     /// expects a response: each partition it carries succeeds, at base offset 0.
     pub(crate) async fn start_acknowledging_produce(cluster_id: &str, topic: &str) -> Self {
-        Self::start_inner(cluster_id, topic, false, true).await
+        Self::start_inner(cluster_id, topic, false, true, false).await
+    }
+
+    /// As [`Self::start_acknowledging_produce`], and also acts as the
+    /// transaction coordinator: `InitProducerId` hands out producer id 1 at
+    /// epoch 0, and every `AddPartitionsToTxn` (up to v3) and `EndTxn`
+    /// succeeds. Only the C FFI's tests use it.
+    #[cfg(feature = "ffi")]
+    pub(crate) async fn start_transactional(cluster_id: &str, topic: &str) -> Self {
+        Self::start_inner(cluster_id, topic, false, true, true).await
     }
 
     /// Like [`Self::start`], and also acts as the group coordinator (see the
     /// module docs): joins are answered, leave heartbeats are not.
     pub(crate) async fn start_with_group_coordinator(cluster_id: &str, topic: &str) -> Self {
-        Self::start_inner(cluster_id, topic, true, false).await
+        Self::start_inner(cluster_id, topic, true, false, false).await
     }
 
-    async fn start_inner(cluster_id: &str, topic: &str, group_coordinator: bool, acknowledge_produce: bool) -> Self {
+    async fn start_inner(
+        cluster_id: &str,
+        topic: &str,
+        group_coordinator: bool,
+        acknowledge_produce: bool,
+        transactions: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake broker");
         let addr = listener.local_addr().expect("fake broker address");
         let shared = Arc::new(Shared {
@@ -244,6 +273,7 @@ impl FakeBroker {
             fetch_answer: Mutex::new(None),
             group_coordinator,
             acknowledge_produce,
+            transactions,
             heartbeat_epochs: Mutex::new(Vec::new()),
             sasl_handshakes: AtomicUsize::new(0),
             sasl_handshakes_accepted: AtomicUsize::new(usize::MAX),
@@ -252,7 +282,9 @@ impl FakeBroker {
             expired_connections_killed: AtomicUsize::new(0),
             connections: Mutex::new(Vec::new()),
             offset_fetch_requests: AtomicUsize::new(0),
+            produced_records: AtomicUsize::new(0),
             committed_offset: Mutex::new(-1),
+            end_txns: Mutex::new(Vec::new()),
         });
         let seen = Arc::clone(&shared);
         let cluster_id = cluster_id.to_string();
@@ -360,6 +392,19 @@ impl FakeBroker {
     }
 
     /// How many `OffsetFetch` requests have arrived so far.
+    /// How many records the acknowledged `Produce` requests carried.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn produced_records(&self) -> usize {
+        self.shared.produced_records.load(Ordering::SeqCst)
+    }
+
+    /// The `committed` field of every `EndTxn` answered so far: `true` for a
+    /// commit, `false` for an abort.
+    #[cfg(feature = "ffi")]
+    pub(crate) fn end_txns(&self) -> Vec<bool> {
+        self.shared.end_txns.lock().expect("fake broker mutex poisoned").clone()
+    }
+
     pub(crate) fn offset_fetch_requests(&self) -> usize {
         self.shared.offset_fetch_requests.load(Ordering::SeqCst)
     }
@@ -561,7 +606,44 @@ async fn read_requests(
             if request.acks == 0 {
                 continue;
             }
+            seen.produced_records.fetch_add(record_count(&request), Ordering::SeqCst);
             let mut body = produce_response(&request);
+            Pending::Ready(serialize(RequestUtils::serialize(
+                response_header.data(),
+                response_header.header_version(),
+                &mut body,
+                version,
+            )))
+        } else if *header.api_key() == ApiKeys::INIT_PRODUCER_ID && seen.transactions {
+            let mut body = InitProducerIdResponseData::new();
+            body.set_error_code(Errors::None.code())
+                .set_producer_id(1)
+                .set_producer_epoch(0)
+                .set_throttle_time_ms(0);
+            Pending::Ready(serialize(RequestUtils::serialize(
+                response_header.data(),
+                response_header.header_version(),
+                &mut body,
+                version,
+            )))
+        } else if *header.api_key() == ApiKeys::ADD_PARTITIONS_TO_TXN && seen.transactions && version < 4 {
+            let request = AddPartitionsToTxnRequestData::read(&mut accessor, version)
+                .expect("fake broker: AddPartitionsToTxn body");
+            let mut body = add_partitions_to_txn_response(&request);
+            Pending::Ready(serialize(RequestUtils::serialize(
+                response_header.data(),
+                response_header.header_version(),
+                &mut body,
+                version,
+            )))
+        } else if *header.api_key() == ApiKeys::END_TXN && seen.transactions {
+            let request = EndTxnRequestData::read(&mut accessor, version).expect("fake broker: EndTxn body");
+            seen.end_txns
+                .lock()
+                .expect("fake broker mutex poisoned")
+                .push(request.committed());
+            let mut body = EndTxnResponseData::new();
+            body.set_error_code(Errors::None.code()).set_throttle_time_ms(0);
             Pending::Ready(serialize(RequestUtils::serialize(
                 response_header.data(),
                 response_header.header_version(),
@@ -636,6 +718,22 @@ fn serialize<E: std::fmt::Debug>(response: Result<ByteBufferAccessor, E>) -> Vec
     response.expect("fake broker: serialize response").into_buffer()
 }
 
+/// How many records the v2 batches of `request` hold: each batch's
+/// `recordsCount` (at byte 57 of its header), batch after batch.
+fn record_count(request: &ProduceRequestData) -> usize {
+    let mut count = 0;
+    for partition in request.topic_data.iter().flat_map(|topic| topic.partition_data.iter()) {
+        let Some(records) = &partition.records else { continue };
+        let mut at = 0;
+        while records.len() >= at + 61 {
+            let length = i32::from_be_bytes(records[at + 8..at + 12].try_into().unwrap());
+            count += i32::from_be_bytes(records[at + 57..at + 61].try_into().unwrap()) as usize;
+            at += 12 + length as usize;
+        }
+    }
+    count
+}
+
 /// A response in which every partition `request` carries succeeds, at base
 /// offset 0.
 fn produce_response(request: &ProduceRequestData) -> ProduceResponseData {
@@ -664,6 +762,33 @@ fn produce_response(request: &ProduceRequestData) -> ProduceResponseData {
         .collect();
     let mut data = ProduceResponseData::new();
     data.set_responses(topics);
+    data
+}
+
+/// Every partition of a v3-and-below `AddPartitionsToTxn` added.
+fn add_partitions_to_txn_response(request: &AddPartitionsToTxnRequestData) -> AddPartitionsToTxnResponseData {
+    let topics = request
+        .v3_and_below_topics
+        .iter()
+        .map(|topic| {
+            let partitions = topic
+                .partitions
+                .iter()
+                .map(|&index| {
+                    let mut partition = AddPartitionsToTxnPartitionResult::new();
+                    partition
+                        .set_partition_index(index)
+                        .set_partition_error_code(Errors::None.code());
+                    partition
+                })
+                .collect();
+            let mut result = AddPartitionsToTxnTopicResult::new();
+            result.set_name(topic.name.clone()).set_results_by_partition(partitions);
+            result
+        })
+        .collect();
+    let mut data = AddPartitionsToTxnResponseData::new();
+    data.set_results_by_topic_v3_and_below(topics);
     data
 }
 
