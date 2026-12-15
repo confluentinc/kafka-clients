@@ -177,6 +177,9 @@ public sealed class SafeProducerHandleTests
         Assert.True(closer.Join(s_deadline));
         Assert.True(completionThread.Join(s_deadline));
         Assert.False(probe.Ran);
+
+        // The producer stays referenced to here: unreferenced, a collection may destroy it before the last check.
+        GC.KeepAlive(producer);
     }
 
     private static Dictionary<string, object?> Config() => new Dictionary<string, object?>

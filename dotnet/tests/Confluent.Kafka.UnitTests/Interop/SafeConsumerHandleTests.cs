@@ -55,6 +55,7 @@ public sealed class SafeConsumerHandleTests
 
         Assert.False(handle.IsClosed);
         Assert.Equal(0, probe.Count);
+        GC.KeepAlive(handle);
     }
 
     [Fact]
@@ -70,6 +71,7 @@ public sealed class SafeConsumerHandleTests
 
         Assert.False(handle.IsClosed);
         Assert.Equal(0, probe.Count);
+        GC.KeepAlive(handle);
     }
 
     [Fact]
@@ -86,6 +88,7 @@ public sealed class SafeConsumerHandleTests
         TestTimeout.Run(consumer.Dispose, s_deadline);
         TestTimeout.Run(consumer.CloseSync, s_deadline);
         Assert.Equal(0, probe.Count);
+        GC.KeepAlive(handle);
     }
 
     [Fact]
@@ -193,6 +196,7 @@ public sealed class SafeConsumerHandleTests
         Assert.Null(closeFailure);
         Assert.False(handle.IsClosed);
         Assert.Equal(0, probe.Count);
+        GC.KeepAlive(handle);
     }
 
     [Fact]
@@ -219,6 +223,7 @@ public sealed class SafeConsumerHandleTests
         Assert.Null(closeFailure);
         Assert.False(handle.IsClosed);
         Assert.Equal(0, probe.Count);
+        GC.KeepAlive(handle);
     }
 
     [Fact]
