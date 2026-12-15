@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::common::Error;
+use crate::common::internals::thread_interrupt;
 use crate::consumer::internals::metrics::AsyncConsumerMetrics;
 
 use super::{ApplicationEvent, ApplicationEventEnvelope};
@@ -183,12 +184,37 @@ impl ApplicationEventHandler {
         self.event_notify.notify_one();
     }
 
+    /// Java's `addAndGet(event)` up to its wait: `add(event)`, then
+    /// `if (Thread.interrupted()) throw new InterruptException("Interrupted
+    /// waiting for results for application event " + event)`, so a call
+    /// interrupted before it waits fails even when the event completes at once
+    /// (`thread_interrupt`). The event is enqueued either way.
+    pub(crate) fn add_and_check_interrupt(&self, event: ApplicationEvent, now_ms: i64) -> Result<(), Error> {
+        // Java prints the event after `add` set its `enqueuedMs` to `now_ms`;
+        // `add` moves the event, so its text is taken first, and only in a
+        // call an interrupt can reach.
+        let event_text = thread_interrupt::can_be_interrupted().then(|| event.to_java_string(now_ms));
+        self.add(event, now_ms)?;
+        match thread_interrupt::check_interrupt(|_| {
+            format!(
+                "Interrupted waiting for results for application event {}",
+                event_text.unwrap_or_default()
+            )
+        }) {
+            Some(interrupt) => Err(interrupt),
+            None => Ok(()),
+        }
+    }
+
     /// Java: `addAndGet(event)`.
     ///
-    /// Enqueues the event and awaits the matching
-    /// [`oneshot::Receiver`] for the typed result. Callers pre-create
-    /// the receiver via [`super::CompletableEvent::make_completable_event`]
-    /// so the typed `T` parameter can flow without erasure.
+    /// Enqueues the event, checks the interrupt
+    /// ([`Self::add_and_check_interrupt`]) and awaits the matching
+    /// [`oneshot::Receiver`] for the typed result, Java's
+    /// `ConsumerUtils.getResult(event.future())`, an interrupt point. Callers
+    /// pre-create the receiver via
+    /// [`super::CompletableEvent::make_completable_event`] so the typed `T`
+    /// parameter can flow without erasure.
     ///
     /// If the receiver is dropped before completion (only possible if
     /// the bg task panicked / shut down without completing the event),
@@ -201,8 +227,8 @@ impl ApplicationEventHandler {
         now_ms: i64,
     ) -> Result<T, Error> {
         let event_name = event.type_name();
-        self.add(event, now_ms)?;
-        match receiver.await {
+        self.add_and_check_interrupt(event, now_ms)?;
+        match thread_interrupt::interruptible(receiver, thread_interrupt::cause_message).await? {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(err),
             Err(_recv_err) => Err(Error::local_illegal_state(format!(
@@ -353,6 +379,34 @@ mod tests {
         // `add_and_get::<()>` returns `Result<(), Error>`; both expects
         // unwrap the success path, no further assertion needed.
         send_task.await.expect("task ok").expect("add_and_get ok");
+    }
+
+    /// Java's `addAndGet` checks `Thread.interrupted()` after `add`: an
+    /// interrupted call enqueues the event and fails before it waits, even
+    /// when the event would complete at once.
+    #[tokio::test]
+    async fn add_and_get_checks_the_interrupt_after_the_add() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handler = ApplicationEventHandler::new(tx, Arc::new(Notify::new()));
+        let (handle, receiver, _erased) = CompletableEvent::make_completable_event::<()>(0);
+        let event = ApplicationEvent::CreateFetchRequests { handle };
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            thread_interrupt::scope(token, "interrupted", handler.add_and_get::<()>(event, receiver, 0)),
+        )
+        .await
+        .expect("no wait");
+        let error = result.expect_err("interrupted");
+        assert!(error.is_interrupt_error(), "{error:?}");
+        assert_eq!(
+            error.message(),
+            "Interrupted waiting for results for application event \
+             CreateFetchRequestsEvent{type=CREATE_FETCH_REQUESTS, enqueuedMs=0, deadlineMs=0}"
+        );
+        let env = rx.try_recv().expect("the event was enqueued first");
+        assert_eq!(env.event.type_name(), "CreateFetchRequests");
     }
 
     #[tokio::test]

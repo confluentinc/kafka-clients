@@ -80,6 +80,10 @@ pub(crate) unsafe fn destroy_supported_version_range_element(element: *mut c_voi
 /// - `min_version` - The minimum version value.
 /// - `max_version` - The maximum version value.
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` Raised when the condition described above
@@ -108,6 +112,10 @@ pub unsafe extern "C" fn kafka_admin_SupportedVersionRange_new(
 
 /// Returns the minimum version value.
 ///
+/// # Returns
+///
+/// The minimum version value.
+///
 /// # Safety
 ///
 /// `self_` must be a valid supported-version-range handle.
@@ -123,6 +131,10 @@ pub unsafe extern "C" fn kafka_admin_SupportedVersionRange_min_version(
 
 /// Returns the maximum version value.
 ///
+/// # Returns
+///
+/// The maximum version value.
+///
 /// # Safety
 ///
 /// `self_` must be a valid supported-version-range handle.
@@ -137,6 +149,10 @@ pub unsafe extern "C" fn kafka_admin_SupportedVersionRange_max_version(
 }
 
 /// Returns the text form of the range.
+///
+/// # Returns
+///
+/// The text form of the range.
 ///
 /// # Safety
 ///

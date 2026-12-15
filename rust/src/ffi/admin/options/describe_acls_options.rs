@@ -70,6 +70,10 @@ fn boxed(options: DescribeAclsOptions) -> *mut kafka_admin_DescribeAclsOptions_t
 
 /// `new DescribeAclsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

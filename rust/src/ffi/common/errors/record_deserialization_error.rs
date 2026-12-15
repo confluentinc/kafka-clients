@@ -54,8 +54,8 @@ pub struct kafka_common_RecordDeserializationError_DeserializationErrorOrigin_t 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_RecordDeserializationError_DeserializationErrorOrigin_e {
-    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_KEY,
-    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_VALUE,
+    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_KEY = 0,
+    kafka_common_RecordDeserializationError_DeserializationErrorOrigin_VALUE = 1,
 }
 
 /// The value an `_err` twin returning [`kafka_common_RecordDeserializationError_DeserializationErrorOrigin_e`] returns beside the error it
@@ -108,6 +108,10 @@ pub(crate) unsafe fn origin_value_of(
 
 /// Returns the `DeserializationExceptionOrigin.KEY` singleton.
 ///
+/// # Returns
+///
+/// The `DeserializationExceptionOrigin.KEY` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -120,6 +124,10 @@ pub extern "C" fn kafka_common_RecordDeserializationError_DeserializationErrorOr
 
 /// Returns the `DeserializationExceptionOrigin.VALUE` singleton.
 ///
+/// # Returns
+///
+/// The `DeserializationExceptionOrigin.VALUE` singleton.
+///
 /// # Safety
 ///
 /// The returned singleton is static, never freed, and comparable with `==`.
@@ -131,6 +139,10 @@ pub extern "C" fn kafka_common_RecordDeserializationError_DeserializationErrorOr
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -146,6 +158,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_Deserialization
 }
 
 /// Returns `toString()`, Java's inherited `Enum.toString()`: the constant's name.
+///
+/// # Returns
+///
+/// `toString()`, Java's inherited `Enum.toString()`: the constant's name.
 ///
 /// # Safety
 ///
@@ -219,6 +235,11 @@ unsafe fn payload<'a>(
 ///
 /// - `error` - The error handle, or `NULL`.
 ///
+/// # Returns
+///
+/// The payload of a `RecordDeserializationException` error, or `NULL` when the error is
+/// another class or `NULL`.
+///
 /// # Safety
 ///
 /// `error` must be a valid error handle, or `NULL`.
@@ -261,6 +282,10 @@ pub unsafe extern "C" fn kafka_common_Error_record_deserialization(
 /// - `value_buffer` - The raw value; `data == NULL` is Java's null.
 /// - `headers` - The record's headers, or `NULL` for Java's null.
 /// - `message` - The detail message.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -351,6 +376,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_with_source(
 
 /// Returns whether the key or the value failed to deserialize (`origin()`).
 ///
+/// # Returns
+///
+/// Whether the key or the value failed to deserialize (`origin()`).
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-deserialization handle. The returned singleton is static, never freed, and comparable with `==`.
@@ -368,6 +397,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_origin(
 }
 
 /// Returns the partition of the record (`topicPartition()`).
+///
+/// # Returns
+///
+/// The partition of the record (`topicPartition()`).
 ///
 /// # Safety
 ///
@@ -389,6 +422,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_topic_partition
 
 /// Returns the offset of the record (`offset()`).
 ///
+/// # Returns
+///
+/// The offset of the record (`offset()`).
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-deserialization handle.
@@ -405,6 +442,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_offset(
 }
 
 /// Returns the timestamp of the record (`timestamp()`).
+///
+/// # Returns
+///
+/// The timestamp of the record (`timestamp()`).
 ///
 /// # Safety
 ///
@@ -423,6 +464,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_timestamp(
 
 /// Returns the timestamp type of the record (`timestampType()`).
 ///
+/// # Returns
+///
+/// The timestamp type of the record (`timestampType()`).
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-deserialization handle. The returned singleton is static, never freed, and comparable with `==`.
@@ -440,6 +485,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_timestamp_type(
 }
 
 /// Returns the raw key (`keyBuffer()`); `data` is `NULL` for Java's null.
+///
+/// # Returns
+///
+/// The raw key (`keyBuffer()`); `data` is `NULL` for Java's null.
 ///
 /// # Safety
 ///
@@ -461,6 +510,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_key_buffer(
 
 /// Returns the raw value (`valueBuffer()`); `data` is `NULL` for Java's null.
 ///
+/// # Returns
+///
+/// The raw value (`valueBuffer()`); `data` is `NULL` for Java's null.
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-deserialization handle. The returned view is borrowed,
@@ -480,6 +533,11 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_value_buffer(
 }
 
 /// Returns the record's headers (`headers()`), or `NULL` for Java's null. Read them through
+/// `kafka_common_header_internals_RecordHeaders__as_Headers`.
+///
+/// # Returns
+///
+/// The record's headers (`headers()`), or `NULL` for Java's null. Read them through
 /// `kafka_common_header_internals_RecordHeaders__as_Headers`.
 ///
 /// # Safety
@@ -505,6 +563,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_headers(
 
 /// Returns the detail message of the error (`getMessage()`).
 ///
+/// # Returns
+///
+/// The detail message of the error (`getMessage()`).
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-deserialization handle. The returned string is borrowed,
@@ -525,6 +587,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_message(
 
 /// Returns the cause of the error (`getCause()`), or `NULL` if there is none.
 ///
+/// # Returns
+///
+/// The cause of the error (`getCause()`), or `NULL` if there is none.
+///
 /// # Safety
 ///
 /// `self_` must be a valid record-deserialization handle. The returned handle is borrowed,
@@ -544,6 +610,10 @@ pub unsafe extern "C" fn kafka_common_RecordDeserializationError_source(
 }
 
 /// Returns the text form of the error.
+///
+/// # Returns
+///
+/// The text form of the error.
 ///
 /// # Safety
 ///

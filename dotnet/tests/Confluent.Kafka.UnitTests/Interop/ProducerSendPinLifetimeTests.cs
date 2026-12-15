@@ -472,6 +472,7 @@ public sealed class ProducerSendPinLifetimeTests
             .GetField("_reporter", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetValue(producer)!;
         TestTimeout.Dispose(producer);
+        handle.Dispose();
         Assert.True(handle.IsClosed);
 
         AsyncDeliveryState state = new AsyncDeliveryState(reporter, null, null, Topic, 0, CancellationToken.None);

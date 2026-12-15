@@ -41,13 +41,13 @@ pub struct kafka_common_metrics_TimeUnit_t {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum kafka_common_metrics_TimeUnit_e {
-    kafka_common_metrics_TimeUnit_NANOSECONDS,
-    kafka_common_metrics_TimeUnit_MICROSECONDS,
-    kafka_common_metrics_TimeUnit_MILLISECONDS,
-    kafka_common_metrics_TimeUnit_SECONDS,
-    kafka_common_metrics_TimeUnit_MINUTES,
-    kafka_common_metrics_TimeUnit_HOURS,
-    kafka_common_metrics_TimeUnit_DAYS,
+    kafka_common_metrics_TimeUnit_NANOSECONDS = 0,
+    kafka_common_metrics_TimeUnit_MICROSECONDS = 1,
+    kafka_common_metrics_TimeUnit_MILLISECONDS = 2,
+    kafka_common_metrics_TimeUnit_SECONDS = 3,
+    kafka_common_metrics_TimeUnit_MINUTES = 4,
+    kafka_common_metrics_TimeUnit_HOURS = 5,
+    kafka_common_metrics_TimeUnit_DAYS = 6,
 }
 
 /// The value an `_err` twin returning [`kafka_common_metrics_TimeUnit_e`] returns beside the error it
@@ -101,6 +101,10 @@ pub(crate) unsafe fn value_of(unit: *const kafka_common_metrics_TimeUnit_t, para
 }
 
 /// Returns `TimeUnit.NANOSECONDS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TimeUnit.NANOSECONDS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_TimeUnit_nanoseconds() -> *const kafka_common_metrics_TimeUnit_t {
@@ -108,6 +112,10 @@ pub extern "C" fn kafka_common_metrics_TimeUnit_nanoseconds() -> *const kafka_co
 }
 
 /// Returns `TimeUnit.MICROSECONDS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TimeUnit.MICROSECONDS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_TimeUnit_microseconds() -> *const kafka_common_metrics_TimeUnit_t {
@@ -115,6 +123,10 @@ pub extern "C" fn kafka_common_metrics_TimeUnit_microseconds() -> *const kafka_c
 }
 
 /// Returns `TimeUnit.MILLISECONDS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TimeUnit.MILLISECONDS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_TimeUnit_milliseconds() -> *const kafka_common_metrics_TimeUnit_t {
@@ -122,6 +134,10 @@ pub extern "C" fn kafka_common_metrics_TimeUnit_milliseconds() -> *const kafka_c
 }
 
 /// Returns `TimeUnit.SECONDS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TimeUnit.SECONDS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_TimeUnit_seconds() -> *const kafka_common_metrics_TimeUnit_t {
@@ -129,6 +145,10 @@ pub extern "C" fn kafka_common_metrics_TimeUnit_seconds() -> *const kafka_common
 }
 
 /// Returns `TimeUnit.MINUTES`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TimeUnit.MINUTES`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_TimeUnit_minutes() -> *const kafka_common_metrics_TimeUnit_t {
@@ -136,6 +156,10 @@ pub extern "C" fn kafka_common_metrics_TimeUnit_minutes() -> *const kafka_common
 }
 
 /// Returns `TimeUnit.HOURS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TimeUnit.HOURS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_TimeUnit_hours() -> *const kafka_common_metrics_TimeUnit_t {
@@ -143,6 +167,10 @@ pub extern "C" fn kafka_common_metrics_TimeUnit_hours() -> *const kafka_common_m
 }
 
 /// Returns `TimeUnit.DAYS`, a static singleton never freed.
+///
+/// # Returns
+///
+/// `TimeUnit.DAYS`, a static singleton never freed.
 #[ffi_guard]
 #[unsafe(no_mangle)]
 pub extern "C" fn kafka_common_metrics_TimeUnit_days() -> *const kafka_common_metrics_TimeUnit_t {
@@ -150,6 +178,10 @@ pub extern "C" fn kafka_common_metrics_TimeUnit_days() -> *const kafka_common_me
 }
 
 /// Returns the C enumerator of a singleton, for a `switch`.
+///
+/// # Returns
+///
+/// The C enumerator of a singleton, for a `switch`.
 ///
 /// # Safety
 ///
@@ -165,6 +197,10 @@ pub unsafe extern "C" fn kafka_common_metrics_TimeUnit__enum(
 }
 
 /// Returns the Java constant name.
+///
+/// # Returns
+///
+/// The Java constant name.
 ///
 /// # Safety
 ///

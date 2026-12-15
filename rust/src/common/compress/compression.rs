@@ -290,7 +290,13 @@ impl Compression {
                 // is accepted and validated but does not affect compression output.
                 // All data is compressed at lz4_flex's single default level, which is
                 // equivalent to Java's default LZ4 fast compressor.
-                let encoder = lz4_flex::frame::FrameEncoder::new(writer);
+                //
+                // The block size is 64 KiB, as `Lz4BlockOutputStream#BLOCKSIZE_64KB` that Java
+                // always writes: left to `BlockSize::Auto`, lz4_flex would choose it from the
+                // length of the first write, and a whole staged batch written at once would get
+                // 256 KiB or 4 MiB blocks, which every reader must then allocate for.
+                let frame_info = lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max64KB);
+                let encoder = lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, writer);
                 Ok(CompressingWriter::Lz4(encoder))
             },
             #[cfg(feature = "zstd")]

@@ -57,8 +57,8 @@ namespace Confluent.Kafka.Producer;
 /// faults. An error from <c>Send</c> does not prove that the callback will
 /// not fire: a record that reached the accumulator before the send failed (a transactional
 /// producer's send outside a transaction) still fires it once. A record that <c>Close</c> fails while it
-/// waits for metadata or buffer memory ("Producer closed while send in progress") fires nothing, as in
-/// Java.
+/// waits for metadata ("Producer closed while send in progress") or buffer memory ("Producer closed while
+/// allocating memory") fires nothing, as in Java.
 /// </para>
 /// <para>
 /// <b>Inside it.</b> Sending again is supported. <c>Get()</c> on the record's own future never returns, as

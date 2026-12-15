@@ -43,6 +43,21 @@ test('an owned type never destroyed nor consumed is a finding', () => {
   ]);
 });
 
+test('a doc that tells the constructors apart consumes the handle of the one native/ calls', () => {
+  // The send takes over the handle of the constructor native/ calls.
+  let r = runN(RULE, {
+    'confluent_kafka_bindings.h': HEADER.replace(' (consumed)', ': one from kafka_x_Callback_new_err is consumed by the call'),
+  });
+  assert.deepEqual(findings(r), [], r.text);
+  // Only another constructor's handle is consumed: this one stays native/'s to destroy.
+  r = runN(RULE, {
+    'confluent_kafka_bindings.h': HEADER.replace(' (consumed)', ': one from kafka_x_Callback_new_other_err is consumed by the call'),
+  });
+  assert.deepEqual(findings(r), [
+    'kafka_x_Callback_t: native/ receives it owned (from kafka_x_Callback_new_err, native/producer.c:33) but never destroys it (kafka_x_Callback_destroy / kafka_x_Callback_destroy_err) nor hands it to a call that consumes it',
+  ]);
+});
+
 test("a destroy counts in a descriptor table's destroy row only, never in a comment", () => {
   const without = PRODUCER_C.replace('    FFI_DISCARD(kafka_x_Thing_destroy_err(value, &ffi_err));\n', '');
   // Named only by a comment: still never destroyed.

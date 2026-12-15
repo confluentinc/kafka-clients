@@ -1499,17 +1499,33 @@ const ERROR_STATE = 'Cannot execute transactional method because we are in an er
   120_000,
 );
 
-// Pins the deviation README, Transactions ("The callbacks") documents: once
-// the commit or abort has succeeded, the wait for the callbacks has no time
-// limit, where Java's call throws TimeoutError after max.block.ms.
+// README, Transactions ("The callbacks"): as in Java, max.block.ms also bounds
+// the wait for the callbacks of the transaction's records. A commit or abort
+// whose callback is slower rejects with TimeoutError although the broker has
+// ended the transaction, only that call may be retried, and the retry
+// resolves once the callback has settled.
 (SKIP_PLAINTEXT_ONLY ? test.skip : test)(
-  'commitTransaction() and abortTransaction() wait past max.block.ms for a slow send callback, and resolve after it',
+  'commitTransaction() and abortTransaction() time out after max.block.ms while a send callback is pending, and a retry resolves after it',
   async () => {
     const [topic] = await newTopic('slow-callback');
     const producer = transactional({ 'max.block.ms': 1000 });
+    const calls = /** @type {const} */ ([
+      [
+        'commitTransaction',
+        'abortTransaction',
+        'Timeout expired after 1000ms while awaiting EndTxn(true). CommitTransaction timed out - ' +
+          'did not complete EndTxn with the transaction coordinator within max.block.ms',
+      ],
+      [
+        'abortTransaction',
+        'commitTransaction',
+        'Timeout expired after 1000ms while awaiting EndTxn(false). AbortTransaction timed out - ' +
+          'did not complete EndTxn(abort) with the transaction coordinator within max.block.ms',
+      ],
+    ]);
     try {
       await producer.initTransactions();
-      for (const method of /** @type {const} */ (['commitTransaction', 'abortTransaction'])) {
+      for (const [method, other, message] of calls) {
         await producer.beginTransaction();
         let finished = false;
         await producer.send({
@@ -1520,14 +1536,33 @@ const ERROR_STATE = 'Cannot execute transactional method because we are in an er
           },
         });
         const start = Date.now();
-        await producer[method]();
-        const elapsed = Date.now() - start;
+        await assert.rejects(producer[method](), { constructor: TimeoutError, message });
+        assert.equal(finished, false, `${method} timed out after the callback settled`);
+        // Only the call that timed out may be retried.
+        await assert.rejects(producer[other](), {
+          constructor: IllegalStateError,
+          message: `Cannot attempt operation \`${other}\` because the previous call to \`${method}\` timed out and must be retried`,
+        });
+        // Each retry has max.block.ms of its own; the one the callback settles in resolves.
+        for (;;) {
+          try {
+            await producer[method]();
+            break;
+          } catch (e) {
+            assert.ok(e instanceof TimeoutError, String(e));
+            assert.ok(Date.now() - start < 30_000, `${method} still times out after 30 s`);
+          }
+        }
         assert.equal(finished, true, `${method} resolved before the callback settled`);
-        assert.ok(elapsed > 1000, `${method} resolved after ${elapsed} ms`);
       }
     } finally {
       await producer.close({ timeout: 0 });
     }
+    // The commit that timed out had committed, and the abort had aborted.
+    assert.deepEqual(
+      (await read(topic, 'read_committed', 1)).map(([, value]) => value),
+      ['commitTransaction'],
+    );
   },
   120_000,
 );

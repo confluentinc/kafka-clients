@@ -136,6 +136,12 @@ interface ProducerStats {
   mockRecordsFreed: number;
   injectedMade: number;
   injectedFreed: number;
+  // Every client's destroys the core refused, and those deferred from the handle object's finalizer to the
+  // threadsafe function's call_js (native/callback_queue.c, the same counts in every client's stats).
+  destroysRefused: number;
+  destroysDeferred: number;
+  // The callbacks the drains right before a destroy ran.
+  lastDrainRan: number;
   // The C implementations of ConsumerGroupMetadata sendOffsetsToTransaction registers, made and freed.
   groupMetadataMade: number;
   groupMetadataFreed: number;
@@ -233,6 +239,12 @@ interface ConsumerStats {
   // The reports that waited for a callback's Promise, made and freed.
   deferralsMade: number;
   deferralsFreed: number;
+  // Every client's destroys the core refused, and those deferred from the handle object's finalizer to the
+  // threadsafe function's call_js (native/callback_queue.c, the same counts in every client's stats).
+  destroysRefused: number;
+  destroysDeferred: number;
+  // The callbacks the drains right before a destroy ran.
+  lastDrainRan: number;
 }
 
 /** A native admin client handle (native/admin.c), opaque to JavaScript. */
@@ -263,6 +275,12 @@ interface AdminStats {
   futuresFreed: number;
   waitsStarted: number;
   waitsCompleted: number;
+  // Every client's destroys the core refused, and those deferred from the handle object's finalizer to the
+  // threadsafe function's call_js (native/callback_queue.c, the same counts in every client's stats).
+  destroysRefused: number;
+  destroysDeferred: number;
+  // The callbacks the drains right before a destroy ran.
+  lastDrainRan: number;
 }
 
 /**
@@ -936,13 +954,18 @@ interface Native {
   adminStats(): AdminStats;
   // The counts of native/producer.c. Test-only.
   producerStats(): ProducerStats;
+  // Whether a send refused with the error the core makes with `message`
+  // (kind 'illegalStateError' an IllegalStateError, 'kafkaError' a bare KafkaError)
+  // still owes its delivery callback, as native/producer.c reads it. Test-only.
+  handoverOwesCallback(kind: 'illegalStateError' | 'kafkaError', message: string): boolean;
   // The counts of native/error.c. Test-only.
   errorStats(): ErrorStats;
   // Arms `times` (1 when left out) more failures of `step` of the addon, each
   // failing the next run of its site as its Node-API call failing would.
   // Test-only.
   faultNext(
-    step: 'notify' | 'metadata' | 'error' | 'slot' | 'partitions' | 'close' | 'enqueue' | 'value' | 'failure',
+    step:
+      'notify' | 'metadata' | 'error' | 'slot' | 'partitions' | 'close' | 'enqueue' | 'value' | 'failure' | 'drain' | 'lastdrain' | 'defer',
     times?: number,
   ): undefined;
   // Disarms every step, and returns the failures still armed, a name each. Test-only.

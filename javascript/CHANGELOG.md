@@ -28,7 +28,8 @@ included), a bare value of no overload's type refused with
 package imported from its own path (the root's namespaces are gone), `ExecutionError` from a failed
 `get()`, errors without `code` / `errorName` / `retriable` / `apiError`,
 Java's `long` as a `bigint` (`metadata.offset`, `metadata.timestamp`,
-`record.timestamp`), keys and values borrowed until `send()` settles, a producer keeping Node running until it is closed, no garbage-collection close, and Node.js 22.14 or
+`record.timestamp`), keys and values borrowed until `send()` settles, a client keeping Node running until it is closed or collected, a client nobody closes destroyed once
+collected (without blocking, and never while a call or a pending future of it waits), and Node.js 22.14 or
 newer.
 
 ### Packaging
@@ -144,10 +145,10 @@ newer.
   callback mark, as Java's mock doesn't. A serializer's error, an
   `ApiError` or a `TypeError` included, rejects the mock's `send()` as it is,
   as Java's mock serializes with no `try`. A mock keeps Node running until
-  it is closed, and a call made on a closed mock until that call settles, as
-  on a producer. A closed mock nothing
-  references is collected with its native mock, sends still waiting
-  included, and a refused record or an error given to the mock is released
+  it is closed, or until it is garbage collected and destroyed, and a call
+  made on a closed mock until that call settles, as on a producer. A mock
+  nothing references is collected with its native mock, closed or not, sends
+  still waiting included, and a refused record or an error given to the mock is released
   as soon as the core is done with it. `partitionsFor(null)` rejects with the
   C API's `TypeError`, where Java's mock answers `[]`. Its `Cluster`
   constructor and the telemetry calls are left out.
@@ -258,12 +259,12 @@ newer.
   `cause` is `TypeError('function must not be null')` or
   `TypeError('action must not be null')`.
 - A producer keeps Node running from its creation until `close()` closes it,
-  idle or not, as KafkaJS and 1.x do from `connect()` to `disconnect()`, and
-  no garbage collection closes one: a script that never calls `close()` never
-  exits on its own. Once closed, a producer no longer holds Node, and its
-  native client is released when it is garbage collected; a call made on a
-  closed producer keeps Node running until it settles, as Java's call
-  returns.
+  idle or not, as KafkaJS and 1.x do from `connect()` to `disconnect()`, or
+  until it is garbage collected and destroyed: a script that never calls
+  `close()` doesn't exit on its own until then. Once closed, a producer no
+  longer holds Node, and its native client is released when it is garbage
+  collected; a call made on a closed producer keeps Node running until it
+  settles, as Java's call returns.
 - Serializers: `new KafkaProducer({ configs, keySerializer, valueSerializer })`
   takes a `Serializer` (`common/serialization`) for each, or `null`: an
   object `{ serialize({ topic, headers, data }), close?() }`, Java's two
@@ -335,12 +336,9 @@ newer.
   `commitTransaction()` and `abortTransaction()`, each returning a Promise,
   `beginTransaction()` included *(deviation, as in Python: Java's returns at
   once)*, and none taking a timeout, as in Java: `max.block.ms` bounds each
-  call's work with the broker. Once a commit or abort has succeeded, it
-  waits with no time limit for the callbacks of the records it covers, so a
-  callback Promise that never settles keeps it pending *(deviation: Java's
-  times out after `max.block.ms`. Why: the core waits for every earlier send
-  callback's report with no time limit. Goes when: the core bounds that wait
-  by `max.block.ms`)*.
+  call. A commit or abort also waits, within `max.block.ms` as in Java, for
+  the callbacks of the records it covers: while a callback Promise is still
+  pending after it, the call rejects with `TimeoutError` and may be retried.
   A send is part of the transaction once its `send()` Promise has resolved.
   `commitTransaction()` waits for its delivery, so there's no need to await
   `future.get()` first. A send whose Promise hasn't resolved yet may be left
@@ -356,8 +354,8 @@ newer.
   "Transactional methods of KafkaProducer are not safe for concurrent
   access.", the core's answer, where Java's second `initTransactions()`,
   `commitTransaction()` or `abortTransaction()` shares the pending result;
-  a call made while a commit or abort waits for its callbacks is not
-  refused.
+  a call made while a commit or abort waits for its callbacks rejects with
+  Java's `IllegalStateError`, as after a timeout of that commit or abort.
   Inside one of a `KafkaProducer`'s send callbacks, before or after its
   first `await`, each of the five rejects at once with a `KafkaError` naming
   the call ("KafkaProducer.commitTransaction() invocation inside a callback
@@ -400,7 +398,8 @@ newer.
   `paused()`, `groupMetadata()`, `metrics()` and `wakeup()` answer at once.
   The consumer takes one call at a time, the core's
   `ConcurrentModificationError` passed through, `wakeup()` and `metrics()`
-  excepted. A consumer keeps Node running until `close()` closes it. Every
+  excepted. A consumer keeps Node running until `close()` closes it, or
+  until it is garbage collected and destroyed. Every
   consumer sets `group.protocol: 'consumer'`: the classic protocol, Java's
   default, is refused with the core's `UnsupportedOperationError`.
 - `ConsumerRecord` and `ConsumerRecords`, Java's, a `ConsumerRecord` a frozen
@@ -483,8 +482,9 @@ newer.
   `unregisterController`, each returning its `*Result` at once, as Java's
   does, with a `KafkaFuture` per key; a failed key rejects `get()` with an
   `ExecutionError` whose `cause` is its error. `close()` (no time limit),
-  `close(timeout)` and `[Symbol.asyncDispose]`; an open admin client keeps
-  Node running, as a producer does.
+  `close(timeout)` and `[Symbol.asyncDispose]`; an admin client keeps Node
+  running until it is closed, or until it is garbage collected and destroyed,
+  as a producer does.
 - Java's `*Options` classes, built with one object of their fields or through
   Java's setters, the `*Result` classes, and the value classes, with Java's
   `equals`, `hashCode` and `toString()`, and `toJSON()`. The seven `*Description`

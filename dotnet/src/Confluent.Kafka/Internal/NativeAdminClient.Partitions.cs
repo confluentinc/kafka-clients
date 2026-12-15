@@ -449,7 +449,7 @@ internal sealed partial class NativeAdminClient
                 futures.Add(
                     keys[i],
                     NativeFutureSource<ListOffsetsResult.ListOffsetsResultInfo>.Start(
-                        SafeKafkaFutureHandle.Owned(future), s_copyOutListOffsetsResultInfo, _flavour));
+                        SafeKafkaFutureHandle.Owned(future), s_copyOutListOffsetsResultInfo, _flavour, _handle));
             }
 
             return futures;

@@ -102,20 +102,17 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     private readonly SerdeDisposal? _serdes;
 
-    // Set once the destroy has returned and never cleared: from then on a Close or Dispose from any thread returns at
-    // once, as Python's closed check does.
-    private volatile bool _destroyed;
-    private readonly List<IntPtr> _recordBytes = new List<IntPtr>();
+    // Set once the teardown has closed the consumer, run the callbacks queued for it and stopped its pump, and never
+    // cleared: from then on a Close or Dispose from any thread returns at once, as Python's closed check does. The
+    // native consumer is destroyed later, by the garbage collector.
+    private volatile bool _tornDown;
+    // The mock's record bytes, with the polls holding a records handle and the batches left to the garbage collector,
+    // under its lock.
+    private readonly RecordBytes _recordBytes = new RecordBytes();
 
-    // The polls holding a records handle, each from inside its use until it has deserialized, and whether the teardown
-    // that destroyed the consumer while some held one handed them the deserializers: both under the _recordBytes lock.
-    private int _recordsHeld;
+    // Whether the teardown that closed the consumer while some poll held a records handle handed them the
+    // deserializers: under the _recordBytes lock.
     private bool _deserializersHandedOver;
-    private bool _recordBytesReleasable;
-
-    // The mock's batches left to the garbage collector, whose keys and values are in _recordBytes: under its lock.
-    private int _recordsRetained;
-    private Action? _releaseRetainedRecords;
 
     // Closing: a teardown that will close (a Dispose, or a close the core accepted). ClosePending: an explicit Close
     // begun while a call it does not wait for is in flight (its own thread's, or one made inside a callback), which
@@ -194,21 +191,22 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         _handle = handle;
         _groupIdDefined = groupIdDefined;
         _serdes = serdes;
-#pragma warning disable CKRDA0005 // Reports use the raw view: the destroy runs pending callbacks while this SafeHandle is being released.
+#pragma warning disable CKRDA0005 // Reports use the raw view: an async callback reports from a thread that does not own the SafeHandle.
         _reporter = new ConsumerCallbackReporter(handle.DangerousGetHandle(), PulseOwnerWaiters);
 #pragma warning restore CKRDA0005
         if (withPump)
         {
-            _pump = new CompletionThread(PumpThreadName, DrainOf(handle, _uses));
+            _pump = new CompletionThread(PumpThreadName, DrainOf(handle, _uses), CompletionThread.CallsInFlightOf(_uses));
         }
 
         handle.ReleaseAfterDestroy(AfterDestroy);
     }
 
-    private delegate void NativePartitionsCall(SafeConsumerHandle consumer, IntPtr partitions, ref IntPtr outErr);
+    private delegate void NativePartitionsCall(
+        SafeConsumerHandle consumer, IntPtr partitions, IntPtr cancellationToken, ref IntPtr outErr);
 
     private delegate void NativeSubscribeWithListener(
-        SafeConsumerHandle consumer, IntPtr subscription, IntPtr listener, ref IntPtr outErr);
+        SafeConsumerHandle consumer, IntPtr subscription, IntPtr listener, IntPtr cancellationToken, ref IntPtr outErr);
 
     internal SafeConsumerHandle Handle
     {
@@ -218,6 +216,10 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             return _handle;
         }
     }
+
+    // Whether the teardown has run: the consumer is closed and owes no callback, its native consumer left to the
+    // collector.
+    internal bool IsTornDown => _tornDown;
 
     internal ListenerRegistration? CurrentListenerRegistration => Volatile.Read(ref _listenerRegistration);
 
@@ -482,7 +484,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerSeekWithOffset(_handle, arguments.TopicPartition(topic, number), offset, ref outErr);
+            NativeMethods.ConsumerSeekWithOffset(_handle, arguments.TopicPartition(topic, number), offset, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -515,6 +517,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                 arguments.TopicPartition(topic, number),
                 arguments.OffsetAndMetadata(
                     offsetAndMetadata.Offset(), offsetAndMetadata.LeaderEpoch() ?? -1, offsetAndMetadata.Metadata()),
+                IntPtr.Zero,
                 ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
@@ -538,7 +541,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         {
             IntPtr outErr = IntPtr.Zero;
             sbyte present = NativeMethods.ConsumerCurrentLag(
-                _handle, arguments.TopicPartition(topic, number), out long lag, ref outErr);
+                _handle, arguments.TopicPartition(topic, number), out long lag, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return present != 0 ? lag : null;
         },
@@ -556,7 +559,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerCommitAsync(_handle, ref outErr);
+            NativeMethods.ConsumerCommitAsync(_handle, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -573,7 +576,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(_ => CommitWithRegistration(callback, emptyOffsets: false, callbackHandle =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerCommitAsyncWithCallback(_handle, callbackHandle, ref outErr);
+            NativeMethods.ConsumerCommitAsyncWithCallback(_handle, callbackHandle, IntPtr.Zero, ref outErr);
             return outErr;
         }));
     }
@@ -595,7 +598,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             CommitWithRegistration(callback, snapshot.Count == 0, callbackHandle =>
             {
                 IntPtr outErr = IntPtr.Zero;
-                NativeMethods.ConsumerCommitAsyncWithOffsetsCallback(_handle, map, callbackHandle, ref outErr);
+                NativeMethods.ConsumerCommitAsyncWithOffsetsCallback(_handle, map, callbackHandle, IntPtr.Zero, ref outErr);
                 return outErr;
             });
         });
@@ -692,7 +695,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         IntPtr records = QuerySync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            IntPtr polled = NativeMethods.ConsumerPoll(_handle, timeoutMs, ref outErr);
+            IntPtr polled = NativeMethods.ConsumerPoll(_handle, timeoutMs, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             HoldRecords();
             return polled;
@@ -746,7 +749,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return QuerySync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            IntPtr records = NativeMethods.ConsumerPoll(_handle, timeoutMs, ref outErr);
+            IntPtr records = NativeMethods.ConsumerPoll(_handle, timeoutMs, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             HoldRecords();
             try
@@ -790,6 +793,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                         _handle,
                         arguments.TopicPartition(position.Key.Topic(), position.Key.Partition()),
                         position.Value,
+                        IntPtr.Zero,
                         ref outErr);
                     ThrowIfWaitingCallFailed(ref outErr);
                 }
@@ -825,7 +829,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerSubscribeWithTopics(_handle, arguments.StringList(topicArray), ref outErr);
+            NativeMethods.ConsumerSubscribeWithTopics(_handle, arguments.StringList(topicArray), IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             SettleListener(null, subscribed: true, Unsubscribes(topicArray));
         });
@@ -849,7 +853,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerSubscribeWithPattern(_handle, arguments.SubscriptionPattern(patternText), ref outErr);
+            NativeMethods.ConsumerSubscribeWithPattern(_handle, arguments.SubscriptionPattern(patternText), IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             SettleListener(null, subscribed: true, notRegistered: false);
         });
@@ -886,7 +890,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                 try
                 {
                     IntPtr outErr = IntPtr.Zero;
-                    subscribe(_handle, nativeSubscription, listenerHandle, ref outErr);
+                    subscribe(_handle, nativeSubscription, listenerHandle, IntPtr.Zero, ref outErr);
                     called = true;
                     subscribed = outErr == IntPtr.Zero;
                     notRegistered |= KafkaException.RefusedBeforeRegistering(outErr);
@@ -921,7 +925,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr list = arguments.TopicPartitionList(snapshot);
             MockRecordSlots<TKey, TValue>.InCore[] inCore = slots.SnapshotInCore();
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerRebalance(mock, list, ref outErr);
+            NativeMethods.MockConsumerRebalance(mock, list, IntPtr.Zero, ref outErr);
             DiscardIfTheCoreDid(outErr, slots, inCore, partitions: null);
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
@@ -938,7 +942,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr list = arguments.TopicPartitionList(snapshot);
             MockRecordSlots<TKey, TValue>.InCore[] inCore = slots.SnapshotInCore();
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.MockConsumerLosePartitions(mock, list, ref outErr);
+            NativeMethods.MockConsumerLosePartitions(mock, list, IntPtr.Zero, ref outErr);
             DiscardIfTheCoreDid(outErr, slots, inCore, new HashSet<(string Topic, int Partition)>(snapshot));
             KafkaException.ThrowIfFfiFailed(ref outErr);
         });
@@ -1188,7 +1192,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(_ =>
         {
             IntPtr outErr = IntPtr.Zero;
-            NativeMethods.ConsumerUnsubscribe(_handle, ref outErr);
+            NativeMethods.ConsumerUnsubscribe(_handle, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -1660,8 +1664,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr topicPartition = arguments.TopicPartition(partition.Topic(), partition.Partition());
             long position = timeoutMs is long ms
-                ? NativeMethods.ConsumerPositionWithTimeout(_handle, topicPartition, ms, ref outErr)
-                : NativeMethods.ConsumerPosition(_handle, topicPartition, ref outErr);
+                ? NativeMethods.ConsumerPositionWithTimeout(_handle, topicPartition, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerPosition(_handle, topicPartition, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return position;
         });
@@ -1672,11 +1676,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             if (timeoutMs is long ms)
             {
-                NativeMethods.ConsumerCommitSyncWithTimeout(_handle, ms, ref outErr);
+                NativeMethods.ConsumerCommitSyncWithTimeout(_handle, ms, IntPtr.Zero, ref outErr);
             }
             else
             {
-                NativeMethods.ConsumerCommitSync(_handle, ref outErr);
+                NativeMethods.ConsumerCommitSync(_handle, IntPtr.Zero, ref outErr);
             }
 
             ThrowIfWaitingCallFailed(ref outErr);
@@ -1689,11 +1693,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr offsets = arguments.OffsetMap(snapshot);
             if (timeoutMs is long ms)
             {
-                NativeMethods.ConsumerCommitSyncWithOffsetsTimeout(_handle, offsets, ms, ref outErr);
+                NativeMethods.ConsumerCommitSyncWithOffsetsTimeout(_handle, offsets, ms, IntPtr.Zero, ref outErr);
             }
             else
             {
-                NativeMethods.ConsumerCommitSyncWithOffsets(_handle, offsets, ref outErr);
+                NativeMethods.ConsumerCommitSyncWithOffsets(_handle, offsets, IntPtr.Zero, ref outErr);
             }
 
             ThrowIfWaitingCallFailed(ref outErr);
@@ -1706,8 +1710,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr partitions = arguments.TopicPartitionList(snapshot);
             IntPtr map = timeoutMs is long ms
-                ? NativeMethods.ConsumerCommittedWithTimeout(_handle, partitions, ms, ref outErr)
-                : NativeMethods.ConsumerCommitted(_handle, partitions, ref outErr);
+                ? NativeMethods.ConsumerCommittedWithTimeout(_handle, partitions, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerCommitted(_handle, partitions, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return CopyCommitted(map, snapshot);
         });
@@ -1728,14 +1732,14 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             if (timeoutMs is long ms)
             {
                 map = beginning
-                    ? NativeMethods.ConsumerBeginningOffsetsWithTimeout(_handle, partitions, ms, ref outErr)
-                    : NativeMethods.ConsumerEndOffsetsWithTimeout(_handle, partitions, ms, ref outErr);
+                    ? NativeMethods.ConsumerBeginningOffsetsWithTimeout(_handle, partitions, ms, IntPtr.Zero, ref outErr)
+                    : NativeMethods.ConsumerEndOffsetsWithTimeout(_handle, partitions, ms, IntPtr.Zero, ref outErr);
             }
             else
             {
                 map = beginning
-                    ? NativeMethods.ConsumerBeginningOffsets(_handle, partitions, ref outErr)
-                    : NativeMethods.ConsumerEndOffsets(_handle, partitions, ref outErr);
+                    ? NativeMethods.ConsumerBeginningOffsets(_handle, partitions, IntPtr.Zero, ref outErr)
+                    : NativeMethods.ConsumerEndOffsets(_handle, partitions, IntPtr.Zero, ref outErr);
             }
 
             ThrowIfWaitingCallFailed(ref outErr);
@@ -1749,8 +1753,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr timestamps = arguments.LongMap(snapshot.Topics, snapshot.Partitions, snapshot.Timestamps, snapshot.Count);
             IntPtr map = timeoutMs is long ms
-                ? NativeMethods.ConsumerOffsetsForTimesWithTimeout(_handle, timestamps, ms, ref outErr)
-                : NativeMethods.ConsumerOffsetsForTimes(_handle, timestamps, ref outErr);
+                ? NativeMethods.ConsumerOffsetsForTimesWithTimeout(_handle, timestamps, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerOffsetsForTimes(_handle, timestamps, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return CopyOffsetsForTimes(map, snapshot);
         });
@@ -1765,8 +1769,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             IntPtr topicPointer = arguments.Utf8(topic);
             IntPtr list = timeoutMs is long ms
-                ? NativeMethods.ConsumerPartitionsForWithTimeout(_handle, topicPointer, ms, ref outErr)
-                : NativeMethods.ConsumerPartitionsFor(_handle, topicPointer, ref outErr);
+                ? NativeMethods.ConsumerPartitionsForWithTimeout(_handle, topicPointer, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerPartitionsFor(_handle, topicPointer, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return PartitionInfoListMarshal.CopyOutAndDestroy(list);
         });
@@ -1776,8 +1780,8 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         {
             IntPtr outErr = IntPtr.Zero;
             IntPtr map = timeoutMs is long ms
-                ? NativeMethods.ConsumerListTopicsWithTimeout(_handle, ms, ref outErr)
-                : NativeMethods.ConsumerListTopics(_handle, ref outErr);
+                ? NativeMethods.ConsumerListTopicsWithTimeout(_handle, ms, IntPtr.Zero, ref outErr)
+                : NativeMethods.ConsumerListTopics(_handle, IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
             return TopicPartitionInfoMapMarshal.CopyOutAndDestroy(map);
         });
@@ -1803,7 +1807,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         CallSync(arguments =>
         {
             IntPtr outErr = IntPtr.Zero;
-            call(_handle, arguments.TopicPartitionList(snapshot), ref outErr);
+            call(_handle, arguments.TopicPartitionList(snapshot), IntPtr.Zero, ref outErr);
             ThrowIfWaitingCallFailed(ref outErr);
         });
     }
@@ -1894,6 +1898,27 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         finally
         {
             ExitUse(owner);
+        }
+    }
+
+    // Runs what is queued until a drain runs nothing. The blocking close ran the callbacks it owed on this thread; one
+    // the consumer still owes when it is collected is run by its refused destroy.
+    private void DrainBeforeDestroy()
+    {
+        try
+        {
+            int ran;
+            do
+            {
+                IntPtr outErr = IntPtr.Zero;
+                ran = NativeMethods.ConsumerExecuteCallbacks(_handle, ref outErr);
+                KafkaException.ThrowIfFfiFailed(ref outErr);
+            }
+            while (ran > 0);
+        }
+        catch (Exception)
+        {
+            // The teardown goes on; the callback's failure was its own call's to report.
         }
     }
 
@@ -2060,7 +2085,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     private void CloseSync(IntPtr options)
     {
-        if (_destroyed)
+        if (_tornDown)
         {
             return;
         }
@@ -2084,7 +2109,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
 
         _closeGate.Wait();
-        bool destroyedBefore = _destroyed;
+        bool tornDownBefore = _tornDown;
         try
         {
             if (!TryBeginExplicitClose(CurrentThreadNumber()))
@@ -2097,11 +2122,11 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
                 IntPtr outErr = IntPtr.Zero;
                 if (options == IntPtr.Zero)
                 {
-                    NativeMethods.ConsumerClose(_handle, ref outErr);
+                    NativeMethods.ConsumerClose(_handle, IntPtr.Zero, ref outErr);
                 }
                 else
                 {
-                    NativeMethods.ConsumerCloseWithOptions(_handle, options, ref outErr);
+                    NativeMethods.ConsumerCloseWithOptions(_handle, options, IntPtr.Zero, ref outErr);
                 }
 
                 ReopenIfRefused(ref outErr);
@@ -2114,7 +2139,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
         finally
         {
-            ReleaseTheGateThenDisposeTheDeserializers(destroyedBefore);
+            ReleaseTheGateThenDisposeTheDeserializers(tornDownBefore);
         }
     }
 
@@ -2383,7 +2408,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         IntPtr block = Marshal.AllocHGlobal(header + Math.Max(data.Length, 1));
         lock (_recordBytes)
         {
-            _recordBytes.Add(block);
+            _recordBytes.Blocks.Add(block);
         }
 
         IntPtr bytes = block + header;
@@ -2392,10 +2417,31 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return block;
     }
 
+    // Runs on the thread that destroyed the collected consumer, the finalizer thread or the helper thread of a refused
+    // destroy: it waits for nothing. A pump still waiting, of a consumer never closed, is told to end.
     private void AfterDestroy()
     {
-        _destroyed = true;
         _reporter.MarkDestroyed();
+        ReleaseTheCallbacks();
+        _pump?.Stop();
+        _pump?.ReleaseNotifyOpaque();
+        lock (_recordBytes)
+        {
+            _recordBytes.Releasable = true;
+            if (_recordBytes.Held == 0 && _recordBytes.Retained == 0)
+            {
+                _recordBytes.Free();
+            }
+        }
+    }
+
+    // Releases what the core calls back through: the routing handle, the listener's registrations and the commit
+    // callbacks parked after a refused commit. The teardown does it once the consumer is closed and owes no callback,
+    // after which nothing reaches the native consumer any more (the calls are refused as closed, and a handle the user
+    // still holds refuses its blocking operations as after the destroy), so the core calls none of them again; the
+    // destroy does it for a consumer never closed.
+    private void ReleaseTheCallbacks()
+    {
         lock (_callbackHandleGate)
         {
             _callbackHandle?.Dispose();
@@ -2423,51 +2469,41 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             _parkedCommitCallbacks.Clear();
             _parkedCommitCallbacksReleased = true;
         }
-
-        _pump?.ReleaseNotifyOpaque();
-        lock (_recordBytes)
-        {
-            _recordBytesReleasable = true;
-            if (_recordsHeld == 0 && _recordsRetained == 0)
-            {
-                FreeRecordBytes();
-            }
-        }
     }
 
     // The deserializers are disposed after the close gate is released, as Python closes them outside its lifecycle
     // lock, so a deserializer's Dispose may wait for a thread parked on the gate, which then finds the consumer
-    // closed. Only the call whose teardown destroyed the consumer disposes them, on its own thread: that is decided
-    // before the release, after which a waiting close may destroy it. While a poll is still deserializing, that call
+    // closed. Only the call whose teardown closed the consumer disposes them, on its own thread: that is decided
+    // before the release, after which a waiting close may tear it down. While a poll is still deserializing, that call
     // hands them over instead and returns, and the last such poll disposes them once it has deserialized.
-    private void ReleaseTheGateThenDisposeTheDeserializers(bool destroyedBefore)
+    private void ReleaseTheGateThenDisposeTheDeserializers(bool tornDownBefore)
     {
-        bool destroyedByThisCall = !destroyedBefore && _destroyed;
+        bool tornDownByThisCall = !tornDownBefore && _tornDown;
         _closeGate.Release();
-        if (destroyedByThisCall && !HandTheDeserializersToThePolls())
+        if (tornDownByThisCall && !HandTheDeserializersToThePolls())
         {
             _serdes?.DisposeOnce();
         }
     }
 
     // The same for a close that runs asynchronously, which awaits an asynchronous deserializer's disposal.
-    private ValueTask ReleaseTheGateThenDisposeTheDeserializersAsync(bool destroyedBefore)
+    private ValueTask ReleaseTheGateThenDisposeTheDeserializersAsync(bool tornDownBefore)
     {
-        bool destroyedByThisCall = !destroyedBefore && _destroyed;
+        bool tornDownByThisCall = !tornDownBefore && _tornDown;
         _closeGate.Release();
-        return destroyedByThisCall && !HandTheDeserializersToThePolls() && _serdes is not null
+        return tornDownByThisCall && !HandTheDeserializersToThePolls() && _serdes is not null
             ? _serdes.DisposeOnceAsync()
             : default;
     }
 
-    // A poll takes its records inside its use, and the destroy runs only once the uses have ended while new ones are
-    // refused as closed, so after the destroy no poll takes records again and the count only falls: the teardown
+    // A poll takes its records inside its use, and the teardown runs only once the uses have ended while new ones are
+    // refused as closed, so after the teardown no poll takes records again and the count only falls: the teardown
     // and the last poll decide under one lock, and exactly one of them disposes.
     private bool HandTheDeserializersToThePolls()
     {
         lock (_recordBytes)
         {
-            _deserializersHandedOver = _recordsHeld != 0;
+            _deserializersHandedOver = _recordBytes.Held != 0;
             return _deserializersHandedOver;
         }
     }
@@ -2476,7 +2512,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
     {
         lock (_recordBytes)
         {
-            _recordsHeld++;
+            _recordBytes.Held++;
         }
     }
 
@@ -2544,10 +2580,10 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         {
             lock (_recordBytes)
             {
-                _recordsRetained++;
+                _recordBytes.Retained++;
             }
 
-            released = _releaseRetainedRecords ??= ReleaseRetainedRecords;
+            released = _recordBytes.ReleaseRetained;
         }
 
         if (batch.HandedOut)
@@ -2575,12 +2611,12 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         bool disposeTheDeserializers = false;
         lock (_recordBytes)
         {
-            _recordsHeld--;
-            if (_recordsHeld == 0)
+            _recordBytes.Held--;
+            if (_recordBytes.Held == 0)
             {
-                if (_recordBytesReleasable && _recordsRetained == 0)
+                if (_recordBytes.Releasable && _recordBytes.Retained == 0)
                 {
-                    FreeRecordBytes();
+                    _recordBytes.Free();
                 }
 
                 disposeTheDeserializers = _deserializersHandedOver;
@@ -2591,27 +2627,6 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         return disposeTheDeserializers;
     }
 
-    private void ReleaseRetainedRecords()
-    {
-        lock (_recordBytes)
-        {
-            _recordsRetained--;
-            if (_recordBytesReleasable && _recordsHeld == 0 && _recordsRetained == 0)
-            {
-                FreeRecordBytes();
-            }
-        }
-    }
-
-    private void FreeRecordBytes()
-    {
-        foreach (IntPtr block in _recordBytes)
-        {
-            Marshal.FreeHGlobal(block);
-        }
-
-        _recordBytes.Clear();
-    }
 
     internal void SetPollException(KafkaException? exception) =>
         CallMock((mock, _) =>
@@ -2973,12 +2988,12 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             IntPtr outErr = IntPtr.Zero;
             if (reason is null)
             {
-                NativeMethods.ConsumerEnforceRebalance(_handle, ref outErr);
+                NativeMethods.ConsumerEnforceRebalance(_handle, IntPtr.Zero, ref outErr);
             }
             else
             {
                 // Java's KIP-848 consumer only logs the reason, so a NUL in it is not refused.
-                NativeMethods.ConsumerEnforceRebalanceWithReason(_handle, arguments.Utf8(reason), ref outErr);
+                NativeMethods.ConsumerEnforceRebalanceWithReason(_handle, arguments.Utf8(reason), IntPtr.Zero, ref outErr);
             }
 
             KafkaException.ThrowIfFfiFailed(ref outErr);
@@ -2991,7 +3006,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
-        if (_destroyed)
+        if (_tornDown)
         {
             return;
         }
@@ -3003,7 +3018,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
 
         _closeGate.Wait();
-        bool destroyedBefore = _destroyed;
+        bool tornDownBefore = _tornDown;
         try
         {
             if (!TryBeginClose())
@@ -3032,7 +3047,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         }
         finally
         {
-            ReleaseTheGateThenDisposeTheDeserializers(destroyedBefore);
+            ReleaseTheGateThenDisposeTheDeserializers(tornDownBefore);
         }
     }
 
@@ -3073,7 +3088,7 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         IntPtr outErr = IntPtr.Zero;
         if (_pump is null)
         {
-            NativeMethods.ConsumerClose(_handle, ref outErr);
+            NativeMethods.ConsumerClose(_handle, IntPtr.Zero, ref outErr);
         }
         else
         {
@@ -3095,9 +3110,18 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
             _uses.WaitForNone();
             _pump.Dispose();
         }
+        else
+        {
+            // The consumer's _destroy runs no callback: what is queued runs here, first, once no call is in flight.
+            _uses.WaitForNone();
+            DrainBeforeDestroy();
+        }
 
-        _uses.WaitForNoneThenMarkDestroyed();
-        _handle.CloseExplicitly();
+        _uses.WaitForNone();
+        // No report is owed any more: the close ran every callback it owed.
+        _reporter.MarkDestroyed();
+        _tornDown = true;
+        ReleaseTheCallbacks();
         _onTornDown?.Invoke();
     }
 
@@ -3782,5 +3806,56 @@ internal sealed partial class NativeConsumer : IDisposable, IAsyncDisposable
         Beginning,
         End,
         Duration,
+    }
+
+    /// <summary>
+    /// The mock's record bytes: each key and value copied into an unmanaged block, freed once the consumer is
+    /// destroyed, no poll holds a records handle and every batch left to the garbage collector is released. A batch's
+    /// release refers to this alone, not to the consumer, so the records a user still holds keep the consumer from
+    /// nothing, the collector's destroy included.
+    /// </summary>
+    private sealed class RecordBytes
+    {
+        internal RecordBytes()
+        {
+            ReleaseRetained = OnRetainedReleased;
+        }
+
+        internal List<IntPtr> Blocks { get; } = new List<IntPtr>();
+
+        // The polls holding a records handle, each from inside its use until it has deserialized.
+        internal int Held { get; set; }
+
+        // The batches left to the garbage collector whose keys and values are in Blocks.
+        internal int Retained { get; set; }
+
+        // Set once the consumer is destroyed.
+        internal bool Releasable { get; set; }
+
+        // What a retained batch runs at its release.
+        internal Action ReleaseRetained { get; }
+
+        // Under the lock.
+        internal void Free()
+        {
+            foreach (IntPtr block in Blocks)
+            {
+                Marshal.FreeHGlobal(block);
+            }
+
+            Blocks.Clear();
+        }
+
+        private void OnRetainedReleased()
+        {
+            lock (this)
+            {
+                Retained--;
+                if (Releasable && Held == 0 && Retained == 0)
+                {
+                    Free();
+                }
+            }
+        }
     }
 }

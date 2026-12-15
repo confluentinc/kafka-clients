@@ -82,6 +82,10 @@ pub(crate) unsafe fn destroy_finalized_version_range_element(element: *mut c_voi
 /// - `min_version_level` - The minimum version level value.
 /// - `max_version_level` - The maximum version level value.
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` Raised when the condition described above
@@ -112,6 +116,10 @@ pub unsafe extern "C" fn kafka_admin_FinalizedVersionRange_new(
 
 /// Returns the minimum finalized version level.
 ///
+/// # Returns
+///
+/// The minimum finalized version level.
+///
 /// # Safety
 ///
 /// `self_` must be a valid finalized-version-range handle.
@@ -127,6 +135,10 @@ pub unsafe extern "C" fn kafka_admin_FinalizedVersionRange_min_version_level(
 
 /// Returns the maximum finalized version level.
 ///
+/// # Returns
+///
+/// The maximum finalized version level.
+///
 /// # Safety
 ///
 /// `self_` must be a valid finalized-version-range handle.
@@ -141,6 +153,10 @@ pub unsafe extern "C" fn kafka_admin_FinalizedVersionRange_max_version_level(
 }
 
 /// Returns the text form of the range.
+///
+/// # Returns
+///
+/// The text form of the range.
 ///
 /// # Safety
 ///

@@ -336,6 +336,10 @@ where
                     "Skipping fetching records for assigned partition {} because it is paused",
                     cf.partition
                 );
+                // The fetch gives up its next batch's decoding ahead while it
+                // is parked, so its slot goes to the partitions being read.
+                let mut cf = cf;
+                cf.park_decode_ahead();
                 state.paused_completed_fetches.push(cf);
                 fetch_buffer.set_next_in_line_fetch(None);
                 continue;
@@ -2205,6 +2209,130 @@ mod tests {
         // The next-in-line was re-enqueued into the buffer.
         assert!(!h.fetch_buffer.is_empty());
         assert!(!h.fetch_buffer.has_next_in_line_fetch());
+    }
+
+    /// Two compressed batches of three records each from `starting_offset`.
+    #[cfg(feature = "gzip")]
+    fn compressed_records(starting_offset: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        for batch in 0..2 {
+            let base = starting_offset + batch * 3;
+            let records: Vec<SimpleRecord> = (0..3)
+                .map(|i| {
+                    SimpleRecord::with_timestamp_key_value(0, None, Some(format!("value-{}", base + i).into_bytes()))
+                })
+                .collect();
+            let mr = MemoryRecords::with_records_with_magic_initial_offset_timestamp_type(
+                2,
+                base,
+                Compression::gzip().build(),
+                TimestampType::CreateTime,
+                &records,
+            );
+            out.extend_from_slice(mr.buffer());
+        }
+        out
+    }
+
+    /// A fetch parked because its partition is paused gives up its decoding
+    /// ahead and its decode slot, so with as many paused compressed fetches
+    /// as slots the partition being read still decodes ahead; and once the
+    /// partitions are resumed their records come back complete, in order,
+    /// decoded ahead again.
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn test_paused_fetches_give_their_decode_slots_to_the_partitions_read() {
+        const SLOTS: usize = 2;
+        let h = build_harness(3, IsolationLevel::ReadUncommitted);
+        let paused = [tp("topic-a", 0), tp("topic-a", 1)];
+        let readable = tp("topic-a", 2);
+        {
+            let mut guard = h.subs.lock().expect("lock");
+            guard
+                .assign_from_user(paused.iter().chain([&readable]).cloned().collect())
+                .unwrap();
+            for partition in paused.iter().chain([&readable]) {
+                guard.seek(partition, 0).unwrap();
+            }
+            for partition in &paused {
+                guard.pause(partition).unwrap();
+            }
+        }
+        let buffer = FetchBuffer::with_decode_slots(SLOTS);
+        buffer.add_all(
+            paused
+                .iter()
+                .chain([&readable])
+                .map(|partition| build_completed_fetch_with_raw_records(&h, partition.clone(), compressed_records(0))),
+        );
+        let mut held = Vec::new();
+        buffer.has_completed_fetches(|cf| {
+            held.push(cf.settled_decode_ahead_for_test());
+            false
+        });
+        assert_eq!(
+            vec![true, true, false],
+            held,
+            "the paused fetches arrived first and took the slots"
+        );
+
+        let mut offsets: HashMap<TopicPartition, Vec<i64>> = HashMap::new();
+        // A batch being decoded ahead is awaited, so the collect runs on a runtime.
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
+        let collect = |offsets: &mut HashMap<TopicPartition, Vec<i64>>| {
+            let fetch = runtime
+                .block_on(h.collector.collect_fetch(&buffer))
+                .expect("the records are valid");
+            for partition in paused.iter().chain([&readable]) {
+                offsets
+                    .entry(partition.clone())
+                    .or_default()
+                    .extend(offsets_of(&fetch, partition));
+            }
+        };
+        collect(&mut offsets);
+        assert_eq!(vec![0, 1, 2], offsets[&readable], "the readable partition is read");
+        assert_eq!(
+            Some((1, true)),
+            buffer.with_next_in_line_for_test(|cf| (
+                cf.decoded_ahead_batches_for_test(),
+                cf.settled_decode_ahead_for_test()
+            )),
+            "the partition read decoded its first batch ahead and decodes its second"
+        );
+        let mut held = Vec::new();
+        buffer.has_completed_fetches(|cf| {
+            held.push(cf.settled_decode_ahead_for_test());
+            false
+        });
+        assert_eq!(vec![false, false], held, "the parked fetches hold no decoding");
+        assert_eq!(0, buffer.wanting_decode_slot_for_test(), "nor want one while parked");
+
+        collect(&mut offsets);
+        assert_eq!(vec![0, 1, 2, 3, 4, 5], offsets[&readable], "{offsets:?}");
+        {
+            let mut guard = h.subs.lock().expect("lock");
+            for partition in &paused {
+                guard.resume(partition).unwrap();
+            }
+        }
+        let mut decoded_after_resume = 0;
+        for _ in 0..10 {
+            collect(&mut offsets);
+            decoded_after_resume = decoded_after_resume.max(
+                buffer
+                    .with_next_in_line_for_test(CompletedFetch::decoded_ahead_batches_for_test)
+                    .unwrap_or(0),
+            );
+        }
+        for partition in &paused {
+            assert_eq!(
+                vec![0, 1, 2, 3, 4, 5],
+                offsets[partition],
+                "{partition}: every record once, in order"
+            );
+        }
+        assert!(decoded_after_resume > 0, "a resumed fetch decodes ahead again");
     }
 
     /// Translated from `FetchCollectorTest.testFetchWithOffsetOutOfRange` —

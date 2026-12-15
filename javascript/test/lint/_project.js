@@ -147,12 +147,21 @@ const FIXME_MARK = 'FIX' + 'ME';
 /** javascript/CLAUDE.md as check-no-todo needs it: the file carrying the rule's own sentence, which it exempts. */
 const CLAUDE_MD = { 'CLAUDE.md': `No ${TODO_MARK} or ${FIXME_MARK}.\n` };
 
-/** The temporary directories made, removed when the test process exits. */
+/** The temporary directories made, removed once the test file is done. */
 /** @type {string[]} */
 const made = [];
-process.on('exit', () => {
-  for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
-});
+
+/** Removes the temporary directories made so far. */
+function removeMade() {
+  for (const dir of made.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// Under Jest, the test file's own afterAll removes them, whether its tests
+// passed or failed: the runner (test/jest_runner.mjs) ends each test file's
+// child with a signal, and a process a signal ends emits no 'exit'. The
+// 'exit' handler serves a run without Jest.
+if (typeof afterAll === 'function') afterAll(removeMade);
+process.on('exit', removeMade);
 
 /**
  * A new temporary directory holding `files` (relative path to text; `undefined` leaves one out); returns its path.

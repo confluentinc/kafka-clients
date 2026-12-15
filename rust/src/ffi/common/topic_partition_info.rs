@@ -110,6 +110,10 @@ pub(crate) fn box_topic_partition_info(info: TopicPartitionInfo) -> *mut kafka_c
 ///   preferred replica is the head of the list)
 /// - `isr` - the in-sync replicas
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// `leader` must be `NULL` or a valid node handle and each list a valid
@@ -149,6 +153,10 @@ pub unsafe extern "C" fn kafka_common_TopicPartitionInfo_new(
 /// - `isr` - the in-sync replicas
 /// - `elr` - the eligible leader replicas
 /// - `last_known_elr` - the last known eligible leader replicas.
+///
+/// # Returns
+///
+/// The new handle.
 ///
 /// # Safety
 ///
@@ -321,6 +329,11 @@ pub unsafe extern "C" fn kafka_common_TopicPartitionInfo_last_known_elr(
 }
 
 /// Returns `(partition=<id>, leader=<leader>, replicas=<nodes>, isr=<nodes>, elr=<nodes>, lastKnownElr=<nodes>)`, a
+/// `NULL` elr list printed as `N/A`.
+///
+/// # Returns
+///
+/// `(partition=<id>, leader=<leader>, replicas=<nodes>, isr=<nodes>, elr=<nodes>, lastKnownElr=<nodes>)`, a
 /// `NULL` elr list printed as `N/A`.
 ///
 /// # Safety

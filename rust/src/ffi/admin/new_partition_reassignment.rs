@@ -70,6 +70,10 @@ pub(crate) fn box_new_partition_reassignment(
 /// - `target_replicas` - the broker ids of the target replicas, a borrowed list of
 ///   `const int32_t *`, copied; `NULL` reads as empty.
 ///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
+///
 /// # Errors
 ///
 /// - `kafka_common_Error_is_local_illegal_argument_error` if no replicas are supplied
@@ -110,6 +114,10 @@ pub unsafe extern "C" fn kafka_admin_NewPartitionReassignment_new(
 }
 
 /// Returns the broker ids of the target replicas, in the order given.
+///
+/// # Returns
+///
+/// The broker ids of the target replicas, in the order given.
 ///
 /// # Safety
 ///

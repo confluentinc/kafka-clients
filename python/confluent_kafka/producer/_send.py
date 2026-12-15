@@ -69,10 +69,20 @@ _COROUTINE_CALLBACK_MESSAGE = "a coroutine send() callback requires an AsyncProd
 _CO_COROUTINE = inspect.CO_COROUTINE
 
 # The producer whose completion thread the current thread is, or whose delivery
-# callback runs on it, if any: Java tests ``Thread.currentThread() ==
-# this.ioThread`` in ``flush()`` and ``close()``, so any user code the
-# completion thread runs (a callback, a record future's dependants) counts.
+# callback runs on it, if any, by its scope key (_scope_key): Java tests
+# ``Thread.currentThread() == this.ioThread`` in ``flush()`` and ``close()``, so
+# any user code the completion thread runs (a callback, a record future's
+# dependants) counts.
 _callback_scope = threading.local()
+
+
+def _scope_key(producer: object) -> object:
+    """What marks ``producer`` in :data:`_callback_scope`: its
+    ``_callback_token`` when it has one (an FFI-backed producer, so its
+    completion thread marks itself without holding the producer), else the
+    producer itself (a mock). A token passed in place of the producer is its
+    own key."""
+    return getattr(producer, "_callback_token", producer)
 
 
 def failure_metadata(topic: str | None, partition: int | None) -> RecordMetadata:
@@ -157,7 +167,7 @@ def run_callback(producer: object, callback: Callable[..., object],
     (an awaitable for an ``async def`` callback), raising what it raised. While
     it runs, :func:`in_callback` is true for ``producer`` on this thread."""
     previous = getattr(_callback_scope, "producer", None)
-    _callback_scope.producer = producer
+    _callback_scope.producer = _scope_key(producer)
     try:
         return callback(metadata=metadata, exception=exception)
     finally:
@@ -205,8 +215,9 @@ def mark_completion_thread(producer: object) -> None:
     ``producer``'s for its whole life: every piece of user code it runs, a
     ``send()`` callback or a ``then_apply`` function or ``when_complete``
     action of a record's future, then sees :func:`in_callback` true, as Java
-    tests the I/O thread itself rather than the callback."""
-    _callback_scope.producer = producer
+    tests the I/O thread itself rather than the callback. ``producer`` may be
+    its ``_callback_token``, so the thread does not hold the producer."""
+    _callback_scope.producer = _scope_key(producer)
 
 
 def in_callback(producer: object) -> bool:
@@ -214,7 +225,8 @@ def in_callback(producer: object) -> bool:
     :func:`mark_completion_thread`) or is running a delivery callback of
     ``producer`` elsewhere (Java's ``Thread.currentThread() ==
     this.ioThread``)."""
-    return getattr(_callback_scope, "producer", None) is producer
+    scope = getattr(_callback_scope, "producer", None)
+    return scope is not None and scope is _scope_key(producer)
 
 
 def in_any_callback() -> bool:

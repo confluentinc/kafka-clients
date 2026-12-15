@@ -111,7 +111,7 @@ internal sealed class AsyncAdminServiceImpl : Proto.AdminService.AdminServiceBas
         }
         finally
         {
-            // A mock's Close does nothing, as Java's mock; DisposeAsync frees the removed client.
+            // A mock's Close does nothing, as Java's mock; DisposeAsync closes the removed client.
             await admin.DisposeAsync().ConfigureAwait(false);
         }
     }

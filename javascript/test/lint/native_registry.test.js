@@ -34,11 +34,11 @@ test('registrations and uses agree, and only the loader and src/internal/native.
     [RULE],
   );
   assert.equal(r.status, 0, r.text);
-  // 14 registrations (probe, headerStats, producerStats, errorStats,
+  // 15 registrations (probe, headerStats, producerStats, errorStats,
   // recordSpy, metricsStats, faultNext, consumerStats,
-  // consumerRefuseExternalBuffers, configStats and adminStats, the test-only
-  // ones), 3 uses, 4 src/ files.
-  assert.ok(r.out.includes('✅ check-native-registry: 21 item(s) checked'), r.text);
+  // consumerRefuseExternalBuffers, configStats, adminStats and
+  // handoverOwesCallback, the test-only ones), 3 uses, 4 src/ files.
+  assert.ok(r.out.includes('✅ check-native-registry: 22 item(s) checked'), r.text);
 });
 
 test('each finding kind, with its exact text', () => {

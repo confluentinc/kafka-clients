@@ -69,15 +69,15 @@ public sealed class PublicSerializerDisposalTests
     [InlineData(AsyncFlavor, CloseWithTimeoutHow)]
     [InlineData(AsyncFlavor, DisposeHow)]
     [InlineData(AsyncFlavor, DisposeAsyncHow)]
-    public async Task KafkaProducerTest_testSerializerClose_DisposesEachSerializerOnce_AfterTheDestroy(
+    public async Task KafkaProducerTest_testSerializerClose_DisposesEachSerializerOnce_AfterTheTeardown(
         string flavor,
         string how)
     {
         DisposableSerializer key = new DisposableSerializer("key");
         DisposableSerializer value = new DisposableSerializer("value");
         object producer = await Producer(flavor, Unreachable(), key, value);
-        DestroyLog destroys = WatchDestroy(producer);
-        key.OnDispose = () => key.DestroysSeen = destroys.Destroys().Count;
+        TeardownLog teardowns = WatchTeardown(producer);
+        key.OnDispose = () => key.TeardownsSeen = teardowns.Teardowns().Count;
         try
         {
             Assert.Equal(0, key.Disposals);
@@ -87,8 +87,8 @@ public sealed class PublicSerializerDisposalTests
 
             Assert.Equal(1, key.Disposals);
             Assert.Equal(1, value.Disposals);
-            Assert.Equal(1, key.DestroysSeen);
-            (int destroyThread, string? _) = Assert.Single(destroys.Destroys());
+            Assert.Equal(1, key.TeardownsSeen);
+            (int destroyThread, string? _) = Assert.Single(teardowns.Teardowns());
             Assert.Equal(destroyThread, key.ThreadId);
             Assert.Equal(destroyThread, value.ThreadId);
             if (closingThread != -1)
@@ -234,14 +234,14 @@ public sealed class PublicSerializerDisposalTests
         DisposableSerializer key = new DisposableSerializer("key");
         DisposableSerializer value = new DisposableSerializer("value");
         AsyncKafkaProducer<byte[], byte[]> producer = await AsyncKafkaProducer<byte[], byte[]>.Create(Unreachable(), key.AsAsync(), value.AsAsync());
-        DestroyLog destroys = WatchDestroy(producer);
+        TeardownLog teardowns = WatchTeardown(producer);
         using ManualResetEventSlim release = new ManualResetEventSlim();
         using ManualResetEventSlim entered = new ManualResetEventSlim();
         Thread? pump = null;
         bool pumpAliveAtDisposal = true;
         key.OnDispose = () =>
         {
-            key.DestroysSeen = destroys.Destroys().Count;
+            key.TeardownsSeen = teardowns.Teardowns().Count;
             pumpAliveAtDisposal = pump!.IsAlive;
         };
         ProbeCallback callback = new ProbeCallback((_, _) =>
@@ -268,7 +268,7 @@ public sealed class PublicSerializerDisposalTests
             await TestTimeout.Run(() => close, Deadline);
             Assert.Equal(1, key.Disposals);
             Assert.Equal(1, value.Disposals);
-            Assert.Equal(1, key.DestroysSeen);
+            Assert.Equal(1, key.TeardownsSeen);
             Assert.False(pumpAliveAtDisposal, "a serializer was disposed before the pump thread was joined");
             Assert.True(send.IsCompleted, "the teardown did not settle the send's first stage");
         }
@@ -419,8 +419,8 @@ public sealed class PublicSerializerDisposalTests
         DisposableSerializer key = new DisposableSerializer("key", log);
         DisposableSerializer value = new DisposableSerializer("value", log);
         object producer = await Producer(flavor, Unreachable(), key, value);
-        DestroyLog destroys = WatchDestroy(producer);
-        key.OnDispose = () => key.DestroysSeen = destroys.Destroys().Count;
+        TeardownLog teardowns = WatchTeardown(producer);
+        key.OnDispose = () => key.TeardownsSeen = teardowns.Teardowns().Count;
         int disposalsWhenCloseReturned = -1;
         ProbeCallback callback = new ProbeCallback((_, _) =>
         {
@@ -452,7 +452,7 @@ public sealed class PublicSerializerDisposalTests
         Assert.Equal(new[] { "key", "value" }, log.ToArray());
         Assert.Equal(drainThread, key.ThreadName);
         Assert.Equal(drainThread, value.ThreadName);
-        Assert.Equal(1, key.DestroysSeen);
+        Assert.Equal(1, key.TeardownsSeen);
         Assert.Equal(1, value.Disposals);
     }
 
@@ -526,7 +526,7 @@ public sealed class PublicSerializerDisposalTests
         DisposableSerializer key = new DisposableSerializer("key", log);
         ApiFailingSerializer value = new ApiFailingSerializer("value", log);
         AsyncKafkaProducer<byte[], byte[]> producer = await AsyncKafkaProducer<byte[], byte[]>.Create(Unreachable(), key.AsAsync(), value.AsAsync());
-        using ManualResetEventSlim afterDestroy = SignalAfterDestroy(producer);
+        using ManualResetEventSlim afterTeardown = SignalAfterTeardown(producer);
         HeldAsyncCallback callback = new HeldAsyncCallback();
         try
         {
@@ -535,7 +535,7 @@ public sealed class PublicSerializerDisposalTests
 
             Task<int> closing = Task.Run(() => CloseBy(producer, how));
 
-            Assert.True(afterDestroy.Wait(Deadline), "the " + how + " never destroyed the producer");
+            Assert.True(afterTeardown.Wait(Deadline), "the " + how + " never tore the producer down");
             Assert.Equal(0, key.Disposals);
             Assert.Equal(0, value.Disposals);
             Assert.False(closing.IsCompleted, "the " + how + " ended before the failure callback");
@@ -583,7 +583,7 @@ public sealed class PublicSerializerDisposalTests
         DisposableSerializer key = new DisposableSerializer("key", log);
         ApiFailingSerializer value = new ApiFailingSerializer("value", log);
         AsyncKafkaProducer<byte[], byte[]> producer = await AsyncKafkaProducer<byte[], byte[]>.Create(Unreachable(), key.AsAsync(), value.AsAsync());
-        using ManualResetEventSlim afterDestroy = SignalAfterDestroy(producer);
+        using ManualResetEventSlim afterTeardown = SignalAfterTeardown(producer);
         HeldAsyncCallback held = new HeldAsyncCallback();
         ClosingAsyncCallback closing = new ClosingAsyncCallback(producer, how, beforeItsFirstAwait);
         try
@@ -600,7 +600,7 @@ public sealed class PublicSerializerDisposalTests
 
             Assert.True(closing.Closed.Wait(Deadline), "the " + how + " from inside a failure callback did not return");
             Assert.Null(closing.Failure);
-            Assert.True(afterDestroy.IsSet, "the " + how + " from inside a failure callback did not destroy");
+            Assert.True(afterTeardown.IsSet, "the " + how + " from inside a failure callback did not tear down");
             Assert.Equal(0, key.Disposals);
             Assert.Equal(0, value.Disposals);
 
@@ -715,20 +715,15 @@ public sealed class PublicSerializerDisposalTests
     private static string NullSerializer(string key) =>
         "Invalid value null for configuration " + key + ": must be non-null.";
 
-    private static ManualResetEventSlim SignalAfterDestroy(object producer)
+    // Set once the producer is torn down (closed, its completion thread stopped, no call in flight), before its
+    // serializers are disposed; the collector destroys the native producer later.
+    private static ManualResetEventSlim SignalAfterTeardown(object producer)
     {
         NativeProducer native = (NativeProducer)producer.GetType()
             .GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetValue(producer)!;
-        FieldInfo afterDestroy = typeof(SafeProducerHandle)
-            .GetField("_afterDestroy", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        Action release = (Action)afterDestroy.GetValue(native.Handle)!;
         ManualResetEventSlim ran = new ManualResetEventSlim(false);
-        afterDestroy.SetValue(native.Handle, new Action(() =>
-        {
-            release();
-            ran.Set();
-        }));
+        native.OnTornDown(ran.Set);
         return ran;
     }
 
@@ -1026,7 +1021,7 @@ public sealed class PublicSerializerDisposalTests
 
         internal Action? OnDispose { get; set; }
 
-        internal int DestroysSeen { get; set; } = -1;
+        internal int TeardownsSeen { get; set; } = -1;
 
         public ReadOnlyMemory<byte>? Serialize(string topic, byte[]? data) => data;
 

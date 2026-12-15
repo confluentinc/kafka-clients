@@ -39,12 +39,13 @@ use std::ffi::c_char;
 use std::sync::Arc;
 
 use crate::common::Error;
+use crate::ffi::client_gate::ClientGate;
 use crate::ffi::common::config::config_getters::{self, LentStrings};
 use crate::ffi::common::kafka_common_Error_t;
 use crate::ffi::common::{fail_with, init_default_logger};
 use crate::ffi::ffi_guard;
 use crate::ffi::producer::partitioner::{
-    SharedPartitioner, SharedPartitionerAdapter, kafka_producer_Partitioner_t, take_partitioner,
+    SharedPartitioner, SharedPartitionerAdapter, kafka_producer_Partitioner_t, partitioner_is_c, take_partitioner,
 };
 use crate::ffi::util::{kafka_List_t, kafka_Map_t, map_strings, sorted_string_list};
 use crate::producer::ProducerConfig;
@@ -60,6 +61,8 @@ pub(crate) struct ProducerConfigInner {
     /// ([`Self::build`]).
     config: ProducerConfig,
     partitioner: Option<Arc<SharedPartitioner>>,
+    /// Whether `partitioner` is a C implementation ([`partitioner_is_c`]).
+    partitioner_is_c: bool,
     /// The values [`kafka_producer_ProducerConfig_get_string`] lent out.
     strings: LentStrings,
     /// Test-only: properties that [`Self::build`] parses with
@@ -80,6 +83,7 @@ impl ProducerConfigInner {
         Box::into_raw(Box::new(Self {
             config,
             partitioner: None,
+            partitioner_is_c: false,
             strings: LentStrings::default(),
             unvalidated_props: Some(props),
         })) as *mut kafka_producer_ProducerConfig_t
@@ -93,14 +97,20 @@ impl ProducerConfigInner {
     ///
     /// Fails as [`ProducerConfig::copy_for_client`] does, which it does not in
     /// practice.
-    pub(crate) fn build(&self) -> Result<ProducerConfig, Error> {
+    /// `gate` is the producer's gate, which a C partitioner's adapter enters
+    /// (see [`SharedPartitionerAdapter`]).
+    pub(crate) fn build(&self, gate: &Arc<ClientGate>) -> Result<ProducerConfig, Error> {
         #[cfg(test)]
         if let Some(props) = &self.unvalidated_props {
             ProducerConfig::new(props)?;
         }
         let config = self.config.copy_for_client()?;
         Ok(match &self.partitioner {
-            Some(partitioner) => config.set_partitioner(Box::new(SharedPartitionerAdapter(Arc::clone(partitioner)))),
+            Some(partitioner) => config.set_partitioner(Box::new(SharedPartitionerAdapter::for_producer(
+                partitioner,
+                self.partitioner_is_c,
+                gate,
+            ))),
             None => config,
         })
     }
@@ -129,6 +139,10 @@ pub(crate) unsafe fn producer_config_ref<'a>(
 /// # Parameters
 ///
 /// - `props` - The producer configuration map
+///
+/// # Returns
+///
+/// The new handle, or `NULL` on failure.
 ///
 /// # Errors
 ///
@@ -165,6 +179,7 @@ pub unsafe extern "C" fn kafka_producer_ProducerConfig_new(
     let inner = ProducerConfigInner {
         config,
         partitioner: None,
+        partitioner_is_c: false,
         strings: LentStrings::default(),
         #[cfg(test)]
         unvalidated_props: None,
@@ -199,6 +214,8 @@ pub unsafe extern "C" fn kafka_producer_ProducerConfig_set_partitioner(
     // SAFETY: Per this function's `# Safety`, `partitioner` is a live handle, as `take_partitioner`
     // requires; an owned one is freed by that call and not used again by the caller, as the rustdoc
     // states.
+    inner.partitioner_is_c = unsafe { partitioner_is_c(partitioner) };
+    // SAFETY: As above.
     inner.partitioner = Some(unsafe { take_partitioner(partitioner) });
 }
 
@@ -744,7 +761,7 @@ mod tests {
             kafka_producer_ProducerConfig_log_unused(config);
 
             // A configuration copied for a client starts with nothing used.
-            let built = producer_config_ref(config, "config").build().expect("copied");
+            let built = producer_config_ref(config, "config").build(&Arc::default()).expect("copied");
             assert_eq!(built.unused().len(), 3);
 
             kafka_producer_ProducerConfig_destroy(config);
@@ -790,11 +807,11 @@ mod tests {
                 out,
                 kafka_producer_RoundRobinPartitioner__as_Partitioner(partitioner),
             );
-            let config = producer_config_ref(out, "out").build().unwrap();
+            let config = producer_config_ref(out, "out").build(&Arc::default()).unwrap();
             assert_eq!(config.linger_ms, 5);
             assert!(config.partitioner.is_some());
             // A second build from the same handle works too.
-            assert!(producer_config_ref(out, "out").build().is_ok());
+            assert!(producer_config_ref(out, "out").build(&Arc::default()).is_ok());
             kafka_producer_ProducerConfig_destroy(out);
             kafka_producer_RoundRobinPartitioner_destroy(partitioner);
             kafka_producer_ProducerConfig_destroy(std::ptr::null_mut());

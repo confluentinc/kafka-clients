@@ -70,6 +70,10 @@ fn boxed(options: DescribeTopicsOptions) -> *mut kafka_admin_DescribeTopicsOptio
 
 /// `new DescribeTopicsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with

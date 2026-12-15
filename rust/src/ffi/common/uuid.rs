@@ -82,6 +82,10 @@ pub(crate) unsafe fn list_uuids(list: *const kafka_List_t, param: &'static str) 
 /// - `most_sig_bits` - the most significant 64 bits
 /// - `least_sig_bits` - the least significant 64 bits
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned, freed with `kafka_common_Uuid_destroy`.
@@ -145,6 +149,10 @@ pub unsafe extern "C" fn kafka_common_Uuid_from_string(
 
 /// Returns the most significant bits of the UUID's 128 value.
 ///
+/// # Returns
+///
+/// The most significant bits of the UUID's 128 value.
+///
 /// # Safety
 ///
 /// `self_` must be a valid uuid handle.
@@ -158,6 +166,10 @@ pub unsafe extern "C" fn kafka_common_Uuid_most_significant_bits(self_: *const k
 
 /// Returns the least significant bits of the UUID's 128 value.
 ///
+/// # Returns
+///
+/// The least significant bits of the UUID's 128 value.
+///
 /// # Safety
 ///
 /// `self_` must be a valid uuid handle.
@@ -170,6 +182,10 @@ pub unsafe extern "C" fn kafka_common_Uuid_least_significant_bits(self_: *const 
 }
 
 /// Returns a base64 string encoding of the UUID.
+///
+/// # Returns
+///
+/// A base64 string encoding of the UUID.
 ///
 /// # Safety
 ///

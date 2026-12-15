@@ -104,13 +104,7 @@ impl<W: Write> XerialSnappyWriter<W> {
             return Ok(());
         }
         self.ensure_header()?;
-        let mut encoder = snap::raw::Encoder::new();
-        let compressed = encoder
-            .compress_vec(&self.buffer)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let len = compressed.len() as u32;
-        self.inner.write_all(&len.to_be_bytes())?;
-        self.inner.write_all(&compressed)?;
+        write_xerial_block(&mut self.inner, &self.buffer)?;
         self.buffer.clear();
         Ok(())
     }
@@ -124,23 +118,47 @@ impl<W: Write> XerialSnappyWriter<W> {
 
 #[cfg(feature = "snappy")]
 impl<W: Write> Write for XerialSnappyWriter<W> {
+    /// Cuts a block every [`XERIAL_BLOCK_SIZE`] bytes of the stream, whatever the write
+    /// boundaries: a pending partial block is topped up and flushed, the whole blocks of `buf`
+    /// are compressed straight from it, and only the tail, shorter than a block, is kept. The
+    /// buffer never holds more than one block, so one large write costs what many small ones do.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.buffer.extend_from_slice(buf);
-        while self.buffer.len() >= XERIAL_BLOCK_SIZE {
-            let block: Vec<u8> = self.buffer.drain(..XERIAL_BLOCK_SIZE).collect();
-            self.ensure_header()?;
-            let mut encoder = snap::raw::Encoder::new();
-            let compressed = encoder.compress_vec(&block).map_err(|e| io::Error::other(e.to_string()))?;
-            let len = compressed.len() as u32;
-            self.inner.write_all(&len.to_be_bytes())?;
-            self.inner.write_all(&compressed)?;
+        let mut rest = buf;
+        if !self.buffer.is_empty() {
+            let missing = XERIAL_BLOCK_SIZE - self.buffer.len();
+            if rest.len() < missing {
+                self.buffer.extend_from_slice(rest);
+                return Ok(buf.len());
+            }
+            let (top_up, tail) = rest.split_at(missing);
+            self.buffer.extend_from_slice(top_up);
+            self.flush_block()?;
+            rest = tail;
         }
+        while rest.len() >= XERIAL_BLOCK_SIZE {
+            let (block, tail) = rest.split_at(XERIAL_BLOCK_SIZE);
+            self.ensure_header()?;
+            write_xerial_block(&mut self.inner, block)?;
+            rest = tail;
+        }
+        self.buffer.extend_from_slice(rest);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// Writes `block` compressed, after its length, as one block of the xerial stream.
+#[cfg(feature = "snappy")]
+fn write_xerial_block<W: Write>(inner: &mut W, block: &[u8]) -> io::Result<()> {
+    let mut encoder = snap::raw::Encoder::new();
+    let compressed = encoder.compress_vec(block).map_err(|e| io::Error::other(e.to_string()))?;
+    let len = compressed.len() as u32;
+    inner.write_all(&len.to_be_bytes())?;
+    inner.write_all(&compressed)?;
+    Ok(())
 }
 
 /// A reader that decompresses data in the xerial/snappy-java block format.
@@ -504,6 +522,112 @@ mod tests {
             Err("[INVALID_CHUNK_SIZE] chunkSize is too big or negative : -2147483648".to_owned()),
             chunk_size(0x8000_0000)
         );
+    }
+
+    /// About 1 MiB of half-compressible bytes, longer than any block size.
+    #[cfg(any(feature = "snappy", feature = "lz4"))]
+    fn large_input() -> Vec<u8> {
+        let mut state = 0x2545_F491_u32;
+        (0..1024 * 1024 + 4321)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                if i % 2 == 0 { (i / 64) as u8 } else { state as u8 }
+            })
+            .collect()
+    }
+
+    /// `data` written through a fresh encoder in pieces of 1 to 97 bytes, as records reached the
+    /// codec one field at a time before they were staged.
+    #[cfg(any(feature = "snappy", feature = "lz4"))]
+    fn compressed_in_small_writes(compression: &Compression, data: &[u8]) -> Vec<u8> {
+        let mut writer = compression.wrap_for_output(Vec::new(), TEST_MESSAGE_VERSION).unwrap();
+        let mut rest = data;
+        let mut piece = 1;
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_at(piece.min(rest.len()));
+            writer.write_all(head).unwrap();
+            rest = tail;
+            piece = piece % 97 + 1;
+        }
+        writer.finish().unwrap()
+    }
+
+    /// `data` written through a fresh encoder in one write, as a staged batch is compressed.
+    #[cfg(any(feature = "snappy", feature = "lz4"))]
+    fn compressed_in_one_write(compression: &Compression, data: &[u8]) -> Vec<u8> {
+        let mut writer = compression.wrap_for_output(Vec::new(), TEST_MESSAGE_VERSION).unwrap();
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap()
+    }
+
+    /// One large write gives the stream that many small writes give: a block every 32 KiB of
+    /// the stream, whatever the write boundaries.
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_one_large_write_matches_small_writes() {
+        let compression = Compression::snappy().build();
+        let data = large_input();
+        let one_write = compressed_in_one_write(&compression, &data);
+        assert_eq!(compressed_in_small_writes(&compression, &data), one_write);
+        let mut decompressed = Vec::new();
+        compression
+            .wrap_for_input(one_write.as_slice(), TEST_MESSAGE_VERSION)
+            .unwrap()
+            .read_to_end(&mut decompressed)
+            .unwrap();
+        assert_eq!(data, decompressed);
+    }
+
+    /// The writer never holds more than one block of input: a large write compresses its whole
+    /// blocks straight from the caller's slice, so its cost is linear in its length. Copying the
+    /// write into the buffer and shifting it down after each block (quadratic) would grow the
+    /// buffer to the write's length.
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_writer_keeps_at_most_one_block() {
+        let data = large_input();
+        let mut writer = XerialSnappyWriter::new(Vec::new());
+        // A partial block first, so the large write must top it up.
+        writer.write_all(&data[..1000]).unwrap();
+        assert_eq!(1000, writer.buffer.len());
+        writer.write_all(&data[1000..]).unwrap();
+        assert!(writer.buffer.len() < XERIAL_BLOCK_SIZE);
+        assert_eq!((data.len()) % XERIAL_BLOCK_SIZE, writer.buffer.len());
+        assert_eq!(
+            XERIAL_BLOCK_SIZE,
+            writer.buffer.capacity(),
+            "the buffer never grew past one block"
+        );
+        let compression = Compression::snappy().build();
+        assert_eq!(compressed_in_one_write(&compression, &data), writer.finish().unwrap());
+    }
+
+    /// The frame descriptor of a frame written in one large write: 64 KiB independent blocks
+    /// with no block or content checksum and no content size, the frame Java's
+    /// `Lz4BlockOutputStream` writes by default, and the bytes many small writes give.
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_lz4_one_large_write_uses_64_kib_blocks() {
+        let compression = Compression::lz4().build();
+        let data = large_input();
+        for len in [16 * 1024, 100 * 1024, 300 * 1024, data.len()] {
+            let one_write = compressed_in_one_write(&compression, &data[..len]);
+            assert_eq!([0x04, 0x22, 0x4D, 0x18], one_write[..4], "magic, {len} bytes");
+            // FLG: version 01, independent blocks, no checksums, no content size.
+            assert_eq!(0x60, one_write[4], "FLG, {len} bytes");
+            // BD: block maximum size code 4, 64 KiB.
+            assert_eq!(4, one_write[5] >> 4 & 0x07, "BD, {len} bytes");
+            assert_eq!(compressed_in_small_writes(&compression, &data[..len]), one_write, "{len} bytes");
+            let mut decompressed = Vec::new();
+            compression
+                .wrap_for_input(one_write.as_slice(), TEST_MESSAGE_VERSION)
+                .unwrap()
+                .read_to_end(&mut decompressed)
+                .unwrap();
+            assert_eq!(data[..len], decompressed[..]);
+        }
     }
 
     #[cfg(feature = "lz4")]

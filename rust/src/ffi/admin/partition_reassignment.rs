@@ -104,6 +104,10 @@ unsafe fn list_broker_ids(list: *const kafka_List_t, param: &'static str) -> Vec
 /// - `removing_replicas` - the brokers this partition is being removed from, a subset of
 ///   `replicas`.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// Each list must be a valid borrowed list whose elements point at
@@ -195,6 +199,10 @@ pub unsafe extern "C" fn kafka_admin_PartitionReassignment_removing_replicas(
 }
 
 /// Returns the text form of the reassignment.
+///
+/// # Returns
+///
+/// The text form of the reassignment.
 ///
 /// # Safety
 ///

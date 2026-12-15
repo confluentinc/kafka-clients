@@ -854,8 +854,8 @@ public interface IConsumer<TKey, TValue> : IConsumerCommon, IDisposable
     IReadOnlyDictionary<string, IReadOnlyList<PartitionInfo>> ListTopics(TimeSpan timeout);
 
     /// <summary>
-    /// Closes the consumer (Java <c>close()</c>), then frees it. Unlike <see cref="IDisposable.Dispose"/>, it
-    /// reports a close failure. A later <see cref="IDisposable.Dispose"/> does nothing.
+    /// Closes the consumer (Java <c>close()</c>). The native consumer is destroyed when the garbage collector
+    /// collects the consumer. Unlike <see cref="IDisposable.Dispose"/>, it reports a close failure. A later <see cref="IDisposable.Dispose"/> does nothing.
     /// </summary>
     /// <remarks>
     /// The close waits at most 30 seconds, the bound of Java's <c>close()</c>. Java's deprecated
@@ -873,7 +873,8 @@ public interface IConsumer<TKey, TValue> : IConsumerCommon, IDisposable
 
     /// <summary>
     /// Closes the consumer with the timeout and group membership operation of
-    /// <paramref name="option"/> (Java <c>close(CloseOptions)</c>), then releases native resources.
+    /// <paramref name="option"/> (Java <c>close(CloseOptions)</c>). The native consumer is destroyed when the garbage
+    /// collector collects the consumer.
     /// </summary>
     /// <param name="option">The close options.</param>
     /// <exception cref="ArgumentNullException"><paramref name="option"/> is null.</exception>

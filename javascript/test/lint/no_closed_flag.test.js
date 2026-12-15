@@ -28,9 +28,21 @@ const CLEAN = {
     'export class Client {\n  #handle = 1;\n  #readOnly = false;\n  close(): void { void this.#handle; void this.#readOnly; }\n}\n' +
     "export const READ_ONLY = 'RecordHeaders has been closed.';\n",
   'native/queue.c':
-    '// p->closed in a comment is no code.\ntypedef struct { int self_strong; int closed_now; } Q;\n' +
-    'int cbq_closed(Q* q) { q->self_strong = 0; return 1; }\nint cbq_is_closed(const Q* q) { return !q->self_strong; }\n',
+    '// p->closed in a comment is no code.\ntypedef struct { int open_hold; int closed_now; } Q;\n' +
+    'int cbq_closed(Q* q) { q->open_hold = 0; return 1; }\nint cbq_is_closed(const Q* q) { return !q->open_hold; }\n',
+  // The one comparison the rule accepts (ALLOWED): the core's error read, no message produced.
+  'native/producer.c':
+    'static int handover_owes_callback(const char* message) {\n' +
+    '    return strcmp(message, "Cannot perform operation after producer has been closed") != 0;\n}\n',
 };
+
+/**
+ * `native/producer.c` of CLEAN with `body` added after the accepted function.
+ *
+ * @param {string} body
+ * @returns {string}
+ */
+const PRODUCER_WITH = (body) => CLEAN['native/producer.c'] + body;
 
 test("a client with no closed state and no closed message passes: the queue's record of the core's answer is none", () => {
   const r = lint(project(CLEAN), [RULE]);
@@ -80,4 +92,33 @@ test('a closed message split across a + chain, adjacent C literals or a template
     findings(r).map((f) => f.split(':').slice(0, 2).join(':')),
     ['src/client.ts:1', 'src/client.ts:2', 'native/queue.c:1'],
   );
+});
+
+test('the closed message is accepted only inside handover_owes_callback of native/producer.c', () => {
+  const r = lint(
+    project({
+      ...CLEAN,
+      'native/producer.c': PRODUCER_WITH(
+        'static void refuse(void) {\n    throw_error("Cannot perform operation after producer has been closed");\n}\n',
+      ),
+      'native/queue.c':
+        'static int handover_owes_callback(const char* m) {\n' +
+        '    return strcmp(m, "Cannot perform operation after producer has been closed") != 0;\n}\n',
+      'src/client.ts':
+        "export function handover_owes_callback(m: string): boolean { return m !== 'Cannot perform operation after producer has been closed'; }\n",
+    }),
+    [RULE],
+  );
+  assert.equal(r.status, 1);
+  const closed =
+    'writes Java\'s closed message "Cannot perform operation after producer has been closed": only the core reports a closed client';
+  assert.deepEqual(findings(r), [`src/client.ts:1: ${closed}`, `native/producer.c:5: ${closed}`, `native/queue.c:2: ${closed}`]);
+});
+
+test('an accepted comparison that is gone is a finding on its entry', () => {
+  const r = lint(project({ ...CLEAN, 'native/producer.c': undefined }), [RULE]);
+  assert.equal(r.status, 1);
+  assert.deepEqual(findings(r), [
+    "native/producer.c:handover_owes_callback:Cannot perform operation after producer has been closed: is allowed as the classification of a refused send's error, as Python's callback_owed and .NET's CallbackOwed: a closed producer's refusal owes no delivery callback, but nothing matches it any more: delete the entry",
+  ]);
 });

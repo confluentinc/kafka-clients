@@ -106,6 +106,10 @@ pub(crate) unsafe fn destroy_transaction_listing_element(element: *mut c_void) {
 /// - `transaction_state` - the state of the transaction, a `kafka_admin_TransactionState_t`
 ///   singleton.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Panics
 ///
 /// - `LocalNullPointerError` if `transactional_id` is `NULL`
@@ -137,6 +141,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionListing_new(
 
 /// Returns the transactional id.
 ///
+/// # Returns
+///
+/// The transactional id.
+///
 /// # Safety
 ///
 /// `self_` must be a valid transaction-listing handle. The returned string is borrowed, valid as
@@ -154,6 +162,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionListing_transactional_id(
 
 /// Returns the producer id of the transaction.
 ///
+/// # Returns
+///
+/// The producer id of the transaction.
+///
 /// # Safety
 ///
 /// `self_` must be a valid transaction-listing handle.
@@ -168,6 +180,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionListing_producer_id(
 }
 
 /// Returns the state of the transaction.
+///
+/// # Returns
+///
+/// The state of the transaction.
 ///
 /// # Safety
 ///
@@ -184,6 +200,10 @@ pub unsafe extern "C" fn kafka_admin_TransactionListing_state(
 }
 
 /// Returns the text form of the listing.
+///
+/// # Returns
+///
+/// The text form of the listing.
 ///
 /// # Safety
 ///

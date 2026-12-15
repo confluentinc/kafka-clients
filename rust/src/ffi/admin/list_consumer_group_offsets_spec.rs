@@ -66,6 +66,10 @@ pub(crate) fn box_list_consumer_group_offsets_spec(
 /// `new ListConsumerGroupOffsetsSpec()`: no partitions set, so all of the group's partitions are
 /// listed.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
@@ -138,6 +142,10 @@ pub unsafe extern "C" fn kafka_admin_ListConsumerGroupOffsetsSpec_topic_partitio
 }
 
 /// Returns the text form of the spec.
+///
+/// # Returns
+///
+/// The text form of the spec.
 ///
 /// # Safety
 ///

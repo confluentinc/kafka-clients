@@ -68,6 +68,10 @@ pub(crate) unsafe fn destroy_deleted_records_element(element: *mut c_void) {
 ///
 /// - `low_watermark` - "low watermark" for the topic partition on which the deletion was executed
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with `kafka_admin_DeletedRecords_destroy`.
@@ -78,6 +82,10 @@ pub extern "C" fn kafka_admin_DeletedRecords_new(low_watermark: i64) -> *mut kaf
 }
 
 /// Returns the "low watermark" for the topic partition on which the deletion was executed.
+///
+/// # Returns
+///
+/// The "low watermark" for the topic partition on which the deletion was executed.
 ///
 /// # Safety
 ///

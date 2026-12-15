@@ -84,11 +84,12 @@
  *
  * `MockConsumer` is the core's mock, reached as `KafkaConsumer` is: its
  * waiting methods return Promises, it takes one call at a time, it keeps Node
- * running until `close()`, so a test closes every mock, and it emits no
+ * running until `close()`, or until it's garbage collected and destroyed, so
+ * a test closes every mock, and it emits no
  * preview warning. Its type arguments are written, as Java's are, since it
  * takes no deserializers: `new MockConsumer<string, string>('earliest')`.
  * `poll()` returns the very records `addRecord()` was given, each held until
- * the mock is garbage collected after its `close()`, and an error given to
+ * the mock is garbage collected, and an error given to
  * `setPollException()` or `setOffsetsException()` comes back as the very same
  * object, once. Where the core's mock differs from Java's, the mock does as
  * the core's does:

@@ -37,6 +37,7 @@ use crate::common::{Error, TopicPartition};
 use crate::consumer::ConsumerRebalanceListener;
 use crate::ffi::callback_queue::SendPtr;
 use crate::ffi::callback_result::{CallbackResults, INVOKER_RESULTS, void_sink};
+use crate::ffi::cancellation_token::{current_token, kafka_CancellationToken_t};
 use crate::ffi::common::deliver_unit;
 use crate::ffi::common::topic_partition::{list_topic_partitions, sorted_topic_partition_list};
 use crate::ffi::common::{deliver_panic, kafka_common_Error_t, run_inline};
@@ -59,19 +60,41 @@ pub struct kafka_consumer_ConsumerRebalanceListener_t {
 /// `kafka_consumer_Consumer__set_callback_result(consumer, callback_id, NULL, error)`,
 /// `error` `NULL` for success or an owned `kafka_common_Error_t *` for
 /// failure; the method is `void` in Java, so `result` is `NULL`.
-pub type kafka_consumer_ConsumerRebalanceListener_on_partitions_revoked_fn_t =
-    Option<unsafe extern "C" fn(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64)>;
+/// `cancellation_token` is the token of the consumer call that runs the
+/// method (`poll`, `unsubscribe`, `close`, a `MockConsumer`'s `rebalance`),
+/// `NULL` when that call has none, valid until the method reports (see
+/// `kafka_CancellationToken_on_cancel`).
+pub type kafka_consumer_ConsumerRebalanceListener_on_partitions_revoked_fn_t = Option<
+    unsafe extern "C" fn(
+        self_: *mut c_void,
+        partitions: *const kafka_List_t,
+        cancellation_token: *const kafka_CancellationToken_t,
+        callback_id: i64,
+    ),
+>;
 
 /// `onPartitionsAssigned(Collection<TopicPartition>)` of a C implementation;
 /// see the `on_partitions_revoked` pointer for the contract.
-pub type kafka_consumer_ConsumerRebalanceListener_on_partitions_assigned_fn_t =
-    Option<unsafe extern "C" fn(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64)>;
+pub type kafka_consumer_ConsumerRebalanceListener_on_partitions_assigned_fn_t = Option<
+    unsafe extern "C" fn(
+        self_: *mut c_void,
+        partitions: *const kafka_List_t,
+        cancellation_token: *const kafka_CancellationToken_t,
+        callback_id: i64,
+    ),
+>;
 
 /// `onPartitionsLost(Collection<TopicPartition>)` of a C implementation;
 /// see the `on_partitions_revoked` pointer for the contract. `NULL` is the
 /// Java default: `onPartitionsRevoked(partitions)`.
-pub type kafka_consumer_ConsumerRebalanceListener_on_partitions_lost_fn_t =
-    Option<unsafe extern "C" fn(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64)>;
+pub type kafka_consumer_ConsumerRebalanceListener_on_partitions_lost_fn_t = Option<
+    unsafe extern "C" fn(
+        self_: *mut c_void,
+        partitions: *const kafka_List_t,
+        cancellation_token: *const kafka_CancellationToken_t,
+        callback_id: i64,
+    ),
+>;
 
 /// What a listener handle points at: the C implementation's `self` and
 /// method pointers. `Copy` so a consumer takes its own registration and the
@@ -86,14 +109,21 @@ pub(crate) struct ListenerRegistration {
 }
 
 /// One of the three C methods, resolved (the `lost` default applied).
-type Method = unsafe extern "C" fn(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64);
+type Method = unsafe extern "C" fn(
+    self_: *mut c_void,
+    partitions: *const kafka_List_t,
+    cancellation_token: *const kafka_CancellationToken_t,
+    callback_id: i64,
+);
 
 impl ListenerRegistration {
     fn lost_or_revoked(self) -> Method {
         self.on_partitions_lost.unwrap_or(self.on_partitions_revoked)
     }
 
-    /// Invokes `method` on the calling thread with `partitions` and a fresh
+    /// Invokes `method` on the calling thread with `partitions`, the token of
+    /// the operation that triggered it (`cancellation_token`, `NULL` for none)
+    /// and a fresh
     /// callback id of `results` whose report reaches `sink`; the list is
     /// freed after the method returned (C copies what it keeps). The id is
     /// registered only once the list is built, right before the call, so a
@@ -103,6 +133,7 @@ impl ListenerRegistration {
         self,
         method: Method,
         partitions: &[TopicPartition],
+        cancellation_token: *const kafka_CancellationToken_t,
         results: &CallbackResults,
         sink: Box<dyn FnOnce(Result<(), Error>) + Send>,
     ) {
@@ -123,7 +154,7 @@ impl ListenerRegistration {
         // `sorted_topic_partition_list` just built, borrowed by the C method for the call, as the
         // `_fn_t` rustdoc states, then freed here exactly once.
         unsafe {
-            method(self.self_.get(), list, callback_id);
+            method(self.self_.get(), list, cancellation_token, callback_id);
             kafka_List_destroy(list);
         }
     }
@@ -139,14 +170,24 @@ struct CRebalanceListener {
 
 impl CRebalanceListener {
     async fn invoke(&self, method: Method, partitions: &[TopicPartition]) -> Result<(), Error> {
+        // The consumer's handle was destroyed: what it left running invokes no listener, as if
+        // the method had returned.
+        if self.delivery.is_released() {
+            return Ok(());
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let registration = self.registration;
         let partitions = partitions.to_vec();
         let results = Arc::clone(self.delivery.results());
+        // The triggering operation's token, read on its task; alive until the report, since the
+        // operation waits for it.
+        let token = SendPtr(current_token().cast_mut().cast());
         self.delivery.invoke(Box::new(move || {
+            let token = token;
             registration.fire(
                 method,
                 &partitions,
+                token.get().cast_const().cast(),
                 &results,
                 Box::new(move |result| {
                     // The awaiting side may have been dropped with the consumer.
@@ -263,6 +304,7 @@ unsafe fn invoke_blocking(
     registration.fire(
         method,
         &partitions,
+        std::ptr::null(),
         &INVOKER_RESULTS,
         Box::new(move |result| {
             let _ = tx.send(result);
@@ -299,6 +341,7 @@ unsafe fn invoke_cb(
     registration.fire(
         method,
         &partitions,
+        std::ptr::null(),
         &INVOKER_RESULTS,
         // SAFETY: Per this function's `# Safety`, `cb` and `opaque` are the pair the C caller
         // passed to the `_cb` entry point, which has not fired `cb`; `cb` fires only from this
@@ -665,13 +708,23 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn revoked(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64) {
+    unsafe extern "C" fn revoked(
+        self_: *mut c_void,
+        partitions: *const kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
         // SAFETY: Test code: forwards the arguments the C contract gives this method, which
         // `record` requires.
         unsafe { record(self_, "revoked", partitions, callback_id) }
     }
 
-    unsafe extern "C" fn assigned(self_: *mut c_void, partitions: *const kafka_List_t, callback_id: i64) {
+    unsafe extern "C" fn assigned(
+        self_: *mut c_void,
+        partitions: *const kafka_List_t,
+        _cancellation_token: *const crate::ffi::cancellation_token::kafka_CancellationToken_t,
+        callback_id: i64,
+    ) {
         // SAFETY: Test code: forwards the arguments the C contract gives this method, which
         // `record` requires.
         unsafe { record(self_, "assigned", partitions, callback_id) }

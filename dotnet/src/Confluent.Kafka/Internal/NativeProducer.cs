@@ -30,7 +30,9 @@ namespace Confluent.Kafka.Internal;
 /// <summary>
 /// The native producer behind every producer class: it owns the producer's handle and its completion thread, counts
 /// the calls in flight, and tears down in order: refuse new calls, close, join the completion thread, wait for the
-/// calls in flight, then destroy on the closing thread.
+/// calls in flight, then dispose the serializers. The handle is destroyed by the garbage collector once nothing
+/// refers to the producer, closed or not: a send whose callback has not fired holds the handle until it fires, and
+/// the completion thread holds it while callbacks are queued, so the destroy, which drops them, never runs before.
 /// </summary>
 internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
 {
@@ -79,8 +81,11 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     private readonly HandleUses _uses = new HandleUses();
     private readonly FutureFailure.PendingCallbacks _failureCallbacks = new FutureFailure.PendingCallbacks();
     private readonly SerdeDisposal? _serdes;
+    private readonly object _outstandingGate = new object();
     private Task _serializersDisposed = Task.CompletedTask;
     private int _closed;
+    private int _outstanding;
+    private Action? _onTornDown;
 
     private NativeProducer(
         SafeProducerHandle handle,
@@ -91,7 +96,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _handle = handle;
         _maxBlockMs = maxBlockMs;
         _serdes = serdes;
-        _completion = new CompletionThread(completionThreadName, DrainOf(handle, _uses));
+        _completion = new CompletionThread(
+            completionThreadName, DrainOf(handle, _uses), CompletionThread.CallsInFlightOf(_uses), KeepAliveOf(handle));
         _reporter = new DeliveryReporter(handle, _completion);
         handle.ReleaseAfterDestroy(AfterDestroy);
     }
@@ -287,7 +293,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         AsyncCompletion<IntPtr> done = new AsyncCompletion<IntPtr>(FreeError);
         Submit(
             new Action<IntPtr>(done.Complete),
-            opaque => NativeMethods.ProducerFlushCb(_handle, s_voidCompletion, opaque));
+            opaque => NativeMethods.ProducerFlushCb(_handle, IntPtr.Zero, s_voidCompletion, opaque));
         return AwaitVoid(done, timeout, format, "flush", cancellationToken);
     }
 
@@ -317,7 +323,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             IntPtr topicPointer = topicPin.Pointer;
             Submit(
                 new Action<IntPtr, IntPtr>((value, error) => done.Complete((value, error))),
-                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, s_listCompletion, opaque));
+                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, IntPtr.Zero, s_listCompletion, opaque));
         }
 
         return AwaitPartitions(done, timeout, format, topic, cancellationToken);
@@ -335,7 +341,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         {
             AsyncDeliveryState state = new AsyncDeliveryState(
                 _reporter, callback, asyncCallback, record.Topic, record.Partition ?? -1, cancellationToken);
-            KeepIfMock(state);
+            HoldOrKeep(state);
             IntPtr outErr = IntPtr.Zero;
             if (!state.Send(_handle, in record, ref outErr))
             {
@@ -358,7 +364,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         {
             KafkaFutureImpl<RecordMetadata> delivery = KafkaFutureImpl<RecordMetadata>.ForSend();
             DeliveryState state = new DeliveryState(_reporter, delivery, callback, record.Topic, record.Partition ?? -1);
-            KeepIfMock(state);
+            HoldOrKeep(state);
             IntPtr outErr = IntPtr.Zero;
             IntPtr future;
             bool sent;
@@ -382,8 +388,10 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
 
             if (outErr != IntPtr.Zero)
             {
-                state.KeepUntilDestroy();
-                KafkaException.ThrowIfFfiFailed(ref outErr);
+                Exception failure = KafkaException.FromFfiError(outErr, owned: true)!;
+                outErr = IntPtr.Zero;
+                state.KeepAfterFailure(failure);
+                throw failure;
             }
 
             return delivery;
@@ -395,12 +403,17 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     }
 
     // The core's mock drops a send it never completes (Clear, destroy) without its callback, so the state is kept
-    // until the destroy has returned.
-    private void KeepIfMock(DeliveryState state)
+    // until the destroy has returned, without holding the mock: Java's mock with a send never completed is collected
+    // with it. A producer's send holds the producer until its callback fired, which the destroy would drop.
+    private void HoldOrKeep(DeliveryState state)
     {
         if (IsMock)
         {
             state.KeepUntilDestroy();
+        }
+        else
+        {
+            state.HoldProducer(_handle);
         }
     }
 
@@ -430,7 +443,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         IntPtr error = WaitQueued(
             done,
             new Action<IntPtr>(done.Complete),
-            opaque => NativeMethods.ProducerFlushCb(_handle, s_voidCompletion, opaque),
+            opaque => NativeMethods.ProducerFlushCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
             "flush",
             waitsForReports: true);
         KafkaException.ThrowIfFfiFailed(ref error);
@@ -458,7 +471,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             payload = WaitQueued(
                 done,
                 new Action<IntPtr, IntPtr>((value, error) => done.Complete((value, error))),
-                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, s_listCompletion, opaque),
+                opaque => NativeMethods.ProducerPartitionsForCb(_handle, topicPointer, IntPtr.Zero, s_listCompletion, opaque),
                 MetadataOf(topic));
         }
 
@@ -696,18 +709,19 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         return producer;
     }
 
-    // The drain holds the handle weakly so that a producer never closed can still reach its finalizer and be leaked
-    // with a warning. It is a use of the handle that a close does not refuse, since the close's own completion needs
-    // it; only the destroy does.
+    // The drain holds the handle weakly so that a producer nothing refers to is collected, and destroyed. It is a use
+    // of the handle that a close does not refuse, since the close's own completion needs it.
     private static Func<int> DrainOf(SafeProducerHandle handle, HandleUses uses)
     {
         WeakReference<SafeProducerHandle> weak = new WeakReference<SafeProducerHandle>(handle);
         return () =>
         {
-            if (!weak.TryGetTarget(out SafeProducerHandle? target) || !uses.TryEnterUnlessDestroyed())
+            if (!weak.TryGetTarget(out SafeProducerHandle? target))
             {
                 return 0;
             }
+
+            uses.Enter();
 
             try
             {
@@ -721,6 +735,13 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
                 }
             }
         };
+    }
+
+    // The handle while it is alive, which the completion thread holds while callbacks are queued.
+    private static Func<object?> KeepAliveOf(SafeProducerHandle handle)
+    {
+        WeakReference<SafeProducerHandle> weak = new WeakReference<SafeProducerHandle>(handle);
+        return () => weak.TryGetTarget(out SafeProducerHandle? target) ? target : null;
     }
 
     private static int ExecuteCallbacks(SafeProducerHandle handle)
@@ -830,9 +851,42 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         }
     }
 
-    private static void SubmitOwned(Delegate completion, Action<IntPtr> submit)
+    // Counts the completion until it ran: the teardown waits for every one submitted, since the producer's _destroy
+    // drops a completion still queued instead of running it.
+    private void SubmitOwned(Delegate completion, Action<IntPtr> submit)
     {
-        GCHandle gcHandle = GCHandle.Alloc(completion);
+        Delegate counted = completion switch
+        {
+            Action<IntPtr> one => new Action<IntPtr>(error =>
+            {
+                try
+                {
+                    one(error);
+                }
+                finally
+                {
+                    CompletionRan();
+                }
+            }),
+            Action<IntPtr, IntPtr> two => new Action<IntPtr, IntPtr>((value, error) =>
+            {
+                try
+                {
+                    two(value, error);
+                }
+                finally
+                {
+                    CompletionRan();
+                }
+            }),
+            _ => throw new ArgumentException("Unsupported completion type", nameof(completion)),
+        };
+        lock (_outstandingGate)
+        {
+            _outstanding++;
+        }
+
+        GCHandle gcHandle = GCHandle.Alloc(counted);
         try
         {
             submit(GCHandle.ToIntPtr(gcHandle));
@@ -840,7 +894,30 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         catch
         {
             gcHandle.Free();
+            CompletionRan();
             throw;
+        }
+    }
+
+    private void CompletionRan()
+    {
+        lock (_outstandingGate)
+        {
+            if (--_outstanding == 0)
+            {
+                Monitor.PulseAll(_outstandingGate);
+            }
+        }
+    }
+
+    private void WaitForTheCompletions()
+    {
+        lock (_outstandingGate)
+        {
+            while (_outstanding > 0)
+            {
+                Monitor.Wait(_outstandingGate);
+            }
         }
     }
 
@@ -895,7 +972,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         return CoreError(error, ref outErr);
     }
 
-    // One use spans the submit only: the destroy fires a completion still pending, so it never waits for one.
+    // One use spans the submit only: the teardown's last drain runs a completion still pending, so a use never waits
+    // for one.
     private void Submit(Delegate completion, Action<IntPtr> submit)
     {
         EnterUse();
@@ -968,7 +1046,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         EnterUse();
         try
         {
-            NativeMethods.ProducerFlush(_handle, ref outErr);
+            NativeMethods.ProducerFlush(_handle, IntPtr.Zero, ref outErr);
         }
         finally
         {
@@ -1027,7 +1105,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         try
         {
             using Utf8Marshal.PinnedUtf8String topicPin = Utf8Marshal.Pin(topic);
-            list = NativeMethods.ProducerPartitionsFor(_handle, topicPin.Pointer, ref outErr);
+            list = NativeMethods.ProducerPartitionsFor(_handle, topicPin.Pointer, IntPtr.Zero, ref outErr);
         }
         finally
         {
@@ -1131,11 +1209,11 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             {
                 if (timeoutMs is long ms)
                 {
-                    NativeMethods.ProducerCloseWithTimeoutCb(_handle, ms, s_voidCompletion, opaque);
+                    NativeMethods.ProducerCloseWithTimeoutCb(_handle, ms, IntPtr.Zero, s_voidCompletion, opaque);
                 }
                 else
                 {
-                    NativeMethods.ProducerCloseCb(_handle, s_voidCompletion, opaque);
+                    NativeMethods.ProducerCloseCb(_handle, IntPtr.Zero, s_voidCompletion, opaque);
                 }
             });
 
@@ -1156,14 +1234,26 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         SubmitCloseFromCallback();
     }
 
+    // The close(0) from the callback does not join the I/O task, as Java's does not: once it completed, an ordinary
+    // close, submitted outside a drain, joins it, the callbacks of the records it aborts running on this thread
+    // meanwhile (the producer's _destroy runs no callback); the teardown follows its completion.
     private void SubmitCloseFromCallback() =>
+        SubmitOwned(
+            new Action<IntPtr>(error =>
+            {
+                FreeError(error);
+                _completion.Post(SubmitJoiningClose);
+            }),
+            opaque => NativeMethods.ProducerCloseWithTimeoutCb(_handle, 0, IntPtr.Zero, s_voidCompletion, opaque));
+
+    private void SubmitJoiningClose() =>
         SubmitOwned(
             new Action<IntPtr>(error =>
             {
                 FreeError(error);
                 _completion.RequestTeardown(TearDown);
             }),
-            opaque => NativeMethods.ProducerCloseWithTimeoutCb(_handle, 0, s_voidCompletion, opaque));
+            opaque => NativeMethods.ProducerCloseCb(_handle, IntPtr.Zero, s_voidCompletion, opaque));
 
     private void CloseAndTearDown(long? timeoutMs)
     {
@@ -1215,22 +1305,45 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
 
     private void TearDown()
     {
-        _completion.Dispose();
-        _uses.WaitForNoneThenMarkDestroyed();
-        _reporter.BeginDestroy();
-        _handle.CloseExplicitly();
-    }
+        // The completions submitted so far run on the completion thread before it ends: the producer's _destroy runs
+        // none. Not from that thread, which runs them. The calls still in flight end first, so a callback one of them
+        // queues (a mock completes its record inside the send) is run by the completion thread's last drain, which
+        // also waits for a call in flight on another thread. The close's completion is queued after the reports of
+        // the records it covers, so their callbacks have run.
+        if (!_completion.IsCurrentThread)
+        {
+            WaitForTheCompletions();
+            _uses.WaitForNone();
+        }
 
-    private void AfterDestroy()
-    {
-        _completion.ReleaseNotifyOpaque();
-        _reporter.ReleaseKept();
+        _completion.Dispose();
+        _uses.WaitForNone();
+        // The close completed and its callbacks ran: none can fire any more, so the failed sends kept for an owed
+        // callback let go of the producer.
+        _reporter.LetGoOfProducers();
+        _onTornDown?.Invoke();
         Volatile.Write(ref _serializersDisposed, DisposeTheSerializersAfter(_failureCallbacks.All()));
     }
 
-    // The serializers the producer was given are disposed after the destroy, on the thread that destroyed, unless an
-    // async callback of a serializer failure, which may still use them, is running, the one that closed the producer
-    // included: then once the last of those ends, as Python closes its serializers after its callbacks. A close
+    // Runs on the thread that tears the producer down, once its completion thread has stopped and no call is in
+    // flight, before the serializers are disposed: as the consumer's, for the tests that check where and when the
+    // teardown ran.
+    internal void OnTornDown(Action action) => _onTornDown = action;
+
+    // Runs on the thread that destroyed the collected producer, the finalizer thread or the helper thread of a
+    // refused destroy: it waits for nothing. A producer never closed has its completion thread still waiting, told
+    // here to end; its serializers are not disposed, as Java's collected producer never closes them.
+    private void AfterDestroy()
+    {
+        _completion.Stop();
+        _completion.ReleaseNotifyOpaque();
+        _reporter.BeginDestroy();
+        _reporter.ReleaseKept();
+    }
+
+    // The serializers the producer was given are disposed once the producer is closed, on the thread that closed,
+    // unless an async callback of a serializer failure, which may still use them, is running, the one that closed the
+    // producer included: then once the last of those ends, as Python closes its serializers after its callbacks. A close
     // returns only once they are disposed, except one from inside such a callback, which would wait for itself. A
     // send still running on another thread when the close starts is not waited for, as in Java and Python. An
     // asynchronous serializer's DisposeAsync is started here and not waited for on this thread: the close awaits the

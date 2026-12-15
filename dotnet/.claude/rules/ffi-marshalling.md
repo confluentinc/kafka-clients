@@ -364,8 +364,8 @@ per-send thread and no poll loop (M19/P1, decisions 4 and 9).
     record handed over before they began. A record still waiting inside the producer is a send
     in progress: they do not wait for it, as Java's `flush()` and `commitTransaction()` do not
     wait for a `send` blocked on another thread. `Close` fails it with "Producer closed while
-    send in progress", and no delivery callback fires for it (`mod.rs:103-129` at
-    `851c8d95`). A timed close (`Close(TimeSpan)`, ledger 82, and the 0 ms close from inside a
+    send in progress", or with "Producer closed while allocating memory" when it waits for
+    buffer memory, and no delivery callback fires for it (`mod.rs:103-129` at `851c8d95`). A timed close (`Close(TimeSpan)`, ledger 82, and the 0 ms close from inside a
     callback) spends at most its timeout on the drain and the close together, then waits for
     the delivery reports without a bound (`mod.rs:72-74`, `:122-129` at `851c8d95`;
     BH:38397-38407). *(Withdraws the M11/P3.4 `Flush` promise.)*
@@ -432,8 +432,8 @@ awaits it (decision 9).
     any P/Invoke, so the core's refusal inside the call is reached only by a `Send` already past
     that check): each `Send` throws that `IllegalStateException`, or its first stage completes,
     or ends faulted with `IllegalStateException` (the core's `IllegalStateError`, the same class)
-    or the `KafkaException` "Producer closed while send in progress"; no deadlock, and every
-    first stage settles exactly once.
+    or the `KafkaException` "Producer closed while send in progress" or "Producer closed while
+    allocating memory"; no deadlock, and every first stage settles exactly once.
   - The `Send` token tests, by name (ledgers 19 and 71; the Actor confirms the names in P1.2):
       - T17 `PublicProducerFirstStageTests.Send_CallerTokenFiresWhileTheRecordIsQueued_EndsTheFirstStageCanceledAfterTheHandOver`
         (two cases, as Python's `test_cancelling_a_send_waiting_for_its_handover_raises_after_it`:

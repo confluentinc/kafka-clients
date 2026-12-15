@@ -431,6 +431,37 @@ public sealed class KafkaProducerBrokerTests
         Assert.Equal(valueSize, metadata.SerializedValueSize());
     }
 
+    // Java's collected producer goes on sending what it accepted: a producer dropped without Dispose, with nothing
+    // kept of its send, is collected only once the record is delivered, and the broker has it.
+    [SkippableFact]
+    public async Task AProducerDroppedWithoutDispose_StillDeliversARecordNobodyKept()
+    {
+        string topic = await TopicAsync();
+        Dictionary<string, object?> configs = Configs();
+        configs["linger.ms"] = "500";
+        WeakReference producer = SendThenDrop(configs, topic);
+
+        Stopwatch elapsed = Stopwatch.StartNew();
+        while (producer.IsAlive && elapsed.Elapsed < s_get)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            await Task.Delay(10);
+        }
+
+        Assert.False(producer.IsAlive, "the dropped producer was never collected");
+        Assert.Equal(new (long, string?)[] { (0L, "dropped") }, RecordsOf(topic, 0, fromOffset: 0));
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference SendThenDrop(Dictionary<string, object?> configs, string topic)
+    {
+        KafkaProducer<byte[], byte[]> producer =
+            KafkaProducer<byte[], byte[]>.Create(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+        _ = producer.Send(Record(topic, 0, "dropped"));
+        return new WeakReference(producer);
+    }
+
     private static ProducerRecord<byte[], byte[]> Record(string topic, int partition, string value) =>
         new ProducerRecord<byte[], byte[]>(topic, value: Encoding.UTF8.GetBytes(value), key: null, partition: partition);
 

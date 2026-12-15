@@ -671,9 +671,10 @@ Where the mock's transactions differ from Java's mock:
 - The records an abort drops stay held until `clear()`, as every record the
   mock took is.
 
-A mock keeps Node running until it is closed, as a producer does, and a call
-made on a closed mock keeps Node running until that call settles; once closed
-and unreferenced it is collected, sends still waiting included. Left out:
+A mock keeps Node running until it is closed, or until it's garbage collected
+and destroyed, as a producer does, and a call made on a closed mock keeps Node
+running until that call settles; once unreferenced it is collected, closed or
+not, sends still waiting included. Left out:
 Java's constructor taking a `Cluster` (the mock's cluster is always empty, so
 the partitioner is never called), and the telemetry and metric-subscription
 calls (the producer package's documentation lists them).
@@ -800,10 +801,13 @@ are not.
 **Close every producer.** A producer keeps Node running from the moment it's
 created until `close()` closes it, as KafkaJS and 1.x do from `connect()` to
 `disconnect()`, so no pending send is cut off by Node exiting in the middle
-of an `await`. A script that never calls `close()` never exits on its own,
-even an idle one, and no garbage collection closes a producer, even once
-nothing refers to it *(deviation: Java's client threads are daemon threads,
-so a program can exit with a client still open)*. Once closed, a producer no
+of an `await`. A script that never calls `close()` doesn't exit on its own
+until the producer is garbage collected and destroyed, which the core then
+finishes (it sends the records it holds). A producer isn't collected while a
+call waits, a future is pending or a delivery callback hasn't run, and when
+it's collected is up to the garbage collector *(deviation: Java's client
+threads are daemon threads, so a program can exit with a client still
+open)*. Once closed, a producer no
 longer holds Node, and its native client is released when the producer is
 garbage collected; a call made on a closed producer keeps Node running until
 that call settles, as Java's call returns. A call made after `close()` goes to
@@ -880,8 +884,8 @@ await consumer.close();
 ```
 
 A consumer keeps Node running from its creation until `close()` closes it,
-and no garbage collection closes one, as with the producer: close every
-consumer, or `await using` it. A waiting call made on a closed consumer
+or until it's garbage collected and destroyed, as with the producer: close
+every consumer, or `await using` it. A waiting call made on a closed consumer
 rejects with Java's `IllegalStateError` "This consumer has already been
 closed.", and the synchronous getters throw an `IllegalStateError` with the
 core's text of it (Limitations). The consumer takes one call at a time, as
@@ -1080,8 +1084,8 @@ try {
 `MockConsumer` is Java's mock of the consumer, for testing code that uses
 Kafka. It implements `Consumer` and is the client core's own mock, reached
 as `KafkaConsumer` is: its waiting methods return Promises, it takes one call
-at a time, and it keeps Node running until `close()`, so a test closes every
-mock. It takes no deserializers, so its type arguments are written, as
+at a time, and it keeps Node running until `close()`, or until it's garbage
+collected and destroyed, so a test closes every mock. It takes no deserializers, so its type arguments are written, as
 Java's are:
 
 ```js
@@ -1182,15 +1186,16 @@ included, with `ConcurrentModificationError` "Transactional methods of
 KafkaProducer are not safe for concurrent access." *(deviation: Java's second
 `initTransactions()`, `commitTransaction()` or `abortTransaction()` shares
 the pending result, and another call throws `IllegalStateError`. Why: the
-client core's answer)*. The exception is a commit or abort that has ended
-and waits for its callbacks (The callbacks, below): a call made then, such
-as the next `beginTransaction()`, is not refused.
+client core's answer)*. While a commit or abort still waits for its
+callbacks (The callbacks, below), another call, such as the next
+`beginTransaction()`, rejects as after a timeout of that commit or abort,
+with Java's `IllegalStateError` (No timeout argument, below).
 
 **No timeout argument.** As in Java, no call takes a timeout: `max.block.ms`
-bounds each call's work with the broker, after which it rejects with Kafka's
-`TimeoutError` (`common/errors`). A `commitTransaction()` or
-`abortTransaction()` that has ended then waits for its callbacks with no time
-limit (The callbacks, below). After a timed-out `initTransactions()`,
+bounds each call, after which it rejects with Kafka's `TimeoutError`
+(`common/errors`). For `commitTransaction()` and `abortTransaction()` that
+includes the wait for the callbacks (The callbacks, below). After a timed-out
+`initTransactions()`,
 `commitTransaction()` or `abortTransaction()`, only that call may be retried:
 after a `commitTransaction()` that timed out, `abortTransaction()` rejects with
 `IllegalStateError` "Cannot attempt operation `abortTransaction` because the
@@ -1210,15 +1215,12 @@ that failed inside the transaction, such as a record too large, makes
 **The callbacks.** `commitTransaction()` resolves only once the callbacks of
 the transaction's records have run and their Promises have settled, as
 Java's returns after its callbacks; a callback that throws or rejects does
-not stop the commit. Once the commit or abort has succeeded, that wait has
-no time limit: a slow callback Promise delays the call, and one that never
-settles keeps it pending, the transaction already committed or aborted
-*(deviation: Java's callbacks run on its I/O thread before the commit ends,
-so a slow one makes `commitTransaction()` throw `TimeoutError` after
-`max.block.ms`. Why: after a successful commit or abort the client core
-waits, with no time limit, for the reports of every earlier send callback.
-Goes when: the core bounds that wait by `max.block.ms`, as Java's
-`commitTransaction()` is bounded)*. Inside one of a `KafkaProducer`'s own send callbacks,
+not stop the commit. As in Java, `max.block.ms` bounds that wait too: while
+a callback Promise is still pending after it, `commitTransaction()` or
+`abortTransaction()` rejects with `TimeoutError`, and a retry resolves once
+the callbacks have settled. The broker may have committed or aborted the
+transaction before the timeout; a callback Promise that never settles makes
+every retry time out. Inside one of a `KafkaProducer`'s own send callbacks,
 before or after its first `await`, and in a callback that waited for its
 turn, each of that producer's five transaction calls rejects at once with a
 `KafkaError` naming the call, on the model of Java's `flush()` text:
@@ -1326,7 +1328,8 @@ the producer's is (Configuration, above). The client is ready once created:
 there is no `connect()`.
 
 Like a producer, an admin client keeps Node running from its creation until
-`close()` closes it, so close every one. `close()` waits without a time
+`close()` closes it, or until it's garbage collected and destroyed, so close
+every one. `close()` waits without a time
 limit for the calls in flight, as Java's `close()` does; `close(timeout)` or
 `close({ timeout })` waits at most that long, milliseconds or a
 `Temporal.Duration`, and a negative timeout rejects with
@@ -1486,7 +1489,8 @@ Where it differs from Java's mock:
   mock spells it so), where Java's mock throws it from the call.
 - `createDelegationToken` with no renewer fails its future with
   `IllegalArgumentError`, where Java's mock throws `IndexOutOfBoundsException`.
-- Like the client, it keeps Node running until closed.
+- Like the client, it keeps Node running until closed, or until it's garbage
+  collected and destroyed.
 
 The admin package's documentation lists every deviation, and the examples
 in [`examples/admin/`](examples/README.md) call each of the 45 RPCs.
@@ -1533,7 +1537,7 @@ code relying on them keeps running with another meaning: check each.
 | an argument to `flush()` | it is refused: Java's `flush()` takes none |
 | a lone surrogate in a string was written as U+FFFD | it is written as `?`, as Java's `StringSerializer` writes it |
 | a string key or value was sent as UTF-8 without a serializer | it throws `TypeError` pointing to `StringSerializer`: pass `keySerializer: new StringSerializer()` / `valueSerializer: new StringSerializer()`, or bytes |
-| an idle producer let the process exit | a producer keeps Node running until `close()` closes it, and no garbage collection closes one: close every producer (or `await using` it) |
+| an idle producer let the process exit | a producer keeps Node running until `close()` closes it, or until it's garbage collected and destroyed: close every producer (or `await using` it) |
 | `KafkaFuture` had `get()`, `isDone()`, `isCompletedExceptionally()`, `isCancelled()`, `cancel()` | Java's whole `KafkaFuture`: also `get(timeout)`, `getNow`, `thenApply`, `whenComplete`, `toCompletionStage()`, `completedFuture` and `allOf`; `cancel(mayInterruptIfRunning)` takes a boolean |
 | the enums guarded their constructors with a run-time token (`RecordMetadata`'s was TypeScript `private` only) | their constructors are TypeScript `private`, with no run-time guard |
 | `KafkaFuture` guarded its constructor with a run-time token | it is an abstract class, as Java's is: `new KafkaFuture()` throws `TypeError`, and a subclass may be built |

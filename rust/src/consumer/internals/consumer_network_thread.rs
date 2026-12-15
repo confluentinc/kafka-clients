@@ -1217,17 +1217,26 @@ impl<K: KafkaClient + Send + 'static> ConsumerNetworkThread<K> {
     /// Runs [`Self::run`] on a dedicated `std::thread` named
     /// `kafka-consumer-io` that hosts its own `current_thread` Tokio runtime,
     /// and returns the receiver that fires once `run` (loop plus `cleanup`)
-    /// has returned, together with the OS thread handle.
+    /// has returned, together with the OS thread handle. The thread cancels
+    /// `stopped` when it ends, however it ends.
     ///
     /// The Rust analog of Java starting this `KafkaThread` subclass, whose
     /// body is `run()`. Production and tests both go through `run`, so the
     /// per-iteration catch of `ConsumerNetworkThread.run()` applies to the
     /// production loop too.
-    pub(crate) fn spawn_dedicated(self) -> (tokio::sync::oneshot::Receiver<()>, std::thread::JoinHandle<()>) {
+    pub(crate) fn spawn_dedicated(
+        self,
+        stopped: tokio_util::sync::CancellationToken,
+    ) -> (tokio::sync::oneshot::Receiver<()>, std::thread::JoinHandle<()>) {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        // Cancels `stopped` when the thread ends, however it ends, also when the thread never
+        // starts: the guard exists before the spawn, and the closure owns it. The thread binds it
+        // first, so it is dropped last, after the thread's runtime.
+        let stopped = stopped.drop_guard();
         let thread_handle = std::thread::Builder::new()
             .name("kafka-consumer-io".into())
             .spawn(move || {
+                let _stopped = stopped;
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -2452,7 +2461,7 @@ mod tests {
         };
         let (fixture, _, _, _) = make_thread_with_dyn_managers(vec![Box::new(manager)]);
         let running = fixture.thread.running_handle();
-        let (done_rx, thread_handle) = fixture.thread.spawn_dedicated();
+        let (done_rx, thread_handle) = fixture.thread.spawn_dedicated(tokio_util::sync::CancellationToken::new());
 
         let start = std::time::Instant::now();
         while poll_calls.load(Ordering::SeqCst) < min_polls
@@ -2527,7 +2536,7 @@ mod tests {
         close_panics.store(true, Ordering::SeqCst);
         // Stopped before it starts: `run()` goes straight to `cleanup()`.
         fixture.thread.running_handle().store(false, Ordering::Release);
-        let (done_rx, thread_handle) = fixture.thread.spawn_dedicated();
+        let (done_rx, thread_handle) = fixture.thread.spawn_dedicated(tokio_util::sync::CancellationToken::new());
 
         let done = tokio::time::timeout(Duration::from_secs(5), done_rx).await;
         let joined = tokio::task::spawn_blocking(move || thread_handle.join())

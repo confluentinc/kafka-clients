@@ -72,6 +72,10 @@ fn boxed(options: DeleteConsumerGroupOffsetsOptions) -> *mut kafka_admin_DeleteC
 
 /// `new DeleteConsumerGroupOffsetsOptions()`: the defaults, with the client's default API timeout.
 ///
+/// # Returns
+///
+/// The new handle.
+///
 /// # Safety
 ///
 /// The returned handle is owned by the caller, freed with
