@@ -170,13 +170,12 @@ impl<R: Read> XerialSnappyReader<R> {
 
     /// Like snappy-java's `SnappyInputStream.readHeader`: input without the
     /// xerial magic, or shorter than its header, is one raw snappy block
-    /// (`readFully`). librdkafka writes snappy batches this way.
+    /// (`readFully`), read to the end of the input, so no block follows it.
+    /// librdkafka writes snappy batches this way.
     fn ensure_header(&mut self) -> io::Result<()> {
         if self.header_read {
             return Ok(());
         }
-        // Read as much of the header as there is, as `readHeader` reads it:
-        // `read_exact` would refuse a raw block shorter than the header.
         let mut header = [0u8; XERIAL_HEADER.len()];
         let mut header_len = 0;
         while header_len < header.len() {
@@ -194,8 +193,6 @@ impl<R: Read> XerialSnappyReader<R> {
             ));
         }
         if header_len < XERIAL_HEADER.len() || header[..8] != XERIAL_HEADER[..8] {
-            // `inner` is at its end after this, so `read_next_block` finds no
-            // block after the raw one.
             let mut block = header[..header_len].to_vec();
             self.inner.read_to_end(&mut block)?;
             let decompressed = snap::raw::Decoder::new()
