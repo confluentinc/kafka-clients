@@ -31,6 +31,11 @@ __all__ = ["RecordMetadata"]
 _INVALID_OFFSET = -1
 _NO_TIMESTAMP = -1
 
+# TopicPartition's own getters. While the class still has them, a plain
+# TopicPartition's fields are what they return (see RecordMetadata.topic).
+_TP_TOPIC = TopicPartition.topic
+_TP_PARTITION = TopicPartition.partition
+
 
 class RecordMetadata:
     """The metadata for a record that has been acknowledged by the server.
@@ -104,10 +109,20 @@ class RecordMetadata:
 
     def topic(self) -> str:
         """The topic the record was appended to."""
+        # A plain TopicPartition whose class still has its own getter: the
+        # field is what the getter returns, read without the two calls. A
+        # subclass, a patched getter or None go through _tp(), as Java's
+        # topicPartition.topic().
+        tp = self._topic_partition
+        if type(tp) is TopicPartition and TopicPartition.topic is _TP_TOPIC:
+            return tp._topic
         return self._tp().topic()
 
     def partition(self) -> int:
         """The partition the record was sent to."""
+        tp = self._topic_partition  # as in topic()
+        if type(tp) is TopicPartition and TopicPartition.partition is _TP_PARTITION:
+            return tp._partition
         return self._tp().partition()
 
     def __str__(self) -> str:

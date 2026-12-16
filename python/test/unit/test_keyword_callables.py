@@ -349,6 +349,85 @@ def test_a_decorated_callable_is_judged_by_the_function_it_wraps(
         mock.send(record=RECORD, callback=with_kwargs)
 
 
+def test_a_callback_check_answered_from_a_code_object_never_passes_a_wrapper() -> None:
+    # send() answers a plain function from the code of the last one it
+    # accepted. Every function one decorator wraps has the decorator's code,
+    # and the check follows __wrapped__, so a function with __wrapped__ is
+    # checked each time, in any order, and so is one given __wrapped__ after
+    # it passed.
+    def logged(fn: Any) -> Any:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+        return wrapper
+
+    @logged
+    def with_kwargs(*, metadata: Any, exception: Any, **kwargs: Any) -> None:
+        return None
+
+    @logged
+    def without(*, metadata: Any, exception: Any) -> None:
+        return None
+
+    def plain(*, metadata: Any, exception: Any, **kwargs: Any) -> None:
+        return None
+
+    assert with_kwargs.__code__ is without.__code__
+    with MockProducer() as mock:
+        for _ in range(2):
+            mock.send(record=RECORD, callback=with_kwargs)
+            with pytest.raises(IllegalArgumentError) as e:
+                mock.send(record=RECORD, callback=without)
+            assert _message(e) == "callback must accept **kwargs"
+        mock.send(record=RECORD, callback=plain)
+        plain.__wrapped__ = positional_callback  # type: ignore[attr-defined]
+        with pytest.raises(IllegalArgumentError) as e:
+            mock.send(record=RECORD, callback=plain)
+        assert _message(e) == "callback must accept **kwargs"
+
+
+def test_a_plain_callback_is_checked_once_per_code_object(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # A closure made per send has one code object: checked on the first send
+    # only, until another code passes; one without **kwargs is refused each time.
+    from confluent_kafka.producer import _send
+
+    checked: list[object] = []
+    real = _send.require_kwargs
+
+    def require_kwargs(fn: object, name: str) -> None:
+        checked.append(fn)
+        real(fn, name)
+
+    monkeypatch.setattr(_send, "require_kwargs", require_kwargs)
+    monkeypatch.setattr(_send, "_accepted_code", None)
+
+    def make(tag: int) -> Any:
+        def callback(*, metadata: Any, exception: Any, **kwargs: Any) -> None:
+            return None
+        callback.tag = tag  # type: ignore[attr-defined]
+        return callback
+
+    def other(*, metadata: Any, exception: Any, **kwargs: Any) -> None:
+        return None
+
+    with MockProducer() as mock:
+        first = make(0)
+        mock.send(record=RECORD, callback=first)
+        for tag in range(1, 4):
+            mock.send(record=RECORD, callback=make(tag))
+        assert checked == [first]
+        for _ in range(2):
+            with pytest.raises(IllegalArgumentError):
+                mock.send(record=RECORD,  # type: ignore[call-overload]
+                          callback=positional_callback)
+        mock.send(record=RECORD, callback=other)
+        mock.send(record=RECORD, callback=make(4))
+        assert checked == [first, positional_callback, positional_callback, other,
+                           checked[-1]]
+        assert getattr(checked[-1], "tag") == 4
+
+
 def test_a_self_wrapping_callable_does_not_loop_the_check() -> None:
     # Critic 103 item 11: functools.wraps(f)(f) sets f.__wrapped__ = f; the
     # walk stops on the cycle, as inspect.unwrap does, and answers from f.
