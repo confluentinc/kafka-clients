@@ -12,6 +12,12 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
   answered or failed. This is the fix of KAFKA-21031, which Apache Kafka 4.4.0
   does not have.
 
+- Snappy batches written by librdkafka are read. librdkafka writes a snappy
+  batch as one raw snappy block, without the xerial framing the Java client
+  writes, and the consumer refused it with `Invalid xerial snappy header`.
+  Like the Java consumer (snappy-java's `SnappyInputStream`), it now
+  decompresses such a batch as one raw block (#402).
+
 ### Common
 
 - Over TLS, a response slightly larger than 16 KiB no longer disconnects the
