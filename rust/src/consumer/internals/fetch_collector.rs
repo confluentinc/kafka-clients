@@ -866,7 +866,7 @@ where
         // it = the bg-receipt -> app-delivery handoff (FetchBuffer drain depth),
         // the component of e2e latency that is NOT broker-side fetch wait.
         if let Some(created) = completed_fetch.created_at {
-            log::info!(
+            log::trace!(
                 target: "fetch_diag",
                 "app first-touch handoff_ms={} partition={}",
                 created.elapsed().as_millis(),
