@@ -20,6 +20,7 @@
 //! In Rust, this wraps a `tokio::net::TcpStream` for async non-blocking I/O,
 //! per CLAUDE.md rule 10.
 
+use super::transport_layer::report_partial_read;
 use super::{InterestOps, TransportLayer};
 
 use std::future::Future;
@@ -27,6 +28,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 
+use bytes::BufMut;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -245,6 +247,31 @@ impl TransportLayer for PlaintextTransportLayer {
         self.stream_mut()?.try_read(dst)
     }
 
+    /// Reads into `buf`'s spare capacity: the default implementation zeroes
+    /// the destination first, 64 KiB per `recv` call.
+    fn try_read_append(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+        /// How much to grow a buffer that has no spare capacity left.
+        const CHUNK: usize = 64 * 1024;
+        let stream = self.stream_mut()?;
+        let start = buf.len();
+        let target = start + limit;
+        let result = loop {
+            let remaining = target - buf.len();
+            if remaining == 0 {
+                break Ok(limit);
+            }
+            if buf.capacity() == buf.len() {
+                buf.reserve(remaining.min(CHUNK));
+            }
+            match stream.try_read_buf(&mut (&mut *buf).limit(remaining)) {
+                Ok(0) => break Ok(0),
+                Ok(_) => {},
+                Err(e) => break Err(e),
+            }
+        };
+        report_partial_read(result, buf.len() - start)
+    }
+
     fn supports_try_read(&self) -> bool {
         true
     }
@@ -275,5 +302,76 @@ impl TransportLayer for PlaintextTransportLayer {
     fn try_write_vectored(&mut self, srcs: &[io::IoSlice<'_>]) -> io::Result<usize> {
         let stream = self.stream_mut()?;
         stream.try_write_vectored(srcs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    async fn connected_pair() -> (PlaintextTransportLayer, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (
+            PlaintextTransportLayer::connected(client.expect("connect")),
+            server.expect("accept").0,
+        )
+    }
+
+    #[tokio::test]
+    async fn try_read_append_reads_up_to_the_limit_into_spare_capacity() {
+        let (mut transport, mut peer) = connected_pair().await;
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let to_write = payload.clone();
+        let writer = tokio::spawn(async move {
+            peer.write_all(&to_write).await.expect("write");
+            peer.flush().await.expect("flush");
+            peer
+        });
+
+        let limit = 250_000;
+        let mut buf = vec![7u8; 3];
+        while buf.len() < 3 + limit {
+            transport.stream_mut().expect("open").readable().await.expect("readable");
+            let remaining = 3 + limit - buf.len();
+            match transport.try_read_append(&mut buf, remaining) {
+                Ok(0) => panic!("unexpected EOF"),
+                Ok(_) => {},
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        assert_eq!(buf.len(), 3 + limit);
+        assert_eq!(&buf[..3], &[7, 7, 7]);
+        assert_eq!(&buf[3..], &payload[..limit]);
+
+        // What was over the limit stays in the socket.
+        drop(writer.await.expect("writer"));
+        let mut rest = Vec::new();
+        loop {
+            transport.stream_mut().expect("open").readable().await.expect("readable");
+            match transport.try_read_append(&mut rest, 1_000_000) {
+                Ok(0) => break,
+                Ok(_) => {},
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        assert_eq!(rest, &payload[limit..]);
+    }
+
+    #[tokio::test]
+    async fn try_read_append_would_block_appends_nothing() {
+        let (mut transport, _peer) = connected_pair().await;
+        let mut buf = vec![1u8, 2];
+        let err = transport
+            .try_read_append(&mut buf, 16 * 1024 * 1024)
+            .expect_err("nothing to read");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(buf, [1, 2]);
+        assert!(buf.capacity() < 1024 * 1024, "the buffer grows by a chunk, not by the limit");
     }
 }
