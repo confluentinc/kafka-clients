@@ -151,13 +151,12 @@ pub struct XerialSnappyReader<R: Read> {
     inner: R,
     decompressed: Cursor<Vec<u8>>,
     header_read: bool,
-    raw: bool,
 }
 
 #[cfg(feature = "snappy")]
 impl<R: Read> XerialSnappyReader<R> {
     fn new(inner: R) -> Self {
-        Self { inner, decompressed: Cursor::new(Vec::new()), header_read: false, raw: false }
+        Self { inner, decompressed: Cursor::new(Vec::new()), header_read: false }
     }
 
     /// Like snappy-java's `SnappyInputStream.readHeader`: input without the
@@ -167,30 +166,39 @@ impl<R: Read> XerialSnappyReader<R> {
         if self.header_read {
             return Ok(());
         }
-        let mut header = Vec::with_capacity(XERIAL_HEADER.len());
-        (&mut self.inner).take(XERIAL_HEADER.len() as u64).read_to_end(&mut header)?;
-        if header.is_empty() {
+        // Read as much of the header as there is, as `readHeader` reads it:
+        // `read_exact` would refuse a raw block shorter than the header.
+        let mut header = [0u8; XERIAL_HEADER.len()];
+        let mut header_len = 0;
+        while header_len < header.len() {
+            match self.inner.read(&mut header[header_len..]) {
+                Ok(0) => break,
+                Ok(n) => header_len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        }
+        if header_len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "[EMPTY_INPUT] Cannot decompress empty stream",
             ));
         }
-        if header.len() < XERIAL_HEADER.len() || header[..8] != XERIAL_HEADER[..8] {
-            self.inner.read_to_end(&mut header)?;
+        if header_len < XERIAL_HEADER.len() || header[..8] != XERIAL_HEADER[..8] {
+            // `inner` is at its end after this, so `read_next_block` finds no
+            // block after the raw one.
+            let mut block = header[..header_len].to_vec();
+            self.inner.read_to_end(&mut block)?;
             let decompressed = snap::raw::Decoder::new()
-                .decompress_vec(&header)
+                .decompress_vec(&block)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             self.decompressed = Cursor::new(decompressed);
-            self.raw = true;
         }
         self.header_read = true;
         Ok(())
     }
 
     fn read_next_block(&mut self) -> io::Result<bool> {
-        if self.raw {
-            return Ok(false);
-        }
         let mut len_buf = [0u8; 4];
         match self.inner.read_exact(&mut len_buf) {
             Ok(()) => {},
@@ -488,13 +496,10 @@ mod tests {
     #[cfg(feature = "snappy")]
     #[test]
     fn test_snappy_empty_input_is_refused() {
-        let mut reader = Compression::snappy()
-            .build()
-            .wrap_for_input(&[][..], TEST_MESSAGE_VERSION)
-            .unwrap();
-        let err = reader.read_to_end(&mut Vec::new()).expect_err("an empty stream is refused");
+        let (err, max_allocation) = snappy_read_error(&[]);
         assert_eq!(io::ErrorKind::InvalidData, err.kind());
         assert_eq!("[EMPTY_INPUT] Cannot decompress empty stream", err.to_string());
+        assert!(max_allocation < 1024, "allocated {max_allocation} bytes for an empty stream");
     }
 
     /// A xerial stream holding one block whose length field is `chunk_size`,
