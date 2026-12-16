@@ -54,8 +54,11 @@
 //!   are decompressed one record at a time, as `poll()` asks for them, the way
 //!   Java's `streamingIterator` reads them ([`RecordStream`]): each record is
 //!   read into a buffer of its own, as Java reads it, and borrowed from there.
-//!   A whole batch is never decompressed into one buffer, since a few
-//!   kilobytes of compressed data can expand to gigabytes.
+//!   A whole batch is not decompressed into one buffer, since a few
+//!   kilobytes of compressed data can expand to gigabytes. The exception is a
+//!   snappy batch written as one raw block, as librdkafka writes it: snappy
+//!   has no way to stream a raw block, so it is decompressed whole, as Java's
+//!   snappy-java decompresses it (`SnappyInputStream.readFully`).
 //!
 //! # READ_COMMITTED
 //!
@@ -375,10 +378,13 @@ enum PendingRecordSource {
 /// share one buffer, as they do in Java (`CompletedFetch#nextFetchedRecord`).
 ///
 /// So a compressed batch takes the codec's own state, the read buffer and one
-/// record, whatever its decompressed size. The whole batch is never
+/// record, whatever its decompressed size. The whole batch is not
 /// decompressed at once: a few kilobytes of compressed data can expand to
 /// gigabytes, and in Rust a failed allocation aborts the process where Java
-/// throws `OutOfMemoryError`. For the same reason a record is given room for
+/// throws `OutOfMemoryError`. A snappy batch written as one raw block, as
+/// librdkafka writes it, is the exception: it is decompressed whole, as
+/// snappy-java decompresses it, into a buffer of the size the block declares
+/// (`XerialSnappyReader`). For the same reason a record is given room for
 /// its declared size up front only up to [`MAX_RECORD_PREALLOCATION`]; a
 /// bigger one grows as its bytes arrive ([`Self::read_record`]).
 ///

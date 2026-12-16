@@ -2,6 +2,16 @@
 
 All notable changes to the `confluent-kafka` crate are documented in this file.
 
+## [Unreleased]
+
+### Consumer
+
+- Snappy batches written by librdkafka are read. librdkafka writes a snappy
+  batch as one raw snappy block, without the xerial framing the Java client
+  writes, and the consumer refused it with `Invalid xerial snappy header`.
+  Like the Java consumer (snappy-java's `SnappyInputStream`), it now
+  decompresses such a batch as one raw block (#402).
+
 ## [1.1.0] - 2026-11-30
 
 ### Producer

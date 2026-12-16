@@ -46,12 +46,17 @@ use std::io::{self, BufRead, Cursor, Read, Write};
 
 // --- Xerial/snappy-java framing format ---
 //
-// Kafka uses the xerial/snappy-java block format, NOT the standard Snappy
-// framing format (RFC 7849). The formats are incompatible.
+// The Java client writes snappy batches in the xerial/snappy-java block
+// format, NOT the standard Snappy framing format (RFC 7849). The formats are
+// incompatible.
 //
 // Xerial format:
 //   - 16-byte magic header
 //   - Sequence of blocks, each: 4-byte big-endian compressed length + compressed data
+//
+// librdkafka writes a snappy batch as one raw snappy block, with no header.
+// snappy-java's `SnappyInputStream` reads both, and so does the reader here:
+// input without the magic header is decompressed as one raw block.
 //
 // See: https://github.com/xerial/snappy-java
 
@@ -143,9 +148,13 @@ impl<W: Write> Write for XerialSnappyWriter<W> {
     }
 }
 
-/// A reader that decompresses data in the xerial/snappy-java block format.
+/// A reader that decompresses snappy data as snappy-java's
+/// `SnappyInputStream` does: in the xerial/snappy-java block format, or as one
+/// raw snappy block.
 ///
-/// Reads the magic header, then decompresses blocks one at a time.
+/// Input with the xerial magic header is decompressed one block at a time.
+/// Input without it, as librdkafka writes it, is read in full and
+/// decompressed whole, into a buffer of the size the block declares.
 #[cfg(feature = "snappy")]
 pub struct XerialSnappyReader<R: Read> {
     inner: R,
@@ -359,7 +368,8 @@ pub enum DecompressingReader<R: BufRead> {
     /// Gzip decompression.
     #[cfg(feature = "gzip")]
     Gzip(flate2::bufread::GzDecoder<R>),
-    /// Snappy decompression using xerial/snappy-java block format.
+    /// Snappy decompression: the xerial/snappy-java block format, or one raw
+    /// snappy block.
     #[cfg(feature = "snappy")]
     Snappy(XerialSnappyReader<R>),
     /// LZ4 decompression.
