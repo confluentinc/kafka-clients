@@ -589,7 +589,10 @@ Receive-path zero-copy holds:
 - Compressed batches are decompressed a record at a time, each record into
   a buffer of its own, as Java's `DefaultRecord.readFrom(InputStream, ...)`
   reads it (`RecordStream` in `completed_fetch.rs`); the whole batch is
-  never decompressed at once. That buffer is one allocation per record
+  not decompressed at once. The exception is a snappy batch written as one
+  raw block, as librdkafka writes it, which is decompressed whole, as
+  snappy-java decompresses it (`XerialSnappyReader` in
+  `common/compress/mod.rs`). That buffer is one allocation per record
   beyond the deserializer's output, which `consumer-threading.md` §27 does
   not budget for (the comment on `RecordStream` says why it is taken), and
   a record handed out zero-copy pins only its own bytes.
