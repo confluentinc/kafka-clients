@@ -26,6 +26,7 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 
 const { ExecutionError, IllegalArgumentError, IllegalStateError } = require('@confluentinc/kafka-javascript');
 const {
@@ -656,26 +657,42 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
 
       assert.equal(await alter(admin, brokerDefault, [op(KEY, '1073741824000', 'SET')]).get(), null);
       assert.equal(await alter(admin, broker, [op(KEY, '1073741824001', 'SET')]).get(), null);
+      const expectedSynonyms = [
+        [ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG, '1073741824001'],
+        [ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG, '1073741824000'],
+        [ConfigEntry.ConfigSource.DEFAULT_CONFIG, '-1'],
+      ];
+      /** @param {ConfigEntry | null} e */
+      const synonymsOf = (e) => e?.synonyms()?.map((s) => [s.source(), s.value()]);
+      // The broker reads an entry's value before its synonyms, so a describe that
+      // overlaps broker 1 applying the alter can pair the old value with the new
+      // synonyms: wait until the value, the source and the synonyms all agree.
       const synonyms = await configOf(
         admin,
         broker,
-        (c) => c.get(KEY)?.synonyms()?.length === 3,
+        (c) => {
+          const e = c.get(KEY);
+          return (
+            e?.value() === '1073741824001' &&
+            e.source() === ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG &&
+            isDeepStrictEqual(synonymsOf(e), expectedSynonyms)
+          );
+        },
         new DescribeConfigsOptions({ includeSynonyms: true }),
       );
       const entry = present(synonyms.get(KEY));
       assert.equal(entry.value(), '1073741824001');
       assert.equal(entry.source(), ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG);
-      assert.deepEqual(
-        present(entry.synonyms()).map((s) => [s.source(), s.value()]),
-        [
-          [ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG, '1073741824001'],
-          [ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG, '1073741824000'],
-          [ConfigEntry.ConfigSource.DEFAULT_CONFIG, '-1'],
-        ],
-      );
+      assert.deepEqual(synonymsOf(entry), expectedSynonyms);
       assert.equal(present(synonyms.get('listeners')).source(), ConfigEntry.ConfigSource.STATIC_BROKER_CONFIG);
       assert.equal(present(synonyms.get('log.retention.hours')).source(), ConfigEntry.ConfigSource.DEFAULT_CONFIG);
-      const atDefault = present((await configOf(admin, brokerDefault)).get(KEY));
+      const defaults = await configOf(
+        admin,
+        brokerDefault,
+        (c) => c.get(KEY)?.value() === '1073741824000' && c.get(KEY)?.source() === ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG,
+      );
+      const atDefault = present(defaults.get(KEY));
+      assert.equal(atDefault.value(), '1073741824000');
       assert.equal(atDefault.source(), ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG);
 
       // A TOPIC and a BROKER both named 1 are two keys.
