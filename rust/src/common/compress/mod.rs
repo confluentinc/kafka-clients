@@ -46,12 +46,17 @@ use std::io::{self, BufRead, Cursor, Read, Write};
 
 // --- Xerial/snappy-java framing format ---
 //
-// Kafka uses the xerial/snappy-java block format, NOT the standard Snappy
-// framing format (RFC 7849). The formats are incompatible.
+// The Java client writes snappy batches in the xerial/snappy-java block
+// format, NOT the standard Snappy framing format (RFC 7849). The formats are
+// incompatible.
 //
 // Xerial format:
 //   - 16-byte magic header
 //   - Sequence of blocks, each: 4-byte big-endian compressed length + compressed data
+//
+// librdkafka writes a snappy batch as one raw snappy block, with no header.
+// snappy-java's `SnappyInputStream` reads both, and so does the reader here:
+// input without the magic header is decompressed as one raw block.
 //
 // See: https://github.com/xerial/snappy-java
 
@@ -143,9 +148,13 @@ impl<W: Write> Write for XerialSnappyWriter<W> {
     }
 }
 
-/// A reader that decompresses data in the xerial/snappy-java block format.
+/// A reader that decompresses snappy data as snappy-java's
+/// `SnappyInputStream` does: in the xerial/snappy-java block format, or as one
+/// raw snappy block.
 ///
-/// Reads the magic header, then decompresses blocks one at a time.
+/// Input with the xerial magic header is decompressed one block at a time.
+/// Input without it, as librdkafka writes it, is read in full and
+/// decompressed whole, into a buffer of the size the block declares.
 #[cfg(feature = "snappy")]
 pub struct XerialSnappyReader<R: Read> {
     inner: R,
@@ -159,15 +168,39 @@ impl<R: Read> XerialSnappyReader<R> {
         Self { inner, decompressed: Cursor::new(Vec::new()), header_read: false }
     }
 
+    /// Like snappy-java's `SnappyInputStream.readHeader`: input without the
+    /// xerial magic, or shorter than its header, is one raw snappy block
+    /// (`readFully`), read to the end of the input, so no block follows it.
+    /// librdkafka writes snappy batches this way.
     fn ensure_header(&mut self) -> io::Result<()> {
-        if !self.header_read {
-            let mut header = [0u8; 16];
-            self.inner.read_exact(&mut header)?;
-            if header[..8] != XERIAL_HEADER[..8] {
-                return Err(io::Error::other("Invalid xerial snappy header"));
-            }
-            self.header_read = true;
+        if self.header_read {
+            return Ok(());
         }
+        let mut header = [0u8; XERIAL_HEADER.len()];
+        let mut header_len = 0;
+        while header_len < header.len() {
+            match self.inner.read(&mut header[header_len..]) {
+                Ok(0) => break,
+                Ok(n) => header_len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => return Err(e),
+            }
+        }
+        if header_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "[EMPTY_INPUT] Cannot decompress empty stream",
+            ));
+        }
+        if header_len < XERIAL_HEADER.len() || header[..8] != XERIAL_HEADER[..8] {
+            let mut block = header[..header_len].to_vec();
+            self.inner.read_to_end(&mut block)?;
+            let decompressed = snap::raw::Decoder::new()
+                .decompress_vec(&block)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.decompressed = Cursor::new(decompressed);
+        }
+        self.header_read = true;
         Ok(())
     }
 
@@ -332,7 +365,8 @@ pub enum DecompressingReader<R: BufRead> {
     /// Gzip decompression.
     #[cfg(feature = "gzip")]
     Gzip(flate2::bufread::GzDecoder<R>),
-    /// Snappy decompression using xerial/snappy-java block format.
+    /// Snappy decompression: the xerial/snappy-java block format, or one raw
+    /// snappy block.
     #[cfg(feature = "snappy")]
     Snappy(XerialSnappyReader<R>),
     /// LZ4 decompression.
@@ -431,6 +465,48 @@ mod tests {
         let data = b"Hello, Kafka! This is a test of snappy compression.";
         let result = round_trip(&Compression::snappy().build(), data);
         assert_eq!(result, data);
+    }
+
+    #[cfg(feature = "snappy")]
+    fn snappy_read(stream: &[u8]) -> Vec<u8> {
+        let mut decompressed = Vec::new();
+        Compression::snappy()
+            .build()
+            .wrap_for_input(stream, TEST_MESSAGE_VERSION)
+            .unwrap()
+            .read_to_end(&mut decompressed)
+            .unwrap();
+        decompressed
+    }
+
+    /// librdkafka writes a snappy batch as one raw block without the xerial
+    /// framing; snappy-java reads it as such (`SnappyInputStream.readFully`).
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_raw_block_without_xerial_header() {
+        let data = b"Hello, Kafka! A batch written by librdkafka, repeated: Hello, Kafka!".repeat(20);
+        let raw = snap::raw::Encoder::new().compress_vec(&data).unwrap();
+        assert!(raw.len() > XERIAL_HEADER.len());
+        assert_eq!(data, snappy_read(&raw));
+    }
+
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_raw_block_shorter_than_xerial_header() {
+        let data = b"Hi";
+        let raw = snap::raw::Encoder::new().compress_vec(data).unwrap();
+        assert!(raw.len() < XERIAL_HEADER.len());
+        assert_eq!(data.to_vec(), snappy_read(&raw));
+    }
+
+    /// snappy-java refuses an empty stream (`SnappyInputStream.readHeader`).
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_snappy_empty_input_is_refused() {
+        let (err, max_allocation) = snappy_read_error(&[]);
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert_eq!("[EMPTY_INPUT] Cannot decompress empty stream", err.to_string());
+        assert!(max_allocation < 1024, "allocated {max_allocation} bytes for an empty stream");
     }
 
     /// A xerial stream holding one block whose length field is `chunk_size`,
