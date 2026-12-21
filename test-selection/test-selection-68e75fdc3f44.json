@@ -1,0 +1,15 @@
+{
+  "base": "dev_auth-ga",
+  "changed_files": [
+    "A .claude/rules/auth.md",
+    "A design/current/auth-ga/python-auth-section.md",
+    "M dotnet/.claude/rules/bindings.md",
+    "M javascript/CLAUDE.md"
+  ],
+  "created": 1797844295,
+  "head": "68e75fdc3f44ab7f13e4941298aa08eb18004bef",
+  "merge_base": "401dd7863119c567c875ad9526483cc21812fbed",
+  "reasons": {},
+  "tree": "0379417512df1895d06ebe7e11cfcc876e060099",
+  "version": 2
+}
