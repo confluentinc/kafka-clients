@@ -48,7 +48,7 @@ comment files cite them), so `auth.md` reaches the agents the same way.
 | Source | What we take |
 |---|---|
 | Rust: the root `CLAUDE.md`, whose Translation Rules are the Rust rulebook, and its topic files in `.claude/rules/` (`consumer-threading.md`, `producer-transactions.md`, `admin-client.md`) | From `CLAUDE.md`: the rules every auth rule builds on, cited by section number and never restated. From the topic files: numbered sections, each one decision: the rule, **Why**, **How to apply**, and **Anti-patterns to flag in review** where useful; and an opening that says how the file supplements `CLAUDE.md`. |
-| .NET: `dotnet/.claude/rules/bindings.md`, `dotnet/CLAUDE.md` | A short general rulebook built on a table of the layers (Java, Rust core, C ABI, bindings). A list of what a reviewer checks, like §8.3, the Critic's lens. |
+| .NET: `dotnet/CLAUDE.md` | A list of what a reviewer checks, like §8.3, the Critic's lens. |
 | JavaScript: `javascript/CLAUDE.md` | An opening that says what the file is and how it loads. An ordered list of ground truth. How undecided items are handled: an agent that reaches one stops and asks. |
 
 ## Outline of `auth.md`
@@ -58,25 +58,16 @@ The opening, before the numbered rules:
 - **What this is and how it loads.** The general auth rules; each task adds its own sections when
   it starts. How the file relates to `CLAUDE.md`, the other rules files and the bindings' Auth
   sections.
-- **Ground truth**, in order: Apache Kafka 4.4 in `kafka/`, for behaviour and messages;
-  `design/current/interface-audience-public-4.4.txt`, for what is public; `CLAUDE.md` and the other
-  rules files; for a protocol that Java leaves to the JDK, such as the GSSAPI exchange, its RFC.
-- **Auth across the layers.** A table of what each layer does:
-  - Java: JAAS, callbacks, system properties and the JDK's providers.
-  - The Rust core: all the logic, with small stand-ins for the JDK.
-  - The C FFI: configuration keys as strings, and hooks as interfaces once they are public. Its
-    auth rules, the C client's included, are in this file.
-  - The other bindings: keys passed through, and plug-in shapes once the hooks are public. Each
-    binding's own auth rules are in its Auth section.
-  - The -ce packages: Confluent's plug-ins, outside this repo.
-
-  A feature is done only when every layer has it, with its tests, docs and migration notes.
+- **Ground truth**, in order: the Java client in `kafka/`, at the release the submodule is pinned
+  to, for behaviour and messages; the `@InterfaceAudience.Public` list at `AUDIENCE_REF`
+  (`rust/xtask/src/java.rs`), for what is public; `CLAUDE.md` and the other rules files; for a
+  protocol that Java leaves to the JDK, such as the GSSAPI exchange, its RFC.
 
 The general rules, each with its rule, **Why** and **How to apply**:
 
 | # | Rule |
 |---|---|
-| 1 | **Client side only.** Broker-only classes are not translated. `interface-audience-public-4.4.txt` decides what becomes public; internals and the `kerberos` package, which is not a supported API, stay crate-private. A public auth class stays crate-private until a task needs it public, and that task adds its C exports and binding surfaces. |
+| 1 | **Client side only.** Broker-only classes are not translated. The public list decides what becomes public; internals and the `kerberos` package, which is not a supported API, stay crate-private. A public auth class stays crate-private until a task needs it public, and that task adds its C exports and binding surfaces. |
 | 2 | **The JDK boundary.** Kafka's own code is translated. Where it calls the JDK (JAAS, callbacks, SASL, key stores, GSS-API), the translation uses the smallest crate-private stand-in the code needs. JDK code is translated only as a last resort, after asking (`CLAUDE.md` §1); a standard protocol is written from its RFC. |
 | 3 | **System properties.** Java reads some settings from JVM system properties, such as its allow-lists, the JAAS file and `krb5.conf`. The task that needs one decides what replaces it and records it in this file. The replacement keeps Java's default: it denies where Java denies. |
 | 4 | **Configuration.** Java's key names, defaults and validation messages. A class-valued key becomes a config setter that takes a trait, as `ProducerConfig::set_partitioner` does for `partitioner.class` (`CLAUDE.md` §2). |
