@@ -1665,6 +1665,37 @@ on are `DECISIONS.md` entries 56 to 61. What this binding adds:
   `check-exception-word` keeps the mock's five setters' parameters, Java's
   public fields.
 
+### Auth
+
+The general auth rules in the repository's `.claude/rules/auth.md` govern the
+Rust core and C. They reach this binding only through the bullets below, which
+cite them (auth.md §6, §9, §10, §11); this binding's own "Ground truth" still
+decides its questions. A contract change is recorded in the binding's own list
+(JS conventions, Documentation; auth.md §10).
+
+- **Configuration.** The auth keys reach the core as plain values under
+  Java's names, in the client's `configs` (JS conventions, Configuration).
+  The binding adds no auth key and no auth logic: the core checks the values
+  and runs every handshake (boundary rule 1).
+- **Secrets.** A password, client secret or token never appears in the
+  binding's error messages, in what `util.inspect` prints for one of its
+  objects, in a `toString()`, or in what it sends to `process.emitWarning` or a
+  log (auth.md §6). A secret is held only in a `#private` field, which
+  `util.inspect` doesn't print, never in a data class's public field.
+- **Errors.** The auth error classes come from the FFI enum through
+  `cargo xtask generate-error-codes` (`rust/xtask/src/error_hierarchy/js.rs`),
+  as every other error does (JS conventions, Errors). None is hand-written
+  (auth.md §9).
+- **Testing.** Each mechanism's scenario runs through the gRPC server
+  (`grpc-server/`, the `Js` backend) and the binding's own suites
+  (`test/unit`, `test/integration`), as auth.md §11 requires.
+- **Docs and migration.** The README's "Security" section, and in
+  `MIGRATION.md` a map from librdkafka's keys, which 1.x uses, to the Java
+  keys.
+- **Task rules.** Each auth task adds the binding's rules for it here, such as
+  how it takes custom login and token handlers. Until a task decides one, an
+  agent that reaches it stops and asks.
+
 ### The admin client
 
 The rules are the JS conventions' (Scope, Class family, Futures and
