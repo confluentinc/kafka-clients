@@ -112,3 +112,42 @@ Where each rule file lives:
 | Language rulebook | `bindings/<lang>/CLAUDE.md` | The language's concrete realization: bridge/FFI mechanism, naming, async/error/resource mappings |
 | Language deep-dives | `bindings/<lang>/.claude/rules/*.md` | Heavy sub-topics referenced by the rulebook (e.g. FFI marshalling & ownership) + Agent role definitions |
 | Language agents | `bindings/<lang>/.claude/agents/*.md` | The binding's own Actor/Critic — self-contained personas |
+
+---
+
+## 4. Auth
+
+The .NET binding's auth rules. The general auth rules are in the repository's
+`.claude/rules/auth.md`; this section holds only what is the .NET binding's own.
+
+1. **The general rules** — The general auth rules in `.claude/rules/auth.md`
+   govern the Rust core and C. They reach this binding only through the items
+   below, which cite them (auth.md §6, §9, §10, §11). This binding's own ground truth
+   still decides its questions (`dotnet/CLAUDE.md` §8.2, §2.7 here).
+2. **Configuration** — The auth keys reach the core as plain values under Java's
+   names, in the one `configs` dictionary of `Create` (`dotnet/CLAUDE.md` §4
+   **Config**). The binding adds no auth key and no auth logic: the core checks
+   the values and runs every handshake (§1.2, §2.6).
+3. **Secrets** — A password, client secret or token never appears in the
+   binding's exception messages, in any `ToString()` it prints, or in what it
+   writes to `Trace` (auth.md §6). A `ConfigException` for a `PASSWORD` key shows
+   the value as `[hidden]`, the text of Java's `Password.toString()`: the
+   deviation `dotnet/CLAUDE.md` §4 **Config** records (auth.md §6, §10).
+4. **Errors** — The auth exception classes come from the FFI enum through the
+   generator, as every other error does (`dotnet/CLAUDE.md` §2 **Errors**,
+   `cargo xtask generate-error-codes`). None is hand-written (auth.md §9).
+5. **Testing** — Each mechanism's scenario runs through the gRPC test server
+   (`dotnet/grpc-server/`, the `Dotnet` and `DotnetAsync` backends) and through the
+   binding's own suites (`dotnet/tests/Confluent.Kafka.UnitTests`,
+   `dotnet/tests/Confluent.Kafka.IntegrationTests`), as auth.md §11 requires.
+6. **Docs and migration** — A security section in `dotnet/README.md`, holding a
+   map from librdkafka's keys, which confluent-kafka-dotnet uses, to the Java
+   keys.
+7. **Task rules** — Each auth task adds only its details here. How a user
+   supplies custom login and token handlers is open (auth.md, Task rules); the
+   owner picks it when the first task that takes a handler starts. The starting
+   point is `dotnet/CLAUDE.md` §4 **Serializers**, which names two shapes: a
+   setter on `ProducerConfig` / `ConsumerConfig` that takes an object the user
+   built, though those classes hold only constants and have no instances; and a
+   function under the Java key in `configs`, as the serdes take. A question these
+   rules don't settle is not guessed: the agent stops and asks.
