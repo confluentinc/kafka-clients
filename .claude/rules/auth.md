@@ -10,10 +10,9 @@ others. It supplements `CLAUDE.md`, and where the two disagree, `CLAUDE.md` wins
 files (`consumer-threading.md`, `producer-transactions.md`, `admin-client.md`) still apply inside
 their clients. This file holds the rules for the Rust core and for the C FFI, which is part of the
 crate (`rust/src/ffi/`). C's own auth rules are §12. .NET's are `dotnet/.claude/rules/bindings.md`
-§4, and JavaScript's are `javascript/CLAUDE.md` "Auth". Python's are drafted in
-`design/current/auth-ga/python-auth-section.md` for the Python Binding Conventions in `CLAUDE.md`,
-and apply once the owner adds them there; until then, a Python auth task stops and asks. A binding
-applies only the rules its section cites, under its own ground truth.
+§4, and JavaScript's are `javascript/CLAUDE.md` "Auth". Python's are the Auth group of the Python
+Binding Conventions in `CLAUDE.md`. A binding applies only the rules its section cites, under its
+own ground truth.
 
 ## Ground truth
 
@@ -287,8 +286,8 @@ The general rules apply to C as written: C is part of the crate. C's conventions
 
 A task adds its own rules when it starts: to this file for the core and the C client, and to a
 binding's Auth section for that binding. For Python, whose section is in `CLAUDE.md`, the task
-drafts them for the owner, as this file's Python section was. It makes its decisions then, with
-the owner. A task is done when every layer it covers has it, with docs and migration notes.
+drafts them for the owner. It makes its decisions then, with the owner. A task is done when every
+layer it covers has it, with docs and migration notes.
 
 These rules leave open, among others: when the login happens, whether logins are shared, what
 replaces each system property, how a handler is chosen without class keys (Java picks
