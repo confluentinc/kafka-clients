@@ -17,29 +17,20 @@ are §12. Each other binding has an Auth section in its own rules: `dotnet/.clau
 
 For the Rust core and the C FFI, these decide every question, in this order:
 
-1. Apache Kafka 4.4 in `kafka/`, for behaviour and messages.
-2. `design/current/interface-audience-public-4.4.txt`, for what is public (`CLAUDE.md` §2).
+1. The Java client in `kafka/`, at the release the submodule is pinned to, for behaviour and
+   messages.
+2. The `@InterfaceAudience.Public` list that `cargo xtask lint-custom` (`check-public-audience`)
+   checks, for what is public (`CLAUDE.md` §2). Its release is `AUDIENCE_REF`
+   (`rust/xtask/src/java.rs`), which can differ from the submodule's.
 3. `CLAUDE.md` and the other rules files.
 4. For a protocol that Java leaves to the JDK, such as the GSSAPI exchange, its RFC.
 
-## Auth across the layers
-
-| Layer | What it does for auth |
-|---|---|
-| Java | JAAS, the `javax.security.auth.callback` and `javax.security.sasl` callbacks, system properties, and the JDK's providers and threads. |
-| Rust core | All the logic, with small crate-private stand-ins for the JDK (§2). |
-| C FFI | Configuration keys as strings, and hooks as interfaces once they are public (`CLAUDE.md` §4). Its rules are in this file. |
-| Python, .NET, JavaScript | Keys passed through, and plug-in shapes once the hooks are public. Each binding's own rules are in its Auth section. |
-| The -ce packages | Confluent's plug-ins. They live outside this repo (§8). |
-
-A feature is done only when every layer has it, with its tests, its docs and its migration notes.
-
 ## 1. Client side only
 
-Broker-only classes are not translated. `interface-audience-public-4.4.txt` decides what becomes
-public. Internals, and the packages Java marks "not a supported Kafka API", stay crate-private
-(`CLAUDE.md` §2). A public auth class stays crate-private until a task needs it public. That task
-adds its C exports and its binding surfaces too.
+Broker-only classes are not translated. The public list (Ground truth, item 2) decides what
+becomes public. Internals, and the packages Java marks "not a supported Kafka API", stay
+crate-private (`CLAUDE.md` §2). A public auth class stays crate-private until a task needs it
+public. That task adds its C exports and its binding surfaces too.
 
 **Why:** the client never runs the broker's side of a handshake. A public type is a promise in four
 languages (`CLAUDE.md` §3), so it is made only when it is used.
@@ -107,25 +98,26 @@ classes in `kafka/`. A `Type.PASSWORD` key is held as `Password` (§6). A key th
 
 ## 5. Async and tasks
 
-Java's blocking callbacks become async, and its threads become tokio tasks (`CLAUDE.md` §11). Nothing
-blocks the client's network loop, no lock is held across an `.await`, and the network poll is never
-raced (`consumer-threading.md` §10, `producer-transactions.md` §4).
+The SASL and TLS handshakes run inside the client's network loop: the selector's poll calls
+`KafkaChannel::prepare`, which runs the authenticator. No auth step may block there.
 
-**Why:** a handshake runs inside the client's single network loop. A blocking call there stalls
-every connection, and a raced poll strands a connection (`consumer-threading.md` §10).
+**Why:** the network loop does the I/O of every connection, so one blocking call stops them all.
 
 **How to apply:**
 
-  - A Java thread, such as the refresh thread of
-    `org.apache.kafka.common.security.oauthbearer.internals.expiring.ExpiringCredentialRefreshingLogin`,
-    becomes a task with a shutdown path that close awaits (`CLAUDE.md` §11.4).
-  - A call to an identity provider is async I/O with Java's timeouts and retries.
-  - Work Java does on the caller's thread, such as a constructor loading a key store, stays there.
-    Work that can block without bound runs on a detached thread, as `PendingBootstrapResolution`
-    (`rust/src/network_client.rs`) explains; `spawn_blocking` would hold up the runtime's drop.
+  - A thread Java starts for auth becomes a tokio task that close stops and awaits, as Java joins
+    it (`CLAUDE.md` §11.4): for example the refresh thread of
+    `org.apache.kafka.common.security.oauthbearer.internals.expiring.ExpiringCredentialRefreshingLogin`.
+  - A call to an identity provider is async HTTP, with Java's `sasl.login.*` timeouts and retries.
+  - Work Java does on the caller's thread stays there, so its errors come from the same call: the
+    client constructor loads the key stores. Java's first login runs there too; when ours runs is
+    a task decision (Task rules).
+  - A call that can block without bound, such as one into a blocking Kerberos library, runs on a
+    detached thread, not `spawn_blocking`, whose jobs a runtime's drop waits for without bound
+    (`PendingBootstrapResolution`, `rust/src/network_client.rs`).
 
-**Anti-patterns to flag in review:** `block_on` or a blocking `std` call on the network loop; a
-`MutexGuard` held across `.await`; a `select!` arm that drops a handshake or a network poll.
+**Anti-patterns to flag in review:** a blocking call on the network loop; a `select!` or timeout
+that can drop a handshake midway; an auth task that close does not await.
 
 ## 6. Secrets
 
@@ -282,8 +274,8 @@ A call that these rules don't settle is not guessed: the agent stops and asks.
   - JDK calls go through small crate-private stand-ins; no JDK code without approval (§2).
   - No system property replaced without a recorded decision; defaults deny where Java denies (§3).
   - Java's key names, defaults and messages, but for §4's key store type; no class-valued key (§4).
-  - Nothing blocks the network loop, and work Java does on the caller's thread stays there; no lock
-    across `.await`, no raced poll (§5).
+  - Nothing blocks the network loop, close awaits every auth task, and work Java does on the
+    caller's thread stays there (§5).
   - No secret in `Debug`, `Display`, `_to_string`, a log, an error or test output; `[hidden]` where
     Java's message carries one (§6, §12).
   - No new crate without approval; crypto and secure randomness through aws-lc-rs, TLS through
