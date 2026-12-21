@@ -80,14 +80,22 @@ public static class ConsumerBenchmark
 
         Console.WriteLine($">>> assigned after {Monotonic() - joinStart:F1}s");
 
-        double settleDeadline = Monotonic() + config.SettleTimeoutSeconds;
-        int empties = 0;
-        while (empties < 2 && Monotonic() < settleDeadline)
+        if (config.ReadsBacklog)
         {
-            empties = poll().Count > 0 ? 0 : empties + 1;
+            // A backlog read measures from its start: draining to a live edge would consume what it measures.
+            Console.WriteLine(">>> reading the backlog from the earliest offset");
         }
+        else
+        {
+            double settleDeadline = Monotonic() + config.SettleTimeoutSeconds;
+            int empties = 0;
+            while (empties < 2 && Monotonic() < settleDeadline)
+            {
+                empties = poll().Count > 0 ? 0 : empties + 1;
+            }
 
-        Console.WriteLine(">>> at live edge");
+            Console.WriteLine(">>> at live edge");
+        }
 
         LoadDriver? loadDriver = null;
         try
@@ -158,15 +166,23 @@ public static class ConsumerBenchmark
 
         Console.WriteLine($">>> assigned after {Monotonic() - joinStart:F1}s");
 
-        double settleDeadline = Monotonic() + config.SettleTimeoutSeconds;
-        int empties = 0;
-        while (empties < 2 && Monotonic() < settleDeadline)
+        if (config.ReadsBacklog)
         {
-            IReadOnlyList<PolledRecord> got = await poll().ConfigureAwait(false);
-            empties = got.Count > 0 ? 0 : empties + 1;
+            // A backlog read measures from its start: draining to a live edge would consume what it measures.
+            Console.WriteLine(">>> reading the backlog from the earliest offset");
         }
+        else
+        {
+            double settleDeadline = Monotonic() + config.SettleTimeoutSeconds;
+            int empties = 0;
+            while (empties < 2 && Monotonic() < settleDeadline)
+            {
+                IReadOnlyList<PolledRecord> got = await poll().ConfigureAwait(false);
+                empties = got.Count > 0 ? 0 : empties + 1;
+            }
 
-        Console.WriteLine(">>> at live edge");
+            Console.WriteLine(">>> at live edge");
+        }
 
         LoadDriver? loadDriver = null;
         try

@@ -37,7 +37,7 @@ internal static class ProducerMain
             TopicProvisioning.RecreateTopic(bootstrapServers, config.TopicName, config.Partitions);
         }
 
-        PerfMessage[] messages = MessageGenerator.Generate(config.KeySize, config.ValueSize, MessageGenerator.DefaultCount);
+        PerfMessage[] messages = MessageGenerator.Generate(config.KeySize, config.ValueSize, MessageGenerator.CountFor(config.KeySize, config.ValueSize));
 
         Dictionary<string, string> producerConfig = V3Config.BuildProducerConfig();
         V3Config.PrintProducerConfiguration(producerConfig, config.KeySize, config.ValueSize, config.DoVerify);

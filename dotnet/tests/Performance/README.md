@@ -60,6 +60,17 @@ settings apply to no arm. The tests and batches are in `tools/perf-cloud/`.
   `USE_DEFAULTS=True`. Run outside the driver, without `USE_DEFAULTS`, the harnesses tune the fetch settings
   (4 MiB) and read in batches of `CONSUMER_BATCH_SIZE` records (2500 by default; PerfV3 as `max.poll.records`).
   `MAX_POLL_RECORDS` overrides it, and PerfV2 also reads `POLL_SINGLE` (one record per `Consume` call).
+- **`SOCKET_BUFFER_BYTES`**, as the C and Rust harnesses read it: both socket buffers of the producer and the
+  consumer, `-1` for the operating system's sizes (librdkafka's `0` on PerfV2), set under `USE_DEFAULTS=True` too.
+  Unset, the clients keep their defaults.
+- **The message pool** holds `MessageGenerator.DefaultCount` (10,000) records, fewer when that many would hold more than
+  64 MiB of keys and values, so 1 MB values pre-generate 67 records instead of 10 GB.
+- **`AUTO_OFFSET_RESET=earliest`** reads a backlog from its start: the consumer's `auto.offset.reset`, and no wait for
+  the live edge before the readiness gate. Set `CREATE_TOPIC=False` with it, as the topic would otherwise be recreated
+  empty. The default, `latest`, measures a live stream.
+- **`CLIENT_CONFIG_FILE`** names a file of client properties (`key=value` lines; `#` and `!` comments), as the C and
+  Rust consumer harnesses' `--client-config`, which each producer and consumer merges last, over the settings above:
+  under PerfV2 the librdkafka names, such as `check.crcs=true`.
 - **`DO_VERIFY`** (default `True`) also applies to the consumer: both harnesses read every byte of each polled
   key and value, counting the bits set, and check that the record's partition is not negative. PerfV3 reads the
   bytes in place in the fetched batch, PerfV2 in the `byte[]` copies its client hands out. The summary and
