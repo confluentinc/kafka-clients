@@ -41,7 +41,7 @@ internal static class ProducerMain
             Console.WriteLine("VERIFY_CONSUMED is not implemented for the v2 (ckd) baseline (manual comparison only); skipping");
         }
 
-        PerfMessage[] messages = MessageGenerator.Generate(config.KeySize, config.ValueSize, MessageGenerator.DefaultCount);
+        PerfMessage[] messages = MessageGenerator.Generate(config.KeySize, config.ValueSize, MessageGenerator.CountFor(config.KeySize, config.ValueSize));
 
         Dictionary<string, string> producerConfig = V2Config.BuildProducerConfig();
         if (!config.Async)

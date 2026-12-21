@@ -47,6 +47,8 @@ internal static class V2Config
             conf["bootstrap.servers"] = PerfEnv.GetString("BOOTSTRAP_SERVERS", conf["bootstrap.servers"]);
         }
 
+        PutSocketBuffers(conf);
+
         bool useDefaults = PerfEnv.GetBool("USE_DEFAULTS", false);
         if (!useDefaults)
         {
@@ -85,6 +87,7 @@ internal static class V2Config
             }
         }
 
+        PutClientConfig(conf);
         return conf;
     }
 
@@ -96,9 +99,11 @@ internal static class V2Config
             ["group.id"] = cfg.GroupId,
             ["group.protocol"] = "consumer",
             ["client.id"] = "librdkafka-consumer-perf",
-            ["auto.offset.reset"] = "latest",
+            ["auto.offset.reset"] = cfg.AutoOffsetReset,
             ["enable.auto.commit"] = "true",
         };
+
+        PutSocketBuffers(conf);
 
         // As Python's _librdkafka_tuning, under librdkafka's names; an unset setting keeps librdkafka's default. No
         // max.poll.records: librdkafka has none, and the harness reads ConsumeBatch records per poll instead.
@@ -127,6 +132,7 @@ internal static class V2Config
             conf[kv.Key] = kv.Value;
         }
 
+        PutClientConfig(conf);
         return conf;
     }
 
@@ -148,6 +154,25 @@ internal static class V2Config
         {
             bool secret = kv.Key == "sasl.password";
             Console.WriteLine($"  {kv.Key}: {(secret ? "<hidden>" : kv.Value)}");
+        }
+    }
+
+    // librdkafka's 0 is the operating system's size, which SOCKET_BUFFER_BYTES writes -1, as the C harness maps it.
+    private static void PutSocketBuffers(Dictionary<string, string> conf)
+    {
+        if (PerfEnv.SocketBufferBytes() is int bytes)
+        {
+            string value = Str(bytes == -1 ? 0 : bytes);
+            conf["socket.send.buffer.bytes"] = value;
+            conf["socket.receive.buffer.bytes"] = value;
+        }
+    }
+
+    private static void PutClientConfig(Dictionary<string, string> conf)
+    {
+        foreach (KeyValuePair<string, string> kv in PerfEnv.ClientConfigFromFile())
+        {
+            conf[kv.Key] = kv.Value;
         }
     }
 

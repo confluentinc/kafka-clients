@@ -31,6 +31,8 @@ public sealed class ConsumerBenchmarkConfig
 
     private static readonly string[] s_compressionTypes = { "none", "gzip", "snappy", "lz4", "zstd" };
 
+    private static readonly string[] s_offsetResets = { "latest", "earliest" };
+
     private ConsumerBenchmarkConfig()
     {
         BootstrapServers = "localhost:9092";
@@ -74,6 +76,15 @@ public sealed class ConsumerBenchmarkConfig
     public string? KafkaBin { get; private set; }
 
     public string? CompressionType { get; private set; }
+
+    /// <summary>
+    /// <c>AUTO_OFFSET_RESET</c>, the consumer's <c>auto.offset.reset</c>: <c>latest</c> (the default) measures a live
+    /// stream; <c>earliest</c> reads a backlog from its start, and the run does not wait for the live edge first.
+    /// </summary>
+    public string AutoOffsetReset { get; private set; } = "latest";
+
+    /// <summary>Whether the run reads a backlog from its start (<see cref="AutoOffsetReset"/> is <c>earliest</c>).</summary>
+    public bool ReadsBacklog => AutoOffsetReset == "earliest";
 
     public int? FetchMinBytes { get; private set; } = TunedFetchBytes;
 
@@ -132,6 +143,7 @@ public sealed class ConsumerBenchmarkConfig
             SettleTimeoutSeconds = PerfEnv.GetInt("SETTLE_TIMEOUT_SECONDS", 15),
             KafkaBin = PerfEnv.GetStringOrNull("KAFKA_BIN"),
             CompressionType = CompressionTypeFromEnv(),
+            AutoOffsetReset = AutoOffsetResetFromEnv(),
             FetchMinBytes = OptionalInt("FETCH_MIN_BYTES", tunedFetch),
             MaxPartitionFetchBytes = OptionalInt("MAX_PARTITION_FETCH_BYTES", tunedFetch),
             FetchMaxWaitMs = OptionalInt("FETCH_MAX_WAIT_MS", null),
@@ -165,6 +177,22 @@ public sealed class ConsumerBenchmarkConfig
     {
         string? path = PerfEnv.GetStringOrNull("RESULTS_FILE");
         return string.IsNullOrEmpty(path) ? "results.json" : path;
+    }
+
+    private static string AutoOffsetResetFromEnv()
+    {
+        string? offsetReset = PerfEnv.GetStringOrNull("AUTO_OFFSET_RESET");
+        if (string.IsNullOrEmpty(offsetReset))
+        {
+            return "latest";
+        }
+
+        if (Array.IndexOf(s_offsetResets, offsetReset) < 0)
+        {
+            throw new ArgumentException($"AUTO_OFFSET_RESET must be latest or earliest; got '{offsetReset}'");
+        }
+
+        return offsetReset;
     }
 
     private static string? CompressionTypeFromEnv()
