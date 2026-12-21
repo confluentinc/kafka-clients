@@ -1,0 +1,15 @@
+{
+  "base": "dev_auth-ga",
+  "changed_files": [
+    "A .claude/rules/auth.md",
+    "M CLAUDE.md",
+    "M dotnet/.claude/rules/bindings.md",
+    "M javascript/CLAUDE.md"
+  ],
+  "created": 1797844730,
+  "head": "16be3d37e7980f1a61d391b20da6b07d6c60d9f7",
+  "merge_base": "401dd7863119c567c875ad9526483cc21812fbed",
+  "reasons": {},
+  "tree": "31c845ba70ea06908cb6c3ea58021e7591898987",
+  "version": 2
+}
