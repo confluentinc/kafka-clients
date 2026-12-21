@@ -140,9 +140,14 @@ The .NET binding's auth rules. The general auth rules are in the repository's
    (`dotnet/grpc-server/`, the `Dotnet` and `DotnetAsync` backends) and through the
    binding's own suites (`dotnet/tests/Confluent.Kafka.UnitTests`,
    `dotnet/tests/Confluent.Kafka.IntegrationTests`), as auth.md §11 requires.
-6. **Docs and migration** — A security section in `dotnet/README.md`, and a map
-   from librdkafka's keys, which confluent-kafka-dotnet uses, to the Java keys.
-7. **Task rules** — Custom login and token handlers follow `dotnet/CLAUDE.md` §4
-   **Serializers**: a setter that takes an object the user built. Each auth task
-   adds only its details here. A question these rules don't settle is not
-   guessed: the agent stops and asks.
+6. **Docs and migration** — A security section in `dotnet/README.md`, holding a
+   map from librdkafka's keys, which confluent-kafka-dotnet uses, to the Java
+   keys.
+7. **Task rules** — Each auth task adds only its details here. How a user
+   supplies custom login and token handlers is open (auth.md, Task rules); the
+   owner picks it when the first task that takes a handler starts. The starting
+   point is `dotnet/CLAUDE.md` §4 **Serializers**, which names two shapes: a
+   setter on `ProducerConfig` / `ConsumerConfig` that takes an object the user
+   built, though those classes hold only constants and have no instances; and a
+   function under the Java key in `configs`, as the serdes take. A question these
+   rules don't settle is not guessed: the agent stops and asks.
