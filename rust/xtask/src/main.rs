@@ -3008,10 +3008,12 @@ fn print_help() {
                     --section NAME -- <cargo test arguments>; NAME is `rust`, or a filter list
                                      such as `c.integration` applying to every test unit
   selected-run    Run a command only when the test selection selects its section
-                    --section NAME [--default ARG]... [--ctest] [--dotnet [--dotnet-filter EXPR]]
-                                     [-C DIR] -- <command>; an argument `{{}}` stands for the
+                    --section NAME... [--default ARG]... [--ctest] [--dotnet [--dotnet-filter EXPR]]
+                                     [-C DIR] -- <command>; several sections run it when one is
+                                     selected, for the union of their entries; an argument `{{}}` stands for the
                                      selected entries (the defaults when the whole suite is
-                                     selected); with --ctest for `-R <regex>` of the programs,
+                                     selected), joined by spaces inside a longer argument
+                                     (`JEST_ARGS={{}}`); with --ctest for `-R <regex>` of the programs,
                                      the entries (`<ctest>` or `<ctest>:<function>`) going to
                                      them in $C_TEST_FILTER; with --dotnet for a `dotnet test
                                      --filter` on the names, and-ed with EXPR

@@ -139,9 +139,9 @@ test: test-except-grpc-arm
 	$(MAKE) test-integration-grpc
 
 # Everything `test` runs except the gRPC multilanguage arm
-# (test-integration-grpc), as python/'s `test-except-grpc-arm`: the CI job
-# "verify-javascript (Linux amd64) — plaintext" runs it, through the root
-# `test-javascript-except-grpc-arm`, and "verify-javascript (Linux amd64) —
+# (test-integration-grpc), as python/'s `test-except-grpc-arm`. CI runs the same
+# targets through the root `test-javascript-except-grpc-arm`, one at a time, as
+# the test selection selects them, and "verify-javascript (Linux amd64) —
 # plaintext gRPC arm" runs the arm.
 test-except-grpc-arm: test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples test-verifiable-clients test-grpc-server \
 	test-integration
@@ -298,14 +298,19 @@ test-integration: build
 #   - Deno runs with -A, every permission: the addon needs --allow-ffi, and the
 #     tests read and write files, reach the broker, read the environment and
 #     start processes.
+# The root test-javascript-bun and test-javascript-deno run test-unit and
+# test-integration themselves, each with the files the test selection selects,
+# and TEST_RUNTIME set to BUN_RUNTIME or DENO_RUNTIME.
 BUN ?= bun
 DENO ?= deno
+BUN_RUNTIME = $(BUN) --conditions=require
+DENO_RUNTIME = $(DENO) run -A
 
 test-bun:
-	$(MAKE) test-unit test-integration TEST_RUNTIME='$(BUN) --conditions=require'
+	$(MAKE) test-unit test-integration TEST_RUNTIME='$(BUN_RUNTIME)'
 
 test-deno:
-	$(MAKE) test-unit test-integration TEST_RUNTIME='$(DENO) run -A'
+	$(MAKE) test-unit test-integration TEST_RUNTIME='$(DENO_RUNTIME)'
 
 # The memory probes have teeth (test/memory_mutation/, Jest project
 # memory-mutation): each mutant of the addon, built with node-gyp in a scratch

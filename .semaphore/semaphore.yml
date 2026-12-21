@@ -511,7 +511,8 @@ blocks:
         # The supported Node.js versions besides 22 (package.json's engines,
         # >=22.14.0): the static, unit and typing tests and the broker-backed
         # tests, against the scratch broker test-integration starts, on both
-        # (the gRPC arms and the SSL and SASL_SSL tests run on 22 above).
+        # (the gRPC arms and the SSL and SASL_SSL tests run on 22 above), as
+        # the test selection selects them (the root test-javascript-node-versions).
         # Two jobs with fixed names rather than a matrix, so that
         # REQUIRED_CI_JOBS in create-release-tag.yml can name them exactly.
         - name: "verify-javascript (Linux amd64) — node 24"
@@ -524,8 +525,7 @@ blocks:
             - sem-version node 24
             - node --version && npm --version
             - (cd javascript && npm ci --no-audit --no-fund)
-            - make build-javascript
-            - make -C javascript test-static test-unit test-typing test-integration
+            - make test-javascript-node-versions
         - name: "verify-javascript (Linux amd64) — node 26"
           execution_time_limit:
             minutes: 30
@@ -536,8 +536,7 @@ blocks:
             - sem-version node 26
             - node --version && npm --version
             - (cd javascript && npm ci --no-audit --no-fund)
-            - make build-javascript
-            - make -C javascript test-static test-unit test-typing test-integration
+            - make test-javascript-node-versions
         # The client on Bun and on Deno, the other runtimes that load Node-API
         # addons: the unit tests, and the broker-backed tests against the
         # scratch broker test-integration starts, with Jest and every test file

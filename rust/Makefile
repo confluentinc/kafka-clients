@@ -31,6 +31,7 @@ CARGO_TEST_GRPC_PYTHON = cargo xtask selected-cargo-test --section python.grpc -
 CARGO_TEST_GRPC_C = cargo xtask selected-cargo-test --section c.integration --
 CARGO_TEST_GRPC_DOTNET = cargo xtask selected-cargo-test --section dotnet.grpc --
 CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.examples --
+CARGO_TEST_GRPC_JS = cargo xtask selected-cargo-test --section javascript.grpc --
 
 # The tag of the gRPC images the multilanguage arms run; tests/common/backend_pool.rs
 # reads it from the environment (see the root Makefile).
@@ -326,15 +327,14 @@ test-integration-grpc-dotnet-native-aot:
 # `multilanguage_consumer_test!` and `multilanguage_admin_test!` case, the
 # producer's transaction cases included.
 #
-# Plain `cargo test`, with the other arms' features: the test selection has no
-# section for the JavaScript arm, so the arm runs whole whatever TEST_SELECTION
-# names.
+# The arm runs through the test selection's `javascript.grpc` section, as the
+# other arms run through theirs.
 test-integration-grpc-js:
-	cargo test --all-features --test integration -- __grpc_js
+	$(CARGO_TEST_GRPC_JS) --all-features --test integration -- __grpc_js
 
 test-integration-grpc-js-native:
 	MULTILANG_BACKEND_MODE=native \
-		cargo test --all-features --test integration -- __grpc_js
+		$(CARGO_TEST_GRPC_JS) --all-features --test integration -- __grpc_js
 
 # ── Chaos runs of the JavaScript producer and consumer ───────────────────
 #

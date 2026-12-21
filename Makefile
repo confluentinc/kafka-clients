@@ -26,6 +26,7 @@ export MULTILANG_IMAGE_TAG
 	select-tests pre-push-test-selection clean-test-selection clean \
 	build-javascript test-javascript test-javascript-except-grpc-arm test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
 	test-javascript-macos-docker verify-javascript-macos-docker test-javascript-bun test-javascript-deno \
+	test-javascript-node-versions \
 	build-grpc-images-javascript test-integration-javascript \
 	test-integration-javascript-ssl test-integration-javascript-sasl-ssl \
 	build-grpc-native-javascript test-integration-javascript-native \
@@ -171,14 +172,39 @@ build-grpc-images-javascript:
 	$(MAKE) -C rust build-all-features
 	$(MAKE) -C javascript grpc-image
 
+# The Node.js client's tests run through the test selection (see Test
+# selection), which is read here and in rust/Makefile, never in
+# javascript/Makefile: no file of the client may run an xtask
+# (javascript/test/static/java_sources.test.js). So the root targets below run
+# javascript/'s test targets one suite at a time:
+#   - `$(call javascript_tests,<suite>,$(MAKE) <targets and variables>)` runs
+#     javascript/'s targets when the selection selects javascript.<suite>, with
+#     JEST_ARGS the test files and directories it selects, or JEST_ARGS as
+#     given when it selects the whole suite;
+#   - `$(call javascript_if,<suites>,<command>)` runs the command, run from
+#     this directory, when it selects one of the suites, as for the build
+#     they need.
+# Without TEST_SELECTION both always run. Each call writes $(MAKE) itself, as
+# make treats a line as a recursive make (for -n and the jobserver) only when
+# $(MAKE) is in the recipe, not in a variable it expands. JAVASCRIPT_BUILT
+# tells javascript/'s make that the build the recipe ran first is done: `-o`
+# marks its build targets as made, so each test target does not rebuild the
+# addon, and it is not passed on to javascript/'s own sub-makes.
+javascript_tests = (cd rust && cargo -q xtask selected-run -C $(CURDIR)/javascript \
+	--section javascript.$(1) --default '$(JEST_ARGS)' -- $(2) 'JEST_ARGS={}')
+javascript_if = (cd rust && cargo -q xtask selected-run -C $(CURDIR) \
+	$(foreach suite,$(1),--section javascript.$(suite)) -- $(2))
+JAVASCRIPT_BUILT = -o build -o build-addon -o build-ts
+JAVASCRIPT_SUITES = static unit memory typing typecheck verifiable_clients grpc_server integration stress
+
 # The Node.js client's static, unit and typing tests, its broker-backed test
 # against a scratch broker it starts with docker (or KAFKA_BOOTSTRAP_SERVERS
 # when set), then the container gRPC multilanguage arm (Linux only; see
 # test-integration-javascript), as python/'s and c/'s `test` end with theirs. The
 # build needs the devDependencies (`npm ci` in javascript/): typescript compiles
 # the library (javascript/src/**/*.ts -> javascript/dist/).
-test-javascript: build-javascript
-	$(MAKE) -C javascript test
+test-javascript: test-javascript-except-grpc-arm
+	$(MAKE) test-integration-javascript
 
 # test-javascript without the gRPC multilanguage arm, as c/'s and python/'s
 # `verify-except-grpc-arm` are: the CI job "verify-javascript (Linux amd64) —
@@ -186,9 +212,19 @@ test-javascript: build-javascript
 # gRPC arm" (test-integration-javascript), the rule linter in
 # "lint-javascript (Linux amd64)" (lint-javascript) and its tests in
 # "test-lint-javascript (Linux amd64)" (test-lint-javascript): in one job, they
-# took longer than its 30 minutes.
-test-javascript-except-grpc-arm: build-javascript
-	$(MAKE) -C javascript test-except-grpc-arm
+# took longer than its 30 minutes. The suites of javascript/'s
+# test-except-grpc-arm, in its order, the short stress test last.
+test-javascript-except-grpc-arm:
+	$(call javascript_if,$(JAVASCRIPT_SUITES),$(MAKE) build-javascript)
+	$(call javascript_tests,static,$(MAKE) $(JAVASCRIPT_BUILT) test-static)
+	$(call javascript_tests,unit,$(MAKE) $(JAVASCRIPT_BUILT) test-unit)
+	$(call javascript_tests,memory,$(MAKE) $(JAVASCRIPT_BUILT) test-memory)
+	$(call javascript_tests,typing,$(MAKE) $(JAVASCRIPT_BUILT) test-typing)
+	$(call javascript_tests,typecheck,$(MAKE) $(JAVASCRIPT_BUILT) check-api typecheck-tests typecheck-examples)
+	$(call javascript_tests,verifiable_clients,$(MAKE) $(JAVASCRIPT_BUILT) test-verifiable-clients)
+	$(call javascript_tests,grpc_server,$(MAKE) $(JAVASCRIPT_BUILT) test-grpc-server)
+	$(call javascript_tests,integration,$(MAKE) $(JAVASCRIPT_BUILT) test-integration)
+	$(call javascript_tests,stress,$(MAKE) $(JAVASCRIPT_BUILT) test-stress)
 
 # The Node.js client's tests that need no broker, the part of `test` (and so
 # of `verify`): the static tests (header conformance, the package layout, the
@@ -198,27 +234,49 @@ test-javascript-except-grpc-arm: build-javascript
 # file (typecheck-tests) and over every example (typecheck-examples), with the
 # interface check of the declarations and the exports map against the
 # committed API report (check-api). The type check of
-# the tests reads the compiled declarations, so it runs here, in the one
-# sub-make that builds dist/, never beside it: under `make -j` a second build
-# would delete dist/ while these tests read it.
-test-javascript-unit: build-javascript
-	$(MAKE) -C javascript test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples
+# the tests reads the compiled declarations, so it runs here, after the one
+# build of dist/, never beside it: under `make -j` a second build would delete
+# dist/ while these tests read it.
+test-javascript-unit:
+	$(call javascript_if,static unit memory typing typecheck,$(MAKE) build-javascript)
+	$(call javascript_tests,static,$(MAKE) $(JAVASCRIPT_BUILT) test-static)
+	$(call javascript_tests,unit,$(MAKE) $(JAVASCRIPT_BUILT) test-unit)
+	$(call javascript_tests,memory,$(MAKE) $(JAVASCRIPT_BUILT) test-memory)
+	$(call javascript_tests,typing,$(MAKE) $(JAVASCRIPT_BUILT) test-typing)
+	$(call javascript_tests,typecheck,$(MAKE) $(JAVASCRIPT_BUILT) check-api typecheck-tests typecheck-examples)
 
 # macOS variant of test-javascript: the unit and memory tests only, as
 # python/'s `verify-macos` runs pytest test/unit only. On macOS the gRPC
 # multilanguage arm runs natively instead (see verify-javascript-macos-docker).
-test-javascript-macos-docker: build-javascript
-	$(MAKE) -C javascript test-unit test-memory
+test-javascript-macos-docker:
+	$(call javascript_if,unit memory,$(MAKE) build-javascript)
+	$(call javascript_tests,unit,$(MAKE) $(JAVASCRIPT_BUILT) test-unit)
+	$(call javascript_tests,memory,$(MAKE) $(JAVASCRIPT_BUILT) test-memory)
 
 # The Node.js client's unit and broker-backed tests on Bun and on Deno
-# (javascript/'s test-bun and test-deno): CI's "verify-javascript (Linux amd64)
-# — bun" and "— deno" jobs. Each needs `npm ci` in javascript/ and its runtime
-# on PATH, or BUN or DENO naming it; Node.js still builds the addon.
-test-javascript-bun: build-javascript
-	$(MAKE) -C javascript test-bun
+# (javascript/'s test-bun and test-deno, whose TEST_RUNTIME, BUN_RUNTIME or
+# DENO_RUNTIME, javascript/'s make expands): CI's "verify-javascript (Linux
+# amd64) — bun" and "— deno" jobs. Each needs `npm ci` in javascript/ and its
+# runtime on PATH, or BUN or DENO naming it; Node.js still builds the addon.
+test-javascript-bun:
+	$(call javascript_if,unit integration,$(MAKE) build-javascript)
+	$(call javascript_tests,unit,$(MAKE) $(JAVASCRIPT_BUILT) test-unit 'TEST_RUNTIME=$$(BUN_RUNTIME)')
+	$(call javascript_tests,integration,$(MAKE) $(JAVASCRIPT_BUILT) test-integration 'TEST_RUNTIME=$$(BUN_RUNTIME)')
 
-test-javascript-deno: build-javascript
-	$(MAKE) -C javascript test-deno
+test-javascript-deno:
+	$(call javascript_if,unit integration,$(MAKE) build-javascript)
+	$(call javascript_tests,unit,$(MAKE) $(JAVASCRIPT_BUILT) test-unit 'TEST_RUNTIME=$$(DENO_RUNTIME)')
+	$(call javascript_tests,integration,$(MAKE) $(JAVASCRIPT_BUILT) test-integration 'TEST_RUNTIME=$$(DENO_RUNTIME)')
+
+# The tests CI's "verify-javascript (Linux amd64) — node 24" and "— node 26"
+# jobs run on the Node.js versions besides 22: the static, unit and typing
+# tests and the broker-backed ones.
+test-javascript-node-versions:
+	$(call javascript_if,static unit typing integration,$(MAKE) build-javascript)
+	$(call javascript_tests,static,$(MAKE) $(JAVASCRIPT_BUILT) test-static)
+	$(call javascript_tests,unit,$(MAKE) $(JAVASCRIPT_BUILT) test-unit)
+	$(call javascript_tests,typing,$(MAKE) $(JAVASCRIPT_BUILT) test-typing)
+	$(call javascript_tests,integration,$(MAKE) $(JAVASCRIPT_BUILT) test-integration)
 
 # The Node.js client's rule linter (ESLint, javascript/eslint.config.cjs, and
 # the runner, javascript/scripts/lint_rules.js) and the format check; in
@@ -253,11 +311,13 @@ verify-javascript-macos-docker: test-javascript-macos-docker
 # The `__grpc_js` arm, the producer, consumer and admin scenarios. Self-skips off Linux, like the Python and C
 # arms (the image copies the host-built Linux libconfluent_kafka.so); use
 # `test-integration-javascript-native` there. Part of `verify-javascript`
-# (through javascript/'s `test`), not of `verify`. CI runs it in
-# "verify-javascript (Linux amd64) — plaintext gRPC arm".
+# (through test-javascript), not of `verify`. CI runs it in
+# "verify-javascript (Linux amd64) — plaintext gRPC arm". The test selection's
+# javascript.grpc section gates the build and the image here, and the tests in
+# rust/Makefile.
 test-integration-javascript:
-	$(MAKE) -C rust build-all-features
-	$(MAKE) -C javascript test-integration-grpc
+	$(call javascript_if,grpc,$(MAKE) -C rust build-all-features)
+	$(call javascript_if,grpc,$(MAKE) -C javascript test-integration-grpc)
 
 # The same arm over the SSL / SASL_SSL CONTAINER listeners (CTLSONLY :9100 /
 # CSASLTLS :9101), which INTEGRATION_TEST_PROTOCOL selects
@@ -269,10 +329,12 @@ test-integration-javascript:
 # test-integration-sasl, each against a broker of its own).
 test-integration-javascript-ssl:
 	INTEGRATION_TEST_PROTOCOL=ssl $(MAKE) test-integration-javascript
-	$(MAKE) -C javascript test-integration-ssl
+	$(call javascript_if,integration_ssl,$(MAKE) -C rust build-all-features)
+	$(call javascript_tests,integration_ssl,$(MAKE) test-integration-ssl)
 test-integration-javascript-sasl-ssl:
 	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(MAKE) test-integration-javascript
-	$(MAKE) -C javascript test-integration-sasl
+	$(call javascript_if,integration_sasl,$(MAKE) -C rust build-all-features)
+	$(call javascript_tests,integration_sasl,$(MAKE) test-integration-sasl)
 
 # The `__grpc_js` arm with the gRPC server as a host process instead of a
 # container (MULTILANG_BACKEND_MODE=native; see rust/tests/common/backend_pool.rs):
@@ -283,7 +345,8 @@ test-integration-javascript-sasl-ssl:
 build-grpc-native-javascript: build-javascript
 	$(MAKE) -C javascript grpc-native
 
-test-integration-javascript-native: build-grpc-native-javascript
+test-integration-javascript-native:
+	$(call javascript_if,grpc,$(MAKE) build-grpc-native-javascript)
 	$(MAKE) -C rust test-integration-grpc-js-native
 
 # The chaos runs of the Node.js producer and consumer (rust/Makefile `chaos-javascript`):
@@ -299,15 +362,16 @@ chaos-javascript-native: build-grpc-native-javascript
 # The npm packages of the Node.js client, with this machine's addon only:
 # pack-javascript packs them into javascript/build/pack, and
 # package-check-javascript packs them, then installs them into a fresh project
-# and runs the smoke program there. See javascript/Makefile; the release
-# packages are built by release.yml's "Release (JavaScript):" blocks.
+# and runs the smoke program there, when the test selection selects
+# javascript.package. See javascript/Makefile; the release packages are built
+# by release.yml's "Release (JavaScript):" blocks.
 pack-javascript:
 	$(MAKE) -C rust build-all-features
 	$(MAKE) -C javascript pack
 
 package-check-javascript:
-	$(MAKE) -C rust build-all-features
-	$(MAKE) -C javascript pack-check
+	$(call javascript_if,package,$(MAKE) -C rust build-all-features)
+	$(call javascript_if,package,$(MAKE) -C javascript pack-check)
 
 # `make bump-version VERSION=0.3.0-rc.1 [PYTHON_VERSION=...] [DOTNET_VERSION=...]
 # [JAVASCRIPT_VERSION=...]` bumps the versions of the Rust crate, the Python
@@ -339,7 +403,7 @@ bump-version:
 # .test-selection-commit.json, and it can be set by hand
 # (`TEST_SELECTION=test-selection make test`). Then every test recipe
 # (`test`, `verify`, the integration and performance targets, in Rust, C,
-# Python and .NET) runs only the selected tests, and a suite the file leaves out does
+# Python, .NET and JavaScript) runs only the selected tests, and a suite the file leaves out does
 # not run at all, but only while the working tree is the one the file was made
 # for: after any other change, every test runs. Without TEST_SELECTION every
 # test runs. A failed `select-tests` removes the previous file rather than

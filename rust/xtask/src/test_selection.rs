@@ -46,7 +46,14 @@
 //! - `dotnet.<suite>`: fully qualified name prefixes of .NET tests (a namespace
 //!   or a class), run as a `dotnet test --filter`; `dotnet.grpc`: filters of
 //!   the `__grpc_dotnet` tests; `dotnet.examples`: filters of the
-//!   `admin_examples_test` tests, run against the .NET admin examples.
+//!   `admin_examples_test` tests, run against the .NET admin examples;
+//! - `javascript.<suite>`: Jest test files, or directories of them, relative
+//!   to `javascript/`, in the suite's Jest project; `javascript.typecheck`:
+//!   `[]` runs the type checks of the tests and the examples and the API
+//!   report check; `javascript.package`: `[]` runs the package check;
+//!   `javascript.grpc`: filters of the `__grpc_js` tests. The
+//!   root Makefile reads these sections, not `javascript/Makefile`, where no
+//!   recipe may run an xtask (`javascript/test/static/java_sources.test.js`).
 //!
 //! The file records the change it was made for: `merge_base`,
 //! `changed_files`, `head`, `created` (Unix seconds), and `tree`, the git tree
@@ -134,6 +141,69 @@ const DOTNET_SUITES: &[(&str, &str, &[&str])] = &[
         "performance",
         "dotnet/tests/Performance/Confluent.Kafka.PerformanceTests",
         &["Confluent.Kafka.Performance.Tests"],
+    ),
+];
+
+/// The Jest suites of `javascript/`: section name, the Jest project's test
+/// directory (`javascript/jest.config.cjs`), whether the project also runs the
+/// test files of its subdirectories, and what the section runs.
+const JAVASCRIPT_SUITES: &[(&str, &str, bool, &str)] = &[
+    (
+        "static",
+        "test/static",
+        false,
+        "the static tests (header conformance, the package layout, the release scripts)",
+    ),
+    ("unit", "test/unit", true, "the unit tests (no broker)"),
+    (
+        "memory",
+        "test/memory",
+        false,
+        "the memory probes of the native addon (no broker)",
+    ),
+    (
+        "typing",
+        "test/typing",
+        false,
+        "the type tests, against the compiled declarations",
+    ),
+    (
+        "verifiable_clients",
+        "verifiable_clients/test",
+        false,
+        "the tests of the verifiable clients",
+    ),
+    (
+        "grpc_server",
+        "test/grpc_server",
+        false,
+        "the tests of the gRPC server (javascript/grpc-server)",
+    ),
+    (
+        "integration",
+        "test/integration",
+        false,
+        "the broker-backed tests, against a PLAINTEXT scratch broker",
+    ),
+    (
+        "integration_ssl",
+        "test/integration",
+        false,
+        "the broker-backed tests over SSL and mTLS, against a broker of their own; `[]` runs the files SSL_TESTS \
+         lists in javascript/Makefile",
+    ),
+    (
+        "integration_sasl",
+        "test/integration",
+        false,
+        "the broker-backed tests over SASL_PLAINTEXT and SASL_SSL under the StandardAuthorizer, against a broker of \
+         their own; `[]` runs the files SASL_TESTS lists in javascript/Makefile",
+    ),
+    (
+        "stress",
+        "test/stress",
+        false,
+        "the short stress tests, against a scratch broker",
     ),
 ];
 
@@ -558,6 +628,8 @@ struct Inventory {
     ctests: BTreeMap<String, BTreeSet<String>>,
     /// The `python/` directory, which pytest entries are relative to.
     python_dir: PathBuf,
+    /// The `javascript/` directory, which Jest entries are relative to.
+    javascript_dir: PathBuf,
 }
 
 fn inventory() -> anyhow::Result<Inventory> {
@@ -638,6 +710,7 @@ fn inventory() -> anyhow::Result<Inventory> {
         doctest_packages,
         ctests,
         python_dir: Path::new(REPO_ROOT).join("python"),
+        javascript_dir: Path::new(REPO_ROOT).join("javascript"),
     })
 }
 
@@ -1070,6 +1143,15 @@ fn prompt(base: &str, merge_base: &str, head: &str, changes: &[String], inventor
         })
         .collect();
     let ctest_names = inventory.ctests.keys().cloned().collect::<Vec<_>>().join(", ");
+    let javascript_suites: String = JAVASCRIPT_SUITES
+        .iter()
+        .map(|(name, dir, _, what)| {
+            format!(
+                "  - \"{name}\": {what}; test files under javascript/{dir}, relative to javascript/ \
+                 (`{dir}/<file>.test.js`, or `{dir}/<subdirectory>/` for every test file in it)\n"
+            )
+        })
+        .collect();
     let dotnet_suites: String = DOTNET_SUITES
         .iter()
         .map(|(name, what, namespaces)| {
@@ -1079,19 +1161,23 @@ fn prompt(base: &str, merge_base: &str, head: &str, changes: &[String], inventor
         .collect();
     format!(
         "You choose the tests to run for a change to this repository: a Kafka client in Rust (rust/) with C (c/), \
-         Python (python/) and .NET (dotnet/) bindings; CLAUDE.md describes the layout. Read the change, the code it touches and the tests \
+         Python (python/), .NET (dotnet/) and Node.js (javascript/) bindings; CLAUDE.md describes the layout. Read the change, the code it touches and the tests \
          that exercise that code, then answer with every test the change can affect and no other.
 
 Rules:
 - A test can be affected directly or through another language. The C tests run the Rust core through the C FFI \
          (rust/src/ffi). The Python tests run it through python/_confluentkafka.c and the FFI. The .NET tests run it through the \
-         P/Invoke declarations of dotnet/src/Confluent.Kafka and the FFI. The gRPC arms (c.integration, python.grpc, \
-         dotnet.grpc) run the Rust integration harness (rust/tests/integration) against the C, Python and .NET bindings \
-         (the .NET gRPC server is dotnet/grpc-server). dotnet.examples runs the harness's admin examples test against \
+         P/Invoke declarations of dotnet/src/Confluent.Kafka and the FFI. The JavaScript tests run it through the \
+         TypeScript layer (javascript/src), the Node-API addon (javascript/native) and the FFI; the JavaScript side reads \
+         Java only from the committed javascript/java-index.json. The gRPC arms (c.integration, python.grpc, \
+         dotnet.grpc, javascript.grpc) run the Rust integration harness (rust/tests/integration) against the C, Python, \
+         .NET and JavaScript bindings (the .NET gRPC server is dotnet/grpc-server, the JavaScript one \
+         javascript/grpc-server). dotnet.examples runs the harness's admin examples test against \
          dotnet/examples/AdminApis, so through the .NET binding and the FFI.
 - When in doubt, include the test. A change to build files (Cargo.toml, Cargo.lock, build.rs, Makefiles, CMakeLists.txt, \
-         pyproject.toml, setup.py, *.csproj, *.sln, Directory.Build.props), the code generator, shared test support, or anything you cannot trace includes every \
-         suite it can reach.
+         pyproject.toml, setup.py, *.csproj, *.sln, Directory.Build.props, package.json, package-lock.json, binding.gyp, \
+         tsconfig*.json, jest.config.cjs), the code generator, shared test support, or anything you cannot trace includes \
+         every suite it can reach.
 - Leave out a suite no change can affect. A change only to documentation or comments affects no test, except a Rust \
          doc comment with a code block, which is a doctest (`rust.doc`).
 - Do not build or run anything: read files and use git.
@@ -1118,6 +1204,15 @@ Answer with one JSON object in a ```json block, and nothing after it. Every memb
          `__grpc_dotnet_async` ones)
   - \"examples\": filters of the `admin_examples_test::` tests of the `integration` unit, run against the .NET admin \
          examples (dotnet/examples/AdminApis) instead of the Rust ones (rust/examples/admin)
+- \"javascript\": an object with
+{javascript_suites}  - \"typecheck\": `[]` to run the type checks of every test file and every example and the check of the \
+         declarations and the exports map against the committed API report (javascript/Makefile's typecheck-tests, \
+         typecheck-examples and check-api)
+  - \"package\": `[]` to pack the npm packages with this machine's addon linked statically, install them into a \
+         fresh project and run the smoke program there (javascript/Makefile's pack-check: binding.gyp, package.json, \
+         .semaphore/pack-npm.sh, .semaphore/test-npm.sh, .semaphore/check-npm.py, and anything the packed files are \
+         built from)
+  - \"grpc\": filters of the `__grpc_js` tests of the `integration` unit
 - \"reasons\": an object mapping each member you include (`rust.lib`, `c.unit`, `python.unit`, ...) to one sentence on why.
 "
     )
@@ -1235,6 +1330,23 @@ fn validate(answer: &Value, inventory: &Inventory) -> anyhow::Result<Map<String,
                 checked.insert(name.clone(), Value::Object(suites));
                 continue;
             },
+            "javascript" => {
+                let mut suites = Map::new();
+                for (key, entries) in object(value, "javascript")? {
+                    let entries = string_list(entries, &format!("javascript.{key}"))?;
+                    let entries = match key.as_str() {
+                        "typecheck" if entries.is_empty() => entries,
+                        "typecheck" => bail!("javascript.typecheck: expected [], got {entries:?}"),
+                        "package" if entries.is_empty() => entries,
+                        "package" => bail!("javascript.package: expected [], got {entries:?}"),
+                        "grpc" => entries,
+                        suite => check_javascript_entries(&inventory.javascript_dir, suite, &entries)?,
+                    };
+                    suites.insert(key.clone(), entries.into_iter().map(Value::String).collect());
+                }
+                checked.insert(name.clone(), Value::Object(suites));
+                continue;
+            },
             "dotnet" => {
                 for (key, entries) in object(value, "dotnet")? {
                     let entries = string_list(entries, &format!("dotnet.{key}"))?;
@@ -1281,6 +1393,72 @@ fn check_python_entries(python_dir: &Path, suite: &str, entries: &[String]) -> a
     Ok(relative)
 }
 
+/// Each entry of a Jest suite names a test file of the suite's Jest project, or
+/// a directory holding some, relative to `javascript/`, where Jest runs, or to
+/// the repository root: the entries, relative to `javascript/`, a directory
+/// ending with `/`. Jest reads each as a regular expression matched against the
+/// test files' paths, and the root Makefile passes them joined by spaces in
+/// JEST_ARGS, so an entry holds only the characters of a plain path, and a
+/// directory's trailing `/` keeps `test/unit/admin` from also running
+/// `test/unit/admin_client.test.js`.
+fn check_javascript_entries(javascript_dir: &Path, suite: &str, entries: &[String]) -> anyhow::Result<Vec<String>> {
+    let Some((_, dir, recursive, _)) = JAVASCRIPT_SUITES.iter().find(|(name, ..)| *name == suite) else {
+        bail!("javascript: unknown suite {suite:?}");
+    };
+    let mut relative = Vec::new();
+    for entry in entries {
+        let in_javascript = entry.strip_prefix("javascript/").unwrap_or(entry);
+        if !in_javascript
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+        {
+            bail!("javascript.{suite}: {entry:?} is not a plain path");
+        }
+        let path = Path::new(in_javascript);
+        let inside = path.starts_with(dir) && path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !inside {
+            bail!("javascript.{suite}: {entry:?} is not under javascript/{dir}");
+        }
+        let full = javascript_dir.join(path);
+        if full.is_dir() {
+            if !recursive && path != Path::new(dir) {
+                bail!("javascript.{suite}: javascript/{dir} runs no test file of its subdirectories");
+            }
+            if !holds_test_file(&full, *recursive)? {
+                bail!("javascript.{suite}: javascript/{} holds no test file", path.display());
+            }
+            relative.push(format!("{}/", in_javascript.trim_end_matches('/')));
+        } else if full.is_file() {
+            if !is_jest_test(path) || (!recursive && path.parent() != Some(Path::new(dir))) {
+                bail!(
+                    "javascript.{suite}: javascript/{} is not a test file of javascript/{dir}",
+                    path.display()
+                );
+            }
+            relative.push(in_javascript.to_string());
+        } else {
+            bail!("javascript.{suite}: javascript/{} does not exist", path.display());
+        }
+    }
+    Ok(relative)
+}
+
+/// Whether `file` is a Jest test file, as `javascript/jest.config.cjs` matches them.
+fn is_jest_test(file: &Path) -> bool {
+    file.to_str().is_some_and(|name| name.ends_with(".test.js"))
+}
+
+/// Whether `dir`, or with `recursive` a directory under it, holds a test file.
+fn holds_test_file(dir: &Path, recursive: bool) -> anyhow::Result<bool> {
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if (path.is_file() && is_jest_test(&path)) || (recursive && path.is_dir() && holds_test_file(&path, true)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Each entry of a `dotnet test` suite is a name prefix inside the suite's
 /// namespaces, made of the characters a .NET name can hold.
 fn check_dotnet_entries(suite: &str, entries: &[String]) -> anyhow::Result<()> {
@@ -1309,7 +1487,7 @@ fn check_dotnet_entries(suite: &str, entries: &[String]) -> anyhow::Result<()> {
 fn describe(selection: &Map<String, Value>) -> Vec<String> {
     let reasons = selection.get("reasons").and_then(Value::as_object);
     let mut lines = Vec::new();
-    for language in ["rust", "c", "python", "dotnet"] {
+    for language in ["rust", "c", "python", "dotnet", "javascript"] {
         let Some(Value::Object(sections)) = selection.get(language) else {
             continue;
         };
@@ -1724,19 +1902,21 @@ fn run(command: &mut Command) -> anyhow::Result<()> {
 
 // ── selected-run ───────────────────────────────────────────────────────────
 
-/// `selected-run --section <section> [--default <arg>]... [--ctest]
+/// `selected-run --section <section>... [--default <arg>]... [--ctest]
 /// [--dotnet [--dotnet-filter <expr>]] [-C <dir>] -- <command>`: runs the
-/// command in `dir` when the selection selects the section (or there is no
-/// selection). An argument `{}` stands for the selected entries, or the
+/// command in `dir` when the selection selects the section, or one of the
+/// sections when several are given, which then select the union of their
+/// entries (or there is no selection). An argument `{}` stands for the selected entries, or the
 /// `--default` arguments when the whole suite is selected; with `--ctest` it
 /// stands for `-R <regex>` matching the selected programs, the entries going to
 /// the programs in `C_TEST_FILTER` (`c/tests/test_filter.h`), or for nothing; with
 /// `--dotnet` for `--filter <expr>` selecting the tests whose full name
 /// contains an entry, and-ed with the `--dotnet-filter` expression (which may
-/// be empty), or for that expression alone.
+/// be empty), or for that expression alone. Inside a longer argument
+/// (`JEST_ARGS={}`), `{}` stands for the same arguments joined by spaces.
 pub fn selected_run(args: &[String]) -> anyhow::Result<()> {
     let (options, command) = split_at_separator(args);
-    let mut section_name = None;
+    let mut section_names = Vec::new();
     let mut defaults = Vec::new();
     let mut ctest = false;
     let mut dotnet = false;
@@ -1746,7 +1926,7 @@ pub fn selected_run(args: &[String]) -> anyhow::Result<()> {
     while let Some(option) = options.next() {
         let mut value = || options.next().cloned().with_context(|| format!("{option} needs a value"));
         match option.as_str() {
-            "--section" => section_name = Some(value()?),
+            "--section" => section_names.push(value()?),
             "--default" => defaults.push(value()?),
             "--ctest" => ctest = true,
             "--dotnet" => dotnet = true,
@@ -1756,22 +1936,30 @@ pub fn selected_run(args: &[String]) -> anyhow::Result<()> {
             other => bail!("selected-run: unknown argument {other:?}"),
         }
     }
-    let section_name = section_name.context("selected-run: --section is required")?;
+    if section_names.is_empty() {
+        bail!("selected-run: --section is required");
+    }
+    let not_selected = match section_names.as_slice() {
+        [name] => format!("{name} is not selected"),
+        names => format!("none of {} is selected", names.join(", ")),
+    };
     let Some((program, command_args)) = command.split_first() else {
         bail!("selected-run: no command after --");
     };
 
     let choice = match load()? {
         None => Choice::All,
-        Some(selection) => choice(section(&selection, &section_name), &section_name)?,
+        Some(selection) => merge_choices(
+            section_names
+                .iter()
+                .map(|name| choice(section(&selection, name), name))
+                .collect::<anyhow::Result<_>>()?,
+        ),
     };
     let mut c_test_filter = None;
     let selected: Vec<String> = match choice {
         Choice::Skip => {
-            eprintln!(
-                "test-selection: skipping `{}`: {section_name} is not selected",
-                command.join(" ")
-            );
+            eprintln!("test-selection: skipping `{}`: {not_selected}", command.join(" "));
             return Ok(());
         },
         Choice::All if ctest => Vec::new(),
@@ -1785,14 +1973,7 @@ pub fn selected_run(args: &[String]) -> anyhow::Result<()> {
         Choice::Only(names) if dotnet => dotnet_filter(&dotnet_base, Some(&names)),
         Choice::Only(entries) => entries,
     };
-    let mut argv = Vec::new();
-    for arg in command_args {
-        if arg == "{}" {
-            argv.extend(selected.iter().cloned());
-        } else {
-            argv.push(arg.clone());
-        }
-    }
+    let argv = expand_selected(command_args, &selected);
     let mut command = Command::new(program);
     command.args(argv).current_dir(dir);
     let variable = library_path_variable();
@@ -1807,6 +1988,21 @@ pub fn selected_run(args: &[String]) -> anyhow::Result<()> {
         command.env("C_TEST_FILTER", filter);
     }
     run(&mut command)
+}
+
+/// The command's arguments with `{}` standing for `selected`: an argument `{}`
+/// for one argument each, and a `{}` inside a longer argument for them joined
+/// by spaces.
+fn expand_selected(command_args: &[String], selected: &[String]) -> Vec<String> {
+    let mut argv = Vec::new();
+    for arg in command_args {
+        if arg == "{}" {
+            argv.extend(selected.iter().cloned());
+        } else {
+            argv.push(arg.replace("{}", &selected.join(" ")));
+        }
+    }
+    argv
 }
 
 /// The ctest arguments and the `C_TEST_FILTER` value (`c/tests/test_filter.h`)
@@ -2347,6 +2543,7 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
             doctest_packages: BTreeSet::new(),
             ctests: [("mock_producer".to_string(), ["test_a".to_string()].into())].into(),
             python_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python"),
+            javascript_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../javascript"),
         }
     }
 
@@ -2427,6 +2624,82 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
     }
 
     #[test]
+    fn test_validate_javascript() {
+        let inventory = inventory_fixture();
+        let answer = json!({
+            "javascript": {
+                "unit": ["test/unit/producer/", "javascript/test/unit/index.test.js", "test/unit/admin"],
+                "integration_ssl": ["test/integration/admin_ssl.test.js"],
+                "static": ["test/static"],
+                "typecheck": [],
+                "package": [],
+                "grpc": ["producer::"],
+            },
+        });
+        assert_eq!(
+            Value::Object(validate(&answer, &inventory).unwrap()),
+            json!({
+                "javascript": {
+                    "unit": ["test/unit/producer/", "test/unit/index.test.js", "test/unit/admin/"],
+                    "integration_ssl": ["test/integration/admin_ssl.test.js"],
+                    "static": ["test/static/"],
+                    "typecheck": [],
+                    "package": [],
+                    "grpc": ["producer::"],
+                },
+            }),
+            "an entry from the repository root is kept relative to javascript/, a directory ends with /, and a gRPC \
+             filter is not a path"
+        );
+
+        let error = |answer: Value| validate(&answer, &inventory).unwrap_err().to_string();
+        assert_eq!(error(json!({"javascript": {"lint": []}})), "javascript: unknown suite \"lint\"");
+        assert_eq!(
+            error(json!({"javascript": {"unit": ["test/integration/admin.test.js"]}})),
+            "javascript.unit: \"test/integration/admin.test.js\" is not under javascript/test/unit"
+        );
+        assert_eq!(
+            error(json!({"javascript": {"unit": ["test/unit/../static/x.test.js"]}})),
+            "javascript.unit: \"test/unit/../static/x.test.js\" is not under javascript/test/unit"
+        );
+        assert_eq!(
+            error(json!({"javascript": {"unit": ["test/unit/no_such.test.js"]}})),
+            "javascript.unit: javascript/test/unit/no_such.test.js does not exist"
+        );
+        assert_eq!(
+            error(json!({"javascript": {"unit": ["test/unit/a b.test.js"]}})),
+            "javascript.unit: \"test/unit/a b.test.js\" is not a plain path"
+        );
+        assert_eq!(
+            error(json!({"javascript": {"unit": ["test/unit/.*"]}})),
+            "javascript.unit: \"test/unit/.*\" is not a plain path"
+        );
+        assert_eq!(
+            error(json!({"javascript": {"integration": ["test/integration/_security.js"]}})),
+            "javascript.integration: javascript/test/integration/_security.js is not a test file of \
+             javascript/test/integration"
+        );
+        assert_eq!(
+            error(json!({"javascript": {"typecheck": ["x"]}})),
+            "javascript.typecheck: expected [], got [\"x\"]"
+        );
+        assert_eq!(
+            error(json!({"javascript": {"package": ["x"]}})),
+            "javascript.package: expected [], got [\"x\"]"
+        );
+    }
+
+    #[test]
+    fn test_expand_selected() {
+        let command = strings(&["test-unit", "{}", "JEST_ARGS={}", "-v"]);
+        assert_eq!(
+            expand_selected(&command, &strings(&["a.test.js", "b/"])),
+            strings(&["test-unit", "a.test.js", "b/", "JEST_ARGS=a.test.js b/", "-v"])
+        );
+        assert_eq!(expand_selected(&command, &[]), strings(&["test-unit", "JEST_ARGS=", "-v"]));
+    }
+
+    #[test]
     fn test_run_with_deadline() {
         let (status, out) = run_with_deadline(
             "select-tests",
@@ -2451,6 +2724,7 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
             "tree": "t",
             "rust": {"lib": ["producer::", "consumer::fetch"], "admin": []},
             "c": {"unit": ["mock_producer:test_a"]},
+            "javascript": {"unit": ["test/unit/producer/"]},
             "reasons": {"rust.lib": "the producer changed", "c.unit": "the C producer binding changed"},
         });
         assert_eq!(
@@ -2462,6 +2736,8 @@ add_test(NAME mock_producer COMMAND test_mock_producer)
                 "      why: the producer changed",
                 "  c.unit: mock_producer:test_a",
                 "      why: the C producer binding changed",
+                "  javascript.unit: test/unit/producer/",
+                "      why: (no reason given)",
             ])
         );
         assert!(describe(json!({"version": 2, "tree": "t"}).as_object().unwrap()).is_empty());
