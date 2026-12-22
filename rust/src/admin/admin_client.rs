@@ -60,7 +60,7 @@ impl AdminClient {
     ///
     /// # Translation notes
     ///
-    /// Takes the parsed `AdminClientConfig`, not Java's map.
+    /// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
     #[doc(alias = "org.apache.kafka.clients.admin.AdminClient#create")]
     pub fn create(config: AdminClientConfig) -> Result<Box<dyn Admin>, Error> {
         Ok(Box::new(KafkaAdminClient::new(config)?))

@@ -2,6 +2,52 @@
 
 All notable changes to the `confluent-kafka` crate are documented in this file.
 
+## [Unreleased]
+
+### Common
+
+- `sasl.jaas.config` is parsed as the Java client parses it. A value Java
+  rejects now fails the client's constructor with Java's message, as its
+  cause: a module line with no terminating `;` ("JAAS config entry not
+  terminated by semi-colon"), no control flag, a login module this client does
+  not have ("No LoginModule found for <name>"), an unquoted value
+  that starts with `/` or `-` or is a number, or an empty value.
+  Two of Java's messages quote a token of the value, which can be part of a
+  password; they print `[hidden]` in its place: "Invalid login module control
+  flag '[hidden]' in JAAS config" and "Value not specified for key '[hidden]'
+  in JAAS config".
+- `sasl.jaas.config` names the PLAIN login module by Java's class name,
+  `org.apache.kafka.common.security.plain.PlainLoginModule`, so a value
+  written for Java's clients works unchanged. Earlier releases did not read
+  the name; a value that names another module now fails the client's
+  constructor with "No LoginModule found for <name>".
+- New configuration keys `sasl.username` and `sasl.password`, as in
+  librdkafka: the credentials of SASL/PLAIN, in place of `sasl.jaas.config`,
+  which stays for compatibility with Java's clients. Set both: one without
+  the other fails `ProducerConfig::new`, `ConsumerConfig::new` and
+  `AdminClientConfig::new` (and so the clients' constructors) with
+  `ConfigError` "sasl.username and sasl.password must be set", as in
+  librdkafka. Set one form: either key next to `sasl.jaas.config` fails them
+  with "sasl.username and sasl.password cannot be set together with
+  sasl.jaas.config". Both values
+  are trimmed, as every configuration value is, and the client's
+  configuration log prints `[hidden]` for both. The mechanism is named
+  by Java's `sasl.mechanism` or by librdkafka's `sasl.mechanisms`, which is
+  read as `sasl.mechanism`. Both may be set when they name the same
+  mechanism; otherwise the configuration fails with "sasl.mechanism and
+  sasl.mechanisms cannot name different mechanisms".
+- Under a SASL security protocol, a client built with neither
+  `sasl.jaas.config` nor `sasl.username` and `sasl.password` fails its
+  constructor with Java's message, "Could not find a 'KafkaClient'
+  entry in the JAAS configuration. System property
+  'java.security.auth.login.config' is not set".
+- A PLAIN login module without a `username` or a `password` no longer fails
+  the constructor. As in Java, the client is built and each connection fails:
+  the WARN "Error connecting to node …" names the cause, such as "PLAIN:
+  authorization ID and password must be specified", and no credential.
+- Clients with the same SASL settings share one login, as Java's clients do,
+  and each new login logs "Successfully logged in." at INFO.
+
 ## [1.1.0] - 2026-11-30
 
 ### Producer

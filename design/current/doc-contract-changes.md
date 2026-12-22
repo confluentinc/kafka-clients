@@ -22,9 +22,9 @@ Entry format (a numbered list; the four sub-items are required, in this order):
 ## Entries
 1. `crate::producer::ProducerConfig::new`
    - Java member: `org.apache.kafka.clients.producer.ProducerConfig#ProducerConfig(Map)`
-   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` makes the constructor return a `ConfigError`; Java accepts any mechanism name and fails only at authentication.
-   - Why: this client implements only SASL/PLAIN, so failing at construction reports the problem where it is configured instead of at the first connection.
-   - Accepted: 2026-10-26 Emanuele Sabellico
+   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` makes the constructor return a `ConfigError`; Java accepts any mechanism name and fails only at authentication. Also, under a SASL `security.protocol` with `sasl.mechanism=PLAIN`, `sasl.username` without `sasl.password` (or the reverse), or either of them next to `sasl.jaas.config`, makes the constructor return a `ConfigError`; Java defines neither key and accepts both configurations. Also, `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as that key when it is absent, and the two keys naming different mechanisms make the constructor return a `ConfigError`; Java does not define `sasl.mechanisms` and ignores it.
+   - Why: this client implements only SASL/PLAIN, so failing at construction reports the problem where it is configured instead of at the first connection. For the two keys: they are librdkafka's form of the credentials `sasl.jaas.config` holds; one alone fails as in librdkafka ("sasl.username and sasl.password must be set"), and the two forms together are refused so that neither is silently dropped. For `sasl.mechanisms`: a configuration written for librdkafka keeps its mechanism key, and two different mechanisms are refused so that neither is silently dropped. The `sasl.mechanism` part was accepted on 2026-10-26 by Emanuele Sabellico; the parts about the two keys and about `sasl.mechanisms` are new.
+   - Accepted:
 1. `crate::producer::Partitioner`
    - Java member: `org.apache.kafka.clients.producer.Partitioner`
    - Contract change: Java's partitioner may implement `Monitorable` to register metrics, tagged with `config` and `class`; the Rust partitioner cannot, as `Monitorable` and the `Plugin` wrapper are not translated.
@@ -37,19 +37,19 @@ Entry format (a numbered list; the four sub-items are required, in this order):
    - Accepted: 2026-10-26 Emanuele Sabellico
 1. `kafka_producer_ProducerConfig_new`
    - Java member: `org.apache.kafka.clients.producer.ProducerConfig#ProducerConfig(Map)`
-   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java accepts any mechanism name and fails only at authentication.
-   - Why: the C constructor wraps `crate::producer::ProducerConfig::new` (see its entry).
-   - Accepted: 2026-10-26 Emanuele Sabellico
+   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java accepts any mechanism name and fails only at authentication. Also, under a SASL `security.protocol` with `sasl.mechanism=PLAIN`, `sasl.username` without `sasl.password` (or the reverse), or either of them next to `sasl.jaas.config`, fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java defines neither key and accepts both configurations. Also, `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as that key when it is absent, and the two keys naming different mechanisms fail the constructor with an error answering `kafka_common_Error_is_config_error`; Java does not define `sasl.mechanisms` and ignores it.
+   - Why: the C constructor wraps `crate::producer::ProducerConfig::new` (see its entry). The `sasl.mechanism` part was accepted on 2026-10-26 by Emanuele Sabellico; the parts about the two keys and about `sasl.mechanisms` are new.
+   - Accepted:
 1. `crate::consumer::ConsumerConfig::new`
    - Java member: `org.apache.kafka.clients.consumer.ConsumerConfig#ConsumerConfig(Map)`
-   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` makes the constructor return a `ConfigError`; Java accepts any mechanism name and fails only at authentication.
-   - Why: this client implements only SASL/PLAIN, so failing at construction reports the problem where it is configured instead of at the first connection (as `crate::producer::ProducerConfig::new`).
-   - Accepted: 2026-10-26 Emanuele Sabellico
+   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` makes the constructor return a `ConfigError`; Java accepts any mechanism name and fails only at authentication. Also, under a SASL `security.protocol` with `sasl.mechanism=PLAIN`, `sasl.username` without `sasl.password` (or the reverse), or either of them next to `sasl.jaas.config`, makes the constructor return a `ConfigError`; Java defines neither key and accepts both configurations. Also, `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as that key when it is absent, and the two keys naming different mechanisms make the constructor return a `ConfigError`; Java does not define `sasl.mechanisms` and ignores it.
+   - Why: this client implements only SASL/PLAIN, so failing at construction reports the problem where it is configured instead of at the first connection (as `crate::producer::ProducerConfig::new`). For the two keys: they are librdkafka's form of the credentials `sasl.jaas.config` holds; one alone fails as in librdkafka ("sasl.username and sasl.password must be set"), and the two forms together are refused so that neither is silently dropped. For `sasl.mechanisms`: a configuration written for librdkafka keeps its mechanism key, and two different mechanisms are refused so that neither is silently dropped. The `sasl.mechanism` part was accepted on 2026-10-26 by Emanuele Sabellico; the parts about the two keys and about `sasl.mechanisms` are new.
+   - Accepted:
 1. `kafka_consumer_ConsumerConfig_new`
    - Java member: `org.apache.kafka.clients.consumer.ConsumerConfig#ConsumerConfig(Map)`
-   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java accepts any mechanism name and fails only at authentication.
-   - Why: the C constructor wraps `crate::consumer::ConsumerConfig::new` (see its entry).
-   - Accepted: 2026-10-26 Emanuele Sabellico
+   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java accepts any mechanism name and fails only at authentication. Also, under a SASL `security.protocol` with `sasl.mechanism=PLAIN`, `sasl.username` without `sasl.password` (or the reverse), or either of them next to `sasl.jaas.config`, fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java defines neither key and accepts both configurations. Also, `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as that key when it is absent, and the two keys naming different mechanisms fail the constructor with an error answering `kafka_common_Error_is_config_error`; Java does not define `sasl.mechanisms` and ignores it.
+   - Why: the C constructor wraps `crate::consumer::ConsumerConfig::new` (see its entry). The `sasl.mechanism` part was accepted on 2026-10-26 by Emanuele Sabellico; the parts about the two keys and about `sasl.mechanisms` are new.
+   - Accepted:
 1. `crate::consumer::ConsumerConfig::DEFAULT_ISOLATION_LEVEL`
    - Java member: `org.apache.kafka.clients.consumer.ConsumerConfig#DEFAULT_ISOLATION_LEVEL`
    - Contract change: the default `isolation.level` is `read_committed`, so a consumer that does not set it returns only committed transactional records; Java's default is `read_uncommitted`, which also returns records of aborted and open transactions.
@@ -57,14 +57,14 @@ Entry format (a numbered list; the four sub-items are required, in this order):
    - Accepted: 2026-10-26 Emanuele Sabellico
 1. `crate::admin::AdminClientConfig::new`
    - Java member: `org.apache.kafka.clients.admin.AdminClientConfig#AdminClientConfig(Map)`
-   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` makes the constructor return a `ConfigError`; Java accepts any mechanism name and fails only at authentication.
-   - Why: this client implements only SASL/PLAIN, so failing at construction reports the problem where it is configured instead of at the first connection (as `crate::producer::ProducerConfig::new`).
-   - Accepted: 2026-10-26 Emanuele Sabellico
+   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` makes the constructor return a `ConfigError`; Java accepts any mechanism name and fails only at authentication. Also, under a SASL `security.protocol` with `sasl.mechanism=PLAIN`, `sasl.username` without `sasl.password` (or the reverse), or either of them next to `sasl.jaas.config`, makes the constructor return a `ConfigError`; Java defines neither key and accepts both configurations. Also, `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as that key when it is absent, and the two keys naming different mechanisms make the constructor return a `ConfigError`; Java does not define `sasl.mechanisms` and ignores it.
+   - Why: this client implements only SASL/PLAIN, so failing at construction reports the problem where it is configured instead of at the first connection (as `crate::producer::ProducerConfig::new`). For the two keys: they are librdkafka's form of the credentials `sasl.jaas.config` holds; one alone fails as in librdkafka ("sasl.username and sasl.password must be set"), and the two forms together are refused so that neither is silently dropped. For `sasl.mechanisms`: a configuration written for librdkafka keeps its mechanism key, and two different mechanisms are refused so that neither is silently dropped. The `sasl.mechanism` part was accepted on 2026-10-26 by Emanuele Sabellico; the parts about the two keys and about `sasl.mechanisms` are new.
+   - Accepted:
 1. `kafka_admin_AdminClientConfig_new`
    - Java member: `org.apache.kafka.clients.admin.AdminClientConfig#AdminClientConfig(Map)`
-   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java accepts any mechanism name and fails only at authentication.
-   - Why: the C constructor wraps `crate::admin::AdminClientConfig::new` (see its entry).
-   - Accepted: 2026-10-26 Emanuele Sabellico
+   - Contract change: under a SASL `security.protocol`, a `sasl.mechanism` other than `PLAIN` fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java accepts any mechanism name and fails only at authentication. Also, under a SASL `security.protocol` with `sasl.mechanism=PLAIN`, `sasl.username` without `sasl.password` (or the reverse), or either of them next to `sasl.jaas.config`, fails the constructor with an error answering `kafka_common_Error_is_config_error`; Java defines neither key and accepts both configurations. Also, `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as that key when it is absent, and the two keys naming different mechanisms fail the constructor with an error answering `kafka_common_Error_is_config_error`; Java does not define `sasl.mechanisms` and ignores it.
+   - Why: the C constructor wraps `crate::admin::AdminClientConfig::new` (see its entry). The `sasl.mechanism` part was accepted on 2026-10-26 by Emanuele Sabellico; the parts about the two keys and about `sasl.mechanisms` are new.
+   - Accepted:
 1. `crate::common::metrics::MetricsReporter`
    - Java member: `org.apache.kafka.common.metrics.MetricsReporter`
    - Contract change: a reporter implementing `ClusterResourceListener` receives no cluster metadata; Java's clients register their configured reporters as cluster resource listeners. No Rust client takes a reporter, since `metric.reporters` is class-valued, and a reporter added through `Metrics::add_reporter` is not registered as a listener.
@@ -400,3 +400,33 @@ Entry format (a numbered list; the four sub-items are required, in this order):
    - Contract change: a `NULL` `topic` panics with `LocalNullPointerError` (`<param> must not be null`), where Java stores the partitions under a `null` topic.
    - Why: Java's mock reads the map only through `partitionsFor(topic)` and the subscribed topics, and Rust's `partitions_for` takes a `&str` while `subscribe` rejects a `null` topic, so partitions stored under a `null` topic could never be read back; reading `NULL` as empty would hide the caller's bug, and CLAUDE.md §4 makes a `NULL` mandatory parameter panic.
    - Accepted: 2026-11-03 Emanuele Sabellico
+1. `crate::producer::KafkaProducer::new`
+   - Java member: `org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map,Serializer,Serializer)`
+   - Contract change: for a malformed `sasl.jaas.config`, the messages "Value not specified for key '…' in JAAS config" and "Invalid login module control flag '…' in JAAS config" (the cause of the constructor's error) print `[hidden]` where Java's `JaasConfig` prints the offending token. Also, without `sasl.jaas.config`, a client whose configuration sets `sasl.username` and `sasl.password` logs in to SASL/PLAIN with them; Java defines neither key and fails the constructor with "Could not find a 'KafkaClient' entry in the JAAS configuration".
+   - Why: for the hidden token: in a malformed value that token can be part of the password: for a quoted password `ab<LF>cd` Java's tokenizer ends the string at the line break and Java reports "Value not specified for key 'cd' in JAAS config". `[hidden]` is the text of Java's `Password.toString()`. For the two keys: they are librdkafka's form of the credentials, kept so that a configuration written for a librdkafka-based client works here, as `sasl.jaas.config` is kept for one written for Java's clients.
+   - Accepted:
+1. `crate::consumer::KafkaConsumer::new`
+   - Java member: `org.apache.kafka.clients.consumer.KafkaConsumer#KafkaConsumer(Map,Deserializer,Deserializer)`
+   - Contract change: for a malformed `sasl.jaas.config`, the messages "Value not specified for key '…' in JAAS config" and "Invalid login module control flag '…' in JAAS config" (the cause of the constructor's error) print `[hidden]` where Java's `JaasConfig` prints the offending token. Also, without `sasl.jaas.config`, a client whose configuration sets `sasl.username` and `sasl.password` logs in to SASL/PLAIN with them; Java defines neither key and fails the constructor with "Could not find a 'KafkaClient' entry in the JAAS configuration".
+   - Why: for the hidden token: in a malformed value that token can be part of the password: for a quoted password `ab<LF>cd` Java's tokenizer ends the string at the line break and Java reports "Value not specified for key 'cd' in JAAS config". `[hidden]` is the text of Java's `Password.toString()`. For the two keys: they are librdkafka's form of the credentials, kept so that a configuration written for a librdkafka-based client works here, as `sasl.jaas.config` is kept for one written for Java's clients.
+   - Accepted:
+1. `crate::admin::AdminClient::create`
+   - Java member: `org.apache.kafka.clients.admin.AdminClient#create(Map)`
+   - Contract change: for a malformed `sasl.jaas.config`, the messages "Value not specified for key '…' in JAAS config" and "Invalid login module control flag '…' in JAAS config" (the cause of the constructor's error) print `[hidden]` where Java's `JaasConfig` prints the offending token. Also, without `sasl.jaas.config`, a client whose configuration sets `sasl.username` and `sasl.password` logs in to SASL/PLAIN with them; Java defines neither key and fails the constructor with "Could not find a 'KafkaClient' entry in the JAAS configuration".
+   - Why: for the hidden token: in a malformed value that token can be part of the password: for a quoted password `ab<LF>cd` Java's tokenizer ends the string at the line break and Java reports "Value not specified for key 'cd' in JAAS config". `[hidden]` is the text of Java's `Password.toString()`. For the two keys: they are librdkafka's form of the credentials, kept so that a configuration written for a librdkafka-based client works here, as `sasl.jaas.config` is kept for one written for Java's clients.
+   - Accepted:
+1. `kafka_producer_KafkaProducer_new`
+   - Java member: `org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map,Serializer,Serializer)`
+   - Contract change: for a malformed `sasl.jaas.config`, the messages "Value not specified for key '…' in JAAS config" and "Invalid login module control flag '…' in JAAS config" (the cause of the constructor's error) print `[hidden]` where Java's `JaasConfig` prints the offending token. Also, without `sasl.jaas.config`, a client whose configuration sets `sasl.username` and `sasl.password` logs in to SASL/PLAIN with them; Java defines neither key and fails the constructor with "Could not find a 'KafkaClient' entry in the JAAS configuration".
+   - Why: the C constructor wraps `crate::producer::KafkaProducer::new` (see its entry).
+   - Accepted:
+1. `kafka_consumer_KafkaConsumer_new`
+   - Java member: `org.apache.kafka.clients.consumer.KafkaConsumer#KafkaConsumer(Map,Deserializer,Deserializer)`
+   - Contract change: for a malformed `sasl.jaas.config`, the messages "Value not specified for key '…' in JAAS config" and "Invalid login module control flag '…' in JAAS config" (the cause of the constructor's error) print `[hidden]` where Java's `JaasConfig` prints the offending token. Also, without `sasl.jaas.config`, a client whose configuration sets `sasl.username` and `sasl.password` logs in to SASL/PLAIN with them; Java defines neither key and fails the constructor with "Could not find a 'KafkaClient' entry in the JAAS configuration".
+   - Why: the C constructor wraps `crate::consumer::KafkaConsumer::new` (see its entry).
+   - Accepted:
+1. `kafka_admin_AdminClient_create`
+   - Java member: `org.apache.kafka.clients.admin.AdminClient#create(Map)`
+   - Contract change: for a malformed `sasl.jaas.config`, the messages "Value not specified for key '…' in JAAS config" and "Invalid login module control flag '…' in JAAS config" (the cause of the constructor's error) print `[hidden]` where Java's `JaasConfig` prints the offending token. Also, without `sasl.jaas.config`, a client whose configuration sets `sasl.username` and `sasl.password` logs in to SASL/PLAIN with them; Java defines neither key and fails the constructor with "Could not find a 'KafkaClient' entry in the JAAS configuration".
+   - Why: the C function wraps `crate::admin::AdminClient::create` (see its entry).
+   - Accepted:

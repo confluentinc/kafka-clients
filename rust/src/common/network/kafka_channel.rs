@@ -39,6 +39,24 @@ use crate::common::network::Send as _;
 use std::io;
 use std::net::SocketAddr;
 
+/// Builds a channel's authenticator: Java's `Supplier<Authenticator>`
+/// `authenticatorCreator`, which may fail, as Java's supplier may throw.
+pub type AuthenticatorCreator = Box<dyn Fn() -> io::Result<Box<dyn Authenticator>> + Send + Sync>;
+
+/// A creator that hands out `authenticator` once, for a test channel that is
+/// never re-authenticated; a second call fails.
+#[cfg(test)]
+pub(crate) fn single_authenticator(authenticator: Box<dyn Authenticator>) -> AuthenticatorCreator {
+    let authenticator = std::sync::Mutex::new(Some(authenticator));
+    Box::new(move || {
+        authenticator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| io::Error::other("the test channel's authenticator was already created"))
+    })
+}
+
 /// Minimum interval between re-authentication attempts: 1 second in nanoseconds.
 const MIN_REAUTH_INTERVAL_ONE_SECOND_NANOS: i64 = 1_000_000_000;
 
@@ -107,6 +125,8 @@ pub struct KafkaChannel {
     transport_layer: Box<dyn TransportLayer>,
     /// The authenticator for this channel.
     authenticator: Box<dyn Authenticator>,
+    /// Builds the authenticator, and a new one on each re-authentication.
+    authenticator_creator: AuthenticatorCreator,
     /// Maximum receive size in bytes.
     max_receive_size: i32,
     /// Channel metadata registry.
@@ -134,20 +154,28 @@ pub struct KafkaChannel {
 }
 
 impl KafkaChannel {
-    /// Creates a new `KafkaChannel` with the given ID, transport layer, authenticator,
-    /// maximum receive size, and metadata registry.
+    /// Creates a new `KafkaChannel` with the given ID, transport layer,
+    /// authenticator creator, maximum receive size, and metadata registry. The
+    /// creator builds the channel's authenticator now, and a new one each time
+    /// the channel re-authenticates.
+    ///
+    /// # Errors
+    ///
+    /// The creator's error, if it cannot build the authenticator.
     #[doc(alias = "org.apache.kafka.common.network.KafkaChannel#KafkaChannel")]
     pub fn new(
         id: &str,
         transport_layer: Box<dyn TransportLayer>,
-        authenticator: Box<dyn Authenticator>,
+        authenticator_creator: AuthenticatorCreator,
         max_receive_size: i32,
         metadata_registry: Box<dyn ChannelMetadataRegistry>,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let authenticator = authenticator_creator()?;
+        Ok(Self {
             id: id.to_string(),
             transport_layer,
             authenticator,
+            authenticator_creator,
             max_receive_size,
             metadata_registry,
             receive: None,
@@ -160,7 +188,7 @@ impl KafkaChannel {
             mid_write: false,
             network_thread_time_nanos: 0,
             last_reauthentication_start_nanos: 0,
-        }
+        })
     }
 
     /// Closes the channel.
@@ -788,7 +816,7 @@ impl KafkaChannel {
             sasl_handshake_network_receive.source(),
             sasl_handshake_network_receive.payload().unwrap_or_default().to_vec(),
         );
-        self.swap_authenticators_and_begin_reauthentication(ReauthenticationContext::new(Some(receive), now_nanos))
+        self.swap_authenticators_and_begin_reauthentication(Some(receive), now_nanos)
             .await?;
         Ok(true)
     }
@@ -832,22 +860,26 @@ impl KafkaChannel {
             return Ok(false);
         }
         let receive = self.receive.take();
-        self.swap_authenticators_and_begin_reauthentication(ReauthenticationContext::new(receive, now_nanos))
-            .await?;
+        self.swap_authenticators_and_begin_reauthentication(receive, now_nanos).await?;
         Ok(true)
     }
 
-    /// Begins re-authentication with `reauthentication_context`.
+    /// Replaces the authenticator with a new one and begins re-authenticating
+    /// with it; it is up to the new authenticator to close the old one.
     ///
-    /// Java builds a new authenticator here (`authenticatorCreator.get()`),
-    /// which takes over from the previous one; this channel keeps its one
-    /// authenticator, which starts over as a new one would (see
-    /// [`ReauthenticationContext`]).
+    /// Java builds the [`ReauthenticationContext`] in the caller, around the
+    /// current authenticator; here the context takes the previous authenticator
+    /// over, so it is built once the new one replaced it. If the creator fails,
+    /// the current authenticator stays, as in Java.
     #[doc(alias = "org.apache.kafka.common.network.KafkaChannel#swapAuthenticatorsAndBeginReauthentication")]
     async fn swap_authenticators_and_begin_reauthentication(
         &mut self,
-        reauthentication_context: ReauthenticationContext,
+        network_receive: Option<NetworkReceive>,
+        now_nanos: i64,
     ) -> io::Result<()> {
+        let authenticator = (self.authenticator_creator)()?;
+        let previous_authenticator = std::mem::replace(&mut self.authenticator, authenticator);
+        let reauthentication_context = ReauthenticationContext::new(previous_authenticator, network_receive, now_nanos);
         let authenticator = &mut *self.authenticator;
         let transport = &mut *self.transport_layer;
         authenticator.reauthenticate(reauthentication_context, transport).await
@@ -1148,8 +1180,14 @@ mod tests {
         let authenticator = MockAuthenticator::new(true);
         let metadata = DefaultChannelMetadataRegistry::new();
 
-        let mut channel =
-            KafkaChannel::new("0", Box::new(transport), Box::new(authenticator), 1024, Box::new(metadata));
+        let mut channel = KafkaChannel::new(
+            "0",
+            Box::new(transport),
+            single_authenticator(Box::new(authenticator)),
+            1024,
+            Box::new(metadata),
+        )
+        .unwrap();
 
         let send = ByteBufferSend::size_prefixed(bytes::Bytes::from(vec![0xABu8; 128]));
         let network_send = NetworkSend::new("0", Box::new(send));
@@ -1192,8 +1230,14 @@ mod tests {
         let authenticator = MockAuthenticator::new(true);
         let metadata = DefaultChannelMetadataRegistry::new();
 
-        let mut channel =
-            KafkaChannel::new("0", Box::new(transport), Box::new(authenticator), 1024, Box::new(metadata));
+        let mut channel = KafkaChannel::new(
+            "0",
+            Box::new(transport),
+            single_authenticator(Box::new(authenticator)),
+            1024,
+            Box::new(metadata),
+        )
+        .unwrap();
 
         // First read: should read the 4-byte size header + 128 bytes payload
         // (all available in the mock)
@@ -1213,8 +1257,14 @@ mod tests {
         let authenticator = MockAuthenticator::new(true);
         let metadata = DefaultChannelMetadataRegistry::new();
 
-        let mut channel =
-            KafkaChannel::new("0", Box::new(transport), Box::new(authenticator), 1024, Box::new(metadata));
+        let mut channel = KafkaChannel::new(
+            "0",
+            Box::new(transport),
+            single_authenticator(Box::new(authenticator)),
+            1024,
+            Box::new(metadata),
+        )
+        .unwrap();
 
         assert_eq!(ChannelMuteState::NotMuted, channel.mute_state());
         assert!(!channel.is_muted());
@@ -1253,8 +1303,14 @@ mod tests {
         // Authenticator never reached because the handshake fails first.
         let authenticator = MockAuthenticator::new(false);
         let metadata = DefaultChannelMetadataRegistry::new();
-        let mut channel =
-            KafkaChannel::new("0", Box::new(transport), Box::new(authenticator), 1024, Box::new(metadata));
+        let mut channel = KafkaChannel::new(
+            "0",
+            Box::new(transport),
+            single_authenticator(Box::new(authenticator)),
+            1024,
+            Box::new(metadata),
+        )
+        .unwrap();
 
         let err = channel.prepare().await.expect_err("handshake reset must surface an error");
         // The error is a transport disconnect, not an auth failure.
@@ -1274,8 +1330,14 @@ mod tests {
             .with_handshake_error(|| io::Error::new(io::ErrorKind::UnexpectedEof, "TLS handshake EOF"));
         let authenticator = MockAuthenticator::new(false);
         let metadata = DefaultChannelMetadataRegistry::new();
-        let mut channel =
-            KafkaChannel::new("0", Box::new(transport), Box::new(authenticator), 1024, Box::new(metadata));
+        let mut channel = KafkaChannel::new(
+            "0",
+            Box::new(transport),
+            single_authenticator(Box::new(authenticator)),
+            1024,
+            Box::new(metadata),
+        )
+        .unwrap();
 
         let err = channel.prepare().await.expect_err("handshake EOF must surface an error");
         assert!(!is_authentication_error(&err));
@@ -1297,8 +1359,14 @@ mod tests {
         });
         let authenticator = MockAuthenticator::new(false);
         let metadata = DefaultChannelMetadataRegistry::new();
-        let mut channel =
-            KafkaChannel::new("0", Box::new(transport), Box::new(authenticator), 1024, Box::new(metadata));
+        let mut channel = KafkaChannel::new(
+            "0",
+            Box::new(transport),
+            single_authenticator(Box::new(authenticator)),
+            1024,
+            Box::new(metadata),
+        )
+        .unwrap();
 
         let err = channel
             .prepare()
@@ -1347,10 +1415,11 @@ mod tests {
         let mut channel = KafkaChannel::new(
             "0",
             Box::new(transport),
-            Box::new(MockAuthenticator::new(true)),
+            single_authenticator(Box::new(MockAuthenticator::new(true))),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
 
         let err = channel.read().await.expect_err("the rejection surfaces on the read");
         assert!(is_authentication_error(&err));
@@ -1368,10 +1437,11 @@ mod tests {
         let mut channel = KafkaChannel::new(
             "1",
             Box::new(transport),
-            Box::new(MockAuthenticator::new(true)),
+            single_authenticator(Box::new(MockAuthenticator::new(true))),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         let err = channel.read().await.expect_err("the reset surfaces on the read");
         assert!(!is_authentication_error(&err));
         assert_ne!(channel.state().state(), State::AuthenticationFailed);
@@ -1394,8 +1464,14 @@ mod tests {
             ))
         });
         let metadata = DefaultChannelMetadataRegistry::new();
-        let mut channel =
-            KafkaChannel::new("0", Box::new(transport), Box::new(authenticator), 1024, Box::new(metadata));
+        let mut channel = KafkaChannel::new(
+            "0",
+            Box::new(transport),
+            single_authenticator(Box::new(authenticator)),
+            1024,
+            Box::new(metadata),
+        )
+        .unwrap();
 
         let err = channel.prepare().await.expect_err("SASL auth failure must surface an error");
         assert!(is_authentication_error(&err));
@@ -1432,6 +1508,27 @@ mod tests {
         reauthentication_time_nanos: i64,
         complete: bool,
         handed_receive: std::sync::Arc<std::sync::Mutex<Option<Option<usize>>>>,
+        /// The re-authentication time of the authenticator this one replaced,
+        /// read from the context it was handed.
+        previous_reauthentication_time: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+    }
+
+    /// A creator of [`ReauthenticatingAuthenticator`]s: the first is due at
+    /// 1000 ns, each next one 1000 ns later; all share the records.
+    fn reauthenticating_creator(
+        handed_receive: std::sync::Arc<std::sync::Mutex<Option<Option<usize>>>>,
+        previous_reauthentication_time: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+        created: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    ) -> AuthenticatorCreator {
+        Box::new(move || {
+            let generation = created.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(Box::new(ReauthenticatingAuthenticator {
+                reauthentication_time_nanos: 1_000 * generation,
+                complete: true,
+                handed_receive: handed_receive.clone(),
+                previous_reauthentication_time: previous_reauthentication_time.clone(),
+            }))
+        })
     }
 
     impl Authenticator for ReauthenticatingAuthenticator {
@@ -1453,6 +1550,9 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
             *self.handed_receive.lock().unwrap() =
                 Some(reauthentication_context.network_receive().map(|receive| receive.bytes_read()));
+            *self.previous_reauthentication_time.lock().unwrap() = reauthentication_context
+                .previous_authenticator()
+                .client_session_reauthentication_time_nanos();
             self.complete = false;
             Box::pin(async { Ok(()) })
         }
@@ -1476,18 +1576,16 @@ mod tests {
         frame.extend_from_slice(&[7u8; 10]);
         let transport = MockTransportLayer::new().with_read_data(frame[..6].to_vec());
         let handed_receive = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let authenticator = ReauthenticatingAuthenticator {
-            reauthentication_time_nanos: 1_000,
-            complete: true,
-            handed_receive: handed_receive.clone(),
-        };
+        let previous = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let created = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
         let mut channel = KafkaChannel::new(
             "0",
             Box::new(transport),
-            Box::new(authenticator),
+            reauthenticating_creator(handed_receive.clone(), previous.clone(), created.clone()),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         assert_eq!(channel.read().await.unwrap(), 6);
         assert_eq!(channel.current_receive_bytes_read(), 6);
 
@@ -1502,6 +1600,11 @@ mod tests {
         assert_eq!(*handed_receive.lock().unwrap(), Some(Some(6)));
         assert!(channel.current_receive().is_none());
         assert!(!channel.ready());
+
+        // As Java's `swapAuthenticatorsAndBeginReauthentication`, a new
+        // authenticator re-authenticates, handed the one it replaces.
+        assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(*previous.lock().unwrap(), Some(1_000));
     }
 
     /// Java checks the clock only for a session that has a re-authentication
@@ -1509,18 +1612,16 @@ mod tests {
     #[tokio::test]
     async fn test_client_reauthentication_waits_while_muted() {
         let handed_receive = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let authenticator = ReauthenticatingAuthenticator {
-            reauthentication_time_nanos: 1_000,
-            complete: true,
-            handed_receive: handed_receive.clone(),
-        };
+        let previous = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let created = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
         let mut channel = KafkaChannel::new(
             "0",
             Box::new(MockTransportLayer::new()),
-            Box::new(authenticator),
+            reauthenticating_creator(handed_receive.clone(), previous, created),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         channel.mute();
         assert!(!channel.maybe_begin_client_reauthentication(|| 5_000).await.unwrap());
         assert!(handed_receive.lock().unwrap().is_none());
@@ -1532,10 +1633,11 @@ mod tests {
         let mut plaintext = KafkaChannel::new(
             "1",
             Box::new(MockTransportLayer::new()),
-            Box::new(MockAuthenticator::new(true)),
+            single_authenticator(Box::new(MockAuthenticator::new(true))),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         assert!(
             !plaintext
                 .maybe_begin_client_reauthentication(|| panic!("the clock is not read"))
@@ -1556,19 +1658,21 @@ mod tests {
         let authenticating = KafkaChannel::new(
             "0",
             Box::new(flagged),
-            Box::new(MockAuthenticator::new(false)),
+            single_authenticator(Box::new(MockAuthenticator::new(false))),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         assert!(authenticating.has_pending_writes());
 
         let unflagged = KafkaChannel::new(
             "1",
             Box::new(MockTransportLayer::new()),
-            Box::new(MockAuthenticator::new(false)),
+            single_authenticator(Box::new(MockAuthenticator::new(false))),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         assert!(!unflagged.has_pending_writes());
 
         let mut flagged = MockTransportLayer::new();
@@ -1576,10 +1680,11 @@ mod tests {
         let ready = KafkaChannel::new(
             "2",
             Box::new(flagged),
-            Box::new(MockAuthenticator::new(true)),
+            single_authenticator(Box::new(MockAuthenticator::new(true))),
             1024,
             Box::new(DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         assert!(!ready.has_pending_writes());
     }
 }

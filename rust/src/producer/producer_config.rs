@@ -1103,7 +1103,7 @@ impl ProducerConfig {
     ///
     /// # Translation notes
     ///
-    /// WARNING: `sasl.mechanism` must be `PLAIN`.
+    /// WARNING: only `sasl.mechanism(s)=PLAIN`; `sasl.username` needs `sasl.password`.
     // Covers Java's `ProducerConfig(Map)` and `ProducerConfig(Properties)`.
     // Every value is parsed to its `ConfigDef` type and checked by its
     // validator, then Java's `postProcessParsedConfig` runs:
@@ -1116,7 +1116,8 @@ impl ProducerConfig {
     //
     // The config errors: a value fails to parse or validate, with
     // `ConfigDef`'s message; `bootstrap.servers` is missing; a SASL
-    // `security.protocol` has an empty `sasl.mechanism`; the idempotence
+    // `security.protocol` has an empty `sasl.mechanism`; `sasl.mechanism`
+    // and `sasl.mechanisms` name different mechanisms; the idempotence
     // settings conflict (`enable.idempotence=true` with `retries=0`, with
     // `acks` other than `all`, or `max.in.flight.requests.per.connection`
     // above 5 with idempotence enabled); `transactional.id` is set without
@@ -1172,6 +1173,7 @@ impl ProducerConfig {
     /// (a copy) nothing is logged: not the parse's duplicate-values warning,
     /// not the post-processing's lines.
     fn build(originals: ConfigMap, resolved_client_id: Option<&str>) -> Result<Self, Error> {
+        let originals = CommonClientConfigs::pre_process_sasl_mechanisms(originals)?;
         let log_warnings = resolved_client_id.is_none();
         let config = AbstractConfig::with_hooks_and_log_warnings(
             &CONFIG,
@@ -1197,6 +1199,7 @@ impl ProducerConfig {
         let log_lines = resolved_client_id.is_none();
         CommonClientConfigs::post_validate_sasl_mechanism_config(config)?;
         CommonClientConfigs::post_validate_supported_sasl_mechanism(config)?;
+        CommonClientConfigs::post_validate_sasl_username_password(config)?;
         CommonClientConfigs::warn_disabling_exponential_backoff(config, log_lines)?;
         let mut refined_configs =
             CommonClientConfigs::post_process_reconnect_backoff_configs(config, config.parsed_values(), log_lines);
@@ -1750,6 +1753,7 @@ mod tests {
 
     use super::*;
     use crate::common::config::types::Password;
+    use crate::common::security::jaas_context::jaas_option;
     use crate::test_log_capture::capture_logs;
     use log::Level;
 
@@ -2611,8 +2615,114 @@ mod tests {
         props.insert("bootstrap.servers".to_string(), "localhost:9092".to_string());
         let config = ProducerConfig::new(&props).unwrap();
         assert_eq!(config.sasl_config.mechanism, "PLAIN");
-        assert_eq!(config.sasl_config.resolve_username().as_deref(), Some("alice"));
-        assert_eq!(config.sasl_config.resolve_password().as_deref(), Some("secret"));
+        assert!(
+            jaas_option(&config.sasl_config, "username").as_deref() == Some("alice"),
+            "the JAAS username option"
+        );
+        assert!(
+            jaas_option(&config.sasl_config, "password").as_deref() == Some("secret"),
+            "the JAAS password option"
+        );
+    }
+
+    /// Rust-only (`CommonClientConfigs::pre_process_sasl_mechanisms`):
+    /// `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as
+    /// that key. The two may name one mechanism, not two.
+    #[test]
+    fn test_sasl_mechanisms_is_read_as_sasl_mechanism() {
+        let build = |extra: &[(&str, &str)]| {
+            let mut props = base_props();
+            for (k, v) in extra {
+                props.insert((*k).to_string(), (*v).to_string());
+            }
+            ProducerConfig::new(&props)
+        };
+        let protocol = ("security.protocol", "SASL_SSL");
+        let (user, pass) = (("sasl.username", "alice"), ("sasl.password", "wonderland"));
+
+        // The alias alone names the mechanism, and is not an unused key.
+        let config = build(&[protocol, ("sasl.mechanisms", "PLAIN"), user, pass]).unwrap();
+        assert_eq!(jaas_option(&config.sasl_config, "username").as_deref(), Some("alice"));
+        config.mark_read_keys_used();
+        assert!(config.unused().is_empty(), "{:?}", config.unused());
+        // A copy for one more client is built from the resolved properties.
+        config.copy_for_client().unwrap();
+
+        // Both names, one mechanism.
+        build(&[
+            protocol,
+            ("sasl.mechanism", "PLAIN"),
+            ("sasl.mechanisms", " PLAIN "),
+            user,
+            pass,
+        ])
+        .unwrap();
+
+        // The alias is checked as the key is.
+        let error = build(&[protocol, ("sasl.mechanisms", "SCRAM-SHA-256")]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ConfigError: Invalid value SCRAM-SHA-256 for configuration sasl.mechanism: only PLAIN is supported by \
+             this client"
+        );
+
+        // Two mechanisms.
+        let error = build(&[
+            protocol,
+            ("sasl.mechanism", "PLAIN"),
+            ("sasl.mechanisms", "SCRAM-SHA-256"),
+        ])
+        .unwrap_err();
+        assert!(error.is_config_error(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "ConfigError: sasl.mechanism and sasl.mechanisms cannot name different mechanisms"
+        );
+    }
+
+    /// Rust-only: `sasl.username` and `sasl.password`, librdkafka's keys, are
+    /// the credentials `sasl.jaas.config` holds in Java's form. Both set, they
+    /// reach the login module; one alone, or either next to
+    /// `sasl.jaas.config`, fails the build; without SASL they are unused.
+    #[test]
+    fn test_sasl_username_and_password() {
+        let build = |extra: &[(&str, &str)]| {
+            let mut props = base_props();
+            for (k, v) in extra {
+                props.insert((*k).to_string(), (*v).to_string());
+            }
+            ProducerConfig::new(&props)
+        };
+        let (user, pass) = (("sasl.username", "alice"), ("sasl.password", "wonderland"));
+        let sasl = [("security.protocol", "SASL_SSL"), ("sasl.mechanism", "PLAIN")];
+
+        let config = build(&[sasl[0], sasl[1], user, pass]).unwrap();
+        assert_eq!(jaas_option(&config.sasl_config, "username").as_deref(), Some("alice"));
+        assert_eq!(jaas_option(&config.sasl_config, "password").as_deref(), Some("wonderland"));
+        config.mark_read_keys_used();
+        assert!(config.unused().is_empty(), "{:?}", config.unused());
+
+        for alone in [user, pass] {
+            let error = build(&[sasl[0], sasl[1], alone]).unwrap_err();
+            assert!(error.is_config_error(), "{error:?}");
+            assert_eq!(error.to_string(), "ConfigError: sasl.username and sasl.password must be set");
+        }
+
+        let jaas = (
+            "sasl.jaas.config",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required;",
+        );
+        let error = build(&[sasl[0], sasl[1], jaas, user, pass]).unwrap_err();
+        assert!(error.is_config_error(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "ConfigError: sasl.username and sasl.password cannot be set together with sasl.jaas.config"
+        );
+
+        // Without a SASL protocol nothing reads the keys.
+        let config = build(&[user]).unwrap();
+        config.mark_read_keys_used();
+        assert_eq!(HashSet::from(["sasl.username".to_string()]), config.unused());
     }
 
     /// Rust-only (`CommonClientConfigs::post_validate_supported_sasl_mechanism`):
@@ -3161,8 +3271,9 @@ mod tests {
     // -- Debug redaction -----------------------------------------------------
 
     /// `{:?}` renders no secret the user passed, and `originals` only as its
-    /// key set. The props hold the four `Type.PASSWORD` keys this client
-    /// parses (`SslConfigs`, `SaslConfigs`), the three
+    /// key set. The props hold the six `Type.PASSWORD` keys this client
+    /// parses (`SslConfigs`, `SaslConfigs`; of them `sasl.username` and
+    /// `sasl.password` have no typed field of their own), the three
     /// SSL store and key password keys it does not define
     /// (`SslConfigs`), the two OAuth `Type.PASSWORD` keys
     /// it defines but does not parse (`SaslConfigs`), and an
@@ -3178,6 +3289,8 @@ mod tests {
                 "org.apache.kafka.common.security.plain.PlainLoginModule required \
                  username=\"jaas-user\" password=\"jaas-S3cr3t\";",
             ),
+            ("sasl.username", "flat-user"),
+            ("sasl.password", "flat-S3cr3t"),
             ("ssl.truststore.password", "truststore-password-S3cr3t"),
             ("ssl.truststore.certificates", "truststore-certificates-S3cr3t"),
             ("ssl.keystore.password", "keystore-password-S3cr3t"),
@@ -3201,7 +3314,10 @@ mod tests {
         // The secrets did reach the config, typed and raw (so `originals` can
         // still be forwarded, e.g. to a `Partitioner`); they are only hidden
         // from `Debug`.
-        assert_eq!(config.sasl_config.resolve_password().as_deref(), Some("jaas-S3cr3t"));
+        assert!(
+            jaas_option(&config.sasl_config, "password").as_deref() == Some("jaas-S3cr3t"),
+            "the JAAS password option"
+        );
         assert_eq!(
             config.ssl_config.keystore_key.as_ref().map(Password::value),
             Some("keystore-key-S3cr3t")
@@ -3217,7 +3333,7 @@ mod tests {
                 // set is there.
                 assert!(rendered.contains(&format!("{key:?}")), "key {key} missing: {rendered}");
             }
-            for fragment in ["S3cr3t", "jaas-user", "PlainLoginModule", "registry-key"] {
+            for fragment in ["S3cr3t", "jaas-user", "flat-user", "PlainLoginModule", "registry-key"] {
                 assert!(!rendered.contains(fragment), "{fragment:?} leaked: {rendered}");
             }
             // `[hidden]` comes from the four typed `Password` fields only.
@@ -3247,6 +3363,8 @@ mod tests {
             "\"sasl.jaas.config\", ",
             "\"sasl.oauthbearer.assertion.private.key.passphrase\", ",
             "\"sasl.oauthbearer.client.credentials.client.secret\", ",
+            "\"sasl.password\", ",
+            "\"sasl.username\", ",
             "\"ssl.key.password\", ",
             "\"ssl.keystore.certificate.chain\", ",
             "\"ssl.keystore.key\", ",
