@@ -420,7 +420,7 @@ def test_parse_config_file_skips_comments_and_blanks():
     text = ("# a comment\n"
             "\n"
             "bootstrap.servers=host:9092\n"
-            "sasl.jaas.config=org.apache.kafka.common.security.plain."
+            "sasl.jaas.config=common.security.plain."
             "PlainLoginModule required username=\"u\" password=\"p=q\";\n")
     conf = parse_config_file(io.StringIO(text))
     assert conf["bootstrap.servers"] == "host:9092"
@@ -437,7 +437,7 @@ def test_parse_config_file_rejects_a_line_without_a_separator():
 # JAAS credential parsing + startup credential check
 # ---------------------------------------------------------------------------
 def test_jaas_credentials_extraction():
-    jaas = ("org.apache.kafka.common.security.plain.PlainLoginModule required \n\t"
+    jaas = ("common.security.plain.PlainLoginModule required \n\t"
             'username="API_KEY" \n\tpassword="API_SECRET";')
     assert jaas_credentials(jaas) == ("API_KEY", "API_SECRET")
 
@@ -548,7 +548,7 @@ def test_check_admin_credentials_refuses_sasl_mechanism_with_plaintext_protocol(
             "bootstrap.servers": "host:9092",
             "security.protocol": "PLAINTEXT",
             "sasl.mechanism": "PLAIN",
-            "sasl.jaas.config": ('org.apache.kafka.common.security.plain.'
+            "sasl.jaas.config": ('common.security.plain.'
                                  'PlainLoginModule required username="u" '
                                  'password="p";'),
         })
@@ -575,7 +575,7 @@ def test_check_admin_credentials_refuses_jaas_creds_with_plaintext_protocol():
         check_admin_credentials({
             "bootstrap.servers": "host:9092",
             "security.protocol": "PLAINTEXT",
-            "sasl.jaas.config": ('org.apache.kafka.common.security.plain.'
+            "sasl.jaas.config": ('common.security.plain.'
                                  'PlainLoginModule required username="u" '
                                  'password="p";'),
         })
@@ -588,7 +588,7 @@ def test_check_admin_credentials_passes_with_valid_jaas():
         "bootstrap.servers": "host:9092",
         "security.protocol": "SASL_SSL",
         "sasl.mechanism": "PLAIN",
-        "sasl.jaas.config": ('org.apache.kafka.common.security.plain.'
+        "sasl.jaas.config": ('common.security.plain.'
                              'PlainLoginModule required username="u" '
                              'password="p";'),
     })
