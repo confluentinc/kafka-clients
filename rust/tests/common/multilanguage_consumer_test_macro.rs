@@ -32,7 +32,7 @@
 //! arm is the JavaScript-only macro [`crate::multilanguage_consumer_js_test`],
 //! which the main macro expands to last.
 //!
-//! The six container-backed arms are individually `#[cfg(feature =
+//! The six gRPC arms are individually `#[cfg(feature =
 //! "multilanguage-tests")]` and the macro itself is available with only
 //! `integration-tests`, the shape [`crate::multilanguage_admin_test`] has.
 //! Under `integration-tests` alone (`make test-integration`, `verify-commit`)
@@ -83,11 +83,7 @@ macro_rules! multilanguage_consumer_test {
             async fn [<$name __ grpc_python>]() {
                 let mut timer = $crate::common::arm_timer::ArmTimer::start(stringify!($name), "grpc_python");
                 let mut ctx = $crate::common::test_context::TestContext::new($cluster_config).await;
-                let handle = $crate::common::backend_pool::get_or_start(
-                    $crate::common::backend_pool::BackendKind::Python,
-                    ctx.broker_network_name(),
-                )
-                .await;
+                let handle = $crate::common::backend_pool::get_or_start($crate::common::backend_pool::BackendKind::Python).await;
                 let factory =
                     $crate::common::backend_factory::PythonGrpcFactory::new(handle.channel().await, handle.untimed_channel().await);
                 timer.body_started();
@@ -101,11 +97,7 @@ macro_rules! multilanguage_consumer_test {
             async fn [<$name __ grpc_python_async>]() {
                 let mut timer = $crate::common::arm_timer::ArmTimer::start(stringify!($name), "grpc_python_async");
                 let mut ctx = $crate::common::test_context::TestContext::new($cluster_config).await;
-                let handle = $crate::common::backend_pool::get_or_start(
-                    $crate::common::backend_pool::BackendKind::PythonAsync,
-                    ctx.broker_network_name(),
-                )
-                .await;
+                let handle = $crate::common::backend_pool::get_or_start($crate::common::backend_pool::BackendKind::PythonAsync).await;
                 let factory =
                     $crate::common::backend_factory::PythonAsyncGrpcFactory::new(handle.channel().await, handle.untimed_channel().await);
                 timer.body_started();
@@ -119,11 +111,7 @@ macro_rules! multilanguage_consumer_test {
             async fn [<$name __ grpc_c>]() {
                 let mut timer = $crate::common::arm_timer::ArmTimer::start(stringify!($name), "grpc_c");
                 let mut ctx = $crate::common::test_context::TestContext::new($cluster_config).await;
-                let handle = $crate::common::backend_pool::get_or_start(
-                    $crate::common::backend_pool::BackendKind::C,
-                    ctx.broker_network_name(),
-                )
-                .await;
+                let handle = $crate::common::backend_pool::get_or_start($crate::common::backend_pool::BackendKind::C).await;
                 let factory =
                     $crate::common::backend_factory::CGrpcFactory::new(handle.channel().await, handle.untimed_channel().await);
                 timer.body_started();
@@ -137,11 +125,7 @@ macro_rules! multilanguage_consumer_test {
             async fn [<$name __ grpc_dotnet>]() {
                 let mut timer = $crate::common::arm_timer::ArmTimer::start(stringify!($name), "grpc_dotnet");
                 let mut ctx = $crate::common::test_context::TestContext::new($cluster_config).await;
-                let handle = $crate::common::backend_pool::get_or_start(
-                    $crate::common::backend_pool::BackendKind::Dotnet,
-                    ctx.broker_network_name(),
-                )
-                .await;
+                let handle = $crate::common::backend_pool::get_or_start($crate::common::backend_pool::BackendKind::Dotnet).await;
                 let factory =
                     $crate::common::backend_factory::DotnetGrpcFactory::new(handle.channel().await, handle.untimed_channel().await);
                 timer.body_started();
@@ -155,11 +139,7 @@ macro_rules! multilanguage_consumer_test {
             async fn [<$name __ grpc_dotnet_async>]() {
                 let mut timer = $crate::common::arm_timer::ArmTimer::start(stringify!($name), "grpc_dotnet_async");
                 let mut ctx = $crate::common::test_context::TestContext::new($cluster_config).await;
-                let handle = $crate::common::backend_pool::get_or_start(
-                    $crate::common::backend_pool::BackendKind::DotnetAsync,
-                    ctx.broker_network_name(),
-                )
-                .await;
+                let handle = $crate::common::backend_pool::get_or_start($crate::common::backend_pool::BackendKind::DotnetAsync).await;
                 let factory =
                     $crate::common::backend_factory::DotnetAsyncGrpcFactory::new(handle.channel().await, handle.untimed_channel().await);
                 timer.body_started();
@@ -194,11 +174,7 @@ macro_rules! multilanguage_consumer_js_test {
             async fn [<$name __ grpc_js>]() {
                 let mut timer = $crate::common::arm_timer::ArmTimer::start(stringify!($name), "grpc_js");
                 let mut ctx = $crate::common::test_context::TestContext::new($cluster_config).await;
-                let handle = $crate::common::backend_pool::get_or_start(
-                    $crate::common::backend_pool::BackendKind::Js,
-                    ctx.broker_network_name(),
-                )
-                .await;
+                let handle = $crate::common::backend_pool::get_or_start($crate::common::backend_pool::BackendKind::Js).await;
                 let factory =
                     $crate::common::backend_factory::JsGrpcFactory::new(handle.channel().await, handle.untimed_channel().await);
                 timer.body_started();

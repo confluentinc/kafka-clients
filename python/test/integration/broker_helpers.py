@@ -40,7 +40,6 @@ from confluent_kafka.consumer import (
 )
 from confluent_kafka.producer import AsyncKafkaProducer, KafkaProducer, ProducerRecord
 
-from .conftest import KAFKA_BIN
 
 #: Every wait of these tests is bounded by this many seconds.
 DEADLINE = 45.0
@@ -77,17 +76,9 @@ def unique(prefix: str) -> str:
 
 def new_topic(broker: Any, prefix: str, partitions: int = 1,
               configs: dict[str, str] | None = None) -> str:
-    """A new topic of ``partitions`` partitions and the topic ``configs``,
-    created with kafka-topics.sh inside the broker container."""
+    """A new topic of ``partitions`` partitions and the topic ``configs``."""
     topic = unique(prefix)
-    cmd = [f"{KAFKA_BIN}/kafka-topics.sh", "--bootstrap-server", broker.internal_bootstrap,
-           "--create", "--topic", topic, "--partitions", str(partitions),
-           "--replication-factor", "1"]
-    for key, value in (configs or {}).items():
-        cmd += ["--config", f"{key}={value}"]
-    rc, out = broker.exec(cmd)
-    if rc not in (0, None):
-        raise RuntimeError(f"creating {topic} failed (rc={rc}): {out!r}")
+    broker.create_topic(topic, partitions, configs)
     return topic
 
 
@@ -95,7 +86,7 @@ def consumer_configs(broker: Any, **extra: Any) -> dict[str, Any]:
     """A KIP-848 consumer of a new group, reading from the earliest offset,
     without auto-commit; ``extra`` keys use ``_`` for ``.``."""
     configs: dict[str, Any] = {
-        "bootstrap.servers": broker.external_bootstrap, "group.protocol": "consumer",
+        "bootstrap.servers": broker.bootstrap_servers, "group.protocol": "consumer",
         "group.id": unique("py-group"), "auto.offset.reset": "earliest",
         "enable.auto.commit": "false",
     }
@@ -105,7 +96,7 @@ def consumer_configs(broker: Any, **extra: Any) -> dict[str, Any]:
 
 def producer_configs(broker: Any, **extra: Any) -> dict[str, Any]:
     """A producer of the broker; ``extra`` keys use ``_`` for ``.``."""
-    configs: dict[str, Any] = {"bootstrap.servers": broker.external_bootstrap}
+    configs: dict[str, Any] = {"bootstrap.servers": broker.bootstrap_servers}
     configs.update({k.replace("_", "."): v for k, v in extra.items()})
     return configs
 

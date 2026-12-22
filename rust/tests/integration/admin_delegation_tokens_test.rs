@@ -32,7 +32,7 @@
 //! `DELEGATION_TOKEN_REQUEST_NOT_ALLOWED(64)` regardless of broker configuration.
 //!
 //! **Measured, not assumed.** A throwaway probe ran the four RPCs against a
-//! fixture with `KAFKA_DELEGATION_TOKEN_SECRET_KEY` set and against the default
+//! fixture with `delegation.token.secret.key` set and against the default
 //! fixture without it. Both produced byte-identical answers: error code 64 with
 //! Java's message "Delegation Token requests are not allowed on PLAINTEXT/1-way
 //! SSL channels and on delegation token authenticated channels." Over PLAINTEXT,

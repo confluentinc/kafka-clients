@@ -14,7 +14,7 @@
 
 //! Integration tests for the consumer-group-offset admin RPCs
 //! (`listConsumerGroupOffsets` / `alterConsumerGroupOffsets` /
-//! `deleteConsumerGroupOffsets`) against a real Kafka 4.2.0 broker.
+//! `deleteConsumerGroupOffsets`) against a real Kafka broker.
 //!
 //! Mirrors the offset-management scenarios in Java's
 //! `KafkaAdminClientIntegrationTest`, exercising the real network engine and the
@@ -29,9 +29,8 @@
 //! expansion, and it drives the same production `Admin` trait against the same
 //! broker as the single-backend tests these were converted from.
 //!
-//! The producers and consumers here are always the **native** Rust client against
-//! the *host* listener: neither is the object under test, and the gRPC backends
-//! could not reach the host loopback anyway. Only the admin client varies.
+//! The producers and consumers here are always the **native** Rust client:
+//! neither is the object under test. Only the admin client varies.
 //!
 //! The distinction these scenarios exist to pin is
 //! `listConsumerGroupOffsets`' **nullable map value**: Java's per-partition value

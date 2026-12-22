@@ -387,8 +387,8 @@ message KafkaError {
   // `is_fatal`. All three are gone: `code` identifies the class on its own,
   // and both flags were write-only (every reader derives them from the code).
   // The surviving numbers deliberately keep their values rather than being
-  // compacted -- the Python and C++ stubs are generated inside their Docker
-  // images, so a stale image silently keeps the old schema, and stable numbers
+  // compacted -- the Python and C++ stubs are generated when their server is
+  // built, so a stale build silently keeps the old schema, and stable numbers
   // mean such a reader sees absent fields instead of misparsing `code`.
   reserved 1, 4, 5;
 

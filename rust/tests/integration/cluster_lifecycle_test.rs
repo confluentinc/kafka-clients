@@ -182,7 +182,7 @@ async fn wait_for_isr(admin: &dyn Admin, topic: &str, expected: &BTreeSet<i32>) 
 async fn test_shutdown_and_start_broker_kraft_three_brokers() {
     let mut ctx = TestContext::new(ClusterConfig::kraft_dedicated(3, 1)).await;
     let cluster = ctx.cluster();
-    assert_eq!(cluster.cluster_type(), Type::Kraft);
+    assert_eq!(cluster.config().cluster_type, Type::Kraft);
     let all_brokers = BTreeSet::from([0, 1, 2]);
     assert_eq!(cluster.broker_ids(), all_brokers);
     assert_eq!(cluster.alive_broker_ids(), all_brokers);

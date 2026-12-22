@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration tests for the admin log-directory RPCs against a real Kafka 4.2.0
+//! Integration tests for the admin log-directory RPCs against a real Kafka
 //! broker.
 //!
 //! Mirrors the describeLogDirs / describeReplicaLogDirs / alterReplicaLogDirs
@@ -31,7 +31,7 @@
 //!
 //! A genuine cross-log-directory replica move requires a broker configured with
 //! more than one log directory. [`alter_replica_log_dirs_cross_dir_move`] starts
-//! a dedicated single broker with two `KAFKA_LOG_DIRS` to exercise the real move;
+//! a dedicated single broker with two `log.dirs` to exercise the real move;
 //! the default cluster fixture has a single log directory, so the
 //! move-to-unknown-directory case there only asserts the expected rejection
 //! error round-trips.
@@ -86,8 +86,8 @@ const UNKNOWN_BROKER_TIMEOUT_MS: i32 = 3_000;
 ///
 /// Always the *native* producer, whichever admin backend is under test: the
 /// scenario needs bytes on the broker's disk, and which language wrote them is
-/// not what these scenarios compare. It therefore connects through the host
-/// loopback listener ([`TestContext::configure`]), not the container listener.
+/// not what these scenarios compare. It is configured with
+/// [`TestContext::configure`].
 async fn produce_records(ctx: &TestContext, topic: &str, partition: i32, num: usize) {
     let mut props = HashMap::from([
         ("client.id".to_string(), "integration-test-log-dirs-producer".to_string()),
@@ -301,11 +301,17 @@ async fn alter_replica_log_dirs_cross_dir_move<F: AdminBackendFactory>(ctx: &mut
         .await
         .current_replica_log_dir
         .unwrap_or_else(|| panic!("{backend} backend: current log dir"));
-    let target = if current == "/tmp/kafka-logs-0" {
-        "/tmp/kafka-logs-1"
-    } else {
-        "/tmp/kafka-logs-0"
-    };
+    let described = admin
+        .describe_log_dirs(&[broker_id], DescribeLogDirsOptions::new())
+        .await
+        .unwrap_or_else(|e| panic!("{backend} backend: describe log dirs: {e}"));
+    let target = described[&broker_id]
+        .as_ref()
+        .unwrap_or_else(|e| panic!("{backend} backend: describe log dirs for broker: {e}"))
+        .keys()
+        .find(|dir| **dir != current)
+        .unwrap_or_else(|| panic!("{backend} backend: the broker has a second log directory"))
+        .as_str();
 
     let assignment = HashMap::from([(replica.clone(), target.to_string())]);
     let altered = admin
@@ -384,8 +390,8 @@ async fn describe_log_dirs_unknown_broker_and_replica<F: AdminBackendFactory>(ct
         "{backend} backend: the live broker reports at least one log directory"
     );
     // KIP-1066's `isCordoned()`: `IsCordoned` arrived with DescribeLogDirs v5
-    // in Kafka 4.3.0 (KAFKA-19774), so the default 4.2.0 broker cannot report a
-    // cordoned dir and every one must cross as false. The `true` arm is pinned
+    // in Kafka 4.3.0 (KAFKA-19774). The harness cordons no dir (and a broker
+    // older than 4.3 cannot report one), so every one must cross as false. The `true` arm is pinned
     // by the Python translation's unit test.
     for (path, description) in dirs {
         assert!(!description.is_cordoned(), "{backend} backend: log dir {path} is not cordoned");

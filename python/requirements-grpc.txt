@@ -1,7 +1,6 @@
 # Runtime dependencies of the Python gRPC test servers (grpc_server.py,
-# grpc_server_async.py). Used by Dockerfile.grpc{,.async} and by
-# `make -C python grpc-native`, so container and native runs use the same
-# versions.
+# grpc_server_async.py) and of the client of the Kafka test server
+# (test/kafka_test_server.py).
 #
 # Keep grpcio on the same series as grpcio-tools (requirements-grpc-tools.txt):
 # the generated stubs require a grpcio and protobuf runtime at least as new as

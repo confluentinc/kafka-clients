@@ -31,8 +31,6 @@
 //! `__grpc_dotnet_async`).
 //!
 //! Deviations shared by all tests:
-//! - Broker ids are 1-based in this harness (`kafka_cluster.rs`), so Java's
-//!   broker `0` is `1` here and Java's broker `1` is `2`.
 //! - Java's `verifyTopicDeletion` inspects broker internals (replica manager,
 //!   log manager, cleaner checkpoints, log dirs on disk), which a client-side
 //!   test cannot reach. [`verify_topic_deletion`] replaces them with admin
@@ -81,8 +79,8 @@ const NUM_RECORDS: usize = 10;
 /// `TestUtils.waitForCondition` in the Java test.
 const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(15_000);
 
-/// The broker ids of this cluster (1-based, see the module docs).
-const BROKER_IDS: [i32; 2] = [1, 2];
+/// The broker ids of this cluster.
+const BROKER_IDS: [i32; 2] = [0, 1];
 
 /// `@ClusterTestDefaults` of `ProducerSendWhileDeletionTest`:
 /// two brokers with `num.partitions=2`, `default.replication.factor=2`,
@@ -92,11 +90,11 @@ const BROKER_IDS: [i32; 2] = [1, 2];
 fn deletion_cluster_config() -> ClusterConfig {
     let mut cfg = ClusterConfig::with_brokers(BROKER_COUNT);
     for (key, value) in [
-        ("KAFKA_NUM_PARTITIONS", "2"),
-        ("KAFKA_DEFAULT_REPLICATION_FACTOR", "2"),
-        ("KAFKA_AUTO_LEADER_REBALANCE_ENABLE", "false"),
-        ("KAFKA_LOG_SEGMENT_DELETE_DELAY_MS", "1000"),
-        ("KAFKA_LOG_INITIAL_TASK_DELAY_MS", "100"),
+        ("num.partitions", "2"),
+        ("default.replication.factor", "2"),
+        ("auto.leader.rebalance.enable", "false"),
+        ("log.segment.delete.delay.ms", "1000"),
+        ("log.initial.task.delay.ms", "100"),
     ] {
         cfg.server_properties.insert(key.to_string(), value.to_string());
     }
@@ -114,23 +112,18 @@ fn create_admin(ctx: &TestContext) -> Box<dyn Admin> {
 
 /// `ProducerSendWhileDeletionTest#createProducer` through
 /// `ClusterInstance.producer`, built by the backend under test over the
-/// PLAINTEXT bootstrap it reaches (the CONTAINER listener for a containerized
-/// backend, host loopback otherwise): byte-array serializers (see the module
-/// docs), everything else at the producer defaults.
+/// brokers' PLAINTEXT addresses: byte-array serializers (see the module docs),
+/// everything else at the producer defaults.
 async fn create_producer<F: ProducerBackendFactory>(ctx: &TestContext, factory: &F) -> F::Producer {
     factory
-        .create(producer_props(ctx, factory))
+        .create(producer_props(ctx))
         .await
         .unwrap_or_else(|e| panic!("{} backend: producer: {e}", factory.name()))
 }
 
 /// The properties of [`create_producer`].
-fn producer_props<F: ProducerBackendFactory>(ctx: &TestContext, factory: &F) -> HashMap<String, String> {
-    let bootstrap = if factory.needs_container_bootstrap() {
-        ctx.container_bootstrap_servers()
-    } else {
-        ctx.bootstrap_servers()
-    };
+fn producer_props(ctx: &TestContext) -> HashMap<String, String> {
+    let bootstrap = ctx.bootstrap_servers();
     HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap.to_string()),
         ("max.block.ms".to_string(), "5000".to_string()),
@@ -376,12 +369,12 @@ async fn send_with_topic_deletion_mid_way<F: ProducerBackendFactory>(ctx: &mut T
     let admin = create_admin(ctx);
     let producer = create_producer(ctx, factory).await;
 
-    // Create topic with leader as 0 (here 1) for the 2 partitions.
-    create_topic_with_assignment(admin.as_ref(), &topic, BTreeMap::from([(0, vec![1, 2]), (1, vec![1, 2])])).await;
+    // Create topic with leader as 0 for the 2 partitions.
+    create_topic_with_assignment(admin.as_ref(), &topic, BTreeMap::from([(0, vec![0, 1]), (1, vec![0, 1])])).await;
 
-    // Change leader to 1 (here 2) for both the partitions to increase leader
-    // epoch from 0 -> 1.
-    reassign(admin.as_ref(), &topic, &[0, 1], &[2, 1]).await;
+    // Change leader to 1 for both the partitions to increase leader epoch from
+    // 0 -> 1.
+    reassign(admin.as_ref(), &topic, &[0, 1], &[1, 0]).await;
 
     for i in 1..=NUM_RECORDS {
         let resp = send_and_get(&producer, backend, &topic, &format!("value{i}")).await;
@@ -466,12 +459,12 @@ multilanguage_test!(
 /// Java runs both halves with `CompletableFuture.*Async` and joins them; here
 /// the recreation half is a spawned task and the producer half runs on the
 /// test's own task meanwhile, then both are awaited. The callbacks are counted
-/// through the producer's callback log, which for a containerized backend the
+/// through the producer's callback log, which for a gRPC backend the
 /// binding's own callbacks write. The Java recreation loop has no bound besides
 /// the JUnit timeout; the joins here are bounded by [`RECREATE_TEST_TIMEOUT`] so
 /// a stuck loop fails instead of hanging the suite.
 ///
-/// A containerized backend's `Send` returns once the record completes, so its
+/// A gRPC backend's `Send` returns once the record completes, so its
 /// ten sends follow each other rather than all being in flight at once, as
 /// Java's (and the native backend's) are; each still runs while the topic is
 /// being deleted and recreated, and its callback is still counted.
@@ -525,7 +518,7 @@ async fn send_while_topic_get_recreated<F: ProducerBackendFactory>(ctx: &mut Tes
 
     let produce = async {
         let (producer, log) = factory
-            .create_with_callback_log(producer_props(ctx, factory))
+            .create_with_callback_log(producer_props(ctx))
             .await
             .unwrap_or_else(|e| panic!("{backend} backend: producer: {e}"));
         for i in 1..=NUM_RECORDS {
@@ -585,9 +578,9 @@ async fn send_with_topic_reassignment_is_mid_way<F: ProducerBackendFactory>(ctx:
     let admin = create_admin(ctx);
     let producer = create_producer(ctx, factory).await;
 
-    // Create topic with leader as 0 (here 1) for the 1 partition.
-    create_topic_with_assignment(admin.as_ref(), &topic, BTreeMap::from([(0, vec![1])])).await;
-    assert_leader(admin.as_ref(), &topic, 0, 1).await;
+    // Create topic with leader as 0 for the 1 partition.
+    create_topic_with_assignment(admin.as_ref(), &topic, BTreeMap::from([(0, vec![0])])).await;
+    assert_leader(admin.as_ref(), &topic, 0, 0).await;
 
     let topic_details = known_topic_metadata(admin.as_ref(), &topic).await;
     for i in 1..=NUM_RECORDS {
@@ -595,11 +588,10 @@ async fn send_with_topic_reassignment_is_mid_way<F: ProducerBackendFactory>(ctx:
         assert_eq!(topic, resp.topic(), "{backend} backend");
     }
 
-    // Change replica assignment from 0 to 1 (here 1 to 2). Leadership moves
-    // to 1 (here 2).
-    reassign(admin.as_ref(), &topic, &[0], &[2]).await;
+    // Change replica assignment from 0 to 1. Leadership moves to 1.
+    reassign(admin.as_ref(), &topic, &[0], &[1]).await;
 
-    assert_leader(admin.as_ref(), &topic, 0, 2).await;
+    assert_leader(admin.as_ref(), &topic, 0, 1).await;
     assert_eq!(
         topic_details.topic_id(),
         known_topic_metadata(admin.as_ref(), &topic).await.topic_id()

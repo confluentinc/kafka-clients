@@ -37,8 +37,7 @@
 //!   loop, a delivery callback) as that workload's panic. Tokio catches those
 //!   panics, so without the hook they never reached the verdict.
 //! - [`ClusterTeardown`] removes the cluster without the harness, for the
-//!   heartbeat watchdog and the signal handler to use. Every docker call it
-//!   makes is bounded.
+//!   heartbeat watchdog and the signal handler to use.
 //! - [`signals`] handles Ctrl-C / SIGTERM from the very start of a run, on its
 //!   own thread, so a signal is acted on even while the scenario task is
 //!   blocked and a cluster is never leaked by one.
@@ -52,6 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use super::broker_processes::BrokerProcesses;
 use super::verifier::Verifier;
 use super::workload::{Role, WorkloadContext, WorkloadSpec, build_workload};
 
@@ -68,14 +68,10 @@ const WORKLOAD_RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
 /// is how the panic hook maps a panicking thread back to its workload.
 const RUNTIME_THREAD_SUFFIX: &str = "-rt";
 
-/// How long one teardown `docker` command may take before it is killed.
-const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Upper bound on a whole [`ClusterTeardown::run`]: the container removal, the
-/// network inspect, a few endpoint disconnects and the network removal, each
-/// bounded by [`DOCKER_COMMAND_TIMEOUT`]. Paths that tear down right before
+/// Upper bound on a whole [`ClusterTeardown::run`]: the end of the killed
+/// brokers, then the removal of their data. Paths that tear down right before
 /// exiting arm a [`ForcedExit`] for this long first.
-pub const TEARDOWN_BUDGET: Duration = Duration::from_secs(180);
+pub const TEARDOWN_BUDGET: Duration = Duration::from_secs(60);
 
 /// Lock `mutex`, recovering the data if a thread panicked while holding it.
 /// Everything this module guards is plain bookkeeping that stays consistent
@@ -220,12 +216,11 @@ impl WorkloadThreads {
         spec: WorkloadSpec,
         ctx: WorkloadContext,
         verifier: Arc<dyn Verifier>,
-        broker_network: String,
     ) -> Arc<AtomicBool> {
         let label = spec.label();
         let role = spec.role;
         self.spawn_with(role, label, move |stop, built| async move {
-            match build_workload(&spec, ctx, verifier, &broker_network).await {
+            match build_workload(&spec, ctx, verifier).await {
                 Ok(workload) => {
                     let _ = built.send(Ok(()));
                     workload.run(stop).await;
@@ -548,98 +543,24 @@ impl ForcedExit {
     }
 }
 
-/// Run `program args`, killing it if it has not exited within `timeout`.
-/// Returns its stdout once it exits, or `None` if it could not be started or
-/// was killed. A docker daemon that stopped answering used to hang the
-/// teardown, and with it the watchdog and the signal handler that rely on it.
-fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    use std::io::Read as _;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Read stdout on a side thread: a child blocked on a full pipe would never
-    // exit while this thread only polls for its exit.
-    let reader = child.stdout.take().map(|mut stdout| {
-        std::thread::spawn(move || {
-            let mut out = String::new();
-            let _ = stdout.read_to_string(&mut out);
-            out
-        })
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return Some(reader.and_then(|r| r.join().ok()).unwrap_or_default()),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                eprintln!(
-                    "chaos: WARN `{program} {}` did not finish within {timeout:?}; killed it",
-                    args.join(" ")
-                );
-                // The reader is left to end with the pipe.
-                return None;
-            },
-        }
-    }
-}
-
-/// What it takes to remove a chaos cluster: its containers and its network.
-/// A plain value, so a thread can do it without the harness.
+/// What it takes to remove a chaos cluster, so that a thread can do it without
+/// the harness.
 #[derive(Clone)]
-pub struct ClusterTeardown {
-    pub containers: Vec<String>,
-    pub network: String,
-}
+pub struct ClusterTeardown(pub Arc<BrokerProcesses>);
 
 impl ClusterTeardown {
-    /// Best-effort removal of the containers (and their anonymous volumes) and
-    /// the network. Every docker call is bounded by [`DOCKER_COMMAND_TIMEOUT`],
-    /// so the whole teardown stays within [`TEARDOWN_BUDGET`].
+    /// Kills the brokers and deletes their files (best effort).
     pub fn run(&self) {
-        let docker = |args: &[&str]| run_bounded("docker", args, DOCKER_COMMAND_TIMEOUT);
-        // `-v` also removes the anonymous volumes the broker image declares
-        // (`/var/lib/kafka/data` among them); without it every run left three
-        // volumes behind per broker. One call for every container: `rm -f`
-        // removes the ones that exist even when another is already gone.
-        if !self.containers.is_empty() {
-            let mut args = vec!["rm", "-f", "-v"];
-            args.extend(self.containers.iter().map(String::as_str));
-            let _ = docker(&args);
-        }
-        // Anything still attached (the gRPC backend sidecar lives in a
-        // process-wide pool and outlives this cluster) makes `network rm` fail
-        // with "network has active endpoints", which used to leak one
-        // `kafka-net-*` per gRPC run. Detach every endpoint first; that only
-        // removes the container's membership of THIS network, nothing else.
-        if let Some(out) = docker(&[
-            "network",
-            "inspect",
-            "-f",
-            "{{range .Containers}}{{.Name}}\n{{end}}",
-            &self.network,
-        ]) {
-            for attached in out.lines().filter(|l| !l.is_empty()) {
-                let _ = docker(&["network", "disconnect", "-f", &self.network, attached]);
-            }
-        }
-        let _ = docker(&["network", "rm", &self.network]);
+        self.0.tear_down();
     }
 }
 
 /// Ctrl-C (SIGINT) and SIGTERM handling for a chaos run.
 ///
 /// Before this, the only handler was a `tokio::signal::ctrl_c()` arm in the
-/// runner's final `select!`. A signal during setup (a cluster start of up to
-/// 3 × 90 s, topic creation, the offsets-topic wait) killed the process
-/// without running any `Drop`, leaking the brokers, their volumes and the
-/// `kafka-net-*` network; SIGTERM was never handled at all; once tokio's
+/// runner's final `select!`. A signal during setup (the cluster start, topic
+/// creation, the offsets-topic wait) killed the process without running any
+/// `Drop`, leaking the brokers and their data; SIGTERM was never handled at all; once tokio's
 /// handler was installed a second Ctrl-C did nothing; and a signal arriving
 /// while the scenario task was blocked was not seen until the heartbeat
 /// watchdog fired two minutes later.
@@ -657,10 +578,8 @@ impl ClusterTeardown {
 ///   winding down in order (reports, teardown, bounded by its forced exit):
 ///   the first signal lets it finish;
 /// - otherwise (setup), or on a second signal, it tears every registered
-///   cluster down at once and exits with 130;
-/// - during a cluster start, before the cluster's containers are known, the
-///   first signal is remembered and the cluster is torn down as soon as it is
-///   registered; a second signal exits at once (leaking that cluster).
+///   cluster down at once and exits with 130. A cluster is registered before
+///   its brokers start, so none is missed.
 pub mod signals {
     use super::*;
     use std::sync::atomic::AtomicU32;
@@ -678,8 +597,6 @@ pub mod signals {
     pub(super) enum SignalAction {
         /// Ask the runner to stop the workloads, write reports, tear down.
         OrderlyAbort,
-        /// Remember it and tear the cluster down once it is registered.
-        ExitOnceClusterIsUp,
         /// Nothing: the run is already winding down in order.
         AlreadyWindingDown,
         /// Tear every registered cluster down now and exit.
@@ -693,16 +610,12 @@ pub mod signals {
         pub(super) teardowns: Mutex<Vec<ClusterTeardown>>,
         /// Signals received so far.
         pub(super) received: AtomicU32,
-        /// A cluster start is in progress (its containers are not known yet).
-        pub(super) cluster_starting: AtomicBool,
         /// The runner is listening on [`abort_requested`].
         pub(super) orderly: AtomicBool,
         pub(super) abort_requested: AtomicBool,
         pub(super) abort_acknowledged: AtomicBool,
         /// The drive has ended; the runner is writing reports and tearing down.
         pub(super) winding_down: AtomicBool,
-        /// A signal arrived during a cluster start: exit once it is registered.
-        pub(super) exit_pending: AtomicBool,
         pub(super) abort: tokio::sync::Notify,
     }
 
@@ -718,9 +631,6 @@ pub mod signals {
                 SignalAction::OrderlyAbort
             } else if self.winding_down.load(Ordering::SeqCst) {
                 SignalAction::AlreadyWindingDown
-            } else if self.cluster_starting.load(Ordering::SeqCst) && lock(&self.teardowns).is_empty() {
-                self.exit_pending.store(true, Ordering::SeqCst);
-                SignalAction::ExitOnceClusterIsUp
             } else {
                 SignalAction::TearDownAndExit
             }
@@ -825,10 +735,6 @@ pub mod signals {
                 );
                 watch_abort_acknowledged(name);
             },
-            SignalAction::ExitOnceClusterIsUp => eprintln!(
-                "chaos: {name} received during the cluster start — the cluster is torn down as soon as it is up. \
-                 Send it again to exit now (that cluster's containers would leak)."
-            ),
             SignalAction::AlreadyWindingDown => eprintln!(
                 "chaos: {name} received — the run is already writing its reports and tearing the cluster down. \
                  Send it again to tear down immediately and exit."
@@ -874,51 +780,25 @@ pub mod signals {
         std::process::exit(SIGNAL_EXIT_CODE);
     }
 
-    /// Marks a cluster start in progress until dropped (also on a panicking
-    /// start). A signal in the meantime is acted on when the cluster is
-    /// registered, or here if the start never produced one.
-    pub struct ClusterStart(());
-
-    impl ClusterStart {
-        /// Also starts a new run as far as signals go: whatever an earlier run
-        /// in this process left behind (its signal count, its wind-down) does
-        /// not decide what a signal does to this one.
-        pub fn begin() -> Self {
-            let state = state();
-            state.received.store(0, Ordering::SeqCst);
-            state.abort_requested.store(false, Ordering::SeqCst);
-            state.abort_acknowledged.store(false, Ordering::SeqCst);
-            state.winding_down.store(false, Ordering::SeqCst);
-            state.cluster_starting.store(true, Ordering::SeqCst);
-            Self(())
-        }
-    }
-
-    impl Drop for ClusterStart {
-        fn drop(&mut self) {
-            let state = state();
-            state.cluster_starting.store(false, Ordering::SeqCst);
-            if state.exit_pending.load(Ordering::SeqCst) {
-                // Registered already when the start succeeded (which exits);
-                // reaching here means it produced no cluster to remove.
-                tear_down_and_exit("signal received during a cluster start that failed");
-            }
-        }
-    }
-
-    /// Register a running cluster for removal on a signal. If a signal arrived
-    /// while it was starting, tear it down and exit now.
-    pub fn register_cluster(teardown: ClusterTeardown) {
+    /// Starts a new run as far as signals go: whatever an earlier run in this
+    /// process left behind (its signal count, its wind-down) does not decide
+    /// what a signal does to this one.
+    pub fn begin_run() {
         let state = state();
-        lock(&state.teardowns).push(teardown);
-        if state.exit_pending.load(Ordering::SeqCst) {
-            tear_down_and_exit("signal received during the cluster start");
-        }
+        state.received.store(0, Ordering::SeqCst);
+        state.abort_requested.store(false, Ordering::SeqCst);
+        state.abort_acknowledged.store(false, Ordering::SeqCst);
+        state.winding_down.store(false, Ordering::SeqCst);
     }
 
-    /// Forget the cluster on `network`: it has been torn down.
-    pub fn unregister_cluster(network: &str) {
-        lock(&state().teardowns).retain(|t| t.network != network);
+    /// Register a cluster for removal on a signal, before its brokers start.
+    pub fn register_cluster(teardown: ClusterTeardown) {
+        lock(&state().teardowns).push(teardown);
+    }
+
+    /// Forget a cluster: it has been torn down.
+    pub fn unregister_cluster(teardown: &ClusterTeardown) {
+        lock(&state().teardowns).retain(|t| !Arc::ptr_eq(&t.0, &teardown.0));
     }
 
     /// From now on, a first signal asks for an orderly abort
@@ -1177,35 +1057,14 @@ mod tests {
         threads.stop_all();
     }
 
-    /// A command that outlives its timeout is killed; one that exits in time
-    /// returns its stdout.
-    #[cfg(unix)]
-    #[test]
-    fn bounded_commands_are_killed_at_their_timeout() {
-        let started = Instant::now();
-        assert_eq!(run_bounded("sleep", &["30"], Duration::from_millis(200)), None);
-        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
-        assert_eq!(
-            run_bounded("echo", &["chaos"], Duration::from_secs(10)).as_deref(),
-            Some("chaos\n")
-        );
-        assert_eq!(run_bounded("no-such-chaos-binary", &[], Duration::from_secs(1)), None);
-    }
-
-    /// A first signal aborts the drive in order when the runner listens, and
-    /// is deferred during a cluster start; a second one always exits.
+    /// A first signal aborts the drive in order when the runner listens; a
+    /// second one always exits.
     #[tokio::test]
     async fn signals_abort_in_order_only_while_the_drive_listens() {
         use signals::{SignalAction, SignalState};
 
         let setup = SignalState::default();
         assert_eq!(setup.on_signal(), SignalAction::TearDownAndExit, "setup: exit at once");
-
-        let starting = SignalState::default();
-        starting.cluster_starting.store(true, Ordering::SeqCst);
-        assert_eq!(starting.on_signal(), SignalAction::ExitOnceClusterIsUp);
-        assert!(starting.exit_pending.load(Ordering::SeqCst));
-        assert_eq!(starting.on_signal(), SignalAction::TearDownAndExit, "a second signal exits");
 
         let driving = SignalState::default();
         driving.orderly.store(true, Ordering::SeqCst);

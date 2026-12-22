@@ -4,7 +4,7 @@ name: Chaos runs of the JavaScript producer and consumer
 # Run as a Semaphore Task (the `chaos-javascript` task in service.yml), on a
 # weekly schedule or by hand. `make chaos-javascript` (rust/Makefile) runs
 # `cargo xtask chaos` four times on the harness's dedicated three-broker
-# cluster, the Node.js clients in their gRPC container: twice with the Node.js
+# cluster, the Node.js clients behind their gRPC server: twice with the Node.js
 # producer and the Rust consumer, then twice with the Rust producer and the
 # Node.js consumer. Each pairing runs a preferred-leader change and a partition
 # reassignment every cycle without broker restarts, then an unclean broker roll
@@ -29,11 +29,21 @@ blocks:
         commands:
           - . .semaphore/job-start.sh
           - ./.semaphore/dependencies.sh
+          # The brokers are Java processes started from the Kafka test server's
+          # build, which needs a JDK.
+          - sudo apt install -y openjdk-21-jdk-headless
+          - export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
       jobs:
         - name: "chaos-javascript (Linux amd64)"
+          env_vars:
+            - name: NPM_CONFIG_REGISTRY
+              value: https://registry.npmjs.org/
           commands:
             # The leader-change and reassignment run, then the unclean roll;
-            # the gRPC image is built first (build-grpc-images-javascript).
+            # the addon (build-grpc-native-javascript) and the Kafka test server
+            # are built first.
+            - sem-version node 22
+            - (cd javascript && npm ci --no-audit --no-fund)
             - make chaos-javascript
       epilogue:
         always:

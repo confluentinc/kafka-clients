@@ -19,15 +19,15 @@ There are two forms, on one harness (`tests/common/integrity/`):
   Its `self_tests` module checks the harness itself and needs no broker.
 
   Two of them check compatibility with the Java client, using Apache Kafka's
-  own tools in the broker container:
+  own tools, run by the test server:
 
-  - Rust writers, and `kafka-console-consumer.sh` (read_committed) as the
+  - Rust writers, and Kafka's `ConsoleConsumer` (read_committed) as the
     final read-back (`tests/common/integrity/java.rs`). Every check below
     applies: binary records of every shape and size, every codec, committed
     and aborted transactions. The tool prints each field through Kafka's
     `BytesDeserializer`, which escapes every non-printable byte, and the
     exact bytes are decoded back.
-  - `kafka-verifiable-producer.sh` writes, with every codec, and a Rust
+  - Kafka's `VerifiableProducer` writes, with every codec, and a Rust
     consumer must read exactly the records Java acked, at their partition and
     offset. Java's only writing tools read text, so these records are text
     (`"0"` to `"N"`, with repeating keys), not self-checking records.
@@ -160,10 +160,9 @@ top of `DURATION_S`, and the read-back reads every record again: after a
 ### Against a local cluster
 
 Leave `BOOTSTRAP_SERVERS` unset. The test starts three combined
-broker/controller containers, with every topic replicated three ways and
-`min.insync.replicas=2`. Docker must be running. The image is `apache/kafka`,
-at tag `INTEGRATION_TEST_BROKER_TAG`, which `cargo xtask integrity-test` sets
-to 4.4.0 when it is unset (the integration tests' default is older).
+broker/controller nodes in the Kafka test server, with every topic replicated
+three ways and `min.insync.replicas=2`. It needs a JDK and the test server,
+built with `make test-server` in the repository root.
 
 ```sh
 cargo xtask integrity-test
@@ -217,7 +216,6 @@ permissions:
 | `TOPIC_PREFIX` | `integrity` | The prefix of the topic, group and transactional id names |
 | `KEEP_TOPICS` | `false` | Keep the topics of an external run |
 | `REPORT_DIR` | `target/integrity-runs` | Where the report is written, relative to `rust/` |
-| `INTEGRATION_TEST_BROKER_TAG` | `4.4.0` (via xtask) | The `apache/kafka` image tag of the local cluster |
 | `RUST_LOG` | unset | The client's log filter, for example `confluent_kafka=info` |
 
 ### The report
