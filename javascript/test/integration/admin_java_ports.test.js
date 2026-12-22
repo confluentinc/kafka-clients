@@ -1336,7 +1336,10 @@ const sha512 = new ScramCredentialInfo({ mechanism: ScramMechanism.SCRAM_SHA_512
       ]);
       assert.deepEqual([...upserted.values().keys()], [name]);
       assert.equal(await upserted.all().get(), null);
-      const scram = await retryUntil(() => admin.describeUserScramCredentials([name]).users());
+      const scram = await retryUntil(
+        () => admin.describeUserScramCredentials([name]).users(),
+        (users) => users.length === 1,
+      );
       assert.deepEqual(scram, [name]);
       assert.equal((await admin.describeUserScramCredentials([name]).description(name).get()).name, name);
 
