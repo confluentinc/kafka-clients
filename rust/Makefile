@@ -32,20 +32,13 @@ CARGO_TEST_GRPC_C = cargo xtask selected-cargo-test --section c.integration --
 CARGO_TEST_GRPC_DOTNET = cargo xtask selected-cargo-test --section dotnet.grpc --
 CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.examples --
 
-# The tag of the gRPC images the multilanguage arms run, and the suffix of the
-# broker image's tag; tests/common/backend_pool.rs and kafka_cluster.rs read it
-# from the environment (see the root Makefile).
-MULTILANG_IMAGE_TAG ?= dev
-export MULTILANG_IMAGE_TAG
-
 .PHONY: build build-integration-tests build-all-features build-cdylib \
 	devel-build devel-build-integration-tests devel-build-all-features build-tests-all-features \
 	test test-all-features test-all-features-ssl test-all-features-sasl-ssl \
 	test-integration test-integration-plaintext test-integration-ssl test-integration-sasl-ssl \
 	test-integration-grpc-python test-integration-grpc-c test-integration-grpc-dotnet \
-	test-integration-grpc-python-native test-integration-grpc-c-native test-integration-grpc-dotnet-native \
-	test-integration-grpc-dotnet-native-aot test-integration-admin-examples-dotnet \
-	test-integration-perf test-integration-perf-macos producer-perf-test verify verify-macos mockinjector-image \
+	test-integration-grpc-dotnet-aot test-integration-admin-examples-dotnet \
+	test-integration-perf test-integration-perf-macos producer-perf-test verify verify-macos test-server \
 	format-check check-generated lint clippy-default-features test-ssl-factory-default-features doc-check package-check check-api-compat audit bump-version install-rust-analyzer clean
 
 build:
@@ -99,18 +92,16 @@ devel-build-all-features:
 build-tests-all-features:
 	cargo test --all-features --no-run
 
-# The broker image every integration-test cluster runs: apache/kafka with the
-# MockInjector agent, confluent-kafka-rust/kafka-mockinjector:<version>-<tag>
-# (tools/mockinjector), the version INTEGRATION_TEST_BROKER_TAG (default 4.4.0,
-# tests/common/kafka_cluster.rs) and the tag MULTILANG_IMAGE_TAG; both reach
-# tools/mockinjector/Makefile through the environment. Every target that runs
-# the integration harness depends on it; the build is cached, so it is quick
-# once the image exists. The Rust test targets below depend on it; the gRPC
-# arms (test-integration-grpc-*, test-integration-admin-examples-dotnet) only
-# run the tests, like for the gRPC images, so python/, c/ and dotnet/ build it
-# before calling them.
-mockinjector-image:
-	$(MAKE) -C ../tools/mockinjector image
+# The Kafka test server (tools/kafka-test-server): the Java process that runs
+# the clusters and the Kafka tools of every integration test, of all languages.
+# It needs a JDK. KAFKA_VERSION selects the Apache Kafka version of its brokers
+# (default: the one in its build.gradle), e.g.
+# `KAFKA_VERSION=4.4.0-rc4 make test-integration`. Gradle does nothing when it is
+# up to date. The Rust test targets below depend on it; the gRPC arms
+# (test-integration-grpc-*, test-integration-admin-examples-dotnet) only run the
+# tests, so python/, c/ and dotnet/ build it before calling them.
+test-server:
+	cd ../tools/kafka-test-server && ./gradlew --quiet installDist $(if $(KAFKA_VERSION),-PkafkaVersion=$(KAFKA_VERSION))
 
 test: build
 	# --workspace, not the root package alone: `cargo test` from the root only
@@ -130,10 +121,10 @@ test: build
 
 # The whole Rust test suite, compiled with every feature but running only the
 # native-Rust tests: unit tests, the functional integration suite, and the
-# `__rust` arm of the multilanguage suite. Every container-backed arm carries the
+# `__rust` arm of the multilanguage suite. Every other arm carries the
 # `__grpc_` infix, so one `--skip __grpc` excludes all of them at once -- and any
 # gRPC backend added later is excluded automatically rather than silently
-# joining a job that has no image for it.
+# joining a job that has not built its server.
 #
 # The feature stays ON rather than being dropped, because it is the *compile*
 # that matters: with `multilanguage-tests` off, the gRPC harness
@@ -144,14 +135,14 @@ test: build
 # test runtime.
 #
 # Only the non-Rust backends are filtered, and only at runtime: they are the
-# ones needing prebuilt gRPC images and a container per test. The CI "gRPC arm"
+# ones needing a prebuilt gRPC server. The CI "gRPC arm"
 # jobs of each binding run them (`test-integration-grpc-python` /
 # `test-integration-grpc-c` below, driven by python/'s and c/'s
-# `test-integration`), so this job never builds Docker images it never starts.
+# `test-integration`), so this job never builds servers it never starts.
 #
 # `__rust` is kept deliberately and costs nothing extra: its macro arm uses
-# `RustNativeFactory` directly -- no container, no gRPC hop -- so it needs no
-# image. It is also the control case for the other arms: a `__grpc_python` failure
+# `RustNativeFactory` directly, with no gRPC hop, so it needs no server. It is
+# also the control case for the other arms: a `__grpc_python` failure
 # where `__rust` passes points at the binding or the bridge, not at the client
 # or the harness.
 #
@@ -164,14 +155,14 @@ test: build
 # PLAINTEXT Rust job.
 # It builds nothing in release: no test runs a release artifact. The binding
 # test jobs reuse the same debug build (`devel-build-all-features`).
-test-all-features: build-tests-all-features mockinjector-image
+test-all-features: build-tests-all-features test-server
 	$(CARGO_TEST) --all-features -- --skip __grpc
 	$(CARGO_TEST) -p xtask -p generator
 
 # Functional integration tests only. The performance tests live in their own
 # `performance` cargo test target (tests/performance/main.rs), so `--test
 # integration` cannot schedule them alongside the functional suite.
-test-integration: build-integration-tests mockinjector-image
+test-integration: build-integration-tests test-server
 	# admin_examples_test runs the example binaries, which `--test` does not build.
 	cargo build --examples
 	$(CARGO_TEST) --features integration-tests --test integration
@@ -194,20 +185,17 @@ test-integration: build-integration-tests mockinjector-image
 # (src/integration_tests) and are intended for local use.
 # CI runs the full suite through test-all-features-{ssl,sasl-ssl} below.
 #
-# INTEGRATION_TEST_BROKER_TAG selects the Apache Kafka version every
-# integration run starts (default 4.4.0, tests/common/kafka_cluster.rs): the
-# version of the apache/kafka image mockinjector-image builds the broker image
-# from, e.g. `INTEGRATION_TEST_BROKER_TAG=4.4.0-rc4 make test-integration` runs
-# the suite against another broker. It combines with INTEGRATION_TEST_PROTOCOL.
-test-integration-plaintext: build-integration-tests mockinjector-image
+# KAFKA_VERSION (test-server above) selects the brokers' version, and combines
+# with INTEGRATION_TEST_PROTOCOL.
+test-integration-plaintext: build-integration-tests test-server
 	cargo build --examples
 	INTEGRATION_TEST_PROTOCOL=plaintext $(CARGO_TEST) --features integration-tests --test integration
 	INTEGRATION_TEST_PROTOCOL=plaintext $(CARGO_TEST) --features integration-tests --lib -- integration_tests::
-test-integration-ssl: build-integration-tests mockinjector-image
+test-integration-ssl: build-integration-tests test-server
 	cargo build --examples
 	INTEGRATION_TEST_PROTOCOL=ssl $(CARGO_TEST) --features integration-tests --test integration
 	INTEGRATION_TEST_PROTOCOL=ssl $(CARGO_TEST) --features integration-tests --lib -- integration_tests::
-test-integration-sasl-ssl: build-integration-tests mockinjector-image
+test-integration-sasl-ssl: build-integration-tests test-server
 	cargo build --examples
 	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(CARGO_TEST) --features integration-tests --test integration
 	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(CARGO_TEST) --features integration-tests --lib -- integration_tests::
@@ -240,7 +228,7 @@ test-all-features-sasl-ssl:
 # with a plain libtest name filter -- no cargo feature or env var needed.
 #
 # The shared `__grpc_` infix is what lets `test-all-features` exclude every
-# container-backed arm with a single `--skip __grpc`; `__rust` deliberately
+# one of these arms with a single `--skip __grpc`; `__rust` deliberately
 # lacks it.
 #
 # `__grpc_python` also matches `__grpc_python_async` (the latter contains it),
@@ -248,54 +236,31 @@ test-all-features-sasl-ssl:
 # and one through the asyncio one. To run only the sync binding, add
 # `--skip __grpc_python_async`.
 #
-# The `__rust` arm is not a target here: it needs no gRPC image and already runs
+# The `__rust` arm is not a target here: it needs no gRPC server and already runs
 # as part of `test-all-features` / `verify`.
 #
-# These only run the tests: the binding's gRPC image and the broker image
-# (mockinjector-image) must already be built, which is what python/'s, c/'s and
-# dotnet/'s `test-integration` do before calling them.
+# The harness runs each binding's gRPC server as a child process, from
+# target/grpc-native/ (tests/common/backend_pool.rs). These only run the tests:
+# that server and the Kafka test server (test-server) must already be built,
+# which python/'s, c/'s and dotnet/'s `test-integration` do before calling them.
 test-integration-grpc-python:
 	$(CARGO_TEST_GRPC_PYTHON) --all-features --test integration -- __grpc_python
 
 test-integration-grpc-c:
 	$(CARGO_TEST_GRPC_C) --all-features --test integration -- __grpc_c
 
-# The same arms with each gRPC server run as a native host process instead of a
-# container (MULTILANG_BACKEND_MODE=native; see tests/common/backend_pool.rs).
-# The servers must already be built under target/grpc-native/, which python/'s
-# and c/'s `test-integration-native` do before calling these.
-test-integration-grpc-python-native:
-	MULTILANG_BACKEND_MODE=native \
-		$(CARGO_TEST_GRPC_PYTHON) --all-features --test integration -- __grpc_python
-
-test-integration-grpc-c-native:
-	MULTILANG_BACKEND_MODE=native \
-		$(CARGO_TEST_GRPC_C) --all-features --test integration -- __grpc_c
-
-# ── The .NET-backend arms ─────────────────────────────────────────────────
-#
-# The same pair for the .NET binding: the container arm, run by dotnet/'s
-# `test-integration` after it builds the two .NET gRPC images, and the native
-# arm, run by dotnet/'s `test-integration-native` after its `grpc-native` builds
-# the server under target/grpc-native/dotnet.
-#
 # The `__grpc_dotnet` filter matches both the sync (`__grpc_dotnet`) and async
 # (`__grpc_dotnet_async`) backends -- exactly as `__grpc_python` matches both
-# python arms -- so one target covers both dotnet gRPC images. To run only the
+# python arms -- so one target covers both. To run only the
 # sync backend, add `--skip __grpc_dotnet_async`.
 
 test-integration-grpc-dotnet:
 	$(CARGO_TEST_GRPC_DOTNET) --all-features --test integration -- __grpc_dotnet
 
-test-integration-grpc-dotnet-native:
-	MULTILANG_BACKEND_MODE=native \
-		$(CARGO_TEST_GRPC_DOTNET) --all-features --test integration -- __grpc_dotnet
-
 # The same arms against the Native AOT executable dotnet/'s `grpc-native-aot`
 # builds under target/grpc-native/dotnet-aot, which the harness runs without the
 # dotnet host.
-test-integration-grpc-dotnet-native-aot:
-	MULTILANG_BACKEND_MODE=native \
+test-integration-grpc-dotnet-aot:
 	MULTILANG_DOTNET_GRPC_SERVER=$(CURDIR)/target/grpc-native/dotnet-aot/Confluent.Kafka.GrpcServer \
 		$(CARGO_TEST_GRPC_DOTNET) --all-features --test integration -- __grpc_dotnet
 
@@ -310,14 +275,14 @@ test-integration-admin-examples-dotnet:
 
 # Performance integration tests. Separated from the functional suites because
 # they assert latency and throughput budgets: run concurrently with ~138
-# functional tests they contend for CPU, memory and Docker, and their p99
+# functional tests they contend for CPU and memory, and their p99
 # budgets fail for reasons unrelated to the code under test. Expects an
 # otherwise-idle machine.
 #
 # They run in debug, as the other tests do. `--all-features` matches the build
 # of `build-tests-all-features`, so only the `performance` binary is compiled
 # here; the features add only code these tests do not use.
-test-integration-perf: build-tests-all-features mockinjector-image
+test-integration-perf: build-tests-all-features test-server
 	$(CARGO_TEST) --all-features --test performance -- --nocapture
 
 # macOS variant; the perf tail uses MACOS_P99_LIMIT_MS.

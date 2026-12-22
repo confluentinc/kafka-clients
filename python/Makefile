@@ -10,16 +10,12 @@ PROFILE ?= debug
 # (release-cdylib), the release all-features build (release) or the debug
 # all-features build.
 RUST_BUILD_TARGET = $(if $(filter release-cdylib,$(PROFILE)),build-cdylib,$(if $(filter release,$(PROFILE)),build-all-features,devel-build-all-features))
-# The tag of the gRPC images; rust/tests/common/backend_pool.rs reads the same
-# variable. Override it per worktree so concurrent sessions do not share images.
-MULTILANG_IMAGE_TAG ?= dev
-GRPC_IMAGE_TAG ?= confluent-kafka-rust/python-grpc-server:$(MULTILANG_IMAGE_TAG)
-GRPC_ASYNC_IMAGE_TAG ?= confluent-kafka-rust/python-async-grpc-server:$(MULTILANG_IMAGE_TAG)
-# Native (non-container) gRPC server builds for the multilanguage harness,
-# written under the Rust target dir, where rust/tests/common/backend_pool.rs
-# looks for them in MULTILANG_BACKEND_MODE=native.
+# The generated gRPC stubs, written under the Rust target dir, where
+# rust/tests/common/backend_pool.rs and test/kafka_test_server.py look for them.
 GRPC_NATIVE_DIR = $(RUST_PROJECT_ROOT)/target/grpc-native
 GRPC_PROTO_DIR = $(RUST_PROJECT_ROOT)/multilanguage-test-server/proto
+# The Kafka test server the broker-backed tests run, and its gRPC API.
+TEST_SERVER_PROTO_DIR = $(REPO_ROOT)/tools/kafka-test-server/src/main/proto
 ARCH := $(shell uname -m)
 
 ifeq ($(ARCH),x86_64)
@@ -62,8 +58,9 @@ export CONFLUENT_KAFKA_LIB_DIR = $(RUST_PROJECT_ROOT)/target/$(PROFILE)
 .PHONY: venv venv-librdkafka rust-lib init build test test-except-grpc-arm test-unit check verify \
 	verify-except-grpc-arm verify-macos typecheck \
 	check-static docs test-soak test-verifiable-clients test-integration test-integration-ssl \
-	test-integration-sasl-ssl test-integration-native test-performance \
-	consumer-perf-test producer-perf-test transactional-producer-perf-test grpc-image grpc-image-async grpc-native clean
+	test-integration-sasl-ssl test-performance \
+	consumer-perf-test producer-perf-test transactional-producer-perf-test \
+	test-server-stubs grpc-native clean
 
 # The second command is a one-time migration: master's `[dev]` extras once
 # installed the PyPI confluent-kafka (librdkafka) into venv/, and it shares the
@@ -93,10 +90,10 @@ build: venv rust-lib
 	CFLAGS="$(CFLAGS_EXTRA)" pip install -e .
 
 # The binding's tests; the checks that are not tests are `check` below.
-# `test/integration` holds the broker-backed binding tests (a testcontainers
-# KRaft broker; they skip without Docker): what the Java tests drive through a
-# MockClient the binding cannot inject. They are not the gRPC multilanguage arm
-# of `test-integration` below.
+# `test/integration` holds the broker-backed binding tests (a cluster of the
+# Kafka test server): what the Java tests drive through a MockClient the binding
+# cannot inject. They are not the gRPC multilanguage arm of `test-integration`
+# below.
 test: test-except-grpc-arm
 	$(MAKE) test-integration
 
@@ -104,6 +101,7 @@ test: test-except-grpc-arm
 test-except-grpc-arm: build
 	pip install .[dev] || pip install --no-dependencies .[dev]
 	$(call selected_run,--section python.unit --default test/unit -- python -m pytest {} -v)
+	$(call selected_run,--section python.integration -- $(MAKE) -C $(CURDIR) test-server-stubs)
 	$(call selected_run,--section python.integration --default test/integration -- python -m pytest {} -v)
 	$(MAKE) test-soak
 	$(MAKE) test-verifiable-clients
@@ -120,11 +118,9 @@ verify: test
 verify-except-grpc-arm: test-except-grpc-arm
 	$(MAKE) test-performance
 
-# The macOS gate: the unit tests, then the gRPC multilanguage arm with the gRPC
-# server as a native host process, since the Linux container arm cannot run on
-# macOS.
+# The macOS gate: the unit tests, then the gRPC multilanguage arm.
 verify-macos: test-unit
-	$(MAKE) test-integration-native
+	$(MAKE) test-integration
 
 # Unit tests only (pytest test/unit). The gRPC multilanguage arm runs on Linux
 # only; this is what the macOS verify job runs.
@@ -187,62 +183,29 @@ test-verifiable-clients: venv
 	$(call selected_run,--section python.verifiable_clients -- python -m mypy --strict verifiable_clients)
 	$(call selected_run,--section python.verifiable_clients --default verifiable_clients/test -- python -m pytest {} -v)
 
-# The Python-backend arms of the multilanguage suite: build the sync and
-# asyncio gRPC server images, then run the `__grpc_python` tests of the Rust
-# harness against them (the filter also matches `__grpc_python_async`).
-#
-# Cross-arch guard: both Dockerfiles COPY the *host-built*
-# rust/target/$(PROFILE)/libconfluent_kafka.so straight into a Linux container.
-# On a non-Linux host that artifact is Mach-O / absent (no ELF .so), so the
-# image cannot build. Cross-compiling host->Linux is out of scope for a dev-box
-# run, so off Linux this SELF-SKIPS with a loud notice and exits 0. It is NOT
-# skipped in CI, which runs on Linux. The skip is honest -- it never claims the
-# container arms passed, only that this host cannot build the Linux images.
-#
-# The image builds are invoked *inside* the recipe (rather than as
-# prerequisites) so the skip also short-circuits the Docker builds: the gRPC
-# server images and the broker image (rust/Makefile's mockinjector-image). The
-# images build the binding themselves, so only the Rust library comes first.
-test-integration: rust-lib
-	@if [ "$$(uname -s)" != "Linux" ]; then \
-		printf '\n========================================================================\n'; \
-		printf 'SKIP Python test-integration: host is %s, not Linux.\n' "$$(uname -s)"; \
-		printf '\n'; \
-		printf 'The Python gRPC-server images COPY the host-built\n'; \
-		printf '  rust/target/$(PROFILE)/libconfluent_kafka.so\n'; \
-		printf 'into a Linux container and link it with GNU ld. On this host that\n'; \
-		printf 'artifact is Mach-O / absent (no ELF .so), so the image cannot build.\n'; \
-		printf 'This container arm runs only in CI'"'"'s Linux verify-python gRPC arm jobs.\n'; \
-		printf 'Run it natively on this host with: %smake -C python test-integration-native\n' \
-			"$${INTEGRATION_TEST_PROTOCOL:+INTEGRATION_TEST_PROTOCOL=$$INTEGRATION_TEST_PROTOCOL }"; \
-		printf '========================================================================\n\n'; \
-	else \
-		$(call selected_run,--section python.grpc -- $(MAKE) -C $(CURDIR) grpc-image grpc-image-async) && \
-		$(call selected_run,--section python.grpc -- $(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image) && \
-		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-python; \
-	fi
+# The Python-backend arms of the multilanguage suite: generate the stubs of the
+# sync and asyncio gRPC servers and build the Kafka test server, then run the
+# `__grpc_python` tests of the Rust harness (the filter also matches
+# `__grpc_python_async`), which runs all of them as child processes.
+test-integration:
+	$(call selected_run,--section python.grpc -- $(MAKE) -C $(CURDIR) grpc-native)
+	$(call selected_run,--section python.grpc -- $(MAKE) -C $(RUST_PROJECT_ROOT) test-server)
+	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-python
 
-# The same arms over the SSL / SASL_SSL CONTAINER listeners (CTLSONLY :9100 /
-# CSASLTLS :9101), which INTEGRATION_TEST_PROTOCOL selects
-# (rust/tests/common/test_context.rs); the harness passes the matching TLS and
-# SASL settings to the gRPC servers. They inherit the non-Linux skip.
+# The same arms over the SSL / SASL_SSL listeners, which INTEGRATION_TEST_PROTOCOL
+# selects (rust/tests/common/test_context.rs); the harness passes the matching
+# TLS and SASL settings to the gRPC servers.
 test-integration-ssl:
 	INTEGRATION_TEST_PROTOCOL=ssl $(MAKE) test-integration
 test-integration-sasl-ssl:
 	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(MAKE) test-integration
-
-# The Python arms with the gRPC servers as host processes instead of containers
-# (MULTILANG_BACKEND_MODE=native, rust/tests/common/backend_pool.rs): only the
-# broker runs in Docker. Used on macOS; also works on Linux.
-test-integration-native: grpc-native
-	$(MAKE) -C $(RUST_PROJECT_ROOT) mockinjector-image
-	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-python-native
 
 # A latency smoke run at a fixed low rate (100 rps, p99 budget), like the Rust
 # perf tests, on the same library as the other tests. Kept out of `test`: it
 # asserts latency budgets, so it is only meaningful on an otherwise-idle machine.
 test-performance: build
 	pip install .[dev] || pip install --no-dependencies .[dev]
+	$(call selected_run,--section python.performance -- $(MAKE) -C $(CURDIR) test-server-stubs)
 	$(call selected_run,--section python.performance --default test/performance -- python -m pytest {} -v)
 
 # Env-driven consumer end-to-end latency benchmark (standalone). Mirrors
@@ -278,28 +241,19 @@ transactional-producer-perf-test: build venv-librdkafka
 	@(if [ "$${CLIENT_VERSION:-3}" = "2" ]; then py=$(LIBRDKAFKA_PYTHON); else py=python; fi; \
 	  LIBRDKAFKA_PYTHON=$(LIBRDKAFKA_PYTHON) $$py test/performance/transactional_producer_performance_test.py)
 
-# Python gRPC server image for the multilang test harness. Context is the repo
-# root; it copies libconfluent_kafka.so from rust/target/$(PROFILE)/ and builds
-# the binding inside the image.
-grpc-image: rust-lib
-	docker build \
-		-t $(GRPC_IMAGE_TAG) \
-		--build-arg RUST_PROFILE=$(PROFILE) \
-		-f $(REPO_ROOT)/python/Dockerfile.grpc \
-		$(REPO_ROOT)
+# The Kafka test server and the Python stubs of its gRPC API, for the tests that
+# need a broker.
+test-server-stubs: venv
+	$(MAKE) -C $(RUST_PROJECT_ROOT) test-server
+	pip install -r requirements-grpc-tools.txt
+	mkdir -p $(GRPC_NATIVE_DIR)/python
+	python -m grpc_tools.protoc -I$(TEST_SERVER_PROTO_DIR) \
+		--python_out=$(GRPC_NATIVE_DIR)/python --grpc_python_out=$(GRPC_NATIVE_DIR)/python \
+		$(TEST_SERVER_PROTO_DIR)/kafka_test_server.proto
 
-# Async variant of grpc-image; runs grpc_server_async.py.
-grpc-image-async: rust-lib
-	docker build \
-		-t $(GRPC_ASYNC_IMAGE_TAG) \
-		--build-arg RUST_PROFILE=$(PROFILE) \
-		-f $(REPO_ROOT)/python/Dockerfile.grpc.async \
-		$(REPO_ROOT)
-
-# Generated gRPC stubs for the native (host-process) Python arm: installs the
-# gRPC packages into the venv and runs protoc. The versions are pinned in
-# requirements-grpc{,-tools}.txt, shared with the Docker images. The native
-# servers import the binding built here, hence `build`.
+# Generated gRPC stubs of the Python arms: installs the gRPC packages into the
+# venv and runs protoc. The versions are pinned in requirements-grpc{,-tools}.txt.
+# The servers import the binding built here, hence `build`.
 grpc-native: build
 	pip install -r requirements-grpc-tools.txt
 	mkdir -p $(GRPC_NATIVE_DIR)/python
