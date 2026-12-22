@@ -49,7 +49,7 @@
 //!       arms wherever the broker has the config.
 //!
 //!   **Deviation (the assignment bound):** Java waits 10 s for a valid group
-//!   assignment (`validateGroupAssignment`); every arm here waits 20 s
+//!   assignment (`validateGroupAssignment`); every arm here waits up to 60 s
 //!   ([`ASSIGNMENT_TIMEOUT_MS`]). Under KIP-848 a target assignment reaches a
 //!   member only on its heartbeat, so convergence can take two
 //!   `group.consumer.heartbeat.interval.ms` rounds (5 s each): without batching
@@ -316,9 +316,11 @@ fn is_partition_assignment_valid(
 /// KIP-848 a target assignment reaches a member only on its heartbeat, so every
 /// arm (with or without `group.consumer.assignment.interval.ms` batching) can
 /// need two `group.consumer.heartbeat.interval.ms` rounds (5 s each) plus
-/// reconciliation, which sits right at 10 s and failed on CI. 20 s covers two
-/// rounds with slack.
-const ASSIGNMENT_TIMEOUT_MS: u64 = 20_000;
+/// reconciliation, which sits right at 10 s and failed on CI. 20 s was not
+/// enough either on a loaded Windows agent, where a 100 ms sleep took 330 to
+/// 400 ms and the first member joined after about 13 s. The wait ends as soon
+/// as the assignment is valid, so the bound only delays a real failure.
+const ASSIGNMENT_TIMEOUT_MS: u64 = 60_000;
 
 /// Java's two-argument `validateGroupAssignment`: wait up to
 /// [`ASSIGNMENT_TIMEOUT_MS`] (Java: 10 s) for a valid assignment across
