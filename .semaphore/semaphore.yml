@@ -759,14 +759,15 @@ blocks:
 
   - name: "Verify language bindings (Windows amd64)"
     # The .NET client on Windows, whose package carries a win-x64 and a win-x86
-    # library: each job builds the library of its platform, then runs
-    # the .NET unit tests, which drive the mock clients, on net462 and net10.0,
-    # and on net10.0 against the library's netstandard2.0 build, in a process of that platform
-    # (.semaphore/verify-dotnet-windows.ps1), only those the test selection
-    # selects on a pull request, as in the other blocks, then, on x64, the
-    # Native AOT check, the solution's tests against Kafka clusters and the
-    # .NET arms of the multilanguage suite over PLAINTEXT, whose clusters run
-    # in the Java test server (tools/kafka-test-server). The agent's shell is
+    # library. Each job builds the library of its platform, then runs one suite
+    # in a process of that platform (.semaphore/verify-dotnet-windows.ps1), only
+    # the tests the test selection selects on a pull request, as in the other
+    # blocks. Both platforms run the .NET unit tests, which drive the mock
+    # clients, on net462, on net10.0, and on net10.0 against the library's
+    # netstandard2.0 build. x64 also runs the Native AOT check, the solution's
+    # tests against Kafka clusters and the .NET arms of the multilanguage suite,
+    # the last two over PLAINTEXT with their clusters in the Java test server
+    # (tools/kafka-test-server). The agent's shell is
     # PowerShell, so the block starts with job-start.ps1 and records its result
     # in its own epilogue (see the global prologue and epilogue).
     dependencies: []
@@ -787,12 +788,33 @@ blocks:
           commands:
             - .\.semaphore\ci-result.ps1 failed
       jobs:
-        - name: "verify-dotnet (Windows amd64)"
+        - name: "verify-dotnet (Windows amd64) — net462 unit tests"
           commands:
-            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64
-        - name: "verify-dotnet (Windows x86)"
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite net462
+        - name: "verify-dotnet (Windows amd64) — net10.0 unit tests"
           commands:
-            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite net10.0
+        - name: "verify-dotnet (Windows amd64) — netstandard2.0 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite netstandard2.0
+        - name: "verify-dotnet (Windows amd64) — Native AOT"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite aot
+        - name: "verify-dotnet (Windows amd64) — integration tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite integration
+        - name: "verify-dotnet (Windows amd64) — plaintext gRPC arm"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite multilanguage
+        - name: "verify-dotnet (Windows x86) — net462 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite net462
+        - name: "verify-dotnet (Windows x86) — net10.0 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite net10.0
+        - name: "verify-dotnet (Windows x86) — netstandard2.0 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite netstandard2.0
 
   - name: "Rust additional checks (Linux amd64)"
     # The Rust checks that are not the test suite, one job each on its own VM,
