@@ -1632,7 +1632,7 @@ const producer = new KafkaProducer({
     'security.protocol': 'SASL_SSL',
     'sasl.mechanism': 'PLAIN',
     'sasl.jaas.config':
-      'org.apache.kafka.common.security.plain.PlainLoginModule required username="alice" password="secret";',
+      'common.security.plain.PlainLoginModule required username="alice" password="secret";',
     'ssl.truststore.location': '/etc/kafka/ca.pem',
   },
 });

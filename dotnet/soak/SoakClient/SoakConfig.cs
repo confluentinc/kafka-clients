@@ -251,10 +251,11 @@ internal static class SoakConfig
         return conf;
     }
 
-    // Finds a field as the core's SaslConfigs::parse_jaas_option does, so the check and the client agree on
-    // whether it is present: a key counts only at an option start outside quotes, and a quoted value that a raw
-    // line break cuts short is absent. It returns the raw quoted content, escapes not decoded, unlike the core;
-    // the soak only checks that a field is present and never forwards it.
+    // The soak's own field finder, not a JAAS parser: a key counts only at an option start (after whitespace)
+    // outside quotes, and a quoted value that a raw line break cuts short is absent. It does not follow Java's
+    // JaasConfig grammar, which the client applies (no key right after a quote or comment, no check of the
+    // closing ';'), so the two can disagree. It returns the raw quoted content, escapes not decoded; the soak
+    // only checks that a field is present and never forwards it.
     internal static string? JaasField(string jaasConfig, string name)
     {
         string s = jaasConfig;
@@ -434,8 +435,8 @@ internal static class SoakConfig
         throw new SoakFatalStartupException(string.Format(
             CultureInfo.InvariantCulture,
             "security.protocol='{0}' / sasl.mechanism='{1}' require credentials, but "
-            + "sasl.jaas.config {2}: could not extract {3}. Expected Java JAAS form: "
-            + "sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required "
+            + "sasl.jaas.config {2}: could not extract {3}. Expected JAAS form: "
+            + "sasl.jaas.config=common.security.plain.PlainLoginModule required "
             + "username=\"KEY\" password=\"SECRET\"; Restarting will not fix this.",
             protocol,
             mechanism,

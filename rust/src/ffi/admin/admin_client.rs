@@ -51,6 +51,10 @@ use crate::ffi::ffi_guard;
 /// config error, as Java's `KafkaAdminClient.configureDefaultApiTimeoutMs`
 /// throws).
 ///
+/// # Translation notes
+///
+/// WARNING: `sasl.jaas.config` rejects Java class names and hides malformed tokens.
+///
 /// # Safety
 ///
 /// `config` must be a live handle and `out_err` a valid slot pointing at `NULL`. The configuration

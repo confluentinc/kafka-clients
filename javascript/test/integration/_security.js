@@ -116,8 +116,7 @@ function testBroker() {
       keys['ssl.truststore.location'] = certPath('ca.pem');
       if (listener === 'SASL_SSL') {
         keys['sasl.mechanism'] = 'PLAIN';
-        keys['sasl.jaas.config'] =
-          'org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";';
+        keys['sasl.jaas.config'] = 'common.security.plain.PlainLoginModule required username="admin" password="admin-secret";';
       }
       return keys;
     },

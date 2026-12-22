@@ -71,7 +71,7 @@ fn sasl_plain_props(bootstrap: &str, security_protocol: &str) -> HashMap<String,
         (
             "sasl.jaas.config".to_string(),
             format!(
-                "org.apache.kafka.common.security.plain.PlainLoginModule required \
+                "common.security.plain.PlainLoginModule required \
                  username=\"{SASL_USERNAME}\" password=\"{SASL_PASSWORD}\";"
             ),
         ),

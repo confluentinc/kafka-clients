@@ -609,28 +609,25 @@ def jaas_field(jaas_config, name):
     ``username="k"``, ``username = "k"``, ``username='k'`` and bare
     ``username=k``. Returns ``None`` only when the field is genuinely absent.
 
-    This finds a field the way the Rust parser (``SaslConfigs::parse_jaas_option``)
-    does, so the client and this validator agree on whether a field is present:
-    the key is recognized only at an **option start** (beginning of string or
-    after whitespace), quoted regions are skipped wholesale **honoring backslash
+    This is the soak client's own lightweight finder, not a JAAS parser: the
+    key is recognized only at an **option start** (beginning of string or after
+    whitespace), quoted regions are skipped wholesale **honoring backslash
     escapes**, the value may be double-quoted, single-quoted, or bare, and a
-    quoted value that a raw line break cuts short is malformed, so the field
-    counts as absent (Java's ``StreamTokenizer`` ends a quoted string there and
-    ``JaasConfig`` rejects the config). A ``name=`` sequence that lives inside
-    another option's quoted value is therefore never mistaken for the option
-    (e.g. ``password="username=x" username="right"`` resolves ``username`` to
-    ``right``, not ``x``) — a regex ``search`` did make that mistake and let a
-    missing-username config pass the fast-fail.
+    quoted value that a raw line break cuts short counts as absent. A
+    ``name=`` sequence that lives inside another option's quoted value is
+    therefore never mistaken for the option (e.g. ``password="username=x"
+    username="right"`` resolves ``username`` to ``right``, not ``x``).
+
+    It does not follow Java's ``JaasConfig`` grammar, which the client applies:
+    it needs whitespace before a key (Java also accepts a key right after a
+    closing quote or a comment) and does not check the closing ``;``. So a
+    string the client accepts can fail this check, and one it passes can still
+    fail when the client is built.
 
     The returned value is the raw inner content between the quotes: escapes are
-    honored for boundary detection but not expanded. That differs from the Rust
-    parser, which decodes them as Java does, and does not matter here, since
-    this validator only checks that a field is present and never forwards it.
-
-    A hand-rolled scanner (rather than a regex) is required precisely because a
-    regex cannot skip escaped quotes / balanced quoting the way the Rust lexer
-    does; the two must agree so the hard failure in
-    :func:`check_admin_credentials` is reliable.
+    honored for boundary detection but not expanded. That does not matter here,
+    since this validator only checks that a field is present and never
+    forwards it.
     """
     s = jaas_config
     n = len(s)
@@ -760,8 +757,8 @@ def check_admin_credentials(conf):
     ]
     raise FatalStartupError(
         "security.protocol={!r} / sasl.mechanism={!r} require credentials, but "
-        "sasl.jaas.config {}: could not extract {}. Expected Java JAAS form: "
-        "sasl.jaas.config=org.apache.kafka.common.security.plain."
+        "sasl.jaas.config {}: could not extract {}. Expected JAAS form: "
+        "sasl.jaas.config=common.security.plain."
         "PlainLoginModule required username=\"KEY\" password=\"SECRET\"; "
         "Restarting will not fix this.".format(
             conf.get("security.protocol", ""), conf.get("sasl.mechanism", ""),

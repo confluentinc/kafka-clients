@@ -960,6 +960,7 @@ mod tests {
 
     use super::*;
     use crate::common::config::types::Password;
+    use crate::common::security::jaas_context::jaas_option;
 
     #[test]
     fn defaults_and_required_bootstrap() {
@@ -1479,13 +1480,18 @@ mod tests {
         props.insert("sasl.mechanism".to_string(), "PLAIN".to_string());
         props.insert(
             "sasl.jaas.config".to_string(),
-            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"alice\" password=\"secret\";"
-                .to_string(),
+            "common.security.plain.PlainLoginModule required username=\"alice\" password=\"secret\";".to_string(),
         );
         let config = AdminClientConfig::new(&props).unwrap();
         assert_eq!(config.sasl_config().mechanism, "PLAIN");
-        assert_eq!(config.sasl_config().resolve_username().as_deref(), Some("alice"));
-        assert_eq!(config.sasl_config().resolve_password().as_deref(), Some("secret"));
+        assert!(
+            jaas_option(config.sasl_config(), "username").as_deref() == Some("alice"),
+            "the JAAS username option"
+        );
+        assert!(
+            jaas_option(config.sasl_config(), "password").as_deref() == Some("secret"),
+            "the JAAS password option"
+        );
     }
 
     /// Rust-only (`CommonClientConfigs::post_validate_supported_sasl_mechanism`):
@@ -1495,7 +1501,7 @@ mod tests {
     /// `ConfigError`. Under `PLAINTEXT` the mechanism is inert, as in Java.
     #[test]
     fn test_unsupported_sasl_mechanism_rejected() {
-        let jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";";
+        let jaas = "common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";";
         let build = |extra: &[(&str, &str)]| {
             let mut props = HashMap::from([("bootstrap.servers".to_string(), "localhost:9092".to_string())]);
             for (k, v) in extra {
@@ -1645,7 +1651,7 @@ mod tests {
         let secrets = [
             (
                 "sasl.jaas.config",
-                "org.apache.kafka.common.security.plain.PlainLoginModule required \
+                "common.security.plain.PlainLoginModule required \
                  username=\"jaas-user\" password=\"jaas-S3cr3t\";",
             ),
             ("ssl.truststore.certificates", "TRUSTSTORE-CERTIFICATES-PEM"),
@@ -1670,7 +1676,10 @@ mod tests {
         let config = AdminClientConfig::new(&props).unwrap();
 
         // The secrets did reach the config; they are only hidden from `Debug`.
-        assert_eq!(config.sasl_config().resolve_password().as_deref(), Some("jaas-S3cr3t"));
+        assert!(
+            jaas_option(config.sasl_config(), "password").as_deref() == Some("jaas-S3cr3t"),
+            "the JAAS password option"
+        );
         assert_eq!(
             config.ssl_config().keystore_key.as_ref().map(Password::value),
             Some("KEYSTORE-KEY-PEM")

@@ -23,6 +23,7 @@
 use super::NetworkReceive;
 use super::ReauthenticationContext;
 use super::TransportLayer;
+use crate::common::requests::ApiVersionsResponse;
 
 use std::future::Future;
 use std::io;
@@ -101,6 +102,21 @@ pub trait Authenticator: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         let _ = (reauthentication_context, transport);
         Box::pin(async { Ok(()) })
+    }
+
+    /// The `ApiVersionsResponse` of the channel's original authentication, if
+    /// this authenticator took part in it: the one it received, or, once it
+    /// re-authenticated the channel, the one it took over.
+    ///
+    /// A re-authenticating SASL client authenticator reads it from the
+    /// previous authenticator, as Java's
+    /// `previousSaslClientAuthenticator.reauthInfo.apiVersionsResponse()` does
+    /// after a cast, which a trait object cannot make. Not a method of Java's
+    /// interface.
+    ///
+    /// Default implementation returns `None`.
+    fn api_versions_response(&self) -> Option<&ApiVersionsResponse> {
+        None
     }
 
     /// Return the session expiration time, if any.
