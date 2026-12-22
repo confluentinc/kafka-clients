@@ -14,9 +14,9 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
 
 ### Common
 
-- `sasl.jaas.config` is parsed as the Java client parses it. A value Java
-  rejects now fails the client's constructor with Java's message, as its
-  cause: a module line with no terminating `;` ("JAAS config entry not
+- **Breaking:** `sasl.jaas.config` is parsed as the Java client parses it. A
+  value Java rejects now fails the client's constructor with Java's message,
+  as its cause: a module line with no terminating `;` ("JAAS config entry not
   terminated by semi-colon"), no control flag, a login module this client does
   not have ("No LoginModule found for <name>"), an unquoted value
   that starts with `/` or `-` or is a number, or an empty value.
@@ -24,10 +24,10 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
   password; they print `[hidden]` in its place: "Invalid login module control
   flag '[hidden]' in JAAS config" and "Value not specified for key '[hidden]'
   in JAAS config".
-- `sasl.jaas.config` names the PLAIN login module by Java's class name,
-  `org.apache.kafka.common.security.plain.PlainLoginModule`, so a value
-  written for Java's clients works unchanged. Earlier releases did not read
-  the name; a value that names another module now fails the client's
+- **Breaking:** `sasl.jaas.config` names the PLAIN login module by Java's
+  class name, `org.apache.kafka.common.security.plain.PlainLoginModule`, so a
+  value written for Java's clients works unchanged. Earlier releases did not
+  read the name; a value that names another module now fails the client's
   constructor with "No LoginModule found for <name>".
 - New configuration keys `sasl.username` and `sasl.password`, as in
   librdkafka: the credentials of SASL/PLAIN, in place of `sasl.jaas.config`,
