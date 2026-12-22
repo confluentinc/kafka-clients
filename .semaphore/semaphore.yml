@@ -41,10 +41,10 @@ name: build-test-release
 #      integration + perf on s1-macos-15-arm64-8, and verify-c (ctest),
 #      verify-python (pytest test/unit), verify-dotnet (dotnet test, net10.0,
 #      against the library's net10.0 and netstandard2.0 builds, and the package
-#      check) and verify-javascript (Jest's unit project), the C, Python and
+#      check) and verify-javascript (Jest's unit project), the C and
 #      JavaScript jobs followed by the gRPC multilanguage arm, which tests the
-#      macOS build of each binding; the .NET arm runs in a job of its own, and a
-#      third .NET job
+#      macOS build of each binding; the Python and .NET arms run in jobs of
+#      their own, and a third .NET job
 #      runs the Native AOT check and the .NET arms against a Native AOT build of
 #      the server. Grpc.Tools has no macOS arm64 protoc and runs its macosx_x64
 #      one under Rosetta 2.
@@ -603,10 +603,11 @@ blocks:
 
   - name: "Verify Rust and language bindings (macOS arm64)"
     # verify-rust runs the native Rust unit, integration and perf tests
-    # (`make -C rust verify-macos`). verify-c runs the C ctest suite and
-    # verify-python pytest test/unit, each followed by its binding's gRPC
-    # multilanguage arm (__grpc_c / __grpc_python); the jobs are named after the
-    # arm. "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
+    # (`make -C rust verify-macos`). verify-c runs the C ctest suite, then the
+    # C gRPC multilanguage arm (__grpc_c), and is named after the arm.
+    # "verify-python (macOS arm64)" runs pytest test/unit, and "verify-python
+    # (macOS arm64) — plaintext gRPC arm" the Python arm (__grpc_python).
+    # "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
     # the NuGet package with this machine's native library and installs it
     # into a fresh project (make package-check-dotnet); neither needs a broker.
     # "verify-dotnet (macOS arm64) — plaintext gRPC arm"
@@ -620,8 +621,8 @@ blocks:
     # job had no room for a second pass of the arms: on 2026-11-19 it took 25
     # of its 30 minutes, 14 of them for the 724 arms.
     # "verify-javascript (macOS arm64) — plaintext gRPC arm" runs Jest's unit
-    # project, then the JavaScript arm (__grpc_js), like the C and
-    # Python jobs, and is named after the arm as they are. It also
+    # project, then the JavaScript arm (__grpc_js), like the C job, and is
+    # named after the arm as it is. It also
     # packs the npm packages with this machine's statically linked addon and
     # installs them into a fresh project (make package-check-javascript).
     #
@@ -682,11 +683,17 @@ blocks:
               value: "true"
           commands:
             - make -C c verify-macos
+        # The two halves of `make -C python verify-macos`.
+        - name: "verify-python (macOS arm64)"
+          execution_time_limit:
+            minutes: 30
+          commands:
+            - make -C python test-unit
         - name: "verify-python (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
             minutes: 30
           commands:
-            - make -C python verify-macos
+            - make -C python test-integration
         - name: "verify-dotnet (macOS arm64)"
           execution_time_limit:
             minutes: 30
