@@ -35,52 +35,47 @@ and no public API in this task.
   `SaslClientAuthenticator` and `KafkaChannel`. Tests: JaasContextTest 411 lines,
   LoginManagerTest 211, SaslChannelBuilderTest 241.
 
-## Decisions before coding
+## Decisions
 
-Decisions 1 to 4 are login questions from R1's write-up; 2 to 4 were also open questions for the
-team. Decision 5 is new. The recommendation comes first, and the code follows it for all five.
-The owner confirmed all five on 22 Dec.
+The code follows each of the five decisions below.
 
 Decisions 1 and 2 are about JVM system properties, which a Rust program can't set. Whatever
 replaces one keeps Java's default, so it denies where Java denies. If the implementation meets
-another system property, ask the owner rather than adding a config key, an environment variable
+another system property, ask rather than add a config key, an environment variable
 or a global setter.
 
-1. **Static JAAS file** (system property `java.security.auth.login.config`). Recommend: no
-   replacement. Without `sasl.jaas.config` the constructor fails as Java does when the property
+1. **Static JAAS file** (system property `java.security.auth.login.config`). No replacement. Without
+   `sasl.jaas.config` the constructor fails as Java does when the property
    is unset: "Could not find a 'KafkaClient' entry in the JAAS configuration. System property
    'java.security.auth.login.config' is not set". That's Java's text, although it names a JVM
    property a Rust user can't set. R14 revisits this if Kerberos users need a file. The
    alternative is a config key or an environment variable naming a file, which is new public
    surface in five languages.
 2. **Login-module allow-list** (system properties `org.apache.kafka.allowed.login.modules` and the
-   deprecated `...disallowed...`). Recommend: no replacement. Translate the check as Java runs it
+   deprecated `...disallowed...`). No replacement. Translate the check as Java runs it
    with neither property set: `JndiLoginModule` and `LdapLoginModule` are refused with Java's
    message, which also suggests a `-D` JVM flag. Only the modules the crate implements can load
    anyway: `PlainLoginModule` now, `ScramLoginModule` in R5, `OAuthBearerLoginModule` in R7 and
    `Krb5LoginModule` in R14. A module is named by Java's class name, exactly
    (`org.apache.kafka.common.security.plain.PlainLoginModule`): `sasl.jaas.config` is kept for
-   compatibility with Java's clients (call of 22 Dec with Emanuele, which reversed the owner's
-   choice of the Rust module path made earlier that day). Any other name fails with the JDK's
-   "No LoginModule found for <name>" (checked on the local JDK 17). An allow-list key has nothing to allow until users can
-   supply their own login modules. This answers the login-module half of the team's
-   system-properties question; the OAuth URL and file allow-list, the half that blocks R7, stays
-   with R7.
-3. **Shared login** (Java's behaviour, so only confirm). Yes, as Java's `LoginManager`: one
+   compatibility with Java's clients. Any other name fails with the JDK's
+   "No LoginModule found for <name>" (checked on the local JDK 17). An allow-list key has nothing to
+   allow until users can
+   supply their own login modules. The OAuth URL and file allow-list stays with R7.
+3. **Shared login** (Java's behaviour). As Java's `LoginManager`: one
    process-wide, ref-counted cache keyed by the `sasl.jaas.config` value, the login and
-   callback-handler kinds, and every `sasl.*` value, released when the client closes. This
-   answers the team's shared-login question, and with it a customer request to share one OAuth
-   token across clients, within one process. Note for R7: a shared login
+   callback-handler kinds, and every `sasl.*` value, released when the client closes. Note for R7: a
+   shared login
    outlives the client that created it, so OAuth's refresh task must not run on one client's task
    or runtime.
 4. **When the login runs** (Java's behaviour for R2). Inside the client constructor, as Java does.
    `Login::login` stays synchronous because PLAIN's login (and SCRAM's) only copies options into
    the subject. The trait is crate-private, so R7 can change it without a contract change when
-   it decides OAuth's first token fetch. The team's constructor-or-lazy question
-   narrows to R7: its concern, that blocking in a sync constructor breaks JS hooks, applies to
-   OAuth's first token fetch, not to PLAIN or SCRAM.
-5. **Missing PLAIN username or password** (Java's behaviour; the owner confirmed it on 22 Dec,
-   rather than keeping the earlier constructor error). Java constructs the client, then every
+   it decides OAuth's first token fetch. Whether a login runs in the constructor or lazily comes
+   back with R7: blocking in a sync constructor matters for OAuth's first token fetch, not for PLAIN
+   or SCRAM.
+5. **Missing PLAIN username or password** (Java's behaviour, rather than the earlier constructor
+   error). Java constructs the client, then every
    connection fails while building its channel:
    - the authenticator's "Failed to configure SaslClientAuthenticator", caused by "Failed to
      create SaslClient with mechanism PLAIN";
@@ -98,14 +93,12 @@ missing static file and the allow-list check), so a later task finds them in the
 
 ## Design points for review
 
-These are for the reviewers rather than the owner.
-
 - **The current subject.** Java's `SaslClientCallbackHandler` reads the subject from the calling
   context (`SecurityManagerCompatibility.get().current()`), which `callAs(subject, …)` sets
   around `Sasl.createSaslClient` and `evaluateChallenge`. Rust has no ambient subject. Proposed:
   the crate-private handler takes the subject as a parameter. That works while the client
   callback handler is always Kafka's own, which holds if R10's public hooks are only OAuth's
-  login callbacks, as Emanuele's 21 Dec breakdown suggests (the open hooks-scope question). If
+  login callbacks (the open hooks-scope question). If
   R10 also lets users replace the client callback handler (Java's
   `sasl.client.callback.handler.class`), their `handle(callbacks)` takes no subject, so R10 adds
   a scoped thread-local set around those synchronous calls, with no `.await` inside it, since a
@@ -174,7 +167,7 @@ These are for the reviewers rather than the owner.
   - numbers parsed, so an unquoted `key=123` is "Value not specified".
 
   The local JDK 17 (Homebrew `openjdk@17`) gives the expected tokens for a golden table of edge
-  cases. A probe on 21 Dec confirmed the comment, `-` and number cases above.
+  cases. A probe confirmed the comment, `-` and number cases above.
 - `JaasContext`, client side only: `loadClientContext`, `load`, `throwIfLoginModuleIsNotAllowed`,
   `defaultContext` (no static configuration, so always the "Could not find" error) and
   `configEntryOption`. Also `JaasUtils`' constants. `loadServerContext` is broker-only.
@@ -198,8 +191,8 @@ These are for the reviewers rather than the owner.
   change is on master, with six entries accepted on 26 Oct (the three config constructors and
   their C exports), and this task leaves the entries and their `WARNING` lines as they are. The
   errors of `sasl.username`, `sasl.password` and `sasl.mechanisms` are for keys Java doesn't
-  have; they are documented under `# Errors` and add no entry. The check is temporary (agreed
-  with the owner on 22 Dec): R5, R7 and R14 each add their mechanism to it, and the task that
+  have; they are documented under `# Errors` and add no entry. The check is temporary: R5, R7 and
+  R14 each add their mechanism to it, and the task that
   adds the last one removes it with its six entries and `WARNING` lines, so that an unknown
   mechanism name fails as in Java. The six `[hidden]` entries above stay.
 - Remove `parse_jaas_option`, `resolve_username`, `resolve_password` and the `username` /
@@ -257,7 +250,7 @@ These are for the reviewers rather than the owner.
   Its username and password fields and the PLAIN code in `create_sasl_token` go. GSSAPI's
   client principal and the Kerberos error hints come with R14.
 - A PLAIN SASL client written from RFC 4616. The SASL clients are translated from Java rather than
-  taken from a library (Emanuele, 21 Dec), but Kafka has no PLAIN client to translate: Java uses
+  taken from a library, but Kafka has no PLAIN client to translate: Java uses
   the JDK's `PlainClient`. It has an initial response: an empty authzid, then the authcid and
   password from the Name and Password callbacks, UTF-8. It is complete after that one token. If
   either is missing it fails to create, which gives decision 5. The token holds the password in
@@ -280,7 +273,7 @@ These are for the reviewers rather than the owner.
 
 Kafka's code calls JAAS, `javax.security.auth.callback` and `javax.security.sasl`. Neither std
 nor the crate's dependencies cover them, and R2 adds no dependency. CLAUDE.md §1 says to ask
-before implementing JDK code, so this table is the request; the owner approved it on 22 Dec.
+before implementing JDK code, and this table lists what was approved.
 Each stand-in is crate-private, covers only what Kafka's code calls and has a comment saying why
 it exists. None is translated
 from OpenJDK: they are written from the JDK's documentation, and the PLAIN client from RFC 4616.
@@ -340,7 +333,7 @@ Java. Proposed home: one crate-private module, `common::security::jdk`.
 
 ## User-visible changes (for the PR description and the release changelog)
 
-The first two are marked `**Breaking:**` in the Rust changelog (approved by the owner on 22 Dec).
+The first two are marked `**Breaking:**` in the Rust changelog.
 
 - `sasl.jaas.config` is parsed as Java parses it. A string Java rejects now fails the
   constructor with Java's message: no `;`, no control flag, a short module name such as
@@ -351,13 +344,13 @@ The first two are marked `**Breaking:**` in the Rust changelog (approved by the 
   `org.apache.kafka.common.security.plain.PlainLoginModule`, so a line written for Java's
   clients works unchanged. Earlier releases did not read the name; a line naming another module
   now fails with "No LoginModule found for <name>".
-- New keys `sasl.username` and `sasl.password`, librdkafka's (call of 22 Dec with Emanuele): the
+- New keys `sasl.username` and `sasl.password`, librdkafka's: the
   SASL/PLAIN credentials in place of `sasl.jaas.config`, which stays for compatibility with
   Java's clients. The configuration turns them into the PLAIN login module's JAAS entry, so the
   login framework reads one form. One key without the other fails the configuration with
   librdkafka's "sasl.username and sasl.password must be set"; either key next to
-  `sasl.jaas.config` fails it too (the owner confirmed that error on 22 Dec).
-- librdkafka's `sasl.mechanisms` is read as `sasl.mechanism` (the owner's answer of 22 Dec). Both
+  `sasl.jaas.config` fails it too.
+- librdkafka's `sasl.mechanisms` is read as `sasl.mechanism`. Both
   may be set when they name the same mechanism; otherwise the configuration fails with
   "sasl.mechanism and sasl.mechanisms cannot name different mechanisms".
 - With neither `sasl.jaas.config` nor the two keys under SASL, the constructor error is Java's
