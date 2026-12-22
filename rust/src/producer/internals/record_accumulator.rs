@@ -1146,66 +1146,59 @@ impl RecordAccumulator {
         (deadline_ms - self.time.milliseconds()).max(0)
     }
 
-    /// Decide whether an append pass may run, and return an error if it may not because no time
-    /// is left.
+    /// Decide whether an append pass may run, and return an error if it may not because the pool
+    /// denied the pass before it and no time is left to try again.
     ///
     /// - The first pass is always allowed. The deadline is not even read, so an append that
     ///   completes in one pass never depends on the clock.
-    /// - Every following pass is allowed only while there is time left before `deadline_ms`. The
-    ///   first one that finds the deadline gone fails.
+    /// - A retry that follows a pass which was not denied memory is always allowed, as in
+    ///   [`append`](Self::append). Such a pass waited for nothing: the sticky partitioner switched,
+    ///   or a concurrent appender replaced, filled or extended the batch the pass read. Retrying
+    ///   costs no time, so the deadline does not apply and an append with no time to block (e.g.
+    ///   `max.block.ms=0`) still buffers its record. Each such retry needs a state change made by
+    ///   the partitioner or by another task, so the loop is bounded.
+    /// - A retry that follows a pass which was denied memory is allowed only while there is time
+    ///   left before `deadline_ms`. The first one that finds the deadline gone fails.
     ///
-    /// The deadline therefore bounds the loop as well as the waiting inside it. Every acquire is
-    /// bounded by [`remaining_time_to_block_ms`](Self::remaining_time_to_block_ms). Every retry
-    /// that waits for nothing is bounded too (e.g., the partition changed, the batch the pass read
-    /// was replaced or filled under it).
+    /// Every blocking acquire is bounded separately by
+    /// [`remaining_time_to_block_ms`](Self::remaining_time_to_block_ms).
     ///
     /// # Arguments
     ///
-    /// * `first_pass` - whether this is the append's first pass, which is always allowed no matter
-    ///   the deadline.
-    /// * `denied_memory` - whether the pool refused the pass that just ended; it only decides how
-    ///   giving up is reported. Only the incremental extension acquire can be refused and still let
-    ///   its pass finish, and it suppresses the pool's own buffer-exhausted metric so the drop is
-    ///   counted here — exactly once either way. The full path should pass `false`:
-    ///   [`BufferPool::allocate`] records that metric itself and its refusal ends the append.
+    /// * `deadline_ms` - the deadline
+    /// * `denied_memory` - whether the pool refused the pass that just ended. Only the incremental
+    ///   extension acquire can be refused and still let its pass finish, and it suppresses the
+    ///   pool's own buffer-exhausted metric so the drop is counted here — exactly once either way.
+    /// * `topic` - the topic name
     ///
     /// # Errors
     ///
-    /// - [`Error::ProducerBufferExhausted`] if the pass that gave up was denied memory;
-    /// - [`Error::Timeout`] if the deadline has been reached (and it's not the first pass).
+    /// [`Error::ProducerBufferExhausted`] if the pass just ended was denied memory and the
+    /// deadline has been reached.
     ///
-    /// KAFKA-20864 (`cc6d42206f`, ahead of 4.4): `RecordAccumulator.throwIfNoMoreRetriesAllowed`,
-    /// with `throw` translated as `return` (CLAUDE.md §2).
+    /// KAFKA-21470 (apache/kafka#24191, open, ported ahead of merge):
+    /// `RecordAccumulator.throwIfNoMoreRetriesAllowed`, with `throw` translated as `return`
+    /// (CLAUDE.md §2).
     pub(crate) fn return_if_no_more_retries_allowed(
         &self,
-        first_pass: bool,
         deadline_ms: i64,
         denied_memory: bool,
         topic: &str,
     ) -> Result<(), Error> {
-        // The common case is a single pass, so it costs no clock read.
-        if first_pass {
+        if !denied_memory {
             return Ok(());
         }
         if self.time.milliseconds() < deadline_ms {
             return Ok(());
         }
-        if denied_memory {
-            self.free.record_buffer_exhausted();
-            return Err(Error::buffer_exhausted(format!(
-                "Failed to allocate memory for a record of topic {} within {}. Total memory: {} bytes. \
-                 Available memory: {} bytes.",
-                topic,
-                crate::producer::ProducerConfig::MAX_BLOCK_MS_CONFIG,
-                self.free.total_memory(),
-                self.free.available_memory()
-            )));
-        }
-        Err(Error::timeout(format!(
-            "Failed to append a record to topic {} within {}. The append kept retrying because concurrent \
-             appends changed the state it read.",
+        self.free.record_buffer_exhausted();
+        Err(Error::buffer_exhausted(format!(
+            "Failed to allocate memory for a record of topic {} within {}. Total memory: {} bytes. \
+             Available memory: {} bytes.",
             topic,
-            crate::producer::ProducerConfig::MAX_BLOCK_MS_CONFIG
+            crate::producer::ProducerConfig::MAX_BLOCK_MS_CONFIG,
+            self.free.total_memory(),
+            self.free.available_memory()
         )))
     }
 
@@ -3243,31 +3236,16 @@ mod tests {
         let open = time.milliseconds() + 1000; // and one that is not
 
         // The first pass may always run, whether or not there is time left.
-        accum.return_if_no_more_retries_allowed(true, spent, false, TOPIC).unwrap();
-        accum.return_if_no_more_retries_allowed(true, open, false, TOPIC).unwrap();
+        accum.return_if_no_more_retries_allowed(spent, false, TOPIC).unwrap();
+        accum.return_if_no_more_retries_allowed(open, false, TOPIC).unwrap();
 
-        // So may a retry, while there is time left.
-        accum.return_if_no_more_retries_allowed(false, open, false, TOPIC).unwrap();
+        // So may a retry after a pass that was not denied memory, whether or not there is time
+        // left: it waited for nothing, so it is not charged against the deadline.
+        accum.return_if_no_more_retries_allowed(spent, false, TOPIC).unwrap();
+        accum.return_if_no_more_retries_allowed(open, false, TOPIC).unwrap();
 
-        // A retry that finds the deadline gone gives up, reporting the cause the pass before it
-        // hit. `Error::ProducerBufferExhausted` is Java's `BufferExhaustedException`, a
-        // `TimeoutException` subclass, so the plain variant is what tells them apart.
-        let timeout = accum.return_if_no_more_retries_allowed(false, spent, false, TOPIC).unwrap_err();
-        assert!(
-            matches!(timeout, Error::Timeout(_)),
-            "the pass that gave up was not denied memory, so it must fail with a timeout: {timeout:?}"
-        );
-        assert!(
-            timeout.message().contains("kept retrying"),
-            "the failure must be the timeout return_if_no_more_retries_allowed raises when a retry finds the \
-             deadline gone, but was: {}",
-            timeout.message()
-        );
-        assert_eq!(
-            "Failed to append a record to topic test within max.block.ms. The append kept retrying because \
-             concurrent appends changed the state it read.",
-            timeout.message()
-        );
+        // And a retry after a pass that was denied memory, while there is time left.
+        accum.return_if_no_more_retries_allowed(open, true, TOPIC).unwrap();
 
         let exhausted = || {
             let name = metrics.metric_name_with_description_tags(
@@ -3278,12 +3256,11 @@ mod tests {
             );
             metrics.metric(&name).unwrap().measurable_value(time.milliseconds())
         };
-        assert_eq!(0.0, exhausted(), "a timeout is not a buffer-exhausted drop");
+        assert_eq!(0.0, exhausted(), "an allowed pass is not a buffer-exhausted drop");
 
-        // A pass the pool refused is the only one reported as exhaustion, and it is the
-        // incremental strategy's extension acquire that reaches this; pinned here because the
-        // policy decides it.
-        let denied = accum.return_if_no_more_retries_allowed(false, spent, true, TOPIC).unwrap_err();
+        // A retry after a pass the pool refused, with the deadline gone, is the only one that
+        // gives up.
+        let denied = accum.return_if_no_more_retries_allowed(spent, true, TOPIC).unwrap_err();
         assert!(matches!(denied, Error::ProducerBufferExhausted(_)), "{denied:?}");
         assert!(
             denied.message().contains("Failed to allocate memory for a record"),
