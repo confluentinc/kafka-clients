@@ -4,14 +4,8 @@
 # `cargo xtask doc-baseline`; see everything with
 # `cargo xtask lint-custom check-api-docs --no-baseline`.
 warning crate::admin::AdminClient::create
-warning crate::admin::AdminClientConfig::new
-warning crate::consumer::ConsumerConfig::new
 warning crate::consumer::KafkaConsumer::new
 warning crate::producer::KafkaProducer::new
-warning crate::producer::ProducerConfig::new
-warning kafka_admin_AdminClientConfig_new
 warning kafka_admin_AdminClient_create
-warning kafka_consumer_ConsumerConfig_new
 warning kafka_consumer_KafkaConsumer_new
 warning kafka_producer_KafkaProducer_new
-warning kafka_producer_ProducerConfig_new

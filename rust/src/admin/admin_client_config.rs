@@ -431,7 +431,7 @@ impl AdminClientConfig {
     ///   Java: exactly one of them must be set, but the client checks it when it
     ///   is created ([`AdminClient::create`](crate::admin::AdminClient::create)).
     ///
-    /// WARNING: only `sasl.mechanism(s)=PLAIN`; `sasl.username` needs `sasl.password`.
+    /// WARNING: `sasl.mechanism` must be `PLAIN`.
     #[doc(alias = "org.apache.kafka.clients.admin.AdminClientConfig#AdminClientConfig(Map)")]
     pub fn new(props: &HashMap<String, String>) -> Result<Self, Error> {
         Self::build(string_originals(props), true)
