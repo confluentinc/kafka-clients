@@ -17,6 +17,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Confluent.Kafka.Testserver;
@@ -36,6 +37,10 @@ public sealed class KafkaBrokerFixture : IAsyncLifetime
 {
     // What the server prints, followed by its address, once it accepts calls.
     private const string Listening = "Kafka test server listening on ";
+
+    // How long the server may take to start, and then the cluster: a hang fails the tests with a message instead of
+    // holding them.
+    private static readonly TimeSpan s_startTimeout = TimeSpan.FromSeconds(120);
 
     private static readonly TimeSpan s_exitTimeout = TimeSpan.FromSeconds(60);
 
@@ -74,7 +79,7 @@ public sealed class KafkaBrokerFixture : IAsyncLifetime
             },
         };
         _cluster = await new KafkaClusterService.KafkaClusterServiceClient(_channel)
-            .CreateClusterAsync(request).ResponseAsync.ConfigureAwait(false);
+            .CreateClusterAsync(request, deadline: DateTime.UtcNow + s_startTimeout).ResponseAsync.ConfigureAwait(false);
         Listener listener = _cluster.Brokers[0].Listeners.First(each => each.Protocol == SecurityProtocol.Plaintext);
         _bootstrapServers = listener.Host + ":" + listener.Port.ToString(CultureInfo.InvariantCulture);
     }
@@ -96,8 +101,19 @@ public sealed class KafkaBrokerFixture : IAsyncLifetime
             {
                 // The server exits when its standard input closes, so it also ends with a test process that crashes.
                 _server.StandardInput.Close();
-                await _server.WaitForExitAsync().WaitAsync(s_exitTimeout).ConfigureAwait(false);
-                _server.Dispose();
+                try
+                {
+                    await _server.WaitForExitAsync().WaitAsync(s_exitTimeout).ConfigureAwait(false);
+                }
+                catch (System.TimeoutException)
+                {
+                    _server.Kill();
+                    throw;
+                }
+                finally
+                {
+                    _server.Dispose();
+                }
             }
         }
     }
@@ -177,6 +193,9 @@ public sealed class KafkaBrokerFixture : IAsyncLifetime
         _server = Process.Start(startInfo)!;
         _ = CopyToFileAsync(_server.StandardError, log);
 
+        // Killing the server ends its output, and so the loop.
+        using var startTimeout = new CancellationTokenSource(s_startTimeout);
+        using CancellationTokenRegistration kill = startTimeout.Token.Register(_server.Kill);
         while (await _server.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
         {
             if (line.StartsWith(Listening, StringComparison.Ordinal))
@@ -187,7 +206,8 @@ public sealed class KafkaBrokerFixture : IAsyncLifetime
             }
         }
 
-        throw new InvalidOperationException($"The Kafka test server did not start, see {log}.");
+        throw new InvalidOperationException(
+            $"The Kafka test server did not start within {s_startTimeout.TotalSeconds} s, or exited; see {log}.");
     }
 
     private static async Task CopyToFileAsync(StreamReader reader, string path)

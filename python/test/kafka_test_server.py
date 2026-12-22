@@ -45,6 +45,12 @@ _DATA = _REPOSITORY / "rust/target/kafka-test-server"
 # What the server prints, followed by its address, once it accepts calls.
 _LISTENING = "Kafka test server listening on "
 
+# How long the server may take to start, and then each cluster, in seconds: a
+# hang fails the tests with a message instead of holding them.
+_START_TIMEOUT = 120.0
+# How long the server may take to close its clusters and exit.
+_EXIT_TIMEOUT = 60.0
+
 # What a single-node cluster needs besides the server's own defaults.
 _SINGLE_NODE = {
     "transaction.state.log.replication.factor": "1",
@@ -83,7 +89,7 @@ class KafkaTestServer:
         """A new cluster of one node, broker and controller."""
         cluster = self._clusters.CreateCluster(self._messages.CreateClusterRequest(
             brokers=1, controllers=1, combined=True, disks_per_broker=1,
-            server_properties=_SINGLE_NODE))
+            server_properties=_SINGLE_NODE), timeout=_START_TIMEOUT)
         return TestBroker(self, cluster)
 
     def destroy_cluster(self, cluster_id: str) -> None:
@@ -104,7 +110,12 @@ class KafkaTestServer:
         if self._process is not None:
             assert self._process.stdin is not None
             self._process.stdin.close()
-            self._process.wait(timeout=60)
+            try:
+                self._process.wait(timeout=_EXIT_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+                raise
 
 
 class TestTool:
@@ -181,12 +192,20 @@ def _start_server() -> tuple[subprocess.Popen[str], str]:
              "io.confluent.kafka.testserver.TestServer", "--data-dir", str(_DATA)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log_file, text=True)
     assert process.stdout is not None
-    for line in process.stdout:
-        if line.startswith(_LISTENING):
-            # Nothing else is expected there, but a full pipe would block the server.
-            threading.Thread(target=_drain, args=(process.stdout,), daemon=True).start()
-            return process, line[len(_LISTENING):].strip()
-    raise RuntimeError(f"the Kafka test server did not start, see {log}")
+    # Killing the server ends its output, and so the loop.
+    start_timeout = threading.Timer(_START_TIMEOUT, process.kill)
+    start_timeout.daemon = True
+    start_timeout.start()
+    try:
+        for line in process.stdout:
+            if line.startswith(_LISTENING):
+                # Nothing else is expected there, but a full pipe would block the server.
+                threading.Thread(target=_drain, args=(process.stdout,), daemon=True).start()
+                return process, line[len(_LISTENING):].strip()
+    finally:
+        start_timeout.cancel()
+    raise RuntimeError(
+        f"the Kafka test server did not start within {_START_TIMEOUT:g} s, or exited; see {log}")
 
 
 def _drain(stream: IO[str]) -> None:
