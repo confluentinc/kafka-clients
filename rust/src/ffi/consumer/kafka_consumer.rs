@@ -162,7 +162,7 @@ unsafe fn deserializer_from(
 /// them, as Java's does, without waiting for a C deserializer's `close` to
 /// report.
 ///
-/// WARNING: `sasl.jaas.config` rejects Java class names and hides malformed tokens.
+/// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
 ///
 /// # Safety
 ///

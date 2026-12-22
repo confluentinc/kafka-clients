@@ -88,7 +88,7 @@ fn invalid_credentials_props(ctx: &TestContext, needs_container_bootstrap: bool)
         (
             "sasl.jaas.config".to_string(),
             format!(
-                "common.security.plain.PlainLoginModule required \
+                "org.apache.kafka.common.security.plain.PlainLoginModule required \
                  username=\"{SASL_USERNAME}\" password=\"anotherpassword\";"
             ),
         ),
@@ -253,7 +253,7 @@ fn malformed_jaas_props(ctx: &TestContext, needs_container_bootstrap: bool) -> H
     props.insert(
         "sasl.jaas.config".to_string(),
         format!(
-            "common.security.plain.PlainLoginModule required \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required \
              username=\"malformed-jaas-user\" password=\"{MALFORMED_JAAS_PASSWORD}\""
         ),
     );

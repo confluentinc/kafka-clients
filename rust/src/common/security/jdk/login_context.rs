@@ -39,9 +39,9 @@ use super::login_module::new_login_module;
 /// configuration a client context has.
 ///
 /// `login` initializes the module once, then runs its `login`, then its
-/// `commit`, or its `abort` when either fails. A module is found by its name
-/// (`new_login_module`), not by Java's class name; an unknown name fails
-/// `login` with "No LoginModule found for <name>".
+/// `commit`, or its `abort` when either fails. A module is found by Java's
+/// class name (`new_login_module`); an unknown name fails `login` with
+/// "No LoginModule found for <name>".
 pub(crate) struct LoginContext {
     name: String,
     subject: Subject,
@@ -203,7 +203,7 @@ mod tests {
     fn test_plain_login_fills_the_subject() {
         for flag in FLAGS {
             let mut context = context_for(&format!(
-                "common.security.plain.PlainLoginModule {flag} username=\"lc-user\" \
+                "org.apache.kafka.common.security.plain.PlainLoginModule {flag} username=\"lc-user\" \
                  password=\"lc-made-up\";"
             ));
             context.login().unwrap();
@@ -230,20 +230,23 @@ mod tests {
         }
     }
 
-    /// Java's class name is not a module of this client: a module is named by
-    /// its Rust module path, so the name Java's clients take fails as any
-    /// unknown name does.
+    /// A module is named by Java's class name, exactly: the Rust module path
+    /// of its translation is not a name of it, and fails as any unknown name
+    /// does.
     #[test]
-    fn test_java_class_name_is_not_a_login_module() {
-        const JAVA_NAME: &str = "org.apache.kafka.common.security.plain.PlainLoginModule";
-        assert_eq!(PlainLoginModule::NAME, "common.security.plain.PlainLoginModule");
+    fn test_only_the_java_class_name_is_a_login_module() {
+        const RUST_PATH: &str = "common.security.plain.PlainLoginModule";
+        assert_eq!(
+            PlainLoginModule::NAME,
+            "org.apache.kafka.common.security.plain.PlainLoginModule"
+        );
         assert!(new_login_module(PlainLoginModule::NAME).is_some());
-        assert!(new_login_module(JAVA_NAME).is_none());
+        assert!(new_login_module(RUST_PATH).is_none());
         for flag in FLAGS {
-            let mut context = context_for(&format!("{JAVA_NAME} {flag} username=\"lc-user\" password=\"lc-made-up\";"));
+            let mut context = context_for(&format!("{RUST_PATH} {flag} username=\"lc-user\" password=\"lc-made-up\";"));
             let error = context.login().unwrap_err();
             assert!(error.is_kafka_error(), "{error:?}");
-            assert_eq!(error.message(), format!("No LoginModule found for {JAVA_NAME}"));
+            assert_eq!(error.message(), format!("No LoginModule found for {RUST_PATH}"));
             assert_eq!(context.get_subject().public_credentials_count(), 0);
         }
     }
@@ -251,7 +254,7 @@ mod tests {
     /// A logout before any login is refused with the JDK's message.
     #[test]
     fn test_logout_before_login() {
-        let mut context = context_for("common.security.plain.PlainLoginModule required;");
+        let mut context = context_for("org.apache.kafka.common.security.plain.PlainLoginModule required;");
         assert_eq!(
             context.logout().unwrap_err().message(),
             "null subject - logout called before login"
@@ -299,7 +302,11 @@ mod tests {
 
     #[test]
     fn test_unknown_entry_name() {
-        let config = JaasConfig::new("KafkaClient", "common.security.plain.PlainLoginModule required;").unwrap();
+        let config = JaasConfig::new(
+            "KafkaClient",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required;",
+        )
+        .unwrap();
         let error = LoginContext::new("Other", None, Arc::new(NoCallbacks), &config).unwrap_err();
         assert_eq!(error.message(), "No LoginModules configured for Other");
     }
@@ -307,7 +314,7 @@ mod tests {
     #[test]
     fn test_debug_hides_the_credentials() {
         let mut context = context_for(
-            "common.security.plain.PlainLoginModule required username=\"lc-dbg-user\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"lc-dbg-user\" \
              password=\"lc-dbg-made-up\";",
         );
         context.login().unwrap();

@@ -86,7 +86,7 @@ impl TestProtocol {
 /// `admin` / `admin-secret` (see [`super::kafka_cluster`]).
 pub fn plain_jaas_config(username: &str, password: &str) -> String {
     format!(
-        "common.security.plain.PlainLoginModule required \
+        "org.apache.kafka.common.security.plain.PlainLoginModule required \
          username=\"{username}\" password=\"{password}\";"
     )
 }

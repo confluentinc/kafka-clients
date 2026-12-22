@@ -109,7 +109,7 @@ fn jaas_contexts(sasl_config: &SaslConfigs) -> HashMap<String, JaasContext> {
     HashMap::from([(sasl_config.mechanism.clone(), jaas_context)])
 }
 
-const PLAIN_LOGIN_MODULE: &str = "common.security.plain.PlainLoginModule";
+const PLAIN_LOGIN_MODULE: &str = "org.apache.kafka.common.security.plain.PlainLoginModule";
 
 /// Helper: create a Selector with SslChannelBuilder.
 fn create_ssl_selector(ca_cert_pem: &str) -> Selector {
@@ -401,6 +401,33 @@ async fn test_sasl_plaintext_connection() {
     selector.close().await;
 }
 
+/// Test: SASL_PLAINTEXT connection with the credentials in `sasl.username`
+/// and `sasl.password`, librdkafka's keys, in place of `sasl.jaas.config`.
+#[tokio::test]
+async fn test_sasl_plaintext_connection_with_username_and_password() {
+    let ctx = TestContext::new(ClusterConfig::default()).await;
+    let sasl_config = client_config(&[
+        (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+        ("sasl.username", SASL_USERNAME),
+        ("sasl.password", SASL_PASSWORD),
+    ]);
+    let channel_builder = ChannelBuilders::client_channel_builder(
+        SecurityProtocol::SaslPlaintext,
+        None,
+        Some(sasl_config.sasl_config()),
+        None,
+        "integration-test",
+        LogContext::empty(),
+    )
+    .unwrap();
+    let mut selector = Selector::with_defaults(Selector::NO_IDLE_TIMEOUT_MS, channel_builder);
+    let addr = parse_bootstrap_addr(ctx.sasl_plaintext_bootstrap_servers());
+
+    assert_serves_api_versions(&mut selector, addr).await;
+
+    selector.close().await;
+}
+
 /// Test: SASL_SSL connection — TLS + SASL combined.
 #[tokio::test]
 async fn test_sasl_ssl_connection() {
@@ -465,7 +492,7 @@ async fn test_sasl_wrong_credentials() {
 async fn test_sasl_unsupported_mechanism() {
     let sasl_config = sasl_client_config(
         "SCRAM-SHA-256",
-        "common.security.scram.ScramLoginModule",
+        "org.apache.kafka.common.security.scram.ScramLoginModule",
         SASL_USERNAME,
         SASL_PASSWORD,
     );

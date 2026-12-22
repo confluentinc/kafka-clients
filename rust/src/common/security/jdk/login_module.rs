@@ -78,9 +78,10 @@ pub(crate) trait LoginModule: Send + Sync {
 
 /// The login module `name`, as the JDK's `LoginContext` loads a class by
 /// reflection, or `None` when this crate has no such module. A module is
-/// named by its Rust module path written with dots
-/// (`common.security.plain.PlainLoginModule`), not by Java's class name, so a
-/// name starting with `org.apache.kafka.` finds none. A module a later
+/// named by Java's class name, exactly
+/// (`org.apache.kafka.common.security.plain.PlainLoginModule`), so that a
+/// `sasl.jaas.config` written for Java's clients works unchanged; no other
+/// spelling of it, such as its Rust module path, finds one. A module a later
 /// mechanism needs is added here.
 pub(crate) fn new_login_module(name: &str) -> Option<Box<dyn LoginModule>> {
     match name {

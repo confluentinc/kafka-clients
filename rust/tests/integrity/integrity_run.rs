@@ -137,9 +137,9 @@ impl LongRunConfig {
         if let (Some(user), Some(pass)) = (&self.sasl_username, &self.sasl_password) {
             let mechanism = props.entry("sasl.mechanism".to_string()).or_insert_with(|| "PLAIN".to_string());
             let module = if mechanism.starts_with("SCRAM") {
-                "common.security.scram.ScramLoginModule"
+                "org.apache.kafka.common.security.scram.ScramLoginModule"
             } else {
-                "common.security.plain.PlainLoginModule"
+                "org.apache.kafka.common.security.plain.PlainLoginModule"
             };
             let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
             props.insert(

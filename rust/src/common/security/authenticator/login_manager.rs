@@ -464,7 +464,7 @@ pub(crate) mod tests {
     /// by every test in the process.
     fn dynamic_plain_context(user: &str) -> Password {
         Password::new(format!(
-            "common.security.plain.PlainLoginModule required user=\"{user}\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required user=\"{user}\" \
              password=\"plain-made-up\";"
         ))
     }
@@ -630,7 +630,7 @@ pub(crate) mod tests {
     #[test]
     fn test_no_secret_is_printed() {
         let jaas = Password::new(
-            "common.security.plain.PlainLoginModule required username=\"lmt-print-user\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"lmt-print-user\" \
              password=\"lmt-print-made-up\";",
         );
         let configs = configs(

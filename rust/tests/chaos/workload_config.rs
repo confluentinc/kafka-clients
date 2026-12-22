@@ -56,10 +56,10 @@ pub fn security_props(protocol: SecurityProtocol, ca_cert_pem: &str) -> HashMap<
     props
 }
 
-/// The `sasl.jaas.config` line for `PlainLoginModule`.
+/// Java-style `sasl.jaas.config` line for `PlainLoginModule`.
 fn plain_jaas_config(username: &str, password: &str) -> String {
     format!(
-        "common.security.plain.PlainLoginModule required \
+        "org.apache.kafka.common.security.plain.PlainLoginModule required \
          username=\"{username}\" password=\"{password}\";"
     )
 }
@@ -197,7 +197,7 @@ mod tests {
     use super::*;
 
     const CA: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
-    const JAAS: &str = "common.security.plain.PlainLoginModule required \
+    const JAAS: &str = "org.apache.kafka.common.security.plain.PlainLoginModule required \
                         username=\"admin\" password=\"admin-secret\";";
 
     #[test]

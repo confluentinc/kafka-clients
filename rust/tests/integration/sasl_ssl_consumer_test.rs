@@ -63,7 +63,7 @@ impl Deserializer<Vec<u8>> for ByteArrayDeserializer {
 /// credentials. Mirrors Java's `sasl.jaas.config` for `PlainLoginModule`.
 fn plain_jaas_config(username: &str, password: &str) -> String {
     format!(
-        "common.security.plain.PlainLoginModule required \
+        "org.apache.kafka.common.security.plain.PlainLoginModule required \
          username=\"{username}\" password=\"{password}\";"
     )
 }

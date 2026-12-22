@@ -199,7 +199,7 @@ mod tests {
 
     fn plain_sasl_config() -> SaslConfigs {
         sasl_config(Some(
-            "common.security.plain.PlainLoginModule required username=\"alice\" password=\"secret\";",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"alice\" password=\"secret\";",
         ))
     }
 

@@ -53,7 +53,7 @@ use crate::ffi::ffi_guard;
 ///
 /// # Translation notes
 ///
-/// WARNING: `sasl.jaas.config` rejects Java class names and hides malformed tokens.
+/// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
 ///
 /// # Safety
 ///

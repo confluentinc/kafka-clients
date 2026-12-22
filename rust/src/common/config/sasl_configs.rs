@@ -26,6 +26,13 @@
 //! they are built (`CommonClientConfigs::post_validate_supported_sasl_mechanism`),
 //! so `sasl.mechanism=PLAIN` must be set explicitly.
 //!
+//! The credentials have two forms. `sasl.jaas.config` is Java's, kept so that a
+//! configuration written for Java's clients works here unchanged.
+//! `sasl.username` and `sasl.password` are librdkafka's, and have no Java
+//! counterpart: [`SaslConfigs::from_values`] turns them into the
+//! `sasl.jaas.config` entry Java's login framework reads, so nothing below the
+//! configuration knows which form was written.
+//!
 //! **Excluded Java constants (out of scope):**
 //! - All `SASL_KERBEROS_*` — Kerberos not supported
 //! - All `SASL_OAUTHBEARER_*` — OAuth not supported
@@ -42,6 +49,7 @@ use crate::common::config::config_def::{
     CaseInsensitiveValidString, ConfigDef, DefaultValue, Importance, ParsedValue, Range, Type, ValidList,
 };
 use crate::common::config::types::Password;
+use crate::common::security::plain::PlainLoginModule;
 
 // ---------------------------------------------------------------------------
 // Config key constants (matching Java SaslConfigs constant values)
@@ -63,10 +71,26 @@ impl SaslConfigs {
     /// JAAS login context parameters for SASL connections in the format used by
     /// JAAS configuration files.
     ///
-    /// The login module is named by its Rust module path written with dots,
-    /// `common.security.plain.PlainLoginModule`. Java's class name, which starts
-    /// with `org.apache.kafka.`, is rejected: "No LoginModule found for `<name>`".
+    /// The login module is named by Java's class name, exactly:
+    /// `org.apache.kafka.common.security.plain.PlainLoginModule`. This crate
+    /// has no such package; the name is kept so that a value written for
+    /// Java's clients works here unchanged.
     pub const SASL_JAAS_CONFIG: &str = "sasl.jaas.config";
+
+    /// Config key: `sasl.username`, librdkafka's key, with no Java
+    /// counterpart: the user name of a mechanism that logs in with a user
+    /// name and a password (PLAIN). Set with [`Self::SASL_PASSWORD`], in place
+    /// of [`Self::SASL_JAAS_CONFIG`].
+    ///
+    /// Defined as a `PASSWORD`, like [`Self::SASL_PASSWORD`], so the client's
+    /// values log prints `[hidden]` for it: librdkafka marks both keys
+    /// sensitive, and Java's form keeps the user name inside
+    /// `sasl.jaas.config`, itself a `PASSWORD`.
+    pub(crate) const SASL_USERNAME: &str = "sasl.username";
+
+    /// Config key: `sasl.password`, librdkafka's key, with no Java
+    /// counterpart: the password that goes with [`Self::SASL_USERNAME`].
+    pub(crate) const SASL_PASSWORD: &str = "sasl.password";
 
     /// The GSSAPI (Kerberos) mechanism name.
     pub const GSSAPI_MECHANISM: &str = "GSSAPI";
@@ -99,12 +123,14 @@ pub struct SaslConfigs {
     /// Corresponds to `sasl.mechanism`.
     pub(crate) mechanism: String,
 
-    /// The JAAS login configuration, `sasl.jaas.config`, which
-    /// `JaasContext::load_client_context` parses.
+    /// The JAAS login configuration, which
+    /// `JaasContext::load_client_context` parses: the value of
+    /// `sasl.jaas.config`, or the entry built from `sasl.username` and
+    /// `sasl.password` when those are set in its place.
     ///
     /// Example:
     /// ```text
-    /// common.security.plain.PlainLoginModule required
+    /// org.apache.kafka.common.security.plain.PlainLoginModule required
     ///     username="alice" password="secret";
     /// ```
     ///
@@ -149,16 +175,73 @@ impl SaslConfigs {
     /// value, which the logins are keyed on. An empty `sasl.jaas.config` is
     /// set, as in Java, where `JaasContext` then fails to parse it.
     ///
+    /// Without `sasl.jaas.config`, a `sasl.username` and a `sasl.password`
+    /// become the JAAS entry of the mechanism's login module
+    /// ([`Self::jaas_config_entry`]), so the login framework reads them as it
+    /// reads a value the user wrote. The client configurations refuse the two
+    /// forms together and one of the two keys alone
+    /// (`CommonClientConfigs::post_validate_sasl_username_password`).
+    ///
     /// # Errors
     ///
     /// [`Error::LocalIllegalState`] if a key's definition is missing or of
     /// another type, a defect of the definition rather than of the input.
     pub(crate) fn from_values(values: &mut ValuesReader<'_>) -> Result<SaslConfigs, Error> {
-        Ok(SaslConfigs {
-            mechanism: values.string(SaslConfigs::SASL_MECHANISM)?.to_string(),
-            jaas_config: values.password_or_null(SaslConfigs::SASL_JAAS_CONFIG)?.cloned(),
-            configs: values.configs_with_prefix("sasl."),
-        })
+        let mechanism = values.string(SaslConfigs::SASL_MECHANISM)?.to_string();
+        let mut jaas_config = values.password_or_null(SaslConfigs::SASL_JAAS_CONFIG)?.cloned();
+        let username = values.password_or_null(SaslConfigs::SASL_USERNAME)?;
+        let password = values.password_or_null(SaslConfigs::SASL_PASSWORD)?;
+        if jaas_config.is_none()
+            && let (Some(username), Some(password)) = (username, password)
+            && let Some(login_module) = SaslConfigs::username_password_login_module(&mechanism)
+        {
+            jaas_config = Some(SaslConfigs::jaas_config_entry(login_module, username.value(), password.value()));
+        }
+        Ok(SaslConfigs { mechanism, jaas_config, configs: values.configs_with_prefix("sasl.") })
+    }
+
+    /// The login module that logs in with a user name and a password under
+    /// `mechanism`, by the name `sasl.jaas.config` gives it, or `None` for a
+    /// mechanism that logs in another way. `sasl.username` and
+    /// `sasl.password` are read only for these mechanisms, as in librdkafka.
+    pub(crate) fn username_password_login_module(mechanism: &str) -> Option<&'static str> {
+        (mechanism == SaslConfigs::PLAIN_MECHANISM).then_some(PlainLoginModule::NAME)
+    }
+
+    /// The `sasl.jaas.config` value that gives `login_module` a `username` and
+    /// a `password`:
+    ///
+    /// ```text
+    /// <login_module> required username="<username>" password="<password>";
+    /// ```
+    ///
+    /// Both values are written as quoted strings that `JaasConfig` reads back
+    /// unchanged, whatever they hold: a backslash and a double quote are
+    /// escaped, and a line feed and a carriage return, which would end the
+    /// string, are written as `\n` and `\r`.
+    fn jaas_config_entry(login_module: &str, username: &str, password: &str) -> Password {
+        let mut entry = String::with_capacity(login_module.len() + username.len() + password.len() + 40);
+        entry.push_str(login_module);
+        entry.push_str(" required username=\"");
+        push_jaas_quoted(&mut entry, username);
+        entry.push_str("\" password=\"");
+        push_jaas_quoted(&mut entry, password);
+        entry.push_str("\";");
+        Password::new(entry)
+    }
+}
+
+/// Appends `value` to `entry` as the content of a double-quoted JAAS string
+/// (`java.io.StreamTokenizer`'s quoted string, as `JaasConfig` sets it up).
+fn push_jaas_quoted(entry: &mut String, value: &str) {
+    for c in value.chars() {
+        match c {
+            '\\' => entry.push_str("\\\\"),
+            '"' => entry.push_str("\\\""),
+            '\n' => entry.push_str("\\n"),
+            '\r' => entry.push_str("\\r"),
+            other => entry.push(other),
+        }
     }
 }
 
@@ -173,6 +256,9 @@ impl SaslConfigs {
     /// Java names each key by a public `SaslConfigs` constant; only the ones
     /// this crate already exports are referenced by name, the others are
     /// written as literals to add no public constant.
+    ///
+    /// After Java's keys come the two Java does not have, librdkafka's
+    /// `sasl.username` and `sasl.password`, both `PASSWORD`s.
     pub(crate) fn add_client_sasl_support(config: ConfigDef) -> ConfigDef {
         config
             .define(
@@ -370,12 +456,161 @@ impl SaslConfigs {
                 Importance::High,
             )
             .define("sasl.oauthbearer.header.urlencode", Type::Boolean, false, Importance::Low)
+            .define(SaslConfigs::SASL_USERNAME, Type::Password, DefaultValue::Null, Importance::High)
+            .define(SaslConfigs::SASL_PASSWORD, Type::Password, DefaultValue::Null, Importance::High)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
     use super::*;
+    use crate::common::config::abstract_config::{AbstractConfig, string_originals};
+    use crate::common::security::jaas_context::jaas_option;
+
+    static SASL_DEF: LazyLock<ConfigDef> = LazyLock::new(|| SaslConfigs::add_client_sasl_support(ConfigDef::new()));
+
+    /// The `sasl.*` settings a client reads from `props`, and the keys read.
+    fn sasl_configs(props: &[(&str, &str)]) -> (SaslConfigs, Vec<&'static str>) {
+        let props: HashMap<String, String> = props.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        let config = AbstractConfig::new(&SASL_DEF, string_originals(&props), false).unwrap();
+        let mut values = ValuesReader::new(&config);
+        let configs = SaslConfigs::from_values(&mut values).unwrap();
+        (configs, values.into_read_keys())
+    }
+
+    /// `sasl.username` and `sasl.password` become the PLAIN login module's
+    /// entry, named as Java names the module, and the login framework reads
+    /// the two options from it.
+    #[test]
+    fn test_username_and_password_become_the_plain_login_entry() {
+        let (user, pass) = ("alice", "wonderland");
+        let (configs, read) = sasl_configs(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_USERNAME, user),
+            (SaslConfigs::SASL_PASSWORD, pass),
+        ]);
+        let entry = configs.jaas_config.as_ref().expect("the entry is built");
+        assert_eq!(
+            entry.value(),
+            format!(
+                "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"{user}\" \
+                 password=\"{pass}\";"
+            )
+        );
+        assert_eq!(jaas_option(&configs, "username").as_deref(), Some(user));
+        assert_eq!(jaas_option(&configs, "password").as_deref(), Some(pass));
+        // Both keys are read, so a client marks them used, and both are among
+        // the values a login is keyed on.
+        for key in [SaslConfigs::SASL_USERNAME, SaslConfigs::SASL_PASSWORD] {
+            assert!(read.contains(&key), "{key}: {read:?}");
+            assert!(matches!(configs.configs.get(key), Some(Some(_))), "{key}");
+        }
+        // Both are `Password`s: no rendering of the settings shows either, and
+        // each prints as the values log prints it.
+        let rendered = format!("{configs:?} {:?}", configs.configs);
+        for (key, value) in [(SaslConfigs::SASL_USERNAME, user), (SaslConfigs::SASL_PASSWORD, pass)] {
+            assert!(!rendered.contains(value), "{key}: {rendered}");
+            let parsed = configs.configs.get(key).and_then(Option::as_ref).expect(key);
+            assert_eq!(parsed.to_string(), Password::HIDDEN, "{key}");
+        }
+    }
+
+    /// The two keys build an entry only when there is none to read and the
+    /// mechanism logs in with a user name and a password.
+    #[test]
+    fn test_username_and_password_without_an_entry_to_build() {
+        // `sasl.jaas.config` is kept as written.
+        let jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"bob\";";
+        let (configs, _) = sasl_configs(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_JAAS_CONFIG, jaas),
+            (SaslConfigs::SASL_USERNAME, "alice"),
+            (SaslConfigs::SASL_PASSWORD, "wonderland"),
+        ]);
+        assert_eq!(configs.jaas_config.as_ref().map(Password::value), Some(jaas));
+
+        // One key alone builds nothing.
+        for key in [SaslConfigs::SASL_USERNAME, SaslConfigs::SASL_PASSWORD] {
+            let (configs, _) = sasl_configs(&[(SaslConfigs::SASL_MECHANISM, "PLAIN"), (key, "x")]);
+            assert!(configs.jaas_config.is_none(), "{key}");
+        }
+
+        // Another mechanism, Java's default included, does not read the keys.
+        for mechanism in [None, Some("GSSAPI"), Some("OAUTHBEARER"), Some("plain")] {
+            let mut props = vec![
+                (SaslConfigs::SASL_USERNAME, "alice"),
+                (SaslConfigs::SASL_PASSWORD, "wonderland"),
+            ];
+            props.extend(mechanism.map(|m| (SaslConfigs::SASL_MECHANISM, m)));
+            let (configs, _) = sasl_configs(&props);
+            assert!(configs.jaas_config.is_none(), "{mechanism:?}");
+        }
+
+        // Neither key: nothing changes.
+        let (configs, _) = sasl_configs(&[(SaslConfigs::SASL_MECHANISM, "PLAIN")]);
+        assert!(configs.jaas_config.is_none());
+        assert_eq!(
+            SaslConfigs::username_password_login_module("PLAIN"),
+            Some(PlainLoginModule::NAME)
+        );
+        assert_eq!(SaslConfigs::username_password_login_module("SCRAM-SHA-256"), None);
+    }
+
+    /// Whatever a user name or a password holds, `JaasConfig` reads it back
+    /// from the built entry unchanged: the characters that end or escape a
+    /// quoted string, the ones that start a comment or end an entry outside
+    /// one, and text that looks like another option.
+    #[test]
+    fn test_jaas_config_entry_reads_back_unchanged() {
+        let values = [
+            "",
+            " ",
+            " leading and trailing ",
+            "plain",
+            "with \"double\" quotes",
+            "with 'single' quotes",
+            "ends with a backslash\\",
+            "\\",
+            "\\\\",
+            "\\\"",
+            "back\\slash",
+            "octal look-alike \\101 \\7 \\377",
+            "escape look-alikes \\n \\r \\t \\a \\b \\f \\v",
+            "line\nfeed",
+            "carriage\rreturn",
+            "both\r\nends",
+            "\n",
+            "tab\tand bell\u{7} and nul\u{0}",
+            "semi;colon",
+            "\"; password=\"injected",
+            "x\" password=\"y\" extra=\"z",
+            "// not a comment",
+            "/* not a comment */",
+            "# not a comment",
+            "key=value",
+            "caf\u{e9} \u{4e2d}\u{6587} \u{1f512} \u{ffff}",
+        ];
+        for username in values {
+            for password in values {
+                let entry = SaslConfigs::jaas_config_entry(PlainLoginModule::NAME, username, password);
+                let configs = SaslConfigs { jaas_config: Some(entry), ..SaslConfigs::default() };
+                let context =
+                    crate::common::security::JaasContext::load_client_context(&configs).unwrap_or_else(|error| {
+                        panic!("the entry of {username:?} and {password:?} does not parse: {error}")
+                    });
+                let entries = context.configuration_entries();
+                assert_eq!(entries.len(), 1, "{username:?} {password:?}");
+                assert_eq!(entries[0].get_login_module_name(), PlainLoginModule::NAME);
+                let options = entries[0].get_options();
+                assert_eq!(options.len(), 2, "{username:?} {password:?}: {:?}", options.keys());
+                assert_eq!(options.get("username").map(String::as_str), Some(username));
+                assert_eq!(options.get("password").map(String::as_str), Some(password));
+            }
+        }
+    }
 
     #[test]
     fn test_default() {
@@ -388,6 +623,8 @@ mod tests {
     fn test_config_key_constants() {
         assert_eq!(SaslConfigs::SASL_MECHANISM, "sasl.mechanism");
         assert_eq!(SaslConfigs::SASL_JAAS_CONFIG, "sasl.jaas.config");
+        assert_eq!(SaslConfigs::SASL_USERNAME, "sasl.username");
+        assert_eq!(SaslConfigs::SASL_PASSWORD, "sasl.password");
         assert_eq!(SaslConfigs::DEFAULT_SASL_MECHANISM, "GSSAPI");
         assert_eq!(SaslConfigs::GSSAPI_MECHANISM, "GSSAPI");
     }
@@ -397,7 +634,7 @@ mod tests {
     #[test]
     fn test_debug_redacts_jaas_config() {
         let jaas = Password::new(
-            "common.security.plain.PlainLoginModule required \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required \
              username=\"jaas-user\" password=\"jaas-S3cr3t-Pa55\";",
         );
         let config = SaslConfigs {

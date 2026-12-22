@@ -94,7 +94,7 @@ pub(crate) unsafe fn admin_client_config_ref<'a>(
 /// the default stderr logger, as creating a client does, so the warnings the configuration logs while
 /// it is built are not lost when it is created before any client; its clients do not log them again.
 ///
-/// WARNING: `sasl.mechanism` must be `PLAIN`.
+/// WARNING: only `sasl.mechanism=PLAIN`; `sasl.username` needs `sasl.password`.
 ///
 /// # Parameters
 ///

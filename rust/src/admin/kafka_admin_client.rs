@@ -8347,7 +8347,7 @@ mod tests {
             ("sasl.mechanism", "PLAIN"),
             (
                 "sasl.jaas.config",
-                "common.security.plain.PlainLoginModule required username=\"u\" \
+                "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" \
                  password=\"made-up\nS3cr3t\";",
             ),
         ]);

@@ -9551,7 +9551,7 @@ mod tests {
 
         let cases = [
             (
-                "common.security.plain.PlainLoginModule required username=\"u\" \
+                "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" \
                  password=\"made-up\nS3cr3t\";",
                 "Value not specified for key '[hidden]' in JAAS config",
             ),

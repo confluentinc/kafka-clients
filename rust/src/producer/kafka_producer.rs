@@ -920,7 +920,7 @@ impl<K, V> KafkaProducer<K, V> {
     /// Java's constructors without serializers are not translated: Rust cannot
     /// instantiate the class named by `key.serializer`.
     ///
-    /// WARNING: `sasl.jaas.config` rejects Java class names and hides malformed tokens.
+    /// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
     #[doc(alias = "org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map,Serializer,Serializer)")]
     pub fn new(
         config: ProducerConfig,
@@ -4996,7 +4996,7 @@ mod tests {
             ("sasl.mechanism".to_string(), "PLAIN".to_string()),
             (
                 "sasl.jaas.config".to_string(),
-                "common.security.plain.PlainLoginModule made-up-S3cr3t;".to_string(),
+                "org.apache.kafka.common.security.plain.PlainLoginModule made-up-S3cr3t;".to_string(),
             ),
         ]);
         let config = ProducerConfig::new(&props).expect("valid config");
@@ -10045,7 +10045,8 @@ mod tests {
             ("sasl.mechanism".to_string(), "PLAIN".to_string()),
             (
                 "sasl.jaas.config".to_string(),
-                "common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";".to_string(),
+                "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";"
+                    .to_string(),
             ),
         ]);
         let config = ProducerConfig::new(&props).expect("valid config");
@@ -10109,7 +10110,8 @@ mod tests {
             ("sasl.mechanism".to_string(), "PLAIN".to_string()),
             (
                 "sasl.jaas.config".to_string(),
-                "common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";".to_string(),
+                "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";"
+                    .to_string(),
             ),
         ]);
         let config = ProducerConfig::new(&props).expect("valid config");
