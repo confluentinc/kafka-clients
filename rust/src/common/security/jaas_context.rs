@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn test_load_client_context() {
         let context = JaasContext::load_client_context(&sasl_configs(Some(
-            "common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";",
         )))
         .unwrap();
         assert_eq!(context.name(), "KafkaClient");
@@ -620,7 +620,10 @@ mod tests {
         );
         let entries = context.configuration_entries();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].get_login_module_name(), "common.security.plain.PlainLoginModule");
+        assert_eq!(
+            entries[0].get_login_module_name(),
+            "org.apache.kafka.common.security.plain.PlainLoginModule"
+        );
         assert_eq!(entries[0].get_options().len(), 2);
     }
 
@@ -679,10 +682,10 @@ mod tests {
     #[test]
     fn test_no_secret_is_printed() {
         let malformed = [
-            "common.security.plain.PlainLoginModule required username=\"u\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" \
              password=\"made-up\nS3cr3t\";",
-            "common.security.plain.PlainLoginModule made-up-S3cr3t;",
-            "common.security.plain.PlainLoginModule required password=made-up-S3cr3t",
+            "org.apache.kafka.common.security.plain.PlainLoginModule made-up-S3cr3t;",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required password=made-up-S3cr3t",
         ];
         for jaas in malformed {
             let error = JaasContext::load_client_context(&sasl_configs(Some(jaas))).expect_err("malformed");
@@ -692,7 +695,7 @@ mod tests {
         }
 
         let context = JaasContext::load_client_context(&sasl_configs(Some(
-            "common.security.plain.PlainLoginModule required username=\"made-up-user\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"made-up-user\" \
              password=\"made-up-S3cr3t\";",
         )))
         .unwrap();

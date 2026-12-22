@@ -440,7 +440,7 @@ mod tests {
     }
 
     fn plain_jaas(options: &str) -> String {
-        format!("common.security.plain.PlainLoginModule required {options};")
+        format!("org.apache.kafka.common.security.plain.PlainLoginModule required {options};")
     }
 
     /// A PLAIN configuration whose user name is `user`. Each test uses its own

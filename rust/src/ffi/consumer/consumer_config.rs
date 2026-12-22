@@ -129,7 +129,7 @@ pub(crate) unsafe fn consumer_config_ref<'a>(
 ///
 /// # Translation notes
 ///
-/// WARNING: `sasl.mechanism` must be `PLAIN`.
+/// WARNING: only `sasl.mechanism=PLAIN`; `sasl.username` needs `sasl.password`.
 ///
 /// # Safety
 ///

@@ -35,10 +35,10 @@ use crate::common::security::jdk::{CallbackHandler, LoginModule, Subject};
 pub(crate) struct PlainLoginModule;
 
 impl PlainLoginModule {
-    /// The name by which `sasl.jaas.config` names the module: its Rust module
-    /// path, written with dots. Java's class name, which starts with
-    /// `org.apache.kafka.`, is not a module of this client.
-    pub(crate) const NAME: &str = "common.security.plain.PlainLoginModule";
+    /// The name by which `sasl.jaas.config` names the module: Java's class
+    /// name, exactly. This crate has no such package; the name is kept so that
+    /// a configuration written for Java's clients works here unchanged.
+    pub(crate) const NAME: &str = "org.apache.kafka.common.security.plain.PlainLoginModule";
 
     const USERNAME_CONFIG: &str = "username";
     const PASSWORD_CONFIG: &str = "password";

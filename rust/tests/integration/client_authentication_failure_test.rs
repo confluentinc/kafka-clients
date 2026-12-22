@@ -82,7 +82,7 @@ fn invalid_credentials_props(ctx: &TestContext) -> HashMap<String, String> {
         (
             "sasl.jaas.config".to_string(),
             format!(
-                "common.security.plain.PlainLoginModule required \
+                "org.apache.kafka.common.security.plain.PlainLoginModule required \
                  username=\"{SASL_USERNAME}\" password=\"anotherpassword\";"
             ),
         ),
@@ -247,7 +247,7 @@ fn malformed_jaas_props(ctx: &TestContext) -> HashMap<String, String> {
     props.insert(
         "sasl.jaas.config".to_string(),
         format!(
-            "common.security.plain.PlainLoginModule required \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required \
              username=\"malformed-jaas-user\" password=\"{MALFORMED_JAAS_PASSWORD}\""
         ),
     );

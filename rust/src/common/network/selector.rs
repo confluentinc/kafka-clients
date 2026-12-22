@@ -3352,7 +3352,7 @@ mod tests {
             let sasl_config = crate::common::config::SaslConfigs {
                 mechanism: "PLAIN".to_string(),
                 jaas_config: Some(crate::common::config::types::Password::new(format!(
-                    "common.security.plain.PlainLoginModule required {options};"
+                    "org.apache.kafka.common.security.plain.PlainLoginModule required {options};"
                 ))),
                 ..crate::common::config::SaslConfigs::default()
             };

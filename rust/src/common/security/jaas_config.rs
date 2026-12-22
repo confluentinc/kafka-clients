@@ -194,8 +194,8 @@ mod tests {
         type Valid<'a> = (&'a str, &'a str, LoginModuleControlFlag, &'a [(&'a str, &'a str)]);
         let valid: &[Valid<'_>] = &[
             (
-                "common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";",
-                "common.security.plain.PlainLoginModule",
+                "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";",
+                "org.apache.kafka.common.security.plain.PlainLoginModule",
                 Required,
                 &[("username", "u"), ("password", "p")],
             ),
@@ -292,15 +292,15 @@ mod tests {
         let cases = [
             // A raw line break ends the quoted password: Java reports the rest
             // of it as a key.
-            "common.security.plain.PlainLoginModule required username=\"u\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" \
              password=\"made-up\nS3cr3t\";",
-            "common.security.plain.PlainLoginModule required username=\"u\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" \
              password=\"made-up\rS3cr3t\";",
             // An unquoted password Java does not take.
-            "common.security.plain.PlainLoginModule required password=made-up/S3cr3t;",
-            "common.security.plain.PlainLoginModule required password made-up-S3cr3t;",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required password=made-up/S3cr3t;",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required password made-up-S3cr3t;",
             // A password where the control flag belongs.
-            "common.security.plain.PlainLoginModule made-up-S3cr3t password=\"x\";",
+            "org.apache.kafka.common.security.plain.PlainLoginModule made-up-S3cr3t password=\"x\";",
         ];
         for jaas in cases {
             let error = entries(jaas).expect_err("malformed");
@@ -315,7 +315,7 @@ mod tests {
     fn test_debug_prints_no_option_value() {
         let config = JaasConfig::new(
             "KafkaClient",
-            "common.security.plain.PlainLoginModule required username=\"made-up-user\" \
+            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"made-up-user\" \
              password=\"made-up-S3cr3t\";",
         )
         .unwrap();

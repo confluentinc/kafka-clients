@@ -470,9 +470,9 @@ impl PerfTestConfig {
 /// (`kafka-producer-perf-test.sh`) fails to authenticate with the wrong module.
 fn jaas_login_module(mechanism: &str) -> &'static str {
     if mechanism.starts_with("SCRAM") {
-        "common.security.scram.ScramLoginModule"
+        "org.apache.kafka.common.security.scram.ScramLoginModule"
     } else {
-        "common.security.plain.PlainLoginModule"
+        "org.apache.kafka.common.security.plain.PlainLoginModule"
     }
 }
 

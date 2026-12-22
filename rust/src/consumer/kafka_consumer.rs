@@ -149,7 +149,7 @@ where
     /// are not configuration keys. Only `group.protocol=consumer` (KIP-848) is
     /// supported.
     ///
-    /// WARNING: `sasl.jaas.config` rejects Java class names and hides malformed tokens.
+    /// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
     // `classic` fails with `LocalUnsupportedOperationError`, the class Java's
     // `ClassicKafkaConsumer` throws for a protocol feature it does not support
     // (consumer-threading.md §20). The deserializers are boxed once behind the
@@ -1140,7 +1140,7 @@ mod tests {
                 ("sasl.mechanism", "PLAIN"),
                 (
                     "sasl.jaas.config",
-                    "common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";",
+                    "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";",
                 ),
                 ("reconnect.backoff.ms", "10000"),
                 ("reconnect.backoff.max.ms", "10000"),
