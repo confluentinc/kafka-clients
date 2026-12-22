@@ -69,7 +69,7 @@ function saslAdmin(username) {
     'bootstrap.servers': /** @type {string} */ (SASL_PLAINTEXT),
     'security.protocol': 'SASL_PLAINTEXT',
     'sasl.mechanism': 'PLAIN',
-    'sasl.jaas.config': `common.security.plain.PlainLoginModule required username="${username}" password="${username}-secret";`,
+    'sasl.jaas.config': `org.apache.kafka.common.security.plain.PlainLoginModule required username="${username}" password="${username}-secret";`,
   });
 }
 

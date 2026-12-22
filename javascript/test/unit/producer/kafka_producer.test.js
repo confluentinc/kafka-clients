@@ -4235,7 +4235,7 @@ test("librdkafka and 1.x keys are inert: listed as unused, and linger.ms keeps J
     const script = `
     const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
     process.on('warning', (w) => console.log('warning', w.name, w.message));
-    const module = 'common.security.plain.PlainLoginModule';
+    const module = 'org.apache.kafka.common.security.plain.PlainLoginModule';
     const jaas = [
       module + ' required username="user" password="${JAAS_PASSWORD}";',
       module + ' required username="user" password="${JAAS_PASSWORD};',
