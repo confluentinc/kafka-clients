@@ -1689,6 +1689,8 @@ fn unit_command(unit: &Unit, library_paths: &[PathBuf]) -> Command {
 fn library_path_variable() -> &'static str {
     if cfg!(target_os = "macos") {
         "DYLD_FALLBACK_LIBRARY_PATH"
+    } else if cfg!(windows) {
+        "PATH"
     } else {
         "LD_LIBRARY_PATH"
     }

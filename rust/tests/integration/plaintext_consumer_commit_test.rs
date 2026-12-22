@@ -1491,8 +1491,16 @@ async fn commit_async_fails_when_coordinator_unavailable_during_close<F: Consume
         "All brokers should be shut down ({backend} backend)"
     );
 
+    // Java polls for 500 ms, in which the reconnection to the coordinator is
+    // refused and the coordinator becomes unknown. Windows retries a refused
+    // loopback connection for 2 seconds before it reports it.
+    let poll_timeout = if cfg!(windows) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(500)
+    };
     consumer
-        .poll(Duration::from_millis(500))
+        .poll(poll_timeout)
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: poll with every broker down should not fail: {e}"));
     let mut offsets = HashMap::new();

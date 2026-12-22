@@ -20,13 +20,15 @@
 # link; the package's native blocks build the release one), then builds the .NET solution and runs
 # the unit tests, which drive the mock clients, on net462 and net10.0, and on net10.0 against the
 # library's netstandard2.0 build too (Confluent.Kafka.UnitTests.NetStandard), all in that
-# platform's process, and then, on x64, the Native AOT check. The broker-backed tests do not run: they
-# need Linux containers, which the Windows agents do not run.
+# platform's process, and then, on x64, the Native AOT check and the tests against Kafka clusters:
+# the solution's Confluent.Kafka.IntegrationTests and the .NET arms of the Rust multilanguage suite,
+# over PLAINTEXT. Their clusters run in the Kafka test server (tools/kafka-test-server), a Java
+# program. The native Rust arms do not run on Windows.
 #
-# On a pull request the unit tests run through the test selection, as in the Linux and macOS jobs:
+# On a pull request the tests run through the test selection, as in the Linux and macOS jobs:
 # only the tests that the selection in the committed test-selection/ folder made for exactly this
-# working tree selects in its dotnet.solution section (rust/xtask/src/test_selection.rs); otherwise
-# every test runs.
+# working tree selects in its dotnet.solution and dotnet.grpc sections
+# (rust/xtask/src/test_selection.rs); otherwise every test runs.
 # The selection tasks run in xtask's test-selection binary, which builds on Windows, where xtask
 # itself does not.
 #
@@ -145,4 +147,53 @@ if ($Platform -eq 'x86') {
         Invoke-Native (Join-Path $aotOut 'AotSmoke.exe') @()
     }
     Write-Output "The Native AOT check passed on the library's net10.0 and netstandard2.0 builds ($Platform)"
+}
+
+# The tests against Kafka clusters, as dotnet/Makefile's test-dotnet and test-integration run them.
+if ($Platform -eq 'x64') {
+    Write-Output '== Kafka test server'
+    Install-Jdk
+    $testServer = Join-Path $repo 'tools\kafka-test-server'
+    $grpcServer = Join-Path $rust 'target\grpc-native\dotnet'
+    $integrationTests = Join-Path $repo 'dotnet\tests\Confluent.Kafka.IntegrationTests\Confluent.Kafka.IntegrationTests.csproj'
+    $failed = @()
+    Push-Location $rust
+    try {
+        # Gradle does nothing the second time.
+        foreach ($section in 'dotnet.solution', 'dotnet.grpc') {
+            Invoke-Retry {
+                Invoke-Native $selection @('selected-run', '-C', $testServer, '--section', $section, '--',
+                    (Join-Path $testServer 'gradlew.bat'), '--no-daemon', '--console=plain', 'installDist')
+            }
+        }
+
+        Write-Output "== Confluent.Kafka.IntegrationTests ($Platform)"
+        try {
+            Invoke-Native $selection (@('selected-run', '-C', $repo, '--section', 'dotnet.solution', '--dotnet', '--',
+                    $dotnet, 'test', $integrationTests, '--no-build', '-f', 'net10.0',
+                    '--blame-hang-timeout', '15m', '--blame-hang-dump-type', 'none') + $properties + @('{}'))
+        } catch {
+            Write-Output "$_"
+            $failed += 'Confluent.Kafka.IntegrationTests'
+        }
+
+        Write-Output "== The .NET arms of the multilanguage suite ($Platform)"
+        try {
+            Invoke-Native $selection (@('selected-run', '-C', $repo, '--section', 'dotnet.grpc', '--',
+                    $dotnet, 'build', (Join-Path $repo 'dotnet\grpc-server\Confluent.Kafka.GrpcServer.csproj'),
+                    '-f', 'net10.0', '-o', $grpcServer) + $properties)
+            # The features and the target of the native library built above, so only the tests compile.
+            Invoke-Native $selection @('selected-cargo-test', '--section', 'dotnet.grpc', '--',
+                '--locked', '--all-features', '--target', $triple, '--test', 'integration', '--', '__grpc_dotnet')
+        } catch {
+            Write-Output "$_"
+            $failed += 'the multilanguage suite'
+        }
+    } finally {
+        Pop-Location
+    }
+    if ($failed) {
+        throw "The tests against Kafka clusters failed: $($failed -join ', ') ($Platform)"
+    }
+    Write-Output "The selected tests against Kafka clusters passed ($Platform)"
 }
