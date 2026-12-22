@@ -1376,7 +1376,7 @@ static void run_test() {
         char jaas_config[512];
         if (sasl_enabled) {
             snprintf(jaas_config, sizeof(jaas_config),
-                "common.security.plain.PlainLoginModule required \n\tusername=\"%s\" \n\tpassword=\"%s\";",
+                "org.apache.kafka.common.security.plain.PlainLoginModule required \n\tusername=\"%s\" \n\tpassword=\"%s\";",
                 SASL_USERNAME, SASL_PASSWORD);
             kafka_Map_put(properties, (void*)"security.protocol", (void*)SECURITY_PROTOCOL);
             kafka_Map_put(properties, (void*)"sasl.mechanism", (void*)SASL_MECHANISM);
