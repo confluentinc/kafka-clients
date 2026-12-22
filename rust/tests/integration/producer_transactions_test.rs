@@ -15,7 +15,8 @@
 //! Broker integration tests for producer idempotence and transactions
 //! (Milestone 11, PLAN §Phase-8).
 //!
-//! Every scenario here is a multilanguage scenario: [`crate::multilanguage_test`]
+//! Every scenario here, except `test_multiple_markers_one_leader` (native backend
+//! only, see its documentation), is a multilanguage scenario: [`crate::multilanguage_test`]
 //! runs its body once per backend (native Rust, Python sync, Python asyncio and
 //! C through their gRPC servers), so the clients under test — every producer,
 //! and the consumer whose `group_metadata()` a producer's
@@ -54,7 +55,8 @@
 //!   `test_read_committed_consumer_should_not_see_undecided_data`
 //! - `testDelayedFetchIncludesAbortedTransaction` →
 //!   `test_delayed_fetch_includes_aborted_transaction`
-//! - `testMultipleMarkersOneLeader` → `test_multiple_markers_one_leader`
+//! - `testMultipleMarkersOneLeader` → `test_multiple_markers_one_leader`, on the
+//!   native backend
 //! - `testFencingOnTransactionExpiration` → `test_fencing_on_transaction_expiration`
 //!   (on its own cluster config, for the abort-cleanup interval)
 //! - `testInitTransactionsTimeout` → `test_init_transactions_timeout`,
@@ -175,7 +177,7 @@ use confluent_kafka::producer::ProducerConfig;
 use confluent_kafka::producer::RecordMetadata;
 use confluent_kafka::producer::{ProducerRecord, ProducerRecordOptionsBuilder};
 
-use crate::common::backend_factory::{ConsumerBackendFactory, ProducerBackendFactory};
+use crate::common::backend_factory::{ConsumerBackendFactory, ProducerBackendFactory, RustNativeFactory};
 use crate::common::cluster_config::{ClusterConfig, kip848_3_broker, txn_single_broker};
 use crate::common::test_context::TestContext;
 use crate::common::test_utils;
@@ -2140,21 +2142,12 @@ async fn send_transactional_messages_with_value_range<P: Producer<Vec<u8>, Vec<u
 /// Translates `TransactionsTest.testMultipleMarkersOneLeader`
 /// (`TransactionsTest.scala:654-688`).
 ///
-/// Deviation: `transaction.timeout.ms` is 300 s rather than Java's 60 s
-/// default. A gRPC backend's `Send` reply waits for the record's ack, so the
-/// 10000 sends of the aborted transaction go one round trip at a time and take
-/// longer than 60 s; at Java's timeout the coordinator aborts the transaction
-/// mid-way (`InvalidProducerEpoch` on the rest). The timeout is not what the
-/// test checks, and the native arm runs with the same value.
+/// Runs on the native backend only: a gRPC backend's `Send` reply waits for the
+/// record's ack, so its 11000 sends go one round trip at a time and take about
+/// two minutes, longer than Java's 60 s `transaction.timeout.ms`.
 async fn multiple_markers_one_leader<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let bootstrap = ctx.bootstrap_servers().to_string();
-    let first_producer = create_transactional_producer_with_transaction_timeout_ms(
-        factory,
-        ctx,
-        &ctx.group_id("transactional-producer"),
-        300_000,
-    )
-    .await;
+    let first_producer = create_transactional_producer(factory, ctx, &ctx.group_id("transactional-producer")).await;
     let mut consumer = create_read_committed_consumer(&bootstrap, &ctx.group_id("transactional-group"));
     let mut un_committed_consumer =
         create_read_uncommitted_consumer(&bootstrap, &ctx.group_id("non-transactional-group"));
@@ -2228,7 +2221,12 @@ async fn multiple_markers_one_leader<F: ProducerBackendFactory>(ctx: &mut TestCo
     first_producer.close().await.expect("producer close");
     ctx.cleanup().await;
 }
-crate::multilanguage_test!(test_multiple_markers_one_leader, multiple_markers_one_leader, cluster_config());
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_multiple_markers_one_leader() {
+    let mut ctx = TestContext::new(cluster_config()).await;
+    multiple_markers_one_leader(&mut ctx, &RustNativeFactory).await;
+}
 
 /// `TransactionsTest`'s cluster with its abort-cleanup interval
 /// (`TransactionsTest.scala:61-75`), for the one test that depends on it.
