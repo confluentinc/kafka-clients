@@ -63,6 +63,9 @@ pub enum BackendKind {
     Dotnet,
     /// The .NET binding's asynchronous clients (`AsyncKafkaConsumer`, ...).
     DotnetAsync,
+    /// The Node.js binding (`javascript/grpc-server/grpc_server.js`). Serves
+    /// `ProducerService`, `ConsumerService` and `AdminService`, every RPC of each.
+    Js,
 }
 
 impl BackendKind {
@@ -73,6 +76,7 @@ impl BackendKind {
             BackendKind::C => "c",
             BackendKind::Dotnet => "dotnet",
             BackendKind::DotnetAsync => "dotnet_async",
+            BackendKind::Js => "javascript",
         }
     }
 
@@ -91,6 +95,14 @@ impl BackendKind {
     /// kinds run the same server, and `CONSUMER_FLAVOR` is set explicitly to
     /// pick the sync or async servicers, so a value inherited from the test
     /// process cannot change the flavor.
+    /// JavaScript runs the checked-in `javascript/grpc-server/grpc_server.js` with `node`
+    /// (`MULTILANG_NODE` overrides it) against the addon built in
+    /// `javascript/native/build/Release` and the library compiled into
+    /// `javascript/dist` (both `make -C javascript build`); the gRPC packages
+    /// (`@grpc/grpc-js`, `@grpc/proto-loader`) are the devDependencies `npm ci`
+    /// installs in `javascript/node_modules`, which Node finds by walking up
+    /// from the server's directory. The server loads the `.proto` files at runtime
+    /// from `GRPC_PROTO_DIR`.
     fn native_command(self) -> (Command, &'static str) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         match self {
@@ -149,6 +161,38 @@ impl BackendKind {
                 };
                 command.env("CONSUMER_FLAVOR", flavor);
                 (command, make_target)
+            },
+            BackendKind::Js => {
+                const TARGET: &str = "build-grpc-native-javascript";
+                let node = std::env::var_os("MULTILANG_NODE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("node"));
+                let javascript = root.join("../javascript");
+                require_native_artifact(self, &node, TARGET);
+                require_native_artifact(
+                    self,
+                    &javascript.join("native/build/Release/confluent-kafka-javascript.node"),
+                    TARGET,
+                );
+                require_native_artifact(self, &javascript.join("dist/producer/index.js"), TARGET);
+                // What grpc_server.js loads: Node resolves `require` by walking
+                // up from the server's directory (javascript/grpc-server) to
+                // javascript/node_modules, before any NODE_PATH.
+                for package in ["@grpc/grpc-js", "@grpc/proto-loader"] {
+                    let path = javascript.join("node_modules").join(package);
+                    assert!(
+                        path.exists(),
+                        "{} native gRPC backend: {} does not exist. Run `npm ci` in javascript/.",
+                        self.label(),
+                        path.display(),
+                    );
+                }
+
+                let mut command = Command::new(node);
+                command
+                    .arg(javascript.join("grpc-server/grpc_server.js"))
+                    .env("GRPC_PROTO_DIR", root.join("multilanguage-test-server/proto"));
+                (command, TARGET)
             },
         }
     }

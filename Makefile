@@ -13,7 +13,13 @@
 
 .PHONY: build build-all devel-build test-server submodules init init-hooks \
 	test test-integration-perf verify verify-commit verify-commit-checks bump-version \
-	select-tests pre-push-test-selection clean-test-selection clean
+	select-tests pre-push-test-selection clean-test-selection clean \
+	build-javascript test-javascript test-javascript-except-grpc-arm test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
+	test-javascript-macos verify-javascript-macos test-javascript-bun test-javascript-deno \
+	build-grpc-native-javascript test-integration-javascript \
+	test-integration-javascript-ssl test-integration-javascript-sasl-ssl \
+	chaos-javascript \
+	pack-javascript package-check-javascript
 
 build: init-hooks build-all
 
@@ -60,11 +66,13 @@ init-hooks:
 	@chmod +x .githooks/pre-commit .githooks/pre-push
 
 # The Rust tests with every feature compiled (the native-Rust ones; the gRPC
-# arms run with their binding), then the C and Python tests.
+# arms run with their binding), then the C and Python tests, and the Node.js
+# client's tests that need no broker (test-javascript-unit).
 test: submodules
 	$(MAKE) -C rust test-all-features
 	$(MAKE) -C c test
 	$(MAKE) -C python test
+	$(MAKE) test-javascript-unit
 
 # The Rust, Python and .NET performance suites, one after the other: they
 # assert latency budgets, so each needs the machine to itself.
@@ -73,13 +81,17 @@ test-integration-perf:
 	$(MAKE) -C python test-performance
 	$(MAKE) -C dotnet test-integration-perf-dotnet
 
-# The whole gate: the release builds, the Rust checks, the tests, and the
-# Python binding's checks (mypy --strict and the static checks). It runs no
-# .NET target: `make -C dotnet verify` is the .NET gate.
+# The whole gate: the release builds, the Rust checks, the tests, the Python
+# binding's checks (mypy --strict and the static checks) and the Node.js
+# client's rule linter and its own tests (lint-javascript,
+# test-lint-javascript). It runs no .NET target: `make -C dotnet verify` is
+# the .NET gate.
 verify: build
 	$(MAKE) -C rust format-check check-generated lint
 	$(MAKE) test
 	$(MAKE) -C python check
+	$(MAKE) lint-javascript
+	$(MAKE) test-lint-javascript
 
 # The pre-commit hook's verification. It first selects the tests the changes
 # since the last commit can affect into its own .test-selection-commit.json
@@ -99,14 +111,155 @@ verify-commit-checks: submodules
 	$(MAKE) -C rust format-check check-generated lint test-integration
 	$(MAKE) -C c test
 
-# `make bump-version VERSION=0.3.0-rc.1 [PYTHON_VERSION=...] [DOTNET_VERSION=...]`
-# bumps the versions of the Rust crate, the Python wheels and the .NET package,
-# and releases the [Unreleased] section of the Rust, Python and .NET changelogs, after
-# an agent (AGENT, AGENT_MODEL, as for the test selection below) has filled in
-# their missing entries; `BUMP_VERSION_FLAGS=--no-agent` releases them as they
-# are: see rust/Makefile. VERSION, PYTHON_VERSION and DOTNET_VERSION reach the
-# sub-make through its environment (make passes command-line variables down);
-# this recipe never pastes them in.
+# ── The Node.js client ───────────────────────────────────────────────────
+#
+# The Node.js client (javascript/). `verify` runs its build, its rule linter,
+# its format check, its type checks (of the sources and of the tests) and its
+# unit tests (test-javascript-unit, through `test`, and lint-javascript), so it
+# needs Node.js 22.14 or newer and `npm ci` in
+# javascript/ first (typescript and eslint are devDependencies); its
+# broker-backed tests and gRPC arms run in CI's own jobs
+# (test-javascript-except-grpc-arm, test-integration-javascript and
+# verify-javascript-macos, in .semaphore/semaphore.yml). Its build is the
+# addon and the TypeScript library. javascript/Makefile expects the Rust library
+# already built, so these targets build it first.
+build-javascript:
+	$(MAKE) -C rust build-all-features
+	$(MAKE) -C javascript build
+
+# The Node.js client's static, unit and typing tests, its broker-backed test
+# against a scratch broker it starts with docker (or KAFKA_BOOTSTRAP_SERVERS
+# when set), then the gRPC multilanguage arm (see
+# test-integration-javascript), as python/'s and c/'s `test` end with theirs. The
+# build needs the devDependencies (`npm ci` in javascript/): typescript compiles
+# the library (javascript/src/**/*.ts -> javascript/dist/).
+test-javascript: build-javascript
+	$(MAKE) -C javascript test
+
+# test-javascript without the gRPC multilanguage arm, as c/'s and python/'s
+# `verify-except-grpc-arm` are: the CI job "verify-javascript (Linux amd64) —
+# plaintext". CI runs the arm in "verify-javascript (Linux amd64) — plaintext
+# gRPC arm" (test-integration-javascript), the rule linter in
+# "lint-javascript (Linux amd64)" (lint-javascript) and its tests in
+# "test-lint-javascript (Linux amd64)" (test-lint-javascript): in one job, they
+# took longer than its 30 minutes.
+test-javascript-except-grpc-arm: build-javascript
+	$(MAKE) -C javascript test-except-grpc-arm
+
+# The Node.js client's tests that need no broker, the part of `test` (and so
+# of `verify`): the static tests (header conformance, the package layout, the
+# release scripts), the unit tests, the memory probes (test-memory), and the
+# type checks, `tsc --strict` over the sources (the build), over the type
+# tests (test-typing, against the compiled declarations), over every test
+# file (typecheck-tests) and over every example (typecheck-examples), with the
+# interface check of the declarations and the exports map against the
+# committed API report (check-api). The type check of
+# the tests reads the compiled declarations, so it runs here, in the one
+# sub-make that builds dist/, never beside it: under `make -j` a second build
+# would delete dist/ while these tests read it.
+test-javascript-unit: build-javascript
+	$(MAKE) -C javascript test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples
+
+# macOS variant of test-javascript: the unit and memory tests only, as
+# python/'s `verify-macos` runs pytest test/unit only.
+test-javascript-macos: build-javascript
+	$(MAKE) -C javascript test-unit test-memory
+
+# The Node.js client's unit and broker-backed tests on Bun and on Deno
+# (javascript/'s test-bun and test-deno): CI's "verify-javascript (Linux amd64)
+# — bun" and "— deno" jobs. Each needs `npm ci` in javascript/ and its runtime
+# on PATH, or BUN or DENO naming it; Node.js still builds the addon.
+test-javascript-bun: build-javascript
+	$(MAKE) -C javascript test-bun
+
+test-javascript-deno: build-javascript
+	$(MAKE) -C javascript test-deno
+
+# The Node.js client's rule linter (ESLint, javascript/eslint.config.cjs, and
+# the runner, javascript/scripts/lint_rules.js) and the format check; in
+# test-lint-javascript, the linter's own tests (Jest's lint project). CI runs
+# them in two jobs, so a finding of the rules and a broken linter test fail
+# apart. ESLint is a devDependency, so `npm ci` in javascript/ first, as for
+# the build. Both read the bindings header and the committed Java index
+# (javascript/java-index.json, `cargo xtask java-index`), not the kafka
+# submodule. The header comes from a check build (rust/Makefile `header`), not
+# a release build: the same bytes, a third of the time, and nothing when a
+# build has made it since the last source edit. Neither builds or reads
+# javascript/dist/, so they may run beside the tests; the type check of the
+# tests, which needs dist/, is in test-javascript-unit.
+lint-javascript:
+	$(MAKE) -C rust header
+	$(MAKE) -C javascript lint-rules format-check
+
+test-lint-javascript:
+	$(MAKE) -C rust header
+	$(MAKE) -C javascript test-lint
+
+# Every Node.js check on one machine: the tests with the gRPC arm, the rule
+# linter and its tests. CI runs them in four jobs (see
+# test-javascript-except-grpc-arm).
+verify-javascript: test-javascript lint-javascript test-lint-javascript
+
+# macOS verify-javascript: the unit tests, then the gRPC multilanguage arm, as
+# python/'s `verify-macos` does.
+verify-javascript-macos: test-javascript-macos
+	$(MAKE) test-integration-javascript
+
+# What the gRPC server of the `__grpc_js` arm needs: the addon, the compiled
+# library and the gRPC packages `npm ci` installs in javascript/node_modules. The
+# server itself runs from javascript/grpc-server/
+# (rust/tests/common/backend_pool.rs).
+build-grpc-native-javascript: build-javascript
+	$(MAKE) -C javascript grpc-native
+
+# The `__grpc_js` arm, the producer, consumer and admin scenarios: the Rust
+# harness runs the gRPC server and the Kafka test server as child processes. Part
+# of `verify-javascript` (through javascript/'s `test`), not of `verify`. CI runs it in
+# "verify-javascript (Linux amd64) — plaintext gRPC arm".
+test-integration-javascript: build-javascript
+	$(MAKE) -C javascript test-integration-grpc
+
+# The same arm over the SSL / SASL_SSL listeners, which INTEGRATION_TEST_PROTOCOL
+# selects (rust/tests/common/test_context.rs), as python/'s and c/'s
+# `test-integration-ssl` and `test-integration-sasl-ssl` do. They also run the Node.js client's own broker-backed tests
+# over SSL and mTLS, and over SASL_PLAINTEXT and SASL_SSL with the
+# StandardAuthorizer (javascript/'s test-integration-ssl and
+# test-integration-sasl, each against a broker of its own).
+test-integration-javascript-ssl:
+	INTEGRATION_TEST_PROTOCOL=ssl $(MAKE) test-integration-javascript
+	$(MAKE) -C javascript test-integration-ssl
+test-integration-javascript-sasl-ssl:
+	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(MAKE) test-integration-javascript
+	$(MAKE) -C javascript test-integration-sasl
+
+# The chaos runs of the Node.js producer and consumer (rust/Makefile
+# `chaos-javascript`). Long and destructive to their own cluster, so not part of
+# `verify`; .semaphore/chaos-javascript.yml runs them as a scheduled task.
+chaos-javascript: build-grpc-native-javascript test-server
+	$(MAKE) -C rust chaos-javascript
+
+# The npm packages of the Node.js client, with this machine's addon only:
+# pack-javascript packs them into javascript/build/pack, and
+# package-check-javascript packs them, then installs them into a fresh project
+# and runs the smoke program there. See javascript/Makefile; the release
+# packages are built by release.yml's "Release (JavaScript):" blocks.
+pack-javascript:
+	$(MAKE) -C rust build-all-features
+	$(MAKE) -C javascript pack
+
+package-check-javascript:
+	$(MAKE) -C rust build-all-features
+	$(MAKE) -C javascript pack-check
+
+# `make bump-version VERSION=0.3.0-rc.1 [PYTHON_VERSION=...] [DOTNET_VERSION=...]
+# [JAVASCRIPT_VERSION=...]` bumps the versions of the Rust crate, the Python
+# wheels, the .NET package and the Node.js package, and releases the
+# [Unreleased] section of the Rust, Python and .NET changelogs, after an agent
+# (AGENT, AGENT_MODEL, as for the test selection below) has filled in their
+# missing entries; `BUMP_VERSION_FLAGS=--no-agent` releases them as they are:
+# see rust/Makefile. VERSION, PYTHON_VERSION, DOTNET_VERSION and
+# JAVASCRIPT_VERSION reach the sub-make through its environment (make passes
+# command-line variables down); this recipe never pastes them in.
 bump-version:
 	$(MAKE) -C rust bump-version AGENT="$(AGENT)" AGENT_MODEL="$(AGENT_MODEL)"
 
