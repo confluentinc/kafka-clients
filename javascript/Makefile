@@ -244,7 +244,7 @@ test-server:
 	  $(MAKE) -C $(RUST_PROJECT_ROOT) test-server; \
 	fi
 
-# The same for the SSL and SASL tests, which never use KAFKA_BOOTSTRAP_SERVERS.
+# The same for the SSL and SASL tests, whose clusters are always the test server's.
 test-server-secure:
 	@if [ -z "$$KAFKA_TEST_SERVER_ADDRESS" ]; then \
 	  $(MAKE) -C $(RUST_PROJECT_ROOT) test-server; \
