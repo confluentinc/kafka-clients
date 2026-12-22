@@ -757,8 +757,8 @@ def check_admin_credentials(conf):
     ]
     raise FatalStartupError(
         "security.protocol={!r} / sasl.mechanism={!r} require credentials, but "
-        "sasl.jaas.config {}: could not extract {}. Expected JAAS form: "
-        "sasl.jaas.config=common.security.plain."
+        "sasl.jaas.config {}: could not extract {}. Expected Java JAAS form: "
+        "sasl.jaas.config=org.apache.kafka.common.security.plain."
         "PlainLoginModule required username=\"KEY\" password=\"SECRET\"; "
         "Restarting will not fix this.".format(
             conf.get("security.protocol", ""), conf.get("sasl.mechanism", ""),
