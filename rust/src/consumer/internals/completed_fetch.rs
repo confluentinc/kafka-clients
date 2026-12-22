@@ -675,7 +675,7 @@ impl CompletedFetch {
             on_drain_for_test: None,
             initialized: false,
             // DIAGNOSTIC: stamp construction time only when fetch_diag is on.
-            created_at: log::log_enabled!(target: "fetch_diag", log::Level::Info).then(std::time::Instant::now),
+            created_at: log::log_enabled!(target: "fetch_diag", log::Level::Trace).then(std::time::Instant::now),
         }
     }
 
