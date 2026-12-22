@@ -287,6 +287,50 @@ impl CommonClientConfigs {
         Ok(())
     }
 
+    /// Rust-only, no Java counterpart: `sasl.mechanisms`, librdkafka's name
+    /// for the key Java calls `sasl.mechanism`, is read as that key.
+    ///
+    /// It runs on the properties as they are given, before they are parsed.
+    /// The alias is taken out and, when `sasl.mechanism` is absent, its value
+    /// is kept under that name, so every later reader, check and log line
+    /// sees Java's key only, as does a reader of the configuration's
+    /// originals. librdkafka reads the two names into one property, so both
+    /// may be given when they name the same mechanism; naming two mechanisms
+    /// is refused, so that neither is silently dropped. An alias without a
+    /// value is no alias.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] `sasl.mechanism and sasl.mechanisms cannot name
+    /// different mechanisms`.
+    pub(crate) fn pre_process_sasl_mechanisms(mut originals: ConfigMap) -> Result<ConfigMap, Error> {
+        let Some(alias) = originals.remove(SaslConfigs::SASL_MECHANISMS).flatten() else {
+            return Ok(originals);
+        };
+        match originals.get(SaslConfigs::SASL_MECHANISM) {
+            None => {
+                originals.insert(SaslConfigs::SASL_MECHANISM.to_string(), Some(alias));
+            },
+            // The definition trims a string when it parses it, so the two
+            // names are compared trimmed the same way (`ConfigDef::trim`,
+            // Java's `String.trim()`).
+            Some(mechanism) => {
+                let same = mechanism.as_ref().is_some_and(|mechanism| {
+                    crate::common::config::ConfigDef::trim(&mechanism.to_string())
+                        == crate::common::config::ConfigDef::trim(&alias.to_string())
+                });
+                if !same {
+                    return Err(Error::config_message(format!(
+                        "{} and {} cannot name different mechanisms",
+                        SaslConfigs::SASL_MECHANISM,
+                        SaslConfigs::SASL_MECHANISMS
+                    )));
+                }
+            },
+        }
+        Ok(originals)
+    }
+
     /// Java's `postValidateSaslMechanismConfig`: a SASL `security.protocol`
     /// needs a non-empty `sasl.mechanism`.
     ///
@@ -589,6 +633,78 @@ mod tests {
         let config = AbstractConfig::new(&SASL_DEF, props(entries), false)?;
         CommonClientConfigs::post_validate_sasl_username_password(&config)?;
         Ok(config)
+    }
+
+    /// Rust-only (`pre_process_sasl_mechanisms`): `sasl.mechanisms` is taken
+    /// out of the properties and read as `sasl.mechanism`.
+    #[test]
+    fn test_pre_process_sasl_mechanisms() {
+        let run = |entries: &[(&str, &str)]| CommonClientConfigs::pre_process_sasl_mechanisms(props(entries));
+        let mechanism = |originals: &ConfigMap| {
+            assert!(!originals.contains_key(SaslConfigs::SASL_MECHANISMS), "{originals:?}");
+            originals
+                .get(SaslConfigs::SASL_MECHANISM)
+                .map(|value| value.as_ref().map(ToString::to_string))
+        };
+
+        // No alias: the properties are unchanged.
+        let unchanged = props(&[(SaslConfigs::SASL_MECHANISM, "PLAIN"), ("client.id", "a")]);
+        assert_eq!(
+            CommonClientConfigs::pre_process_sasl_mechanisms(unchanged.clone()).unwrap(),
+            unchanged
+        );
+        assert_eq!(mechanism(&run(&[]).unwrap()), None);
+
+        // The alias alone becomes the key, with its value as given.
+        assert_eq!(
+            mechanism(&run(&[(SaslConfigs::SASL_MECHANISMS, " PLAIN")]).unwrap()),
+            Some(Some(" PLAIN".to_string()))
+        );
+
+        // Both names, one mechanism: the key keeps its own value.
+        let both = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, " PLAIN "),
+        ]);
+        assert_eq!(mechanism(&both.unwrap()), Some(Some("PLAIN".to_string())));
+
+        // The comparison trims what the definition trims (`ConfigDef::trim`):
+        // a control character goes, a no-break space stays.
+        let control = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, "PLAIN\u{1F}"),
+        ]);
+        assert_eq!(mechanism(&control.unwrap()), Some(Some("PLAIN".to_string())));
+        let no_break_space = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, "PLAIN\u{A0}"),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            no_break_space.to_string(),
+            "ConfigError: sasl.mechanism and sasl.mechanisms cannot name different mechanisms"
+        );
+
+        // Two mechanisms, and a key set to no value beside the alias.
+        const DIFFERENT: &str = "ConfigError: sasl.mechanism and sasl.mechanisms cannot name different mechanisms";
+        let error = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, "SCRAM-SHA-256"),
+        ])
+        .unwrap_err();
+        assert!(error.is_config_error(), "{error:?}");
+        assert_eq!(error.to_string(), DIFFERENT);
+        let mut null_key = props(&[(SaslConfigs::SASL_MECHANISMS, "PLAIN")]);
+        null_key.insert(SaslConfigs::SASL_MECHANISM.to_string(), None);
+        let error = CommonClientConfigs::pre_process_sasl_mechanisms(null_key).unwrap_err();
+        assert_eq!(error.to_string(), DIFFERENT);
+
+        // An alias without a value is taken out and names nothing.
+        let mut null_alias = props(&[("client.id", "a")]);
+        null_alias.insert(SaslConfigs::SASL_MECHANISMS.to_string(), None);
+        let resolved = CommonClientConfigs::pre_process_sasl_mechanisms(null_alias).unwrap();
+        assert_eq!(mechanism(&resolved), None);
+        assert_eq!(resolved, props(&[("client.id", "a")]));
     }
 
     /// Rust-only (`post_validate_sasl_username_password`): under a SASL

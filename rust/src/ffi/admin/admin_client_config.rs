@@ -94,7 +94,7 @@ pub(crate) unsafe fn admin_client_config_ref<'a>(
 /// the default stderr logger, as creating a client does, so the warnings the configuration logs while
 /// it is built are not lost when it is created before any client; its clients do not log them again.
 ///
-/// WARNING: only `sasl.mechanism=PLAIN`; `sasl.username` needs `sasl.password`.
+/// WARNING: only `sasl.mechanism(s)=PLAIN`; `sasl.username` needs `sasl.password`.
 ///
 /// # Parameters
 ///
@@ -103,7 +103,8 @@ pub(crate) unsafe fn admin_client_config_ref<'a>(
 /// # Errors
 ///
 /// - `kafka_common_Error_is_config_error` if a value fails to parse or validate, or a SASL
-///   `security.protocol` has an empty `sasl.mechanism` or one other than `PLAIN`
+///   `security.protocol` has an empty `sasl.mechanism` or one other than `PLAIN`, or
+///   `sasl.mechanism` and `sasl.mechanisms` name different mechanisms
 ///
 /// # Safety
 ///

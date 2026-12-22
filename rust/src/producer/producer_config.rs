@@ -1103,7 +1103,7 @@ impl ProducerConfig {
     ///
     /// # Translation notes
     ///
-    /// WARNING: only `sasl.mechanism=PLAIN`; `sasl.username` needs `sasl.password`.
+    /// WARNING: only `sasl.mechanism(s)=PLAIN`; `sasl.username` needs `sasl.password`.
     // Covers Java's `ProducerConfig(Map)` and `ProducerConfig(Properties)`.
     // Every value is parsed to its `ConfigDef` type and checked by its
     // validator, then Java's `postProcessParsedConfig` runs:
@@ -1116,7 +1116,8 @@ impl ProducerConfig {
     //
     // The config errors: a value fails to parse or validate, with
     // `ConfigDef`'s message; `bootstrap.servers` is missing; a SASL
-    // `security.protocol` has an empty `sasl.mechanism`; the idempotence
+    // `security.protocol` has an empty `sasl.mechanism`; `sasl.mechanism`
+    // and `sasl.mechanisms` name different mechanisms; the idempotence
     // settings conflict (`enable.idempotence=true` with `retries=0`, with
     // `acks` other than `all`, or `max.in.flight.requests.per.connection`
     // above 5 with idempotence enabled); `transactional.id` is set without
@@ -1172,6 +1173,7 @@ impl ProducerConfig {
     /// (a copy) nothing is logged: not the parse's duplicate-values warning,
     /// not the post-processing's lines.
     fn build(originals: ConfigMap, resolved_client_id: Option<&str>) -> Result<Self, Error> {
+        let originals = CommonClientConfigs::pre_process_sasl_mechanisms(originals)?;
         let log_warnings = resolved_client_id.is_none();
         let config = AbstractConfig::with_hooks_and_log_warnings(
             &CONFIG,
@@ -2620,6 +2622,61 @@ mod tests {
         assert!(
             jaas_option(&config.sasl_config, "password").as_deref() == Some("secret"),
             "the JAAS password option"
+        );
+    }
+
+    /// Rust-only (`CommonClientConfigs::pre_process_sasl_mechanisms`):
+    /// `sasl.mechanisms`, librdkafka's name for `sasl.mechanism`, is read as
+    /// that key. The two may name one mechanism, not two.
+    #[test]
+    fn test_sasl_mechanisms_is_read_as_sasl_mechanism() {
+        let build = |extra: &[(&str, &str)]| {
+            let mut props = base_props();
+            for (k, v) in extra {
+                props.insert((*k).to_string(), (*v).to_string());
+            }
+            ProducerConfig::new(&props)
+        };
+        let protocol = ("security.protocol", "SASL_SSL");
+        let (user, pass) = (("sasl.username", "alice"), ("sasl.password", "wonderland"));
+
+        // The alias alone names the mechanism, and is not an unused key.
+        let config = build(&[protocol, ("sasl.mechanisms", "PLAIN"), user, pass]).unwrap();
+        assert_eq!(jaas_option(&config.sasl_config, "username").as_deref(), Some("alice"));
+        config.mark_read_keys_used();
+        assert!(config.unused().is_empty(), "{:?}", config.unused());
+        // A copy for one more client is built from the resolved properties.
+        config.copy_for_client().unwrap();
+
+        // Both names, one mechanism.
+        build(&[
+            protocol,
+            ("sasl.mechanism", "PLAIN"),
+            ("sasl.mechanisms", " PLAIN "),
+            user,
+            pass,
+        ])
+        .unwrap();
+
+        // The alias is checked as the key is.
+        let error = build(&[protocol, ("sasl.mechanisms", "SCRAM-SHA-256")]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ConfigError: Invalid value SCRAM-SHA-256 for configuration sasl.mechanism: only PLAIN is supported by \
+             this client"
+        );
+
+        // Two mechanisms.
+        let error = build(&[
+            protocol,
+            ("sasl.mechanism", "PLAIN"),
+            ("sasl.mechanisms", "SCRAM-SHA-256"),
+        ])
+        .unwrap_err();
+        assert!(error.is_config_error(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "ConfigError: sasl.mechanism and sasl.mechanisms cannot name different mechanisms"
         );
     }
 
