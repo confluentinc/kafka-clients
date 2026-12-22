@@ -66,9 +66,8 @@ const NUM_RECORDS: usize = 10;
 
 /// Produce `num` records to `(topic, partition)`, waiting for the broker acks.
 ///
-/// Always native and always against the *host* listener: the record producer is
-/// not the object under test, so it does not go through the backend under test
-/// (which for the container backends could not reach the host loopback anyway).
+/// Always native: the record producer is not the object under test, so it does
+/// not go through the backend under test.
 async fn produce_records(ctx: &TestContext, topic: &str, partition: i32, num: usize, value_len: usize) {
     let mut props = HashMap::from([
         ("client.id".to_string(), "integration-test-offsets-producer".to_string()),
@@ -396,7 +395,7 @@ async fn list_offsets_covers_every_offset_spec_variant<F: AdminBackendFactory>(c
 
     // earliestPendingUpload: a real `apache/kafka:4.2.0` broker fully supports
     // `ListOffsets` v11 (verified via `kafka-broker-api-versions.sh` against a
-    // live 4.2.0 container: `ListOffsets(2): 1 to 11 [usable: 11]`, and
+    // live 4.2.0 broker: `ListOffsets(2): 1 to 11 [usable: 11]`, and
     // `ListOffsetsRequest.json`'s `"validVersions": "1-11"` /
     // `"latestVersionUnstable": false` mark v11 as a stable, released part of
     // 4.2 — not gated behind an unstable-versions flag). Our client already

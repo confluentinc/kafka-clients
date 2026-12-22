@@ -7,12 +7,9 @@ set -euo pipefail
 # examples", which runs the .NET admin examples on the host, and by the
 # "verify-dotnet (macOS arm64)", "verify-dotnet (macOS arm64) — plaintext gRPC
 # arm" and "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm" jobs in
-# "Verify Rust and language bindings (macOS arm64)". The
-# Linux "verify-dotnet (Linux amd64) —
-# plaintext gRPC arm", "— plaintext Native AOT gRPC arm", "— ssl" and "— sasl_ssl
-# (plain)" jobs do NOT run this script: they run only the gRPC multilanguage arm,
-# whose .NET server runs
-# inside the gRPC Docker images, so they need no host .NET. This lives OUTSIDE the shared
+# "Verify Rust and language bindings (macOS arm64)", and by the Linux
+# "verify-dotnet (Linux amd64) — …" gRPC arm jobs, which build and run the .NET
+# gRPC server. This lives OUTSIDE the shared
 # dependency-install scripts -- `.semaphore/dependencies.sh` on Linux,
 # `.semaphore/dependencies-macos.sh` on macOS -- and outside either block's
 # shared task prologue, on purpose: no other job in either block needs a host
@@ -26,9 +23,8 @@ set -euo pipefail
 # net10.0; Confluent.Kafka.UnitTests.NetStandard runs the unit tests against the
 # library's netstandard2.0 build on that runtime too. No .NET 8 runtime: .NET 8 is
 # out of Microsoft support, and the package has no net8.0 build.
-# SDK 10 also brings the ASP.NET Core 10 runtime, which the native, host-process gRPC
-# server on the macOS job runs on (M17/P1 D3); the gRPC Docker images bundle their
-# own aspnet:10.0.
+# SDK 10 also brings the ASP.NET Core 10 runtime, which the gRPC
+# server runs on (M17/P1 D3).
 #
 # DOTNET_MULTILEVEL_LOOKUP=0 + one DOTNET_ROOT keep runtime resolution
 # deterministic (the install is found under $HOME/.dotnet only), mirroring

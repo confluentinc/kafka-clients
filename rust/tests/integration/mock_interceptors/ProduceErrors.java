@@ -28,13 +28,13 @@ import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.network.Request;
 
 /**
- * Answers the next {@code COUNT} Produce requests a broker receives from the client
+ * Answers the next {@code COUNT} Produce requests the brokers receive from the client
  * {@code CLIENT_ID} with {@code ERROR}, the mocked behaviour of librdkafka's
  * {@code rd_kafka_mock_push_request_errors}.
  *
  * <p>The test substitutes {@code CLIENT_ID}, {@code COUNT} and {@code ERROR} before uploading.
- * Each broker runs its own instance, so each broker fails its own next {@code COUNT} Produce
- * requests from that client. Requests from every other client, such as those of the other
+ * The brokers share the one instance of a registration, and so its count, as the brokers of
+ * librdkafka's mock cluster share one queue of errors. Requests from every other client, such as those of the other
  * tests sharing a pooled cluster, are answered as usual.
  *
  * <p>The advice throws the error's exception, which {@code KafkaApis#handle} catches and

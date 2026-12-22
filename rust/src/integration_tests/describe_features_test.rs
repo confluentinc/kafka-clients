@@ -50,10 +50,7 @@ async fn test_api_versions() {
     ctx.configure(&mut props);
     assert_node_api_versions_in_scope(props, ListenerType::Broker).await;
 
-    let bootstrap_controllers = ctx
-        .cluster()
-        .bootstrap_controllers()
-        .expect("a combined node publishes its controller listener");
+    let bootstrap_controllers = ctx.cluster().bootstrap_controllers();
     let props = HashMap::from([(
         AdminClientConfig::BOOTSTRAP_CONTROLLERS_CONFIG.to_string(),
         bootstrap_controllers.to_string(),

@@ -24,7 +24,8 @@ the record size check, which runs after the metadata wait too
 ``begin_transaction()`` needs; and the non-blocking send, whose record taken on
 the calling thread needs the topic's metadata cached, and whose send waiting
 for a partition that appears later must hold back no other thread's record.
-Skips without Docker (``kafka_broker``)."""
+Needs the Kafka test
+server (``kafka_broker``)."""
 
 from __future__ import annotations
 
@@ -48,17 +49,16 @@ from confluent_kafka.producer import (
 )
 
 from ..unit.producer_futures import async_failure, failure
-from .conftest import KAFKA_BIN, create_topic
 
 
 def _topic(broker: Any) -> str:
     topic = f"py-producer-{uuid.uuid4().hex[:12]}"
-    create_topic(broker, topic)
+    broker.create_topic(topic)
     return topic
 
 
 def _configs(broker: Any) -> dict[str, Any]:
-    return {"bootstrap.servers": broker.external_bootstrap,
+    return {"bootstrap.servers": broker.bootstrap_servers,
             "transactional.id": f"py-txn-{uuid.uuid4().hex[:12]}"}
 
 
@@ -69,7 +69,7 @@ def _committed(broker: Any, topic: str,
     or still open transaction is never among them, so this proves the commit
     included it where its acknowledged offset cannot."""
     consumer: KafkaConsumer[str, str] = KafkaConsumer(
-        configs={"bootstrap.servers": broker.external_bootstrap,
+        configs={"bootstrap.servers": broker.bootstrap_servers,
                  "group.protocol": "consumer",
                  "group.id": f"py-committed-{uuid.uuid4().hex[:12]}",
                  "enable.auto.commit": False,
@@ -279,7 +279,7 @@ def test_an_oversized_record_fails_with_record_too_large(
         kafka_broker: Any, limit: dict[str, Any], message: str) -> None:
     topic = _topic(kafka_broker)
     calls: list[tuple[RecordMetadata, Exception | None]] = []
-    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.external_bootstrap,
+    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.bootstrap_servers,
                                       **limit})
     try:
         future = producer.send(record=ProducerRecord(topic=topic, value=bytes(VALUE_SIZE)),
@@ -300,7 +300,7 @@ def test_an_oversized_async_record_fails_with_record_too_large(
     async def main() -> BaseException | None:
         calls.clear()
         producer = AsyncKafkaProducer(
-            configs={"bootstrap.servers": kafka_broker.external_bootstrap, **limit})
+            configs={"bootstrap.servers": kafka_broker.bootstrap_servers, **limit})
         try:
             future = await producer.send(
                 record=ProducerRecord(topic=topic, value=bytes(VALUE_SIZE)),
@@ -387,7 +387,7 @@ HEADERS = [("trace", b"abc"), ("empty", b""), ("null", None)]
 def _consumed_headers(broker: Any, topic: str) -> list[tuple[str, bytes | None]]:
     """The headers of the record at offset 0 of ``topic``-0, read back with the
     binding's consumer."""
-    consumer = KafkaConsumer(configs={"bootstrap.servers": broker.external_bootstrap,
+    consumer = KafkaConsumer(configs={"bootstrap.servers": broker.bootstrap_servers,
                                       "group.protocol": "consumer",
                                       "group.id": f"py-headers-{uuid.uuid4().hex[:12]}",
                                       "enable.auto.commit": False})
@@ -410,7 +410,7 @@ def test_send_delivers_the_record_headers(kafka_broker: Any) -> None:
     # every record of the C engine, appended no headers; Java's doSend appends
     # record.headers().toArray() (org.apache.kafka.clients.producer.KafkaProducer#doSend).
     topic = _topic(kafka_broker)
-    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.external_bootstrap})
+    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.bootstrap_servers})
     try:
         future = producer.send(record=ProducerRecord(topic=topic, partition=0, key=b"k",
                                                      value=b"v", headers=HEADERS))
@@ -426,7 +426,7 @@ def test_send_delivers_header_objects_and_headers_added_before_the_send(
     # the send both reach the broker (KafkaProducerTest.doTestHeaders: "ensure
     # headers can be mutated pre send"); after the send they are read-only.
     topic = _topic(kafka_broker)
-    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.external_bootstrap})
+    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.bootstrap_servers})
     try:
         record = ProducerRecord(topic=topic, partition=0, key=b"k", value=b"v",
                                 headers=[Header(key="given", value=b"1")])
@@ -446,7 +446,7 @@ def test_async_send_delivers_the_record_headers(kafka_broker: Any) -> None:
 
     async def main() -> None:
         producer = AsyncKafkaProducer(
-            configs={"bootstrap.servers": kafka_broker.external_bootstrap})
+            configs={"bootstrap.servers": kafka_broker.bootstrap_servers})
         try:
             future = await producer.send(record=ProducerRecord(
                 topic=topic, partition=0, key=b"k", value=b"v", headers=HEADERS))
@@ -531,17 +531,6 @@ def _handovers(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return handovers
 
 
-def _add_partitions(broker: Any, topic: str, partitions: int) -> None:
-    """Grow ``topic`` to ``partitions`` partitions via kafka-topics.sh inside
-    the container."""
-    rc, out = broker.exec([
-        f"{KAFKA_BIN}/kafka-topics.sh", "--bootstrap-server", broker.internal_bootstrap,
-        "--alter", "--topic", topic, "--partitions", str(partitions),
-    ])
-    if rc not in (0, None):
-        raise RuntimeError(f"adding partitions failed (rc={rc}): {out!r}")
-
-
 def _record(topic: str, partition: int, value: bytes) -> ProducerRecord[Any, Any]:
     """Java's ``ProducerRecord(topic, partition, key, value)`` with a null key."""
     return ProducerRecord(topic=topic, partition=partition, key=None, value=value)
@@ -553,7 +542,7 @@ def _records_of(broker: Any, topic: str, partition: int, *, from_offset: int,
     ``from_offset`` that arrive within ``window`` seconds, read back with the
     binding's consumer."""
     consumer: KafkaConsumer[Any, Any] = KafkaConsumer(configs={
-        "bootstrap.servers": broker.external_bootstrap, "group.protocol": "consumer",
+        "bootstrap.servers": broker.bootstrap_servers, "group.protocol": "consumer",
         "group.id": f"py-records-{uuid.uuid4().hex[:12]}", "enable.auto.commit": False})
     try:
         tp = TopicPartition(topic=topic, partition=partition)
@@ -581,7 +570,7 @@ def test_a_send_with_cached_metadata_is_taken_on_the_calling_thread(
     # handover completes inside send().
     topic = _topic(kafka_broker)
     handovers = _handovers(monkeypatch)
-    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.external_bootstrap})
+    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.bootstrap_servers})
     try:
         first = producer.send(record=_record(topic, 0, b"a"))
         assert first.get(timeout=30).offset() == 0
@@ -601,7 +590,7 @@ def test_an_async_send_with_cached_metadata_is_taken_on_the_calling_thread(
 
     async def main() -> None:
         producer = AsyncKafkaProducer(
-            configs={"bootstrap.servers": kafka_broker.external_bootstrap})
+            configs={"bootstrap.servers": kafka_broker.bootstrap_servers})
         try:
             first = await producer.send(record=_record(topic, 0, b"a"))
             assert (await first.get(timeout=30)).offset() == 0
@@ -638,7 +627,7 @@ def test_a_record_taken_at_once_is_not_held_behind_one_waiting_on_another_thread
             tried.set()
 
     monkeypatch.setattr(_lib, "Producer_send_cb", signalling)
-    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.external_bootstrap,
+    producer = KafkaProducer(configs={"bootstrap.servers": kafka_broker.bootstrap_servers,
                                       "max.block.ms": 60000})
     try:
         # With the topic's metadata cached, a record to partition 0 is taken
@@ -657,7 +646,7 @@ def test_a_record_taken_at_once_is_not_held_behind_one_waiting_on_another_thread
         assert second.get(timeout=30).offset() == 1
         assert _records_of(kafka_broker, topic, 0, from_offset=1, window=3.0) == [(1, b"b")]
         assert waiting.is_alive(), "the first send() still waits for its partition"
-        _add_partitions(kafka_broker, topic, 2)
+        kafka_broker.add_partitions(topic, 2)
         waiting.join(60)
         assert not waiting.is_alive()
         (first,) = firsts

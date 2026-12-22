@@ -129,8 +129,9 @@ try {
     $buildArgs = if ($RustProfile -eq 'release') {
         @('--profile', 'release-cdylib', '--no-default-features', '--features', $cdylibFeatures)
     } else {
-        # rust/Makefile's devel-build-all-features without its integration test binary, which no
-        # Windows job runs; the test profile's output directory is debug.
+        # rust/Makefile's devel-build-all-features without its integration test binary, which
+        # verify-dotnet-windows.ps1 builds when it runs it; the test profile's output directory is
+        # debug.
         @('--all-features', '--profile', 'test', '--lib')
     }
     Invoke-Retry { Invoke-Native cargo (@('build', '--locked') + $buildArgs + @('--target', $triple)) }

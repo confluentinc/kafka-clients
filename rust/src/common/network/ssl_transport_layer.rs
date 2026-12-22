@@ -199,6 +199,46 @@ impl SslTransportLayer {
         }
     }
 
+    /// Steps 1 and 2 of every read: pull fresh ciphertext from the socket with a
+    /// non-blocking `read_tls`, then decrypt it with `process_new_packets`.
+    /// Returns whether the peer closed the stream.
+    ///
+    /// The socket is left alone while plaintext is still waiting: `read_tls`
+    /// fails with "received plaintext buffer full" once more than 16 KiB of it
+    /// is, which a full record and a short one decrypted together exceed. The
+    /// caller drains it first, and its next call reads the socket.
+    fn fill_plaintext(c: &mut SslConnection) -> io::Result<bool> {
+        // `wants_read()` is also false after a close-notify, with no plaintext
+        // left: `read_tls` must then run, as it reports the end of the stream.
+        if !c.conn.wants_read() && Self::decrypt_received(c)? > 0 {
+            return Ok(false);
+        }
+
+        let mut tcp_eof = false;
+        let mut adapter = TryReadAdapter(&c.tcp);
+        match c.conn.read_tls(&mut adapter) {
+            Ok(0) => tcp_eof = true,
+            Ok(_) => {},
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
+            Err(e) => return Err(e),
+        }
+        Self::decrypt_received(c)?;
+        Ok(tcp_eof)
+    }
+
+    /// Drive the TLS state machine over the ciphertext already read, and return
+    /// how many bytes of plaintext are waiting.
+    fn decrypt_received(c: &mut SslConnection) -> io::Result<usize> {
+        match c.conn.process_new_packets() {
+            Err(e) => Err(Self::classify_tls_read_error(c, e)),
+            Ok(io_state) => {
+                let plaintext_bytes = io_state.plaintext_bytes_to_read();
+                Self::maybe_close_post_handshake_window(c, plaintext_bytes);
+                Ok(plaintext_bytes)
+            },
+        }
+    }
+
     /// Turn a `process_new_packets` failure into the error Java would throw.
     ///
     /// Inside the TLS 1.3 post-handshake window Java raises
@@ -552,21 +592,8 @@ impl TransportLayer for SslTransportLayer {
                 },
             };
 
-            // Step 1: pull fresh ciphertext from the socket (non-blocking).
-            let mut tcp_eof = false;
-            let mut adapter = TryReadAdapter(&c.tcp);
-            match c.conn.read_tls(&mut adapter) {
-                Ok(0) => tcp_eof = true,
-                Ok(_) => {},
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
-                Err(e) => return Err(e),
-            }
-
-            // Step 2: drive the TLS state machine.
-            match c.conn.process_new_packets() {
-                Err(e) => return Err(Self::classify_tls_read_error(c, e)),
-                Ok(io_state) => Self::maybe_close_post_handshake_window(c, io_state.plaintext_bytes_to_read()),
-            }
+            // Steps 1 and 2: have decrypted plaintext ready, if there is any.
+            let tcp_eof = Self::fill_plaintext(c)?;
 
             // Step 3: drain buffered plaintext.
             match c.conn.reader().read(dst) {
@@ -628,21 +655,8 @@ impl TransportLayer for SslTransportLayer {
             },
         };
 
-        // Step 1: pull fresh ciphertext from the socket (non-blocking).
-        let mut tcp_eof = false;
-        let mut adapter = TryReadAdapter(&c.tcp);
-        match c.conn.read_tls(&mut adapter) {
-            Ok(0) => tcp_eof = true,
-            Ok(_) => {},
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
-            Err(e) => return Err(e),
-        }
-
-        // Step 2: drive the TLS state machine.
-        match c.conn.process_new_packets() {
-            Err(e) => return Err(Self::classify_tls_read_error(c, e)),
-            Ok(io_state) => Self::maybe_close_post_handshake_window(c, io_state.plaintext_bytes_to_read()),
-        }
+        // Steps 1 and 2: have decrypted plaintext ready, if there is any.
+        let tcp_eof = Self::fill_plaintext(c)?;
 
         // Step 3: drain buffered plaintext.
         match c.conn.reader().read(dst) {
@@ -700,21 +714,8 @@ impl TransportLayer for SslTransportLayer {
             },
         };
 
-        // Step 1: pull fresh ciphertext from the socket (non-blocking).
-        let mut tcp_eof = false;
-        let mut adapter = TryReadAdapter(&c.tcp);
-        match c.conn.read_tls(&mut adapter) {
-            Ok(0) => tcp_eof = true,
-            Ok(_) => {},
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
-            Err(e) => return Err(e),
-        }
-
-        // Step 2: drive the TLS state machine.
-        match c.conn.process_new_packets() {
-            Err(e) => return Err(Self::classify_tls_read_error(c, e)),
-            Ok(io_state) => Self::maybe_close_post_handshake_window(c, io_state.plaintext_bytes_to_read()),
-        }
+        // Steps 1 and 2: have decrypted plaintext ready, if there is any.
+        let tcp_eof = Self::fill_plaintext(c)?;
 
         // Step 3: append buffered plaintext (no zeroing).
         let start = buf.len();
@@ -1261,6 +1262,70 @@ pub(crate) mod tests {
 
         let _ = transport.close().await;
         let _ = server_task.await;
+    }
+
+    /// A response a little larger than one TLS record arrives as a full record
+    /// and a short one, which one `read_tls` can complete together. Once the
+    /// size header is read, more plaintext than rustls buffers
+    /// (16 KiB) is still waiting; it must be handed over, not reported as an
+    /// error, on each of the three read paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_read_with_more_plaintext_buffered_than_rustls_limit() {
+        const PAYLOAD: usize = 16 * 1024 + 20;
+        let payload: Vec<u8> = (0..PAYLOAD).map(|i| i as u8).collect();
+
+        for path in ["read", "try_read", "try_read_append"] {
+            let (factory, server_config) = build_paired_factory_and_server_config();
+            let (client_stream, server_stream) = make_localhost_pair().await;
+            let domain = SslFactory::create_server_name("localhost").unwrap();
+            let mut transport = SslTransportLayer::new(client_stream, make_client_conn(&factory), domain);
+            let sent = payload.clone();
+            let server_task = tokio::spawn(async move { drive_server_send(server_stream, server_config, &sent).await });
+            complete_handshake(&mut transport).await.expect("handshake failed");
+
+            // All the ciphertext is on the socket before the first read.
+            let mut peeked = vec![0u8; 2 * PAYLOAD];
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let SslState::Ready(c) = &transport.state else {
+                    panic!("{path}: transport not ready");
+                };
+                while c.tcp.peek(&mut peeked).await.unwrap() < PAYLOAD {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the server's records should arrive");
+
+            let mut received = Vec::with_capacity(PAYLOAD);
+            let mut header = [0u8; 4];
+            while received.is_empty() {
+                match transport.try_read(&mut header) {
+                    Ok(n) => received.extend_from_slice(&header[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => transport.readable().await.unwrap(),
+                    Err(e) => panic!("{path}: header read failed: {e}"),
+                }
+            }
+            let mut chunk = vec![0u8; PAYLOAD];
+            while received.len() < PAYLOAD {
+                let left = PAYLOAD - received.len();
+                let result = match path {
+                    "read" => transport.read(&mut chunk[..left]).await,
+                    "try_read" => transport.try_read(&mut chunk[..left]),
+                    _ => transport.try_read_append(&mut received, left),
+                };
+                match result {
+                    Ok(0) => panic!("{path}: EOF after {} bytes", received.len()),
+                    Ok(n) if path != "try_read_append" => received.extend_from_slice(&chunk[..n]),
+                    Ok(_) => {},
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => transport.readable().await.unwrap(),
+                    Err(e) => panic!("{path}: payload read failed after {} bytes: {e}", received.len()),
+                }
+            }
+            assert_eq!(received, payload, "{path}");
+
+            let _ = transport.close().await;
+            let _ = server_task.await;
+        }
     }
 
     /// Phase 28: the zero-free appending read drains the same plaintext as

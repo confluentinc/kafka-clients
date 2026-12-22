@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Performance integration tests against a real Kafka broker in Docker.
+//! Performance integration tests against a real Kafka broker.
 //!
 //! Split out of the `integration` target on purpose. These tests assert
 //! **latency and throughput budgets**, so they are only meaningful on an
 //! otherwise-idle machine: run concurrently with the ~138 functional
-//! integration tests they contend for CPU, memory and Docker, and their p99
+//! integration tests they contend for CPU, memory and disk, and their p99
 //! budgets fail for reasons that have nothing to do with the code under test.
 //! Keeping them in a separate binary means a plain
 //! `cargo test --features integration-tests --test integration` can never

@@ -31,7 +31,7 @@
 //!
 //! A genuine cross-log-directory replica move requires a broker configured with
 //! more than one log directory. [`alter_replica_log_dirs_cross_dir_move`] starts
-//! a dedicated single broker with two `KAFKA_LOG_DIRS` to exercise the real move;
+//! a dedicated single broker with two `log.dirs` to exercise the real move;
 //! the default cluster fixture has a single log directory, so the
 //! move-to-unknown-directory case there only asserts the expected rejection
 //! error round-trips.
@@ -86,8 +86,8 @@ const UNKNOWN_BROKER_TIMEOUT_MS: i32 = 3_000;
 ///
 /// Always the *native* producer, whichever admin backend is under test: the
 /// scenario needs bytes on the broker's disk, and which language wrote them is
-/// not what these scenarios compare. It therefore connects through the host
-/// loopback listener ([`TestContext::configure`]), not the container listener.
+/// not what these scenarios compare. It is configured with
+/// [`TestContext::configure`].
 async fn produce_records(ctx: &TestContext, topic: &str, partition: i32, num: usize) {
     let mut props = HashMap::from([
         ("client.id".to_string(), "integration-test-log-dirs-producer".to_string()),
@@ -301,11 +301,17 @@ async fn alter_replica_log_dirs_cross_dir_move<F: AdminBackendFactory>(ctx: &mut
         .await
         .current_replica_log_dir
         .unwrap_or_else(|| panic!("{backend} backend: current log dir"));
-    let target = if current == "/tmp/kafka-logs-0" {
-        "/tmp/kafka-logs-1"
-    } else {
-        "/tmp/kafka-logs-0"
-    };
+    let described = admin
+        .describe_log_dirs(&[broker_id], DescribeLogDirsOptions::new())
+        .await
+        .unwrap_or_else(|e| panic!("{backend} backend: describe log dirs: {e}"));
+    let target = described[&broker_id]
+        .as_ref()
+        .unwrap_or_else(|e| panic!("{backend} backend: describe log dirs for broker: {e}"))
+        .keys()
+        .find(|dir| **dir != current)
+        .unwrap_or_else(|| panic!("{backend} backend: the broker has a second log directory"))
+        .as_str();
 
     let assignment = HashMap::from([(replica.clone(), target.to_string())]);
     let altered = admin

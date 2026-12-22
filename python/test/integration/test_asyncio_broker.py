@@ -28,7 +28,7 @@
   complete, each partition's records in send order (the sync form: concurrent
   sending threads).
 
-Skips without Docker (``kafka_broker``).
+Needs the Kafka test server (``kafka_broker``).
 """
 
 from __future__ import annotations

@@ -948,7 +948,6 @@ Verified against `Cargo.toml`.
 | log | 0.4 | Logging facade |
 | env_logger | 0.11 | Optional (`ffi` feature) / dev |
 | cbindgen | 0.29 | Optional build-dependency: C header generation for the `ffi` feature |
-| testcontainers(-modules) | 0.27 / 0.15 | Dev-only: Dockerised broker fixtures |
 | rcgen | 0.13 | Dev-only: self-signed certificate generation |
 | tonic / prost / tokio-stream / paste | 0.12 / 0.13 / 0.1 / 1 | Dev-only: multilanguage gRPC tests |
 
@@ -970,17 +969,18 @@ Cargo features: `integration-tests`, `multilanguage-tests`, `ffi`.
 - Network client with MockSelector
 - Per-record allocation-budget assertions via `src/test_alloc_tracker.rs`
 - `src/integration_tests/` (`#[cfg(all(test, feature = "integration-tests"))]`,
-  `lib.rs:125-127`): the Docker-backed suites that need crate-private types —
+  `lib.rs:125-127`): the broker-backed suites that need crate-private types —
   ApiVersions, connection, metadata and SSL/SASL. The public-API suites stay
   in `tests/integration/`.
 
 ### Integration Tests (27 files, 109 `#[tokio::test]`s, feature-gated)
 
-- They require `--features integration-tests` and Docker.
-- They use `testcontainers` with Kafka 4.4.0 (`DEFAULT_KAFKA_TAG` in
-  `tests/common/kafka_cluster.rs`), on the broker image
-  `confluent-kafka-rust/kafka-mockinjector:<version>-<MULTILANG_IMAGE_TAG>`
-  (`apache/kafka` with the `tools/mockinjector` agent, built locally).
+- They require `--features integration-tests` and a JDK 21 or later.
+- Their Kafka clusters are `KafkaClusterTestKit` instances in one Java process,
+  the test server (`tools/kafka-test-server`), which the harness starts once and
+  drives over gRPC: it creates and destroys clusters, restarts brokers, runs
+  Kafka's tools and injects mock classes into the brokers. Kafka is 4.4.0;
+  `-PkafkaVersion` (`KAFKA_VERSION` in make) builds it for another version.
 - The consumer suites mirror Java's `PlaintextConsumerTest` family (assign,
   callback, commit, fetch, poll, subscription), plus
   `sasl_ssl_consumer_test`.
@@ -988,7 +988,7 @@ Cargo features: `integration-tests`, `multilanguage-tests`, `ffi`.
 - There are admin suites for topics, configs, groups, ACLs/quotas, SCRAM,
   delegation tokens, log dirs, elections/reassignments/offsets and
   transactions. Several need special fixtures: a broker with two
-  `KAFKA_LOG_DIRS`, a 3-broker cluster, or an authorizer-enabled broker.
+  log directories, a 3-broker cluster, or an authorizer-enabled broker.
 - The multilanguage cases come from macro expansions, not from
   `#[tokio::test]` attributes: `multilanguage_admin_test.rs` and
   `multilanguage_consumer_test.rs` for admin and consumer, and the
@@ -1411,7 +1411,7 @@ multilanguage tests, and `soak/` holds the long-running soak client.
 The same producer, consumer and admin scenarios run on six arms: the native
 Rust client and, through gRPC, the Python binding (sync and asyncio), the C
 binding and the .NET binding (sync and async). Each binding has a small test
-server in its own Docker image (`python/grpc_server.py`,
+server run as a child process (`python/grpc_server.py`,
 `python/grpc_server_async.py`, `c/grpc_server/`, `dotnet/grpc-server/`).
 `rust/multilanguage-test-server/` holds the gRPC protocol they share. The
 `multilanguage-tests` feature, which implies `integration-tests`, generates the

@@ -57,7 +57,7 @@
 //! bodies are generic over [`ProducerBackendFactory`] so the same scenario
 //! exercises the native Rust producer, the Python binding (sync and asyncio),
 //! the C binding and the .NET binding (sync and asyncio) through their gRPC
-//! server containers. The macro gates the five container-backed arms on
+//! servers. The macro gates the five gRPC arms on
 //! `multilanguage-tests`, so under `integration-tests` alone each scenario
 //! runs its `__rust` arm only. The tests marked native only above are plain
 //! `#[tokio::test]`s on the native backend, each with its reason beside it.
@@ -117,30 +117,15 @@ fn make_config(bootstrap_servers: &str) -> HashMap<String, String> {
     ])
 }
 
-/// [`make_config`] for the factory's reachable bootstrap
-/// ([`TestContext::protocol_bootstrap_servers_for`]), with the selected
+/// [`make_config`] for the run's bootstrap addresses
+/// ([`TestContext::protocol_bootstrap_servers`]), with the selected
 /// protocol's security keys injected. The keys are injected for every backend:
 /// the gRPC backends forward them through the config map to the client they
-/// create, so no cert files need mounting.
-fn make_config_for<F: ProducerBackendFactory>(factory: &F, ctx: &TestContext) -> HashMap<String, String> {
-    let mut config = make_config(ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap()));
+/// create, so no cert files are needed.
+fn make_config_for(ctx: &TestContext) -> HashMap<String, String> {
+    let mut config = make_config(ctx.protocol_bootstrap_servers());
     ctx.apply_security(&mut config);
     config
-}
-
-/// Pick the PLAINTEXT bootstrap address the factory's backend can actually
-/// reach: gRPC backends run in containers and need the broker's CONTAINER
-/// listener; native Rust uses the host loopback.
-///
-/// Used by the translated `BaseProducerSendTest` / `ProducerFailureHandlingTest`
-/// bodies, which (like Java) pick their security protocol explicitly through
-/// [`SendTestSecurity`] rather than from `INTEGRATION_TEST_PROTOCOL`.
-fn bootstrap_for<F: ProducerBackendFactory>(factory: &F, ctx: &TestContext) -> String {
-    if factory.needs_container_bootstrap() {
-        ctx.container_bootstrap_servers().to_string()
-    } else {
-        ctx.bootstrap_servers().to_string()
-    }
 }
 
 fn b(s: &str) -> Vec<u8> {
@@ -155,10 +140,7 @@ fn b(s: &str) -> Vec<u8> {
 /// the future completes successfully with valid RecordMetadata.
 async fn produce_single_record_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("single_record");
-    let producer = factory
-        .create(make_config_for(factory, ctx))
-        .await
-        .expect("Failed to create producer");
+    let producer = factory.create(make_config_for(ctx)).await.expect("Failed to create producer");
 
     let record = ProducerRecord::with_key(topic.clone(), Some(b("test-key")), Some(b("test-value")));
     let future = producer.send(record).await.expect("send should succeed");
@@ -183,10 +165,7 @@ async fn produce_single_record_inner<F: ProducerBackendFactory>(ctx: &mut TestCo
 /// partition.
 async fn produce_with_key_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("with_key");
-    let producer = factory
-        .create(make_config_for(factory, ctx))
-        .await
-        .expect("Failed to create producer");
+    let producer = factory.create(make_config_for(ctx)).await.expect("Failed to create producer");
 
     let key = b("deterministic-key");
     let mut partitions = Vec::new();
@@ -229,8 +208,7 @@ const UNBOUNDED_GET_TIMEOUT: Duration = Duration::from_secs(120);
 /// `min(brokers, 3)` = 2, see `kafka_cluster.rs`).
 fn producer_send_cluster_config() -> ClusterConfig {
     let mut cfg = ClusterConfig::with_brokers(2);
-    cfg.server_properties
-        .insert("KAFKA_NUM_PARTITIONS".to_string(), "4".to_string());
+    cfg.server_properties.insert("num.partitions".to_string(), "4".to_string());
     cfg
 }
 
@@ -295,30 +273,13 @@ enum SendTestSecurity {
 }
 
 impl SendTestSecurity {
-    /// Points `props` at this protocol's listener as a client on the host
-    /// reaches it: [`Self::apply_for`] with no container bootstrap.
-    fn apply(self, ctx: &TestContext, props: HashMap<String, String>) -> HashMap<String, String> {
-        self.apply_for(ctx, false, props)
-    }
-
     /// Points `props` at this protocol's listener as the client reaches it. For
-    /// SSL: the SSL bootstrap servers (the container SSL listener when
-    /// `needs_container_bootstrap`, else the host one), the cluster CA as
-    /// truststore (Scala's generated `trustStoreFile`), and no hostname
+    /// SSL: the SSL bootstrap servers, the cluster CA as truststore (Scala's generated `trustStoreFile`), and no hostname
     /// verification, as the native tests reach the broker via `127.0.0.1` (as in
     /// `ssl_sasl_test`).
-    fn apply_for(
-        self,
-        ctx: &TestContext,
-        needs_container_bootstrap: bool,
-        mut props: HashMap<String, String>,
-    ) -> HashMap<String, String> {
+    fn apply(self, ctx: &TestContext, mut props: HashMap<String, String>) -> HashMap<String, String> {
         if self == SendTestSecurity::Ssl {
-            let bootstrap = if needs_container_bootstrap {
-                ctx.cluster().container_ssl_bootstrap_servers()
-            } else {
-                ctx.ssl_bootstrap_servers()
-            };
+            let bootstrap = ctx.ssl_bootstrap_servers();
             props.insert("bootstrap.servers".to_string(), bootstrap.to_string());
             props.insert("security.protocol".to_string(), "SSL".to_string());
             props.insert("ssl.truststore.certificates".to_string(), ctx.ca_cert_pem().to_string());
@@ -328,19 +289,9 @@ impl SendTestSecurity {
     }
 
     /// The producer-under-test config for `factory`: [`send_test_producer_config`]
-    /// on this protocol's listener, at the address the factory's backend
-    /// reaches (the container listener for the gRPC backends).
-    fn producer_config<F: ProducerBackendFactory>(
-        self,
-        factory: &F,
-        ctx: &TestContext,
-        opts: &SendTestProducerOpts,
-    ) -> HashMap<String, String> {
-        self.apply_for(
-            ctx,
-            factory.needs_container_bootstrap(),
-            send_test_producer_config(&bootstrap_for(factory, ctx), opts),
-        )
+    /// on this protocol's listener.
+    fn producer_config(self, ctx: &TestContext, opts: &SendTestProducerOpts) -> HashMap<String, String> {
+        self.apply(ctx, send_test_producer_config(ctx.bootstrap_servers(), opts))
     }
 }
 
@@ -569,7 +520,7 @@ async fn send_offset_with_security<F: ProducerBackendFactory>(
 ) {
     let topic = ctx.topic("topic");
     let producer = factory
-        .create(security.producer_config(factory, ctx, &SendTestProducerOpts::default()))
+        .create(security.producer_config(ctx, &SendTestProducerOpts::default()))
         .await
         .expect("Failed to create producer");
     let partition = 0;
@@ -652,7 +603,7 @@ async fn send_to_partition_inner<F: ProducerBackendFactory>(ctx: &mut TestContex
     let topic = ctx.topic("topic");
     let producer = factory
         .create(send_test_producer_config(
-            &bootstrap_for(factory, ctx),
+            ctx.bootstrap_servers(),
             &SendTestProducerOpts::default(),
         ))
         .await
@@ -750,7 +701,7 @@ async fn send_before_and_after_partition_expansion_inner<F: ProducerBackendFacto
     let topic = ctx.topic("topic");
     let producer = factory
         .create(send_test_producer_config(
-            &bootstrap_for(factory, ctx),
+            ctx.bootstrap_servers(),
             &SendTestProducerOpts { max_block_ms: 5 * 1000, ..SendTestProducerOpts::default() },
         ))
         .await
@@ -809,7 +760,7 @@ async fn produce_with_compression_inner<F: ProducerBackendFactory>(ctx: &mut Tes
     for name in ["none", "gzip", "snappy", "lz4", "zstd"] {
         let topic = ctx.topic(&format!("compress_{name}"));
 
-        let mut config = make_config_for(factory, ctx);
+        let mut config = make_config_for(ctx);
         config.insert("compression.type".to_string(), name.to_string());
         let producer = factory.create(config).await.expect("Failed to create producer");
 
@@ -885,7 +836,7 @@ async fn process_compression_test<F: ProducerBackendFactory>(ctx: &mut TestConte
 
     // `cluster.producer(producerProps)`: bootstrap plus the three overrides.
     let producer_props = HashMap::from([
-        ("bootstrap.servers".to_string(), bootstrap_for(factory, ctx)),
+        ("bootstrap.servers".to_string(), ctx.bootstrap_servers().to_string()),
         ("compression.type".to_string(), compression.to_string()),
         ("batch.size".to_string(), "66000".to_string()),
         ("linger.ms".to_string(), "200".to_string()),
@@ -1018,10 +969,7 @@ async fn verify_compression_consumer_records(
 
 /// Test: Try to produce to a topic with invalid characters, expect an error.
 async fn produce_to_invalid_topic_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
-    let producer = factory
-        .create(make_config_for(factory, ctx))
-        .await
-        .expect("Failed to create producer");
+    let producer = factory.create(make_config_for(ctx)).await.expect("Failed to create producer");
 
     let invalid_topic = "topic with spaces!@#$".to_string();
     let record = ProducerRecord::new(invalid_topic, Some(b("value")));
@@ -1039,7 +987,7 @@ async fn produce_to_invalid_topic_inner<F: ProducerBackendFactory>(ctx: &mut Tes
 
 /// Test: Send a record larger than max.request.size, expect RecordTooLarge.
 async fn produce_record_too_large_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
-    let mut config = make_config_for(factory, ctx);
+    let mut config = make_config_for(ctx);
     // Set a very small max request size to trigger the error
     config.insert("max.request.size".to_string(), "100".to_string());
     let producer = factory.create(config).await.expect("Failed to create producer");
@@ -1089,7 +1037,6 @@ async fn flush_with_security<F: ProducerBackendFactory>(
     let linger_ms = if native { INT_MAX_VALUE } else { 0 };
     let producer = factory
         .create(security.producer_config(
-            factory,
             ctx,
             &SendTestProducerOpts { linger_ms, delivery_timeout_ms: INT_MAX_VALUE, ..SendTestProducerOpts::default() },
         ))
@@ -1143,7 +1090,7 @@ async fn close_with_security<F: ProducerBackendFactory>(
 ) {
     let topic = ctx.topic("topic");
     let producer = factory
-        .create(security.producer_config(factory, ctx, &SendTestProducerOpts::default()))
+        .create(security.producer_config(ctx, &SendTestProducerOpts::default()))
         .await
         .expect("Failed to create producer");
 
@@ -1181,10 +1128,7 @@ async fn close_with_security<F: ProducerBackendFactory>(
 /// Test: Send records, call close(), verify records were delivered.
 async fn close_flushes_pending_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("close_flush");
-    let producer = factory
-        .create(make_config_for(factory, ctx))
-        .await
-        .expect("Failed to create producer");
+    let producer = factory.create(make_config_for(ctx)).await.expect("Failed to create producer");
 
     let mut futures = Vec::new();
     for i in 0..3 {
@@ -1216,12 +1160,9 @@ async fn close_flushes_pending_inner<F: ProducerBackendFactory>(ctx: &mut TestCo
 /// Cluster with topic auto-creation disabled. Used by
 /// `testNonExistentTopic` to prove the producer times out when a topic
 /// truly never exists.
-///
-/// The `BTreeMap` keys are `KAFKA_*` env vars; the Kafka Docker image
-/// converts them to dotted server.properties at startup.
 fn no_auto_create_cluster_config() -> ClusterConfig {
     let mut props = std::collections::BTreeMap::new();
-    props.insert("KAFKA_AUTO_CREATE_TOPICS_ENABLE".to_string(), "false".to_string());
+    props.insert("auto.create.topics.enable".to_string(), "false".to_string());
     ClusterConfig::with_properties(props)
 }
 
@@ -1230,7 +1171,7 @@ fn no_auto_create_cluster_config() -> ClusterConfig {
 /// test topic exists by the time the producer sends.
 fn small_max_bytes_cluster_config() -> ClusterConfig {
     let mut props = std::collections::BTreeMap::new();
-    props.insert("KAFKA_MESSAGE_MAX_BYTES".to_string(), "15000".to_string());
+    props.insert("message.max.bytes".to_string(), "15000".to_string());
     ClusterConfig::with_properties(props)
 }
 
@@ -1270,13 +1211,10 @@ const MAX_MESSAGE_BYTES_DEFAULT: i32 = 1024 * 1024 + LOG_OVERHEAD;
 fn producer_failure_handling_cluster_config() -> ClusterConfig {
     let mut cfg = ClusterConfig::with_brokers(2);
     for (key, value) in [
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false".to_string()),
-        ("KAFKA_MESSAGE_MAX_BYTES", FAILURE_SERVER_MESSAGE_MAX_BYTES.to_string()),
-        (
-            "KAFKA_REPLICA_FETCH_MAX_BYTES",
-            FAILURE_REPLICA_FETCH_MAX_PARTITION_BYTES.to_string(),
-        ),
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS", "1".to_string()),
+        ("auto.create.topics.enable", "false".to_string()),
+        ("message.max.bytes", FAILURE_SERVER_MESSAGE_MAX_BYTES.to_string()),
+        ("replica.fetch.max.bytes", FAILURE_REPLICA_FETCH_MAX_PARTITION_BYTES.to_string()),
+        ("offsets.topic.num.partitions", "1".to_string()),
     ] {
         cfg.server_properties.insert(key.to_string(), value);
     }
@@ -1339,7 +1277,7 @@ async fn check_too_large_record_for_replication_with_ack_all<F: ProducerBackendF
     // send a record that is too large for replication, but within the broker max message limit
     let value = vec![0u8; (max_message_size - RECORD_BATCH_OVERHEAD - MAX_RECORD_OVERHEAD) as usize];
     let producer = factory
-        .create(failure_producer_config(&bootstrap_for(factory, ctx), -1))
+        .create(failure_producer_config(ctx.bootstrap_servers(), -1))
         .await
         .expect("Failed to create producer");
     let producer_record = ProducerRecord::new(topic10.clone(), Some(value));
@@ -1364,7 +1302,7 @@ async fn check_too_large_record_for_replication_with_ack_all<F: ProducerBackendF
 /// are not observable from a client. The admin result is ignored exactly like
 /// Java's.
 ///
-/// Against the broker images this suite runs, the create is accepted: KRaft
+/// Against the brokers this suite runs, the create is accepted: KRaft
 /// only prohibits creating `__cluster_metadata` (`ControllerApis.scala:440`).
 /// So the topic exists, and on this two-broker cluster the produce can reach
 /// the partition leader before that broker has applied the new topic. The
@@ -1393,7 +1331,7 @@ async fn cannot_send_to_internal_topic_inner<F: ProducerBackendFactory>(ctx: &mu
     }
 
     let producer = factory
-        .create(failure_producer_config(&bootstrap_for(factory, ctx), 1))
+        .create(failure_producer_config(ctx.bootstrap_servers(), 1))
         .await
         .expect("Failed to create producer");
     let record = ProducerRecord::with_key(GROUP_METADATA_TOPIC_NAME.to_string(), Some(b("test")), Some(b("test")));
@@ -1424,7 +1362,7 @@ async fn produce_too_large_record_acks_zero_inner<F: ProducerBackendFactory>(ctx
     create_topic_with_admin(admin.as_ref(), &topic1, 1, 1).await;
 
     let producer = factory
-        .create(failure_producer_config(&bootstrap_for(factory, ctx), 0))
+        .create(failure_producer_config(ctx.bootstrap_servers(), 0))
         .await
         .expect("Failed to create producer");
 
@@ -1456,7 +1394,7 @@ async fn produce_too_large_record_acks_zero_inner<F: ProducerBackendFactory>(ctx
 /// producer surfaces RecordTooLarge.
 async fn produce_too_large_record_acks_one_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("ack1_too_large");
-    let mut config = make_config_for(factory, ctx);
+    let mut config = make_config_for(ctx);
     config.insert("acks".to_string(), "1".to_string());
     let producer = factory.create(config).await.expect("Failed to create producer");
 
@@ -1483,7 +1421,7 @@ async fn produce_too_large_record_acks_one_inner<F: ProducerBackendFactory>(ctx:
 /// With `auto.create.topics.enable=false` (restrictive cluster), sending
 /// to a never-existed topic times out trying to fetch metadata.
 async fn produce_to_non_existent_topic_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
-    let mut config = make_config_for(factory, ctx);
+    let mut config = make_config_for(ctx);
     // Short max.block.ms so the test doesn't sit on the default 30s.
     config.insert("max.block.ms".to_string(), "5000".to_string());
     let producer = factory.create(config).await.expect("Failed to create producer");
@@ -1516,8 +1454,7 @@ async fn produce_with_wrong_broker_list_inner<F: ProducerBackendFactory>(ctx: &m
     // address. 127.0.0.1:1/2 are valid IP literals (so bootstrap
     // validation passes) but ports 1/2 are unused, so connection
     // attempts get RST'd and the producer hits max.block.ms. Same
-    // behavior for native Rust (loopback on the test process) and the
-    // gRPC backends (loopback inside their container).
+    // behavior for native Rust and the gRPC backends.
     let bootstrap = "127.0.0.1:1,127.0.0.1:2";
     let mut config = make_config(bootstrap);
     // Keep the explicit dead address; only add the selected protocol's security
@@ -1547,7 +1484,7 @@ async fn produce_with_wrong_broker_list_inner<F: ProducerBackendFactory>(ctx: &m
 /// requested partition and times out within `max.block.ms`.
 async fn produce_invalid_partition_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("invalid_partition");
-    let mut config = make_config_for(factory, ctx);
+    let mut config = make_config_for(ctx);
     config.insert("max.block.ms".to_string(), "5000".to_string());
     let producer = factory.create(config).await.expect("Failed to create producer");
 
@@ -1598,10 +1535,7 @@ async fn produce_invalid_partition_inner<F: ProducerBackendFactory>(ctx: &mut Te
 /// Calling send() after close() returns IllegalState.
 async fn send_after_closed_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("send_after_closed");
-    let producer = factory
-        .create(make_config_for(factory, ctx))
-        .await
-        .expect("Failed to create producer");
+    let producer = factory.create(make_config_for(ctx)).await.expect("Failed to create producer");
 
     // Warmup to ensure metadata is fresh, mirroring the Java test.
     let record = ProducerRecord::with_key(topic.clone(), Some(b("key")), Some(b("value")));
@@ -1652,7 +1586,7 @@ async fn batch_size_zero_inner<F: ProducerBackendFactory>(ctx: &mut TestContext,
     let linger_ms = if factory.name() == "rust" { INT_MAX_VALUE } else { 0 };
     let producer = factory
         .create(send_test_producer_config(
-            &bootstrap_for(factory, ctx),
+            ctx.bootstrap_servers(),
             &SendTestProducerOpts {
                 linger_ms,
                 delivery_timeout_ms: INT_MAX_VALUE,
@@ -1710,7 +1644,7 @@ async fn batch_size_zero_no_partition_no_record_key_inner<F: ProducerBackendFact
         let topic = ctx.topic("topic");
         let producer = factory
             .create(send_test_producer_config(
-                &bootstrap_for(factory, ctx),
+                ctx.bootstrap_servers(),
                 &SendTestProducerOpts { batch_size: 0, ..SendTestProducerOpts::default() },
             ))
             .await
@@ -1754,19 +1688,6 @@ const MESSAGE_TIMESTAMP_BEFORE_MAX_MS_CONFIG: &str = "message.timestamp.before.m
 /// Java's `TopicConfig.MESSAGE_TIMESTAMP_AFTER_MAX_MS_CONFIG`.
 const MESSAGE_TIMESTAMP_AFTER_MAX_MS_CONFIG: &str = "message.timestamp.after.max.ms";
 
-/// Clock-skew slack for the `LogAppendTime` range checks in
-/// [`send_and_verify_timestamp`].
-///
-/// Translation deviation: Java bounds the broker's append timestamp by
-/// `[startTime, now]` with zero tolerance (`BaseProducerSendTest.scala:256,286`),
-/// which holds only because its brokers run in-process on the client's clock.
-/// Here they run in Docker, where a VM-backed daemon's clock can differ from
-/// the host's by milliseconds. Same slack and rationale as
-/// `CLOCK_SKEW_SLACK_MS` in `plaintext_consumer_test.rs`
-/// (`consume_and_verify_records_with_time_type_log_append`), which records the
-/// observed 2 ms overshoot that motivated it.
-const CLOCK_SKEW_SLACK_MS: i64 = 50;
-
 /// State of the Scala `object callback` in `sendAndVerifyTimestamp`
 /// (`BaseProducerSendTest.scala:245-263`). As in [`SendOffsetCallbackState`],
 /// would-be assertion failures inside the callback are recorded and checked on
@@ -1793,7 +1714,7 @@ async fn send_and_verify_timestamp<F: ProducerBackendFactory>(
     let topic = ctx.topic("topic");
     let producer = factory
         .create(send_test_producer_config(
-            &bootstrap_for(factory, ctx),
+            ctx.bootstrap_servers(),
             &SendTestProducerOpts {
                 compression_type,
                 linger_ms: INT_MAX_VALUE,
@@ -1846,10 +1767,9 @@ async fn send_and_verify_timestamp<F: ProducerBackendFactory>(
                 }
             } else {
                 let now = current_time_ms();
-                if !(m.timestamp() >= start_time - CLOCK_SKEW_SLACK_MS && m.timestamp() <= now + CLOCK_SKEW_SLACK_MS) {
+                if !(m.timestamp() >= start_time && m.timestamp() <= now) {
                     st.failures.push(format!(
-                        "offset {offset}: log-append timestamp {} not within [{start_time}, {now}] \
-                         +/- {CLOCK_SKEW_SLACK_MS} ms clock-skew slack",
+                        "offset {offset}: log-append timestamp {} not within [{start_time}, {now}]",
                         m.timestamp()
                     ));
                 }
@@ -1908,9 +1828,8 @@ async fn send_and_verify_timestamp<F: ProducerBackendFactory>(
         if timestamp_type == TimestampType::LogAppendTime {
             let now = current_time_ms();
             assert!(
-                record_metadata.timestamp() >= start_time - CLOCK_SKEW_SLACK_MS
-                    && record_metadata.timestamp() <= now + CLOCK_SKEW_SLACK_MS,
-                "log-append timestamp {} not within [{start_time}, {now}] +/- {CLOCK_SKEW_SLACK_MS} ms clock-skew slack",
+                record_metadata.timestamp() >= start_time && record_metadata.timestamp() <= now,
+                "log-append timestamp {} not within [{start_time}, {now}]",
                 record_metadata.timestamp()
             );
         } else {
@@ -2035,7 +1954,7 @@ async fn send_with_invalid_before_and_after_timestamp_inner<F: ProducerBackendFa
         for compression_type in ["none", "gzip"] {
             let producer = factory
                 .create(send_test_producer_config(
-                    &bootstrap_for(factory, ctx),
+                    ctx.bootstrap_servers(),
                     &SendTestProducerOpts { compression_type, ..SendTestProducerOpts::default() },
                 ))
                 .await
@@ -2085,7 +2004,7 @@ async fn send_with_valid_timestamp<F: ProducerBackendFactory>(
         for compression_type in ["none", "gzip"] {
             let producer = factory
                 .create(send_test_producer_config(
-                    &bootstrap_for(factory, ctx),
+                    ctx.bootstrap_servers(),
                     &SendTestProducerOpts { compression_type, ..SendTestProducerOpts::default() },
                 ))
                 .await
@@ -2195,7 +2114,7 @@ async fn non_blocking_producer_inner<F: ProducerBackendFactory>(ctx: &mut TestCo
     let admin = send_test_admin(ctx);
     // Auto-creation's shape: `num.partitions=4`, `default.replication.factor=1`.
     create_topic_with_admin(admin.as_ref(), &topic, 4, 1).await;
-    let bootstrap = bootstrap_for(factory, ctx);
+    let bootstrap = ctx.bootstrap_servers().to_string();
 
     // Topic metadata not available, send should fail without blocking
     let producer = factory
@@ -2268,7 +2187,7 @@ async fn send_record_batch_with_max_request_size_and_higher_inner<F: ProducerBac
     let topic = ctx.topic("topic");
     let admin = send_test_admin(ctx);
     create_topic_with_admin(admin.as_ref(), &topic, 4, 1).await;
-    let producer_props = HashMap::from([("bootstrap.servers".to_string(), bootstrap_for(factory, ctx))]);
+    let producer_props = HashMap::from([("bootstrap.servers".to_string(), ctx.bootstrap_servers().to_string())]);
     let producer = factory.create(producer_props).await.expect("Failed to create producer");
 
     let key_length_size = 1;
@@ -2323,7 +2242,7 @@ async fn send_record_batch_with_max_request_size_and_higher_inner<F: ProducerBac
 // ---------------------------------------------------------------------------
 //
 // Each scenario fans out to rust / python / python_async / c / dotnet /
-// dotnet_async via the macro. The macro gates its five container-backed arms
+// dotnet_async via the macro. The macro gates its five gRPC arms
 // on `multilanguage-tests` itself, so under `integration-tests` alone an
 // invocation expands to its `__rust` arm only.
 
@@ -2344,7 +2263,7 @@ crate::multilanguage_test!(test_produce_record_too_large, produce_record_too_lar
 /// expose partitions_for).
 async fn produce_partitions_for_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("partitions_for");
-    let producer = factory.create(make_config_for(factory, ctx)).await.expect("create");
+    let producer = factory.create(make_config_for(ctx)).await.expect("create");
     // Produce one record so the topic exists.
     let record = ProducerRecord::with_key(topic.clone(), Some(b("k")), Some(b("v")));
     producer
@@ -2379,7 +2298,7 @@ async fn partitions_for_timeout_error_when_topic_does_not_exist_inner<F: Produce
     ctx: &mut TestContext,
     factory: &F,
 ) {
-    let mut config = make_config(&bootstrap_for(factory, ctx));
+    let mut config = make_config(ctx.bootstrap_servers());
     config.insert("max.block.ms".to_string(), "500".to_string());
     let producer = factory.create(config).await.expect("Failed to create producer");
 
@@ -2410,10 +2329,7 @@ async fn produce_and_check_metrics_inner<F: ProducerBackendFactory>(ctx: &mut Te
     use confluent_kafka::common::{Metric, MetricValue};
 
     let topic = ctx.topic("producer_metrics");
-    let producer = factory
-        .create(make_config_for(factory, ctx))
-        .await
-        .expect("Failed to create producer");
+    let producer = factory.create(make_config_for(ctx)).await.expect("Failed to create producer");
 
     // Produce a handful of records so the sender/buffer-pool metrics accrue.
     let mut futures = Vec::new();
@@ -2522,9 +2438,8 @@ crate::multilanguage_test!(test_close_flushes_pending, close_flushes_pending_inn
 crate::multilanguage_test!(test_close, close_inner, producer_send_cluster_config());
 
 // `kafka.api.SslProducerSendTest`: the `BaseProducerSendTest` bodies over the
-// SSL listener, on every backend. The gRPC backends reach the broker's container
-// SSL listener (`SendTestSecurity::apply_for`); the verification consumer and the
-// admin stay native.
+// SSL listener, on every backend (`SendTestSecurity::apply_for`); the
+// verification consumer and the admin stay native.
 
 /// `SslProducerSendTest.testSendOffset`.
 async fn ssl_send_offset_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
@@ -2547,8 +2462,7 @@ crate::multilanguage_test!(test_ssl_flush, ssl_flush_inner, producer_send_cluste
 
 // ---------------------------------------------------------------------------
 // Broker fault injection: the scenarios stop a broker of a dedicated cluster.
-// The gRPC containers reach a restarted broker through its container listener,
-// so `test_not_enough_replicas_after_broker_shutdown` runs on every backend;
+// `test_not_enough_replicas_after_broker_shutdown` runs on every backend;
 // `test_send_to_partition_with_follower_shutdown_should_not_timeout` stays native
 // (see its `MULTILANGUAGE:` line).
 // ---------------------------------------------------------------------------
@@ -2589,7 +2503,7 @@ async fn not_enough_replicas_after_broker_shutdown_inner<F: ProducerBackendFacto
     let record = || ProducerRecord::with_key(topic_name.clone(), Some(b("key")), Some(b("value")));
 
     let producer = factory
-        .create(failure_producer_config(&bootstrap_for(factory, ctx), -1))
+        .create(failure_producer_config(ctx.bootstrap_servers(), -1))
         .await
         .expect("Failed to create producer");
     let backend = factory.name();
@@ -2645,8 +2559,8 @@ crate::multilanguage_test!(
 /// `KafkaServerTestHarness` builds), required because the test stops a broker.
 fn producer_send_dedicated_cluster_config() -> ClusterConfig {
     let props = BTreeMap::from([
-        ("KAFKA_NUM_PARTITIONS".to_string(), "4".to_string()),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "2".to_string()),
+        ("num.partitions".to_string(), "4".to_string()),
+        ("offsets.topic.replication.factor".to_string(), "2".to_string()),
     ]);
     ClusterConfig::kraft_dedicated(2, 1).set_server_properties(props)
 }
@@ -3258,7 +3172,7 @@ where
 async fn delivery_callback_logs_metadata_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("delivery_callback");
     let (producer, log) = factory
-        .create_with_callback_log(make_config_for(factory, ctx))
+        .create_with_callback_log(make_config_for(ctx))
         .await
         .expect("create producer with callback log");
 
@@ -3326,7 +3240,7 @@ async fn send_with_callback_keeps_per_partition_order_inner<F: ProducerBackendFa
     const RECORDS: usize = 20;
     let topic = ctx.topic("callback_order");
     let (producer, log) = factory
-        .create_with_callback_log(make_config_for(factory, ctx))
+        .create_with_callback_log(make_config_for(ctx))
         .await
         .expect("create producer with callback log");
 
@@ -3423,7 +3337,7 @@ async fn partitions_for_freshly_created_topic_inner<F: ProducerBackendFactory>(c
     let admin = send_test_admin(ctx);
     create_topic_with_admin(admin.as_ref(), &topic, 3, 1).await;
 
-    let producer = factory.create(make_config_for(factory, ctx)).await.expect("create");
+    let producer = factory.create(make_config_for(ctx)).await.expect("create");
     let mut infos = producer.partitions_for(&topic).await.expect("partitions_for should succeed");
     infos.sort_by_key(|p| p.partition());
     assert_eq!(
@@ -3480,7 +3394,7 @@ async fn metrics_follow_configuration_and_traffic_inner<F: ProducerBackendFactor
     const RECORDS: usize = 7;
     const BUFFER_MEMORY: i64 = 16 * 1024 * 1024;
     let topic = ctx.topic("producer_metrics_exact");
-    let mut config = make_config_for(factory, ctx);
+    let mut config = make_config_for(ctx);
     config.insert("buffer.memory".to_string(), BUFFER_MEMORY.to_string());
     let producer = factory.create(config).await.expect("create");
 

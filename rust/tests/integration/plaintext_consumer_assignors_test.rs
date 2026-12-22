@@ -88,11 +88,7 @@ async fn create_consumer<F: ConsumerBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> BytesConsumer {
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("client.id".to_string(), "ConsumerTestConsumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),

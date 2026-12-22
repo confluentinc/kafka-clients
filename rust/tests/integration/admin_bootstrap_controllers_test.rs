@@ -39,20 +39,10 @@
 //! - **Topology.** Java's `@ClusterTestDefaults(types = {Type.KRAFT})` runs
 //!   separate controller nodes (ids from 3000). Here every node is a combined
 //!   (`broker,controller`) node of a pooled [`Type::CoKraft`] cluster, so a
-//!   node's controller id is its broker id: a controller-only container cannot
-//!   publish a host listener (the image rejects `KAFKA_ADVERTISED_LISTENERS` on
-//!   a controller). The controllers are reached through a PLAINTEXT controller
+//!   node's controller id is its broker id. The controllers are reached through a PLAINTEXT controller
 //!   listener, and the broker arms use the PLAINTEXT broker listener, as Java's
 //!   `Admin.create` with no security keys does, whatever protocol the run
 //!   selects.
-//! - **Which controller listener.** A backend on the host (the native client, or
-//!   a gRPC server run natively) uses the `CONTROLLERHOST` listener, advertised
-//!   on the host loopback ([`KafkaCluster::bootstrap_controllers`]); a gRPC
-//!   backend in a container uses the `CONTROLLERCONTAINER` listener, advertised
-//!   by container name ([`KafkaCluster::container_bootstrap_controllers`]),
-//!   both picked by [`TestContext::bootstrap_controllers_for`]. A controller
-//!   answers `DescribeCluster` with the endpoints of the listener the request
-//!   came in on, so each backend is handed controller addresses it can reach.
 //! - **Shared clusters.** Java gives every test a fresh cluster. Here the
 //!   clusters are pooled, so:
 //!   - the ACL tests use a resource of their own and filter on it, where Java
@@ -65,7 +55,7 @@
 //!     finish, pass or fail ([`restoring_configs`]). No other suite touches
 //!     those configs on this cluster (the elections suite sets the throttle
 //!     rates on the 3-broker one). A cluster of their own would add a resident
-//!     cluster to a suite that already fills the Docker VM's memory;
+//!     cluster to the test server, one JVM that holds those of every suite;
 //!   - `testDescribeConfigs` runs on the default cluster's single node, where
 //!     Java uses two brokers with `min.insync.replicas=2`: a server property
 //!     there would need a cluster of its own, and setting it dynamically
@@ -114,8 +104,6 @@
 //!     brokers from controller endpoint") is covered by a unit test in
 //!     `kafka_admin_client.rs`.
 //!
-//! [`KafkaCluster::bootstrap_controllers`]: crate::common::kafka_cluster::KafkaCluster::bootstrap_controllers
-//! [`KafkaCluster::container_bootstrap_controllers`]: crate::common::kafka_cluster::KafkaCluster::container_bootstrap_controllers
 //! [`Type::CoKraft`]: crate::common::cluster_config::Type::CoKraft
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -137,7 +125,7 @@ use confluent_kafka::common::resource::{PatternType, ResourcePattern, ResourceTy
 use confluent_kafka::common::{Error, TopicPartition};
 use futures_util::FutureExt;
 
-use crate::common::admin_backend::{AdminBackend, OffsetSpecArg, Outcomes, all_of_exactly, plaintext_bootstrap_for};
+use crate::common::admin_backend::{AdminBackend, OffsetSpecArg, Outcomes, all_of_exactly};
 use crate::common::backend_factory::AdminBackendFactory;
 use crate::common::cluster_config::{ClusterConfig, authorizer_single_broker};
 use crate::common::kafka_cluster;
@@ -163,30 +151,24 @@ const UNSUPPORTED_ENDPOINT_MESSAGE: &str =
 
 /// Java's `clusterInstance.bootstrapControllers()`, at the controller listener
 /// the backend can reach.
-fn bootstrap_controllers<F: AdminBackendFactory>(ctx: &TestContext, factory: &F) -> String {
-    ctx.bootstrap_controllers_for(factory.needs_container_bootstrap())
-        .expect("a combined node publishes its controller listeners")
-        .to_string()
+fn bootstrap_controllers(ctx: &TestContext) -> String {
+    ctx.bootstrap_controllers().to_string()
 }
 
 /// Java's `adminConfig(clusterInstance, usingBootstrapControllers)`:
 /// `bootstrap.controllers` set to the controllers, or `bootstrap.servers` to
 /// the brokers' PLAINTEXT listener, and nothing else, at addresses the backend
 /// can reach.
-fn admin_config<F: AdminBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    using_bootstrap_controllers: bool,
-) -> HashMap<String, String> {
+fn admin_config(ctx: &TestContext, using_bootstrap_controllers: bool) -> HashMap<String, String> {
     if using_bootstrap_controllers {
         HashMap::from([(
             AdminClientConfig::BOOTSTRAP_CONTROLLERS_CONFIG.to_string(),
-            bootstrap_controllers(ctx, factory),
+            bootstrap_controllers(ctx),
         )])
     } else {
         HashMap::from([(
             AdminClientConfig::BOOTSTRAP_SERVERS_CONFIG.to_string(),
-            plaintext_bootstrap_for(factory, ctx),
+            ctx.bootstrap_servers().to_string(),
         )])
     }
 }
@@ -291,7 +273,7 @@ async fn put_brokers_in_bootstrap_controllers_config<F: AdminBackendFactory>(ctx
     let backend = factory.name();
     let config = HashMap::from([(
         AdminClientConfig::BOOTSTRAP_CONTROLLERS_CONFIG.to_string(),
-        plaintext_bootstrap_for(factory, ctx),
+        ctx.bootstrap_servers().to_string(),
     )]);
     let admin = create_admin(factory, config).await;
     let error = admin
@@ -318,7 +300,7 @@ async fn put_controllers_in_bootstrap_brokers_config<F: AdminBackendFactory>(ctx
     let backend = factory.name();
     let config = HashMap::from([(
         AdminClientConfig::BOOTSTRAP_SERVERS_CONFIG.to_string(),
-        bootstrap_controllers(ctx, factory),
+        bootstrap_controllers(ctx),
     )]);
     let admin = create_admin(factory, config).await;
     let error = admin
@@ -336,7 +318,7 @@ async fn put_controllers_in_bootstrap_brokers_config<F: AdminBackendFactory>(ctx
 /// Java's `testDescribeCluster(clusterInstance, usingBootstrapControllers)`.
 async fn describe_cluster<F: AdminBackendFactory>(ctx: &TestContext, factory: &F, using_bootstrap_controllers: bool) {
     let backend = factory.name();
-    let admin = create_admin(factory, admin_config(ctx, factory, using_bootstrap_controllers)).await;
+    let admin = create_admin(factory, admin_config(ctx, using_bootstrap_controllers)).await;
     let result = admin
         .describe_cluster(DescribeClusterOptions::new())
         .await
@@ -363,7 +345,7 @@ async fn describe_cluster<F: AdminBackendFactory>(ctx: &TestContext, factory: &F
             .collect();
         assert_eq!(
             addresses,
-            bootstrap_controllers(ctx, factory)
+            bootstrap_controllers(ctx)
                 .split(',')
                 .map(str::to_string)
                 .collect::<BTreeSet<String>>(),
@@ -387,12 +369,12 @@ async fn describe_cluster_by_brokers<F: AdminBackendFactory>(ctx: &mut TestConte
 /// the finalized `metadata.version` is the cluster's.
 ///
 /// Java reads the cluster's version from `clusterInstance.config()`. The
-/// harness does not choose one: the image formats every node with its
-/// release's latest production `metadata.version`, which is also the top of the
+/// harness does not choose one: the test server formats every node with its
+/// Kafka release's latest production `metadata.version`, which is also the top of the
 /// range the node supports, so that is the expected level here.
 async fn describe_features<F: AdminBackendFactory>(ctx: &TestContext, factory: &F, using_bootstrap_controllers: bool) {
     let backend = factory.name();
-    let admin = create_admin(factory, admin_config(ctx, factory, using_bootstrap_controllers)).await;
+    let admin = create_admin(factory, admin_config(ctx, using_bootstrap_controllers)).await;
     let features = admin
         .describe_features(DescribeFeaturesOptions::new())
         .await
@@ -424,7 +406,7 @@ async fn describe_features_by_brokers<F: AdminBackendFactory>(ctx: &mut TestCont
 /// unknown feature is rejected by the active controller.
 async fn update_features<F: AdminBackendFactory>(ctx: &TestContext, factory: &F, using_bootstrap_controllers: bool) {
     let backend = factory.name();
-    let admin = create_admin(factory, admin_config(ctx, factory, using_bootstrap_controllers)).await;
+    let admin = create_admin(factory, admin_config(ctx, using_bootstrap_controllers)).await;
     let feature = "foo.bar.feature".to_string();
     let updates = HashMap::from([(
         feature.clone(),
@@ -466,7 +448,7 @@ async fn using_bootstrap_controllers_on_unsupported_admin_api<F: AdminBackendFac
     factory: &F,
 ) {
     let backend = factory.name();
-    let admin = create_admin(factory, admin_config(ctx, factory, true)).await;
+    let admin = create_admin(factory, admin_config(ctx, true)).await;
     let partition = TopicPartition::new("foo", 0);
     let offsets = HashMap::from([(partition.clone(), OffsetSpecArg::Earliest)]);
     let error = key_error(
@@ -564,7 +546,7 @@ async fn incremental_alter_configs<F: AdminBackendFactory>(
     for node_id in &node_ids {
         restore.insert(broker_resource(&node_id.to_string()), vec!["max.connections".to_string()]);
     }
-    let config = admin_config(ctx, factory, using_bootstrap_controllers);
+    let config = admin_config(ctx, using_bootstrap_controllers);
     restoring_configs(ctx, restore, async move {
         let admin = create_admin(factory, config).await;
         incremental_alter_configs_on(&admin, node_ids).await;
@@ -664,14 +646,13 @@ fn replica_ids(admin_partitions: &[confluent_kafka::common::TopicPartitionInfo])
 /// Translates `testAlterReassignmentsWithBootstrapControllers` (`brokers = 3`):
 /// the reassignment is submitted and listed through the controllers
 /// (`ControllerNodeProvider(true)`), and the brokers then report the new
-/// replicas. The node ids are 1-based here, so each of Java's ids is one
-/// higher. The topic is created and described through the brokers with the
+/// replicas. The topic is created and described through the brokers with the
 /// native client; the backend under test is the `bootstrap.controllers` one.
 async fn alter_reassignments_with_bootstrap_controllers<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let backend = factory.name();
     let topic_name = ctx.topic("foo");
     let admin = native_admin(ctx);
-    let assignments = BTreeMap::from([(0, vec![1, 2, 3]), (1, vec![2, 3, 1]), (2, vec![3, 2, 1])]);
+    let assignments = BTreeMap::from([(0, vec![0, 1, 2]), (1, vec![1, 2, 0]), (2, vec![2, 1, 0])]);
     admin
         .create_topics(&[NewTopic::with_replicas_assignments(topic_name.clone(), assignments)])
         .all()
@@ -694,9 +675,9 @@ async fn alter_reassignments_with_bootstrap_controllers<F: AdminBackendFactory>(
     )
     .await;
 
-    let part0_reassignment = vec![3, 2, 1];
-    let part1_reassignment = vec![1, 2, 3];
-    let part2_reassignment = vec![2, 3];
+    let part0_reassignment = vec![2, 1, 0];
+    let part1_reassignment = vec![0, 1, 2];
+    let part2_reassignment = vec![1, 2];
     let partitions: Vec<TopicPartition> = (0..3).map(|p| TopicPartition::new(topic_name.as_str(), p)).collect();
     let reassignments = HashMap::from([
         (
@@ -713,7 +694,7 @@ async fn alter_reassignments_with_bootstrap_controllers<F: AdminBackendFactory>(
         ),
     ]);
 
-    let admin_with_bootstrap_controllers = create_admin(factory, admin_config(ctx, factory, true)).await;
+    let admin_with_bootstrap_controllers = create_admin(factory, admin_config(ctx, true)).await;
     let altered = admin_with_bootstrap_controllers
         .alter_partition_reassignments(&reassignments, AlterPartitionReassignmentsOptions::new())
         .await
@@ -767,7 +748,7 @@ async fn alter_reassignments_with_bootstrap_controllers<F: AdminBackendFactory>(
 /// describe and delete an ACL, on the authorizer cluster.
 async fn acls<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F, using_bootstrap_controllers: bool) {
     let backend = factory.name();
-    let admin = create_admin(factory, admin_config(ctx, factory, using_bootstrap_controllers)).await;
+    let admin = create_admin(factory, admin_config(ctx, using_bootstrap_controllers)).await;
     // A topic name of this test's own: Java's "mytopic3", made unique because
     // the authorizer cluster is shared.
     let resource_pattern = ResourcePattern::new(ResourceType::Topic, ctx.topic("mytopic3"), PatternType::Literal)
@@ -873,7 +854,7 @@ async fn describe_configs<F: AdminBackendFactory>(ctx: &mut TestContext, factory
         );
         return;
     }
-    let admin = create_admin(factory, admin_config(ctx, factory, true)).await;
+    let admin = create_admin(factory, admin_config(ctx, true)).await;
     let resource = broker_resource("");
     let resource_to_config = admin
         .describe_configs(std::slice::from_ref(&resource), DescribeConfigsOptions::new())
@@ -922,7 +903,7 @@ async fn quota_configs_is_read_only_should_be_false<F: AdminBackendFactory>(ctx:
         "replica.alter.log.dirs.io.max.bytes.per.second",
     ];
     let restore = HashMap::from([(node_resource.clone(), THROTTLES.map(str::to_string).to_vec())]);
-    let config = admin_config(ctx, factory, true);
+    let config = admin_config(ctx, true);
     restoring_configs(ctx, restore, async move {
         let admin = create_admin(factory, config).await;
         let alterations = HashMap::from([(

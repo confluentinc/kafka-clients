@@ -46,9 +46,8 @@
 //!     (see [`abort_transaction_appends_a_marker`]). No hanging transaction, and
 //!     therefore no transactional producer, is needed.
 //!   - **`describeProducers` reports a real `ProducerState`** once *some*
-//!     idempotent producer has written to the partition. The broker image ships
-//!     `kafka-console-producer.sh`, so one `docker exec` with
-//!     `enable.idempotence=true` populates the partition's producer state in
+//!     idempotent producer has written to the partition. One run of Java's
+//!     `ConsoleProducer` with `enable.idempotence=true` populates the partition's producer state in
 //!     under a second (see [`produce_one_idempotent_record`]). Without it the six
 //!     `ProducerState` fields are encoded by three servers and decoded by one
 //!     client and never once carry a value.
@@ -91,6 +90,7 @@ use confluent_kafka::common::TopicPartition;
 use crate::common::admin_backend::{AdminBackend, OffsetSpecArg, Outcomes, admin_for, all_of_exactly, create_topic};
 use crate::common::backend_factory::AdminBackendFactory;
 use crate::common::cluster_config::{ClusterConfig, txn_single_broker};
+use crate::common::kafka_test_server::KafkaTestServer;
 use crate::common::test_context::TestContext;
 use crate::multilanguage_admin_test;
 
@@ -98,7 +98,7 @@ use crate::multilanguage_admin_test;
 /// returned by [`txn_single_broker`].
 ///
 /// [`crate::common::cluster_pool`] keys on `ClusterConfig`, so every scenario
-/// sharing a config shares one container — and therefore shares global
+/// sharing a config shares one cluster — and therefore shares global
 /// transaction-coordinator state. Most scenarios in this file register a fresh
 /// transactional id that then persists on the broker in state `Empty`, which
 /// would break [`list_transactions_returns_empty_when_none_active`]'s assertion
@@ -111,9 +111,9 @@ use crate::multilanguage_admin_test;
 /// without changing any observable broker behavior.
 fn txn_single_broker_isolated() -> ClusterConfig {
     let mut props = BTreeMap::new();
-    props.insert("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR".to_string(), "1".to_string());
-    props.insert("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR".to_string(), "1".to_string());
-    props.insert("KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS".to_string(), "50".to_string());
+    props.insert("transaction.state.log.replication.factor".to_string(), "1".to_string());
+    props.insert("transaction.state.log.min.isr".to_string(), "1".to_string());
+    props.insert("transaction.state.log.num.partitions".to_string(), "50".to_string());
     ClusterConfig::with_properties(props)
 }
 
@@ -166,7 +166,7 @@ fn lists_id(listings: &[TransactionListing], transactional_id: &str) -> bool {
 /// Produces exactly one record to `topic` through an **idempotent** producer, so
 /// the partition acquires a `ProducerState` the broker will report.
 ///
-/// # Why this is a `docker exec` rather than a Rust producer
+/// # Why this is the Java console producer rather than a Rust producer
 ///
 /// A producer state entry exists only for a producer that appends with a real
 /// producer id, i.e. an idempotent or transactional one, and no admin RPC creates
@@ -179,54 +179,29 @@ fn lists_id(listings: &[TransactionListing], transactional_id: &str) -> bool {
 /// populate the partition's producer state, and `describeProducers` reports it —
 /// `producer_transactions_test.rs`'s
 /// `test_producer_id_expiration_with_no_transactions` asserts exactly that against
-/// a real broker. The `docker exec` of the image's
-/// `kafka-console-producer.sh --producer-property enable.idempotence=true` is
-/// kept because it keeps these admin scenarios independent of the producer under
-/// test: a producer regression then fails the producer suites, not the admin
-/// `describeProducers` value arms.
-///
-/// The container is found by Docker network rather than by image tag so the
-/// helper does not restate `KAFKA_TAG`, and the *container* listener is used for
-/// bootstrap because the PLAINTEXT listener advertises a host-mapped port that is
-/// unreachable from inside the container (measured: the run otherwise spends two
-/// minutes retrying `127.0.0.1:<host port>`).
+/// a real broker. Java's console producer is kept because it keeps these admin
+/// scenarios independent of the producer under test: a producer regression then
+/// fails the producer suites, not the admin `describeProducers` value arms.
 async fn produce_one_idempotent_record(ctx: &TestContext, topic: &str) {
-    let network = ctx.broker_network_name().to_string();
-    let listing = std::process::Command::new("docker")
-        .args([
-            "ps",
-            "--filter",
-            &format!("network={network}"),
-            "--format",
-            "{{.ID}} {{.Image}}",
-        ])
-        .output()
-        .expect("docker ps");
-    let listing = String::from_utf8_lossy(&listing.stdout).to_string();
-    let container = listing
-        .lines()
-        .find(|line| line.contains("apache/kafka"))
-        .and_then(|line| line.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no broker container on network {network}: {listing:?}"))
-        .to_string();
-
-    let bootstrap = ctx.container_bootstrap_servers().to_string();
-    let script = format!(
-        "echo idempotent-record | timeout 60 /opt/kafka/bin/kafka-console-producer.sh \
-         --bootstrap-server {bootstrap} --topic {topic} \
-         --producer-property enable.idempotence=true --producer-property acks=all"
-    );
-    let output = std::process::Command::new("docker")
-        .args(["exec", &container, "bash", "-lc", &script])
-        .output()
-        .expect("docker exec kafka-console-producer.sh");
-    assert!(
-        output.status.success(),
-        "idempotent produce to {topic} failed: {:?}\nstdout: {}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = KafkaTestServer::get()
+        .run_tool(
+            "org.apache.kafka.tools.ConsoleProducer",
+            &[
+                "--bootstrap-server",
+                ctx.bootstrap_servers(),
+                "--topic",
+                topic,
+                "--producer-property",
+                "enable.idempotence=true",
+                "--producer-property",
+                "acks=all",
+            ],
+            b"idempotent-record\n".to_vec(),
+            HashMap::new(),
+            Duration::from_secs(60),
+        )
+        .await;
+    assert_eq!(output.exit_code, 0, "idempotent produce to {topic} failed: {output:?}");
 }
 
 /// The partition's log end offset, used to observe that `abortTransaction`

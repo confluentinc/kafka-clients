@@ -32,9 +32,9 @@
 //! consumer restarts (`OffsetValidationTest`).
 //!
 //! Two tests check compatibility with the Java client through Apache Kafka's
-//! own tools, run in the broker container. `kafka-console-consumer.sh` does
-//! the final read-back of a run, held to all of its checks
-//! (`integrity::java`). `kafka-verifiable-producer.sh` writes for a Rust
+//! own tools, run by the test server. `ConsoleConsumer` does the final
+//! read-back of a run, held to all of its checks (`integrity::java`).
+//! `VerifiableProducer` writes for a Rust
 //! consumer; it writes text, so those records are checked against the
 //! partition, offset, key and value Java acked instead.
 //!
@@ -44,7 +44,7 @@
 //! A failing run prints its seed; `INTEGRITY_SEED=<seed>` replays the same
 //! records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use confluent_kafka::common::header::{Header, Headers};
@@ -54,6 +54,7 @@ use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
 use confluent_kafka::producer::{KafkaProducer, Producer, ProducerConfig};
 
 use crate::common::cluster_config::ClusterConfig;
+use crate::common::kafka_test_server::KafkaTestServer;
 use crate::common::test_context::TestContext;
 use crate::integrity::checker::{Ledger, Requirements, StreamKind, Verdict};
 use crate::integrity::java::JavaReader;
@@ -69,10 +70,10 @@ const CODECS: [&str; 5] = ["none", "gzip", "snappy", "lz4", "zstd"];
 /// complete quickly.
 fn integrity_cluster() -> ClusterConfig {
     let props: BTreeMap<String, String> = [
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1"),
-        ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1"),
-        ("KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS", "500"),
-        ("KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS", "500"),
+        ("transaction.state.log.replication.factor", "1"),
+        ("transaction.state.log.min.isr", "1"),
+        ("group.consumer.min.heartbeat.interval.ms", "500"),
+        ("group.consumer.heartbeat.interval.ms", "500"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -420,29 +421,6 @@ async fn test_integrity_detects_tampering() {
 /// Records each cross-language test writes per codec.
 const CROSS_LANGUAGE_RECORDS: usize = 2000;
 
-/// Runs `script` with bash in the broker container, where Apache Kafka's Java
-/// tools are, and returns its standard output.
-async fn broker_exec(ctx: &TestContext, script: String) -> String {
-    let container = ctx.cluster().container_ids()[0].clone();
-    let output = tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new("docker")
-            .args(["exec", &container, "bash", "-c", &script])
-            .output()
-            .expect("docker exec");
-        assert!(
-            output.status.success(),
-            "`{script}` failed: {:?}\nstdout: {}\nstderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
-    })
-    .await
-    .expect("docker exec task");
-    String::from_utf8(output).expect("the tool prints UTF-8")
-}
-
 /// One record as both sides see it: key, value and headers, as text.
 #[derive(Debug, PartialEq, Eq)]
 struct TextRecord {
@@ -500,15 +478,33 @@ async fn test_integrity_java_producer_rust_consumer() {
         create_topics(&base, &[TopicSpec::source(&topic, 3, 1)]).await;
         // The tool sets `retries=0`, which idempotence rejects: restore
         // Java's default.
-        let script = format!(
-            "printf 'compression.type={codec}\\nlinger.ms=20\\nenable.idempotence=true\\nretries=2147483647\\n' > /tmp/{topic}.properties \
-             && timeout 120 /opt/kafka/bin/kafka-verifiable-producer.sh --bootstrap-server {bootstrap} \
-             --topic {topic} --max-messages {CROSS_LANGUAGE_RECORDS} --acks -1 --repeating-keys 100 \
-             --producer.config /tmp/{topic}.properties",
-            bootstrap = ctx.container_bootstrap_servers()
-        );
+        let properties =
+            format!("compression.type={codec}\nlinger.ms=20\nenable.idempotence=true\nretries=2147483647\n");
+        let output = KafkaTestServer::get()
+            .run_tool(
+                "org.apache.kafka.tools.VerifiableProducer",
+                &[
+                    "--bootstrap-server",
+                    ctx.bootstrap_servers(),
+                    "--topic",
+                    &topic,
+                    "--max-messages",
+                    &CROSS_LANGUAGE_RECORDS.to_string(),
+                    "--acks",
+                    "-1",
+                    "--repeating-keys",
+                    "100",
+                    "--producer.config",
+                    "producer.properties",
+                ],
+                Vec::new(),
+                HashMap::from([("producer.properties".to_string(), properties.into_bytes())]),
+                Duration::from_secs(120),
+            )
+            .await;
+        assert_eq!(output.exit_code, 0, "VerifiableProducer failed: {output:?}");
         let mut acked = BTreeMap::new();
-        for line in broker_exec(&ctx, script).await.lines() {
+        for line in output.stdout.lines() {
             let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -564,10 +560,7 @@ async fn test_integrity_rust_producer_java_consumer() {
             .transactions(&ctx.group_id("to-java-txn"), 20, 3)
             .records(1000),
     );
-    spec.java_reader = Some(JavaReader {
-        container: ctx.cluster().container_ids()[0].clone(),
-        bootstrap: ctx.container_bootstrap_servers().to_string(),
-    });
+    spec.java_reader = Some(JavaReader { bootstrap: ctx.bootstrap_servers().to_string() });
     spec.requirements = Requirements {
         // 50 transactions of 20 records, one in each three aborted: 33 or 34
         // committed. The other writers' 6100 records are all due.

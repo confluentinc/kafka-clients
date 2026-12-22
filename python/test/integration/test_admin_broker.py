@@ -15,8 +15,8 @@
 """The admin client against a broker, where a value only a broker's response
 carries reaches the Python value classes: ``createTopics``' per-topic config,
 whose entries Java builds from the response (``KafkaAdminClient.configEntry``:
-the broker's source, no synonyms, no type, no documentation). Skips without
-Docker (``kafka_broker``)."""
+the broker's source, no synonyms, no type, no documentation). Needs the Kafka test
+server (``kafka_broker``)."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def _assert_created_config(config: Config) -> None:
 def test_create_topics_config(kafka_broker: Any) -> None:
     """``CreateTopicsResult.config(topic)`` of a created topic."""
     topic = _new_topic()
-    with Admin.create(configs={"bootstrap.servers": kafka_broker.external_bootstrap}) as admin:
+    with Admin.create(configs={"bootstrap.servers": kafka_broker.bootstrap_servers}) as admin:
         result = admin.create_topics(new_topics=[topic])
         _assert_created_config(result.config(topic=topic.name()).get(timeout=30))
         assert result.num_partitions(topic=topic.name()).get(timeout=30) == 1
@@ -58,7 +58,7 @@ def test_async_create_topics_config(kafka_broker: Any) -> None:
     async def main() -> Config:
         topic = _new_topic()
         async with AsyncAdmin.create(
-                configs={"bootstrap.servers": kafka_broker.external_bootstrap}) as admin:
+                configs={"bootstrap.servers": kafka_broker.bootstrap_servers}) as admin:
             result = admin.create_topics(new_topics=[topic])
             config: Config = await result.config(topic=topic.name()).get(timeout=30)
             return config

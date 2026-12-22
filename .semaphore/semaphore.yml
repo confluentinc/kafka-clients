@@ -30,26 +30,20 @@ name: build-test-release
 #      and verify-c, verify-python and verify-dotnet, each over PLAINTEXT, SSL
 #      and SASL_SSL, including the gRPC multilanguage arm (__grpc_c /
 #      __grpc_python / __grpc_dotnet); the PLAINTEXT arm of each binding runs
-#      in a job of its own, and the .NET one again against Native AOT builds of
-#      the .NET gRPC images; and the Rust admin examples test against the .NET
-#      admin examples, in a job of its own. The .NET gRPC images are built for
-#      linux/amd64: Grpc.Tools' linux_arm64 protoc SIGSEGVs during C# codegen
-#      inside an arm64 Linux container, so they need an amd64 Linux agent
-#      (which this block uses anyway).
+#      in a job of its own, and the .NET one again against a Native AOT build of
+#      the .NET gRPC server; and the Rust admin examples test against the .NET
+#      admin examples, in a job of its own. The brokers of every test are
+#      clusters of the Kafka test server (tools/kafka-test-server), one Java
+#      process per test process; no test needs Docker.
 #   2. "Verify Rust and language bindings (macOS arm64)" -- native Rust unit +
 #      integration + perf on s1-macos-15-arm64-8, and verify-c (ctest),
 #      verify-python (pytest test/unit) and verify-dotnet (dotnet test, net10.0,
 #      against the library's net10.0 and netstandard2.0 builds, and the package check),
 #      the C and Python jobs followed by the
-#      gRPC multilanguage arm with the gRPC server running as a native host
-#      process (MULTILANG_BACKEND_MODE=native), which tests the macOS build of
-#      each binding; the .NET arm runs in a job of its own, and a third .NET job
+#      gRPC multilanguage arm, which tests the macOS build of each binding; the .NET arm runs in a job of its own, and a third .NET job
 #      runs the Native AOT check and the .NET arms against a Native AOT build of
-#      the server. dependencies-macos.sh brings
-#      up Docker via Colima for the broker. The native .NET server is the
-#      net10.0 build; Grpc.Tools has no macOS arm64 protoc and runs its
-#      macosx_x64 one under Rosetta 2, which is unaffected by the linux_arm64
-#      SIGSEGV in item 1.
+#      the server. Grpc.Tools has no macOS arm64 protoc and runs its macosx_x64
+#      one under Rosetta 2.
 #   3. "Rust additional checks (Linux amd64)" -- one job each: the rustdoc of
 #      every workspace crate with warnings denied, plus clippy and the
 #      trust-store tests over the default features (doc-check); format-check, check-generated, the custom lint
@@ -220,7 +214,7 @@ blocks:
   - name: "Verify Rust and language bindings (Linux amd64)"
     # Runs on every new commit, whether created manually or by the translation
     # agent. Each job is a separate VM with its own broker, so the jobs run in
-    # parallel and do not contend for Docker resources. See
+    # parallel and do not contend for its CPUs. See
     # rust/tests/common/test_context.rs (INTEGRATION_TEST_PROTOCOL /
     # TestProtocol) for how a cluster's four listeners are selected per run.
     #
@@ -229,8 +223,8 @@ blocks:
     # differ only in which broker listener the clients connect over:
     #   - PLAINTEXT: the suite over the default PLAINTEXT listener, plus the
     #     performance tests, which run only here.
-    #   - SSL / SASL_SSL: the same suite over the broker's SSL listener (:9096)
-    #     or its SASL_SSL listener (:9097, SASL/PLAIN, admin / admin-secret).
+    #   - SSL / SASL_SSL: the same suite over the broker's SSL listener
+    #     or its SASL_SSL listener (SASL/PLAIN, admin / admin-secret).
     # The protocol-independent checks of `make -C rust verify` (format-check,
     # check-generated, lint) run in the lint and doc-check jobs of "Rust
     # additional checks (Linux amd64)", in parallel, so no test job waits for
@@ -244,9 +238,9 @@ blocks:
     # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
     # target/release, and ~48% of it is rustc incremental caches that CI never
     # reuses), so pushing it once and pulling it twice cost more than the
-    # builds it replaced. The gRPC multilanguage container arm (__grpc_c /
-    # __grpc_python / __grpc_dotnet) connects to the broker over the CONTAINER
-    # listener for the active protocol:
+    # builds it replaced. The gRPC multilanguage arm (__grpc_c /
+    # __grpc_python / __grpc_dotnet) connects to the broker over the listener
+    # of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
     #     `make -C python verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
@@ -260,19 +254,17 @@ blocks:
     #     ".NET additional checks", in parallel, as Rust's do.
     #   - PLAINTEXT gRPC arm: `make -C c test-integration` /
     #     `make -C python test-integration` / `make -C dotnet test-integration`
-    #     — only the gRPC container arm over the PLAINTEXT CONTAINER listener,
+    #     — only the gRPC arm over the PLAINTEXT listener,
     #     in a job of its own so its duration and failures are attributable
     #     apart from the binding's tests.
     #   - PLAINTEXT Native AOT gRPC arm, for .NET only:
-    #     `make -C dotnet test-integration-aot` — the same arm against Native
-    #     AOT builds of the two .NET gRPC images, whose server and binding are
-    #     one native executable, in an image with no .NET runtime.
-    #   - SSL / SASL_SSL: only the gRPC container arm re-run over the SSL
-    #     (CTLSONLY :9100) or SASL_SSL (CSASLTLS :9101) CONTAINER listener. The
+    #     `make -C dotnet test-integration-aot` — the same arm against a
+    #     Native AOT build of the .NET gRPC server, whose server and binding
+    #     are one native executable.
+    #   - SSL / SASL_SSL: only the gRPC arm re-run over the SSL or SASL_SSL
+    #     listener. The
     #     unit tests and perf are protocol-independent, so running them once in
-    #     the PLAINTEXT job is enough. The four .NET gRPC arm
-    #     jobs install no host .NET: the gRPC images, the Native AOT ones
-    #     included, build inside a .NET SDK image, and the harness is Rust.
+    #     the PLAINTEXT job is enough.
     #   - Admin examples, for .NET only: `make -C dotnet
     #     test-examples-integration-dotnet` — the Rust harness's admin examples
     #     test (rust/tests/integration/admin_examples_test.rs) run against the
@@ -304,6 +296,9 @@ blocks:
           # rust/xtask/src/test_selection.rs); otherwise every test runs.
           - if [ -n "${SEMAPHORE_GIT_PR_NUMBER:-}" ]; then export TEST_SELECTION=test-selection; fi
           - ./.semaphore/dependencies.sh
+          # The Kafka test server the integration tests run needs a JDK.
+          - sudo apt install -y openjdk-21-jdk-headless
+          - export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
           # What the selection runs and why, at the top of the job's own log.
           - (cd rust && cargo -q xtask show-test-selection)
       epilogue:
@@ -333,16 +328,20 @@ blocks:
           execution_time_limit:
             minutes: 30
           commands:
+            # gRPC C++ and protobuf, for the C++ gRPC server.
+            - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration
         - name: "verify-c (Linux amd64) — ssl"
           execution_time_limit:
             minutes: 30
           commands:
+            - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-ssl
         - name: "verify-c (Linux amd64) — sasl_ssl (plain)"
           execution_time_limit:
             minutes: 30
           commands:
+            - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-sasl-ssl
         - name: "verify-python (Linux amd64) — plaintext"
           execution_time_limit:
@@ -379,23 +378,38 @@ blocks:
           execution_time_limit:
             minutes: 45
           commands:
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-integration
         - name: "verify-dotnet (Linux amd64) — plaintext Native AOT gRPC arm"
           execution_time_limit:
             minutes: 45
           commands:
-            # The plaintext gRPC arm again, against Native AOT builds of the two .NET gRPC images
-            # (Dockerfile.grpc.aot, Dockerfile.grpc.async.aot), tagged <MULTILANG_IMAGE_TAG>-aot.
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
+            # The plaintext gRPC arm again, against a Native AOT build of the .NET gRPC server.
             - make -C dotnet test-integration-aot
         - name: "verify-dotnet (Linux amd64) — ssl"
           execution_time_limit:
             minutes: 45
           commands:
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-integration-ssl
         - name: "verify-dotnet (Linux amd64) — sasl_ssl (plain)"
           execution_time_limit:
             minutes: 45
           commands:
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-integration-sasl-ssl
         - name: "verify-dotnet (Linux amd64) — admin examples"
           execution_time_limit:
@@ -414,18 +428,15 @@ blocks:
     # multilanguage arm (__grpc_c / __grpc_python); the jobs are named after the
     # arm. "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
     # the NuGet package with this machine's native library and installs it
-    # into a fresh project (make package-check-dotnet); neither needs Docker, so
-    # the job skips Colima. "verify-dotnet (macOS arm64) — plaintext gRPC arm"
-    # runs the .NET arm (__grpc_dotnet, make -C dotnet test-integration-native).
-    # The arms run the gRPC server as a native host process rather than a
-    # container. Containers on macOS run Linux, so a container would only test
-    # the Linux build of the binding. The broker runs in Docker via Colima. The
+    # into a fresh project (make package-check-dotnet); neither needs a broker.
+    # "verify-dotnet (macOS arm64) — plaintext gRPC arm"
+    # runs the .NET arm (__grpc_dotnet, make -C dotnet test-integration). The
     # .NET gRPC-arm jobs set MACOS_ENSURE_ROSETTA, because building the native
     # .NET server runs Grpc.Tools' macosx_x64 protoc under Rosetta 2.
     # "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm" runs the
     # Native AOT check (make -C dotnet test-aot-dotnet), then the .NET arms
     # against a Native AOT build of the server and binding (make -C dotnet
-    # test-integration-native-aot). It is a job of its own because the .NET
+    # test-integration-aot). It is a job of its own because the .NET
     # job had no room for a second pass of the arms: on 2026-11-19 it took 25
     # of its 30 minutes, 14 of them for the 724 arms.
     #
@@ -461,7 +472,6 @@ blocks:
       epilogue:
         always:
           commands:
-            - colima stop || true
             # Temporary, with CONFLUENT_KAFKA_DOTNET_HANG_DIR below: uploads the native stacks a .NET test sampled
             # when its TestTimeout bound expired. The folder exists only after such a timeout.
             - 'if [ -d /tmp/confluent-kafka-dotnet-hangs ]; then artifact push job --expire-in 2w /tmp/confluent-kafka-dotnet-hangs || true; fi'
@@ -496,10 +506,6 @@ blocks:
           execution_time_limit:
             minutes: 30
           env_vars:
-            # The .NET unit and soak tests and the package check need no Docker, so the prologue skips
-            # Colima.
-            - name: MACOS_SKIP_COLIMA
-              value: "true"
             # Temporary, until the cause of the macOS teardown stalls is found: a .NET unit test whose TestTimeout
             # bound expires samples the process's native stacks into this folder (TestTimeout.NativeStacks), and the
             # block's epilogue uploads it as a job artifact.
@@ -524,8 +530,8 @@ blocks:
           commands:
             - ./.semaphore/install-dotnet.sh
             # The .NET 10 environment is set on the make's own command line, for the reason given in
-            # "verify-dotnet (macOS arm64)". The .NET arm over the Colima broker the prologue starts.
-            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-integration-native
+            # "verify-dotnet (macOS arm64)".
+            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-integration
         - name: "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm"
           execution_time_limit:
             minutes: 45
@@ -542,8 +548,8 @@ blocks:
             # library rooted, so a trim or AOT warning fails the job, then runs them.
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-aot-dotnet
             # The .NET arms against a Native AOT build of the gRPC server and binding, linked with
-            # Xcode's clang, over the Colima broker the prologue starts.
-            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-integration-native-aot
+            # Xcode's clang.
+            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-integration-aot
 
   - name: "Verify language bindings (Windows amd64)"
     # The .NET client on Windows, whose package carries a win-x64 and a win-x86
@@ -552,9 +558,9 @@ blocks:
     # and on net10.0 against the library's netstandard2.0 build, in a process of that platform
     # (.semaphore/verify-dotnet-windows.ps1), only those the test selection
     # selects on a pull request, as in the other blocks, then, on x64, the
-    # Native AOT check. The broker-backed tests and the
-    # multilanguage arms run on Linux and macOS only: they need Linux
-    # containers, which the Windows agents do not run. The agent's shell is
+    # Native AOT check, the solution's tests against Kafka clusters and the
+    # .NET arms of the multilanguage suite over PLAINTEXT, whose clusters run
+    # in the Java test server (tools/kafka-test-server). The agent's shell is
     # PowerShell, so the block starts with job-start.ps1 and records its result
     # in its own epilogue (see the global prologue and epilogue).
     dependencies: []

@@ -101,7 +101,7 @@ broker (Kafka 4.x) and, for the librdkafka backend, a KIP-848-capable client
 (librdkafka >= 2.5).
 
 Two ways to run:
-  * As part of the pytest perf suite (short, asserted, Docker broker):
+  * As part of the pytest perf suite (short, asserted, Kafka test server):
     ``python -m pytest test/performance/transactional_producer_performance_test.py``
   * As an env-driven benchmark (long runs, external broker):
     ``python transactional_producer_performance_test.py`` (set env vars first),
@@ -1746,24 +1746,21 @@ def signal_handler(sig, frame):
 
 
 # --------------------------------------------------------------------------
-# In-suite pytest smoke test (short, asserted, Docker broker). Mirrors
+# In-suite pytest smoke test (short, asserted, Kafka test server). Mirrors
 # producer_performance_test.py's test_producer_e2e_latency: re-invokes this
-# script as a subprocess with a short window, asserting a clean run. Skips (via
-# the fixture) when Docker/testcontainers is unavailable.
+# script as a subprocess with a short window, asserting a clean run.
 # --------------------------------------------------------------------------
 def test_transactional_producer_e2e_latency(kafka_broker):
     import subprocess as _sp
 
-    import conftest
-
     topic = "txn-producer-perf-smoke"
-    # The conftest broker sets transaction.state.log.replication.factor=1, so a
+    # The cluster sets transaction.state.log.replication.factor=1, so a
     # single-node transactional producer works.
-    conftest.create_topic(kafka_broker, topic, partitions=4)
+    kafka_broker.create_topic(topic, partitions=4)
 
     env = dict(os.environ)
     env.update({
-        "BOOTSTRAP_SERVERS": kafka_broker.external_bootstrap,
+        "BOOTSTRAP_SERVERS": kafka_broker.bootstrap_servers,
         "TOPIC_NAME": topic,
         "CLIENT_VERSION": "3",
         "TXN_MODE": "produce",

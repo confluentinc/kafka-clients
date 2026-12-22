@@ -29,22 +29,24 @@ This project's stack is different in two load-bearing ways, so this is a
 **re-implementation of the chaos concepts on our stack**, not a port of the
 Python/bash:
 
-- Brokers run as **one Docker container per broker** (`confluent-kafka-rust/kafka-mockinjector:4.4.0-dev`,
-  JVM `apache/kafka` with the MockInjector agent), stood up by `tests/common/kafka_cluster.rs`.
+- Brokers run as **one `kafka.Kafka` process per broker**, from the jars installed
+  with the Kafka test server (`tools/kafka-test-server`), started by
+  `tests/chaos/broker_processes.rs`. The other tests' clusters share one JVM,
+  where a single broker cannot be `SIGKILL`ed.
 - CLAUDE.md §6 requires **xtask Rust programs, not shell/Python scripts**, and
   workloads are driven **in-process through the Rust client** (we have a
   producer perf driver and a `consumer-perf` crate), not an external binary.
 
 Every capability the librdkafka harness relies on has an equivalent here:
 
-| librdkafka harness (trivup + scripts) | This project (Docker + AdminClient) | Status |
+| librdkafka harness (trivup + scripts) | This project (processes + AdminClient) | Status |
 |---|---|---|
-| `b.stop(force=True)` → SIGKILL | `docker kill <container-id>` | ✅ |
-| `b.stop(force=False)` → SIGTERM | `docker stop <container-id>` (grace period) | ✅ |
-| `b.start()` | `docker start <container-id>` (same node id, rejoins quorum) | ✅ |
+| `b.stop(force=True)` → SIGKILL | `SIGKILL` of the broker's process (`StopKind::Unclean`) | ✅ |
+| `b.stop(force=False)` → SIGTERM | `SIGTERM` of the broker's process (`StopKind::Clean`, grace period) | ✅ |
+| `b.start()` | `BrokerControl::start` (same node id and log dirs, rejoins quorum) | ✅ |
 | `b.wait_operational(timeout)` | re-poll metadata / AdminClient `describeCluster` until node present | ✅ |
-| `b.pid()` liveness | `docker inspect -f {{.State.Running}}` | ✅ |
-| broker-id → process | `KafkaCluster::container_ids()[node_id-1]` (order = node id) | ✅ |
+| `b.pid()` liveness | the state of the child process | ✅ |
+| broker-id → process | `BrokerProcesses`, by node id (from 1) | ✅ |
 | `kafka-topics.sh --create/--delete/--describe` | AdminClient `create_topics` / `delete_topics` / `describe_topics` | ✅ |
 | `kafka-reassign-partitions.sh --execute/--verify` | AdminClient `alter_partition_reassignments` / `list_partition_reassignments` | ✅ |
 | change-leader | AdminClient `elect_leaders(ElectionType, …)` | ✅ |
@@ -59,7 +61,7 @@ Every capability the librdkafka harness relies on has an equivalent here:
 | `metadata_triggers.txt` (librdkafka debug-log grep) | N/A — different internal logging; optional later (§5) | ⏸ optional |
 
 **Conclusion:** everything the trivup harness did for producer + group-consumer
-chaos is reproducible on Docker + our AdminClient. The only genuinely new
+chaos is reproducible with broker processes + our AdminClient. The only genuinely new
 infrastructure is broker stop/kill/start control, a **dedicated (non-pooled)
 cluster**, and the orchestration + bookkeeping.
 
@@ -69,17 +71,16 @@ cluster**, and the orchestration + bookkeeping.
 
 `tests/common/cluster_pool.rs` is a **shared, LRU-evicted** pool: tests
 requesting the same `ClusterConfig` share one cluster, and idle clusters are
-torn down with `docker rm -f` to stay within `TARGET_LIVE_CLUSTERS`.
+destroyed to stay within `TARGET_LIVE_CLUSTERS`.
 
 A chaos harness **must not** use the pool:
 
 - Stopping/killing a broker mutates cluster state other tests depend on.
-- Eviction could `docker rm -f` a broker **mid-scenario**.
+- Eviction could destroy the cluster **mid-scenario**.
 
-Therefore the harness constructs its **own** `KafkaCluster` via the existing
-public `KafkaCluster::start_with_config(&ClusterConfig)` and owns it for the run.
-No pool changes are needed; we simply bypass the pool. Because chaos runs are
-slow and Docker-heavy, the harness is **opt-in**: gated behind the
+Therefore the harness starts its **own** `BrokerProcesses` and owns them for the
+run. No pool changes are needed; we simply bypass the pool. Because chaos runs are
+slow and heavy, the harness is **opt-in**: gated behind the
 `integration-tests` feature and `#[ignore]` (run explicitly), and/or exposed as
 an `xtask chaos` command — never in the default `cargo test` sweep.
 
@@ -90,9 +91,9 @@ an `xtask chaos` command — never in the default `cargo test` sweep.
 Following CLAUDE.md §6 (xtask over scripts) and the existing test-infra layout:
 
 ```
-tests/common/
-  broker_control.rs      # NEW: docker stop/kill/start/inspect helpers over KafkaCluster
 tests/chaos/             # NEW test binary (own [[test]] target, feature-gated)
+  broker_processes.rs    # the brokers: one kafka.Kafka process per node
+  broker_control.rs      # stop/kill/start/wait helpers over BrokerProcesses
   main.rs                # test entry; #[ignore] scenario fns
   harness.rs             # ChaosHarness: owns cluster + admin + workloads + reports
   workload_producer.rs   # in-process producer workload + per-record ledger
@@ -152,7 +153,7 @@ Mirrors the librdkafka mechanisms (README "three leader-change mechanisms"):
 
 | Action | Restarts broker? | Data move? | Implemented via |
 |---|:--:|:--:|---|
-| `BrokerRoll { clean }` | yes | no | `docker stop`(clean)/`docker kill`(unclean) → wait down → `docker start` → wait operational |
+| `BrokerRoll { clean }` | yes | no | `SIGTERM`(clean)/`SIGKILL`(unclean) → wait down → start → wait operational |
 | `ChangeLeader` | no | no | AdminClient `elect_leaders(Preferred/Unclean, partitions)` after nudging preferred replica order |
 | `ReassignPartitions` | no | yes | AdminClient `alter_partition_reassignments` → poll `list_partition_reassignments` until empty (the `--verify` analog) |
 | `TopicChaos { mode }` | no | maybe | `delete_topics` then optionally `create_topics` (immediate / delayed), matching `--topic-chaos delete/recreate-immediate/recreate-delayed` |
@@ -161,8 +162,8 @@ Mirrors the librdkafka mechanisms (README "three leader-change mechanisms"):
 Timing knobs from the librdkafka CLI carry over: `warmup`, `pre_roll`,
 `stop_s`, `up_s`, `cooldown`, `drain`, `cycles`.
 
-**Broker liveness detection** (the `wait_operational` analog): after `docker
-start`, poll AdminClient `describe_cluster` until the node id reappears in the
+**Broker liveness detection** (the `wait_operational` analog): after a
+start, poll AdminClient `describe_cluster` until the node id reappears in the
 broker set AND a `describe_topics` on the chaos topic shows the partition
 leaders healthy (no `-1` leaders). Bounded by a timeout; a broker that never
 returns fails the scenario.
@@ -192,7 +193,7 @@ layer counting metadata-refresh reasons. Not in the first cut.
 
 ## 6. Phasing
 
-1. **Phase 0 — `broker_control.rs`**: `docker stop/kill/start`, `is_running`,
+1. **Phase 0 — `broker_control.rs`**: broker stop/kill/start,
    `wait_operational` (via AdminClient). Unit-smoke against a throwaway
    2-broker cluster (stop → assert down → start → assert back).
 2. **Phase 1 — Simple flow (the "test a simple flow" deliverable)**: 3-broker
@@ -232,6 +233,6 @@ Each phase: build + test + lint + self-review + commit, per agent-roles.md.
 - **Share consumer (KIP-932)** workloads and `share.auto.offset.reset` seeding —
   no `src/` implementation exists (`consumer-threading.md` §20). Added in
   Phase 5 when the share consumer lands.
-- **trivup / native-process cluster** — we use Docker exclusively.
+- **trivup** — the harness starts the broker processes itself.
 - **`metadata_triggers.txt`** forensic log grep — optional later.
 - Any change to the shared `cluster_pool.rs` — the harness owns its own cluster.
