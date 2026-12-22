@@ -20,12 +20,12 @@
 //!
 //! ## Translated (KIP-848 / `GroupProtocol.CONSUMER` arm only)
 //!
-//! - `testWithGroupMetadata` → `test_with_group_metadata`, a multilanguage
-//!   scenario ([`crate::multilanguage_test`]): the transactional producer and the
-//!   copying consumer, whose `groupMetadata()` the producer's
-//!   `sendOffsetsToTransaction` takes, come from the backend under test; the
-//!   seed producer, the verifying consumer and the admin client are native
-//!   fixtures. Each backend arm starts its own dedicated cluster.
+//! - `testWithGroupMetadata` → `test_with_group_metadata`, on the native backend
+//!   only. The gRPC `Send` RPC answers once the record is delivered, so a gRPC
+//!   arm would send the test's 15,000 or so records one at a time, where Java
+//!   does not wait for each: it takes five to seven minutes instead of one, and
+//!   never has a batch in flight when a broker stops. The scenario stays generic
+//!   over the backend, for when the RPC can send a batch.
 //!
 //! ## SKIPped
 //!
@@ -54,7 +54,7 @@ use confluent_kafka::common::serialization::ByteArrayDeserializer;
 use confluent_kafka::consumer::{Consumer, ConsumerConfig, ConsumerRecord, KafkaConsumer};
 use confluent_kafka::producer::Producer;
 
-use crate::common::backend_factory::{ConsumerBackendFactory, ProducerBackendFactory};
+use crate::common::backend_factory::{ConsumerBackendFactory, ProducerBackendFactory, RustNativeFactory};
 use crate::common::cluster_config::ClusterConfig;
 use crate::common::kafka_cluster::KafkaCluster;
 use crate::common::test_context::TestContext;
@@ -394,4 +394,9 @@ async fn test_broker_failure<F: ProducerBackendFactory + ConsumerBackendFactory>
 async fn with_group_metadata<F: ProducerBackendFactory + ConsumerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     test_broker_failure(ctx, factory).await;
 }
-crate::multilanguage_test!(test_with_group_metadata, with_group_metadata, bounce_cluster_config());
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_with_group_metadata() {
+    let mut ctx = TestContext::new(bounce_cluster_config()).await;
+    with_group_metadata(&mut ctx, &RustNativeFactory).await;
+}
