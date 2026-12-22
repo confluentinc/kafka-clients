@@ -56,14 +56,13 @@ public sealed class KafkaConsumerBrokerTests
         _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task ADisposeInsideTheRebalanceListener_DoesNotDisposeTheDeserializersUnderItsPoll()
     {
-        await _broker.EnsureStartedAsync(_output);
         string topic = "dotnet-consumer-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         await _broker.CreateTopicAsync(topic, partitions: 2);
         using (KafkaProducer<byte[], byte[]> producer = KafkaProducer<byte[], byte[]>.Create(
-            new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.ExternalBootstrap! },
+            new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.BootstrapServers },
             Serdes.ByteArray().Serializer(),
             Serdes.ByteArray().Serializer()))
         {
@@ -149,7 +148,7 @@ public sealed class KafkaConsumerBrokerTests
     private Dictionary<string, object?> GroupConfigs(string group) =>
         new Dictionary<string, object?>
         {
-            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["bootstrap.servers"] = _broker.BootstrapServers,
             ["group.protocol"] = "consumer",
             ["group.id"] = group,
             ["auto.offset.reset"] = "earliest",

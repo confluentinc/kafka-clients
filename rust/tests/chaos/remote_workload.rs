@@ -232,7 +232,7 @@ impl RemoteWorkload {
 
     async fn start(&self) -> Result<tonic::Streaming<proto::WorkloadEventBatch>, tonic::Status> {
         let label = self.spec.label();
-        let bootstrap = self.ctx.bootstrap_for(self.spec.backend).to_string();
+        let bootstrap = self.ctx.bootstrap.clone();
         let mut client = self.client.clone();
         let response = match self.spec.role {
             Role::Producer => {
@@ -581,7 +581,6 @@ mod tests {
     fn workload(role: Role, topic_ids: TopicIds, verifier: Arc<dyn Verifier>, channel: Channel) -> RemoteWorkload {
         let ctx = WorkloadContext {
             bootstrap: String::new(),
-            container_bootstrap: String::new(),
             security: HashMap::new(),
             topic: "t".into(),
             topics: vec!["t".into()],

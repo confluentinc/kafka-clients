@@ -2007,8 +2007,7 @@ fn comparable_config(config: &Config) -> Config {
 // last of them. Same Java sources, same bounds, same failure messages.
 // ---------------------------------------------------------------------------
 
-/// Admin config for the backend under test. `bootstrap` must be reachable from
-/// the backend: see [`bootstrap_for`].
+/// Admin config for the backend under test, which connects to `bootstrap`.
 ///
 /// The timeouts match `admin_topics_test`'s original `admin_for`, which every
 /// converted scenario inherits.
@@ -2022,13 +2021,12 @@ pub fn admin_config(bootstrap: &str) -> HashMap<String, String> {
 }
 
 /// [`admin_config`] for the factory's reachable bootstrap
-/// ([`TestContext::protocol_bootstrap_servers_for`]), with the selected
+/// ([`TestContext::protocol_bootstrap_servers`]), with the selected
 /// protocol's security keys injected. The keys are injected for every backend:
 /// the gRPC backends forward them through the config map to the client they
-/// create. See [`plaintext_bootstrap_for`] for the bootstrap that forces
-/// PLAINTEXT regardless of the run's protocol.
-pub fn admin_config_for<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) -> HashMap<String, String> {
-    let mut config = admin_config(ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap()));
+/// create.
+pub fn admin_config_for(ctx: &TestContext) -> HashMap<String, String> {
+    let mut config = admin_config(ctx.protocol_bootstrap_servers());
     ctx.apply_security(&mut config);
     config
 }
@@ -2037,21 +2035,9 @@ pub fn admin_config_for<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) 
 /// backend's name on failure.
 pub async fn admin_for<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) -> F::Admin {
     factory
-        .create(admin_config_for(factory, ctx))
+        .create(admin_config_for(ctx))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create admin client: {e}", factory.name()))
-}
-
-/// Bootstrap address pinned to the broker's PLAINTEXT listener, ignoring the
-/// run's `INTEGRATION_TEST_PROTOCOL`: the PLAINTEXT container listener for a
-/// backend that needs container addresses, otherwise the host PLAINTEXT
-/// loopback.
-pub fn plaintext_bootstrap_for<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) -> String {
-    if factory.needs_container_bootstrap() {
-        ctx.container_bootstrap_servers().to_string()
-    } else {
-        ctx.bootstrap_servers().to_string()
-    }
 }
 
 /// [`admin_config`] pinned to the PLAINTEXT listener with no security keys.
@@ -2061,8 +2047,8 @@ pub fn plaintext_bootstrap_for<F: AdminBackendFactory>(factory: &F, ctx: &TestCo
 /// rule targeting `User:ANONYMOUS` would not match the SASL_SSL principal. Unlike
 /// [`admin_config_for`] this ignores the run's protocol selector, so the test
 /// asserts the same behaviour in the PLAINTEXT, SSL and SASL_SSL runs alike.
-pub fn admin_config_for_plaintext<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) -> HashMap<String, String> {
-    admin_config(&plaintext_bootstrap_for(factory, ctx))
+pub fn admin_config_for_plaintext(ctx: &TestContext) -> HashMap<String, String> {
+    admin_config(ctx.bootstrap_servers())
 }
 
 /// Build an admin client pinned to the PLAINTEXT listener. See
@@ -2070,7 +2056,7 @@ pub fn admin_config_for_plaintext<F: AdminBackendFactory>(factory: &F, ctx: &Tes
 /// [`admin_for`].
 pub async fn admin_for_plaintext<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) -> F::Admin {
     factory
-        .create(admin_config_for_plaintext(factory, ctx))
+        .create(admin_config_for_plaintext(ctx))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create admin client: {e}", factory.name()))
 }

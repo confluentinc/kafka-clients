@@ -24,7 +24,7 @@
 - ``bytes`` and ``memoryview`` values and header values through ``gzip`` and
   ``zstd`` compression come back unchanged, header values as ``memoryview``.
 
-Skips without Docker (``kafka_broker``).
+Needs the Kafka test server (``kafka_broker``).
 """
 
 from __future__ import annotations

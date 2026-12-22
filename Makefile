@@ -11,25 +11,14 @@
 # languages run as recipe lines, one after the other, so their builds of the
 # shared Rust library never overlap.
 
-# The tag of the five gRPC images of the multilanguage harness
-# (confluent-kafka-rust/{python,python-async,c,dotnet,dotnet-async}-grpc-server).
-# python/Makefile, c/Makefile and dotnet/Makefile build them under it and
-# rust/tests/common/backend_pool.rs runs them under it (the variable reaches
-# cargo through the environment). Set it per worktree, e.g.
-# `MULTILANG_IMAGE_TAG=mlconv-1234 make build-grpc-images`, so concurrent
-# sessions on one host do not overwrite each other's images.
-MULTILANG_IMAGE_TAG ?= dev
-export MULTILANG_IMAGE_TAG
-
-.PHONY: build build-all devel-build build-grpc-images clean-grpc-images submodules init init-hooks \
+.PHONY: build build-all devel-build test-server submodules init init-hooks \
 	test test-integration-perf verify verify-commit verify-commit-checks bump-version \
 	select-tests pre-push-test-selection clean-test-selection clean \
-	build-javascript test-javascript test-javascript-except-grpc-arm test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
-	test-javascript-macos-docker verify-javascript-macos-docker test-javascript-bun test-javascript-deno \
-	build-grpc-images-javascript test-integration-javascript \
+	build-javascript test-javascript test-javascript-no-broker test-javascript-broker test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
+	test-javascript-macos verify-javascript-macos test-javascript-bun test-javascript-deno \
+	build-grpc-native-javascript test-integration-javascript \
 	test-integration-javascript-ssl test-integration-javascript-sasl-ssl \
-	build-grpc-native-javascript test-integration-javascript-native \
-	chaos-javascript chaos-javascript-native \
+	chaos-javascript \
 	pack-javascript package-check-javascript
 
 build: init-hooks build-all
@@ -53,38 +42,14 @@ devel-build: submodules
 	$(MAKE) -C c devel-build
 	$(MAKE) -C python build
 
-# The per-language gRPC server Docker images of the multilanguage integration
-# test harness (see design/history/MILESTONE-6/DESIGN-multilanguage-tests.md);
-# each binding's `test-integration` builds its own.
-build-grpc-images:
-	$(MAKE) -C python grpc-image grpc-image-async
-	$(MAKE) -C c grpc-image
-	$(MAKE) -C dotnet grpc-image grpc-image-async
+# The Kafka test server the integration tests of every language run against
+# (rust/Makefile `test-server`). Their make targets build it themselves; this is
+# for running a test directly.
+test-server:
+	$(MAKE) -C rust test-server
 
 submodules:
 	git submodule update --init --recursive
-
-# Removes the five gRPC images that carry the current MULTILANG_IMAGE_TAG,
-# e.g. a worktree's own tag once its work is done. The shared default `dev`
-# images are left alone unless CLEAN_DEV_IMAGES=1, since other sessions on the
-# host may be using them. The tag is checked and used with surrounding
-# whitespace stripped, so "dev " is still dev, and anything that is not a
-# Docker tag is refused.
-CLEAN_IMAGE_TAG = $(strip $(MULTILANG_IMAGE_TAG))
-clean-grpc-images:
-	@case "$(CLEAN_IMAGE_TAG)" in \
-		""|-*|.*|*[!A-Za-z0-9_.-]*) \
-			echo "Refusing: '$(MULTILANG_IMAGE_TAG)' is not a Docker tag."; exit 1;; \
-	esac
-	@if [ "$(CLEAN_IMAGE_TAG)" = "dev" ] && [ "$(CLEAN_DEV_IMAGES)" != "1" ]; then \
-		echo "Refusing to remove the shared :dev gRPC images; set MULTILANG_IMAGE_TAG, or CLEAN_DEV_IMAGES=1."; \
-		exit 1; \
-	fi
-	-docker rmi confluent-kafka-rust/python-grpc-server:$(CLEAN_IMAGE_TAG) \
-		confluent-kafka-rust/python-async-grpc-server:$(CLEAN_IMAGE_TAG) \
-		confluent-kafka-rust/c-grpc-server:$(CLEAN_IMAGE_TAG) \
-		confluent-kafka-rust/dotnet-grpc-server:$(CLEAN_IMAGE_TAG) \
-		confluent-kafka-rust/dotnet-async-grpc-server:$(CLEAN_IMAGE_TAG)
 
 # One-shot setup for a fresh clone or worktree: pulls down the git
 # submodules (kafka source reference + Unity for the C unit tests), creates the
@@ -110,8 +75,7 @@ test: submodules
 	$(MAKE) test-javascript-unit
 
 # The Rust, Python and .NET performance suites, one after the other: they
-# assert latency budgets, so each needs the machine to itself. The .NET arm is
-# the Docker-gated v3 smoke (it skips cleanly without Docker).
+# assert latency budgets, so each needs the machine to itself.
 test-integration-perf:
 	$(MAKE) -C rust test-integration-perf
 	$(MAKE) -C python test-performance
@@ -155,40 +119,35 @@ verify-commit-checks: submodules
 # needs Node.js 22.14 or newer and `npm ci` in
 # javascript/ first (typescript and eslint are devDependencies); its
 # broker-backed tests and gRPC arms run in CI's own jobs
-# (test-javascript-except-grpc-arm, test-integration-javascript and
-# verify-javascript-macos-docker, in .semaphore/semaphore.yml). Its build is the
+# (test-javascript-no-broker, test-javascript-broker, test-integration-javascript and
+# test-javascript-macos, in .semaphore/semaphore.yml). Its build is the
 # addon and the TypeScript library. javascript/Makefile expects the Rust library
 # already built, so these targets build it first.
 build-javascript:
 	$(MAKE) -C rust build-all-features
 	$(MAKE) -C javascript build
 
-# Just the JavaScript gRPC image (producer, consumer and admin client). Like the C image it needs only
-# the Rust release artifacts: javascript/Dockerfile.grpc builds the addon itself
-# against the copied libconfluent_kafka.so. Not part of `build-grpc-images`,
-# as the JavaScript client is not yet part of `build` either.
-build-grpc-images-javascript:
-	$(MAKE) -C rust build-all-features
-	$(MAKE) -C javascript grpc-image
-
 # The Node.js client's static, unit and typing tests, its broker-backed test
-# against a scratch broker it starts with docker (or KAFKA_BOOTSTRAP_SERVERS
-# when set), then the container gRPC multilanguage arm (Linux only; see
+# against the Kafka test server it starts (or KAFKA_BOOTSTRAP_SERVERS when
+# set), then the gRPC multilanguage arm (see
 # test-integration-javascript), as python/'s and c/'s `test` end with theirs. The
 # build needs the devDependencies (`npm ci` in javascript/): typescript compiles
 # the library (javascript/src/**/*.ts -> javascript/dist/).
 test-javascript: build-javascript
 	$(MAKE) -C javascript test
 
-# test-javascript without the gRPC multilanguage arm, as c/'s and python/'s
-# `verify-except-grpc-arm` are: the CI job "verify-javascript (Linux amd64) —
-# plaintext". CI runs the arm in "verify-javascript (Linux amd64) — plaintext
-# gRPC arm" (test-integration-javascript), the rule linter in
+# test-javascript without the gRPC multilanguage arm, in two halves, each a CI
+# job: the tests that need no broker in "verify-javascript (Linux amd64)", and
+# the broker-backed ones, with the short stress, in "verify-javascript (Linux
+# amd64) — plaintext". CI runs the arm in "verify-javascript (Linux amd64) —
+# plaintext gRPC arm" (test-integration-javascript), the rule linter in
 # "lint-javascript (Linux amd64)" (lint-javascript) and its tests in
-# "test-lint-javascript (Linux amd64)" (test-lint-javascript): in one job, they
-# took longer than its 30 minutes.
-test-javascript-except-grpc-arm: build-javascript
-	$(MAKE) -C javascript test-except-grpc-arm
+# "test-lint-javascript (Linux amd64)" (test-lint-javascript).
+test-javascript-no-broker: build-javascript
+	$(MAKE) -C javascript test-no-broker
+
+test-javascript-broker: build-javascript
+	$(MAKE) -C javascript test-broker
 
 # The Node.js client's tests that need no broker, the part of `test` (and so
 # of `verify`): the static tests (header conformance, the package layout, the
@@ -205,9 +164,8 @@ test-javascript-unit: build-javascript
 	$(MAKE) -C javascript test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples
 
 # macOS variant of test-javascript: the unit and memory tests only, as
-# python/'s `verify-macos` runs pytest test/unit only. On macOS the gRPC
-# multilanguage arm runs natively instead (see verify-javascript-macos-docker).
-test-javascript-macos-docker: build-javascript
+# python/'s `verify-macos` runs pytest test/unit only.
+test-javascript-macos: build-javascript
 	$(MAKE) -C javascript test-unit test-memory
 
 # The Node.js client's unit and broker-backed tests on Bun and on Deno
@@ -241,29 +199,32 @@ test-lint-javascript:
 	$(MAKE) -C javascript test-lint
 
 # Every Node.js check on one machine: the tests with the gRPC arm, the rule
-# linter and its tests. CI runs them in four jobs (see
-# test-javascript-except-grpc-arm).
+# linter and its tests. CI runs them in five jobs (see
+# test-javascript-no-broker).
 verify-javascript: test-javascript lint-javascript test-lint-javascript
 
-# macOS verify-javascript: the unit tests, then the gRPC multilanguage arm with
-# the gRPC server as a native host process, as python/'s `verify-macos` does.
-verify-javascript-macos-docker: test-javascript-macos-docker
-	$(MAKE) test-integration-javascript-native
+# macOS verify-javascript: the unit tests, then the gRPC multilanguage arm, as
+# python/'s `verify-macos` does. CI runs the two in jobs of their own.
+verify-javascript-macos: test-javascript-macos
+	$(MAKE) test-integration-javascript
 
-# The `__grpc_js` arm, the producer, consumer and admin scenarios. Self-skips off Linux, like the Python and C
-# arms (the image copies the host-built Linux libconfluent_kafka.so); use
-# `test-integration-javascript-native` there. Part of `verify-javascript`
-# (through javascript/'s `test`), not of `verify`. CI runs it in
+# What the gRPC server of the `__grpc_js` arm needs: the addon, the compiled
+# library and the gRPC packages `npm ci` installs in javascript/node_modules. The
+# server itself runs from javascript/grpc-server/
+# (rust/tests/common/backend_pool.rs).
+build-grpc-native-javascript: build-javascript
+	$(MAKE) -C javascript grpc-native
+
+# The `__grpc_js` arm, the producer, consumer and admin scenarios: the Rust
+# harness runs the gRPC server and the Kafka test server as child processes. Part
+# of `verify-javascript` (through javascript/'s `test`), not of `verify`. CI runs it in
 # "verify-javascript (Linux amd64) — plaintext gRPC arm".
-test-integration-javascript:
-	$(MAKE) -C rust build-all-features
+test-integration-javascript: build-javascript
 	$(MAKE) -C javascript test-integration-grpc
 
-# The same arm over the SSL / SASL_SSL CONTAINER listeners (CTLSONLY :9100 /
-# CSASLTLS :9101), which INTEGRATION_TEST_PROTOCOL selects
-# (rust/tests/common/test_context.rs), as python/'s and c/'s
-# `test-integration-ssl` and `test-integration-sasl-ssl` do. They inherit the
-# non-Linux skip. They also run the Node.js client's own broker-backed tests
+# The same arm over the SSL / SASL_SSL listeners, which INTEGRATION_TEST_PROTOCOL
+# selects (rust/tests/common/test_context.rs), as python/'s and c/'s
+# `test-integration-ssl` and `test-integration-sasl-ssl` do. They also run the Node.js client's own broker-backed tests
 # over SSL and mTLS, and over SASL_PLAINTEXT and SASL_SSL with the
 # StandardAuthorizer (javascript/'s test-integration-ssl and
 # test-integration-sasl, each against a broker of its own).
@@ -274,27 +235,11 @@ test-integration-javascript-sasl-ssl:
 	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(MAKE) test-integration-javascript
 	$(MAKE) -C javascript test-integration-sasl
 
-# The `__grpc_js` arm with the gRPC server as a host process instead of a
-# container (MULTILANG_BACKEND_MODE=native; see rust/tests/common/backend_pool.rs):
-# only the broker runs in Docker. Used on macOS, where a container runs Linux
-# and could only test the Linux build of the binding. The server needs nothing
-# built for it: it runs from javascript/, with the gRPC packages `npm ci`
-# installs in javascript/node_modules.
-build-grpc-native-javascript: build-javascript
-	$(MAKE) -C javascript grpc-native
-
-test-integration-javascript-native: build-grpc-native-javascript
-	$(MAKE) -C rust test-integration-grpc-js-native
-
-# The chaos runs of the Node.js producer and consumer (rust/Makefile `chaos-javascript`):
-# the container backend, and the same runs with the server as a host process.
-# Long and destructive to their own cluster, so not part of `verify`;
-# .semaphore/chaos-javascript.yml runs the first as a scheduled task.
-chaos-javascript: build-grpc-images-javascript
+# The chaos runs of the Node.js producer and consumer (rust/Makefile
+# `chaos-javascript`). Long and destructive to their own cluster, so not part of
+# `verify`; .semaphore/chaos-javascript.yml runs them as a scheduled task.
+chaos-javascript: build-grpc-native-javascript test-server
 	$(MAKE) -C rust chaos-javascript
-
-chaos-javascript-native: build-grpc-native-javascript
-	MULTILANG_BACKEND_MODE=native $(MAKE) -C rust chaos-javascript
 
 # The npm packages of the Node.js client, with this machine's addon only:
 # pack-javascript packs them into javascript/build/pack, and

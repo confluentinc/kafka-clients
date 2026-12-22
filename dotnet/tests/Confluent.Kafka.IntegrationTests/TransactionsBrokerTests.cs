@@ -26,7 +26,6 @@ using Confluent.Kafka.Performance.Tests;
 using Confluent.Kafka.Producer;
 
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Confluent.Kafka.IntegrationTests;
 
@@ -49,15 +48,13 @@ public sealed class TransactionsBrokerTests
     private static readonly TimeSpan s_quietWindow = TimeSpan.FromSeconds(1);
 
     private readonly KafkaBrokerFixture _broker;
-    private readonly ITestOutputHelper _output;
 
-    public TransactionsBrokerTests(KafkaBrokerFixture broker, ITestOutputHelper output)
+    public TransactionsBrokerTests(KafkaBrokerFixture broker)
     {
         _broker = broker;
-        _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task ExactlyOnceRoundTrip_CommitsTheOutputAndTheOffsets()
     {
         (string source, string sink) = await SeededRoundTripTopicsAsync();
@@ -100,7 +97,7 @@ public sealed class TransactionsBrokerTests
         Assert.Equal(new[] { "A", "B", "C" }, ReadAll(sink, 3, "read_committed").Select(record => record.Value()));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncExactlyOnceRoundTrip_CommitsTheOutputAndTheOffsets()
     {
         (string source, string sink) = await SeededRoundTripTopicsAsync();
@@ -143,7 +140,7 @@ public sealed class TransactionsBrokerTests
         Assert.Equal(new[] { "A", "B", "C" }, ReadAll(sink, 3, "read_committed").Select(record => record.Value()));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AbortedTransaction_IsHiddenFromReadCommitted()
     {
         string topic = await TopicAsync("dotnet-abort");
@@ -170,7 +167,7 @@ public sealed class TransactionsBrokerTests
         AssertAbortedHidden(topic);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncAbortedTransaction_IsHiddenFromReadCommitted()
     {
         string topic = await TopicAsync("dotnet-abort");
@@ -198,7 +195,7 @@ public sealed class TransactionsBrokerTests
         AssertAbortedHidden(topic);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task ANewerProducerWithTheSameTransactionalId_FencesTheOlderOnCommit()
     {
         string topic = await TopicAsync("dotnet-fence");
@@ -223,7 +220,7 @@ public sealed class TransactionsBrokerTests
         Assert.Equal(new[] { "kept" }, ReadAll(topic, 1, "read_committed").Select(record => record.Value()));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncANewerProducerWithTheSameTransactionalId_FencesTheOlderOnCommit()
     {
         string topic = await TopicAsync("dotnet-fence");
@@ -250,7 +247,7 @@ public sealed class TransactionsBrokerTests
         Assert.Equal(new[] { "kept" }, ReadAll(topic, 1, "read_committed").Select(record => record.Value()));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task IdempotentProducer_WritesEachRecordOnce()
     {
         string topic = await TopicAsync("dotnet-idempotent");
@@ -268,7 +265,7 @@ public sealed class TransactionsBrokerTests
         AssertWrittenOnce(topic, values);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncIdempotentProducer_WritesEachRecordOnce()
     {
         string topic = await TopicAsync("dotnet-idempotent");
@@ -325,7 +322,6 @@ public sealed class TransactionsBrokerTests
 
     private async Task<string> TopicAsync(string prefix)
     {
-        await _broker.EnsureStartedAsync(_output);
         string topic = prefix + "-" + Unique();
         await _broker.CreateTopicAsync(topic, partitions: 1);
         return topic;
@@ -335,7 +331,7 @@ public sealed class TransactionsBrokerTests
 
     private Dictionary<string, object?> Configs() => new Dictionary<string, object?>
     {
-        ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+        ["bootstrap.servers"] = _broker.BootstrapServers,
     };
 
     private Dictionary<string, object?> TransactionalConfigs(string prefix)

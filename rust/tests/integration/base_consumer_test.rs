@@ -80,7 +80,7 @@ const VALUE_PREFIX: &str = "value ";
 /// (`SaslPlainPlaintextConsumerTest`'s `@ClusterTestDefaults`,
 /// `AbstractConsumerTest.brokerPropertyOverrides`), KIP-848 enabled.
 ///
-/// Every pooled container exposes the PLAINTEXT, SSL, SASL_PLAINTEXT and
+/// Every broker exposes the PLAINTEXT, SSL, SASL_PLAINTEXT and
 /// SASL_SSL listeners (`tests/common/kafka_cluster.rs`), and the broker's
 /// only SASL mechanism is PLAIN — which is exactly Java's `MECHANISMS`.
 pub(super) fn cluster_config() -> ClusterConfig {

@@ -16,8 +16,8 @@
 proto requests become ``confluent_kafka.admin`` calls, results are resolved into
 the per-key envelope, and a typed error crosses as its FFI id.
 
-The generated proto stubs are produced by the Docker build (``Dockerfile.grpc``),
-so these tests skip when they, or ``grpcio``, are not importable.
+``make -C python grpc-native`` generates the proto stubs in ``rust/target/grpc-native/python``. The tests skip
+when that directory is not on ``PYTHONPATH``, as in the make targets, or ``grpcio`` is not installed.
 """
 
 from __future__ import annotations

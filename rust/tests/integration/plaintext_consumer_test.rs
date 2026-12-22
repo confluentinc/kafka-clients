@@ -19,7 +19,7 @@
 //! Apache Kafka 4.2.
 //!
 //! These exercise the consumer PUBLIC-API surface against a real
-//! Kafka 4.2.0 cluster: record headers, pause/resume, `partitions_for`,
+//! Kafka cluster: record headers, pause/resume, `partitions_for`,
 //! `list_topics`, `offsets_for_times`, `end_offsets`, full `seek`
 //! (seekToEnd / seek-mid), LogAppendTime timestamp-type, null group id,
 //! `position` timeout + wakeup, and zero-timeout offset queries.
@@ -180,24 +180,13 @@ fn cluster_config_kip848() -> ClusterConfig {
 
 // ── Config builders ───────────────────────────────────────────────────
 
-/// The bootstrap the backend under test reaches.
-fn consumer_bootstrap<F: ConsumerBackendFactory>(ctx: &TestContext, factory: &F) -> String {
-    ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-        .to_string()
-}
-
 /// Build the consumer properties matching Java's
 /// `cluster.consumer(Map.of(GROUP_PROTOCOL_CONFIG, "consumer", ...))`, on the
 /// bootstrap the backend under test reaches. Caller-supplied overrides win
 /// over the defaults.
-fn make_consumer_config<F: ConsumerBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    group_id: &str,
-    overrides: &[(&str, &str)],
-) -> HashMap<String, String> {
+fn make_consumer_config(ctx: &TestContext, group_id: &str, overrides: &[(&str, &str)]) -> HashMap<String, String> {
     let mut props = HashMap::from([
-        ("bootstrap.servers".to_string(), consumer_bootstrap(ctx, factory)),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),
         ("client.id".to_string(), "integration-test-consumer".to_string()),
@@ -214,13 +203,9 @@ fn make_consumer_config<F: ConsumerBackendFactory>(
 /// Build *groupless* consumer properties — `group.id` is intentionally
 /// absent, mirroring Java's `testConsumingWithNullGroupId` which omits
 /// `GROUP_ID_CONFIG`.
-fn make_groupless_consumer_config<F: ConsumerBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    overrides: &[(&str, &str)],
-) -> HashMap<String, String> {
+fn make_groupless_consumer_config(ctx: &TestContext, overrides: &[(&str, &str)]) -> HashMap<String, String> {
     let mut props = HashMap::from([
-        ("bootstrap.servers".to_string(), consumer_bootstrap(ctx, factory)),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("client.id".to_string(), "integration-test-consumer".to_string()),
         ("enable.auto.commit".to_string(), "false".to_string()),
@@ -260,7 +245,7 @@ async fn make_consumer<F: ConsumerBackendFactory>(
     group_id: &str,
     overrides: &[(&str, &str)],
 ) -> Box<BytesConsumer> {
-    create_from(factory, make_consumer_config(ctx, factory, group_id, overrides)).await
+    create_from(factory, make_consumer_config(ctx, group_id, overrides)).await
 }
 
 /// Create a consumer under test from `props` through `factory`.
@@ -281,7 +266,7 @@ async fn make_consumer_with_log<F: ConsumerBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> (Box<BytesConsumer>, ConsumerCallbackLog) {
     factory
-        .create_with_callback_log(make_consumer_config(ctx, factory, group_id, overrides))
+        .create_with_callback_log(make_consumer_config(ctx, group_id, overrides))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }
@@ -1062,13 +1047,11 @@ multilanguage_consumer_test!(
 /// Creates the topic with `message.timestamp.type=LogAppendTime`
 /// (2 partitions, RF 2, `PlaintextConsumerTest#testConsumeMessagesWithLogAppendTime`); asserts
 /// `timestamp_type == LogAppendTime` and the broker-stamped timestamp is in
-/// `[startTime, now]` widened by a clock-skew slack (see
-/// `CLOCK_SKEW_SLACK_MS` below).
+/// `[startTime, now]`.
 ///
-/// Translation deviations: the compressed-message half is SKIPped (no gzip
+/// Translation deviation: the compressed-message half is SKIPped (no gzip
 /// producer helper); the non-compressed half covers the LogAppendTime
-/// timestamp-type gap. The timestamp range bound carries a skew slack Java
-/// does not need.
+/// timestamp-type gap.
 async fn async_consumer_consume_messages_with_log_append_time<F: ConsumerBackendFactory>(
     ctx: &mut TestContext,
     factory: &F,
@@ -1105,46 +1088,6 @@ async fn async_consumer_consume_messages_with_log_append_time<F: ConsumerBackend
     let records = consume_records(consumer.as_mut(), backend, num_records).await;
     let now = current_time_ms();
 
-    // Translation deviation (CLAUDE.md #6 / DoD #7): Java bounds the
-    // broker-stamped timestamp by `[startingTimestamp, now]` with ZERO
-    // tolerance (`ClientsTestUtils.consumeAndVerifyRecordsWithTimeTypeLogAppend`).
-    // That holds in Java only because `ClusterInstance` runs the KRaft brokers
-    // IN-PROCESS: `record.timestamp` (read by the broker at append) and `now`
-    // (read by the client) then come from one `CLOCK_REALTIME`, so the append
-    // provably precedes the read and flooring to millis preserves the order.
-    //
-    // This harness runs the brokers in containers. On a shared-kernel Docker
-    // the clock is still literally the same variable (identical `/proc/stat
-    // btime`, no time namespace), but where the daemon is VM-backed -- Docker
-    // Desktop on macOS/Windows, Colima, Lima -- the VM keeps its own realtime
-    // clock and resyncs to the host only periodically, so the two readings can
-    // disagree by milliseconds in either direction. With zero tolerance that
-    // makes the assertion flaky for reasons unrelated to this client; observed
-    // as `timestamp 1789641102389 should be within [1789641101901,
-    // 1789641102387]`, i.e. 2 ms past the upper bound.
-    //
-    // The slack's exact size is a judgement call, NOT a measurement: the skew
-    // is environment-dependent with no upper bound derivable here, and this
-    // bound's detection power is flat across a huge range. What it can still
-    // catch are gross errors -- `NO_TIMESTAMP`, a zero stamp, epoch seconds or
-    // micros read as millis, an i32 truncation -- and the NEAREST of those sits
-    // ~1.79e12 ms (~57 years) from `now`, so any slack from milliseconds up to
-    // years is equally detective. 50 ms is picked as roughly an order of
-    // magnitude above the skew the failure implies (2 ms past the bound, so a
-    // low-tens-of-ms offset once the append-to-observe latency is added back)
-    // while staying ~10 orders of magnitude below the errors it must catch,
-    // which keeps the bound visibly tight and retains detection of mid-scale
-    // anomalies. It is deliberately NOT sized for pathological drift: a
-    // VM-backed Docker whose host has slept can be further out than this, and
-    // such a run is meant to fail here rather than be silently tolerated.
-    //
-    // What no choice of slack can catch is a `base_timestamp + timestamp_delta`
-    // (CreateTime) regression: `send_records` supplies `start_time + i` for
-    // `i < 50`, so those values land INSIDE even the untightened range. The
-    // LogAppendTime decode is pinned by the `timestamp_type` assertion below,
-    // not by this range.
-    const CLOCK_SKEW_SLACK_MS: i64 = 50;
-
     for (i, record) in records.iter().take(num_records).enumerate() {
         assert_eq!(record.topic, tp.topic(), "values ({backend} backend)");
         assert_eq!(record.partition, tp.partition(), "values ({backend} backend)");
@@ -1154,9 +1097,8 @@ async fn async_consumer_consume_messages_with_log_append_time<F: ConsumerBackend
             "timestamp_type should be LogAppendTime ({backend} backend)"
         );
         assert!(
-            record.timestamp >= start_time - CLOCK_SKEW_SLACK_MS && record.timestamp <= now + CLOCK_SKEW_SLACK_MS,
-            "timestamp {} should be within [{start_time}, {now}] widened by the \
-             {CLOCK_SKEW_SLACK_MS} ms broker/client clock-skew slack ({backend} backend)",
+            record.timestamp >= start_time && record.timestamp <= now,
+            "timestamp {} should be within [{start_time}, {now}] ({backend} backend)",
             record.timestamp
         );
         assert_eq!(record.offset, i as i64, "values ({backend} backend)");
@@ -1351,17 +1293,17 @@ async fn async_consumer_consuming_with_null_group_id<F: ConsumerBackendFactory>(
     // consumer3: groupless, explicit seek.
     let mut consumer1 = create_from(
         factory,
-        make_groupless_consumer_config(ctx, factory, &[("auto.offset.reset", "earliest"), ("client.id", "consumer1")]),
+        make_groupless_consumer_config(ctx, &[("auto.offset.reset", "earliest"), ("client.id", "consumer1")]),
     )
     .await;
     let mut consumer2 = create_from(
         factory,
-        make_groupless_consumer_config(ctx, factory, &[("auto.offset.reset", "latest"), ("client.id", "consumer2")]),
+        make_groupless_consumer_config(ctx, &[("auto.offset.reset", "latest"), ("client.id", "consumer2")]),
     )
     .await;
     let mut consumer3 = create_from(
         factory,
-        make_groupless_consumer_config(ctx, factory, &[("auto.offset.reset", "earliest"), ("client.id", "consumer3")]),
+        make_groupless_consumer_config(ctx, &[("auto.offset.reset", "earliest"), ("client.id", "consumer3")]),
     )
     .await;
 
@@ -1486,7 +1428,7 @@ async fn async_consumer_null_group_id_not_supported_if_committing<F: ConsumerBac
 
     let mut consumer = create_from(
         factory,
-        make_groupless_consumer_config(ctx, factory, &[("auto.offset.reset", "earliest"), ("client.id", "consumer1")]),
+        make_groupless_consumer_config(ctx, &[("auto.offset.reset", "earliest"), ("client.id", "consumer1")]),
     )
     .await;
     create_test_topic(ctx, &topic, 2, BROKER_COUNT).await;
@@ -1616,7 +1558,7 @@ async fn async_consumer_position_with_error_connection_respects_wakeup<F: Consum
     // This is a dead-broker negative test: the address never accepts a
     // connection, so the security protocol is irrelevant (no handshake ever
     // starts) — keep the explicit dead address rather than the protocol
-    // bootstrap. It is unreachable from a backend container as from the host.
+    // bootstrap.
     let props = HashMap::from([
         ("bootstrap.servers".to_string(), "localhost:12345".to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
@@ -1737,13 +1679,13 @@ multilanguage_consumer_test!(
 fn plaintext_consumer_test_defaults() -> BTreeMap<String, String> {
     BTreeMap::from([
         (
-            "KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS".to_string(),
+            "group.coordinator.rebalance.protocols".to_string(),
             "classic,consumer".to_string(),
         ),
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS".to_string(), "1".to_string()),
-        ("KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS".to_string(), "100".to_string()),
-        ("KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS".to_string(), "60000".to_string()),
-        ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS".to_string(), "10".to_string()),
+        ("offsets.topic.num.partitions".to_string(), "1".to_string()),
+        ("group.min.session.timeout.ms".to_string(), "100".to_string()),
+        ("group.max.session.timeout.ms".to_string(), "60000".to_string()),
+        ("group.initial.rebalance.delay.ms".to_string(), "10".to_string()),
     ])
 }
 
@@ -1947,10 +1889,10 @@ multilanguage_consumer_test!(
 fn close_on_broker_shutdown_cluster() -> ClusterConfig {
     let mut props = plaintext_consumer_test_defaults();
     props.extend([
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS".to_string(), "1".to_string()),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "1".to_string()),
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR".to_string(), "1".to_string()),
-        ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR".to_string(), "1".to_string()),
+        ("offsets.topic.num.partitions".to_string(), "1".to_string()),
+        ("offsets.topic.replication.factor".to_string(), "1".to_string()),
+        ("transaction.state.log.replication.factor".to_string(), "1".to_string()),
+        ("transaction.state.log.min.isr".to_string(), "1".to_string()),
     ]);
     ClusterConfig::kraft_dedicated(1, 1).set_server_properties(props)
 }

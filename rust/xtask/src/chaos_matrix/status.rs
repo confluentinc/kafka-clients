@@ -14,8 +14,8 @@
 
 //! `cargo xtask chaos-matrix-status`: a read-only progress view of a matrix
 //! run, from the files the runner writes (`results.tsv`, `matrix.log`, the
-//! current run's `run.log`). It never touches the runner, its runs, or Docker
-//! state; stopping it (Ctrl-C) has no effect on the matrix.
+//! current run's `run.log`). It never touches the runner, its runs, or their
+//! brokers; stopping it (Ctrl-C) has no effect on the matrix.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,8 +26,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context as _};
 
 use super::{
-    docker_output, format_duration, is_harness_broker_name, load_results, now_utc, parse_matrix, parse_size_label,
-    plan_runs, read_plan, scenario_of, split_list, Options, RunResult, PLAN_FILE,
+    format_duration, harness_brokers, load_results, now_utc, parse_matrix, parse_size_label, plan_runs, read_plan,
+    scenario_of, split_list, Options, RunResult, PLAN_FILE,
 };
 
 const MATRIX_ROOT: &str = "target/chaos-matrix";
@@ -210,11 +210,10 @@ fn is_runner_command(args: &str) -> bool {
 }
 
 fn running_brokers() -> Vec<String> {
-    docker_output(&["ps", "--format", "{{.Names}}"])
+    harness_brokers()
         .unwrap_or_default()
-        .lines()
-        .filter(|n| is_harness_broker_name(n))
-        .map(|n| n.split('-').take(2).collect::<Vec<_>>().join("-"))
+        .into_iter()
+        .map(|broker| broker.node)
         .collect()
 }
 
