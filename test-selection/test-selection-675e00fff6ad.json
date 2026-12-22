@@ -1,0 +1,46 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M .gitignore",
+    "M Makefile",
+    "M javascript/Makefile",
+    "A javascript/bench/README.md",
+    "A javascript/bench/backends/batch_queue.js",
+    "A javascript/bench/backends/kafkajs.js",
+    "A javascript/bench/backends/kafkajs_accumulator.js",
+    "A javascript/bench/backends/librdkafka.js",
+    "A javascript/bench/backends/rust.js",
+    "A javascript/bench/baseline.js",
+    "A javascript/bench/baseline/package.json",
+    "A javascript/bench/consumer_performance_test.js",
+    "A javascript/bench/kafka_tools.js",
+    "A javascript/bench/performance_common.js",
+    "A javascript/bench/producer_performance_test.js",
+    "A javascript/bench/test/batch_queue.test.js",
+    "A javascript/bench/test/kafkajs_accumulator.test.js",
+    "A javascript/bench/test/kafkajs_backend.test.js",
+    "A javascript/bench/test/performance_common.test.js",
+    "A javascript/bench/test/python_source.js",
+    "A javascript/bench/test/results.test.js",
+    "A javascript/bench/test/transactional.test.js",
+    "A javascript/bench/topic_admin.js",
+    "A javascript/bench/transactional_producer_performance_test.js",
+    "A javascript/design/current/perf/PLAN.md",
+    "M javascript/scripts/format.js",
+    "M rust/xtask/src/perf_cloud.rs",
+    "M rust/xtask/src/perf_cloud/report.rs",
+    "M tools/perf-cloud/batches.txt",
+    "M tools/perf-cloud/tests.txt"
+  ],
+  "created": 1797973931,
+  "head": "675e00fff6ada7f19762a460bb125aefe5f33817",
+  "merge_base": "dc2e509dd09af52a5d2484f3dd9873a945fea53c",
+  "reasons": {
+    "rust.xtask": "perf_cloud.rs and report.rs add the javascript group, its clients and build, and the xtask tests read the changed tools/perf-cloud tests.txt and batches.txt."
+  },
+  "rust": {
+    "xtask": []
+  },
+  "tree": "2968b6f81dd34c1fd5df90b1c3a40c4e770010fb",
+  "version": 2
+}
