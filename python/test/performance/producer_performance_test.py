@@ -13,7 +13,7 @@ from threading import Thread
 
 import pytest
 
-# This directory, for performance_common / librdkafka_helpers / conftest when
+# This directory, for performance_common / librdkafka_helpers when
 # pytest collects this file on its own (the script run has it as sys.path[0]).
 # Not python/: its confluent_kafka/ source tree would shadow the PyPI
 # package of the same name in the CLIENT_VERSION=2 baseline venv.
@@ -1200,25 +1200,22 @@ def signal_handler(sig, frame):
 
 
 def test_producer_e2e_latency(kafka_broker):
-    """Short producer-latency smoke run against a testcontainers Kafka broker.
+    """Short producer-latency smoke run against the Kafka test server.
 
     Re-invokes this script as a subprocess with a short measurement window and a
     p99 budget (its __main__ exits non-zero if the budget is exceeded), asserting
-    a clean run. Skips (via the fixture) when Docker/testcontainers is
-    unavailable. Mirrors the consumer perf test's in-suite entry."""
+    a clean run. Mirrors the consumer perf test's in-suite entry."""
     import subprocess as _sp
 
-    import conftest
-
     topic = "producer-perf-smoke"
-    conftest.create_topic(kafka_broker, topic, partitions=4)
+    kafka_broker.create_topic(topic, partitions=4)
 
     # Match the Rust automatic perf test's in-suite config
     # (tests/integration/producer_perf_test.rs): 100 rps, 10 s, p99<=70 ms,
     # no warmup, default 2048-byte values.
     env = dict(os.environ)
     env.update({
-        "BOOTSTRAP_SERVERS": kafka_broker.external_bootstrap,
+        "BOOTSTRAP_SERVERS": kafka_broker.bootstrap_servers,
         "TOPIC_NAME": topic,
         "CLIENT_VERSION": "3",
         "ASYNC": "False",
@@ -1230,7 +1227,7 @@ def test_producer_e2e_latency(kafka_broker):
         # the latency assert, default 70 keeps the Linux budget unchanged.
         "P99_LIMIT_MS": os.getenv("P99_LIMIT_MS", "70"),
         "DO_VERIFY": "False",
-        # The fixture already created the topic via testcontainers; skip the
+        # The topic is created already; skip the
         # delete+recreate (and its 20s of sleeps) for the in-suite run.
         "CREATE_TOPIC": "False",
     })

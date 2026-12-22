@@ -1,4 +1,4 @@
-# Copyright 2025 Confluent Inc.
+# Copyright 2026 Confluent Inc.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,9 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fixtures of the broker-backed Python tests: the single-node KRaft broker of
-the performance tests (``kafka_broker``, which skips without Docker)."""
+"""Fixtures of the Python tests that need a broker."""
 
-from ..performance.conftest import KAFKA_BIN, create_topic, kafka_broker
+import pytest
 
-__all__ = ["KAFKA_BIN", "create_topic", "kafka_broker"]
+
+@pytest.fixture(scope="session")
+def kafka_broker():
+    """A single-node KRaft cluster, one for the test session, as a
+    ``kafka_test_server.TestBroker``."""
+    # Imported here: the other tests run without the gRPC packages.
+    from .kafka_test_server import KafkaTestServer
+
+    server = KafkaTestServer()
+    try:
+        broker = server.create_broker()
+        yield broker
+        broker.close()
+    finally:
+        server.close()

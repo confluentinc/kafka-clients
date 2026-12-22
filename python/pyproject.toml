@@ -27,7 +27,9 @@ dev = [
     "mypy",
     "pytest",
     "pytest-asyncio",
-    "testcontainers>=4.0",
+    # The client of the Kafka test server; the versions of requirements-grpc-tools.txt.
+    "grpcio-tools==1.76.*",
+    "protobuf>=6.31.1,<7.0",
     # assert_type / Never for the typing tests on Python 3.10 (in `typing` from 3.11)
     "typing_extensions>=4.2",
 ]
@@ -42,8 +44,8 @@ docs = [
 # Python Binding Conventions, Modules), and nothing else. The gRPC
 # integration-test servers next to it (``grpc_server``, ``grpc_server_async``,
 # ``grpc_translate``, ``grpc_chaos``) are not installed: they need ``grpc`` and
-# generated ``*_pb2`` modules the wheel does not ship, the Docker images copy
-# them in, and their unit test imports them from this directory.
+# generated ``*_pb2`` modules the wheel does not ship; the test harness and their
+# unit test run them from this directory.
 packages = [
     "confluent_kafka",
     "confluent_kafka.admin",

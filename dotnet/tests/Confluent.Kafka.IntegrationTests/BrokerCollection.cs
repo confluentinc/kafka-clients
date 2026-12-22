@@ -20,7 +20,7 @@ namespace Confluent.Kafka.IntegrationTests;
 
 /// <summary>
 /// One broker for every broker-backed test class, as Python's session-scoped <c>kafka_broker</c>: a class
-/// fixture would start one Kafka container per class, in parallel. The classes in it run one after another;
+/// fixture would start one test server per class, in parallel. The classes in it run one after another;
 /// each test uses its own topics and ids.
 /// </summary>
 [CollectionDefinition(Name)]
