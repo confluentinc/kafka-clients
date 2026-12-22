@@ -221,7 +221,7 @@ public sealed class SoakConfigTests
             "# a comment\n"
             + "\n"
             + "bootstrap.servers=host:9092\n"
-            + "sasl.jaas.config=common.security.plain.PlainLoginModule required username=\"u\" password=\"p=q\";\n";
+            + "sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p=q\";\n";
 
         using var reader = new StringReader(Text);
         Dictionary<string, string> conf = SoakConfig.ParseConfigFile(reader);
@@ -250,7 +250,7 @@ public sealed class SoakConfigTests
     [Fact]
     public void JaasCredentialsExtraction()
     {
-        const string Jaas = "common.security.plain.PlainLoginModule required \n\t"
+        const string Jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required \n\t"
             + "username=\"API_KEY\" \n\tpassword=\"API_SECRET\";";
 
         (string? username, string? password) = SoakConfig.JaasCredentials(Jaas);
@@ -369,7 +369,7 @@ public sealed class SoakConfigTests
                 ("bootstrap.servers", "host:9092"),
                 ("security.protocol", "PLAINTEXT"),
                 ("sasl.mechanism", "PLAIN"),
-                ("sasl.jaas.config", "common.security.plain.PlainLoginModule required "
+                ("sasl.jaas.config", "org.apache.kafka.common.security.plain.PlainLoginModule required "
                     + "username=\"u\" password=\"p\";"))));
 
         Assert.Contains("not a SASL protocol", ex.Message, StringComparison.Ordinal);
@@ -392,7 +392,7 @@ public sealed class SoakConfigTests
             Conf(
                 ("bootstrap.servers", "host:9092"),
                 ("security.protocol", "PLAINTEXT"),
-                ("sasl.jaas.config", "common.security.plain.PlainLoginModule required "
+                ("sasl.jaas.config", "org.apache.kafka.common.security.plain.PlainLoginModule required "
                     + "username=\"u\" password=\"p\";"))));
 
         Assert.Contains("not a SASL protocol", ex.Message, StringComparison.Ordinal);
@@ -413,7 +413,7 @@ public sealed class SoakConfigTests
             ("bootstrap.servers", "host:9092"),
             ("security.protocol", "SASL_SSL"),
             ("sasl.mechanism", "PLAIN"),
-            ("sasl.jaas.config", "common.security.plain.PlainLoginModule required "
+            ("sasl.jaas.config", "org.apache.kafka.common.security.plain.PlainLoginModule required "
                 + "username=\"u\" password=\"p\";")));
     }
 }

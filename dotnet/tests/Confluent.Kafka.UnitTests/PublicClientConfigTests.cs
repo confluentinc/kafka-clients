@@ -329,6 +329,32 @@ public sealed class PublicClientConfigTests
             (await Refusal(KafkaProducerClient, Configs(KafkaProducerClient, ("security.protocol", "SASL_SSL")))).Message);
     }
 
+    [Fact]
+    public async Task TestConfig_test_sasl_username_and_password_are_checked_by_the_core()
+    {
+        // librdkafka's form of the credentials sasl.jaas.config holds. They are not Java keys, so the
+        // binding passes them through as unknown keys and the core checks them.
+        Assert.Equal(
+            "sasl.username and sasl.password must be set",
+            (await Refusal(
+                KafkaProducerClient,
+                Configs(
+                    KafkaProducerClient,
+                    ("security.protocol", "SASL_PLAINTEXT"),
+                    ("sasl.mechanism", "PLAIN"),
+                    ("sasl.username", "alice")))).Message);
+        Assert.Equal(
+            "sasl.username and sasl.password cannot be set together with sasl.jaas.config",
+            (await Refusal(
+                KafkaProducerClient,
+                Configs(
+                    KafkaProducerClient,
+                    ("security.protocol", "SASL_PLAINTEXT"),
+                    ("sasl.mechanism", "PLAIN"),
+                    ("sasl.username", "alice"),
+                    ("sasl.jaas.config", "org.apache.kafka.common.security.plain.PlainLoginModule required;")))).Message);
+    }
+
     [Theory]
     [InlineData(KafkaProducerClient)]
     [InlineData(KafkaConsumerClient)]

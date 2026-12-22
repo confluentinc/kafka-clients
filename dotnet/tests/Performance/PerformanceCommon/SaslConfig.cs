@@ -58,7 +58,7 @@ public static class SaslConfig
         {
             // Python's jaas string, its "\n\t" separators included.
             result["sasl.jaas.config"] =
-                "common.security.plain.PlainLoginModule required \n\t"
+                "org.apache.kafka.common.security.plain.PlainLoginModule required \n\t"
                 + $"username=\"{username}\" \n\tpassword=\"{password}\";";
         }
         else

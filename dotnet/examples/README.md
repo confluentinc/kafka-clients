@@ -120,7 +120,7 @@ docker run -d --rm --name kafka -p 9092:9092 -p 9094:9094 \
   ```bash
   dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9094 CreateDelegationToken \
     -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=PLAIN \
-    -X 'sasl.jaas.config=common.security.plain.PlainLoginModule required username="admin" password="admin-secret";'
+    -X 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";'
   ```
 
 - **Replica moves** need a broker with several `log.dirs` (`KAFKA_LOG_DIRS`).
