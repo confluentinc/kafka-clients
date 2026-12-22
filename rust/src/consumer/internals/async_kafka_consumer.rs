@@ -3720,14 +3720,16 @@ where
             config.client_id(),
             log_context.clone(),
         )
-        // Java's reachable failure here is `SslFactory.configure` throwing
-        // `ConfigException` (`org.apache.kafka.common.security.ssl.SslFactory#configure`) — the missing-argument
-        // `IllegalArgumentException`s in `ChannelBuilders.create` cannot be reached
-        // from a `ConsumerConfig`, which always supplies both sub-configs. So the
-        // class is `ConfigException`, inside the `KafkaException` hierarchy;
-        // `illegal_argument` put it outside, where `is_kafka_error()` is `false`.
-        // Same as `KafkaProducer::new` and `KafkaAdminClient`.
-        .map_err(|e| Error::config_message(format!("Failed to create channel builder: {e}")))?;
+        // Java's reachable failures here are the JAAS errors of
+        // `JaasContext.loadClientContext` (`IllegalArgumentException`, which the
+        // builder returns as they are) and `SslFactory.configure` throwing
+        // `ConfigException` (`org.apache.kafka.common.security.ssl.SslFactory#configure`),
+        // which the builder returns as a `ConfigError` "Failed to create channel
+        // builder: …". The missing-argument `IllegalArgumentException`s of
+        // `ChannelBuilders.create` cannot be reached from a `ConsumerConfig`,
+        // which always supplies both sub-configs. Same as `KafkaProducer::new`
+        // and `KafkaAdminClient`.
+        ?;
         let mut selector = Selector::with_defaults_and_log_context(
             config.connections_max_idle_ms,
             channel_builder,
@@ -9529,6 +9531,56 @@ mod tests {
             "{}",
             cause.message()
         );
+    }
+
+    /// A JAAS error keeps Java's class, `IllegalArgumentException`, as the
+    /// cause of the "Failed to construct kafka consumer" wrap, and the
+    /// password of a malformed `sasl.jaas.config` is not in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn jaas_failure_is_an_illegal_argument_error() {
+        use std::collections::HashMap;
+
+        use crate::common::serialization::Deserializer;
+
+        struct TestStringDeserializer;
+        impl Deserializer<String> for TestStringDeserializer {
+            async fn deserialize(&self, _topic: &str, data: &[u8]) -> Result<String, Error> {
+                String::from_utf8(data.to_vec()).map_err(|e| Error::serialization(format!("invalid utf-8: {}", e)))
+            }
+        }
+
+        let cases = [
+            (
+                "common.security.plain.PlainLoginModule required username=\"u\" \
+                 password=\"made-up\nS3cr3t\";",
+                "Value not specified for key '[hidden]' in JAAS config",
+            ),
+            ("", "Login module not specified in JAAS config"),
+        ];
+        for (jaas, message) in cases {
+            let props = HashMap::from([
+                ("bootstrap.servers".to_string(), "localhost:9092".to_string()),
+                ("security.protocol".to_string(), "SASL_PLAINTEXT".to_string()),
+                ("sasl.mechanism".to_string(), "PLAIN".to_string()),
+                ("sasl.jaas.config".to_string(), jaas.to_string()),
+            ]);
+            let config = ConsumerConfig::new(&props).expect("config itself validates");
+            let err = AsyncKafkaConsumer::<String, String>::new(
+                config,
+                Box::new(TestStringDeserializer),
+                Box::new(TestStringDeserializer),
+            )
+            .expect_err("a malformed sasl.jaas.config must fail construction");
+
+            assert_eq!("Failed to construct kafka consumer", err.message());
+            let cause = err
+                .kafka_error()
+                .and_then(|e| e.source())
+                .expect("the JAAS failure is the cause");
+            assert!(cause.is_local_illegal_argument_error(), "{cause:?}");
+            assert_eq!(message, cause.message());
+            assert!(!format!("{err:?} {err}").contains("S3cr3t"), "the error printed the password");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -516,6 +516,28 @@ impl<'a> ValuesReader<'a> {
         as_password(key, value)
     }
 
+    /// The entries of Java's channel-builder configs whose key starts with
+    /// `prefix`: every parsed value, and the original value of each key no
+    /// definition parsed, as
+    /// `org.apache.kafka.common.network.ChannelBuilders#channelBuilderConfigs`
+    /// builds them for a client. Java reads them as a map, which marks no key
+    /// used, so none is recorded as read.
+    pub(crate) fn configs_with_prefix(&self, prefix: &str) -> std::collections::BTreeMap<String, Option<ParsedValue>> {
+        let mut configs: std::collections::BTreeMap<String, Option<ParsedValue>> = self
+            .config
+            .values
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (key, value) in &self.config.originals {
+            if key.starts_with(prefix) && !configs.contains_key(key) {
+                configs.insert(key.clone(), value.clone());
+            }
+        }
+        configs
+    }
+
     /// Moves the keys `other` read into this reader's record.
     pub(crate) fn append(&mut self, other: ValuesReader<'_>) {
         self.read.extend(other.read);

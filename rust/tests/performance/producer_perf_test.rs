@@ -277,7 +277,7 @@ impl PerfTestConfig {
             let user = self.sasl_username.as_deref().unwrap();
             let pass = self.sasl_password.as_deref().unwrap();
             let jaas = format!(
-                "org.apache.kafka.common.security.plain.PlainLoginModule required \n\t\
+                "common.security.plain.PlainLoginModule required \n\t\
                  username=\"{user}\" \n\tpassword=\"{pass}\";"
             );
             props.insert("security.protocol".to_string(), self.security_protocol.clone().unwrap());

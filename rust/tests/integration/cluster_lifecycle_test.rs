@@ -270,7 +270,7 @@ async fn test_shutdown_and_start_single_broker_keeps_data_and_address() {
     // Every client listener works on a broker-only node, also after a restart.
     let ca = ctx.ca_cert_pem().to_string();
     let sasl_jaas = format!(
-        "org.apache.kafka.common.security.plain.PlainLoginModule required \
+        "common.security.plain.PlainLoginModule required \
          username=\"{SASL_USERNAME}\" password=\"{SASL_PASSWORD}\";"
     );
     let ssl = vec![

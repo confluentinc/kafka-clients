@@ -28,13 +28,24 @@
 //! server authenticator. This client has no server side, so they run against
 //! the harness broker's SASL_PLAINTEXT listener, with Java's wrong password.
 //!
+//! Three scenarios have no Java test counterpart:
+//! `test_producer_with_malformed_jaas_config`,
+//! `test_consumer_with_malformed_jaas_config` and
+//! `test_admin_client_with_malformed_jaas_config`. They pin what Java does with
+//! a `sasl.jaas.config` whose module line has no terminating `;`: `JaasConfig`
+//! refuses it with `IllegalArgumentException` "JAAS config entry not
+//! terminated by semi-colon", which each client's constructor wraps in its
+//! `KafkaException` ("Failed to construct kafka producer", "Failed to
+//! construct kafka consumer", "Failed to create new KafkaAdminClient"), and
+//! the password in the string appears in neither.
+//!
 //! Every test is a multilanguage scenario ([`multilanguage_consumer_test!`],
 //! [`multilanguage_test!`], [`multilanguage_admin_test!`]): the client under
-//! test also runs on the Python (sync, asyncio), C and .NET (sync, asyncio)
-//! backends, over the same SASL_PLAINTEXT listener. Each name
-//! gains the backend suffix (`__rust`, `__grpc_python`, `__grpc_python_async`,
-//! `__grpc_c`, `__grpc_dotnet`, `__grpc_dotnet_async`). The clients take bytes,
-//! not Java's strings: no record reaches the broker.
+//! test also runs on the Python (sync, asyncio), C, .NET (sync, asyncio) and
+//! JavaScript backends, over the same SASL_PLAINTEXT listener. Each name gains
+//! the backend suffix (`__rust`, `__grpc_python`, `__grpc_python_async`,
+//! `__grpc_c`, `__grpc_dotnet`, `__grpc_dotnet_async`, `__grpc_js`). The
+//! clients take bytes, not Java's strings: no record reaches the broker.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -71,7 +82,7 @@ fn invalid_credentials_props(ctx: &TestContext) -> HashMap<String, String> {
         (
             "sasl.jaas.config".to_string(),
             format!(
-                "org.apache.kafka.common.security.plain.PlainLoginModule required \
+                "common.security.plain.PlainLoginModule required \
                  username=\"{SASL_USERNAME}\" password=\"anotherpassword\";"
             ),
         ),
@@ -222,5 +233,117 @@ async fn transactional_producer_with_invalid_credentials<F: ProducerBackendFacto
 multilanguage_test!(
     test_transactional_producer_with_invalid_credentials,
     transactional_producer_with_invalid_credentials,
+    base_consumer_test::cluster_config()
+);
+
+/// The password of the malformed `sasl.jaas.config`; made up, and never
+/// printed by the clients.
+const MALFORMED_JAAS_PASSWORD: &str = "malformed-jaas-made-up-pw";
+
+/// [`invalid_credentials_props`] with a `sasl.jaas.config` whose PLAIN module
+/// line, with a made-up username and password, has no terminating `;`.
+fn malformed_jaas_props(ctx: &TestContext) -> HashMap<String, String> {
+    let mut props = invalid_credentials_props(ctx);
+    props.insert(
+        "sasl.jaas.config".to_string(),
+        format!(
+            "common.security.plain.PlainLoginModule required \
+             username=\"malformed-jaas-user\" password=\"{MALFORMED_JAAS_PASSWORD}\""
+        ),
+    );
+    props
+}
+
+/// Asserts `err` is the constructor's bare Kafka error with `message`, caused
+/// by `JaasConfig`'s illegal-argument error, and that neither holds the
+/// password.
+fn assert_malformed_jaas_error(backend: &str, err: &Error, message: &str) {
+    assert!(
+        matches!(err, Error::KafkaError(_)),
+        "{backend} backend: a bare Kafka error: {err:?}"
+    );
+    assert_eq!(err.message(), message, "{backend} backend: {err:?}");
+    let cause = std::error::Error::source(err)
+        .and_then(|cause| cause.downcast_ref::<Error>())
+        .unwrap_or_else(|| panic!("{backend} backend: the JAAS error is the cause: {err:?}"));
+    assert!(cause.is_local_illegal_argument_error(), "{backend} backend: {cause:?}");
+    assert_eq!(
+        cause.message(),
+        "JAAS config entry not terminated by semi-colon",
+        "{backend} backend"
+    );
+    for rendering in [
+        err.to_string(),
+        format!("{err:?}"),
+        cause.to_string(),
+        format!("{cause:?}"),
+    ] {
+        assert!(
+            !rendering.contains(MALFORMED_JAAS_PASSWORD),
+            "{backend} backend: the error printed the password"
+        );
+    }
+}
+
+/// A producer whose `sasl.jaas.config` is malformed fails its constructor.
+async fn producer_with_malformed_jaas_config<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
+    let backend = factory.name();
+    let err = match factory.create(malformed_jaas_props(ctx)).await {
+        Ok(producer) => {
+            let _ = producer.close().await;
+            panic!("{backend} backend: the producer must not construct");
+        },
+        Err(err) => err,
+    };
+    assert_malformed_jaas_error(backend, &err, "Failed to construct kafka producer");
+    ctx.cleanup().await;
+}
+
+multilanguage_test!(
+    test_producer_with_malformed_jaas_config,
+    producer_with_malformed_jaas_config,
+    base_consumer_test::cluster_config()
+);
+
+/// A consumer whose `sasl.jaas.config` is malformed fails its constructor.
+async fn consumer_with_malformed_jaas_config<F: ConsumerBackendFactory>(ctx: &mut TestContext, factory: &F) {
+    let backend = factory.name();
+    let mut props = malformed_jaas_props(ctx);
+    props.insert("group.protocol".to_string(), "consumer".to_string());
+    let err = match factory.create(props).await {
+        Ok(mut consumer) => {
+            let _ = consumer.close().await;
+            panic!("{backend} backend: the consumer must not construct");
+        },
+        Err(err) => err,
+    };
+    assert_malformed_jaas_error(backend, &err, "Failed to construct kafka consumer");
+    ctx.cleanup().await;
+}
+
+multilanguage_consumer_test!(
+    test_consumer_with_malformed_jaas_config,
+    consumer_with_malformed_jaas_config,
+    base_consumer_test::cluster_config()
+);
+
+/// An admin client whose `sasl.jaas.config` is malformed fails its
+/// constructor.
+async fn admin_client_with_malformed_jaas_config<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
+    let backend = factory.name();
+    let err = match factory.create(malformed_jaas_props(ctx)).await {
+        Ok(admin) => {
+            let _ = admin.close(None).await;
+            panic!("{backend} backend: the admin client must not construct");
+        },
+        Err(err) => err,
+    };
+    assert_malformed_jaas_error(backend, &err, "Failed to create new KafkaAdminClient");
+    ctx.cleanup().await;
+}
+
+multilanguage_admin_test!(
+    test_admin_client_with_malformed_jaas_config,
+    admin_client_with_malformed_jaas_config,
     base_consumer_test::cluster_config()
 );

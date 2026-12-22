@@ -496,12 +496,12 @@ impl KafkaAdminClient {
             &client_id,
             log_context.clone(),
         )
-        // `ConfigException` in Java
-        // (`org.apache.kafka.common.security.ssl.SslFactory#configure`), i.e.
-        // inside the `KafkaException` hierarchy; `illegal_argument` put it
-        // outside, where `is_kafka_error()` answers `false`. Same fix as
+        // A JAAS error keeps Java's class (`IllegalArgumentException`), and a
+        // TLS error is the `ConfigError` "Failed to create channel builder: …"
+        // (`ConfigException` in Java,
+        // `org.apache.kafka.common.security.ssl.SslFactory#configure`). Same as
         // `KafkaProducer::new`.
-        .map_err(|e| Error::config_message(format!("Failed to create channel builder: {e}")))?;
+        ?;
         let mut selector = Selector::with_defaults_and_log_context(
             config.connections_max_idle_ms(),
             channel_builder,
@@ -8333,6 +8333,34 @@ mod tests {
         assert_eq!(
             cause.message(),
             "The specified value of default.api.timeout.ms must be no smaller than the value of request.timeout.ms."
+        );
+    }
+
+    /// A malformed `sasl.jaas.config` fails creation with Java's
+    /// `IllegalArgumentException` from `JaasContext.loadClientContext`,
+    /// wrapped in the constructor's `KafkaException`; the password is not in
+    /// the error.
+    #[tokio::test]
+    async fn test_malformed_jaas_config_fails_creation() {
+        let config = new_conf_map(&[
+            ("security.protocol", "SASL_PLAINTEXT"),
+            ("sasl.mechanism", "PLAIN"),
+            (
+                "sasl.jaas.config",
+                "common.security.plain.PlainLoginModule required username=\"u\" \
+                 password=\"made-up\nS3cr3t\";",
+            ),
+        ]);
+        let error = KafkaAdminClient::new(config).expect_err("creation must fail");
+        assert_eq!(error.message(), "Failed to create new KafkaAdminClient");
+        let cause: &Error = std::error::Error::source(&error)
+            .and_then(|e| e.downcast_ref::<Error>())
+            .expect("the cause is a crate Error");
+        assert!(cause.is_local_illegal_argument_error(), "got {cause:?}");
+        assert_eq!(cause.message(), "Value not specified for key '[hidden]' in JAAS config");
+        assert!(
+            !format!("{error:?} {error}").contains("S3cr3t"),
+            "the error printed the password"
         );
     }
 
