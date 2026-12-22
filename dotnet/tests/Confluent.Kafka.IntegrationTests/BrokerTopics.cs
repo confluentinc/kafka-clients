@@ -16,6 +16,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 
 using Confluent.Kafka.Admin;
+using Confluent.Kafka.Common;
 using Confluent.Kafka.Performance.Tests;
 
 namespace Confluent.Kafka.IntegrationTests;
@@ -27,6 +28,7 @@ internal static class BrokerTopics
     {
         await using IAsyncAdmin admin = CreateAdmin(broker);
         await admin.CreateTopics(new[] { new NewTopic(topic, partitions, 1) }).All().Get();
+        await WaitForPartitionLeadersAsync(admin, topic, partitions);
     }
 
     internal static async Task AddPartitionsAsync(this KafkaBrokerFixture broker, string topic, int partitions)
@@ -36,6 +38,23 @@ internal static class BrokerTopics
         {
             [topic] = NewPartitions.IncreaseTo(partitions),
         }).All().Get();
+        await WaitForPartitionLeadersAsync(admin, topic, partitions);
+    }
+
+    // Waits until the leader of each partition serves it. The controller answers before the broker has applied its
+    // leadership. An idempotent producer that sends in between can have its first batch refused with
+    // NOT_LEADER_OR_FOLLOWER and the next one accepted; the broker then answers every retry of the first with
+    // OUT_OF_ORDER_SEQUENCE_NUMBER, until it expires. ListOffsets meets the same leader check as a produce and writes
+    // nothing.
+    private static async Task WaitForPartitionLeadersAsync(IAsyncAdmin admin, string topic, int partitions)
+    {
+        var latest = new Dictionary<TopicPartition, OffsetSpec>();
+        for (int partition = 0; partition < partitions; partition++)
+        {
+            latest[new TopicPartition(topic, partition)] = OffsetSpec.Latest();
+        }
+
+        await admin.ListOffsets(latest).All().Get();
     }
 
     private static IAsyncAdmin CreateAdmin(KafkaBrokerFixture broker) =>

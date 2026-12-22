@@ -34,7 +34,8 @@ import threading
 from pathlib import Path
 from typing import IO, Any
 
-from confluent_kafka.admin import Admin, NewPartitions, NewTopic
+from confluent_kafka.admin import Admin, NewPartitions, NewTopic, OffsetSpec
+from confluent_kafka.common import TopicPartition
 
 _REPOSITORY = Path(__file__).resolve().parents[2]
 _INSTALL = _REPOSITORY / "tools/kafka-test-server/build/install/kafka-test-server"
@@ -148,17 +149,33 @@ class TestBroker:
 
     def create_topic(self, topic: str, partitions: int = 1,
                      configs: dict[str, str] | None = None) -> None:
-        """Create ``topic`` with the topic ``configs``."""
+        """Create ``topic`` with the topic ``configs``, its leaders ready."""
         new_topic = NewTopic(name=topic, num_partitions=partitions, replication_factor=1)
         if configs:
             new_topic.configs(configs=configs)
         self._admin.create_topics(new_topics=[new_topic]).all().get(timeout=30.0)
+        self._wait_for_partition_leaders(topic, partitions)
 
     def add_partitions(self, topic: str, partitions: int) -> None:
-        """Grow ``topic`` to ``partitions`` partitions."""
+        """Grow ``topic`` to ``partitions`` partitions, their leaders ready."""
         self._admin.create_partitions(
             new_partitions={topic: NewPartitions.increase_to(total_count=partitions)},
         ).all().get(timeout=30.0)
+        self._wait_for_partition_leaders(topic, partitions)
+
+    def _wait_for_partition_leaders(self, topic: str, partitions: int) -> None:
+        """Wait until the leader of each partition serves it.
+
+        The controller answers before the broker has applied its leadership. An
+        idempotent producer that sends in between can have its first batch
+        refused with NOT_LEADER_OR_FOLLOWER and the next one accepted; the
+        broker then answers every retry of the first with
+        OUT_OF_ORDER_SEQUENCE_NUMBER, until it expires. ListOffsets meets the
+        same leader check as a produce and writes nothing."""
+        self._admin.list_offsets(topic_partition_offsets={
+            TopicPartition(topic=topic, partition=partition): OffsetSpec.latest()
+            for partition in range(partitions)
+        }).all().get(timeout=30.0)
 
     def start_producer_performance(self, topic: str, num_records: int, record_size: int,
                                    throughput: int) -> TestTool:
