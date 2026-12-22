@@ -237,7 +237,7 @@ message Rebalance {
   // callback started, on the server's clock. Stream order already orders one
   // consumer's events; this is for ordering callbacks ACROSS consumers (and
   // servers), so it is only as good as the clocks agree: servers sharing a host
-  // or a Docker VM share its clock, while a harness on a different host can be
+  // share its clock, while a harness on a different host can be
   // off by its clock skew. 0 = not reported.
   int64 observed_at_unix_nanos = 3;
 }

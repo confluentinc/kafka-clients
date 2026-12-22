@@ -18,10 +18,9 @@
     HTTP/2, no TLS) because the Rust client dials http:// (Program.cs).
 
     Target framework: net10.0 (M17/P1 D3 also had net8.0, which went with the library's
-    net8.0 build, as .NET 8 is out of Microsoft support). The Docker images publish it onto the
-    aspnet:10.0 runtime, and the native (host-process) build (dotnet/'s `make grpc-native`)
-    runs it on the ASP.NET Core 10 runtime that the SDK 10 installs locally and in CI bring.
-    Both give the library's net10.0 asset broker-level coverage.
+    net8.0 build, as .NET 8 is out of Microsoft support). `make grpc-native` (dotnet/)
+    builds it to run on the ASP.NET Core 10 runtime that the SDK 10 installs locally and in CI
+    bring, which gives the library's net10.0 asset broker-level coverage.
 
     Directory.Build.props (at dotnet/) auto-applies: #nullable enable,
     the dotnet/runtime code style, TreatWarningsAsErrors, and strong-name

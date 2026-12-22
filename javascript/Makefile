@@ -18,7 +18,7 @@ PROFILE ?= release
 CONFLUENT_KAFKA_LIB_DIR ?= $(RUST_PROJECT_ROOT)/target/$(PROFILE)
 CONFLUENT_KAFKA_INCLUDE_DIR ?= $(RUST_PROJECT_ROOT)/target/include
 # How the addon links libconfluent_kafka (native/binding.gyp): dynamic, the default,
-# for development, the tests and the gRPC image; static for a release, whose
+# for development and the tests; static for a release, whose
 # addon carries the library (.semaphore/build-javascript-native.sh), e.g.
 # `make -C javascript build CONFLUENT_KAFKA_LINK=static`.
 CONFLUENT_KAFKA_LINK ?= dynamic
@@ -79,16 +79,6 @@ KAFKA_PORT ?= 39092
 # $(CONFLUENT_KAFKA_LIB_DIR) and its header under $(CONFLUENT_KAFKA_INCLUDE_DIR):
 # the repository root's Makefile orders that (`build-javascript` depends on the
 # Rust build); run standalone, build it first.
-# The gRPC server of the Rust multilanguage harness's `__grpc_js` producer, consumer and admin arms
-# (grpc-server/grpc_server.js; see rust/tests/common/backend_pool.rs). Its two packages are
-# pinned once, in package.json's devDependencies: `npm ci` installs them in
-# node_modules/, where the server finds them natively, and Dockerfile.grpc
-# reads the same pins for the image. The image is tagged MULTILANG_IMAGE_TAG
-# (`dev` by default), which rust/tests/common/backend_pool.rs runs, as the
-# other bindings' gRPC images are (see the root Makefile).
-MULTILANG_IMAGE_TAG ?= dev
-GRPC_IMAGE_TAG ?= confluent-kafka-rust/javascript-grpc-server:$(MULTILANG_IMAGE_TAG)
-
 # The npm packages of this machine's platform (`pack`), and their install test
 # (`pack-check`): the addon linked statically, the main package and this
 # platform's package packed into $(PACK_DIR), checked by check-npm.py, then
@@ -101,7 +91,7 @@ HOST_PLATFORM = $(shell $(NODE) -p "process.platform + '-' + process.arch + (pro
 
 .PHONY: build build-addon build-ts test test-except-grpc-arm test-static test-unit test-typing test-integration \
 	test-integration-ssl test-integration-sasl security-certs test-memory test-memory-mutation test-asan \
-	grpc-image grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
+	grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
 	test-verifiable-clients test-grpc-server test-stress soak check-api update-api docs format format-check \
 	typecheck-tests typecheck-examples test-bun test-deno
 
@@ -130,11 +120,9 @@ build-ts:
 	$(NODE) scripts/dist_headers.js src dist
 
 # The tests that need no broker and the broker-backed test, then the short
-# stress (test-stress) and the container gRPC arm of the Rust multilanguage
-# suite, as python/'s and c/'s `test` end with theirs: recipe lines, so they
-# run after the broker-backed test and no two of them hold a broker at once.
-# The gRPC arm self-skips off Linux (see test-integration-grpc); the root
-# `verify-javascript-macos-docker` runs the native arm there instead.
+# stress (test-stress) and the `__grpc_js` arm of the Rust multilanguage suite,
+# as python/'s and c/'s `test` end with theirs: recipe lines, so they run after
+# the broker-backed test and no two of them hold a broker at once.
 test: test-except-grpc-arm
 	$(MAKE) test-integration-grpc
 
@@ -543,18 +531,9 @@ test-integration-sasl: build security-certs
 	docker rm -f $(KAFKA_SASL_CONTAINER) >/dev/null 2>&1 || true; \
 	exit $$status
 
-# The javascript gRPC server image. Context is the repo root; requires the
-# Linux libconfluent_kafka.so and confluent_kafka_bindings.h already built under
-# rust/target/ (the image builds the addon against them), so it builds only on a
-# Linux host.
-grpc-image:
-	docker build \
-		-t $(GRPC_IMAGE_TAG) \
-		-f $(REPO_ROOT)/javascript/Dockerfile.grpc \
-		$(REPO_ROOT)
-
-# The native (host-process) arm loads its gRPC packages from node_modules/,
-# which grpc-server/grpc_server.js resolves, where `npm ci` installs them with the other
+# The gRPC server of the Rust multilanguage harness's `__grpc_js` arms
+# (grpc-server/grpc_server.js; see rust/tests/common/backend_pool.rs) loads its
+# gRPC packages from node_modules/, where `npm ci` installs them with the other
 # devDependencies; this only checks they are there (the addon itself is
 # `build`, which the root `build-grpc-native-javascript` runs first).
 grpc-native:
@@ -563,25 +542,12 @@ grpc-native:
 	    echo "grpc-native: javascript/node_modules/$$pkg is missing: run \`npm ci\` in javascript/" >&2; exit 1; }; \
 	done
 
-# The container arm of the multilanguage suite for this binding: builds the
-# image, then runs the `__grpc_js` tests of the Rust harness. Linux only, like
-# python/'s and c/'s `test-integration`.
-test-integration-grpc:
-	@if [ "$$(uname -s)" != "Linux" ]; then \
-		printf '\n========================================================================\n'; \
-		printf 'SKIP JavaScript test-integration-grpc: host is %s, not Linux.\n' "$$(uname -s)"; \
-		printf '\n'; \
-		printf 'The JavaScript gRPC-server image COPYs the host-built\n'; \
-		printf '  rust/target/release/libconfluent_kafka.so\n'; \
-		printf 'into a Linux container and links the addon against it. On this host\n'; \
-		printf 'that artifact is Mach-O / absent (no ELF .so), so the image cannot build.\n'; \
-		printf 'Run it natively on this host with: %smake test-integration-javascript-native\n' \
-			"$${INTEGRATION_TEST_PROTOCOL:+INTEGRATION_TEST_PROTOCOL=$$INTEGRATION_TEST_PROTOCOL }"; \
-		printf '========================================================================\n\n'; \
-	else \
-		$(MAKE) grpc-image && \
-		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-js; \
-	fi
+# The JavaScript arm of the multilanguage suite: build the Kafka test server,
+# then run the `__grpc_js` tests of the Rust harness, which runs that server and
+# the gRPC one as child processes, as python/'s and c/'s `test-integration` do.
+test-integration-grpc: grpc-native
+	$(MAKE) -C $(RUST_PROJECT_ROOT) test-server
+	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-js
 
 # build-addon first: the pack carries its static addon, native/build/Release/.
 pack:

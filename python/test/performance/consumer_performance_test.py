@@ -48,8 +48,8 @@ share the top-level name ``confluent_kafka``, so each runs in its own venv (see
 Load generation (like ``consumer-perf/compare/librdkafka_e2e.py``): if
 ``KAFKA_BIN`` is set, spawn ``kafka-producer-perf-test.sh`` and kill it at the
 end; otherwise run consume-only (an external producer must feed the topic — the
-in-suite pytest entry produces inside the broker container). ``COMPRESSION_TYPE``
-(``none``/``gzip``/``snappy``/``lz4``/``zstd``) sets the spawned producer's
+in-suite pytest entry starts ``ProducerPerformance`` through the Kafka test
+server). ``COMPRESSION_TYPE`` (``none``/``gzip``/``snappy``/``lz4``/``zstd``) sets the spawned producer's
 ``compression.type``; unset keeps its default.
 
 Run modes:
@@ -57,8 +57,8 @@ Run modes:
     ``make -C python consumer-perf-test`` target. Exits non-zero if ``P99_LIMIT_MS``
     is set and the measured p99 exceeds it.
   * In-suite / short: ``pytest`` collects ``test_consumer_e2e_latency`` which
-    spins a Kafka broker via testcontainers, produces a short burst inside the
-    container, runs this script consume-only, and asserts.
+    starts a cluster in the Kafka test server, which also produces the load,
+    runs this script consume-only, and asserts.
 """
 
 import asyncio
@@ -70,7 +70,6 @@ import sys
 import tempfile
 import time
 
-import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # Only this directory (performance_common, librdkafka_helpers). Not python/:
@@ -479,7 +478,7 @@ def build_async_consumer(cfg):
 
 
 # ---------------------------------------------------------------------------
-# Producer load (manual KAFKA_BIN path; in-suite produces in-container instead).
+# Producer load (manual KAFKA_BIN path; in-suite the Kafka test server produces instead).
 # ---------------------------------------------------------------------------
 def spawn_producer(cfg, total_records):
     bin_path = os.path.join(cfg.kafka_bin, "kafka-producer-perf-test.sh")
@@ -999,7 +998,7 @@ def main():
 
 
 # ---------------------------------------------------------------------------
-# In-suite pytest entry (short run + assertions, testcontainers broker).
+# In-suite pytest entry (short run + assertions, a cluster of the Kafka test server).
 # ---------------------------------------------------------------------------
 def _smoke_env(kafka_broker, topic, extra=None):
     """Short in-suite benchmark env shared by the sync and async pytest cases.
@@ -1018,7 +1017,7 @@ def _smoke_env(kafka_broker, topic, extra=None):
     """
     env = dict(os.environ)
     env.update({
-        "BOOTSTRAP_SERVERS": kafka_broker.external_bootstrap,
+        "BOOTSTRAP_SERVERS": kafka_broker.bootstrap_servers,
         "TOPIC_NAME": topic,
         "CLIENT_VERSION": "3",
         "WARMUP_SECONDS": "0",
@@ -1032,32 +1031,30 @@ def _smoke_env(kafka_broker, topic, extra=None):
         "P99_LIMIT_MS": os.getenv("P99_LIMIT_MS", "70"),
         "JOIN_TIMEOUT_SECONDS": "60",
         "SETTLE_TIMEOUT_SECONDS": "5",
-        # The fixture creates the topic via testcontainers; skip the
+        # The topic is created already; skip the
         # delete+recreate (and its 20s of sleeps) for the in-suite run.
         "CREATE_TOPIC": "False",
     })
     if extra:
         env.update(extra)
-    env.pop("KAFKA_BIN", None)  # consume-only; load comes from the container
+    env.pop("KAFKA_BIN", None)  # consume-only; load comes from the Kafka test server
     return env
 
 
 def _run_consumer_smoke(kafka_broker, topic, extra=None):
     """Create the topic, then for up to PERF_SETUP_ATTEMPTS tries: drive a steady
-    100 msg/s in-container producer, run this script as a subprocess, and assert
+    100 msg/s producer in the Kafka test server, run this script as a subprocess, and assert
     it succeeds within the p99 budget. A SETUP_NOT_READY_RC exit means the
-    pipeline never went live (a slow feeder under a virtualized Docker host), so
+    pipeline never went live (a slow feeder), so
     the feeder is restarted and the run retried rather than failed."""
-    import conftest
-
-    conftest.create_topic(kafka_broker, topic, partitions=4)
+    kafka_broker.create_topic(topic, partitions=4)
     env = _smoke_env(kafka_broker, topic, extra)
     attempts = _env_int("PERF_SETUP_ATTEMPTS", 3)
 
     proc = None
     for attempt in range(1, attempts + 1):
-        producer = conftest.produce_perf_in_container(
-            kafka_broker, topic, num_records=10000, record_size=2048, throughput=100)
+        producer = kafka_broker.start_producer_performance(
+            topic, num_records=10000, record_size=2048, throughput=100)
         try:
             proc = subprocess.run(
                 [sys.executable, os.path.abspath(__file__)],
@@ -1079,27 +1076,11 @@ def _run_consumer_smoke(kafka_broker, topic, extra=None):
         f"see output above")
 
 
-# E2E consumer latency is (host consumer clock) - (producer CreateTime). On macOS
-# the feeder runs in Colima's VM, whose clock drifts from the host, so live-record
-# latencies go negative and become unmeasurable; the measurement is only valid
-# where the broker container shares the host clock (Linux).
-_SKIP_CROSS_CLOCK = sys.platform == "darwin"
-_CROSS_CLOCK_REASON = (
-    "consumer e2e latency is unmeasurable across the Colima VM/host clock boundary "
-    "on macOS; runs on Linux where the broker container shares the host clock"
-)
-
-
-@pytest.mark.skipif(_SKIP_CROSS_CLOCK, reason=_CROSS_CLOCK_REASON)
 def test_consumer_e2e_latency(kafka_broker):
-    """Sync consumer e2e-latency smoke run against a testcontainers broker.
-
-    Skips (via the fixture) when Docker/testcontainers is unavailable.
-    """
+    """Sync consumer e2e-latency smoke run against the Kafka test server."""
     _run_consumer_smoke(kafka_broker, "consumer-perf-smoke")
 
 
-@pytest.mark.skipif(_SKIP_CROSS_CLOCK, reason=_CROSS_CLOCK_REASON)
 def test_consumer_e2e_latency_async(kafka_broker):
     """Async (ASYNC=True) consumer e2e-latency smoke run — same config + budget
     as the sync case, exercising AsyncKafkaConsumer.

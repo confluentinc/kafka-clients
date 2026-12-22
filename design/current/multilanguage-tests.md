@@ -28,7 +28,7 @@ shows on every arm; a bug in a binding shows only on that binding's arms.
 ## The big picture
 
 Three things run during a test: the `cargo test` process with the scenarios, a
-Kafka cluster in Docker, and one test server per binding. The test process starts
+Kafka cluster in the Java test server, and one gRPC server per binding. The test process starts
 the cluster and the servers the first time a test needs them, and shares them
 with every later test.
 
@@ -40,11 +40,11 @@ the real binding on the same Rust core.*
 
 The colours mean the same in every diagram on this page: orange is a gRPC call,
 teal dashed the Kafka protocol, grey solid a call inside one process, and grey
-dotted a pool starting a container on first use.
+dotted a pool starting something on first use.
 
 The six arms are `__rust`, `__grpc_python`, `__grpc_python_async`, `__grpc_c`,
-`__grpc_dotnet` and `__grpc_dotnet_async`. On macOS the test servers run as host
-processes instead of containers (see [Running the tests](#running-the-tests)).
+`__grpc_dotnet` and `__grpc_dotnet_async`. Everything runs as ordinary processes
+on the host: no container is involved.
 
 ## The parts
 
@@ -52,11 +52,12 @@ processes instead of containers (see [Running the tests](#running-the-tests)).
 |---|---|---|
 | Scenario | One async function, generic over a factory, usually the translation of one Java test method. | `async fn x<F: ConsumerBackendFactory>(ctx, factory)` in `rust/tests/integration/` |
 | Macro | Expands a scenario into six `#[tokio::test(flavor = "multi_thread")]` arms. Built without the `multilanguage-tests` feature, it generates `__rust` only, so a scenario keeps its Rust coverage at every feature level. | `multilanguage_test!`, `multilanguage_consumer_test!`, `multilanguage_admin_test!` |
-| Factory | Creates the arm's producer, consumer or admin client. It also says whether the client needs the broker's container addresses (`needs_container_bootstrap()`). | `RustNativeFactory`, `PythonGrpcFactory`, `PythonAsyncGrpcFactory`, `CGrpcFactory`, `DotnetGrpcFactory`, `DotnetAsyncGrpcFactory` |
+| Factory | Creates the arm's producer, consumer or admin client. | `RustNativeFactory`, `PythonGrpcFactory`, `PythonAsyncGrpcFactory`, `CGrpcFactory`, `DotnetGrpcFactory`, `DotnetAsyncGrpcFactory` |
 | Stand-in clients | Implement the real `Producer`, `Consumer` and admin traits. Each method sends one request to the arm's test server. | `MultilanguageProducer`, `MultilanguageConsumer`, `MultilanguageAdmin` |
 | `TestContext` | One per arm. Gives unique topic and group names, since tests share a cluster, and the bootstrap and security settings for the run's protocol. | `ctx.topic("t")`, `ctx.group_id("g")`, `ctx.configure(&mut cfg)` |
+| Kafka test server | One Java process holding every cluster (`KafkaClusterTestKit`). Its gRPC API creates and destroys clusters, restarts brokers, runs Kafka's tools and injects mock classes into the brokers. The harness starts it with the first cluster. | `tools/kafka-test-server`, `kafka_test_server.rs` |
 | Cluster pool | Starts one Kafka cluster per `ClusterConfig` (broker count, server properties, KRaft layout) and shares it. It aims to keep five alive: to start another, it first removes the least recently used idle one. | `cluster_pool.rs`, `cluster_config.rs` |
-| Backend pool | Starts each test server once per test process, in a container or as a host process, and stops them all when the process exits. | `backend_pool.rs` |
+| Backend pool | Starts each test server once per test process, as a child process, and stops them all when the process exits. | `backend_pool.rs` |
 | Test servers | One program per binding. Each turns requests into binding calls and the answers back into replies. They add no Kafka logic. | `c/grpc_server/`, `python/grpc_server*.py`, `dotnet/grpc-server/` |
 | Callback log | Records the listener, commit and send callbacks a client fires, in the same shape on every arm, so the test can check them afterwards. | `callback_log.rs` |
 
@@ -69,7 +70,7 @@ Take `test_produce_single_record__grpc_python`, one arm of one scenario.
    `ClusterConfig`, starting one if this is the first test with that config. The
    context picks a unique name prefix.
 3. It asks the backend pool for the Python server. The first such test starts the
-   container on the cluster's Docker network; later tests reuse it. The arm builds
+   server's process; later tests reuse it. The arm builds
    a `PythonGrpcFactory` on that connection.
 4. It runs the scenario body with the context and the factory. The body creates a
    producer through the factory, so in this arm the Python server creates a real
@@ -80,8 +81,9 @@ Take `test_produce_single_record__grpc_python`, one arm of one scenario.
 6. The body closes the producer. The arm ends and prints one timing line. The
    cluster and the server stay up for the next test; only a dedicated cluster is
    removed when its test ends.
-7. When the test process exits, hooks remove the cluster containers and stop the
-   servers.
+7. When the test process exits, hooks stop the gRPC servers. The Kafka test
+   server exits by itself when its standard input closes, even if the test
+   process was killed.
 
 The `__rust` arm is the same, except for steps 3 and 5: it gets
 `RustNativeFactory`, and its calls go to a real Rust client in the test process.
@@ -112,9 +114,8 @@ A few habits keep it working on all six:
 - Take topic and group names from `ctx.topic` and `ctx.group_id`. Other tests use
   the same cluster at the same time.
 - Build the client config from the context
-  (`ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())` plus
-  `ctx.apply_security`). Never write a port by hand: it differs between the host
-  and a container, and between protocols.
+  (`ctx.protocol_bootstrap_servers()` plus `ctx.apply_security`). Never write a
+  port by hand: it differs between clusters and between protocols.
 - Check errors with the `Error` predicates. A gRPC arm decodes the server's error
   into the same `Error` the `__rust` arm returns.
 - Do not pass a listener or callback object: it cannot run in another process. Use
@@ -162,8 +163,8 @@ comes back as `KafkaError{code, message}`, which the stand-in turns into the sam
 | Files | `c/grpc_server/server.cc` (C++) | `python/grpc_server.py`, `python/grpc_server_async.py`, shared `python/grpc_translate.py` | `dotnet/grpc-server/*.cs` |
 | gRPC library | grpc++ | grpcio (`grpc.aio` for async) | ASP.NET Core gRPC |
 | Calls | the C header, e.g. `kafka_consumer_Consumer_poll` | the `confluent_kafka` package | the `Confluent.Kafka` binding |
-| Sync and async arms | one server, one arm | two servers, two images | one program started in sync or async mode, two images |
-| Image | `c/Dockerfile.grpc` | `python/Dockerfile.grpc`, `python/Dockerfile.grpc.async` | `dotnet/Dockerfile.grpc`, `dotnet/Dockerfile.grpc.async` |
+| Sync and async arms | one server, one arm | two servers | one program started in sync or async mode |
+| Built by | `make -C c grpc-native` | `make -C python grpc-native` | `make -C dotnet grpc-native` |
 
 Every server has the same five parts:
 
@@ -225,44 +226,33 @@ the steps cannot express needs a new step, written on every server and in the
 Tests share clusters, so they stay apart by name: every topic and group carries
 the test's unique prefix. A test that stops or restarts brokers cannot share, so
 its `ClusterConfig` asks for a dedicated cluster, which it alone uses and which is
-removed when the test ends (`rust/tests/common/broker_control.rs` stops and kills
-its brokers).
+removed when the test ends.
 
-Every broker has two sets of listeners, because a client on the host and a client
-in a container reach it at different addresses:
-
-| Protocol | Host listener | Container listener |
-|---|---|---|
-| PLAINTEXT | 9092 | 9099 |
-| SSL | 9096 | 9100 |
-| SASL_SSL (PLAIN) | 9097 | 9101 |
-
-The host listeners serve `__rust` and the servers in native mode; the container
-listeners serve the servers in containers. Two more container listeners serve a
-few tests: 9102 (SASL/PLAIN without TLS) and 9103 (the controllers, for
-`bootstrap.controllers`).
+Every broker has four listeners on `127.0.0.1`: PLAINTEXT, SSL, SASL_PLAINTEXT and
+SASL_SSL (both SASL/PLAIN). The test server picks free ports and returns the
+addresses, with the CA certificate and those of the controllers (for
+`bootstrap.controllers`). A restarted broker keeps its ports.
 
 One run uses one protocol, chosen by `INTEGRATION_TEST_PROTOCOL` (`plaintext`,
-`ssl` or `sasl_ssl`), and one broker version, chosen by
-`INTEGRATION_TEST_BROKER_TAG` (default `DEFAULT_KAFKA_TAG` in
-`rust/tests/common/kafka_cluster.rs`). The context fills in the matching addresses
-and security settings, so a scenario runs under each protocol unchanged.
+`ssl` or `sasl_ssl`), and one Kafka version, the one the test server was built
+with (4.4.0, or `make -C rust test-server KAFKA_VERSION=…`). The context fills in
+the matching addresses and security settings, so a scenario runs under each
+protocol unchanged.
 
 ## Running the tests
 
 | Command | Runs |
 |---|---|
 | `make -C rust test-integration` | The `__rust` arm of every scenario, plus the Rust-only broker tests. No test servers. |
-| `make -C python test-integration`, `make -C c test-integration`, `make -C dotnet test-integration` | Builds that binding's server images and runs its `__grpc_*` arms in containers. Linux only. |
+| `make -C python test-integration`, `make -C c test-integration`, `make -C dotnet test-integration` | Builds the Kafka test server and that binding's gRPC server, and runs its `__grpc_*` arms. |
 | `make -C python test-integration-ssl`, `make -C python test-integration-sasl-ssl` | The same arms over SSL or SASL_SSL (also for `c` and `dotnet`). |
-| `make -C python test-integration-native`, `make -C c test-integration-native`, `make -C dotnet test-integration-native` | The same arms with each server run as a host process. |
-| `cargo test --features integration-tests,multilanguage-tests --test integration -- <name>__grpc_c` | One arm of one scenario, from `rust/`, once the images are built. |
+| `cargo test --features integration-tests,multilanguage-tests --test integration -- <name>__grpc_c` | One arm of one scenario, from `rust/`, once the servers are built. |
 
-`MULTILANG_BACKEND_MODE` (`container` or `native`) picks how the servers run; when
-it is unset, Linux uses containers and other systems use host processes.
-`MULTILANG_IMAGE_TAG` (default `dev`) tags the five server images. Set it per
-worktree, so two checkouts on one machine do not overwrite each other's images;
-`make clean-grpc-images` removes them.
+The Kafka test server needs a JDK 21 or later: `JAVA_HOME`, or `java` on the
+`PATH`. `KAFKA_TEST_SERVER_ADDRESS` makes the harness use a server that is already
+running instead of starting one; each run leaves a few clusters in it, so restart it from
+time to time. Its logs and the brokers' data are under
+`rust/target/kafka-test-server`.
 
 CI runs each binding's arms under all three protocols, one job each.
 
@@ -273,7 +263,7 @@ CI runs each binding's arms under all three protocols, one job each.
 | Every arm, `__rust` included | The Rust core, or the scenario itself. |
 | One `__grpc_*` arm, `__rust` passes | That binding, or its test server's translation. |
 | The async arm, the sync one passes | The async layer of that binding, or its async server. |
-| Every container arm, `__rust` passes | The container path: listener addresses, name resolution, timeouts under load. Each arm's timing line helps here. |
+| Every `__grpc_*` arm, `__rust` passes | The gRPC path: the stand-in clients, timeouts under load. Each arm's timing line helps here. |
 
 ## Where things live
 
@@ -286,12 +276,13 @@ CI runs each binding's arms under all three protocols, one job each.
   - `multilanguage_producer.rs`, `multilanguage_consumer.rs`,
     `multilanguage_admin.rs`: the stand-in clients.
   - `test_context.rs`: unique names, bootstrap and security, the protocol choice.
-  - `cluster_pool.rs`, `cluster_config.rs`, `kafka_cluster.rs`: the Docker
-    clusters, how they are shared, and their listeners.
+  - `cluster_pool.rs`, `cluster_config.rs`, `kafka_cluster.rs`: the Kafka
+    clusters and how they are shared.
+  - `kafka_test_server.rs`, `mock_injector.rs`: the Java test server that runs the
+    clusters, and the mock classes injected into the brokers.
   - `backend_pool.rs`: starts each test server once and shares it.
   - `callback_log.rs`: the callback log and listener scripts.
   - `consumer_scenario.rs`: helpers for consumer scenarios.
-  - `broker_control.rs`: stops and kills brokers of a dedicated cluster.
   - `arm_timer.rs`: the timing line each arm prints.
 - [`rust/multilanguage-test-server/proto/`](../../rust/multilanguage-test-server/proto/):
   the gRPC interface, shared by all sides.

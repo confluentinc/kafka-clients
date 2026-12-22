@@ -98,8 +98,8 @@ make -C javascript test-integration  # starts a scratch broker with docker, or u
 ```
 
 The tests run on Jest (`jest.config.cjs`, a project per target), each file
-in a Node.js process of its own. `make test` runs them all, then, on Linux, the container arm of the Rust
-multilanguage suite (below; it is skipped with a message elsewhere). Every
+in a Node.js process of its own. `make test` runs them all, then the `__grpc_js` arm of the Rust
+multilanguage suite (below). Every
 target that runs tests but `test-static` builds first: the tests, the example
 and the gRPC server are JavaScript run against the compiled `dist/`.
 `make build-addon` and `make build-ts` build either half. `TSC` (default
@@ -114,7 +114,7 @@ library and header.
 
 `CONFLUENT_KAFKA_LINK` (`native/binding.gyp`) chooses how the addon links the library:
 
-- `dynamic`, the default, for development, the tests and the gRPC image: it
+- `dynamic`, the default, for development and the tests: it
   links `libconfluent_kafka.{so,dylib}` with an rpath to that directory.
 - `static`, for a release: it links `libconfluent_kafka.a` into the addon,
   keeps only the code the addon reaches and exports only the two Node-API
@@ -167,11 +167,11 @@ and `AdminService`, and the chaos harness's `ChaosWorkloadService`; it is not
 part of the published package):
 
 ```bash
-make test-integration-javascript-native  # from the repository root: the server as a host process
-make test-integration-javascript         # Linux only: the server in a container (Dockerfile.grpc)
+make test-integration-javascript  # from the repository root
 ```
 
-The native arm loads `@grpc/grpc-js` and `@grpc/proto-loader`, two of the
+The brokers are clusters of the Kafka test server (`tools/kafka-test-server`),
+which needs a JDK, 21 or newer; no Docker. The gRPC server loads `@grpc/grpc-js` and `@grpc/proto-loader`, two of the
 devDependencies, from `javascript/node_modules` (`npm ci`);
 `make -C javascript grpc-native` checks they are there. Every case runs on
 this arm, the producer's transaction cases included.

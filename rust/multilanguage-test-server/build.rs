@@ -38,5 +38,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/consumer_service.proto");
     println!("cargo:rerun-if-changed=proto/admin_service.proto");
     println!("cargo:rerun-if-changed=proto/chaos_service.proto");
+
+    // Client stubs for the Kafka test server (`tools/kafka-test-server`), which
+    // runs the integration tests' clusters. The proto lives with the server;
+    // only the client side is needed here.
+    const TEST_SERVER_PROTO_DIR: &str = "../../tools/kafka-test-server/src/main/proto";
+    let test_server_proto = format!("{TEST_SERVER_PROTO_DIR}/kafka_test_server.proto");
+    tonic_build::configure()
+        .build_client(true)
+        .build_server(false)
+        .compile_protos(&[test_server_proto.as_str()], &[TEST_SERVER_PROTO_DIR])?;
+    println!("cargo:rerun-if-changed={test_server_proto}");
     Ok(())
 }

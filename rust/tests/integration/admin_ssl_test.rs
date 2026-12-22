@@ -47,16 +47,12 @@ const TLS13_SUITE: &str = "TLS_AES_128_GCM_SHA256";
 
 /// The admin configuration of this SSL run with `extra` added, or `None` in
 /// a run of another protocol.
-fn ssl_config<F: AdminBackendFactory>(
-    factory: &F,
-    ctx: &TestContext,
-    extra: &[(&str, &str)],
-) -> Option<HashMap<String, String>> {
+fn ssl_config(ctx: &TestContext, extra: &[(&str, &str)]) -> Option<HashMap<String, String>> {
     if ctx.protocol() != TestProtocol::Ssl {
         eprintln!("skipping: the admin SSL scenarios run with INTEGRATION_TEST_PROTOCOL=ssl");
         return None;
     }
-    let mut config = admin_config_for(factory, ctx);
+    let mut config = admin_config_for(ctx);
     for (key, value) in extra {
         config.insert((*key).to_string(), (*value).to_string());
     }
@@ -126,11 +122,7 @@ async fn assert_refused<F: AdminBackendFactory>(
 /// TLSv1.3 alone connects, as Java's `SSLEngine` with
 /// `ssl.enabled.protocols=TLSv1.3` negotiates it with the broker.
 async fn tls13_only_connects<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
-    let Some(config) = ssl_config(
-        factory,
-        ctx,
-        &[("ssl.protocol", "TLSv1.3"), ("ssl.enabled.protocols", "TLSv1.3")],
-    ) else {
+    let Some(config) = ssl_config(ctx, &[("ssl.protocol", "TLSv1.3"), ("ssl.enabled.protocols", "TLSv1.3")]) else {
         return;
     };
     assert_connects(factory, config, "TLSv1.3 only").await;
@@ -140,7 +132,6 @@ async fn tls13_only_connects<F: AdminBackendFactory>(ctx: &mut TestContext, fact
 /// TLSv1.2 with a TLS 1.2 cipher suite the broker supports connects.
 async fn tls12_with_a_tls12_suite_connects<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let Some(config) = ssl_config(
-        factory,
         ctx,
         &[
             ("ssl.protocol", "TLSv1.2"),
@@ -159,7 +150,6 @@ async fn tls12_with_a_tls12_suite_connects<F: AdminBackendFactory>(ctx: &mut Tes
 /// the core refuses the configuration when the client is built.
 async fn tls12_with_only_tls13_suites_is_refused<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let Some(config) = ssl_config(
-        factory,
         ctx,
         &[
             ("ssl.protocol", "TLSv1.2"),
@@ -182,7 +172,7 @@ async fn tls12_with_only_tls13_suites_is_refused<F: AdminBackendFactory>(ctx: &m
 /// An unknown cipher suite name is refused, with Java's JSSE text
 /// "Unsupported CipherSuite: <name>".
 async fn an_unknown_cipher_suite_is_refused<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
-    let Some(config) = ssl_config(factory, ctx, &[("ssl.cipher.suites", "TLS_NO_SUCH_SUITE")]) else {
+    let Some(config) = ssl_config(ctx, &[("ssl.cipher.suites", "TLS_NO_SUCH_SUITE")]) else {
         return;
     };
     assert_refused(
@@ -202,7 +192,7 @@ async fn store_types_pem_connects_jks_and_pkcs12_are_refused<F: AdminBackendFact
     ctx: &mut TestContext,
     factory: &F,
 ) {
-    let Some(pem) = ssl_config(factory, ctx, &[("ssl.truststore.type", "PEM"), ("ssl.keystore.type", "PEM")]) else {
+    let Some(pem) = ssl_config(ctx, &[("ssl.truststore.type", "PEM"), ("ssl.keystore.type", "PEM")]) else {
         return;
     };
     assert_connects(factory, pem, "PEM stores").await;
@@ -212,7 +202,7 @@ async fn store_types_pem_connects_jks_and_pkcs12_are_refused<F: AdminBackendFact
         ("ssl.keystore.type", "JKS", "JKS format is not supported for keystore"),
         ("ssl.keystore.type", "PKCS12", "PKCS12 format is not supported for keystore"),
     ] {
-        let config = ssl_config(factory, ctx, &[(key, value)]).expect("an SSL run");
+        let config = ssl_config(ctx, &[(key, value)]).expect("an SSL run");
         assert_refused(factory, config, expected, &format!("{key}={value}")).await;
     }
     ctx.cleanup().await;

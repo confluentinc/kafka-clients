@@ -31,27 +31,23 @@ name: build-test-release
 #      over PLAINTEXT, SSL and SASL_SSL, including the gRPC multilanguage arm
 #      (__grpc_c / __grpc_python / __grpc_dotnet / __grpc_js); the PLAINTEXT
 #      arm of each binding runs in a job of its own, and the .NET one again
-#      against Native AOT builds of the .NET gRPC images; and the Rust admin
+#      against a Native AOT build of the .NET gRPC server; and the Rust admin
 #      examples test against the .NET admin examples, in a job of its own. The
-#      .NET gRPC images are built for
-#      linux/amd64: Grpc.Tools' linux_arm64 protoc SIGSEGVs during C# codegen
-#      inside an arm64 Linux container, so they need an amd64 Linux agent
-#      (which this block uses anyway).
+#      brokers of these tests are clusters of the Kafka test server
+#      (tools/kafka-test-server), one Java process per test process, without
+#      Docker. Only the Node.js client's own broker-backed tests still start
+#      their brokers with Docker (javascript/Makefile).
 #   2. "Verify Rust and language bindings (macOS arm64)" -- native Rust unit +
 #      integration + perf on s1-macos-15-arm64-8, and verify-c (ctest),
 #      verify-python (pytest test/unit), verify-dotnet (dotnet test, net10.0,
 #      against the library's net10.0 and netstandard2.0 builds, and the package
-#      check) and verify-javascript (Jest's unit project), the C, Python and
-#      JavaScript jobs followed by the gRPC multilanguage arm with the gRPC
-#      server running as a native host process (MULTILANG_BACKEND_MODE=native),
-#      which tests the macOS build of each binding; the .NET arm runs in a job of
-#      its own, and a third .NET job
+#      check) and verify-javascript (Jest's unit and memory projects), the C
+#      job followed by the gRPC multilanguage arm, which tests the macOS build
+#      of each binding; the Python, .NET and JavaScript arms run in jobs of
+#      their own, and a third .NET job
 #      runs the Native AOT check and the .NET arms against a Native AOT build of
-#      the server. dependencies-macos.sh brings
-#      up Docker via Colima for the broker. The native .NET server is the
-#      net10.0 build; Grpc.Tools has no macOS arm64 protoc and runs its
-#      macosx_x64 one under Rosetta 2, which is unaffected by the linux_arm64
-#      SIGSEGV in item 1.
+#      the server. Grpc.Tools has no macOS arm64 protoc and runs its macosx_x64
+#      one under Rosetta 2.
 #   3. "Rust additional checks (Linux amd64)" -- one job each: the rustdoc of
 #      every workspace crate with warnings denied, plus clippy and the
 #      trust-store tests over the default features (doc-check); format-check, check-generated, the custom lint
@@ -71,8 +67,9 @@ name: build-test-release
 #      every unit test on every build, a pull request's included.
 #   6. "JavaScript additional checks (Linux amd64)" -- the Node.js client's
 #      checks that are not the test suite: its rule linter and the format check
-#      (`make lint-javascript`), and the linter's own tests in a job of their
-#      own (`make test-lint-javascript`).
+#      (`make lint-javascript`), and, each in a job of its own, the linter's
+#      tests (`make test-lint-javascript`) and the npm packages, packed and
+#      installed into a fresh project (`make package-check-javascript`).
 #   On a release tag, the "Release" promotion then starts release.yml, which
 #   holds the "Release (Rust):", "Release (Python):", "Release (.NET):" and
 #   "Release (JavaScript):" blocks (see the comments there).
@@ -87,7 +84,8 @@ name: build-test-release
 # debug builds the tests use also take the release build's opt-level 3, keeping
 # their debug assertions (.semaphore/job-start.sh, verify-dotnet-windows.ps1). The Windows block's script, which does not go through the
 # Makefiles, applies the selection's dotnet.solution section to the .NET unit
-# tests through xtask's test-selection binary.
+# and integration tests, and dotnet.grpc to the multilanguage arms, through
+# xtask's test-selection binary.
 #
 # Each verify block sets execution_time_limit to about twice its typical job
 # duration, so a hung test fails the job early instead of running until the
@@ -251,7 +249,7 @@ blocks:
   - name: "Verify Rust and language bindings (Linux amd64)"
     # Runs on every new commit, whether created manually or by the translation
     # agent. Each job is a separate VM with its own broker, so the jobs run in
-    # parallel and do not contend for Docker resources. See
+    # parallel and do not contend for its CPUs. See
     # rust/tests/common/test_context.rs (INTEGRATION_TEST_PROTOCOL /
     # TestProtocol) for how a cluster's four listeners are selected per run.
     #
@@ -260,8 +258,8 @@ blocks:
     # differ only in which broker listener the clients connect over:
     #   - PLAINTEXT: the suite over the default PLAINTEXT listener, plus the
     #     performance tests, which run only here.
-    #   - SSL / SASL_SSL: the same suite over the broker's SSL listener (:9096)
-    #     or its SASL_SSL listener (:9097, SASL/PLAIN, admin / admin-secret).
+    #   - SSL / SASL_SSL: the same suite over the broker's SSL listener
+    #     or its SASL_SSL listener (SASL/PLAIN, admin / admin-secret).
     # The protocol-independent checks of `make -C rust verify` (format-check,
     # check-generated, lint) run in the lint and doc-check jobs of "Rust
     # additional checks (Linux amd64)", in parallel, so no test job waits for
@@ -275,9 +273,9 @@ blocks:
     # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
     # target/release, and ~48% of it is rustc incremental caches that CI never
     # reuses), so pushing it once and pulling it twice cost more than the
-    # builds it replaced. The gRPC multilanguage container arm (__grpc_c /
+    # builds it replaced. The gRPC multilanguage arm (__grpc_c /
     # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
-    # CONTAINER listener for the active protocol:
+    # listener of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
     #     `make -C python verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
@@ -291,24 +289,22 @@ blocks:
     #     ".NET additional checks", in parallel, as Rust's do. For JavaScript,
     #     `make test-javascript-except-grpc-arm` runs the Node.js client's
     #     static, typing, unit and broker-backed tests and its short stress
-    #     test, and the package check follows; its rule linter runs in
-    #     "JavaScript additional checks".
+    #     test; its rule linter and its package check run in "JavaScript
+    #     additional checks".
     #   - PLAINTEXT gRPC arm: `make -C c test-integration` /
     #     `make -C python test-integration` / `make -C dotnet test-integration` /
     #     `make test-integration-javascript`
-    #     — only the gRPC container arm over the PLAINTEXT CONTAINER listener,
+    #     — only the gRPC arm over the PLAINTEXT listener,
     #     in a job of its own so its duration and failures are attributable
     #     apart from the binding's tests.
     #   - PLAINTEXT Native AOT gRPC arm, for .NET only:
-    #     `make -C dotnet test-integration-aot` — the same arm against Native
-    #     AOT builds of the two .NET gRPC images, whose server and binding are
-    #     one native executable, in an image with no .NET runtime.
-    #   - SSL / SASL_SSL: only the gRPC container arm re-run over the SSL
-    #     (CTLSONLY :9100) or SASL_SSL (CSASLTLS :9101) CONTAINER listener. The
+    #     `make -C dotnet test-integration-aot` — the same arm against a
+    #     Native AOT build of the .NET gRPC server, whose server and binding
+    #     are one native executable.
+    #   - SSL / SASL_SSL: only the gRPC arm re-run over the SSL or SASL_SSL
+    #     listener. The
     #     unit tests and perf are protocol-independent, so running them once in
-    #     the PLAINTEXT job is enough. The four .NET gRPC arm
-    #     jobs install no host .NET: the gRPC images, the Native AOT ones
-    #     included, build inside a .NET SDK image, and the harness is Rust.
+    #     the PLAINTEXT job is enough.
     #   - Admin examples, for .NET only: `make -C dotnet
     #     test-examples-integration-dotnet` — the Rust harness's admin examples
     #     test (rust/tests/integration/admin_examples_test.rs) run against the
@@ -316,8 +312,7 @@ blocks:
     #     PLAINTEXT listener; the verify-rust jobs run it against the Rust ones.
     #   - The JavaScript protocol jobs also run the Node.js client's own
     #     broker-backed tests over SSL / mTLS and SASL (javascript/'s
-    #     test-integration-ssl / test-integration-sasl), so they install
-    #     Node.js 22 on the host.
+    #     test-integration-ssl / test-integration-sasl).
     #
     # Node.js comes from `sem-version node 22`, as confluent-kafka-javascript's
     # CI installs it; Node 24 and 26 run the static, unit and typing tests and
@@ -355,6 +350,9 @@ blocks:
           # rust/xtask/src/test_selection.rs); otherwise every test runs.
           - if [ -n "${SEMAPHORE_GIT_PR_NUMBER:-}" ]; then export TEST_SELECTION=test-selection; fi
           - ./.semaphore/dependencies.sh
+          # The Kafka test server the integration tests run needs a JDK.
+          - sudo apt install -y openjdk-21-jdk-headless
+          - export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
           # What the selection runs and why, at the top of the job's own log.
           - (cd rust && cargo -q xtask show-test-selection)
       epilogue:
@@ -384,16 +382,20 @@ blocks:
           execution_time_limit:
             minutes: 30
           commands:
+            # gRPC C++ and protobuf, for the C++ gRPC server.
+            - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration
         - name: "verify-c (Linux amd64) — ssl"
           execution_time_limit:
             minutes: 30
           commands:
+            - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-ssl
         - name: "verify-c (Linux amd64) — sasl_ssl (plain)"
           execution_time_limit:
             minutes: 30
           commands:
+            - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-sasl-ssl
         - name: "verify-python (Linux amd64) — plaintext"
           execution_time_limit:
@@ -430,23 +432,38 @@ blocks:
           execution_time_limit:
             minutes: 45
           commands:
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-integration
         - name: "verify-dotnet (Linux amd64) — plaintext Native AOT gRPC arm"
           execution_time_limit:
             minutes: 45
           commands:
-            # The plaintext gRPC arm again, against Native AOT builds of the two .NET gRPC images
-            # (Dockerfile.grpc.aot, Dockerfile.grpc.async.aot), tagged <MULTILANG_IMAGE_TAG>-aot.
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
+            # The plaintext gRPC arm again, against a Native AOT build of the .NET gRPC server.
             - make -C dotnet test-integration-aot
         - name: "verify-dotnet (Linux amd64) — ssl"
           execution_time_limit:
             minutes: 45
           commands:
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-integration-ssl
         - name: "verify-dotnet (Linux amd64) — sasl_ssl (plain)"
           execution_time_limit:
             minutes: 45
           commands:
+            - ./.semaphore/install-dotnet.sh
+            - export DOTNET_ROOT="$HOME/.dotnet"
+            - export PATH="$HOME/.dotnet:$PATH"
+            - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-integration-sasl-ssl
         - name: "verify-javascript (Linux amd64) — plaintext"
           execution_time_limit:
@@ -465,24 +482,22 @@ blocks:
             # committed javascript/java-index.json, which the Rust jobs check
             # against the kafka submodule (cargo xtask check-generated, after
             # their cargo xtask fetch-java-refs). The gRPC arm runs in the next
-            # job, the rule linter in "lint-javascript (Linux amd64)" and its
-            # tests in "test-lint-javascript (Linux amd64)".
+            # job, the rule linter in "lint-javascript (Linux amd64)", its
+            # tests in "test-lint-javascript (Linux amd64)" and the package
+            # check in "package-check-javascript (Linux amd64)".
             - make test-javascript-except-grpc-arm
-            # The static link of the release addon (native/binding.gyp's Linux
-            # branch: the .a, --gc-sections, --as-needed, addon.exports.map)
-            # is otherwise built only by the tag build: pack it with this
-            # machine's addon linked statically and install it into a fresh
-            # project, as the macOS job does (--dev skips only the release
-            # checks: the glibc and GCC floors and the clean checkout).
-            - make package-check-javascript
         # The PLAINTEXT gRPC arm (__grpc_js), in a job of its own as C's,
-        # Python's and .NET's are. It needs only Docker and the Rust release
-        # library, which javascript/Dockerfile.grpc copies into the image to
-        # build the addon there, so it installs no Node.js on the host.
+        # Python's and .NET's are. The gRPC server runs on the host, so the job
+        # installs Node.js and the devDependencies as the plaintext job does.
         - name: "verify-javascript (Linux amd64) — plaintext gRPC arm"
           execution_time_limit:
             minutes: 45
+          env_vars:
+            - name: NPM_CONFIG_REGISTRY
+              value: https://registry.npmjs.org/
           commands:
+            - sem-version node 22
+            - (cd javascript && npm ci --no-audit --no-fund)
             - make test-integration-javascript
         # Besides the gRPC arm, these two run the Node.js client's own
         # broker-backed tests over SSL and mTLS, and over SASL_PLAINTEXT and
@@ -583,31 +598,28 @@ blocks:
 
   - name: "Verify Rust and language bindings (macOS arm64)"
     # verify-rust runs the native Rust unit, integration and perf tests
-    # (`make -C rust verify-macos`). verify-c runs the C ctest suite and
-    # verify-python pytest test/unit, each followed by its binding's gRPC
-    # multilanguage arm (__grpc_c / __grpc_python); the jobs are named after the
-    # arm. "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
+    # (`make -C rust verify-macos`). verify-c runs the C ctest suite, then the
+    # C gRPC multilanguage arm (__grpc_c), and is named after the arm.
+    # "verify-python (macOS arm64)" runs pytest test/unit, and "verify-python
+    # (macOS arm64) — plaintext gRPC arm" the Python arm (__grpc_python).
+    # "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
     # the NuGet package with this machine's native library and installs it
-    # into a fresh project (make package-check-dotnet); neither needs Docker, so
-    # the job skips Colima. "verify-dotnet (macOS arm64) — plaintext gRPC arm"
-    # runs the .NET arm (__grpc_dotnet, make -C dotnet test-integration-native).
-    # The arms run the gRPC server as a native host process rather than a
-    # container. Containers on macOS run Linux, so a container would only test
-    # the Linux build of the binding. The broker runs in Docker via Colima. The
+    # into a fresh project (make package-check-dotnet); neither needs a broker.
+    # "verify-dotnet (macOS arm64) — plaintext gRPC arm"
+    # runs the .NET arm (__grpc_dotnet, make -C dotnet test-integration). The
     # .NET gRPC-arm jobs set MACOS_ENSURE_ROSETTA, because building the native
     # .NET server runs Grpc.Tools' macosx_x64 protoc under Rosetta 2.
     # "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm" runs the
     # Native AOT check (make -C dotnet test-aot-dotnet), then the .NET arms
     # against a Native AOT build of the server and binding (make -C dotnet
-    # test-integration-native-aot). It is a job of its own because the .NET
+    # test-integration-aot). It is a job of its own because the .NET
     # job had no room for a second pass of the arms: on 2026-11-19 it took 25
     # of its 30 minutes, 14 of them for the 724 arms.
-    # "verify-javascript (macOS arm64) — plaintext gRPC arm" runs Jest's unit
-    # project, then the JavaScript arm (__grpc_js) natively, like the C and
-    # Python jobs, and is named after the arm as they are. It also
-    # packs the npm packages with this machine's statically linked addon and
-    # installs them into a fresh project (make package-check-javascript), which
-    # needs no Docker.
+    # "verify-javascript (macOS arm64)" runs Jest's unit and memory projects,
+    # and "verify-javascript (macOS arm64) — plaintext gRPC arm" the JavaScript
+    # arm (__grpc_js): in one job they took 25 of its 30 minutes. The npm
+    # packages are checked on Linux ("JavaScript additional checks"), and on
+    # macOS by release.yml.
     #
     # The binding jobs use PLAINTEXT only. The SSL and SASL_SSL variants of
     # their arm run on Linux. The TLS and SASL code paths are in the Rust
@@ -641,7 +653,6 @@ blocks:
       epilogue:
         always:
           commands:
-            - colima stop || true
             # Temporary, with CONFLUENT_KAFKA_DOTNET_HANG_DIR below: uploads the native stacks a .NET test sampled
             # when its TestTimeout bound expired. The folder exists only after such a timeout.
             - 'if [ -d /tmp/confluent-kafka-dotnet-hangs ]; then artifact push job --expire-in 2w /tmp/confluent-kafka-dotnet-hangs || true; fi'
@@ -667,19 +678,21 @@ blocks:
               value: "true"
           commands:
             - make -C c verify-macos
+        # The two halves of `make -C python verify-macos`.
+        - name: "verify-python (macOS arm64)"
+          execution_time_limit:
+            minutes: 30
+          commands:
+            - make -C python test-unit
         - name: "verify-python (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
             minutes: 30
           commands:
-            - make -C python verify-macos
+            - make -C python test-integration
         - name: "verify-dotnet (macOS arm64)"
           execution_time_limit:
             minutes: 30
           env_vars:
-            # The .NET unit and soak tests and the package check need no Docker, so the prologue skips
-            # Colima.
-            - name: MACOS_SKIP_COLIMA
-              value: "true"
             # Temporary, until the cause of the macOS teardown stalls is found: a .NET unit test whose TestTimeout
             # bound expires samples the process's native stacks into this folder (TestTimeout.NativeStacks), and the
             # block's epilogue uploads it as a job artifact.
@@ -704,8 +717,8 @@ blocks:
           commands:
             - ./.semaphore/install-dotnet.sh
             # The .NET 10 environment is set on the make's own command line, for the reason given in
-            # "verify-dotnet (macOS arm64)". The .NET arm over the Colima broker the prologue starts.
-            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-integration-native
+            # "verify-dotnet (macOS arm64)".
+            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-integration
         - name: "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm"
           execution_time_limit:
             minutes: 45
@@ -722,15 +735,14 @@ blocks:
             # library rooted, so a trim or AOT warning fails the job, then runs them.
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-aot-dotnet
             # The .NET arms against a Native AOT build of the gRPC server and binding, linked with
-            # Xcode's clang, over the Colima broker the prologue starts.
-            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-integration-native-aot
-        - name: "verify-javascript (macOS arm64) — plaintext gRPC arm"
+            # Xcode's clang.
+            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-integration-aot
+        # The two halves of `make verify-javascript-macos`.
+        - name: "verify-javascript (macOS arm64)"
           execution_time_limit:
             minutes: 30
           env_vars:
-            # npm installs the devDependencies (npm ci), the native arm's
-            # @grpc/grpc-js and @grpc/proto-loader among them; see the Linux
-            # block.
+            # npm installs the devDependencies (npm ci); see the Linux block.
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
           commands:
@@ -739,26 +751,37 @@ blocks:
             # typescript and @types/node, from package-lock.json: the build
             # compiles the library (src/**/*.ts -> dist/) with them.
             - (cd javascript && npm ci --no-audit --no-fund)
-            - make verify-javascript-macos-docker
-            # The release blocks test the release packages; this checks, on
-            # every build, that the packages can be packed with this machine's
-            # statically linked addon and installed into a fresh project
-            # (make package-check-javascript), which needs no Docker.
-            - make package-check-javascript
+            - make test-javascript-macos
+        - name: "verify-javascript (macOS arm64) — plaintext gRPC arm"
+          execution_time_limit:
+            minutes: 30
+          env_vars:
+            - name: NPM_CONFIG_REGISTRY
+              value: https://registry.npmjs.org/
+          commands:
+            - sem-version node 22
+            - node --version && npm --version
+            # The build's devDependencies, as above, and the arm's
+            # @grpc/grpc-js and @grpc/proto-loader.
+            - (cd javascript && npm ci --no-audit --no-fund)
+            - make test-integration-javascript
 
   - name: "Verify language bindings (Windows amd64)"
     # The .NET client on Windows, whose package carries a win-x64 and a win-x86
-    # library: each job builds the library of its platform, then runs
-    # the .NET unit tests, which drive the mock clients, on net462 and net10.0,
-    # and on net10.0 against the library's netstandard2.0 build, in a process of that platform
-    # (.semaphore/verify-dotnet-windows.ps1), only those the test selection
-    # selects on a pull request, as in the other blocks, then, on x64, the
-    # Native AOT check. The broker-backed tests and the
-    # multilanguage arms run on Linux and macOS only: they need Linux
-    # containers, which the Windows agents do not run. The agent's shell is
+    # library. Each job builds the library of its platform, then runs one suite
+    # in a process of that platform (.semaphore/verify-dotnet-windows.ps1), only
+    # the tests the test selection selects on a pull request, as in the other
+    # blocks. Both platforms run the .NET unit tests, which drive the mock
+    # clients, on net462, on net10.0, and on net10.0 against the library's
+    # netstandard2.0 build. x64 also runs the Native AOT check, the solution's
+    # tests against Kafka clusters and the .NET arms of the multilanguage suite,
+    # the last two over PLAINTEXT with their clusters in the Java test server
+    # (tools/kafka-test-server). The agent's shell is
     # PowerShell, so the block starts with job-start.ps1 and records its result
     # in its own epilogue (see the global prologue and epilogue).
     dependencies: []
+    execution_time_limit:
+      minutes: 120
     task:
       agent:
         machine:
@@ -774,12 +797,33 @@ blocks:
           commands:
             - .\.semaphore\ci-result.ps1 failed
       jobs:
-        - name: "verify-dotnet (Windows amd64)"
+        - name: "verify-dotnet (Windows amd64) — net462 unit tests"
           commands:
-            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64
-        - name: "verify-dotnet (Windows x86)"
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite net462
+        - name: "verify-dotnet (Windows amd64) — net10.0 unit tests"
           commands:
-            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite net10.0
+        - name: "verify-dotnet (Windows amd64) — netstandard2.0 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite netstandard2.0
+        - name: "verify-dotnet (Windows amd64) — Native AOT"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite aot
+        - name: "verify-dotnet (Windows amd64) — integration tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite integration
+        - name: "verify-dotnet (Windows amd64) — plaintext gRPC arm"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite multilanguage
+        - name: "verify-dotnet (Windows x86) — net462 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite net462
+        - name: "verify-dotnet (Windows x86) — net10.0 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite net10.0
+        - name: "verify-dotnet (Windows x86) — netstandard2.0 unit tests"
+          commands:
+            - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite netstandard2.0
 
   - name: "Rust additional checks (Linux amd64)"
     # The Rust checks that are not the test suite, one job each on its own VM,
@@ -984,7 +1028,7 @@ blocks:
     # every build. A new job here is also listed in REQUIRED_CI_JOBS in
     # create-release-tag.yml.
     #
-    # Both jobs make the bindings header the rules read with a check build
+    # The two lint jobs make the bindings header the rules read with a check build
     # (rust/Makefile `header`), not the release library. lint-javascript (`make
     # lint-javascript`) then runs the rule linter (ESLint and
     # scripts/lint_rules.js) and the format check, in a few minutes.
@@ -995,11 +1039,15 @@ blocks:
     # read. Its cases are spread over four files, which Jest's workers run side
     # by side: Jest's default is one worker per vCPU but one, 7 on this
     # pipeline's agent type (8 vCPUs and 16 GB), as on a local run. The job
-    # prints the agent's vCPUs and memory first, to confirm it. Both jobs
-    # install Node.js 22 and the devDependencies (ESLint, Prettier, Jest) from
+    # prints the agent's vCPUs and memory first, to confirm it.
+    # package-check-javascript (`make package-check-javascript`) builds the
+    # release library, packs the npm packages with this machine's statically
+    # linked addon and installs them into a fresh project: the release blocks
+    # test the release packages, on Linux and macOS, and this checks the
+    # packaging on every build. Every job installs Node.js 22 and the devDependencies (ESLint, Prettier, Jest) from
     # the public npm registry, as the verify-javascript jobs do.
     #
-    # Both job limits, and the block's, are provisional, about three times the
+    # The job limits, and the block's, are provisional, about three times the
     # times projected from local runs, until the first CI run measures them.
     # The block's limit runs from when the block is scheduled, while its jobs
     # run side by side, so it is the longer job's.
@@ -1042,6 +1090,21 @@ blocks:
             - node --version && npm --version
             - (cd javascript && npm ci --no-audit --no-fund)
             - make test-lint-javascript
+        - name: "package-check-javascript (Linux amd64)"
+          execution_time_limit:
+            minutes: 30
+          env_vars:
+            - name: NPM_CONFIG_REGISTRY
+              value: https://registry.npmjs.org/
+          commands:
+            - sem-version node 22
+            - node --version && npm --version
+            - (cd javascript && npm ci --no-audit --no-fund)
+            # The static link of the release addon (native/binding.gyp's Linux
+            # branch: the .a, --gc-sections, --as-needed, addon.exports.map)
+            # is otherwise built only by the tag build (--dev skips only the
+            # release checks: the glibc and GCC floors and the clean checkout).
+            - make package-check-javascript
 
 promotions:
   - name: Start translation plan

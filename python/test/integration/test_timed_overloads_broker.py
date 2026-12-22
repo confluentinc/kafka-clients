@@ -25,8 +25,8 @@ does: ``TimeoutError`` with Java's message from ``position``
 (``#partitionsFor(String,Duration)``) and ``list_topics``
 (``#listTopics(Duration)``), the partitions mapped to ``None`` from
 ``offsets_for_times`` (``#offsetsForTimes(Map,Duration)``) and an empty map
-from ``beginning_offsets`` / ``end_offsets`` (``#beginningOrEndOffset``). Skips
-without Docker (``kafka_broker``)."""
+from ``beginning_offsets`` / ``end_offsets`` (``#beginningOrEndOffset``). Needs the Kafka test
+server (``kafka_broker``)."""
 
 from __future__ import annotations
 

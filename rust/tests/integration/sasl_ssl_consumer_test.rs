@@ -33,7 +33,7 @@
 //!
 //! Gated identically to the other `plaintext_consumer_*` / `ssl_sasl_test`
 //! suites via `tests/integration/main.rs`'s `#![cfg(feature = "integration-tests")]`.
-//! Requires a Docker cluster: `cargo test --features integration-tests --test integration`.
+//! Run with: `cargo test --features integration-tests --test integration`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -69,26 +69,26 @@ fn plain_jaas_config(username: &str, password: &str) -> String {
 }
 
 /// Single-broker cluster with KIP-848 (`group.protocol=consumer`) enabled.
-/// The cluster always exposes the SASL_SSL listener on port 9097
-/// (see `tests/common/kafka_cluster.rs`); replication factor is 1 for a
-/// single broker.
+/// The cluster always exposes a SASL_SSL listener (see
+/// `tests/common/kafka_cluster.rs`); replication factor is 1 for a single
+/// broker.
 fn cluster_config_sasl_ssl_kip848() -> ClusterConfig {
     let mut props = BTreeMap::new();
     props.insert(
-        "KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS".to_string(),
+        "group.coordinator.rebalance.protocols".to_string(),
         "classic,consumer".to_string(),
     );
-    props.insert("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "1".to_string());
-    props.insert("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS".to_string(), "1".to_string());
-    props.insert("KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS".to_string(), "100".to_string());
-    props.insert("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS".to_string(), "10".to_string());
-    props.insert("KAFKA_NUM_PARTITIONS".to_string(), "1".to_string());
+    props.insert("offsets.topic.replication.factor".to_string(), "1".to_string());
+    props.insert("offsets.topic.num.partitions".to_string(), "1".to_string());
+    props.insert("group.min.session.timeout.ms".to_string(), "100".to_string());
+    props.insert("group.initial.rebalance.delay.ms".to_string(), "10".to_string());
+    props.insert("num.partitions".to_string(), "1".to_string());
     let mut cfg = ClusterConfig::with_brokers(1);
     cfg.server_properties = props;
     cfg
 }
 
-/// Build a SASL_SSL `ConsumerConfig` (PLAIN, KIP-848) against port 9097.
+/// Build a SASL_SSL `ConsumerConfig` (PLAIN, KIP-848) against the SASL_SSL listener.
 fn make_sasl_ssl_consumer_config(
     bootstrap: &str,
     group_id: &str,
