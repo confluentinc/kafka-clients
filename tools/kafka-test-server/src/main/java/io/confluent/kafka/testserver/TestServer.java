@@ -29,6 +29,7 @@ import io.confluent.kafka.mockinjector.registry.RegistrationStore;
 import io.confluent.kafka.testserver.cluster.ClusterManager;
 import io.confluent.kafka.testserver.cluster.DataDirectory;
 import io.confluent.kafka.testserver.cluster.ExitGuard;
+import io.confluent.kafka.testserver.cluster.WindowsFileMove;
 import io.confluent.kafka.testserver.cluster.WindowsLogRename;
 import io.confluent.kafka.testserver.grpc.ClusterService;
 import io.confluent.kafka.testserver.grpc.ToolService;
@@ -107,6 +108,7 @@ public final class TestServer {
         ExitGuard.install(clusters);
         Instrumentation instrumentation = ByteBuddyAgent.install();
         WindowsLogRename.installIfNeeded(instrumentation);
+        WindowsFileMove.installIfNeeded(instrumentation);
         RegistrationStore registrations = new RegistrationStore(
                 InMemoryJavaCompiler.forCurrentJvm(),
                 new ByteBuddyInterceptorRegistrar(instrumentation),
