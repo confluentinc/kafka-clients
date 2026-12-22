@@ -129,9 +129,12 @@ function run(command, args, env) {
     child.once('error', reject);
     child.once('exit', (status) => resolve(status ?? 1));
     // The terminal sends Ctrl+C to the command too; this process outlives it,
-    // to destroy the clusters. `kill` reaches only this process.
+    // to destroy the clusters. `kill` reaches only this process. A terminal
+    // that closes sends SIGHUP: dying of it would leave a paused server behind,
+    // which cannot see that its standard input closed.
     process.on('SIGINT', () => {});
     process.on('SIGTERM', () => void child.kill('SIGTERM'));
+    process.on('SIGHUP', () => void child.kill('SIGHUP'));
   });
 }
 

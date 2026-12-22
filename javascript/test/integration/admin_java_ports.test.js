@@ -634,7 +634,7 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
 // tests read: DEFAULT, STATIC_BROKER, DYNAMIC_DEFAULT_BROKER and DYNAMIC_BROKER,
 // with the synonyms in the broker's precedence order.
 (SKIP ? test.skip : test)(
-  'describeConfigs: documentation only when asked, each source and the synonym order, two resources named 1, and the unknown resources',
+  'describeConfigs: documentation only when asked, each source and the synonym order, two resources named 0, and the unknown resources',
   async () => {
     const admin = newAdmin();
     const broker = new ConfigResource({ type: ConfigResource.Type.BROKER, name: '0' });
@@ -686,12 +686,12 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
       assert.equal(atDefault.value(), '1073741824000');
       assert.equal(atDefault.source(), ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG);
 
-      // A TOPIC and a BROKER both named 1 are two keys.
-      const topicOne = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: '1' });
-      const both = admin.describeConfigs([topicOne, broker]);
+      // A TOPIC and a BROKER both named 0 are two keys.
+      const topicZero = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: '0' });
+      const both = admin.describeConfigs([topicZero, broker]);
       assert.equal(both.values().size, 2);
       assert.ok(present(await present(both.values().get(broker)).get()).get('log.dirs'));
-      assert.equal((await failureOf(both.values().get(topicOne))).constructor, UnknownTopicOrPartitionError);
+      assert.equal((await failureOf(both.values().get(topicZero))).constructor, UnknownTopicOrPartitionError);
 
       // Java's testDescribeConfigsNonexistent asserts the classes only.
       const none = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 'none_topic' });

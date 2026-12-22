@@ -82,7 +82,7 @@ HOST_PLATFORM = $(shell $(NODE) -p "process.platform + '-' + process.arch + (pro
 	test-integration-ssl test-integration-sasl security-certs test-memory test-memory-mutation test-asan \
 	grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
 	test-verifiable-clients test-grpc-server test-stress soak check-api update-api docs format format-check \
-	typecheck-tests typecheck-examples test-bun test-deno test-server
+	typecheck-tests typecheck-examples test-bun test-deno test-server test-server-secure
 
 # The addon and the compiled library: the package cannot run without either.
 build: build-addon build-ts
@@ -244,6 +244,12 @@ test-server:
 	  $(MAKE) -C $(RUST_PROJECT_ROOT) test-server; \
 	fi
 
+# The same for the SSL and SASL tests, which never use KAFKA_BOOTSTRAP_SERVERS.
+test-server-secure:
+	@if [ -z "$$KAFKA_TEST_SERVER_ADDRESS" ]; then \
+	  $(MAKE) -C $(RUST_PROJECT_ROOT) test-server; \
+	fi
+
 # Against KAFKA_BOOTSTRAP_SERVERS when set; otherwise against a cluster of the
 # test server. The tests that run Kafka's tools, and those that pause or
 # restart the broker (test/_test_server.js), run only then.
@@ -374,7 +380,7 @@ security-certs:
 SSL_TESTS = test/integration/ssl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
   test/integration/transactions.test.js test/integration/admin_ssl.test.js
 
-test-integration-ssl: build security-certs test-server
+test-integration-ssl: build security-certs test-server-secure
 	KAFKA_SECURITY_DIR='$(SECURITY_DIR)' $(WITH_BROKER) ssl \
 	  $(NODE) $(JEST) --ci $(or $(JEST_ARGS),$(SSL_TESTS)) --selectProjects integration --runInBand
 
@@ -388,7 +394,7 @@ test-integration-ssl: build security-certs test-server
 SASL_TESTS = test/integration/sasl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
   test/integration/transactions.test.js test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
 
-test-integration-sasl: build security-certs test-server
+test-integration-sasl: build security-certs test-server-secure
 	KAFKA_SECURITY_DIR='$(SECURITY_DIR)' $(WITH_BROKER) sasl \
 	  $(NODE) $(JEST) --ci $(or $(JEST_ARGS),$(SASL_TESTS)) --selectProjects integration --runInBand
 

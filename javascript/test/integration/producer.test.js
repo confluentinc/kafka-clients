@@ -3283,20 +3283,24 @@ async function withBrokerPaused(body) {
     const topic = await newTopic('restart');
     const producer = await producerKnowing({ 'enable.idempotence': true, acks: 'all', 'max.in.flight.requests.per.connection': 5 }, topic);
     const control = /** @type {NonNullable<typeof CONTROL>} */ (CONTROL);
+    /** @type {Promise<void> | undefined} */
+    let stopping;
+    /** @type {Promise<void> | undefined} */
+    let starting;
     try {
       const count = 10000;
       const callbacks = new Array(count).fill(0);
       /** @type {KafkaFuture<RecordMetadata>[]} */
       const futures = [];
-      /** @type {Promise<void> | undefined} */
-      let stopping;
-      /** @type {Promise<void> | undefined} */
-      let starting;
       for (let i = 0; i < count; i++) {
-        if (i === 3000) stopping = control.stop();
+        if (i === 3000) {
+          stopping = control.stop();
+          stopping.catch(() => {}); // Awaited below, maybe after it failed.
+        }
         if (i === 6000) {
           await stopping;
           starting = control.start();
+          starting.catch(() => {});
         }
         futures.push(
           await producer.send({
@@ -3330,6 +3334,12 @@ async function withBrokerPaused(body) {
         next += batch.count;
       }
     } finally {
+      // The tests after this one need the broker, also when a send failed
+      // while it was down.
+      if (stopping && !starting) {
+        await stopping.catch(() => {});
+        await control.start().catch((error) => console.error('the broker did not start again', error));
+      }
       await producer.close();
     }
   },

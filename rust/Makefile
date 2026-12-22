@@ -123,7 +123,7 @@ build-tests-all-features:
 # `KAFKA_VERSION=4.4.0-rc4 make test-integration`. Gradle does nothing when it is
 # up to date. The Rust test targets below depend on it; the gRPC arms
 # (test-integration-grpc-*, test-integration-admin-examples-dotnet) only run the
-# tests, so python/, c/ and dotnet/ build it before calling them.
+# tests, so python/, c/, dotnet/ and javascript/ build it before calling them.
 test-server:
 	cd ../tools/kafka-test-server && ./gradlew --quiet installDist $(if $(KAFKA_VERSION),-PkafkaVersion=$(KAFKA_VERSION))
 
