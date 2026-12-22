@@ -2132,15 +2132,14 @@ async fn non_blocking_verify_send_success(future: &KafkaFuture<RecordMetadata>, 
 /// delivery, so the first batch has already been sent — and its buffer freed —
 /// by the time the second send is issued.
 ///
-/// Deviation: Java's topic `topic` is auto-created by the producer's first
-/// metadata request; here it is created with the admin client beforehand. The
-/// producer's metadata cache is still cold, so the first send still finds no
-/// metadata available.
+/// As in Java, nothing creates the topic beforehand: the producer's first
+/// metadata request auto-creates it, so that request's response has no usable
+/// metadata for it. A binding whose send goes through the C
+/// `kafka_producer_Producer_send_cb` tries the record more than once before it
+/// fails, and with an existing topic a later try could find the metadata the
+/// first one requested.
 async fn non_blocking_producer_inner<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let topic = ctx.topic("topic");
-    let admin = send_test_admin(ctx);
-    // Auto-creation's shape: `num.partitions=4`, `default.replication.factor=1`.
-    create_topic_with_admin(admin.as_ref(), &topic, 4, 1).await;
     let bootstrap = ctx.bootstrap_servers().to_string();
 
     // Topic metadata not available, send should fail without blocking
