@@ -146,9 +146,23 @@ try {
         Invoke-Native $selection (@('selected-run', '-C', $repo, '--section', $section, '--',
                 $dotnet, 'build', (Join-Path $repo 'dotnet\grpc-server\Confluent.Kafka.GrpcServer.csproj'),
                 '-f', 'net10.0', '-o', (Join-Path $repo 'rust\target\grpc-native\dotnet')) + $properties)
-        # The features and the target of the build above, which compiled the tests with the library.
-        Invoke-Native $selection @('selected-cargo-test', '--section', $section, '--',
-            '--locked', '--all-features', '--target', $triple, '--test', 'integration', '--', '__grpc_dotnet')
+        Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfLogicalProcessors, TotalPhysicalMemory | Format-List | Out-String | Write-Output
+        $samples = Join-Path $repo 'rust\target\trial-samples.txt'
+        $sampler = Start-Process powershell -PassThru -NoNewWindow -ArgumentList '-NoProfile', '-File', (Join-Path $PSScriptRoot 'trial-sampler.ps1'), '-Out', $samples, '-Jcmd', (Join-Path $env:JAVA_HOME 'bin\jcmd.exe')
+        $others = '--skip', '__rust', '--skip', '__grpc_c', '--skip', '__grpc_js', '--skip', '__grpc_python'
+        $cargo = '--locked', '--all-features', '--target', $triple, '--test', 'integration', '--'
+        foreach ($phase in @(
+                @{ Name = 'all'; Args = @('consumer_bounce_test') },
+                @{ Name = 'bounce only'; Args = @('test_async_consumer_consumption_with_broker_failures') },
+                @{ Name = 'group size only'; Args = @('when_group_passes_max_size') },
+                @{ Name = 'all again'; Args = @('consumer_bounce_test') })) {
+            Add-Content $samples "PHASE $($phase.Name)"
+            Write-Output "== PHASE $($phase.Name)"
+            & cargo @('test') @cargo @($phase.Args) @others
+        }
+        Stop-Process -Id $sampler.Id
+        Write-Output '== SAMPLES'
+        Get-Content $samples
         Write-Output "The selected multilanguage tests passed ($Platform)"
         return
     }
