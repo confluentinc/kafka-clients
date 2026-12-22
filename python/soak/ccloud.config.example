@@ -34,10 +34,12 @@ sasl.mechanism=PLAIN
 # !! sasl.username / sasl.password DO NOT EXIST in this client and are
 # !! SILENTLY IGNORED (they are not accepted keys, so the soak's startup
 # !! validation rejects them outright rather than letting you connect
-# !! unauthenticated). Credentials go in `sasl.jaas.config`, in Java JAAS form.
+# !! unauthenticated). Credentials go in `sasl.jaas.config`, in JAAS form.
+# !! The login module is named as below, not by Java's class name
+# !! (`org.apache.kafka. ...`), which the client rejects.
 # !! The soak logs the username it extracted — never the secret — at startup,
 # !! and refuses to start if it cannot recover credentials.
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="API_KEY" password="API_SECRET";
+sasl.jaas.config=common.security.plain.PlainLoginModule required username="API_KEY" password="API_SECRET";
 
 # --- consumer -------------------------------------------------------------
 # MANDATORY. The client defaults to `classic` and CONSTRUCTION FAILS for it:
