@@ -435,8 +435,8 @@ internal static class SoakConfig
         throw new SoakFatalStartupException(string.Format(
             CultureInfo.InvariantCulture,
             "security.protocol='{0}' / sasl.mechanism='{1}' require credentials, but "
-            + "sasl.jaas.config {2}: could not extract {3}. Expected JAAS form: "
-            + "sasl.jaas.config=common.security.plain.PlainLoginModule required "
+            + "sasl.jaas.config {2}: could not extract {3}. Expected Java JAAS form: "
+            + "sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required "
             + "username=\"KEY\" password=\"SECRET\"; Restarting will not fix this.",
             protocol,
             mechanism,

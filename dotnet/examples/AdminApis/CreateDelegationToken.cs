@@ -24,7 +24,7 @@
 //
 //     dotnet run -c Release -f net10.0 --project AdminApis -- localhost:9092 CreateDelegationToken \
 //         -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=PLAIN \
-//         -X 'sasl.jaas.config=common.security.plain.PlainLoginModule required username="admin" password="secret";' \
+//         -X 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="secret";' \
 //         --renewer=User:bob
 
 using System;

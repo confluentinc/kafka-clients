@@ -34,17 +34,15 @@ bootstrap.servers=pkc-xxxxx.us-west-2.aws.confluent.cloud:9092
 security.protocol=SASL_SSL
 sasl.mechanism=PLAIN
 
-# !! sasl.username / sasl.password DO NOT EXIST in this client and are not
-# !! accepted keys, so the soak's startup validation rejects them outright
-# !! rather than letting you connect unauthenticated. Credentials go in
-# !! `sasl.jaas.config`, in JAAS form. The login module is named as below,
-# !! not by Java's class name (`org.apache.kafka. ...`), which the client rejects.
+# !! The soak does not take sasl.username / sasl.password: they are not among
+# !! its accepted keys, so its startup validation rejects them outright.
+# !! Credentials go in `sasl.jaas.config`, in Java JAAS form.
 # !!
 # !! Unlike the Python soak, there is NO JAAS translation layer here and none is
 # !! needed: KafkaAdminClient (topic creation) takes the same Java-shaped config
 # !! the producer and consumer take, so this line flows through to all three
 # !! untouched.
-sasl.jaas.config=common.security.plain.PlainLoginModule required username="API_KEY" password="API_SECRET";
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="API_KEY" password="API_SECRET";
 
 # --- consumer -------------------------------------------------------------
 # MANDATORY. The client defaults to `classic` and CONSTRUCTION FAILS for it:
