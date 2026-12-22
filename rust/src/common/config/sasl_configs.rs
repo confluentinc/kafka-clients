@@ -92,6 +92,12 @@ impl SaslConfigs {
     /// counterpart: the password that goes with [`Self::SASL_USERNAME`].
     pub(crate) const SASL_PASSWORD: &str = "sasl.password";
 
+    /// Config key: `sasl.mechanisms`, librdkafka's name for
+    /// [`Self::SASL_MECHANISM`], with no Java counterpart. It is not a key of
+    /// the definition: `CommonClientConfigs::pre_process_sasl_mechanisms`
+    /// reads it as `sasl.mechanism` before the configuration is parsed.
+    pub(crate) const SASL_MECHANISMS: &str = "sasl.mechanisms";
+
     /// The GSSAPI (Kerberos) mechanism name.
     pub const GSSAPI_MECHANISM: &str = "GSSAPI";
 
