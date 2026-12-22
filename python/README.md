@@ -294,11 +294,10 @@ tinycthread.{c,h}, c11threads_compat.h  # C11 threads shim (macOS)
 setup.py, pyproject.toml
 grpc_server.py, grpc_server_async.py, grpc_translate.py
                         # gRPC servers for the multilanguage tests
-Dockerfile.grpc, Dockerfile.grpc.async  # Their images
 examples/               # Runnable producer, consumer and admin examples
 test/
 ├── unit/               # pytest unit tests, no broker needed
-├── integration/        # Broker-backed binding tests (testcontainers; skip without Docker)
+├── integration/        # Broker-backed binding tests (start the Kafka test server; need a JDK)
 ├── static/             # Source checks: format arity
 └── performance/        # Latency-budget and benchmark tests (need a broker)
 tools/                  # format_arity.py
@@ -340,7 +339,7 @@ pip install .[dev]        # test and benchmark dependencies
 
 ```bash
 python -m pytest test/unit      # unit tests
-python -m pytest test/integration   # broker-backed tests (Docker)
+python -m pytest test/integration   # broker-backed tests (JDK)
 python -m pytest test/static    # static checks of the extension source
 python -m pytest soak/test      # soak client unit tests
 python -m mypy --strict confluent_kafka test/unit/test_typing.py   # typecheck
@@ -351,8 +350,12 @@ library nor the extension built.
 
 The Python arms of the multilanguage integration suite (`__grpc_python`,
 `__grpc_python_async`) run the Rust test harness against the gRPC servers
-above; `make test-integration` builds the images and runs them (Linux only,
-Docker required).
+above; `make test-integration` builds the servers and runs them.
+
+The broker-backed tests use the Kafka clusters of the Java test server in
+`tools/kafka-test-server`, which needs a JDK 21 or later (`JAVA_HOME`, or `java`
+on the `PATH`). `make test-server-stubs` builds it, with the Python stubs of its
+gRPC API.
 
 ## Make targets
 
@@ -367,13 +370,13 @@ make test-unit            # unit tests only
 make check                # typecheck and check-static, the checks that are not tests
 make typecheck            # mypy --strict over the package and test/unit/test_typing.py
 make check-static         # static checks only
-make test-integration     # gRPC images + the __grpc_python arms (Linux, Docker)
+make test-integration     # gRPC servers + the __grpc_python arms (JDK)
 make test-integration-ssl # the same over SSL (also -sasl-ssl)
-make test-integration-native  # the __grpc_python arms with host-run servers
 make verify               # what CI runs on Linux (test, then test-performance); verify-macos on macOS
 make test-performance     # latency-budget tests (idle machine, broker needed)
 make consumer-perf-test producer-perf-test   # env-driven benchmarks
-make grpc-image grpc-image-async
+make grpc-native          # what the gRPC servers need to run
+make test-server-stubs    # the Kafka test server and its Python stubs
 make clean
 ```
 

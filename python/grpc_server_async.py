@@ -30,9 +30,8 @@ awaiting the coroutines is the natural fit. All RPC
 handlers run as tasks on a single event loop, so the producer/consumer id maps
 need no lock — id allocation and dict pops happen without an intervening await.
 
-The server listens on GRPC_HOST:GRPC_PORT (default 127.0.0.1:50051; the Docker
-image sets GRPC_HOST=0.0.0.0 and the test pool maps 50051 to a random host port
-via testcontainers). GRPC_PORT=0 binds an ephemeral port. Once serving it prints
+The server listens on GRPC_HOST:GRPC_PORT (default 127.0.0.1:50051: it is
+unauthenticated). GRPC_PORT=0 binds an ephemeral port. Once serving it prints
 "listening on <host>:<port>" to stderr with the bound port, which the Rust
 BackendPool waits for.
 """
@@ -1637,9 +1636,8 @@ install_error_replies(AdminService, apb, "AdminService")
 
 async def serve():
     port = int(os.environ.get("GRPC_PORT", "50051"))
-    # Defaults to 127.0.0.1 because the server is unauthenticated; the Docker
-    # image sets GRPC_HOST=0.0.0.0 so it is reachable from outside the
-    # container. GRPC_PORT=0 binds an ephemeral port.
+    # Defaults to 127.0.0.1 because the server is unauthenticated. GRPC_PORT=0
+    # binds an ephemeral port.
     host = os.environ.get("GRPC_HOST", "127.0.0.1")
     server = grpc.aio.server()
     # One store, shared: a producer takes the group metadata its consumers

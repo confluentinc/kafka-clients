@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::actions::{ChaosAction, LEADER_PLAN_SETTLE, REASSIGN_COMPLETE_MAX, ReassignMode};
-use super::common::broker_control::{BrokerControl, CLEAN_STOP_GRACE, StopKind};
+use super::broker_control::{BrokerControl, CLEAN_STOP_GRACE, StopKind};
 use super::config::{ActionKind, ChaosConfig};
 use super::harness::{CONSUMER_STOP_DEADLINE, ChaosHarness, PRODUCER_STOP_DEADLINE, RunningWorkloads, WorkloadPool};
 use super::isolation::{self, ForcedExit, signals};
@@ -90,7 +90,7 @@ const WIND_DOWN_BUDGET: Duration = Duration::from_secs(
 const DESCRIBE_TIMEOUT_S: u64 = 10;
 
 /// Bound on building one gRPC-backed workload: the first one per backend
-/// starts its server container (`backend_pool::get_or_start`).
+/// starts its server (`backend_pool::get_or_start`).
 const GRPC_BUILD_S: u64 = 60;
 
 /// Printed when a passing run is forced to exit; the matrix runner classifies
@@ -580,7 +580,7 @@ async fn chaos_run() {
     // scenario + drive. A healthy run finishes in a small fraction of this; the
     // cap exists ONLY so a WEDGED cluster — all brokers down and unable to
     // recover, a broker that never rejoins, a cluster degraded past making any
-    // progress — fails fast (with container cleanup) instead of hanging
+    // progress — fails fast (with the cluster torn down) instead of hanging
     // indefinitely. It scales with the run: warmup + per-cycle worst case (a
     // roll may wait up to `up_wait_s` for a rejoin) + the close phases + drain,
     // plus margin. Every per-call path already has its own timeout (broker
@@ -642,7 +642,7 @@ fn watchdog_budget(config: &ChaosConfig) -> Duration {
     // the stop, while down, after the start) of one describe per topic each,
     // and 40 s for the stop / start themselves and the ISR check's last
     // describe overrunning `up_wait_s`. A clean stop (also possible in random
-    // mode) may take up to its full `docker stop` grace.
+    // mode) may take up to its full grace.
     let clean_stop_s = if config.random || !config.unclean {
         CLEAN_STOP_GRACE.as_secs()
     } else {
@@ -798,7 +798,7 @@ pub(super) async fn drive_protected<Fut>(
     heartbeat.disarm();
 
     // From here the run only winds down. Bound all of it, before any of it can
-    // hang (a workload that never stops, a docker call, the runtime's own
+    // hang (a workload that never stops, the end of a broker, the runtime's own
     // shutdown) or panic past this point. Re-armed with the outcome once the
     // cluster is gone.
     let forced_exit = ForcedExit::arm(

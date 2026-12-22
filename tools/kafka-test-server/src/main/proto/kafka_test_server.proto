@@ -1,0 +1,263 @@
+// Copyright 2026 Confluent Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package confluent.kafka.testserver;
+
+option java_package = "io.confluent.kafka.testserver.proto";
+option java_multiple_files = true;
+option java_outer_classname = "KafkaTestServerProto";
+
+// Creates and destroys the Kafka clusters of the tests. Each cluster is a
+// KafkaClusterTestKit instance inside the server's JVM, reached through the
+// object id `CreateCluster` returns.
+//
+// Every RPC taking a cluster `id` answers NOT_FOUND for an unknown one.
+service KafkaClusterService {
+  // Formats and starts a cluster; returns once every broker is ready.
+  // INVALID_ARGUMENT: impossible shape. INTERNAL: Kafka failed to start.
+  rpc CreateCluster(CreateClusterRequest) returns (Cluster);
+
+  // Stops a cluster and deletes its data. A failure of the cluster itself
+  // does not fail the call.
+  rpc DestroyCluster(DestroyClusterRequest) returns (DestroyClusterResponse);
+
+  // Lists every live cluster.
+  rpc ListClusters(ListClustersRequest) returns (ListClustersResponse);
+
+  // Stops one broker cleanly. FAILED_PRECONDITION: the cluster is combined,
+  // or the broker is already stopped.
+  rpc ShutdownBroker(BrokerRequest) returns (BrokerResponse);
+
+  // Starts a stopped broker again on the same ports. FAILED_PRECONDITION: the
+  // cluster is combined, or the broker is running.
+  rpc StartBroker(BrokerRequest) returns (BrokerResponse);
+
+  // Waits until every running broker sees exactly the running brokers as
+  // alive. DEADLINE_EXCEEDED: not reached within `timeout_ms`.
+  rpc WaitForReadyBrokers(WaitForReadyBrokersRequest) returns (WaitForReadyBrokersResponse);
+}
+
+// Runs the command line tools of the Kafka distribution, each in its own JVM.
+service KafkaToolService {
+  // Runs a tool to completion. A non-zero exit code is not an RPC error.
+  // DEADLINE_EXCEEDED: killed after `timeout_ms`; INVALID_ARGUMENT: bad file
+  // name or no main class.
+  rpc RunTool(RunToolRequest) returns (ToolResult);
+
+  // Starts a tool and returns without waiting for it.
+  rpc StartTool(RunToolRequest) returns (StartToolResponse);
+
+  // Kills a started tool if it is still running, and returns its output.
+  // NOT_FOUND: unknown id.
+  rpc StopTool(StopToolRequest) returns (ToolResult);
+}
+
+// Changes how the brokers answer, by installing uploaded interceptor classes.
+// A registration acts on the brokers of every cluster, present and future; an
+// interceptor that must act on some of them only filters by itself.
+service MockInjectorService {
+  // Compiles `source` inside the server, loads it in its own class loader,
+  // instantiates it (it must implement
+  // io.confluent.kafka.mockinjector.api.MockInterceptor) and installs it.
+  // INVALID_ARGUMENT: compile error, no class name found, or the class is not
+  // a MockInterceptor; the status description carries the diagnostics.
+  // INTERNAL: ByteBuddy failed to install the interceptor.
+  rpc Upload(UploadRequest) returns (UploadResponse);
+
+  // Installs an UNREGISTERED registration again.
+  // NOT_FOUND: unknown id. FAILED_PRECONDITION: already registered.
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+
+  // Restores the original bytecode of every class the registration changed.
+  // NOT_FOUND: unknown id. FAILED_PRECONDITION: not registered.
+  rpc Unregister(UnregisterRequest) returns (UnregisterResponse);
+
+  // Unregisters the registration if needed and drops it, so its classes can
+  // be unloaded at a later GC. NOT_FOUND: unknown id.
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+  // Lists every registration that has not been deleted.
+  rpc List(ListRequest) returns (ListResponse);
+}
+
+message UploadRequest {
+  // Java source of one compilation unit.
+  string source = 1;
+  // Binary name of the class to instantiate. When absent, it is derived from
+  // the `package` line and the first top-level `public class` or `record`.
+  optional string class_name = 2;
+}
+
+message UploadResponse {
+  // Registration id (a UUID string).
+  string id = 1;
+  // Compiler warnings, if any.
+  repeated string diagnostics = 2;
+}
+
+message RegisterRequest {
+  string id = 1;
+}
+
+message RegisterResponse {}
+
+message UnregisterRequest {
+  string id = 1;
+}
+
+message UnregisterResponse {}
+
+message DeleteRequest {
+  string id = 1;
+}
+
+message DeleteResponse {}
+
+message ListRequest {}
+
+message ListResponse {
+  repeated RegistrationInfo registrations = 1;
+}
+
+enum RegistrationState {
+  REGISTRATION_STATE_UNSPECIFIED = 0;
+  REGISTRATION_STATE_REGISTERED = 1;
+  REGISTRATION_STATE_UNREGISTERED = 2;
+}
+
+message RegistrationInfo {
+  string id = 1;
+  string class_name = 2;
+  RegistrationState state = 3;
+}
+
+enum SecurityProtocol {
+  SECURITY_PROTOCOL_UNSPECIFIED = 0;
+  SECURITY_PROTOCOL_PLAINTEXT = 1;
+  SECURITY_PROTOCOL_SSL = 2;
+  SECURITY_PROTOCOL_SASL_PLAINTEXT = 3;
+  SECURITY_PROTOCOL_SASL_SSL = 4;
+}
+
+message CreateClusterRequest {
+  // Number of brokers, at least 1. Their node ids start at 0.
+  int32 brokers = 1;
+  // Number of controllers, at least 1. Dedicated controllers have node ids
+  // starting at 3000.
+  int32 controllers = 2;
+  // Whether the controllers run inside the first brokers, sharing node ids.
+  bool combined = 3;
+  // Log directories per broker; 0 means 1.
+  int32 disks_per_broker = 4;
+  // Server properties of every node, under their Kafka names. They override
+  // the server's defaults, not the listeners it sets up.
+  map<string, string> server_properties = 5;
+}
+
+message Cluster {
+  // The object id, to use in the other calls.
+  string id = 1;
+  // The Kafka cluster id.
+  string cluster_id = 2;
+  repeated Broker brokers = 3;
+  repeated Controller controllers = 4;
+  // PEM certificate of the CA that signed the brokers' certificate, for the
+  // SSL and SASL_SSL listeners.
+  string ca_certificate_pem = 5;
+  // SASL/PLAIN credentials of the SASL listeners.
+  // A cluster that sets its own
+  // `listener.name.<listener>.plain.sasl.jaas.config` has its own users instead.
+  string sasl_username = 6;
+  string sasl_password = 7;
+  // The first fatal failure inside the cluster, such as a broker that asked
+  // the JVM to halt. Empty while healthy.
+  string failure = 8;
+}
+
+message Broker {
+  int32 node_id = 1;
+  // One listener per security protocol, on fixed ports for the cluster's life.
+  repeated Listener listeners = 2;
+  repeated string log_dirs = 3;
+  bool running = 4;
+}
+
+message Listener {
+  SecurityProtocol protocol = 1;
+  string host = 2;
+  int32 port = 3;
+}
+
+message Controller {
+  int32 node_id = 1;
+  // PLAINTEXT address, for `bootstrap.controllers`.
+  string host = 2;
+  int32 port = 3;
+}
+
+message DestroyClusterRequest {
+  string id = 1;
+}
+
+message DestroyClusterResponse {}
+
+message ListClustersRequest {}
+
+message ListClustersResponse {
+  repeated Cluster clusters = 1;
+}
+
+message BrokerRequest {
+  string id = 1;
+  int32 node_id = 2;
+}
+
+message BrokerResponse {}
+
+message WaitForReadyBrokersRequest {
+  string id = 1;
+  // 0 means 60 seconds.
+  int64 timeout_ms = 2;
+}
+
+message WaitForReadyBrokersResponse {}
+
+message RunToolRequest {
+  // Main class, such as org.apache.kafka.tools.ProducerPerformance.
+  string main_class = 1;
+  repeated string args = 2;
+  // Fed to the tool's standard input, which is then closed.
+  bytes stdin = 3;
+  // Files written into the tool's working directory before it starts, so the
+  // arguments name them as they are. Plain names, without directories.
+  map<string, bytes> files = 4;
+  // 0 means no timeout. Ignored by StartTool.
+  int64 timeout_ms = 5;
+}
+
+message ToolResult {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+}
+
+message StartToolResponse {
+  string id = 1;
+}
+
+message StopToolRequest {
+  string id = 1;
+}

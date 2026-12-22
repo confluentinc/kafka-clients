@@ -22,7 +22,7 @@
 //! per-partition specified-offset commits, auto-commit-on-rebalance,
 //! member-id propagation on subscribe+commit, position/commit interplay
 //! across two consumers, and the async-callback-completion ordering
-//! guarantees — against a real 3-broker Kafka 4.2.0 cluster with KIP-848
+//! guarantees — against a real 3-broker Kafka cluster with KIP-848
 //! (`group.protocol=consumer`) enabled.
 //!
 //! They run as multilanguage scenarios: each one runs against the native Rust
@@ -159,19 +159,14 @@ fn cluster_config_with_kip848_3brokers() -> ClusterConfig {
 /// `group.protocol=consumer`, and `enable.auto.commit`, on the bootstrap the
 /// backend under test reaches. Default `auto.offset.reset=earliest`. Caller
 /// overrides win.
-fn make_consumer_props<F: ConsumerBackendFactory>(
+fn make_consumer_props(
     ctx: &TestContext,
-    factory: &F,
     group_id: &str,
     enable_auto_commit: bool,
     overrides: &[(&str, &str)],
 ) -> HashMap<String, String> {
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),
         ("client.id".to_string(), "integration-test-consumer".to_string()),
@@ -194,7 +189,7 @@ async fn create_consumer<F: ConsumerBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> Box<BytesConsumer> {
     factory
-        .create(make_consumer_props(ctx, factory, group_id, enable_auto_commit, overrides))
+        .create(make_consumer_props(ctx, group_id, enable_auto_commit, overrides))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }
@@ -208,7 +203,7 @@ async fn create_consumer_with_log<F: ConsumerBackendFactory>(
     enable_auto_commit: bool,
 ) -> (Box<BytesConsumer>, ConsumerCallbackLog) {
     factory
-        .create_with_callback_log(make_consumer_props(ctx, factory, group_id, enable_auto_commit, &[]))
+        .create_with_callback_log(make_consumer_props(ctx, group_id, enable_auto_commit, &[]))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }
@@ -1441,12 +1436,12 @@ multilanguage_consumer_test!(
 fn dedicated_kraft_3brokers() -> ClusterConfig {
     let props = BTreeMap::from([
         (
-            "KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS".to_string(),
+            "group.coordinator.rebalance.protocols".to_string(),
             "classic,consumer".to_string(),
         ),
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS".to_string(), "1".to_string()),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "3".to_string()),
-        ("KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS".to_string(), "100".to_string()),
+        ("offsets.topic.num.partitions".to_string(), "1".to_string()),
+        ("offsets.topic.replication.factor".to_string(), "3".to_string()),
+        ("group.min.session.timeout.ms".to_string(), "100".to_string()),
     ]);
     ClusterConfig::kraft_dedicated(3, 1).set_server_properties(props)
 }
@@ -1489,15 +1484,23 @@ async fn commit_async_fails_when_coordinator_unavailable_during_close<F: Consume
         ctx.cluster().shutdown_broker(broker_id).await;
     }
     // Java: `waitForCondition(() -> cluster.aliveBrokers().isEmpty(), ...)`.
-    // `shutdown_broker` returns once the container has stopped, so the alive
+    // `shutdown_broker` returns once the broker has stopped, so the alive
     // set is already empty here.
     assert!(
         ctx.cluster().alive_broker_ids().is_empty(),
         "All brokers should be shut down ({backend} backend)"
     );
 
+    // Java polls for 500 ms, in which the reconnection to the coordinator is
+    // refused and the coordinator becomes unknown. Windows retries a refused
+    // loopback connection for 2 seconds before it reports it.
+    let poll_timeout = if cfg!(windows) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(500)
+    };
     consumer
-        .poll(Duration::from_millis(500))
+        .poll(poll_timeout)
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: poll with every broker down should not fail: {e}"));
     let mut offsets = HashMap::new();

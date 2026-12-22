@@ -15,9 +15,10 @@
 'use strict';
 
 // The producer and the consumer over SSL and mTLS: runs only when the SSL broker's variables
-// are set (`make -C javascript test-integration-ssl` starts the broker and
-// writes the certificates). The broker's certificate is valid for localhost
-// only, so a connection to 127.0.0.1 is a hostname mismatch.
+// are set (`make -C javascript test-integration-ssl` starts the brokers and
+// writes the certificates). The broker's certificate is valid for 127.0.0.1
+// only, so a connection to localhost is a hostname mismatch. The mTLS listener
+// belongs to a cluster of its own.
 
 const assert = require('node:assert/strict');
 
@@ -27,25 +28,27 @@ const { certPath, consumeOneRecord, pem, pollFailingAuthentication, produceOneRe
 const SSL = process.env.KAFKA_SSL_BOOTSTRAP_SERVERS;
 const MTLS = process.env.KAFKA_MTLS_BOOTSTRAP_SERVERS;
 const PLAINTEXT = process.env.KAFKA_SSL_PLAINTEXT_BOOTSTRAP_SERVERS;
+const MTLS_PLAINTEXT = process.env.KAFKA_MTLS_PLAINTEXT_BOOTSTRAP_SERVERS;
 const SKIP =
-  SSL && MTLS && PLAINTEXT && process.env.KAFKA_SECURITY_DIR
+  SSL && MTLS && PLAINTEXT && MTLS_PLAINTEXT && process.env.KAFKA_SECURITY_DIR
     ? false
-    : 'KAFKA_SSL_BOOTSTRAP_SERVERS, KAFKA_MTLS_BOOTSTRAP_SERVERS, KAFKA_SSL_PLAINTEXT_BOOTSTRAP_SERVERS or KAFKA_SECURITY_DIR is not set: no SSL broker';
+    : 'KAFKA_SSL_BOOTSTRAP_SERVERS, KAFKA_MTLS_BOOTSTRAP_SERVERS, KAFKA_SSL_PLAINTEXT_BOOTSTRAP_SERVERS, KAFKA_MTLS_PLAINTEXT_BOOTSTRAP_SERVERS or KAFKA_SECURITY_DIR is not set: no SSL broker';
 if (SKIP) console.log(`skipping the SSL integration tests: ${SKIP}`);
 
 // Strings in every test that runs: the tests are skipped when one is unset.
 const ssl = /** @type {string} */ (SSL);
 const mtls = /** @type {string} */ (MTLS);
 const plaintext = /** @type {string} */ (PLAINTEXT);
+const mtlsPlaintext = /** @type {string} */ (MTLS_PLAINTEXT);
 
 /**
- * The bootstrap address of `bootstrap` with its host replaced by 127.0.0.1,
- * an address the broker's certificate does not name.
+ * The bootstrap address of `bootstrap` with its host replaced by localhost,
+ * a name the broker's certificate does not have.
  *
  * @param {string} bootstrap
  */
-function byAddress(bootstrap) {
-  return `127.0.0.1:${bootstrap.split(':').pop()}`;
+function byName(bootstrap) {
+  return `localhost:${bootstrap.split(':').pop()}`;
 }
 
 (SKIP ? test.skip : test)(
@@ -83,7 +86,7 @@ function byAddress(bootstrap) {
         'ssl.keystore.type': 'PEM',
         'ssl.keystore.location': certPath('client-keystore.pem'),
       },
-      plaintext,
+      mtlsPlaintext,
       'mtls-file',
     );
   },
@@ -103,7 +106,7 @@ function byAddress(bootstrap) {
         'ssl.keystore.certificate.chain': pem('client.pem'),
         'ssl.keystore.key': pem('client.key'),
       },
-      plaintext,
+      mtlsPlaintext,
       'mtls-inline',
     );
   },
@@ -136,7 +139,7 @@ function byAddress(bootstrap) {
   async () => {
     const failure = await sendFailingAuthentication(
       {
-        'bootstrap.servers': byAddress(ssl),
+        'bootstrap.servers': byName(ssl),
         'security.protocol': 'SSL',
         'ssl.truststore.location': certPath('ca.pem'),
         'ssl.endpoint.identification.algorithm': 'https',
@@ -157,7 +160,7 @@ function byAddress(bootstrap) {
   async () => {
     await produceOneRecord(
       {
-        'bootstrap.servers': byAddress(ssl),
+        'bootstrap.servers': byName(ssl),
         'security.protocol': 'SSL',
         'ssl.truststore.location': certPath('ca.pem'),
         'ssl.endpoint.identification.algorithm': '',
@@ -206,7 +209,7 @@ function byAddress(bootstrap) {
         'ssl.keystore.certificate.chain': pem('client.pem'),
         'ssl.keystore.key': pem('client.key'),
       },
-      plaintext,
+      mtlsPlaintext,
       'consumer-mtls-inline',
     );
   },
@@ -240,7 +243,7 @@ function byAddress(bootstrap) {
   async () => {
     const failure = await pollFailingAuthentication(
       {
-        'bootstrap.servers': byAddress(ssl),
+        'bootstrap.servers': byName(ssl),
         'security.protocol': 'SSL',
         'ssl.truststore.location': certPath('ca.pem'),
         'ssl.endpoint.identification.algorithm': 'https',
@@ -260,7 +263,7 @@ function byAddress(bootstrap) {
   async () => {
     await consumeOneRecord(
       {
-        'bootstrap.servers': byAddress(ssl),
+        'bootstrap.servers': byName(ssl),
         'security.protocol': 'SSL',
         'ssl.truststore.location': certPath('ca.pem'),
         'ssl.endpoint.identification.algorithm': '',

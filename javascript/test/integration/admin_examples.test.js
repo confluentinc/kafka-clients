@@ -17,9 +17,9 @@
 // Runs every admin example (examples/admin/<rpc>.js) as a user does,
 // `node examples/admin/<rpc>.js ...`, and checks its exit code and output.
 // The broker-backed tests run only when KAFKA_BOOTSTRAP_SERVERS is set
-// (`make -C javascript test-integration` starts a scratch broker for them):
+// (`make -C javascript test-integration` starts a broker for them):
 // one plaintext broker, with no authorizer, no token secret and one log dir,
-// whose node id is 1. What that broker refuses (ACLs and delegation tokens, a
+// whose node id is 0. What that broker refuses (ACLs and delegation tokens, a
 // reassignment needing more brokers, a preferred election with nothing to
 // elect, a replica move to another log dir) still runs, and the test checks the
 // broker's error and exit code 1. The usage tests need no broker. The token
@@ -225,8 +225,8 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
     let stderr = failed(run('create_topics', [topic]), 1);
     assert.ok(stderr.includes(`Failed to create topic ${topic}: TopicExistsError: Topic '${topic}' already exists.\n`), stderr);
     await runUntil('list_topics', [], `Topic ${topic} (id `);
-    stdout = await runUntil('describe_topics', [topic], '  partition 1: leader 1, replicas [1], isr [1]');
-    assert.ok(stdout.includes('  partition 0: leader 1, replicas [1], isr [1]\n'), stdout);
+    stdout = await runUntil('describe_topics', [topic], '  partition 1: leader 0, replicas [0], isr [0]');
+    assert.ok(stdout.includes('  partition 0: leader 0, replicas [0], isr [0]\n'), stdout);
     stderr = failed(run('describe_topics', [topic, `${topic}-missing`]), 1);
     assert.ok(
       stderr.includes(
@@ -246,16 +246,16 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
     assert.ok(stdout.startsWith(`Configs of topic ${topic}:\n`), stdout);
     stdout = ok(run('list_config_resources', ['topic']));
     assert.ok(stdout.split('\n').includes(`topic ${topic}`), stdout);
-    // The single broker of a combined-mode cluster is node 1.
-    stdout = ok(run('describe_log_dirs', ['1']));
-    assert.ok(stdout.startsWith('Broker 1: 1 log dirs\n') && stdout.includes(`    replica ${topic}-0: size `), stdout);
-    stdout = ok(run('describe_replica_log_dirs', [topic, '0', '1']));
-    assert.ok(stdout.startsWith(`Replica ${topic}-0-1: log dir /`), stdout);
+    // The single broker is node 0.
+    stdout = ok(run('describe_log_dirs', ['0']));
+    assert.ok(stdout.startsWith('Broker 0: 1 log dirs\n') && stdout.includes(`    replica ${topic}-0: size `), stdout);
+    stdout = ok(run('describe_replica_log_dirs', [topic, '0', '0']));
+    assert.ok(stdout.startsWith(`Replica ${topic}-0-0: log dir /`), stdout);
     // One log dir: the broker has no other to move the replica to.
-    stderr = failed(run('alter_replica_log_dirs', [topic, '0', '1', '/nowhere']), 1);
+    stderr = failed(run('alter_replica_log_dirs', [topic, '0', '0', '/nowhere']), 1);
     assert.ok(
       stderr.includes(
-        `Failed to move replica ${topic}-0-1 to /nowhere: LogDirNotFoundError: The user-specified log directory is not found in the broker config.\n`,
+        `Failed to move replica ${topic}-0-0 to /nowhere: LogDirNotFoundError: The user-specified log directory is not found in the broker config.\n`,
       ),
       stderr,
     );
@@ -284,9 +284,9 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
   async () => {
     const topic = `admin-examples-elect-${RUN}`;
     let stdout = ok(run('describe_cluster', ['--authorized-operations']));
-    assert.match(stdout, /^Cluster id: \S+\nController: 1 at \S+:\d+\nBroker 1 at \S+:\d+\nAuthorized operations: \S/);
+    assert.match(stdout, /^Cluster id: \S+\nController: \d+ at \S+:\d+\nBroker 0 at \S+:\d+\nAuthorized operations: \S/);
     ok(run('create_topics', [`${topic}:1:1`]));
-    await runUntil('describe_topics', [topic], '  partition 0: leader 1');
+    await runUntil('describe_topics', [topic], '  partition 0: leader 0');
     // One replica, already the leader: no election is needed.
     let stderr = failed(run('elect_leaders', ['preferred', topic, '0']), 1);
     assert.ok(
@@ -294,11 +294,11 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
       stderr,
     );
     // One broker: a reassignment to a second one is refused, and there is nothing to cancel.
-    stderr = failed(run('alter_partition_reassignments', [topic, '0', '1,2']), 1);
+    stderr = failed(run('alter_partition_reassignments', [topic, '0', '0,1']), 1);
     assert.ok(
       stderr.includes(
-        `Failed to reassign partition ${topic}-0 to [1,2]: InvalidReplicaAssignmentError: ` +
-          'The manual partition assignment includes broker 2, but no such broker is registered.\n',
+        `Failed to reassign partition ${topic}-0 to [0,1]: InvalidReplicaAssignmentError: ` +
+          'The manual partition assignment includes broker 1, but no such broker is registered.\n',
       ),
       stderr,
     );
@@ -340,7 +340,7 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
     const topic = `admin-examples-group-${RUN}`;
     const group = `admin-examples-group-${RUN}`;
     ok(run('create_topics', [`${topic}:1:1`]));
-    await runUntil('describe_topics', [topic], '  partition 0: leader 1');
+    await runUntil('describe_topics', [topic], '  partition 0: leader 0');
     // Committing an offset creates the group, empty and of the classic type.
     assert.equal(ok(run('alter_consumer_group_offsets', [group, topic, '0', '5'])), `Group ${group}: ${topic}-0 offset set to 5\n`);
     assert.equal(
@@ -350,11 +350,11 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
     await runUntil('list_groups', [], `Group ${group}: type Classic, state Empty, protocol "", simple true`);
     assert.equal(
       ok(run('describe_consumer_groups', [group])),
-      `Group ${group}: type Classic, state Empty, assignor "", coordinator 1, simple true\n`,
+      `Group ${group}: type Classic, state Empty, assignor "", coordinator 0, simple true\n`,
     );
     assert.equal(
       ok(run('describe_classic_groups', [group])),
-      `Group ${group}: state Empty, protocol "", protocol data "", coordinator 1, simple true\n`,
+      `Group ${group}: state Empty, protocol "", protocol data "", coordinator 0, simple true\n`,
     );
     // The group has no member with this instance id.
     let stderr = failed(run('remove_members_from_consumer_group', [group, 'no-such-instance']), 1);
@@ -468,7 +468,7 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
     const topic = `admin-examples-txn-${RUN}`;
     const transactionalId = `admin-examples-txn-${RUN}`;
     ok(run('create_topics', [`${topic}:1:1`]));
-    await runUntil('describe_topics', [topic], '  partition 0: leader 1');
+    await runUntil('describe_topics', [topic], '  partition 0: leader 0');
     // An idempotent producer: the partition's one active producer.
     await produce(topic, 0, 1);
     let stdout = ok(run('describe_producers', [topic, '0']));
@@ -491,7 +491,7 @@ test('a usage error exits with code 2, --help with 0, and a secret is never repe
     assert.match(
       stdout,
       new RegExp(
-        `^Transaction ${transactionalId}: state Empty, coordinator 1, producer id \\d+, producer epoch \\d+, timeout \\d+ ms, start time none\\n$`,
+        `^Transaction ${transactionalId}: state Empty, coordinator 0, producer id \\d+, producer epoch \\d+, timeout \\d+ ms, start time none\\n$`,
       ),
     );
     stdout = await runUntil(
