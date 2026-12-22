@@ -149,18 +149,9 @@ fn cluster_config_with_kip848_3brokers() -> ClusterConfig {
 ///
 /// Default `auto.offset.reset=earliest` so the tests' explicit `seek` /
 /// reset-policy calls are the only offset-state transitions.
-fn make_consumer_props<F: ConsumerBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    group_id: &str,
-    overrides: &[(&str, &str)],
-) -> HashMap<String, String> {
+fn make_consumer_props(ctx: &TestContext, group_id: &str, overrides: &[(&str, &str)]) -> HashMap<String, String> {
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),
         ("client.id".to_string(), "integration-test-consumer".to_string()),
@@ -182,7 +173,7 @@ async fn create_consumer<F: ConsumerBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> Box<BytesConsumer> {
     factory
-        .create(make_consumer_props(ctx, factory, group_id, overrides))
+        .create(make_consumer_props(ctx, group_id, overrides))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }

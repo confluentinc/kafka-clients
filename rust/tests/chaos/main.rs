@@ -14,14 +14,14 @@
 
 //! Chaos / fault-injection tests for the producer and KIP-848 consumer.
 //!
-//! Stands up a dedicated (non-pooled) multi-broker Docker cluster, runs
+//! Stands up a dedicated (non-pooled) multi-broker cluster, one process per broker, runs
 //! in-process produce/consume workloads through the Rust client, injects
 //! broker faults (clean/unclean stop, restart, leader migration, …), and
 //! verifies no acknowledged/committed record is lost.
 //!
 //! Design: `design/current/chaos-fault-injection-harness.md`.
 //!
-//! These tests are **slow, Docker-heavy, and destructive to their own
+//! These tests are **slow, heavy, and destructive to their own
 //! cluster**, so they are excluded from the default sweep two ways:
 //!   - the target is `test = false` in `Cargo.toml` (never built by a plain
 //!     `cargo test`), and
@@ -44,6 +44,8 @@
 mod common;
 
 mod actions;
+mod broker_control;
+mod broker_processes;
 mod config;
 mod harness;
 mod isolation;

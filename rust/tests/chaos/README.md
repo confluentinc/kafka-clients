@@ -10,7 +10,7 @@ migration, partition reassignment, topic delete/recreate), and verifies that
 no acknowledged record is lost.
 
 It is modeled on librdkafka's `tests/chaos/chaos.py`, re-implemented on this
-project's stack: Docker containers instead of `trivup`, the AdminClient
+project's stack: its own broker processes instead of `trivup`, the AdminClient
 instead of `kafka-*.sh`, the in-process Rust client instead of an external
 `rdkafka_performance` binary, and a Rust `xtask` command instead of a Python
 script (CLAUDE.md §6 — xtask over scripts). The full design and a running
@@ -25,17 +25,21 @@ without changing the orchestrator — see [Extending the harness](#extending-the
 
 ## Architecture
 
-- **Orchestrator** (`harness.rs`): owns a **dedicated, non-pooled**
-  `KafkaCluster` and an AdminClient, injects faults, and drives the run. It
+- **Orchestrator** (`harness.rs`): owns a **dedicated** cluster
+  (`BrokerProcesses`) and an AdminClient, injects faults, and drives the run. It
   does *only* chaos — it never references `KafkaProducer`/`Consumer` directly.
   A dedicated cluster is mandatory: chaos stops/kills brokers, which would
   corrupt the shared `cluster_pool` other integration tests use.
-- **Broker control** (`../common/broker_control.rs`): `docker stop` (clean,
-  SIGTERM), `docker kill` (unclean, SIGKILL), `docker start`, and a
-  metadata-based "broker is operational again" wait — the Docker analog of
-  trivup's `broker.stop(force=…)` / `broker.start()` / `wait_operational()`.
+- **Cluster** (`broker_processes.rs`): one JVM process per node, each node both
+  broker and controller, numbered from 1. Its files are under
+  `target/chaos-cluster-<suffix>`: configs, data and one log file per start.
+  The teardown deletes that directory.
+- **Broker control** (`broker_control.rs`, over `broker_processes.rs`): clean
+  stop (SIGTERM), unclean stop (SIGKILL), start (a new process with the same
+  files), and a metadata-based "broker is operational again" wait — the
+  counterpart of trivup's `broker.stop(force=…)` / `broker.start()` / `wait_operational()`.
   A restart is only considered complete once the broker's own log says
-  `Kafka Server started` (after the `docker start`), it answers metadata, and
+  `Kafka Server started` (in the new process), it answers metadata, and
   it is back in the ISR of every partition it replicates. An ISR catch-up that
   outlasts the wait prints `chaos: WARN … not yet back in the ISR` and the run
   continues. The metadata check alone passed while the broker was still
@@ -69,7 +73,7 @@ so several can compose in one run:
 
 | Action | Restarts brokers? | Data movement? | Mechanism |
 |---|:---:|:---:|---|
-| `broker-roll` (default) | yes | no | `docker stop`/`kill` each broker in turn, then `docker start` and wait until it rejoins the quorum |
+| `broker-roll` (default) | yes | no | SIGTERM or SIGKILL each broker in turn, then start it again and wait until it rejoins the quorum |
 | `change-leader` | no | no | AdminClient preferred-leader election (`elect_leaders`), re-issued every 5 s for up to 30 s until the leader plan is reached; if it never is, `chaos: WARN … leader plan NOT REACHED` and the plan check is skipped |
 | `reassign-partitions` | no | yes, if a live broker is outside the replica set | AdminClient `alter_partition_reassignments` (swap one replica onto a live broker outside the set, so it must copy the partition), then poll until complete. When every live broker already holds a replica (e.g. the default 3 brokers at replication 3) the partitions are only reordered, which moves no data; the run prints a `NOTE` and skips the replica-set check |
 | `topic-recreate` | no | yes (destroys the topic) | AdminClient delete → wait-absent → optional dwell → recreate |
@@ -89,9 +93,9 @@ e.g. a Rust producer feeding a C consumer):
 - **backends**: `rust` (in-process, async-native), `python` (sync binding),
   `python-async` (asyncio binding), `c` (C FFI), `dotnet` (sync .NET binding),
   `dotnet-async` (async .NET binding). The non-Rust backends run
-  the real binding in its own container over the gRPC bridge; requesting one
+  the real binding in its own server process over the gRPC bridge; requesting one
   makes `xtask` build with `--features multilanguage-tests` automatically
-  (their gRPC-server Docker images must be built first — see
+  (their gRPC servers must be built first — see
   [Dependencies](#dependencies)).
 
 Consumers commit with `--commit sync|async`. Two things only the Rust backend
@@ -225,8 +229,8 @@ Run via `cargo xtask chaos …`. Defaults mirror `chaos.py` where they overlap.
 ### Security protocol
 - `--security-protocol plaintext|ssl|sasl_plaintext|sasl_ssl` (`plaintext`) —
   the broker listener every producer / consumer workload connects through.
-  Every broker the harness starts exposes all four listeners at once (the same
-  `KafkaCluster` the integration suite uses), so this only selects which one
+  Every broker the harness starts exposes all four listeners at once, as in the
+  integration suite, so this only selects which one
   the clients under test use; the faults are unchanged. The harness's own admin
   client (create/delete topic, elect leaders, reassign) stays on PLAINTEXT on
   this branch, because its `KafkaAdminClient` does not yet take security config
@@ -236,11 +240,8 @@ Run via `cargo xtask chaos …`. Defaults mirror `chaos.py` where they overlap.
     the integration suite (`INTEGRATION_TEST_PROTOCOL=ssl`).
   - `sasl_plaintext` — SASL/PLAIN over plain TCP as `admin` / `admin-secret`.
   - `sasl_ssl` — SASL/PLAIN over TLS (both of the above).
-  - Every protocol works for every workload. A gRPC (python / c / dotnet) backend
-    whose server runs in a sibling container reaches the broker through the
-    container-network twin of the selected listener (CONTAINER, CTLSONLY,
-    CSASLPLAIN or CSASLTLS); a natively launched server uses the host
-    listeners, as the Rust workloads do.
+  - Every protocol works for every workload, and all backends use the same
+    addresses.
   ```
   cargo xtask chaos --security-protocol sasl_ssl --cycles 3 --reports
   ```
@@ -654,7 +655,7 @@ cargo xtask chaos --reassign-partitions        # roll brokers + reassign every c
 # Delete/recreate the topic mid-run, with a 3s dwell
 cargo xtask chaos --topic-recreate --dwell-s 3  # roll brokers + recreate topic (3s dwell)
 
-# Cross-binding: Rust producer feeding a C consumer (builds the gRPC image path)
+# Cross-binding: Rust producer feeding a C consumer (needs the C gRPC server)
 cargo xtask chaos --workload producer:rust --workload consumer:c
 
 # Async Python consumer, async commits
@@ -671,15 +672,11 @@ cargo xtask chaos --scenario simple_flow_clean_broker_roll
 
 ## Dependencies
 
-- **Docker** running (the harness manages `kafka-*` containers on a private
-  network; image `confluent-kafka-rust/kafka-mockinjector:4.4.0-dev`, built
-  with `make -C tools/mockinjector image` from the repository root).
-- For `python` / `python-async` / `c` / `dotnet` / `dotnet-async` workloads,
-  the gRPC-server images: `make build-grpc-images` at the repository root, or
-  one binding's with `make -C c grpc-image`, `make -C python grpc-image
-  grpc-image-async`, `make -C dotnet grpc-image grpc-image-async` (built
-  once; reused across runs). For a natively launched .NET server
-  (`MULTILANG_BACKEND_MODE=native`), `make -C dotnet grpc-native` instead.
+- A **JDK**, and the test server, whose Kafka libraries the brokers run on:
+  `make test-server` in the repository root.
+- For `python` / `python-async`, `c` and `dotnet` / `dotnet-async` workloads,
+  the gRPC servers, built in the repository root with `make -C python
+  grpc-native`, `make -C c grpc-native` and `make -C dotnet grpc-native`.
 
 The harness is excluded from `cargo test` (`test = false` in `Cargo.toml`
 plus `#[ignore]` on every scenario) because it is slow and destructive to its
@@ -788,9 +785,9 @@ Flags and their defaults:
   known multi-topic recreate defect's signature is tried. Earlier attempts'
   logs are kept in `runs/<run>.attempt-<n>/`. A clean attempt is a genuine
   `PASS`. A run that hits the defect on every attempt is `KNOWN-DEFECT`.
-- After every run, the runner removes any harness broker containers and
-  network the run created and left behind, which a killed run always does.
-  Containers that existed before the run are never touched.
+- After every run, the runner cleans up what a killed run leaves behind: it
+  kills the brokers of the cluster directory the run's log names, and only
+  those, and deletes that directory.
 - `--out DIR` (`target/chaos-matrix/<matrix name>`) sets the output directory.
   Re-running with the same directory resumes: recorded runs are skipped, and
   `--rerun-failed` retries the ones that did not pass. `--rerun RUN,RUN` runs
@@ -812,7 +809,7 @@ under the output directory:
 | `summary.md` | Pass/fail grid per message size, scenario commands, per-run metrics, and the reasons for every run that did not pass. Rewritten after each run. |
 | `results.tsv` | One machine-readable line per run. |
 | `matrix.log` | Timestamped progress. |
-| `environment.txt` | Commit, host, Docker and broker image, appended per session. |
+| `environment.txt` | Commit, host and broker version, appended per session. |
 | `runner.pid` | The pid of the runner working on this directory, for `chaos-matrix-status`. |
 | `runs/<id>-<protocol>-<size>/run.log` | The run's complete output. |
 | `runs/<id>-<protocol>-<size>/command.txt` | The equivalent `cargo xtask chaos` command, to replay the run by hand. |

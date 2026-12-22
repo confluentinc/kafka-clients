@@ -15,8 +15,8 @@
 //! Cluster configuration descriptor for integration tests.
 //!
 //! Describes the shape of a Kafka cluster that a group of tests needs.
-//! Tests with identical `ClusterConfig` share one container, keeping
-//! Docker container startup overhead amortized across many tests.
+//! Tests with identical `ClusterConfig` share one cluster, so that
+//! starting it is paid once for many tests.
 
 use std::collections::BTreeMap;
 
@@ -24,43 +24,41 @@ use super::kafka_cluster::SASL_USERNAME;
 
 /// Describes cluster requirements for a group of tests.
 ///
-/// Tests with identical `ClusterConfig` share one container.
+/// Tests with identical `ClusterConfig` share one cluster.
 /// The `Hash` and `Eq` implementations ensure that identical
 /// configurations map to the same pool entry.
 ///
-/// Every container exposes all four security protocols
-/// (PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL), so tests choose
-/// which listener to connect to rather than requesting a specific
-/// security mode.
+/// Every broker serves all four security protocols (PLAINTEXT, SSL,
+/// SASL_PLAINTEXT, SASL_SSL), so tests choose which listener to connect to
+/// rather than requesting a specific security mode.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub struct ClusterConfig {
     /// Number of brokers (default: 1).
     pub brokers: u16,
-    /// Extra server properties (key=value pairs set as environment variables).
+    /// Server properties of every node, under their Kafka names.
     ///
     /// `BTreeMap` is used instead of `HashMap` so that `Hash` is deterministic.
     pub server_properties: BTreeMap<String, String>,
     /// KRaft topology — Java `ClusterConfig.clusterTypes()` / `@ClusterTest(types = ...)`.
     ///
-    /// Defaults to [`Type::CoKraft`] (every node is a combined broker+controller),
-    /// the topology every pooled suite was written against. Java's
-    /// `@ClusterTest` default runs *both* types; here a config names exactly one.
+    /// Defaults to [`Type::CoKraft`]. Java's `@ClusterTest` default runs *both*
+    /// types; here a config names exactly one.
     pub cluster_type: Type,
-    /// Number of dedicated controller nodes — Java `@ClusterTest(controllers = ...)`.
-    ///
-    /// Only meaningful for [`Type::Kraft`]; defaults to 1 as in Java
-    /// (`ClusterConfig.defaultBuilder().setControllers(1)`). Ignored for
-    /// [`Type::CoKraft`], where every node is a voter (the pre-existing harness
-    /// shape; Java would make only the first `controllers` nodes combined).
+    /// Number of controllers — Java `@ClusterTest(controllers = ...)`, defaulting
+    /// to 1 as there. Nodes of their own for [`Type::Kraft`]; the first
+    /// `controllers` nodes for [`Type::CoKraft`].
     pub controllers: u16,
+    /// Number of log directories of each broker — Java
+    /// `@ClusterTest(disksPerBroker = ...)` (default: 1).
+    pub disks_per_broker: u16,
     /// Whether this test gets its **own** cluster instead of a pooled one.
     ///
     /// Java's `ClusterTestExtensions` starts a fresh cluster per test invocation;
     /// the Rust harness pools clusters by config for speed (see
     /// [`super::cluster_pool`]). A test that stops brokers must not share its
     /// cluster, so it sets this flag: [`super::test_context::TestContext`] then
-    /// starts a private cluster and removes its containers when the context is
-    /// dropped, including on panic.
+    /// starts a private cluster and destroys it when the context is dropped,
+    /// including on panic.
     pub dedicated: bool,
 }
 
@@ -72,9 +70,9 @@ pub enum Type {
     /// affects the KRaft quorum. Node ids follow Java's `TestKitNodes`: brokers
     /// from `BROKER_ID_OFFSET` (0), controllers from `CONTROLLER_ID_OFFSET` (3000).
     Kraft,
-    /// Java `Type.CO_KRAFT`: every node runs `process.roles=broker,controller`.
-    /// Node ids are 1-based (a pre-existing harness choice kept so pooled suites
-    /// are unaffected; Java numbers combined nodes from 0).
+    /// Java `Type.CO_KRAFT`: the first [`ClusterConfig::controllers`] nodes run
+    /// `process.roles=broker,controller` and the others `process.roles=broker`,
+    /// numbered from 0.
     CoKraft,
 }
 
@@ -118,9 +116,91 @@ impl Default for ClusterConfig {
             server_properties: BTreeMap::new(),
             cluster_type: Type::CoKraft,
             controllers: 1,
+            disks_per_broker: 1,
             dedicated: false,
         }
     }
+}
+
+/// Single-broker cluster with the standard KRaft authorizer enabled, used by
+/// the ACL admin RPC integration tests (finding #11).
+///
+/// `authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer`
+/// turns on ACL enforcement; `super.users` grants the test client blanket
+/// access so it is never locked out of managing ACLs.
+///
+/// Both principals the client may authenticate as are super users, so the ACL
+/// round-trip scenarios pass identically in every protocol run:
+///   - `User:ANONYMOUS` — the principal over the PLAINTEXT and SSL listeners
+///     (one-way TLS, no client cert), used by the plaintext and SSL runs;
+///   - `User:{SASL_USERNAME}` — the SASL/PLAIN principal the SASL_SSL run
+///     authenticates as.
+pub fn authorizer_single_broker() -> ClusterConfig {
+    let mut props = BTreeMap::new();
+    props.insert(
+        "authorizer.class.name".to_string(),
+        "org.apache.kafka.metadata.authorizer.StandardAuthorizer".to_string(),
+    );
+    // Semicolon-separated (Kafka's super.users delimiter).
+    props.insert("super.users".to_string(), format!("User:ANONYMOUS;User:{SASL_USERNAME}"));
+    ClusterConfig::with_properties(props)
+}
+
+/// Single-broker cluster on which a **real ACL denial is reachable**: the
+/// `StandardAuthorizer` is enabled, `User:ANONYMOUS` is deliberately *not* a super
+/// user, and everything is allowed when no ACL matches.
+///
+/// # Why the third property is required, not a convenience
+///
+/// Dropping `allow.everyone.if.no.acl.found` (so it takes Kafka's default
+/// `false`) does not merely lock the test client out — **the broker never starts
+/// at all**: the brokers and the controller authenticate to each other over
+/// PLAINTEXT listeners, as `User:ANONYMOUS` — the very principal the test client
+/// uses — so their own registration requests would be refused. Super-user status
+/// for the broker and for the test client is one bit here, and separating them
+/// would need an authenticated inter-broker listener.
+///
+/// With the implicit allow in place the broker boots, the client can still manage
+/// ACLs and topics, and an **explicit DENY** for `User:ANONYMOUS` still binds —
+/// `StandardAuthorizer` gives a matching DENY precedence over the implicit allow.
+/// That is what makes a genuine, live-authorizer denial observable, which
+/// `PLAN-multilanguage-admin.md` §D3 recorded as unreachable on the assumption
+/// that `User:ANONYMOUS` had to be a super user.
+///
+/// Kept separate from [`authorizer_single_broker`] rather than replacing it: the
+/// ACL round-trip scenarios need a principal that may freely manage ACLs *and*
+/// read every topic, and this fixture's DENY rules would interfere with them.
+pub fn authorizer_deny_reachable_single_broker() -> ClusterConfig {
+    let mut props = BTreeMap::new();
+    props.insert(
+        "authorizer.class.name".to_string(),
+        "org.apache.kafka.metadata.authorizer.StandardAuthorizer".to_string(),
+    );
+    // Any principal that is not the one the test client authenticates as.
+    props.insert("super.users".to_string(), "User:nobody".to_string());
+    props.insert("allow.everyone.if.no.acl.found".to_string(), "true".to_string());
+    ClusterConfig::with_properties(props)
+}
+
+/// A single-broker cluster whose transaction-state log is replicated with a
+/// factor of 1, so the transaction coordinator is usable on one node (the
+/// defaults require three replicas).
+///
+/// Shared by the admin transaction RPC tests and the single-broker producer
+/// transaction translations (`ProducerIntegrationTest`,
+/// `TransactionsWithMaxInFlightOneTest`), which all key transaction state on
+/// per-test transactional ids and so can share one pooled cluster.
+pub fn txn_single_broker() -> ClusterConfig {
+    let mut props = BTreeMap::new();
+    props.insert("transaction.state.log.replication.factor".to_string(), "1".to_string());
+    props.insert("transaction.state.log.min.isr".to_string(), "1".to_string());
+    ClusterConfig::with_properties(props)
+}
+
+/// A single broker with two log directories, so an actual cross-directory
+/// replica move is possible.
+pub fn two_log_dir_cluster() -> ClusterConfig {
+    ClusterConfig { disks_per_broker: 2, ..ClusterConfig::default() }
 }
 
 /// Canonical KIP-848 3-broker cluster config shared across the consumer
@@ -148,109 +228,22 @@ impl Default for ClusterConfig {
 ///
 /// Routing every compatible suite through this one helper keeps the cluster
 /// pool ([`super::cluster_pool`]) keyed on a single `ClusterConfig` per distinct
-/// `num_partitions`, so they all share one container instead of each starting
+/// `num_partitions`, so they all share one cluster instead of each starting
 /// its own.
-/// Single-broker cluster with the standard KRaft authorizer enabled, used by
-/// the ACL admin RPC integration tests (finding #11).
-///
-/// `KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer`
-/// turns on ACL enforcement; `KAFKA_SUPER_USERS` grants the test client blanket
-/// access so it is never locked out of managing ACLs.
-///
-/// Both principals the client may authenticate as are super users, so the ACL
-/// round-trip scenarios pass identically in every protocol run:
-///   - `User:ANONYMOUS` — the principal over the PLAINTEXT and SSL listeners
-///     (one-way TLS, no client cert), used by the plaintext and SSL runs;
-///   - `User:{SASL_USERNAME}` — the SASL/PLAIN principal the SASL_SSL run
-///     authenticates as.
-pub fn authorizer_single_broker() -> ClusterConfig {
-    let mut props = BTreeMap::new();
-    props.insert(
-        "KAFKA_AUTHORIZER_CLASS_NAME".to_string(),
-        "org.apache.kafka.metadata.authorizer.StandardAuthorizer".to_string(),
-    );
-    // Semicolon-separated (Kafka's super.users delimiter).
-    props.insert("KAFKA_SUPER_USERS".to_string(), format!("User:ANONYMOUS;User:{SASL_USERNAME}"));
-    ClusterConfig::with_properties(props)
-}
-
-/// Single-broker cluster on which a **real ACL denial is reachable**: the
-/// `StandardAuthorizer` is enabled, `User:ANONYMOUS` is deliberately *not* a super
-/// user, and everything is allowed when no ACL matches.
-///
-/// # Why the third property is required, not a convenience
-///
-/// Dropping `allow.everyone.if.no.acl.found` (so it takes Kafka's default
-/// `false`) does not merely lock the test client out — **the broker never starts
-/// at all**. Measured: the container's own `CONTROLLER_REGISTRATION` and
-/// `BROKER_REGISTRATION` requests are refused and the node shuts down after the
-/// 90 s readiness wait, because this fixture maps the `CONTROLLER` and `BROKER`
-/// listeners to PLAINTEXT (`kafka_cluster.rs`'s
-/// `KAFKA_LISTENER_SECURITY_PROTOCOL_MAP`), so the broker authenticates to *itself*
-/// as `User:ANONYMOUS` — the very principal the test client uses. Super-user
-/// status for the broker and for the test client is one bit here, and separating
-/// them would need an authenticated inter-broker listener.
-///
-/// With the implicit allow in place the broker boots, the client can still manage
-/// ACLs and topics, and an **explicit DENY** for `User:ANONYMOUS` still binds —
-/// `StandardAuthorizer` gives a matching DENY precedence over the implicit allow.
-/// That is what makes a genuine, live-authorizer denial observable, which
-/// `PLAN-multilanguage-admin.md` §D3 recorded as unreachable on the assumption
-/// that `User:ANONYMOUS` had to be a super user.
-///
-/// Kept separate from [`authorizer_single_broker`] rather than replacing it: the
-/// ACL round-trip scenarios need a principal that may freely manage ACLs *and*
-/// read every topic, and this fixture's DENY rules would interfere with them.
-pub fn authorizer_deny_reachable_single_broker() -> ClusterConfig {
-    let mut props = BTreeMap::new();
-    props.insert(
-        "KAFKA_AUTHORIZER_CLASS_NAME".to_string(),
-        "org.apache.kafka.metadata.authorizer.StandardAuthorizer".to_string(),
-    );
-    // Any principal that is not the one the test client authenticates as.
-    props.insert("KAFKA_SUPER_USERS".to_string(), "User:nobody".to_string());
-    props.insert("KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND".to_string(), "true".to_string());
-    ClusterConfig::with_properties(props)
-}
-
-/// A single-broker cluster whose transaction-state log is replicated with a
-/// factor of 1, so the transaction coordinator is usable on one node (the
-/// defaults require three replicas).
-///
-/// Shared by the admin transaction RPC tests and the single-broker producer
-/// transaction translations (`ProducerIntegrationTest`,
-/// `TransactionsWithMaxInFlightOneTest`), which all key transaction state on
-/// per-test transactional ids and so can share one pooled container.
-pub fn txn_single_broker() -> ClusterConfig {
-    let mut props = BTreeMap::new();
-    props.insert("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR".to_string(), "1".to_string());
-    props.insert("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR".to_string(), "1".to_string());
-    ClusterConfig::with_properties(props)
-}
-
-/// A single broker with two log directories, so an actual cross-directory
-/// replica move is possible.
-pub fn two_log_dir_cluster() -> ClusterConfig {
-    ClusterConfig::with_properties(BTreeMap::from([(
-        "KAFKA_LOG_DIRS".to_string(),
-        "/tmp/kafka-logs-0,/tmp/kafka-logs-1".to_string(),
-    )]))
-}
-
 pub fn kip848_3_broker(num_partitions: u16) -> ClusterConfig {
     let mut props = BTreeMap::new();
     props.insert(
-        "KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS".to_string(),
+        "group.coordinator.rebalance.protocols".to_string(),
         "classic,consumer".to_string(),
     );
-    props.insert("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "3".to_string());
-    props.insert("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS".to_string(), "1".to_string());
-    props.insert("KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS".to_string(), "100".to_string());
-    props.insert("KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS".to_string(), "60000".to_string());
-    props.insert("KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS".to_string(), "500".to_string());
-    props.insert("KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS".to_string(), "500".to_string());
-    props.insert("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS".to_string(), "10".to_string());
-    props.insert("KAFKA_NUM_PARTITIONS".to_string(), num_partitions.to_string());
+    props.insert("offsets.topic.replication.factor".to_string(), "3".to_string());
+    props.insert("offsets.topic.num.partitions".to_string(), "1".to_string());
+    props.insert("group.min.session.timeout.ms".to_string(), "100".to_string());
+    props.insert("group.max.session.timeout.ms".to_string(), "60000".to_string());
+    props.insert("group.consumer.heartbeat.interval.ms".to_string(), "500".to_string());
+    props.insert("group.consumer.min.heartbeat.interval.ms".to_string(), "500".to_string());
+    props.insert("group.initial.rebalance.delay.ms".to_string(), "10".to_string());
+    props.insert("num.partitions".to_string(), num_partitions.to_string());
     let mut cfg = ClusterConfig::with_brokers(3);
     cfg.server_properties = props;
     cfg
@@ -261,8 +254,7 @@ pub fn kip848_3_broker(num_partitions: u16) -> ClusterConfig {
 /// assigns as soon as the target changes, which is the `0` behaviour.
 pub const ASSIGNMENT_INTERVAL_RELEASE: (u32, u32) = (4, 3);
 
-/// Whether this run's broker (`INTEGRATION_TEST_BROKER_TAG`, see
-/// [`super::kafka_cluster::broker_release`]) has
+/// Whether this run's broker ([`super::kafka_cluster::broker_release`]) has
 /// `group.consumer.assignment.interval.ms`.
 pub fn broker_has_assignment_interval() -> bool {
     super::kafka_cluster::broker_release() >= ASSIGNMENT_INTERVAL_RELEASE
@@ -273,10 +265,8 @@ pub fn broker_has_assignment_interval() -> bool {
 /// `0` and `1000`. Pooled like `cfg`: the pool keys on the whole config, so each
 /// interval value is one more pooled cluster.
 pub fn with_assignment_interval(mut cfg: ClusterConfig, interval_ms: u32) -> ClusterConfig {
-    cfg.server_properties.insert(
-        "KAFKA_GROUP_CONSUMER_ASSIGNMENT_INTERVAL_MS".to_string(),
-        interval_ms.to_string(),
-    );
+    cfg.server_properties
+        .insert("group.consumer.assignment.interval.ms".to_string(), interval_ms.to_string());
     cfg
 }
 

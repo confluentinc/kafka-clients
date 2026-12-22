@@ -19,7 +19,7 @@ There are two forms, on one harness (`tests/common/integrity/`):
   Its `self_tests` module checks the harness itself and needs no broker.
 
   Two of them check compatibility with the Java client, using Apache Kafka's
-  own tools in the broker container:
+  own tools, run by the test server:
 
   - Rust writers, and `kafka-console-consumer.sh` (read_committed) as the
     final read-back (`tests/common/integrity/java.rs`). Every check below
@@ -160,12 +160,9 @@ top of `DURATION_S`, and the read-back reads every record again: after a
 ### Against a local cluster
 
 Leave `BOOTSTRAP_SERVERS` unset. The test starts three combined
-broker/controller containers, with every topic replicated three ways and
-`min.insync.replicas=2`. Docker must be running. The image is the integration
-tests' broker image, `confluent-kafka-rust/kafka-mockinjector:<version>-<MULTILANG_IMAGE_TAG>`
-(Apache Kafka `INTEGRATION_TEST_BROKER_TAG`, 4.4.0 when it is unset, with the
-MockInjector agent); build it from the repository root with
-`make -C tools/mockinjector image`.
+broker/controller nodes in the Kafka test server, with every topic replicated
+three ways and `min.insync.replicas=2`. It needs a JDK and the test server,
+built with `make test-server` in the repository root.
 
 ```sh
 cargo xtask integrity-test
@@ -219,7 +216,6 @@ permissions:
 | `TOPIC_PREFIX` | `integrity` | The prefix of the topic, group and transactional id names |
 | `KEEP_TOPICS` | `false` | Keep the topics of an external run |
 | `REPORT_DIR` | `target/integrity-runs` | Where the report is written, relative to `rust/` |
-| `INTEGRATION_TEST_BROKER_TAG` | `4.4.0` | The Apache Kafka version of the local cluster's broker image |
 | `RUST_LOG` | unset | The client's log filter, for example `confluent_kafka=info` |
 
 ### The report

@@ -43,11 +43,10 @@ pub mod proto {
     tonic::include_proto!("confluent.kafka.test");
 }
 
-/// Client stubs for the MockInjector agent's `MockInjectorService`
-/// (`tools/mockinjector/src/main/proto/mock_injector.proto`), served on port
-/// 50051 inside every node of the integration-test broker image. The
-/// integration-test harness wraps them in `MockInjector` and
-/// `ClusterMockInjector`.
-pub mod mock_injector {
-    tonic::include_proto!("confluent.kafka.mockinjector");
+/// Client stubs for the Kafka test server
+/// (`tools/kafka-test-server/src/main/proto/kafka_test_server.proto`): the
+/// clusters, tools and mock injector classes of the integration tests. The
+/// harness wraps them in `KafkaTestServer`, `KafkaCluster` and `MockInjector`.
+pub mod kafka_test_server {
+    tonic::include_proto!("confluent.kafka.testserver");
 }

@@ -40,10 +40,8 @@ use super::kafka_cluster::{KafkaCluster, SASL_PASSWORD, SASL_USERNAME};
 /// (see [`super::kafka_cluster`]), so switching protocol is purely a
 /// client-config choice — no cluster restart.
 ///
-/// The broker version is chosen the same way, per process, by
-/// `INTEGRATION_TEST_BROKER_TAG` (the Apache Kafka version the
-/// `confluent-kafka-rust/kafka-mockinjector` broker image is built from;
-/// default `4.4.0`, see `kafka_cluster::KAFKA_TAG`). The two variables combine.
+/// The broker version is the one the test server was built with (the Gradle
+/// property `kafkaVersion` of `tools/kafka-test-server`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestProtocol {
     /// `security.protocol=PLAINTEXT` — the default; no encryption, no auth.
@@ -111,7 +109,7 @@ impl TestContext {
     /// Generates a unique prefix from the current thread name + random suffix.
     ///
     /// A [`ClusterConfig::dedicated`] config bypasses the pool: the test gets
-    /// its own cluster (as every Java `@ClusterTest` invocation does), removed
+    /// its own cluster (as every Java `@ClusterTest` invocation does), destroyed
     /// when this context is dropped.
     pub async fn new(config: ClusterConfig) -> Self {
         init_test_logger();
@@ -167,77 +165,9 @@ impl TestContext {
         self.cluster.sasl_ssl_bootstrap_servers()
     }
 
-    /// Bootstrap servers reachable from sibling containers attached to
-    /// this cluster's Docker network. Used by the multilanguage gRPC
-    /// test harness — the python and c gRPC server containers cannot
-    /// reach the broker via the host's `127.0.0.1` loopback, so they
-    /// use these container-internal addresses instead.
-    ///
-    /// This is the PLAINTEXT container listener; the SSL and SASL_SSL twins are
-    /// [`container_ssl_bootstrap_servers`](Self::container_ssl_bootstrap_servers)
-    /// and
-    /// [`container_sasl_ssl_bootstrap_servers`](Self::container_sasl_ssl_bootstrap_servers),
-    /// selected per run by
-    /// [`container_protocol_bootstrap_servers`](Self::container_protocol_bootstrap_servers).
-    pub fn container_bootstrap_servers(&self) -> &str {
-        self.cluster.container_bootstrap_servers()
-    }
-
-    /// Container-network bootstrap servers for the SSL listener.
-    pub fn container_ssl_bootstrap_servers(&self) -> &str {
-        self.cluster.container_ssl_bootstrap_servers()
-    }
-
-    /// Container-network bootstrap servers for the SASL_SSL listener.
-    pub fn container_sasl_ssl_bootstrap_servers(&self) -> &str {
-        self.cluster.container_sasl_ssl_bootstrap_servers()
-    }
-
-    /// Container-network bootstrap servers for the SASL_PLAINTEXT listener
-    /// (CSASLPLAIN, port 9102): the container twin of
-    /// [`sasl_plaintext_bootstrap_servers`](Self::sasl_plaintext_bootstrap_servers),
-    /// for a containerized backend of a test Java runs on SASL_PLAINTEXT.
-    pub fn container_sasl_plaintext_bootstrap_servers(&self) -> &str {
-        self.cluster.container_sasl_plaintext_bootstrap_servers()
-    }
-
-    /// The `bootstrap.controllers` addresses a backend reaches: the
-    /// container-network CONTROLLERCONTAINER listener (port 9103) when
-    /// `needs_container_bootstrap`, else the host CONTROLLERHOST one.
-    /// `None` for a cluster whose controllers publish neither (`Type::Kraft`).
-    pub fn bootstrap_controllers_for(&self, needs_container_bootstrap: bool) -> Option<&str> {
-        if needs_container_bootstrap {
-            self.cluster.container_bootstrap_controllers()
-        } else {
-            self.cluster.bootstrap_controllers()
-        }
-    }
-
-    /// Container-network bootstrap servers for the [`protocol`](Self::protocol)
-    /// selected this run: PLAINTEXT -> port 9099, SSL -> port 9100,
-    /// SASL_SSL -> port 9101.
-    ///
-    /// The container-side analogue of
-    /// [`protocol_bootstrap_servers`](Self::protocol_bootstrap_servers): the
-    /// address a gRPC/container backend should use, so it connects over the same
-    /// protocol as the native clients this run. Pair it with
-    /// [`apply_security`](Self::apply_security), which injects the same security
-    /// keys (the CA-cert PEM truststore and, for SASL_SSL, SASL/PLAIN) — those
-    /// travel through the gRPC config map to the containerized client, so no cert
-    /// files need mounting.
-    pub fn container_protocol_bootstrap_servers(&self) -> &str {
-        match self.protocol() {
-            TestProtocol::Plaintext => self.cluster.container_bootstrap_servers(),
-            TestProtocol::Ssl => self.cluster.container_ssl_bootstrap_servers(),
-            TestProtocol::SaslSsl => self.cluster.container_sasl_ssl_bootstrap_servers(),
-        }
-    }
-
-    /// Docker network name used by this cluster. Sibling gRPC client
-    /// containers must join this network to reach the broker via the
-    /// CONTAINER listener.
-    pub fn broker_network_name(&self) -> &str {
-        self.cluster.network_name()
+    /// The addresses of the cluster's controllers, over PLAINTEXT.
+    pub fn bootstrap_controllers(&self) -> &str {
+        self.cluster.bootstrap_controllers()
     }
 
     /// CA certificate PEM for SSL tests.
@@ -251,37 +181,12 @@ impl TestContext {
         TestProtocol::from_env()
     }
 
-    /// Host-loopback bootstrap servers for the [`protocol`](Self::protocol)
-    /// selected this run: PLAINTEXT -> port 9092, SSL -> port 9096,
-    /// SASL_SSL -> port 9097.
-    ///
-    /// This is the address native (in-process Rust) clients should use.
-    /// Container-backed gRPC backends must instead call
-    /// [`container_protocol_bootstrap_servers`](Self::container_protocol_bootstrap_servers),
-    /// which selects the protocol-matched CONTAINER listener
-    /// (PLAINTEXT port 9099 / SSL port 9100 / SASL_SSL port 9101) advertised on the
-    /// broker's container hostname — reachable from a sibling container, unlike
-    /// these host-loopback addresses.
+    /// Bootstrap servers for the [`protocol`](Self::protocol) selected this run.
     pub fn protocol_bootstrap_servers(&self) -> &str {
         match self.protocol() {
             TestProtocol::Plaintext => self.cluster.bootstrap_servers(),
             TestProtocol::Ssl => self.cluster.ssl_bootstrap_servers(),
             TestProtocol::SaslSsl => self.cluster.sasl_ssl_bootstrap_servers(),
-        }
-    }
-
-    /// The bootstrap address a backend can reach over the run's selected
-    /// protocol: [`container_protocol_bootstrap_servers`](Self::container_protocol_bootstrap_servers)
-    /// when it `needs_container_bootstrap` (the gRPC backends in container
-    /// mode, which reach the broker via its CONTAINER-family listener by
-    /// container hostname), otherwise the host-loopback
-    /// [`protocol_bootstrap_servers`](Self::protocol_bootstrap_servers) (the
-    /// in-process Rust backend and natively run gRPC servers).
-    pub fn protocol_bootstrap_servers_for(&self, needs_container_bootstrap: bool) -> &str {
-        if needs_container_bootstrap {
-            self.container_protocol_bootstrap_servers()
-        } else {
-            self.protocol_bootstrap_servers()
         }
     }
 
@@ -293,8 +198,7 @@ impl TestContext {
     ///   [`ca_cert_pem`](Self::ca_cert_pem). `ssl.endpoint.identification.algorithm`
     ///   is left at its default (`https`), so the protocol runs exercise
     ///   hostname verification: the broker certificate's SANs cover
-    ///   `127.0.0.1`, `localhost` and every broker container name, see
-    ///   [`super::test_certs`].
+    ///   `127.0.0.1` and `localhost`.
     /// - SASL_SSL: the SSL keys plus SASL/PLAIN (`sasl.mechanism=PLAIN` and a
     ///   `sasl.jaas.config` for `admin` / `admin-secret`).
     ///
@@ -349,13 +253,10 @@ impl TestContext {
         format!("{}_{}", self.prefix, base_name)
     }
 
-    /// Clean up all resources created during this test.
-    ///
-    /// Currently a no-op since we do not have an admin client yet.
-    /// Topics auto-created during the test are ephemeral and shared-cluster
+    /// Forget the topics created during this test, which are not deleted: topics
+    /// auto-created during the test are ephemeral and shared-cluster
     /// isolation is achieved through unique naming, not deletion.
     pub async fn cleanup(&mut self) {
-        // Future: delete topics via admin client or docker exec
         self.created_topics.clear();
     }
 }
@@ -363,20 +264,9 @@ impl TestContext {
 impl Drop for TestContext {
     fn drop(&mut self) {
         if self.cluster.config().dedicated {
-            // A dedicated cluster belongs to this test alone: remove its
-            // containers and network now, including when the test panicked
-            // (this runs during unwinding).
-            //
-            // `docker rm -f` rather than dropping the `ContainerAsync`s:
-            // their `Drop` needs a Tokio runtime handle
-            // (`testcontainers::core::async_drop`), which is not guaranteed
-            // while unwinding out of `#[tokio::test]`'s `block_on` — a panic
-            // there would abort the whole test binary. Having removed the
-            // containers synchronously, one extra strong reference is leaked
-            // so the `KafkaCluster` (and its `ContainerAsync`s) is never
-            // dropped; that is a few hundred bytes per dedicated test.
-            cluster_pool::teardown_dedicated(&self.cluster);
-            std::mem::forget(Arc::clone(&self.cluster));
+            // A dedicated cluster belongs to this test alone: destroy it now,
+            // including when the test panicked (this runs during unwinding).
+            self.cluster.destroy_blocking();
         }
         if !self.created_topics.is_empty() {
             eprintln!(

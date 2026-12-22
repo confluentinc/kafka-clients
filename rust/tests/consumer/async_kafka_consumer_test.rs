@@ -31,7 +31,7 @@
 //! 4. `close().await` through `Box<dyn DynConsumer<K, V>>` cleanly tears
 //!    down the bg task with no broker.
 //!
-//! Docker-free coverage; the integration tests in
+//! Coverage without a broker; the integration tests in
 //! `tests/integration/consumer_test.rs` exercise the same path against
 //! a real broker.
 

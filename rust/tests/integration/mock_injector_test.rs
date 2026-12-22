@@ -12,22 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Harness tests for the MockInjector clients
-//! ([`KafkaCluster::mock_injector`](crate::common::kafka_cluster::KafkaCluster::mock_injector))
-//! and the `mock_interceptors/ProduceErrors.java` interceptor.
+//! Harness tests for the mock injector
+//! ([`MockInjector`](crate::common::mock_injector::MockInjector)) and the
+//! interceptors in `mock_interceptors/`.
 //!
 //! These are harness tests, not translations of a Java or librdkafka test.
 //! They pin what `mock_errors_test` and later fault-injection tests rely on:
 //!
-//! - a registration acts only on the broker it was uploaded to, so a test can
-//!   target the partition leader alone;
+//! - an interceptor can tell the brokers apart, so a test can target the
+//!   partition leader alone (`ProduceErrorsOnBroker`);
 //! - `ProduceErrors` fails only the requests of its own `client.id`, so the
 //!   other tests sharing a pooled cluster are answered as usual;
 //! - unregister, register and delete take effect at once.
 //!
 //! A producer sends Produce requests only to the partition leader, and the
-//! followers copy the log with Fetch requests, so an interceptor on a follower's
-//! `handleProduceRequest` never runs. To show it is still installed, and that
+//! followers copy the log with Fetch requests, so an interceptor of a follower's
+//! requests never answers one. To show it is still installed, and that
 //! no request used up its failures, the test then moves the leadership to that
 //! broker and expects its errors.
 
@@ -36,12 +36,12 @@ use std::time::Duration;
 
 use confluent_kafka::admin::{Admin, NewPartitionReassignment};
 use confluent_kafka::common::{ElectionType, TopicPartition};
-use multilanguage_test_server::mock_injector::RegistrationState;
+use multilanguage_test_server::kafka_test_server::RegistrationState;
 
 use crate::common::cluster_config::ClusterConfig;
 use crate::common::mock_injector::{
     DELIVERY_WAIT, MockInjector, RegistrationId, assert_delivered, assert_storage_error, create_admin,
-    partition_leader, produce_errors_source, produce_one,
+    partition_leader, produce_errors_on_broker_source, produce_errors_source, produce_one,
 };
 use crate::common::test_context::TestContext;
 use crate::common::test_utils;
@@ -58,12 +58,6 @@ async fn setup(base_name: &str) -> (TestContext, Box<dyn Admin>, String) {
     test_utils::create_topic(admin.as_ref(), &topic, 1, 3).await;
     test_utils::wait_for_partition_leaders(admin.as_ref(), &topic, 0..1).await;
     (ctx, admin, topic)
-}
-
-/// `ProduceErrors.java` failing `client_id`'s next Produce requests with
-/// `KAFKA_STORAGE_ERROR`.
-fn storage_errors(client_id: &str, count: u32) -> String {
-    produce_errors_source(client_id, count, "KAFKA_STORAGE_ERROR")
 }
 
 /// The state `injector` lists for `id`, or `None` once it is deleted.
@@ -132,24 +126,23 @@ async fn move_leadership(admin: &dyn Admin, topic: &str, broker: i32) {
     .await;
 }
 
-/// A registration on one broker acts on that broker only, and only on its
-/// own `client.id`.
+/// `ProduceErrorsOnBroker` acts on its own broker only, and only on its own
+/// `client.id`.
 #[tokio::test]
 async fn test_mock_injector_targets_one_broker_and_client() {
     let (mut ctx, admin, topic) = setup("mock_injector_targets").await;
 
     // On the leader: its client's record fails, another client's is delivered.
     let leader = partition_leader(admin.as_ref(), &topic).await;
-    let on_leader = ctx.cluster().mock_injector(leader);
-    assert_eq!(on_leader.node_id(), leader);
+    let injector = MockInjector::new();
     let client_id = ctx.client_id("on_leader");
-    let id = on_leader
-        .upload(&storage_errors(&client_id, FAILED_PRODUCE_REQUESTS))
+    let id = injector
+        .upload(&produce_errors_on_broker_source(leader, &client_id, FAILED_PRODUCE_REQUESTS))
         .await
-        .expect("upload to the leader");
+        .expect("upload for the leader");
     let other_client = produce_one(&ctx, &topic, &ctx.client_id("other_client"), 1).await;
     let delivery = produce_one(&ctx, &topic, &client_id, 1).await;
-    on_leader.delete(&id).await.expect("delete on the leader");
+    injector.delete(&id).await.expect("delete for the leader");
     assert_delivered(other_client, "on the leader, another client.id");
     assert_storage_error(delivery, "on the leader, retries=1");
 
@@ -160,12 +153,11 @@ async fn test_mock_injector_targets_one_broker_and_client() {
         .into_iter()
         .find(|&id| id != leader)
         .expect("a three-broker cluster has a broker that is not the leader");
-    let on_follower = ctx.cluster().mock_injector(follower);
     let client_id = ctx.client_id("on_follower");
-    let id = on_follower
-        .upload(&storage_errors(&client_id, FAILED_PRODUCE_REQUESTS))
+    let id = injector
+        .upload(&produce_errors_on_broker_source(follower, &client_id, FAILED_PRODUCE_REQUESTS))
         .await
-        .expect("upload to a follower");
+        .expect("upload for a follower");
     let delivery = produce_one(&ctx, &topic, &client_id, 1).await;
     assert_delivered(delivery, "on a follower, retries=1");
 
@@ -173,7 +165,7 @@ async fn test_mock_injector_targets_one_broker_and_client() {
     // installed all along, and the delivered record used none of its failures.
     move_leadership(admin.as_ref(), &topic, follower).await;
     let delivery = produce_one(&ctx, &topic, &client_id, 1).await;
-    on_follower.delete(&id).await.expect("delete on the new leader");
+    injector.delete(&id).await.expect("delete for the new leader");
     assert_storage_error(delivery, "on the follower once it leads, retries=1");
 
     admin.close_with_timeout(Duration::from_secs(5)).await;
@@ -185,28 +177,27 @@ async fn test_mock_injector_targets_one_broker_and_client() {
 #[tokio::test]
 async fn test_mock_injector_registration_lifecycle() {
     let (mut ctx, admin, topic) = setup("mock_injector_lifecycle").await;
-    let leader = partition_leader(admin.as_ref(), &topic).await;
-    let on_leader = ctx.cluster().mock_injector(leader);
+    let injector = MockInjector::new();
     let client_id = ctx.client_id("lifecycle");
     // Enough failures for every failed record below.
-    let id = on_leader
-        .upload(&storage_errors(&client_id, 100))
+    let id = injector
+        .upload(&produce_errors_source(&client_id, 100, "KAFKA_STORAGE_ERROR"))
         .await
-        .expect("upload to the leader");
+        .expect("upload");
 
-    assert_eq!(listed_state(&on_leader, &id).await, Some(RegistrationState::Registered));
+    assert_eq!(listed_state(&injector, &id).await, Some(RegistrationState::Registered));
     assert_storage_error(produce_one(&ctx, &topic, &client_id, 1).await, "uploaded");
 
-    on_leader.unregister(&id).await.expect("unregister");
-    assert_eq!(listed_state(&on_leader, &id).await, Some(RegistrationState::Unregistered));
+    injector.unregister(&id).await.expect("unregister");
+    assert_eq!(listed_state(&injector, &id).await, Some(RegistrationState::Unregistered));
     assert_delivered(produce_one(&ctx, &topic, &client_id, 1).await, "unregistered");
 
-    on_leader.register(&id).await.expect("register");
-    assert_eq!(listed_state(&on_leader, &id).await, Some(RegistrationState::Registered));
+    injector.register(&id).await.expect("register");
+    assert_eq!(listed_state(&injector, &id).await, Some(RegistrationState::Registered));
     assert_storage_error(produce_one(&ctx, &topic, &client_id, 1).await, "registered again");
 
-    on_leader.delete(&id).await.expect("delete");
-    assert_eq!(listed_state(&on_leader, &id).await, None);
+    injector.delete(&id).await.expect("delete");
+    assert_eq!(listed_state(&injector, &id).await, None);
     assert_delivered(produce_one(&ctx, &topic, &client_id, 1).await, "deleted");
 
     admin.close_with_timeout(Duration::from_secs(5)).await;

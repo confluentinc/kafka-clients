@@ -373,7 +373,7 @@ async fn delete_records_nonexistent_partition_fails<F: AdminBackendFactory>(ctx:
     // down with it: an explicit `default.api.timeout.ms` below
     // `request.timeout.ms` (30000 in the shared config) fails creation, as
     // `KafkaAdminClient.configureDefaultApiTimeoutMs` does in Java.
-    let mut config = admin_config_for(factory, ctx);
+    let mut config = admin_config_for(ctx);
     config.insert("default.api.timeout.ms".to_string(), "8000".to_string());
     config.insert("request.timeout.ms".to_string(), "8000".to_string());
     let admin = factory

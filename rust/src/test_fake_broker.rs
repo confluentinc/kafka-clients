@@ -18,7 +18,7 @@
 //! `metadata.cluster.check.enable` reaches the producer / consumer
 //! `NetworkClient` only through the broker integration test
 //! `ClientRebootstrapTest.testRebootstrapOnMetadataClusterCheckFail`, which
-//! needs a multi-broker restart with swapped listener ports that the Docker
+//! needs a multi-broker restart with swapped listener ports that the test
 //! harness cannot do. This fake lets a unit test build a REAL `KafkaProducer` /
 //! `AsyncKafkaConsumer` (DoD #12: no hand-built `NetworkClient`) and observe
 //! the ApiVersions request each connection sends on the wire.
@@ -334,7 +334,7 @@ impl FakeBroker {
     }
 
     /// Kills the broker: stops listening, so later connection attempts are
-    /// refused, and closes every open connection, as `docker kill` does.
+    /// refused, and closes every open connection, as killing a broker process does.
     pub(crate) fn kill(&self) {
         self.accept_task.abort();
         for connection in self.shared.connections.lock().expect("fake broker mutex poisoned").drain(..) {

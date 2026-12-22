@@ -20,7 +20,7 @@
 //! the situation Java's `ClientRebootstrapTest.testRebootstrapOnMetadataClusterCheckFail`
 //! (0ef4a4c80e) produces by restarting two brokers with their client ports
 //! swapped. That harness feature (`restartBrokersWithSwappedClientListenerPorts`)
-//! has no counterpart in the Docker harness, and the falsified metadata
+//! has no counterpart in the test harness, and the falsified metadata
 //! exercises the same client path: the ApiVersions v5 request carries the
 //! expected cluster id and node id, the broker answers `REBOOTSTRAP_REQUIRED`
 //! (`KafkaApis.handleApiVersionsRequest`), and the client disconnects and

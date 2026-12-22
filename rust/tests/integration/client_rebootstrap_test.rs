@@ -47,22 +47,13 @@
 //! on the Python (sync, asyncio), C and .NET (sync, asyncio) backends; the
 //! broker stops and starts and the admin, producer and consumer the test only
 //! uses for setup are native fixtures. Today every test runs on the native
-//! client only (`MULTILANGUAGE: harness need`): a backend container bootstraps
-//! by broker container hostname, and Docker's DNS has no entry for a stopped
-//! container. Each test stops broker 0 before its client bootstraps, so a
-//! containerized client drops broker 0 from its bootstrap list as unresolvable
-//! (as Java's `ClientUtils.parseAndValidateAddresses` does) and cannot
-//! rebootstrap to it. On the first runs every positive test failed on the
-//! Python backends that way, and every `...Disabled` test passed without
-//! telling the two strategies apart. The native client bootstraps through host
-//! proxies that keep their address while the broker is down.
+//! client only (`MULTILANGUAGE: harness need`): the bodies bound the record
+//! future and the admin future themselves, while a gRPC backend's call returns
+//! only once the operation completes.
 //!
 //! The two `...Disabled` tests assert Java's `Future.get(5, SECONDS)`
 //! throwing `TimeoutException`: natively, the record future's or the admin
-//! future's `get_with_timeout` fails with `LocalTimeout`. A containerized
-//! backend's call returns only once it completes, so on that branch the
-//! producer test bounds the whole `send` instead. The admin test keeps its
-//! native-only body, since an `AdminBackend` call awaits its result whole.
+//! future's `get_with_timeout` fails with `LocalTimeout`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -97,8 +88,8 @@ const BROKER1: i32 = 1;
 /// `offsets.topic.replication.factor=2`.
 fn rebootstrap_cluster_config() -> ClusterConfig {
     ClusterConfig::kraft_dedicated(REPLICAS as u16, 1).set_server_properties(BTreeMap::from([
-        ("KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE".to_string(), "true".to_string()),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "2".to_string()),
+        ("unclean.leader.election.enable".to_string(), "true".to_string()),
+        ("offsets.topic.replication.factor".to_string(), "2".to_string()),
     ]))
 }
 
@@ -107,19 +98,9 @@ fn rebootstrap_cluster_config() -> ClusterConfig {
 /// leader election the producer and consumer tests add.
 fn admin_rebootstrap_cluster_config() -> ClusterConfig {
     ClusterConfig::kraft_dedicated(REPLICAS as u16, 1).set_server_properties(BTreeMap::from([(
-        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(),
+        "offsets.topic.replication.factor".to_string(),
         "2".to_string(),
     )]))
-}
-
-/// The PLAINTEXT bootstrap list (both brokers) the backend under test reaches:
-/// the CONTAINER listener for a containerized backend, host loopback otherwise.
-fn backend_bootstrap(ctx: &TestContext, needs_container_bootstrap: bool) -> String {
-    if needs_container_bootstrap {
-        ctx.container_bootstrap_servers().to_string()
-    } else {
-        ctx.bootstrap_servers().to_string()
-    }
 }
 
 /// `bootstrap.servers` set to `bootstrap`, plus `overrides`.
@@ -144,10 +125,7 @@ async fn admin_under_test<F: AdminBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> F::Admin {
     factory
-        .create(client_props(
-            &backend_bootstrap(ctx, factory.needs_container_bootstrap()),
-            overrides,
-        ))
+        .create(client_props(ctx.bootstrap_servers(), overrides))
         .await
         .unwrap_or_else(|e| panic!("{} backend: admin client: {e}", factory.name()))
 }
@@ -282,10 +260,7 @@ async fn producer_under_test<F: ProducerBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> F::Producer {
     factory
-        .create(client_props(
-            &backend_bootstrap(ctx, factory.needs_container_bootstrap()),
-            overrides,
-        ))
+        .create(client_props(ctx.bootstrap_servers(), overrides))
         .await
         .unwrap_or_else(|e| panic!("{} backend: build producer: {e}", factory.name()))
 }
@@ -298,7 +273,7 @@ async fn consumer_under_test<F: ConsumerBackendFactory>(
     factory: &F,
     overrides: &[(&str, &str)],
 ) -> Box<dyn DynConsumer<Vec<u8>, Vec<u8>>> {
-    let mut props = client_props(&backend_bootstrap(ctx, factory.needs_container_bootstrap()), overrides);
+    let mut props = client_props(ctx.bootstrap_servers(), overrides);
     props.insert("group.protocol".to_string(), "consumer".to_string());
     factory
         .create(props)
@@ -420,27 +395,19 @@ async fn producer_rebootstrap_disabled<F: ProducerBackendFactory>(ctx: &mut Test
     // Java's `Future.get(5, SECONDS)` throws `java.util.concurrent.TimeoutException`,
     // whose Rust counterpart is `Error::LocalTimeout` (see
     // `FutureRecordMetadata::get_with_timeout`); Java's lambda includes the
-    // `send`, so the native `send` has no bound of its own. A containerized
-    // backend's `send` returns only once the record completes, so there the
-    // record must not complete within the 5 s (see the module docs).
+    // `send`, so the native `send` has no bound of its own.
     let five_seconds = Duration::from_secs(5);
-    if factory.needs_container_bootstrap() {
-        if let Ok(result) = tokio::time::timeout(five_seconds, producer.send(record(&topic, "value 1"))).await {
-            panic!("{backend} backend: expected the record not to complete within 5 s, got {result:?}");
-        }
-    } else {
-        let future = producer
-            .send(record(&topic, "value 1"))
-            .await
-            .unwrap_or_else(|e| panic!("{backend} backend: send: {e:?}"));
-        match future.get_with_timeout(five_seconds).await {
-            Err(err @ Error::LocalTimeout(_)) => assert_eq!(
-                err.to_string(),
-                Error::local_timeout("Timeout after waiting for 5000 ms.").to_string(),
-                "{backend} backend"
-            ),
-            other => panic!("{backend} backend: expected a local TimeoutException, got {other:?}"),
-        }
+    let future = producer
+        .send(record(&topic, "value 1"))
+        .await
+        .unwrap_or_else(|e| panic!("{backend} backend: send: {e:?}"));
+    match future.get_with_timeout(five_seconds).await {
+        Err(err @ Error::LocalTimeout(_)) => assert_eq!(
+            err.to_string(),
+            Error::local_timeout("Timeout after waiting for 5000 ms.").to_string(),
+            "{backend} backend"
+        ),
+        other => panic!("{backend} backend: expected a local TimeoutException, got {other:?}"),
     }
     // Since the brokers cached during the bootstrap are offline, the producer needs to wait the default timeout for other threads.
     producer

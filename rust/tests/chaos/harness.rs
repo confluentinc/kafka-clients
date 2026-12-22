@@ -26,9 +26,9 @@ use std::time::Duration;
 use confluent_kafka::admin::{Admin, AdminClient, AdminClientConfig, CreateTopicsResult, NewTopic};
 use confluent_kafka::common::{Error, TopicCollection, Uuid};
 
-use super::common::broker_control::BrokerControl;
+use super::broker_control::BrokerControl;
+use super::broker_processes::BrokerProcesses;
 use super::common::cluster_config::kip848_3_broker;
-use super::common::kafka_cluster::KafkaCluster;
 use super::config::SecurityProtocol;
 use super::isolation::{ClusterTeardown, Heartbeat, WorkloadThreads, signals};
 use super::verifier::{ConservationVerifier, ExpectedLossHint, Verifier};
@@ -111,7 +111,7 @@ impl RecreateSettle {
 /// eviction; see the design doc §2). Tear it down with [`Self::teardown`] (or
 /// drop it).
 pub struct ChaosHarness {
-    cluster: KafkaCluster,
+    cluster: Arc<BrokerProcesses>,
     /// Broker listener / client `security.protocol` every client in the run
     /// (admin + workloads) connects through (`--security-protocol`).
     security_protocol: SecurityProtocol,
@@ -228,7 +228,7 @@ impl ChaosHarness {
         // it before any broker is stopped (`ensure_offsets_topic`).
         config
             .server_properties
-            .insert("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), brokers.min(3).to_string());
+            .insert("offsets.topic.replication.factor".to_string(), brokers.min(3).to_string());
         // Disable broker-side auto topic creation: the topic-recreate action
         // deletes the topic while workloads keep running, and their metadata
         // requests would otherwise silently recreate it with the broker's
@@ -236,7 +236,7 @@ impl ChaosHarness {
         // recreate. The chaos harness owns topic lifecycle explicitly.
         config
             .server_properties
-            .insert("KAFKA_AUTO_CREATE_TOPICS_ENABLE".to_string(), "false".to_string());
+            .insert("auto.create.topics.enable".to_string(), "false".to_string());
         // A 1 MiB record batch is just over the broker's default
         // `message.max.bytes`; without this every such produce is rejected
         // with RecordTooLarge. Replica fetches need no change: a follower
@@ -246,20 +246,20 @@ impl ChaosHarness {
             eprintln!("chaos: raising broker message.max.bytes to {limit} for {msg_size}-byte records");
             config
                 .server_properties
-                .insert("KAFKA_MESSAGE_MAX_BYTES".to_string(), limit.to_string());
+                .insert("message.max.bytes".to_string(), limit.to_string());
         }
-        // A signal during the start cannot remove the cluster yet (its
-        // containers are not known until the start returns): it is acted on
-        // when the cluster is registered just below.
-        let cluster = {
-            let _starting = signals::ClusterStart::begin();
-            let cluster = KafkaCluster::start_with_config(&config).await;
-            signals::register_cluster(Self::teardown_of(&cluster));
-            cluster
-        };
+        signals::begin_run();
+        let cluster = BrokerProcesses::create(&config);
+        // Before the brokers start, so that a signal or a failure during the
+        // start removes the ones that are already running.
+        let teardown = ClusterTeardown(cluster.clone());
+        signals::register_cluster(teardown.clone());
         // `cargo xtask chaos-matrix` reads this line to remove exactly this
         // run's cluster if the run is killed before its own teardown.
-        eprintln!("chaos: cluster network {}", cluster.network_name());
+        eprintln!("chaos: cluster directory {}", cluster.dir().display());
+        let starting = TearDownOnDrop(Some(teardown));
+        cluster.start().await;
+        starting.disarm();
 
         // The harness's own admin (create/delete topic, elect leaders,
         // reassign) stays on the PLAINTEXT listener regardless of
@@ -275,7 +275,10 @@ impl ChaosHarness {
         // workloads — the clients under test — already use it.
         let admin: Box<dyn Admin> = {
             let props = HashMap::from([
-                ("bootstrap.servers".to_string(), cluster.bootstrap_servers().to_string()),
+                (
+                    "bootstrap.servers".to_string(),
+                    cluster.bootstrap_servers(SecurityProtocol::Plaintext),
+                ),
                 ("client.id".to_string(), "chaos-admin".to_string()),
             ]);
             AdminClient::create(AdminClientConfig::new(&props).expect("valid admin config")).expect("admin client")
@@ -284,7 +287,7 @@ impl ChaosHarness {
             eprintln!(
                 "chaos: workloads connect over {} ({}); the harness admin stays on PLAINTEXT",
                 security_protocol.config_value(),
-                Self::listener_bootstrap(&cluster, security_protocol)
+                cluster.bootstrap_servers(security_protocol)
             );
         }
 
@@ -368,35 +371,10 @@ impl ChaosHarness {
         &self.topics[0]
     }
 
-    /// Host-loopback bootstrap for `cluster`'s listener of `protocol`. Every
-    /// broker exposes all four listeners; this picks the one the run's clients
-    /// use.
-    fn listener_bootstrap(cluster: &KafkaCluster, protocol: SecurityProtocol) -> &str {
-        match protocol {
-            SecurityProtocol::Plaintext => cluster.bootstrap_servers(),
-            SecurityProtocol::Ssl => cluster.ssl_bootstrap_servers(),
-            SecurityProtocol::SaslPlaintext => cluster.sasl_plaintext_bootstrap_servers(),
-            SecurityProtocol::SaslSsl => cluster.sasl_ssl_bootstrap_servers(),
-        }
-    }
-
-    /// Host-loopback bootstrap for the run's `--security-protocol` listener —
-    /// what in-process (Rust) clients connect to.
-    pub fn protocol_bootstrap(&self) -> &str {
-        Self::listener_bootstrap(&self.cluster, self.security_protocol)
-    }
-
-    /// Container-network bootstrap for the run's `--security-protocol`
-    /// listener — what a gRPC backend's client connects to when its server runs
-    /// in a sibling container on the cluster's network. Every protocol has one
-    /// (CONTAINER, CTLSONLY, CSASLTLS, CSASLPLAIN).
-    pub fn container_protocol_bootstrap(&self) -> &str {
-        match self.security_protocol {
-            SecurityProtocol::Plaintext => self.cluster.container_bootstrap_servers(),
-            SecurityProtocol::Ssl => self.cluster.container_ssl_bootstrap_servers(),
-            SecurityProtocol::SaslSsl => self.cluster.container_sasl_ssl_bootstrap_servers(),
-            SecurityProtocol::SaslPlaintext => self.cluster.container_sasl_plaintext_bootstrap_servers(),
-        }
+    /// The addresses of the run's `--security-protocol` listener, which every
+    /// client connects to.
+    pub fn protocol_bootstrap(&self) -> String {
+        self.cluster.bootstrap_servers(self.security_protocol)
     }
 
     /// Client-side security keys matching [`Self::protocol_bootstrap`]
@@ -772,14 +750,7 @@ impl ChaosHarness {
     /// What removing this cluster takes, for a thread that must do it without
     /// the harness (the heartbeat watchdog). [`Drop`] uses the same.
     pub fn cluster_teardown(&self) -> ClusterTeardown {
-        Self::teardown_of(&self.cluster)
-    }
-
-    fn teardown_of(cluster: &KafkaCluster) -> ClusterTeardown {
-        ClusterTeardown {
-            containers: cluster.container_ids().to_vec(),
-            network: cluster.network_name().to_string(),
-        }
+        ClusterTeardown(self.cluster.clone())
     }
 
     /// Build the immutable per-workload context from current cluster state,
@@ -789,8 +760,7 @@ impl ChaosHarness {
     /// the primary topic so every consumer joins the same group.
     fn workload_ctx(&self, topic: &str) -> WorkloadContext {
         WorkloadContext {
-            bootstrap: self.protocol_bootstrap().to_string(),
-            container_bootstrap: self.container_protocol_bootstrap().to_string(),
+            bootstrap: self.protocol_bootstrap(),
             security: self.security_props(),
             topic: topic.to_string(),
             topics: self.topics.clone(),
@@ -894,14 +864,13 @@ impl ChaosHarness {
             threads: self.workload_threads.clone(),
             heartbeat: self.heartbeat.clone(),
             verifier: self.verifier.clone(),
-            broker_network: self.cluster.network_name().to_string(),
             producer_stop_deadline: PRODUCER_STOP_DEADLINE,
             consumer_stop_deadline: CONSUMER_STOP_DEADLINE,
         }
     }
 
-    /// Tear down the cluster's containers and network now (best-effort, each
-    /// docker call bounded). Idempotent: only the first call does anything.
+    /// Kill the cluster's brokers and delete their files now (best-effort).
+    /// Idempotent: only the first call does anything.
     ///
     /// The runner calls this explicitly (by reference: the scenario still
     /// borrows the harness), before re-arming its forced exit, and [`Drop`]
@@ -915,16 +884,35 @@ impl ChaosHarness {
         }
         let teardown = self.cluster_teardown();
         teardown.run();
-        signals::unregister_cluster(&teardown.network);
+        signals::unregister_cluster(&teardown);
     }
 }
 
 impl Drop for ChaosHarness {
-    /// Best-effort teardown of the dedicated cluster's containers and network.
+    /// Best-effort teardown of the dedicated cluster.
     /// A no-op after an explicit [`ChaosHarness::teardown`]; otherwise runs on
     /// panic unwind, so a failed run cannot leak its brokers into the next one.
     fn drop(&mut self) {
         self.teardown();
+    }
+}
+
+/// Removes a cluster whose start fails; [`ChaosHarness`] does it afterwards.
+struct TearDownOnDrop(Option<ClusterTeardown>);
+
+impl TearDownOnDrop {
+    /// The cluster has started: leave it running.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TearDownOnDrop {
+    fn drop(&mut self) {
+        if let Some(teardown) = self.0.take() {
+            teardown.run();
+            signals::unregister_cluster(&teardown);
+        }
     }
 }
 
@@ -967,12 +955,7 @@ impl<'h> WorkloadPool<'h> {
         let stop = self
             .harness
             .workload_threads
-            .spawn_workload(
-                spec,
-                self.ctx.clone(),
-                self.harness.verifier.clone(),
-                self.harness.cluster.network_name().to_string(),
-            )
+            .spawn_workload(spec, self.ctx.clone(), self.harness.verifier.clone())
             .await;
         self.inner.added_consumer_stops.borrow_mut().push(stop);
         eprintln!("chaos: added consumer {label} (rebalance)");
@@ -1004,7 +987,6 @@ pub struct RunningWorkloads {
     threads: Arc<WorkloadThreads>,
     heartbeat: Arc<Heartbeat>,
     verifier: Arc<dyn Verifier>,
-    broker_network: String,
     /// [`PRODUCER_STOP_DEADLINE`] (a field so tests can shorten it).
     producer_stop_deadline: Duration,
     /// [`CONSUMER_STOP_DEADLINE`] (a field so tests can shorten it).
@@ -1054,9 +1036,7 @@ impl RunningWorkloads {
         // run that has several to build.
         heartbeat.set_phase("building workloads");
         for (spec, ctx) in std::mem::take(&mut self.workloads) {
-            let spawn = self
-                .threads
-                .spawn_workload(spec, ctx, self.verifier.clone(), self.broker_network.clone());
+            let spawn = self.threads.spawn_workload(spec, ctx, self.verifier.clone());
             beating(&heartbeat, spawn).await;
         }
 
@@ -1247,7 +1227,6 @@ mod tests {
             threads,
             heartbeat: Heartbeat::new(),
             verifier: Arc::new(ConservationVerifier::new()),
-            broker_network: String::new(),
             producer_stop_deadline: Duration::from_secs(10),
             consumer_stop_deadline,
         }

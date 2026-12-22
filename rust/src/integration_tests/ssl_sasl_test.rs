@@ -291,7 +291,7 @@ async fn assert_handshake_fails(selector: &mut Selector, addr: SocketAddr) {
 
 /// Test: `ssl.cipher.suites` reaches the handshake.
 ///
-/// The broker certificate is ECDSA (`rcgen`'s default key), so a TLS 1.2
+/// The broker certificate is ECDSA (P-256), so a TLS 1.2
 /// `ECDHE_ECDSA` suite completes the handshake and serves a request, while a
 /// list holding only an `ECDHE_RSA` suite has no suite the broker can use with
 /// that certificate and the handshake fails.
@@ -325,7 +325,7 @@ async fn test_ssl_connection_with_protocol_and_cipher_suites() {
 /// Test: `ssl.protocol` selects the default protocols and cipher suites, as
 /// JSSE's `SSLContext.getInstance(ssl.protocol)` does, against a broker whose
 /// SSL listener allows TLS 1.3 only
-/// (`listener.name.tlsonly.ssl.enabled.protocols=TLSv1.3`):
+/// (`listener.name.ssl.ssl.enabled.protocols=TLSv1.3`):
 ///
 /// - `TLSv1.2` with the default suites cannot use TLS 1.3, so the handshake
 ///   fails (Java: `No appropriate protocol`);
@@ -334,10 +334,7 @@ async fn test_ssl_connection_with_protocol_and_cipher_suites() {
 /// - `TLSv1.3` (the default) connects.
 #[tokio::test]
 async fn test_ssl_protocol_against_tls13_only_listener() {
-    let props = BTreeMap::from([(
-        "KAFKA_LISTENER_NAME_TLSONLY_SSL_ENABLED_PROTOCOLS".to_string(),
-        "TLSv1.3".to_string(),
-    )]);
+    let props = BTreeMap::from([("listener.name.ssl.ssl.enabled.protocols".to_string(), "TLSv1.3".to_string())]);
     let ctx = TestContext::new(ClusterConfig::default().set_server_properties(props)).await;
     let ca_cert_pem = ctx.ca_cert_pem();
     let addr = parse_bootstrap_addr(ctx.ssl_bootstrap_servers());
