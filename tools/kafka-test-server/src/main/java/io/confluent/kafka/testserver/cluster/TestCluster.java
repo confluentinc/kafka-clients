@@ -104,7 +104,9 @@ public final class TestCluster {
             }
             inThreadGroup("start", () -> {
                 TestKitNodes nodes = nodes();
-                KafkaClusterTestKit.Builder builder = new KafkaClusterTestKit.Builder(nodes);
+                KafkaClusterTestKit.Builder builder = new KafkaClusterTestKit.Builder(nodes)
+                        // DataDirectory deletes it: the kit fails on Windows' read-only files.
+                        .setDeleteOnClose(false);
                 properties().forEach(builder::setConfigProp);
                 kit = builder.build();
                 kit.format();

@@ -15,6 +15,8 @@
 package io.confluent.kafka.testserver;
 
 import java.io.IOException;
+import java.io.PrintStream;
+import java.lang.instrument.Instrumentation;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
@@ -27,6 +29,7 @@ import io.confluent.kafka.mockinjector.registry.RegistrationStore;
 import io.confluent.kafka.testserver.cluster.ClusterManager;
 import io.confluent.kafka.testserver.cluster.DataDirectory;
 import io.confluent.kafka.testserver.cluster.ExitGuard;
+import io.confluent.kafka.testserver.cluster.WindowsLogRename;
 import io.confluent.kafka.testserver.grpc.ClusterService;
 import io.confluent.kafka.testserver.grpc.ToolService;
 import io.confluent.kafka.testserver.tool.ToolRunner;
@@ -73,6 +76,10 @@ public final class TestServer {
             System.exit(2);
             return;
         }
+        // Stdout carries the address only: Kafka prints to it too, and would block once the pipe of a
+        // parent that stopped reading is full.
+        PrintStream stdout = System.out;
+        System.setOut(System.err);
         // NIO behaves the same on every OS, and needs no native library.
         if (System.getProperty(NETTY_NO_NATIVE) == null) {
             System.setProperty(NETTY_NO_NATIVE, "true");
@@ -82,8 +89,8 @@ public final class TestServer {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> cleanUp(tools, data), "test-server-cleanup"));
 
         Server server = start(options.port(), data, tools);
-        System.out.println(LISTENING + "127.0.0.1:" + server.getPort());
-        System.out.flush();
+        stdout.println(LISTENING + "127.0.0.1:" + server.getPort());
+        stdout.flush();
         if (options.ignoreStdin()) {
             server.awaitTermination();
         } else {
@@ -98,9 +105,11 @@ public final class TestServer {
             throws IOException, GeneralSecurityException {
         ClusterManager clusters = new ClusterManager(data);
         ExitGuard.install(clusters);
+        Instrumentation instrumentation = ByteBuddyAgent.install();
+        WindowsLogRename.installIfNeeded(instrumentation);
         RegistrationStore registrations = new RegistrationStore(
                 InMemoryJavaCompiler.forCurrentJvm(),
-                new ByteBuddyInterceptorRegistrar(ByteBuddyAgent.install()),
+                new ByteBuddyInterceptorRegistrar(instrumentation),
                 ClassLoader.getSystemClassLoader());
         return NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
                 .maxInboundMessageSize(MAX_REQUEST_BYTES)

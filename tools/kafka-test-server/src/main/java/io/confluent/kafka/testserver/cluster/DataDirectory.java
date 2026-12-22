@@ -15,9 +15,11 @@
 package io.confluent.kafka.testserver.cluster;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.stream.Stream;
 
 import org.apache.kafka.common.utils.Utils;
 import org.slf4j.Logger;
@@ -79,6 +81,14 @@ public final class DataDirectory {
      * @throws IOException if something cannot be deleted
      */
     public static void delete(Path directory) throws IOException {
+        if (Files.exists(directory)) {
+            // Windows does not delete a read-only file, and Kafka makes its metadata snapshots so.
+            try (Stream<Path> paths = Files.walk(directory)) {
+                paths.map(Path::toFile).filter(file -> !file.canWrite()).forEach(file -> file.setWritable(true));
+            } catch (UncheckedIOException e) {
+                throw e.getCause();
+            }
+        }
         Utils.delete(directory.toFile());
     }
 }

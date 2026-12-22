@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -26,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -44,6 +46,7 @@ import io.confluent.kafka.testserver.proto.UploadRequest;
 import io.confluent.kafka.testserver.proto.WaitForReadyBrokersRequest;
 import io.grpc.Status;
 import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.common.TopicPartitionReplica;
 import org.apache.kafka.common.errors.UnknownServerException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -152,6 +155,60 @@ class TestServerTest {
         assertFalse(Files.exists(logs));
         assertEquals(List.of(), server.list());
         ServerProcess.assertStatus(Status.Code.NOT_FOUND, () -> server.destroy(cluster));
+    }
+
+    /** Windows refuses to rename or delete an open or memory-mapped file, which takes the log directory offline. */
+    @Test
+    void aDeletedTopicLeavesItsBrokerUsable() throws Exception {
+        Cluster cluster = server.clusters.createCluster(CreateClusterRequest.newBuilder()
+                .setBrokers(1).setControllers(1).setCombined(true)
+                .putServerProperties("file.delete.delay.ms", "500").build());
+        try (Admin admin = Clients.admin(cluster)) {
+            Clients.createTopic(admin, "kept", 1, 1);
+            for (int round = 0; round < 3; round++) {
+                Clients.createTopic(admin, "deleted", 2, 1);
+                Clients.produce(cluster, SecurityProtocol.SECURITY_PROTOCOL_PLAINTEXT, "deleted");
+                admin.deleteTopics(List.of("deleted")).all().get(30, TimeUnit.SECONDS);
+                // Past file.delete.delay.ms: the files are gone, not only renamed.
+                Thread.sleep(1500);
+                Clients.produce(cluster, SecurityProtocol.SECURITY_PROTOCOL_PLAINTEXT, "kept");
+                assertEquals(round + 1, Clients.latestOffset(admin, "kept"));
+            }
+            admin.describeLogDirs(List.of(0)).allDescriptions().get(30, TimeUnit.SECONDS).get(0)
+                    .forEach((directory, description) -> assertNull(description.error(), directory));
+        }
+        assertEquals("", server.list().get(0).getFailure());
+    }
+
+    /** The move renames the directories of both replicas, and the moved one stays in use. */
+    @Test
+    void aReplicaMovesToAnotherDisk() throws Exception {
+        Cluster cluster = server.clusters.createCluster(CreateClusterRequest.newBuilder()
+                .setBrokers(1).setControllers(1).setCombined(true).setDisksPerBroker(2).build());
+        TopicPartitionReplica replica = new TopicPartitionReplica("moved", 0, 0);
+        try (Admin admin = Clients.admin(cluster)) {
+            Clients.createTopic(admin, "moved", 1, 1);
+            Clients.produce(cluster, SecurityProtocol.SECURITY_PROTOCOL_PLAINTEXT, "moved");
+            String source = currentDirectory(admin, replica);
+            String target = cluster.getBrokers(0).getLogDirsList().stream()
+                    .filter(directory -> !directory.equals(source)).findFirst().orElseThrow();
+            admin.alterReplicaLogDirs(Map.of(replica, target)).all().get(30, TimeUnit.SECONDS);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (!target.equals(currentDirectory(admin, replica))) {
+                assertTrue(System.nanoTime() < deadline, "The replica did not move");
+                Thread.sleep(100);
+            }
+            Clients.produce(cluster, SecurityProtocol.SECURITY_PROTOCOL_PLAINTEXT, "moved");
+            assertEquals(2, Clients.latestOffset(admin, "moved"));
+            admin.describeLogDirs(List.of(0)).allDescriptions().get(30, TimeUnit.SECONDS).get(0)
+                    .forEach((directory, description) -> assertNull(description.error(), directory));
+        }
+        assertEquals("", server.list().get(0).getFailure());
+    }
+
+    private static String currentDirectory(Admin admin, TopicPartitionReplica replica) throws Exception {
+        return admin.describeReplicaLogDirs(List.of(replica)).all().get(30, TimeUnit.SECONDS)
+                .get(replica).getCurrentReplicaLogDir();
     }
 
     @Test

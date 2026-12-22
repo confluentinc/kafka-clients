@@ -79,6 +79,8 @@ dependencies {
     implementation "org.apache.kafka:kafka-metadata:${kafkaVersion}"
     // The command line tools run by KafkaToolService.
     runtimeOnly "org.apache.kafka:kafka-tools:${kafkaVersion}"
+    // The log classes WindowsLogRename works on.
+    implementation "org.apache.kafka:kafka-storage:${kafkaVersion}"
     implementation "org.bouncycastle:bcpkix-jdk18on:${bouncyCastleVersion}"
 
     implementation 'org.slf4j:slf4j-api:1.7.36'
