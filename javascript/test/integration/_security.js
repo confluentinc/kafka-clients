@@ -117,7 +117,7 @@ function testBroker() {
       if (listener === 'SASL_SSL') {
         keys['sasl.mechanism'] = 'PLAIN';
         keys['sasl.jaas.config'] =
-          'org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";';
+          'common.security.plain.PlainLoginModule required username="admin" password="admin-secret";';
       }
       return keys;
     },
