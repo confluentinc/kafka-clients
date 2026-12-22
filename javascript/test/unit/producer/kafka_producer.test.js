@@ -4235,7 +4235,7 @@ test("librdkafka and 1.x keys are inert: listed as unused, and linger.ms keeps J
     const script = `
     const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
     process.on('warning', (w) => console.log('warning', w.name, w.message));
-    const module = 'org.apache.kafka.common.security.plain.PlainLoginModule';
+    const module = 'common.security.plain.PlainLoginModule';
     const jaas = [
       module + ' required username="user" password="${JAAS_PASSWORD}";',
       module + ' required username="user" password="${JAAS_PASSWORD};',
@@ -4285,8 +4285,9 @@ test("librdkafka and 1.x keys are inert: listed as unused, and linger.ms keeps J
     const output = r.stdout + r.stderr;
     // Each channel was reached: the errors and the logs the secrets could be in.
     assert.ok(r.stdout.endsWith('done\n'), r.stdout);
+    assert.ok(r.stdout.includes('construction IllegalArgumentError JAAS config entry not terminated by semi-colon'), r.stdout);
     assert.ok(
-      r.stdout.includes('construction ConfigError Failed to create channel builder: SASL PLAIN authentication requires a password'),
+      r.stdout.includes('construction IllegalArgumentError Login module control flag is not available in the JAAS config'),
       r.stdout,
     );
     assert.ok(r.stdout.includes('send TimeoutError Topic t not present in metadata after 500 ms.'), r.stdout);
