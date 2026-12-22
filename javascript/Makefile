@@ -78,7 +78,7 @@ JEST_RUN = $(TEST_RUNTIME) $(JEST) --ci $(JEST_ARGS) --selectProjects
 PACK_DIR ?= $(CURDIR)/build/pack
 HOST_PLATFORM = $(shell $(NODE) -p "process.platform + '-' + process.arch + (process.platform === 'linux' ? '-gnu' : '')")
 
-.PHONY: build build-addon build-ts test test-except-grpc-arm test-static test-unit test-typing test-integration \
+.PHONY: build build-addon build-ts test test-except-grpc-arm test-no-broker test-broker test-static test-unit test-typing test-integration \
 	test-integration-ssl test-integration-sasl security-certs test-memory test-memory-mutation test-asan \
 	grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
 	test-verifiable-clients test-grpc-server test-stress soak check-api update-api docs format format-check \
@@ -116,12 +116,18 @@ test: test-except-grpc-arm
 	$(MAKE) test-integration-grpc
 
 # Everything `test` runs except the gRPC multilanguage arm
-# (test-integration-grpc), as python/'s `test-except-grpc-arm`: the CI job
-# "verify-javascript (Linux amd64) — plaintext" runs it, through the root
-# `test-javascript-except-grpc-arm`, and "verify-javascript (Linux amd64) —
-# plaintext gRPC arm" runs the arm.
-test-except-grpc-arm: test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples test-verifiable-clients test-grpc-server \
-	test-integration
+# (test-integration-grpc), as python/'s `test-except-grpc-arm`. CI runs its two
+# halves in jobs of their own, through the root targets of the same names with
+# `test-javascript-`: test-no-broker in "verify-javascript (Linux amd64)" and
+# test-broker in "verify-javascript (Linux amd64) — plaintext".
+test-except-grpc-arm: test-no-broker test-broker
+
+# The tests and checks that need no broker.
+test-no-broker: test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples test-verifiable-clients test-grpc-server
+
+# The broker-backed tests over PLAINTEXT, then the short stress: a recipe line,
+# so that the two never hold a broker at once.
+test-broker: test-integration
 	$(MAKE) test-stress
 
 # Header conformance and the package layout: no build needed.

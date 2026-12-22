@@ -14,7 +14,7 @@
 .PHONY: build build-all devel-build test-server submodules init init-hooks \
 	test test-integration-perf verify verify-commit verify-commit-checks bump-version \
 	select-tests pre-push-test-selection clean-test-selection clean \
-	build-javascript test-javascript test-javascript-except-grpc-arm test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
+	build-javascript test-javascript test-javascript-no-broker test-javascript-broker test-javascript-unit lint-javascript test-lint-javascript verify-javascript \
 	test-javascript-macos verify-javascript-macos test-javascript-bun test-javascript-deno \
 	build-grpc-native-javascript test-integration-javascript \
 	test-integration-javascript-ssl test-integration-javascript-sasl-ssl \
@@ -119,7 +119,7 @@ verify-commit-checks: submodules
 # needs Node.js 22.14 or newer and `npm ci` in
 # javascript/ first (typescript and eslint are devDependencies); its
 # broker-backed tests and gRPC arms run in CI's own jobs
-# (test-javascript-except-grpc-arm, test-integration-javascript and
+# (test-javascript-no-broker, test-javascript-broker, test-integration-javascript and
 # test-javascript-macos, in .semaphore/semaphore.yml). Its build is the
 # addon and the TypeScript library. javascript/Makefile expects the Rust library
 # already built, so these targets build it first.
@@ -136,15 +136,18 @@ build-javascript:
 test-javascript: build-javascript
 	$(MAKE) -C javascript test
 
-# test-javascript without the gRPC multilanguage arm, as c/'s and python/'s
-# `verify-except-grpc-arm` are: the CI job "verify-javascript (Linux amd64) —
-# plaintext". CI runs the arm in "verify-javascript (Linux amd64) — plaintext
-# gRPC arm" (test-integration-javascript), the rule linter in
+# test-javascript without the gRPC multilanguage arm, in two halves, each a CI
+# job: the tests that need no broker in "verify-javascript (Linux amd64)", and
+# the broker-backed ones, with the short stress, in "verify-javascript (Linux
+# amd64) — plaintext". CI runs the arm in "verify-javascript (Linux amd64) —
+# plaintext gRPC arm" (test-integration-javascript), the rule linter in
 # "lint-javascript (Linux amd64)" (lint-javascript) and its tests in
-# "test-lint-javascript (Linux amd64)" (test-lint-javascript): in one job, they
-# took longer than its 30 minutes.
-test-javascript-except-grpc-arm: build-javascript
-	$(MAKE) -C javascript test-except-grpc-arm
+# "test-lint-javascript (Linux amd64)" (test-lint-javascript).
+test-javascript-no-broker: build-javascript
+	$(MAKE) -C javascript test-no-broker
+
+test-javascript-broker: build-javascript
+	$(MAKE) -C javascript test-broker
 
 # The Node.js client's tests that need no broker, the part of `test` (and so
 # of `verify`): the static tests (header conformance, the package layout, the
@@ -196,8 +199,8 @@ test-lint-javascript:
 	$(MAKE) -C javascript test-lint
 
 # Every Node.js check on one machine: the tests with the gRPC arm, the rule
-# linter and its tests. CI runs them in four jobs (see
-# test-javascript-except-grpc-arm).
+# linter and its tests. CI runs them in five jobs (see
+# test-javascript-no-broker).
 verify-javascript: test-javascript lint-javascript test-lint-javascript
 
 # macOS verify-javascript: the unit tests, then the gRPC multilanguage arm, as

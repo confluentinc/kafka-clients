@@ -287,10 +287,11 @@ blocks:
     #     .NET checks that are not tests (mypy, the static checks, dotnet
     #     format, the examples' build) run in "Python additional checks" and
     #     ".NET additional checks", in parallel, as Rust's do. For JavaScript,
-    #     `make test-javascript-except-grpc-arm` runs the Node.js client's
-    #     static, typing, unit and broker-backed tests and its short stress
-    #     test; its rule linter and its package check run in "JavaScript
-    #     additional checks".
+    #     `make test-javascript-broker` runs the Node.js client's
+    #     broker-backed tests and its short stress test, and `make
+    #     test-javascript-no-broker`, in a job of its own, every test that
+    #     needs no broker (static, typing, unit, memory); its rule linter and
+    #     its package check run in "JavaScript additional checks".
     #   - PLAINTEXT gRPC arm: `make -C c test-integration` /
     #     `make -C python test-integration` / `make -C dotnet test-integration` /
     #     `make test-integration-javascript`
@@ -333,7 +334,9 @@ blocks:
     # November 2026, while it still ran the .NET gRPC arm; that arm now runs in
     # its own job, as C's and Python's do. verify-javascript's plaintext job
     # also passed 30 minutes in November 2026, while it ran the rule linter and
-    # the JavaScript gRPC arm too; both now run in jobs of their own. If a job
+    # the JavaScript gRPC arm too; both now run in jobs of their own, and since
+    # December 2026, when it took 20 minutes, so do the tests that need no
+    # broker. If a job
     # starts timing out, raise its own limit, up to the block's.
     dependencies: []
     execution_time_limit:
@@ -467,7 +470,9 @@ blocks:
             - export PATH="$HOME/.dotnet:$PATH"
             - export DOTNET_MULTILEVEL_LOOKUP=0
             - make -C dotnet test-integration-sasl-ssl
-        - name: "verify-javascript (Linux amd64) — plaintext"
+        # The two halves of the Node.js client's own tests: those that need no
+        # broker, then, in the next job, the broker-backed ones.
+        - name: "verify-javascript (Linux amd64)"
           execution_time_limit:
             minutes: 30
           env_vars:
@@ -483,11 +488,21 @@ blocks:
             # No Kafka refs here: the JavaScript side reads Java only from the
             # committed javascript/java-index.json, which the Rust jobs check
             # against the kafka submodule (cargo xtask check-generated, after
-            # their cargo xtask fetch-java-refs). The gRPC arm runs in the next
-            # job, the rule linter in "lint-javascript (Linux amd64)", its
-            # tests in "test-lint-javascript (Linux amd64)" and the package
-            # check in "package-check-javascript (Linux amd64)".
-            - make test-javascript-except-grpc-arm
+            # their cargo xtask fetch-java-refs). The rule linter runs in
+            # "lint-javascript (Linux amd64)", its tests in
+            # "test-lint-javascript (Linux amd64)" and the package check in
+            # "package-check-javascript (Linux amd64)".
+            - make test-javascript-no-broker
+        - name: "verify-javascript (Linux amd64) — plaintext"
+          execution_time_limit:
+            minutes: 30
+          env_vars:
+            - name: NPM_CONFIG_REGISTRY
+              value: https://registry.npmjs.org/
+          commands:
+            - sem-version node 22
+            - (cd javascript && npm ci --no-audit --no-fund)
+            - make test-javascript-broker
         # The PLAINTEXT gRPC arm (__grpc_js), in a job of its own as C's,
         # Python's and .NET's are. The gRPC server runs on the host, so the job
         # installs Node.js and the devDependencies as the plaintext job does.
