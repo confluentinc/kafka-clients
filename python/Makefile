@@ -67,9 +67,12 @@ export CONFLUENT_KAFKA_LIB_DIR = $(RUST_PROJECT_ROOT)/target/$(PROFILE)
 # top-level package `confluent_kafka` with this client. Leaving `[dev]` stops new
 # installs but does not remove it from an existing venv, where it shadows the
 # package (`cannot import name 'IllegalArgumentError' from 'confluent_kafka'`).
+# This client's own distribution has the same name, so the PyPI one is recognized
+# by its `cimpl` extension: removing ours would undo the install of `build` in
+# every target that runs `venv` after it (`test-server-stubs`).
 venv:
 	[ -d $(VENV_DIR) ] || $(SYSTEM_PYTHON) -m venv $(VENV_DIR)
-	@if $(VENV_DIR)/bin/python -m pip show -q confluent-kafka >/dev/null 2>&1; then \
+	@if $(VENV_DIR)/bin/python -m pip show -f confluent-kafka 2>/dev/null | grep -q 'confluent_kafka/cimpl'; then \
 	  echo "Removing PyPI confluent-kafka from $(VENV_DIR) (it shadows confluent_kafka)"; \
 	  $(VENV_DIR)/bin/python -m pip uninstall -y -q confluent-kafka; fi
 
