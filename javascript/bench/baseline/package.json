@@ -1,0 +1,14 @@
+{
+  "name": "kafka-javascript-perf-baselines",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The baseline clients of javascript/bench, installed apart from the client under test, whose npm name the librdkafka-based 1.x client has: `npm install --no-package-lock` here.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@confluentinc/kafka-javascript": "1.11.1",
+    "@kafkajs/zstd": "0.1.1",
+    "kafkajs": "2.2.4",
+    "kafkajs-snappy": "1.1.0",
+    "lz4-napi": "2.9.0"
+  }
+}

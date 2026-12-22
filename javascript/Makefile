@@ -103,7 +103,7 @@ HOST_PLATFORM = $(shell $(NODE) -p "process.platform + '-' + process.arch + (pro
 	test-integration-ssl test-integration-sasl security-certs test-memory test-memory-mutation test-asan \
 	grpc-image grpc-native test-integration-grpc pack pack-check clean lint-rules test-lint \
 	test-verifiable-clients test-grpc-server test-stress soak check-api update-api docs format format-check \
-	typecheck-tests typecheck-examples test-bun test-deno
+	typecheck-tests typecheck-examples test-bun test-deno test-bench
 
 # The addon and the compiled library: the package cannot run without either.
 build: build-addon build-ts
@@ -143,8 +143,8 @@ test: test-except-grpc-arm
 # "verify-javascript (Linux amd64) — plaintext" runs it, through the root
 # `test-javascript-except-grpc-arm`, and "verify-javascript (Linux amd64) —
 # plaintext gRPC arm" runs the arm.
-test-except-grpc-arm: test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples test-verifiable-clients test-grpc-server \
-	test-integration
+test-except-grpc-arm: test-static test-unit test-bench test-memory test-typing check-api typecheck-tests typecheck-examples test-verifiable-clients \
+	test-grpc-server test-integration
 	$(MAKE) test-stress
 
 # Header conformance and the package layout: no build needed.
@@ -195,6 +195,12 @@ test-lint:
 
 test-unit: build
 	$(JEST_RUN) unit
+
+# The performance tests' own tests (bench/test/, Node's test runner): their
+# contract against the Python harnesses, the KafkaJS accumulator and the
+# transactional rules. No broker, no build, no baseline client.
+test-bench:
+	$(NODE) --test 'bench/test/*.test.js'
 
 # The native layer's memory probes (test/memory/, Jest project memory): each
 # runs in a child process with --expose-gc and the allocator's poisoning
