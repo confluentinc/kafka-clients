@@ -29,7 +29,7 @@
   ``org.apache.kafka.clients.consumer.internals.ConsumerMembershipManager#leaveGroupEpoch``) and rejoining keeps its
   partitions.
 
-Skips without Docker (``kafka_broker``).
+Needs the Kafka test server (``kafka_broker``).
 """
 
 from __future__ import annotations

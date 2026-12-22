@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Integration tests for the AsyncKafkaConsumer against a real
-//! Kafka 4.2.0 broker.
+//! Kafka broker.
 //!
 //! These tests exercise the production constructor wired in Phase 12
 //! (commit 4/N): `KafkaConsumer::<K, V>::new(...)` returns a real
@@ -21,15 +21,14 @@
 //! against the broker, and runs the KIP-848 group-protocol membership
 //! state machine end-to-end.
 //!
-//! All four tests run against a testcontainers-provisioned Kafka
-//! 4.2.0 broker with `group.coordinator.rebalance.protocols=classic,consumer`
+//! All four tests run against a real Kafka broker with `group.coordinator.rebalance.protocols=classic,consumer`
 //! enabled, exercising the full subscribe/poll/commit/seek loop end
 //! to end. Phase 12.5 wired the per-RM response routing
 //! (FindCoordinator, Heartbeat, TopicMetadata, Fetch, OffsetCommit,
 //! OffsetFetch) so the bg task drives all manager state machines to
 //! completion against a real broker.
 //!
-//! The docker-free smoke test at
+//! The broker-free smoke test at
 //! `tests/consumer/async_kafka_consumer_test.rs` exercises the
 //! production ctor (channels + NetworkClient + bg-task spawn + clean
 //! close) without requiring a broker.
@@ -48,8 +47,8 @@
 //! `949617b0b2`, changed in 4.4 by `90a4c93979`)
 //! is NOT translated: it configures the broker with
 //! `group.consumer.assignors=org.apache.kafka.clients.consumer.RackAwareTestAssignor`,
-//! a Java test class on the Java test cluster's classpath that the Docker
-//! broker image cannot load. What it proves on the client side — that
+//! a Java test class on the Java test cluster's classpath that is not on
+//! the test server's. What it proves on the client side — that
 //! `client.rack` reaches the group coordinator over KIP-848 (the bug fixed in
 //! `55cc35be`) — is covered instead by `test_client_rack_reaches_the_broker`,
 //! which reads the member's rack back through `describe_consumer_groups`
@@ -93,9 +92,8 @@ type BytesConsumer = Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>;
 /// Cluster config with KIP-848 (`group.protocol=consumer`) enabled
 /// on the broker side.
 ///
-/// Kafka 4.2.0 ships KIP-848 support, but the broker default
-/// `group.coordinator.rebalance.protocols` is `classic` only. We
-/// override to `classic,consumer` so the consumer-side
+/// The cluster sets `group.coordinator.rebalance.protocols` to
+/// `classic,consumer` explicitly, so the consumer-side
 /// `group.protocol=consumer` is accepted. PLAN.md is the source of
 /// truth for this override; do NOT mutate `ClusterConfig::default()`
 /// — other integration suites depend on its hash key for cluster
@@ -103,49 +101,25 @@ type BytesConsumer = Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>;
 fn cluster_config_with_kip848() -> ClusterConfig {
     let mut props = BTreeMap::new();
     props.insert(
-        "KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS".to_string(),
+        "group.coordinator.rebalance.protocols".to_string(),
         "classic,consumer".to_string(),
     );
     ClusterConfig::with_properties(props)
 }
 
 /// The run's protocol bootstrap the backend reaches, with its security keys.
-fn backend_props<F: ConsumerBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    props: &[(&str, &str)],
-) -> HashMap<String, String> {
-    let mut config = HashMap::from([(
-        "bootstrap.servers".to_string(),
-        ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-            .to_string(),
-    )]);
+fn backend_props(ctx: &TestContext, props: &[(&str, &str)]) -> HashMap<String, String> {
+    let mut config = HashMap::from([("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string())]);
     config.extend(props.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
     ctx.apply_security(&mut config);
     config
 }
 
-/// The PLAINTEXT bootstrap the backend reaches (the CONTAINER listener for a
-/// containerized backend, host loopback otherwise), for the tests whose Java
-/// cluster is reached without the run's protocol.
-fn plaintext_bootstrap_for<'a, F: ConsumerBackendFactory>(ctx: &'a TestContext, factory: &F) -> &'a str {
-    if factory.needs_container_bootstrap() {
-        ctx.container_bootstrap_servers()
-    } else {
-        ctx.bootstrap_servers()
-    }
-}
-
 /// The consumer config aligned with the producer integration tests (the run's
 /// selected protocol listener), with KIP-848 group protocol.
-fn consumer_config<F: ConsumerBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    group_id: &str,
-) -> HashMap<String, String> {
+fn consumer_config(ctx: &TestContext, group_id: &str) -> HashMap<String, String> {
     backend_props(
         ctx,
-        factory,
         &[
             ("group.id", group_id),
             ("group.protocol", "consumer"),
@@ -158,10 +132,9 @@ fn consumer_config<F: ConsumerBackendFactory>(
 
 /// Variant of [`consumer_config`] without a `group.id` — for the
 /// assignment-only test below.
-fn consumer_config_groupless<F: ConsumerBackendFactory>(ctx: &TestContext, factory: &F) -> HashMap<String, String> {
+fn consumer_config_groupless(ctx: &TestContext) -> HashMap<String, String> {
     backend_props(
         ctx,
-        factory,
         &[
             ("group.protocol", "consumer"),
             ("auto.offset.reset", "earliest"),
@@ -234,7 +207,7 @@ async fn subscribe_and_poll_records<F: ConsumerBackendFactory>(ctx: &mut TestCon
 
     produce_deterministic_records(ctx, &topic, 10).await;
 
-    let mut consumer = create_consumer(factory, consumer_config(ctx, factory, &group_id)).await;
+    let mut consumer = create_consumer(factory, consumer_config(ctx, &group_id)).await;
     consumer
         .subscribe_with_topics(vec![topic.clone()])
         .await
@@ -316,7 +289,7 @@ async fn assign_partitions_and_poll<F: ConsumerBackendFactory>(ctx: &mut TestCon
 
     produce_deterministic_records(ctx, &topic, 5).await;
 
-    let mut consumer = create_consumer(factory, consumer_config_groupless(ctx, factory)).await;
+    let mut consumer = create_consumer(factory, consumer_config_groupless(ctx)).await;
 
     let tp = TopicPartition::new(topic.clone(), 0);
     consumer
@@ -375,7 +348,7 @@ async fn commit_sync_then_resume_in_same_group<F: ConsumerBackendFactory>(ctx: &
     // mirrors the Java `KafkaConsumerTest` "commit-then-resume"
     // pattern.
     {
-        let mut consumer1_props = consumer_config(ctx, factory, &group_id);
+        let mut consumer1_props = consumer_config(ctx, &group_id);
         consumer1_props.insert("max.poll.records".to_string(), "5".to_string());
         let mut consumer1 = create_consumer(factory, consumer1_props).await;
 
@@ -417,7 +390,7 @@ async fn commit_sync_then_resume_in_same_group<F: ConsumerBackendFactory>(ctx: &
 
     // Consumer 2: same group, polls only the remaining records.
     {
-        let mut consumer2 = create_consumer(factory, consumer_config(ctx, factory, &group_id)).await;
+        let mut consumer2 = create_consumer(factory, consumer_config(ctx, &group_id)).await;
 
         consumer2
             .subscribe_with_topics(vec![topic.clone()])
@@ -467,7 +440,7 @@ async fn seek_to_beginning_re_reads_records<F: ConsumerBackendFactory>(ctx: &mut
 
     produce_deterministic_records(ctx, &topic, 5).await;
 
-    let mut consumer = create_consumer(factory, consumer_config(ctx, factory, &group_id)).await;
+    let mut consumer = create_consumer(factory, consumer_config(ctx, &group_id)).await;
     consumer
         .subscribe_with_topics(vec![topic.clone()])
         .await
@@ -546,7 +519,7 @@ async fn fetch_partitions_after_failed_listener<F: ConsumerBackendFactory>(ctx: 
     produce_deterministic_records(ctx, &topic, 1).await;
 
     let (mut consumer, log) = factory
-        .create_with_callback_log(consumer_config(ctx, factory, &group_id))
+        .create_with_callback_log(consumer_config(ctx, &group_id))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: KafkaConsumer::new should succeed: {e}"));
     let action = ListenerAction::new().on_assigned(
@@ -638,7 +611,7 @@ async fn fetch_partitions_with_always_failed_listener<F: ConsumerBackendFactory>
     produce_deterministic_records(ctx, &topic, 1).await;
 
     let (mut consumer, log) = factory
-        .create_with_callback_log(consumer_config(ctx, factory, &group_id))
+        .create_with_callback_log(consumer_config(ctx, &group_id))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: KafkaConsumer::new should succeed: {e}"));
     let action = ListenerAction::new()
@@ -699,17 +672,17 @@ const CONSUMER_PROTOCOL_NOT_SUPPORTED_MSG: &str = "The cluster does not support 
 /// `offsets.topic.replication.factor=1`) on one broker.
 ///
 /// Java also sets `@ClusterFeature(feature = GROUP_VERSION, version = 0)`, which
-/// formats the cluster with `group.version=0`. The pooled `apache/kafka` image
-/// is formatted by its stock entrypoint with no feature overrides, so the test
+/// formats the cluster with `group.version=0`. The test server formats every
+/// cluster with the release's default feature levels, so the test
 /// downgrades `group.version` to 0 through `Admin::update_features` instead —
 /// the same end state (`KafkaApis.isConsumerGroupProtocolEnabled()` is false, so
 /// every `ConsumerGroupHeartbeat` is answered `UNSUPPORTED_VERSION`). Because
 /// that mutates cluster-wide state, this property set must stay unique to this
-/// test so the pool never hands the downgraded container to another suite.
+/// test so the pool never hands the downgraded cluster to another suite.
 fn consumer_protocol_disabled_cluster_config() -> ClusterConfig {
     let mut props = BTreeMap::new();
-    props.insert("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS".to_string(), "1".to_string());
-    props.insert("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "1".to_string());
+    props.insert("offsets.topic.num.partitions".to_string(), "1".to_string());
+    props.insert("offsets.topic.replication.factor".to_string(), "1".to_string());
     ClusterConfig::with_properties(props)
 }
 
@@ -739,7 +712,7 @@ async fn async_consumer_with_consumer_protocol_disabled<F: ConsumerBackendFactor
 
     // `@ClusterFeature(feature = Feature.GROUP_VERSION, version = 0)` — see
     // `consumer_protocol_disabled_cluster_config`. Idempotent: re-running on a
-    // pooled, already-downgraded container is a no-op update.
+    // pooled, already-downgraded cluster is a no-op update.
     let updates = HashMap::from([(
         "group.version".to_string(),
         FeatureUpdate::new(0, UpgradeType::SafeDowngrade).expect("valid feature update"),
@@ -756,10 +729,7 @@ async fn async_consumer_with_consumer_protocol_disabled<F: ConsumerBackendFactor
     test_utils::create_topic(admin.as_ref(), &topic, 1, 1).await;
 
     let props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            plaintext_bootstrap_for(ctx, factory).to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.bootstrap_servers().to_string()),
         ("group.id".to_string(), ctx.group_id("test-group")),
         ("group.protocol".to_string(), "CONSUMER".to_string()),
     ]);
@@ -909,7 +879,7 @@ async fn leader_epoch<F: ConsumerBackendFactory>(ctx: &mut TestContext, factory:
     send_msg(&bootstrap, &topic, msg_num).await;
 
     let group_id = ctx.group_id("group");
-    let mut consumer = create_consumer(factory, consumer_config(ctx, factory, &group_id)).await;
+    let mut consumer = create_consumer(factory, consumer_config(ctx, &group_id)).await;
     let target_topic_partition = TopicPartition::new(topic.clone(), 0);
     consumer
         .assign(vec![target_topic_partition.clone()])
@@ -962,7 +932,6 @@ async fn client_rack_reaches_the_broker<F: ConsumerBackendFactory>(ctx: &mut Tes
 
     let props = backend_props(
         ctx,
-        factory,
         &[
             ("group.id", &group_id),
             ("group.protocol", "consumer"),

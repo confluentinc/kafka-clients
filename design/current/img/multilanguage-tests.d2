@@ -1,14 +1,13 @@
-# The multilanguage test harness: one scenario, six arms, shared containers.
+# The multilanguage test harness: one scenario, six arms, shared servers.
 #
 # Source of truth for design/current/img/multilanguage-tests.svg.
 # Render with: make -C design/current d2
 #
 # The point of this diagram: a scenario is written once and expanded into six
 # arms. The __rust arm runs the real Rust client inside the test process and
-# talks to the broker's host listeners. The five __grpc_* arms use stand-in
-# clients that forward each call over gRPC to a test server, which runs the
-# real binding on the same Rust core; the core talks to the broker's container
-# listeners. Two pools start the Kafka cluster and the test servers on first
+# talks to the brokers. The five __grpc_* arms use stand-in clients that forward
+# each call over gRPC to a test server, which runs the real binding on the same
+# Rust core; the core talks to the same brokers. Two pools start the Kafka cluster and the test servers on first
 # use and share them with every later test.
 #
 # Colours, shared with the other multilanguage-tests diagrams: orange is gRPC
@@ -125,7 +124,7 @@ test: "cargo test · one process" {
   scenario -> grpc: "macro" {class: call}
 }
 
-servers: "server container ×5\npython · python-async · c · dotnet · dotnet-async" {
+servers: "server process ×5\npython · python-async · c · dotnet · dotnet-async" {
   class: panel
   server: "test server\nC++ · Python · C#" {class: server}
   binding: "binding\nC header · confluent_kafka · Confluent.Kafka" {class: part}
@@ -134,14 +133,13 @@ servers: "server container ×5\npython · python-async · c · dotnet · dotnet-
   binding -> core: "calls" {class: call}
 }
 
-kafka: "Kafka cluster · Docker\nbrokers and KRaft controllers" {
+kafka: "Kafka test server · one JVM\nevery cluster, as a KafkaClusterTestKit" {
   class: panel
-  host: "host listeners\n9092 · 9096 · 9097\nPLAINTEXT · SSL · SASL_SSL" {class: part}
-  container: "container listeners\n9099 · 9100 · 9101\nPLAINTEXT · SSL · SASL_SSL" {class: part}
+  brokers: "brokers and KRaft controllers\nPLAINTEXT · SSL · SASL_PLAINTEXT · SASL_SSL" {class: part}
 }
 
-test.rust -> kafka.host: "Kafka protocol" {class: kafka}
+test.rust -> kafka.brokers: "Kafka protocol" {class: kafka}
 test.grpc -> servers.server: "gRPC" {class: grpc}
-servers.core -> kafka.container: "Kafka protocol" {class: kafka}
+servers.core -> kafka.brokers: "Kafka protocol" {class: kafka}
 test.bpool -> servers: "starts each server once" {class: start}
 test.cpool -> kafka: "starts a cluster per config, keeps it" {class: start}

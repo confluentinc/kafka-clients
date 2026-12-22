@@ -381,16 +381,15 @@ async fn topic_and_record_examples() {
     let stdout = run_until("describe_configs", &config, &["topic", &topic], "retention.ms = 123456").await;
     assert!(stdout.contains(&format!("Configs of topic {topic}:")), "{stdout}");
 
-    // The single broker of a combined-mode cluster is node 1.
-    let stdout = run("describe_log_dirs", &config, &["1"]).await;
+    let stdout = run("describe_log_dirs", &config, &["0"]).await;
     assert!(
         stdout.ok().contains(&format!("    replica {topic}-0: size ")),
         "{}",
         stdout.stdout
     );
-    let stdout = run("describe_replica_log_dirs", &config, &[&topic, "0", "1"]).await;
+    let stdout = run("describe_replica_log_dirs", &config, &[&topic, "0", "0"]).await;
     assert!(
-        stdout.ok().contains(&format!("Replica {topic}-0-1: log dir /")),
+        stdout.ok().contains(&format!("Replica {topic}-0-0: log dir /")),
         "{}",
         stdout.stdout
     );
@@ -407,7 +406,7 @@ async fn cluster_config_and_feature_examples() {
     let stdout = run("describe_cluster", &config, &["--authorized-operations"]).await;
     let stdout = stdout.ok();
     assert!(stdout.contains("Cluster id: "), "{stdout}");
-    assert!(stdout.contains("Broker 1 at "), "{stdout}");
+    assert!(stdout.contains("Broker 0 at "), "{stdout}");
 
     // A client metrics resource exists once a configuration is set on it.
     let name = ctx.group_id("metrics");
@@ -777,25 +776,28 @@ async fn replica_log_dir_examples() {
     let topic = ctx.topic("log_dir_examples");
     run("create_topics", &config, &[&format!("{topic}:1:1")]).await.ok();
 
-    let stdout = run("describe_replica_log_dirs", &config, &[&topic, "0", "1"]).await;
-    let current = field(stdout.ok(), &format!("Replica {topic}-0-1: log dir ")).to_string();
-    let other = if current == "/tmp/kafka-logs-0" {
-        "/tmp/kafka-logs-1"
-    } else {
-        "/tmp/kafka-logs-0"
-    };
+    let stdout = run("describe_replica_log_dirs", &config, &[&topic, "0", "0"]).await;
+    let current = field(stdout.ok(), &format!("Replica {topic}-0-0: log dir ")).to_string();
+    let stdout = run("describe_log_dirs", &config, &["0"]).await;
+    let other = stdout
+        .ok()
+        .lines()
+        .filter_map(|line| line.strip_prefix("  log dir ")?.split_once(": total "))
+        .map(|(dir, _)| dir)
+        .find(|dir| *dir != current)
+        .expect("the broker has a second log directory");
 
-    let stdout = run("alter_replica_log_dirs", &config, &[&topic, "0", "1", other]).await;
+    let stdout = run("alter_replica_log_dirs", &config, &[&topic, "0", "0", other]).await;
     assert!(
-        stdout.ok().contains(&format!("Replica {topic}-0-1 moving to {other}")),
+        stdout.ok().contains(&format!("Replica {topic}-0-0 moving to {other}")),
         "{}",
         stdout.stdout
     );
     run_until(
         "describe_replica_log_dirs",
         &config,
-        &[&topic, "0", "1"],
-        &format!("Replica {topic}-0-1: log dir {other}, offset lag 0\n"),
+        &[&topic, "0", "0"],
+        &format!("Replica {topic}-0-0: log dir {other}, offset lag 0\n"),
     )
     .await;
 }
@@ -805,7 +807,7 @@ async fn replica_log_dir_examples() {
 /// PLAINTEXT and one-way SSL connections.
 fn delegation_token_cluster() -> ClusterConfig {
     ClusterConfig::with_properties(BTreeMap::from([(
-        "KAFKA_DELEGATION_TOKEN_SECRET_KEY".to_string(),
+        "delegation.token.secret.key".to_string(),
         "admin-examples-token-secret".to_string(),
     )]))
 }

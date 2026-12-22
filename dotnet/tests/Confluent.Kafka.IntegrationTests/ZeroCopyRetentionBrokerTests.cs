@@ -31,7 +31,6 @@ using Confluent.Kafka.Performance.Tests;
 
 using Confluent.Kafka.Producer;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Confluent.Kafka.IntegrationTests;
 
@@ -51,15 +50,13 @@ public sealed class ZeroCopyRetentionBrokerTests
     private static readonly TimeSpan s_poll = TimeSpan.FromSeconds(0.5);
 
     private readonly KafkaBrokerFixture _broker;
-    private readonly ITestOutputHelper _output;
 
-    public ZeroCopyRetentionBrokerTests(KafkaBrokerFixture broker, ITestOutputHelper output)
+    public ZeroCopyRetentionBrokerTests(KafkaBrokerFixture broker)
     {
         _broker = broker;
-        _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task KafkaConsumer_KeysAndValuesItsDeserializersKeep_StayReadable_AfterTheNextPollAndItsClose()
     {
         string topic = await TopicAsync();
@@ -89,15 +86,15 @@ public sealed class ZeroCopyRetentionBrokerTests
         AssertKept(kept, 0);
     }
 
-    [SkippableFact]
+    [Fact]
     public Task AsyncKafkaConsumer_KeysAndValuesTheBuiltInDeserializerKeeps_StayReadable_AfterTheNextPollAndItsClose() =>
         AsyncConsumerKeepsAsync(new AsyncReadOnlyMemoryDeserializer(), new AsyncReadOnlyMemoryDeserializer());
 
-    [SkippableFact]
+    [Fact]
     public Task AsyncKafkaConsumer_KeysAndValuesAnAwaitedDeserializerKeeps_StayReadable_AfterTheNextPollAndItsClose() =>
         AsyncConsumerKeepsAsync(new YieldingRetainingDeserializer(), new YieldingRetainingDeserializer());
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncKafkaConsumer_APinACallScopedDeserializerLeavesOpen_KeepsTheBatch_UntilItIsReleased()
     {
         string topic = await TopicAsync();
@@ -292,19 +289,18 @@ public sealed class ZeroCopyRetentionBrokerTests
 
     private async Task<string> TopicAsync()
     {
-        await _broker.EnsureStartedAsync(_output);
         string topic = "dotnet-zero-copy-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         await _broker.CreateTopicAsync(topic, partitions: 1);
         return topic;
     }
 
     private Dictionary<string, object?> ProducerConfigs() =>
-        new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.ExternalBootstrap! };
+        new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.BootstrapServers };
 
     private Dictionary<string, object?> ConsumerConfigs() =>
         new Dictionary<string, object?>
         {
-            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["bootstrap.servers"] = _broker.BootstrapServers,
             ["group.protocol"] = "consumer",
             ["group.id"] = "dotnet-zero-copy-" + Guid.NewGuid().ToString("N").Substring(0, 12),
             ["auto.offset.reset"] = "earliest",

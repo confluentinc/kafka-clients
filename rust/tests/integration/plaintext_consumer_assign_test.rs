@@ -18,7 +18,7 @@
 //!
 //! These tests exercise the **manual-assignment** consumer API
 //! (`assign`, `commit_sync`, `commit_async`, `committed`, `position`,
-//! `seek`) against a real 3-broker Kafka 4.2.0 cluster with KIP-848
+//! `seek`) against a real 3-broker Kafka cluster with KIP-848
 //! (`group.protocol=consumer`) enabled.
 //!
 //! They run as multilanguage scenarios: each one runs against the native Rust
@@ -142,17 +142,9 @@ fn cluster_config_with_kip848_3brokers() -> ClusterConfig {
 /// `auto.offset.reset=earliest` and `enable.auto.commit=false` so the
 /// tests' explicit `seek` / `commit_sync` / `commit_async` calls are the
 /// only offset-state transitions.
-fn make_consumer_props<F: ConsumerBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    group_id: &str,
-) -> HashMap<String, String> {
+fn make_consumer_props(ctx: &TestContext, group_id: &str) -> HashMap<String, String> {
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),
         ("client.id".to_string(), "integration-test-consumer".to_string()),
@@ -170,7 +162,7 @@ async fn create_consumer<F: ConsumerBackendFactory>(
     group_id: &str,
 ) -> Box<BytesConsumer> {
     factory
-        .create(make_consumer_props(ctx, factory, group_id))
+        .create(make_consumer_props(ctx, group_id))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }
@@ -405,7 +397,7 @@ async fn async_assign_and_commit_async_not_committed<F: ConsumerBackendFactory>(
     let starting_timestamp = current_time_ms();
 
     let (mut consumer, log): (Box<BytesConsumer>, ConsumerCallbackLog) = factory
-        .create_with_callback_log(make_consumer_props(ctx, factory, &group_id))
+        .create_with_callback_log(make_consumer_props(ctx, &group_id))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: create consumer: {e}"));
 
@@ -966,11 +958,7 @@ async fn async_poll_after_topic_deleted<F: ConsumerBackendFactory>(ctx: &mut Tes
     // Unlike this file's `make_consumer_props`, Java does NOT disable
     // auto-commit here, so `enable.auto.commit` is left at its default (true).
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("group.id".to_string(), group_id.clone()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),

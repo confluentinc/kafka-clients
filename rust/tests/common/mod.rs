@@ -24,18 +24,17 @@
 // `dead_code` is expected where a module is a utility library shared by separate
 // integration test crates, so rustc can't see the cross-crate usage.
 #[cfg(feature = "integration-tests")]
-#[expect(dead_code)]
-pub mod broker_control;
-#[cfg(feature = "integration-tests")]
 pub mod cluster_config;
 #[cfg(feature = "integration-tests")]
 pub mod cluster_pool;
 #[cfg(feature = "integration-tests")]
 pub mod kafka_cluster;
 #[cfg(feature = "integration-tests")]
-pub mod test_certs;
+pub mod kafka_test_server;
+// Each test uses only the operations it needs.
 #[cfg(feature = "integration-tests")]
-#[expect(dead_code)]
+pub mod mock_injector;
+#[cfg(feature = "integration-tests")]
 pub mod test_context;
 #[cfg(feature = "integration-tests")]
 #[expect(dead_code)]
@@ -83,7 +82,7 @@ pub mod multilanguage_consumer;
 #[cfg(feature = "multilanguage-tests")]
 pub mod multilanguage_producer;
 // The three macros are available with just `integration-tests` — their five
-// container-backed arms are cfg'd out individually, leaving the `__rust` arm —
+// gRPC arms are cfg'd out individually, leaving the `__rust` arm —
 // so the committed integration tests can be converted into scenarios instead of
 // being duplicated by them. See the macros' module docs.
 #[cfg(feature = "integration-tests")]

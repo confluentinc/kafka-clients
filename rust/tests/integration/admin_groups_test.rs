@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Integration tests for the admin group listing / describe / deletion RPCs
-//! against a real Kafka 4.2.0 broker.
+//! against a real Kafka broker.
 //!
 //! Mirrors the group-management scenarios in Java's
 //! `KafkaAdminClientIntegrationTest` / `PlaintextConsumerTest` (list / describe
@@ -38,14 +38,11 @@
 //! because the only assertion anywhere compared `coordinator().map(Node::id)` —
 //! which a fabricated `Node::new(id, "", -1)` satisfies.
 //! [`assert_real_coordinator`] now checks the whole endpoint against the node
-//! list the *same backend's* `describeCluster` reports, so it holds for the
-//! container backends (which see the broker's container listener) as well as for
-//! the native one (host loopback).
+//! list the *same backend's* `describeCluster` reports.
 //!
-//! The consumers these scenarios drive are always the **native** Rust client
-//! against the *host* listener: a consumer is not the object under test here, and
-//! the gRPC backends could not reach the host loopback anyway. Only the admin
-//! client varies with the backend.
+//! The consumers these scenarios drive are always the **native** Rust client: a
+//! consumer is not the object under test here. Only the admin client varies with
+//! the backend.
 //!
 //! Two coverage limits, recorded rather than implied away:
 //!
@@ -109,18 +106,18 @@ const NUM_PARTITIONS: i32 = 2;
 /// [`kip848_3_broker`] with a *partitioned* `__consumer_offsets`, so several
 /// groups can be served by different coordinators.
 ///
-/// `kip848_3_broker` pins `KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS=1`, which makes one
+/// `kip848_3_broker` pins `offsets.topic.num.partitions=1`, which makes one
 /// broker the coordinator for every group and leaves the `CoordinatorStrategy`
 /// fan-out — the multi-step lookup that resolves each key to its own broker before
 /// the real request — with only ever one destination. Three partitions let a batch
 /// of groups hash to different brokers, so
 /// [`describe_consumer_groups_batches_several_groups`] exercises the merge path
-/// too. Used by that scenario alone; `backend_pool` keys containers by
-/// `(kind, broker_network)`, so it simply starts its own cluster.
+/// too. Used by that scenario alone; `cluster_pool` keys clusters by their
+/// config, so it simply starts its own cluster.
 fn kip848_partitioned_offsets(num_partitions: u16) -> ClusterConfig {
     let mut cfg = kip848_3_broker(num_partitions);
     cfg.server_properties
-        .insert("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS".to_string(), "3".to_string());
+        .insert("offsets.topic.num.partitions".to_string(), "3".to_string());
     cfg
 }
 
@@ -217,10 +214,8 @@ async fn subscribe_and_join(consumer: &mut BytesConsumer, topic: &str) -> usize 
 ///   3. that broker's host and port match the coordinator's exactly.
 ///
 /// `describeCluster` is queried through the same backend rather than compared
-/// against `ctx.bootstrap_servers()`, because the container backends see the
-/// broker's *container* listener (`broker1:19092`) while the native one sees the
-/// host loopback. Both are correct; what must hold on all four is that the two
-/// admin RPCs agree with each other.
+/// against `ctx.bootstrap_servers()`, because what must hold on every backend is
+/// that the two admin RPCs agree with each other.
 async fn assert_real_coordinator<B: AdminBackend>(admin: &B, coordinator: Option<&Node>, what: &str) {
     let backend = admin.name();
     let node = coordinator.unwrap_or_else(|| panic!("{backend} backend: {what} reported no coordinator at all"));

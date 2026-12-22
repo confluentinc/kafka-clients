@@ -5,7 +5,7 @@
 | `PerfV3` | This binding, over the Rust core (`Confluent.Kafka` from `dotnet/src`) |
 | `PerfV2` | The published confluent-kafka-dotnet (the `Confluent.Kafka` NuGet package, over librdkafka) |
 | `PerformanceCommon` | The engines both share: the producer, consumer and transactional benchmarks, metrics and results |
-| `Confluent.Kafka.PerformanceTests` | Unit tests of the engines, and a p99 smoke test against a Docker broker |
+| `Confluent.Kafka.PerformanceTests` | Unit tests of the engines, and a p99 smoke test against a broker of the Kafka test server |
 
 Both harnesses are configured by environment variables and select the workload with `MODE`:
 

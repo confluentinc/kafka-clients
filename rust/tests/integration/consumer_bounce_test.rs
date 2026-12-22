@@ -36,7 +36,7 @@
 //!   `group.consumer.assignment.interval.ms` to `0` and `1000` (KIP-1263
 //!   assignment batching). That broker config is new in 4.3; a 4.2 broker
 //!   ignores it and always assigns at once. The arms are selected at runtime
-//!   from the broker tag (`INTEGRATION_TEST_BROKER_TAG`, default 4.2.0):
+//!   from the test server's Kafka version (default 4.4.0):
 //!     - on a broker older than 4.3,
 //!       `test_async_consumer_receives_fatal_exception_when_group_passes_max_size`
 //!       runs the body with the broker's only assignment behaviour (no
@@ -49,7 +49,7 @@
 //!       arms wherever the broker has the config.
 //!
 //!   **Deviation (the assignment bound):** Java waits 10 s for a valid group
-//!   assignment (`validateGroupAssignment`); every arm here waits 20 s
+//!   assignment (`validateGroupAssignment`); every arm here waits up to 60 s
 //!   ([`ASSIGNMENT_TIMEOUT_MS`]). Under KIP-848 a target assignment reaches a
 //!   member only on its heartbeat, so convergence can take two
 //!   `group.consumer.heartbeat.interval.ms` rounds (5 s each): without batching
@@ -80,7 +80,7 @@
 //!   → `test_async_subscribe_when_topic_unavailable`
 //! - `testAsyncClose`, including its coordinator-failure and
 //!   cluster-failure parts → `test_async_close`. Its gRPC arms skip
-//!   themselves, saying so on stderr: on every containerized backend a `close`
+//!   themselves, saying so on stderr: on every gRPC backend a `close`
 //!   with every broker down sometimes overruns its bound by 2 s or more
 //!   (finding #3 of `design/current/multilanguage-conversion-findings.md`). Its
 //!   `__rust` arm runs.
@@ -92,7 +92,7 @@
 //!   own connection, from a partition whose only replica is on a broker that
 //!   was stopped and started again while the consumer ran, and its metadata
 //!   then names that broker as the leader. Java's bounce tests run only the
-//!   Java client; this checks the containerized backends reach a restarted
+//!   Java client; this checks the gRPC backends reach a restarted
 //!   broker too.
 //!
 //! ## SKIPped
@@ -157,25 +157,25 @@ const MAX_GROUP_SIZE: usize = 5;
 ///   `controlled.shutdown.enable`, `broker.heartbeat.interval.ms=50` and
 ///   `broker.session.timeout.ms=300` exist to speed up the *broker bounces* of
 ///   the sibling tests; there is no bounce here, and a 300 ms broker session
-///   on shared Docker hosts would only fence healthy brokers.
+///   on a loaded host would only fence healthy brokers.
 /// - `file.delete.delay.ms` is a topic-level config Java sets at broker level,
 ///   where Kafka ignores it.
 ///
 /// `group.coordinator.rebalance.protocols=classic,consumer` is set explicitly
 /// (it is already the 4.2 default) to keep KIP-848 enabled on this dedicated
-/// container regardless of image defaults.
+/// cluster regardless of the broker's defaults.
 fn cluster_config() -> ClusterConfig {
     let mut cfg = ClusterConfig::with_brokers(BROKER_COUNT);
     for (key, value) in [
-        ("KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS", "classic,consumer"),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "3"),
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS", "1"),
-        ("KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS", "10"),
-        ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
-        ("KAFKA_GROUP_CONSUMER_MAX_SIZE", "5"),
-        ("KAFKA_GROUP_MAX_SIZE", "5"),
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
-        ("KAFKA_LOG_INITIAL_TASK_DELAY_MS", "100"),
+        ("group.coordinator.rebalance.protocols", "classic,consumer"),
+        ("offsets.topic.replication.factor", "3"),
+        ("offsets.topic.num.partitions", "1"),
+        ("group.min.session.timeout.ms", "10"),
+        ("group.initial.rebalance.delay.ms", "0"),
+        ("group.consumer.max.size", "5"),
+        ("group.max.size", "5"),
+        ("auto.create.topics.enable", "false"),
+        ("log.initial.task.delay.ms", "100"),
     ] {
         cfg.server_properties.insert(key.to_string(), value.to_string());
     }
@@ -205,25 +205,15 @@ fn consumer_props(ctx: &TestContext, bootstrap: &str, configs: &HashMap<String, 
     props
 }
 
-/// The PLAINTEXT bootstrap the backend under test reaches: the CONTAINER
-/// listener for a containerized backend, host loopback otherwise.
-fn backend_bootstrap<F: ConsumerBackendFactory>(ctx: &TestContext, factory: &F) -> String {
-    if factory.needs_container_bootstrap() {
-        ctx.container_bootstrap_servers().to_string()
-    } else {
-        ctx.bootstrap_servers().to_string()
-    }
-}
-
 /// `clusterInstance.consumer(configs)` for the backend under test of a
-/// multilanguage scenario: the [`consumer_props`] over [`backend_bootstrap`].
+/// multilanguage scenario: the [`consumer_props`] over the brokers' PLAINTEXT addresses.
 async fn create_consumer_for<F: ConsumerBackendFactory>(
     ctx: &TestContext,
     factory: &F,
     configs: &HashMap<String, String>,
 ) -> BytesConsumer {
     factory
-        .create(consumer_props(ctx, &backend_bootstrap(ctx, factory), configs))
+        .create(consumer_props(ctx, ctx.bootstrap_servers(), configs))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }
@@ -238,7 +228,7 @@ async fn create_consumer_with_log_for<F: ConsumerBackendFactory>(
     configs: &HashMap<String, String>,
 ) -> (BytesConsumer, Arc<ConsumerCallbackLog>) {
     let (consumer, log) = factory
-        .create_with_callback_log(consumer_props(ctx, &backend_bootstrap(ctx, factory), configs))
+        .create_with_callback_log(consumer_props(ctx, ctx.bootstrap_servers(), configs))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()));
     (consumer, Arc::new(log))
@@ -326,9 +316,11 @@ fn is_partition_assignment_valid(
 /// KIP-848 a target assignment reaches a member only on its heartbeat, so every
 /// arm (with or without `group.consumer.assignment.interval.ms` batching) can
 /// need two `group.consumer.heartbeat.interval.ms` rounds (5 s each) plus
-/// reconciliation, which sits right at 10 s and failed on CI. 20 s covers two
-/// rounds with slack.
-const ASSIGNMENT_TIMEOUT_MS: u64 = 20_000;
+/// reconciliation, which sits right at 10 s and failed on CI. 20 s was not
+/// enough either on a loaded Windows agent, where a 100 ms sleep took 330 to
+/// 400 ms and the first member joined after about 13 s. The wait ends as soon
+/// as the assignment is valid, so the bound only delays a real failure.
+const ASSIGNMENT_TIMEOUT_MS: u64 = 60_000;
 
 /// Java's two-argument `validateGroupAssignment`: wait up to
 /// [`ASSIGNMENT_TIMEOUT_MS`] (Java: 10 s) for a valid assignment across
@@ -529,20 +521,20 @@ const SEEDED_RANDOM_SEED: u64 = 192_348_092_834;
 /// Java sets at broker level, where Kafka ignores it.
 fn bounce_cluster_config() -> ClusterConfig {
     let props = [
-        ("KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS", "classic,consumer"),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "3"),
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS", "1"),
-        ("KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS", "10"),
-        ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
-        ("KAFKA_GROUP_CONSUMER_MAX_SIZE", "5"),
-        ("KAFKA_GROUP_MAX_SIZE", "5"),
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
-        ("KAFKA_LOG_INITIAL_TASK_DELAY_MS", "100"),
-        ("KAFKA_CONTROLLED_SHUTDOWN_ENABLE", "false"),
-        ("KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE", "true"),
-        ("KAFKA_UNCLEAN_LEADER_ELECTION_INTERVAL_MS", "50"),
-        ("KAFKA_BROKER_HEARTBEAT_INTERVAL_MS", "50"),
-        ("KAFKA_BROKER_SESSION_TIMEOUT_MS", "300"),
+        ("group.coordinator.rebalance.protocols", "classic,consumer"),
+        ("offsets.topic.replication.factor", "3"),
+        ("offsets.topic.num.partitions", "1"),
+        ("group.min.session.timeout.ms", "10"),
+        ("group.initial.rebalance.delay.ms", "0"),
+        ("group.consumer.max.size", "5"),
+        ("group.max.size", "5"),
+        ("auto.create.topics.enable", "false"),
+        ("log.initial.task.delay.ms", "100"),
+        ("controlled.shutdown.enable", "false"),
+        ("unclean.leader.election.enable", "true"),
+        ("unclean.leader.election.interval.ms", "50"),
+        ("broker.heartbeat.interval.ms", "50"),
+        ("broker.session.timeout.ms", "300"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -564,7 +556,7 @@ fn bounce_cluster_config() -> ClusterConfig {
 /// registers.
 fn topic_unavailable_cluster_config() -> ClusterConfig {
     let mut cfg = bounce_cluster_config();
-    for key in ["KAFKA_BROKER_HEARTBEAT_INTERVAL_MS", "KAFKA_BROKER_SESSION_TIMEOUT_MS"] {
+    for key in ["broker.heartbeat.interval.ms", "broker.session.timeout.ms"] {
         cfg.server_properties.remove(key);
     }
     cfg
@@ -1134,9 +1126,10 @@ async fn async_subscribe_when_topic_unavailable<F: ConsumerBackendFactory>(ctx: 
     let new_topic_partition = TopicPartition::new(new_topic.clone(), 0);
     let num_records: usize = 1000;
 
-    // Java sets `max.poll.interval.ms` to 6000, which outlasts its in-process
-    // broker restart below: nothing polls while the brokers are down. Restarting
-    // the Docker brokers one by one takes far longer (about 45 s on CI). With 6000
+    // Java sets `max.poll.interval.ms` to 6000, which outlasts its broker restart
+    // below: nothing polls while the brokers are down. Here the brokers are
+    // restarted one by one, and each can wait for its previous session to expire
+    // (9 s, see `topic_unavailable_cluster_config`) before it registers. With 6000
     // the member goes stale when the brokers return, loses its partitions and
     // rejoins, dropping its assignment and positions without a commit (Java's
     // `AbstractMembershipManager.transitionToStale`; this client auto-commits

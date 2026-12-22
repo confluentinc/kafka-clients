@@ -24,7 +24,7 @@
 //!
 //! # Which broker answers what
 //!
-//! The scenarios run on whatever `INTEGRATION_TEST_BROKER_TAG` selects (4.2.0 by
+//! The scenarios run on whatever Kafka version the test server has (4.4.0 by
 //! default), so each one first asks the cluster which of three regimes it is in,
 //! using `describeFeatures`' `metadata.version` (`MetadataVersion.IBP_4_4_IV2` is
 //! feature level 33, the first that supports unregistration):
@@ -50,10 +50,8 @@
 //! `usingBootstrapControllers`). The broker arm is the first two scenarios
 //! below; the controller arm is
 //! `test_unregister_controller_errors_through_bootstrap_controllers`, which
-//! connects each backend to a PLAINTEXT controller listener it can reach
-//! (`TestContext::bootstrap_controllers_for`: the host-advertised
-//! `CONTROLLERHOST` one, or `CONTROLLERCONTAINER`, advertised by container
-//! name, for a gRPC backend in a container).
+//! connects each backend to the PLAINTEXT controller listener
+//! (`TestContext::bootstrap_controllers`).
 //!
 //! The **success** arm is not reachable on a pooled cluster: Java's
 //! `KRaftClusterTest.testUnregisterController` first shuts a controller down in a
@@ -242,10 +240,7 @@ async fn unregister_controller_errors_through_bootstrap_controllers<F: AdminBack
     ctx: &mut TestContext,
     factory: &F,
 ) {
-    let bootstrap_controllers = ctx
-        .bootstrap_controllers_for(factory.needs_container_bootstrap())
-        .expect("a combined node publishes its controller listeners")
-        .to_string();
+    let bootstrap_controllers = ctx.bootstrap_controllers().to_string();
     // The controller listeners are PLAINTEXT, whatever protocol the run selects.
     let config = HashMap::from([(
         AdminClientConfig::BOOTSTRAP_CONTROLLERS_CONFIG.to_string(),

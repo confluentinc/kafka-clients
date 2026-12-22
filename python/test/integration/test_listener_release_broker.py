@@ -28,8 +28,7 @@ reference to it, so a binding that released it at ``subscribe([])`` made
 A failed subscribe keeps its listener alive too:
 ``SubscriptionState#subscribe`` registers it before the subscription-type
 check throws, so after ``assign`` a ``MockConsumer`` still calls it. That case
-runs over the FFI's ``MockConsumer`` and needs no broker; the broker cases skip
-without Docker (``kafka_broker``).
+runs over the FFI's ``MockConsumer`` and needs no broker.
 """
 
 from __future__ import annotations
