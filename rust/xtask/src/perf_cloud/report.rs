@@ -21,10 +21,11 @@
 //! `###` and below, which renderers draw without a rule under them. Each test
 //! has a table with a row per metric, a column per client that ran and, after
 //! the clients, a Δ
-//! column per comparison giving a client's change against its librdkafka
-//! baseline: in the `rust` group Rust and Java each against librdkafka, in
-//! the `python` group each Rust-based client against the librdkafka-based one
-//! of its mode. Never Rust against Java. Every change is colored by the
+//! column per comparison giving a client's change against its baseline: in
+//! the `rust` group Rust and Java each against librdkafka, in the `python` and
+//! `dotnet` groups each Rust-based client against the librdkafka-based one of
+//! its mode, in the `javascript` group the Rust-based client against the
+//! librdkafka-based one and against KafkaJS. Never Rust against Java. Every change is colored by the
 //! metric's direction, with no legend and no tolerance:
 //!
 //! - 🟢 better: higher throughput or transactions/s, lower latency, CPU or
@@ -106,8 +107,8 @@ pub(crate) struct Comparison {
     header: &'static str,
 }
 
-/// The comparisons of a group, in column order. The baseline is always a
-/// librdkafka-based client.
+/// The comparisons of a group, in column order. The baseline is a
+/// librdkafka-based client, or KafkaJS.
 pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
     const fn c(candidate: Arm, baseline: Arm, header: &'static str) -> Comparison {
         Comparison { candidate, baseline, header }
@@ -124,10 +125,15 @@ pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
         c(Arm::DotnetSyncRust, Arm::DotnetSyncLibrdkafka, "Δ sync (Rust vs librdkafka)"),
         c(Arm::DotnetAsyncRust, Arm::DotnetAsyncLibrdkafka, "Δ async (Rust vs librdkafka)"),
     ];
+    const JAVASCRIPT: &[Comparison] = &[
+        c(Arm::JavascriptRust, Arm::JavascriptLibrdkafka, "Δ Rust vs librdkafka"),
+        c(Arm::JavascriptRust, Arm::JavascriptKafkajs, "Δ Rust vs KafkaJS"),
+    ];
     match group {
         Group::Rust => RUST,
         Group::Python => PYTHON,
         Group::Dotnet => DOTNET,
+        Group::Javascript => JAVASCRIPT,
     }
 }
 
@@ -137,6 +143,7 @@ fn title(group: Group) -> &'static str {
         Group::Rust => "Rust client performance results",
         Group::Python => "Python client performance results",
         Group::Dotnet => ".NET client performance results",
+        Group::Javascript => "JavaScript client performance results",
     }
 }
 
@@ -1466,6 +1473,45 @@ mod tests {
         assert_eq!(
             line_starting(&md, "| RSS (MiB) |"),
             "| RSS (MiB) | – | 100.0 | – | n/a | pending |"
+        );
+        assert_rectangular(&md);
+    }
+
+    /// The javascript group compares the Rust-based client with each of the
+    /// other two: one column each, after the clients'.
+    #[test]
+    fn markdown_compares_the_javascript_client_with_librdkafka_and_kafkajs() {
+        let results = vec![TestResult {
+            test: test("t javascript PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=0"),
+            arms: vec![
+                arm(
+                    Arm::JavascriptRust,
+                    Outcome::Passed,
+                    Some(metrics("javascript-rust", 2_000.0, 8.0)),
+                ),
+                arm(
+                    Arm::JavascriptLibrdkafka,
+                    Outcome::Passed,
+                    Some(metrics("javascript-librdkafka", 1_000.0, 16.0)),
+                ),
+                arm(
+                    Arm::JavascriptKafkajs,
+                    Outcome::Passed,
+                    Some(metrics("javascript-kafkajs", 4_000.0, 4.0)),
+                ),
+            ],
+        }];
+        let md = render(Group::Javascript, Group::Javascript.arms(), None, &results);
+        assert!(md.starts_with("# JavaScript client performance results"), "{md}");
+        assert!(
+            md.contains(
+                "| Metric | JavaScript (Rust) | JavaScript (librdkafka) | KafkaJS | Δ Rust vs librdkafka | Δ Rust vs KafkaJS |"
+            ),
+            "{md}"
+        );
+        assert_eq!(
+            line_starting(&md, "| Throughput (msg/s) |"),
+            "| Throughput (msg/s) | 2,000 | 1,000 | 4,000 | 🟢 +100.0% | 🔴 -50.0% |"
         );
         assert_rectangular(&md);
     }
