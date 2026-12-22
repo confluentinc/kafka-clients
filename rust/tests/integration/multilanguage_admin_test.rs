@@ -35,8 +35,7 @@ use crate::common::backend_factory::AdminBackendFactory;
 use crate::common::test_context::TestContext;
 use crate::multilanguage_admin_test;
 
-/// Admin config for the backend under test. `bootstrap` must be reachable from
-/// the backend (container listener for Python/C, host loopback for Rust).
+/// Admin config for the backend under test.
 fn admin_config(bootstrap: &str) -> HashMap<String, String> {
     HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap.to_string()),
@@ -47,8 +46,8 @@ fn admin_config(bootstrap: &str) -> HashMap<String, String> {
 /// Admin config for the backend under test, with the active protocol's security
 /// settings (TLS truststore / SASL) applied. Under PLAINTEXT the config is left
 /// unchanged.
-fn admin_config_for<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) -> HashMap<String, String> {
-    let mut config = admin_config(ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap()));
+fn admin_config_for(ctx: &TestContext) -> HashMap<String, String> {
+    let mut config = admin_config(ctx.protocol_bootstrap_servers());
     ctx.apply_security(&mut config);
     config
 }
@@ -66,7 +65,7 @@ fn admin_config_for<F: AdminBackendFactory>(factory: &F, ctx: &TestContext) -> H
 /// cases a single PLAINTEXT broker cannot).
 async fn create_and_close<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let admin = factory
-        .create(admin_config_for(factory, ctx))
+        .create(admin_config_for(ctx))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create admin client: {e}", factory.name()));
     assert_eq!(admin.name(), factory.name(), "backend label must match the factory");

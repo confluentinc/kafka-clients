@@ -1,0 +1,12 @@
+# JVM options of the test server, passed as `java @server.args`.
+# The heap is shared by the brokers of every live cluster.
+-Xms256m
+-Xmx3g
+-XX:+UseG1GC
+# A broker that runs out of memory must not leave a half-working server behind.
+-XX:+ExitOnOutOfMemoryError
+# ByteBuddyAgent.install() attaches to its own JVM to install the mock injectors.
+-XX:+EnableDynamicAgentLoading
+-Djdk.attach.allowAttachSelf=true
+-Dfile.encoding=UTF-8
+-Djava.awt.headless=true

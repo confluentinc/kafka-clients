@@ -16,12 +16,11 @@
 
 // The producer and the consumer over SASL/PLAIN, on SASL_PLAINTEXT and
 // SASL_SSL, and their authorization: runs only when the SASL broker's variables are set
-// (`make -C javascript test-integration-sasl` starts the broker, which runs
+// (`make -C javascript test-integration-sasl` starts a broker that runs
 // the StandardAuthorizer with admin as a super user; alice has only the ACLs
-// a test gives her, through kafka-acls.sh in the broker's container).
+// a test gives her, through Kafka's AclCommand).
 
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
 
 const { ExecutionError } = require('@confluentinc/kafka-javascript');
 const { KafkaFuture } = require('@confluentinc/kafka-javascript/common');
@@ -35,6 +34,7 @@ const {
 } = require('@confluentinc/kafka-javascript/common/errors');
 const { CloseOptions, KafkaConsumer } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, ProducerRecord, RecordMetadata } = require('@confluentinc/kafka-javascript/producer');
+const { HAS_TEST_SERVER, withTestServer } = require('../_test_server');
 const { createTopic, fetchRecords } = require('./_fetch_records');
 const {
   certPath,
@@ -50,13 +50,12 @@ const {
 const SASL_PLAINTEXT = process.env.KAFKA_SASL_PLAINTEXT_BOOTSTRAP_SERVERS;
 const SASL_SSL = process.env.KAFKA_SASL_SSL_BOOTSTRAP_SERVERS;
 const ADMIN = process.env.KAFKA_SASL_ADMIN_BOOTSTRAP_SERVERS;
-const CONTAINER = process.env.KAFKA_SASL_CONTAINER;
 const SKIP =
   SASL_PLAINTEXT && SASL_SSL && ADMIN && process.env.KAFKA_SECURITY_DIR
     ? false
     : 'KAFKA_SASL_PLAINTEXT_BOOTSTRAP_SERVERS, KAFKA_SASL_SSL_BOOTSTRAP_SERVERS, KAFKA_SASL_ADMIN_BOOTSTRAP_SERVERS or KAFKA_SECURITY_DIR is not set: no SASL broker';
 if (SKIP) console.log(`skipping the SASL integration tests: ${SKIP}`);
-const SKIP_ACLS = SKIP || (CONTAINER ? false : 'KAFKA_SASL_CONTAINER is not set: no broker container to run kafka-acls.sh in');
+const SKIP_ACLS = SKIP || (HAS_TEST_SERVER ? false : 'KAFKA_TEST_SERVER_ADDRESS is not set: no test server to run AclCommand');
 if (SKIP_ACLS && !SKIP) console.log(`skipping the authorization test: ${SKIP_ACLS}`);
 
 // Strings in every test that runs: the tests are skipped when one is unset.
@@ -83,21 +82,15 @@ function plain(protocol, username, password) {
 }
 
 /**
- * Runs kafka-acls.sh in the broker's container, over its PLAINTEXT listener
- * (ANONYMOUS, a super user), with `args`; returns its stdout. The listener
- * has the same port inside the container as outside, so the address the
- * tests use is the one the broker advertises to the tool too.
+ * Runs Kafka's AclCommand, what kafka-acls.sh runs, over the broker's
+ * PLAINTEXT listener (ANONYMOUS, a super user), with `args`; its stdout.
  *
  * @param {string[]} args
  */
-function kafkaAcls(args) {
-  const run = spawnSync(
-    'docker',
-    ['exec', /** @type {string} */ (CONTAINER), '/opt/kafka/bin/kafka-acls.sh', '--bootstrap-server', admin, ...args],
-    { encoding: 'utf8', timeout: 120000 },
-  );
-  assert.equal(run.status, 0, `kafka-acls.sh ${args.join(' ')}: ${run.stderr}`);
-  return run.stdout;
+async function kafkaAcls(args) {
+  const run = await withTestServer((server) => server.runTool('org.apache.kafka.tools.AclCommand', ['--bootstrap-server', admin, ...args]));
+  assert.equal(run.exit_code, 0, `AclCommand ${args.join(' ')}: ${run.stderr}`);
+  return String(run.stdout);
 }
 
 /**
@@ -107,11 +100,11 @@ function kafkaAcls(args) {
  * @param {string[]} resource
  */
 async function allowAlice(operation, resource) {
-  kafkaAcls(['--add', '--allow-principal', 'User:alice', '--operation', operation, ...resource]);
+  await kafkaAcls(['--add', '--allow-principal', 'User:alice', '--operation', operation, ...resource]);
   const deadline = Date.now() + 30000;
-  // kafka-acls.sh lists the operation by its AclOperation name (IDEMPOTENT_WRITE for IdempotentWrite).
+  // AclCommand lists the operation by its AclOperation name (IDEMPOTENT_WRITE for IdempotentWrite).
   const listed = `principal=User:alice, host=*, operation=${operation.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase()},`;
-  while (!kafkaAcls(['--list', ...resource]).includes(listed)) {
+  while (!(await kafkaAcls(['--list', ...resource])).includes(listed)) {
     assert.ok(Date.now() < deadline, `the broker does not list alice's ${operation} ACL`);
     await new Promise((resolve) => setTimeout(resolve, 500));
   }

@@ -2087,9 +2087,9 @@ mod tests {
     /// content → error (mirrors `channel_builders` / `SslFactory` validation).
     ///
     /// The `SASL_SSL`-with-*valid*-truststore happy path requires a real
-    /// parseable CA certificate, which is exercised in the Docker integration
-    /// test `tests/integration/sasl_ssl_consumer_test.rs` (it has access to the
-    /// `rcgen`/cluster-generated CA); here we cover the protocol-selection wiring
+    /// parseable CA certificate, which is exercised in the integration test
+    /// `tests/integration/sasl_ssl_consumer_test.rs` (it has access to the
+    /// cluster's CA); here we cover the protocol-selection wiring
     /// and the missing-ssl error branch without filesystem/cert dependencies.
     #[test]
     fn test_builder_selection() {

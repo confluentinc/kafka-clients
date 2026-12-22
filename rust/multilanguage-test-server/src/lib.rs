@@ -42,3 +42,11 @@
 pub mod proto {
     tonic::include_proto!("confluent.kafka.test");
 }
+
+/// Client stubs for the Kafka test server
+/// (`tools/kafka-test-server/src/main/proto/kafka_test_server.proto`): the
+/// clusters, tools and mock injector classes of the integration tests. The
+/// harness wraps them in `KafkaTestServer`, `KafkaCluster` and `MockInjector`.
+pub mod kafka_test_server {
+    tonic::include_proto!("confluent.kafka.testserver");
+}

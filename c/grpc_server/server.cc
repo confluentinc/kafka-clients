@@ -6868,8 +6868,7 @@ int main(int /*argc*/, char** /*argv*/) {
       return 1;
     }
   }
-  // Defaults to 127.0.0.1 because the server is unauthenticated. The Docker
-  // image sets GRPC_HOST=0.0.0.0 so it is reachable from outside the container.
+  // Defaults to 127.0.0.1 because the server is unauthenticated.
   std::string host = "127.0.0.1";
   if (const char* env = std::getenv("GRPC_HOST")) {
     host = env;
