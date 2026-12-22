@@ -47,6 +47,7 @@ import io.confluent.kafka.testserver.proto.WaitForReadyBrokersRequest;
 import io.grpc.Status;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.common.TopicPartitionReplica;
+import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.UnknownServerException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -182,6 +183,27 @@ class TestServerTest {
         assertFalse(Files.exists(logs));
         assertEquals(List.of(), server.list());
         ServerProcess.assertStatus(Status.Code.NOT_FOUND, () -> server.destroy(cluster));
+    }
+
+    @Test
+    void aClusterCanReplaceTheSaslUsers() throws Exception {
+        Cluster cluster = server.clusters.createCluster(CreateClusterRequest.newBuilder()
+                .setBrokers(1).setControllers(1).setCombined(true)
+                .putServerProperties("listener.name.sasl_plaintext.plain.sasl.jaas.config",
+                        "org.apache.kafka.common.security.plain.PlainLoginModule required user_alice=\"alice-secret\";")
+                .build());
+        Map<String, Object> config = Clients.config(cluster, SecurityProtocol.SECURITY_PROTOCOL_SASL_PLAINTEXT);
+        try (Admin admin = Admin.create(config)) {
+            ExecutionException error = assertThrows(ExecutionException.class,
+                    () -> admin.describeCluster().clusterId().get(30, TimeUnit.SECONDS));
+            assertInstanceOf(SaslAuthenticationException.class, error.getCause());
+        }
+        config.put("sasl.jaas.config", "org.apache.kafka.common.security.plain.PlainLoginModule required "
+                + "username=\"alice\" password=\"alice-secret\";");
+        try (Admin admin = Admin.create(config)) {
+            assertEquals(cluster.getClusterId(), admin.describeCluster().clusterId().get(30, TimeUnit.SECONDS));
+        }
+        server.destroy(cluster);
     }
 
     /** Windows refuses to rename or delete an open or memory-mapped file, which takes the log directory offline. */

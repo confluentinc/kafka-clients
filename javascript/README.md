@@ -93,7 +93,8 @@ make -C javascript test-typing       # dist/'s declarations type-check under --s
 make -C javascript format-check      # Prettier (make -C javascript format rewrites)
 make -C javascript check-api         # the interface check: dist/'s declarations and the exports
                                      # map against the API report in api/ (update-api records it)
-make -C javascript test-integration  # starts a scratch broker with docker, or uses
+make -C javascript test-integration  # starts the Kafka test server (tools/kafka-test-server,
+                                     # which needs a JDK 21), or uses
                                      # KAFKA_BOOTSTRAP_SERVERS when it is set
 ```
 

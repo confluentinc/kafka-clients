@@ -175,6 +175,12 @@ public final class TestCluster {
         props.put("unstable.api.versions.enable", "false");
         props.put("unstable.feature.versions.enable", "false");
 
+        // A cluster that needs other users than the one CreateCluster reports overrides these.
+        String jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"" + SASL_USERNAME
+                + "\" password=\"" + SASL_PASSWORD + "\" user_" + SASL_USERNAME + "=\"" + SASL_PASSWORD + "\";";
+        props.put("listener.name.sasl_plaintext.plain.sasl.jaas.config", jaas);
+        props.put("listener.name.sasl_ssl.plain.sasl.jaas.config", jaas);
+
         props.putAll(spec.serverProperties());
 
         StringBuilder protocols = new StringBuilder(CONTROLLER_LISTENER + ":PLAINTEXT,PLAINTEXT:PLAINTEXT");
@@ -186,10 +192,6 @@ public final class TestCluster {
         props.put("ssl.truststore.type", "PEM");
         props.put("ssl.truststore.certificates", certificates.caPem());
         props.put("sasl.enabled.mechanisms", "PLAIN");
-        String jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"" + SASL_USERNAME
-                + "\" password=\"" + SASL_PASSWORD + "\" user_" + SASL_USERNAME + "=\"" + SASL_PASSWORD + "\";";
-        props.put("listener.name.sasl_plaintext.plain.sasl.jaas.config", jaas);
-        props.put("listener.name.sasl_ssl.plain.sasl.jaas.config", jaas);
         return props;
     }
 

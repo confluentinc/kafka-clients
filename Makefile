@@ -128,8 +128,8 @@ build-javascript:
 	$(MAKE) -C javascript build
 
 # The Node.js client's static, unit and typing tests, its broker-backed test
-# against a scratch broker it starts with docker (or KAFKA_BOOTSTRAP_SERVERS
-# when set), then the gRPC multilanguage arm (see
+# against the Kafka test server it starts (or KAFKA_BOOTSTRAP_SERVERS when
+# set), then the gRPC multilanguage arm (see
 # test-integration-javascript), as python/'s and c/'s `test` end with theirs. The
 # build needs the devDependencies (`npm ci` in javascript/): typescript compiles
 # the library (javascript/src/**/*.ts -> javascript/dist/).

@@ -2148,12 +2148,12 @@ test.skip('the dropped send counts once in buffer-exhausted-total, as BufferPool
 // The situations below go beyond Java's own tests: what a JS caller can do
 // to the bytes, the headers, the callbacks and the producer's lifetime, and
 // what a failing broker does to them. They use the protocol helper's topic
-// creation and container control (_fetch_records.js); a test that pauses or
-// restarts the broker runs only when the Makefile started it.
+// creation (_fetch_records.js); a test that pauses or restarts the broker runs
+// only on a test server the Makefile started (../_test_server.js).
 
 const broker = require('./_fetch_records');
-const CONTAINER = broker.brokerContainer();
-const SKIP_CONTAINER = SKIP || CONTAINER === null;
+const CONTROL = require('../_test_server').brokerControl();
+const SKIP_CONTROL = SKIP || CONTROL === null;
 
 /**
  * A new topic with `partitions` partitions and `configs`, every partition led.
@@ -3001,20 +3001,20 @@ async function untilTaken(step) {
 );
 
 /**
- * Runs `body` with the broker container paused, unpausing it afterwards
- * whatever happens.
+ * Runs `body` with the broker paused, unpausing it afterwards whatever
+ * happens.
  *
  * @template T
  * @param {() => Promise<T>} body
  * @returns {Promise<T>}
  */
 async function withBrokerPaused(body) {
-  const container = /** @type {NonNullable<typeof CONTAINER>} */ (CONTAINER);
-  container.pause();
+  const control = /** @type {NonNullable<typeof CONTROL>} */ (CONTROL);
+  control.pause();
   try {
     return await body();
   } finally {
-    container.unpause();
+    control.unpause();
     await broker.waitForBroker(BOOTSTRAP);
   }
 }
@@ -3023,7 +3023,7 @@ async function withBrokerPaused(body) {
 // Kafka's TimeoutException("Expiring N record(s) for <tp>:<ms> ms has passed
 // since batch creation. The request has not been sent, or no server response
 // has been received yet."), once, through the callback and the future.
-(SKIP_CONTAINER ? test.skip : test)(
+(SKIP_CONTROL ? test.skip : test)(
   "with the broker paused, each pending record expires once with Java's TimeoutError text, flush() resolves, and later sends deliver",
   async () => {
     const topic = await newTopic('expiry');
@@ -3075,7 +3075,7 @@ async function withBrokerPaused(body) {
 // and delivery.timeout.ms allow, so the record lands once the broker answers.
 // With retries 0 the same failure fails the record at once, unretried, as
 // ProducerFailureHandlingTest's producers (retries 0) fail.
-(SKIP_CONTAINER ? test.skip : test)(
+(SKIP_CONTROL ? test.skip : test)(
   'a send whose request times out is retried and lands, counting record-retry-total; with retries 0 it fails at once',
   async () => {
     const { RetriableError } = require('@confluentinc/kafka-javascript/common/errors');
@@ -3187,7 +3187,7 @@ async function withBrokerPaused(body) {
 // KafkaProducer#close(Duration): waits up to the timeout for the records it
 // can send, then forces the close (Sender#forceClose aborts every incomplete
 // batch with KafkaException "Producer is closed forcefully.").
-(SKIP_CONTAINER ? test.skip : test)(
+(SKIP_CONTROL ? test.skip : test)(
   'a timed close with records the broker cannot take resolves after about its timeout and fails them, each callback once',
   async () => {
     const { KafkaError } = require('@confluentinc/kafka-javascript/common');
@@ -3225,7 +3225,7 @@ async function withBrokerPaused(body) {
 // No closed flag (JS conventions, Implementation over the FFI): close()
 // and [Symbol.asyncDispose] at once each go to the core, which tears down
 // once.
-(SKIP_CONTAINER ? test.skip : test)(
+(SKIP_CONTROL ? test.skip : test)(
   'close(), close() and [Symbol.asyncDispose]() at once, with sends, a flush() and a partitionsFor() in flight, all settle once',
   async () => {
     const topic = await newTopic('concurrent-close');
@@ -3274,22 +3274,30 @@ async function withBrokerPaused(body) {
 );
 
 // The idempotent producer across a broker restart: every awaited send lands
-// once, in send order, under one producer id with consecutive sequences.
-(SKIP_CONTAINER ? test.skip : test)(
+// once, in send order, under one producer id with consecutive sequences. The
+// broker stops while records are being sent, and starts again only after it is
+// down, so the records sent from then on have to cross the restart.
+(SKIP_CONTROL ? test.skip : test)(
   'an idempotent producer sending through a broker restart writes every record once, in send order, with consecutive sequences',
   async () => {
     const topic = await newTopic('restart');
     const producer = await producerKnowing({ 'enable.idempotence': true, acks: 'all', 'max.in.flight.requests.per.connection': 5 }, topic);
-    const container = /** @type {NonNullable<typeof CONTAINER>} */ (CONTAINER);
+    const control = /** @type {NonNullable<typeof CONTROL>} */ (CONTROL);
     try {
       const count = 10000;
       const callbacks = new Array(count).fill(0);
       /** @type {KafkaFuture<RecordMetadata>[]} */
       const futures = [];
       /** @type {Promise<void> | undefined} */
-      let restarting;
+      let stopping;
+      /** @type {Promise<void> | undefined} */
+      let starting;
       for (let i = 0; i < count; i++) {
-        if (i === 3000) restarting = container.restart(BOOTSTRAP);
+        if (i === 3000) stopping = control.stop();
+        if (i === 6000) {
+          await stopping;
+          starting = control.start();
+        }
         futures.push(
           await producer.send({
             record: new ProducerRecord({ topic, partition: 0, key: null, value: Buffer.from(String(i)) }),
@@ -3297,7 +3305,7 @@ async function withBrokerPaused(body) {
           }),
         );
       }
-      await restarting;
+      await starting;
       const metadata = await Promise.all(futures.map((f) => f.get({ timeout: 120000 })));
       assert.deepEqual(
         callbacks.filter((n) => n !== 1),
