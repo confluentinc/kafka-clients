@@ -85,11 +85,10 @@ fn ssl_authentication_io_error(message: &'static str, cause: rustls::Error) -> i
     )))
 }
 
-/// Maximum number of plaintext bytes coalesced into rustls per `write_vectored`/
-/// `write` call. Caps the amount of CPU work spent encrypting ahead of a TCP
-/// stall — once the kernel buffer fills, any encrypted data beyond this cap is
-/// wasted memcpy until the socket drains.
-const MAX_TLS_COALESCE: usize = 256 * 1024;
+/// Most slices handed to rustls in one call. Produce requests carry a header slice between two
+/// record batches, so a handful always covers the 64 KiB rustls accepts at a time (its default
+/// buffer limit); the slices left over go in the next pass of [`SslTransportLayer::write_srcs`].
+const MAX_WRITE_SLICES: usize = 8;
 
 /// Holds the (TCP, rustls) pair; boxed inside the `SslState` enum to avoid the
 /// large variant-size discrepancy that boxing `TlsStream` previously avoided.
@@ -145,8 +144,6 @@ pub struct SslTransportLayer {
     interest_ops: InterestOps,
     /// Cached peer address from the underlying TCP stream.
     peer_addr: Option<SocketAddr>,
-    /// Reusable buffer for coalescing IoSlice data before TLS encryption.
-    write_buf: Vec<u8>,
 }
 
 impl SslTransportLayer {
@@ -169,7 +166,6 @@ impl SslTransportLayer {
             connected: true,
             interest_ops: InterestOps::OP_READ,
             peer_addr,
-            write_buf: Vec::new(),
         }
     }
 
@@ -746,121 +742,88 @@ impl TransportLayer for SslTransportLayer {
         }
     }
 
-    /// Writes plaintext into the TLS layer (encrypted by rustls before being
-    /// sent). Encryption happens synchronously (no `await`); ciphertext is then
-    /// pushed to TCP non-blockingly via `write_tls`. WouldBlock on the TCP
-    /// write is fine — the unflushed ciphertext stays in the rustls output
-    /// buffer and `has_pending_writes()` returns `true` so the selector
-    /// re-registers `OP_WRITE`.
-    ///
-    /// The returned count is the number of plaintext bytes accepted in step 1
-    /// (capped at [`MAX_TLS_COALESCE`]). It does not reflect how many ciphertext
-    /// bytes actually reached the wire.
+    /// Writes plaintext into the TLS layer and the resulting ciphertext to the socket, without
+    /// awaiting; see [`write_srcs`](Self::write_srcs).
+    #[doc(alias = "org.apache.kafka.common.network.SslTransportLayer#write")]
     fn write<'a>(&'a mut self, src: &'a [u8]) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(async {
-            match &mut self.state {
-                SslState::Ready(c) => {
-                    let to_write = src.len().min(MAX_TLS_COALESCE);
-                    let accepted = c.conn.writer().write(&src[..to_write])?;
-                    Self::flush_tls(&c.tcp, &mut c.conn)?;
-                    Ok(accepted)
-                },
-                SslState::Handshaking(_) => {
-                    Err(io::Error::new(io::ErrorKind::WouldBlock, "TLS handshake not yet complete"))
-                },
-                SslState::Closed => Err(io::Error::new(io::ErrorKind::NotConnected, "transport layer is closed")),
-            }
-        })
+        Box::pin(async move { self.write_ready(&[io::IoSlice::new(src)]) })
     }
 
-    /// Vectored write that coalesces up to [`MAX_TLS_COALESCE`] bytes of
-    /// plaintext across `srcs` into rustls in a single call. Same encryption /
-    /// non-blocking flush semantics as [`write`](Self::write); returns the
-    /// number of plaintext bytes accepted by rustls.
+    /// Vectored [`write`](Self::write).
+    #[doc(alias = "org.apache.kafka.common.network.SslTransportLayer#write")]
     fn write_vectored<'a>(
         &'a mut self,
         srcs: &'a [io::IoSlice<'a>],
     ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(async move {
-            match &mut self.state {
-                SslState::Ready(c) => {
-                    if srcs.is_empty() {
-                        Self::flush_tls(&c.tcp, &mut c.conn)?;
-                        return Ok(0);
-                    }
-                    if srcs.len() == 1 {
-                        let buf = &srcs[0];
-                        let to_write = buf.len().min(MAX_TLS_COALESCE);
-                        let accepted = c.conn.writer().write(&buf[..to_write])?;
-                        Self::flush_tls(&c.tcp, &mut c.conn)?;
-                        return Ok(accepted);
-                    }
-                    let total: usize = srcs.iter().map(|s| s.len()).sum();
-                    let coalesce_limit = total.min(MAX_TLS_COALESCE);
-                    self.write_buf.clear();
-                    self.write_buf.reserve(coalesce_limit);
-                    let mut budget = coalesce_limit;
-                    for src in srcs {
-                        if budget == 0 {
-                            break;
-                        }
-                        let n = src.len().min(budget);
-                        self.write_buf.extend_from_slice(&src[..n]);
-                        budget -= n;
-                    }
-                    let accepted = c.conn.writer().write(&self.write_buf)?;
-                    Self::flush_tls(&c.tcp, &mut c.conn)?;
-                    Ok(accepted)
-                },
-                SslState::Handshaking(_) => {
-                    Err(io::Error::new(io::ErrorKind::WouldBlock, "TLS handshake not yet complete"))
-                },
-                SslState::Closed => Err(io::Error::new(io::ErrorKind::NotConnected, "transport layer is closed")),
-            }
-        })
+        Box::pin(async move { self.write_ready(srcs) })
     }
 
     /// Synchronous fast path for vectored writes — no `await`, no boxed future.
-    /// Same logic as `write_vectored` but issued inline; the selector calls
-    /// this in its hot path to avoid heap allocation on every send.
+    /// The selector calls this in its hot path to avoid heap allocation on every send.
     fn try_write_vectored(&mut self, srcs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        match &mut self.state {
-            SslState::Ready(c) => {
-                if srcs.is_empty() {
-                    Self::flush_tls(&c.tcp, &mut c.conn)?;
-                    return Ok(0);
-                }
-                if srcs.len() == 1 {
-                    let buf = &srcs[0];
-                    let to_write = buf.len().min(MAX_TLS_COALESCE);
-                    let accepted = c.conn.writer().write(&buf[..to_write])?;
-                    Self::flush_tls(&c.tcp, &mut c.conn)?;
-                    return Ok(accepted);
-                }
-                let total: usize = srcs.iter().map(|s| s.len()).sum();
-                let coalesce_limit = total.min(MAX_TLS_COALESCE);
-                self.write_buf.clear();
-                self.write_buf.reserve(coalesce_limit);
-                let mut budget = coalesce_limit;
-                for src in srcs {
-                    if budget == 0 {
-                        break;
-                    }
-                    let n = src.len().min(budget);
-                    self.write_buf.extend_from_slice(&src[..n]);
-                    budget -= n;
-                }
-                let accepted = c.conn.writer().write(&self.write_buf)?;
-                Self::flush_tls(&c.tcp, &mut c.conn)?;
-                Ok(accepted)
-            },
-            SslState::Handshaking(_) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            SslState::Closed => Err(io::Error::new(io::ErrorKind::NotConnected, "transport layer is closed")),
-        }
+        self.write_ready(srcs)
     }
 }
 
 impl SslTransportLayer {
+    /// The state check shared by the write methods, around [`write_srcs`](Self::write_srcs).
+    fn write_ready(&mut self, srcs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        match &mut self.state {
+            SslState::Ready(c) => Self::write_srcs(c, srcs),
+            SslState::Handshaking(_) => {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "TLS handshake not yet complete"))
+            },
+            SslState::Closed => Err(io::Error::new(io::ErrorKind::NotConnected, "transport layer is closed")),
+        }
+    }
+
+    /// Encrypts `srcs` and writes the ciphertext to the socket until all of it is accepted or the
+    /// socket is full, as Java's `SslTransportLayer#write(ByteBuffer[])` loops on
+    /// `flush(netWriteBuffer) && src.hasRemaining()`: the ciphertext of the previous pass has to
+    /// leave before more plaintext is encrypted, so no work is done ahead of a stalled socket.
+    ///
+    /// rustls takes the slices as they are. Copying them into one buffer first would repeat the
+    /// copy of whatever exceeds rustls's buffer limit on every call.
+    ///
+    /// Returns the number of plaintext bytes accepted, 0 when the socket has no room. Ciphertext
+    /// the socket did not take stays in rustls (`has_pending_writes()` is then `true`, so the
+    /// selector keeps `OP_WRITE`).
+    fn write_srcs(c: &mut SslConnection, srcs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let mut accepted = 0;
+        // The first slice with bytes left, and how many of its bytes were accepted.
+        let (mut index, mut offset) = (0, 0);
+        loop {
+            Self::flush_tls(&c.tcp, &mut c.conn)?;
+            while index < srcs.len() && offset == srcs[index].len() {
+                index += 1;
+                offset = 0;
+            }
+            if index == srcs.len() || c.conn.wants_write() {
+                return Ok(accepted);
+            }
+            let mut slices = [io::IoSlice::new(&[]); MAX_WRITE_SLICES];
+            let mut count = 0;
+            for (slice, src) in slices.iter_mut().zip(&srcs[index..]) {
+                *slice = io::IoSlice::new(if count == 0 { &src[offset..] } else { src });
+                count += 1;
+            }
+            let mut written = c.conn.writer().write_vectored(&slices[..count])?;
+            if written == 0 {
+                return Ok(accepted);
+            }
+            accepted += written;
+            while written > 0 {
+                let consumed = written.min(srcs[index].len() - offset);
+                written -= consumed;
+                offset += consumed;
+                if offset == srcs[index].len() {
+                    index += 1;
+                    offset = 0;
+                }
+            }
+        }
+    }
+
     /// Pushes pending ciphertext from rustls's output buffer to the TCP socket
     /// without ever awaiting. Stops at the first `WouldBlock` (kernel buffer
     /// full) or when rustls has nothing more to send.
@@ -894,6 +857,12 @@ struct TryWriteAdapter<'a>(&'a TcpStream);
 impl io::Write for TryWriteAdapter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.try_write(buf)
+    }
+
+    /// One system call for all the TLS records rustls has ready (one buffer each); the default
+    /// implementation writes the first only.
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.0.try_write_vectored(bufs)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1414,7 +1383,7 @@ pub(crate) mod tests {
         complete_handshake(&mut transport).await.expect("handshake failed");
 
         // Spam writes until rustls retains pending ciphertext (i.e. TCP backpressure hit).
-        let payload = vec![0xABu8; MAX_TLS_COALESCE];
+        let payload = vec![0xABu8; 256 * 1024];
         let mut iterations = 0;
         let mut saw_pending = false;
         while iterations < 64 {
