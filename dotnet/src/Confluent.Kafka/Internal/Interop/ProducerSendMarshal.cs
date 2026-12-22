@@ -118,6 +118,7 @@ internal static unsafe class ProducerSendMarshal
         in SerializedProducerRecord record,
         ref SendPins pins,
         DeliveryState state,
+        IntPtr syncCallback,
         NativeMethods.ProducerSendCallback handOver,
         IntPtr opaque,
         ref IntPtr outErr)
@@ -132,7 +133,23 @@ internal static unsafe class ProducerSendMarshal
 
         try
         {
-            IntPtr callback = state.Register();
+            IntPtr callback;
+            if (syncCallback != IntPtr.Zero)
+            {
+                // The shared synchronous handle: the record carries its state's ticket as its opaque.
+                NativeMethods.ProducerRecordSetOpaque(nativeRecord, state.Ticket(), ref outErr);
+                if (outErr != IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                callback = syncCallback;
+            }
+            else
+            {
+                callback = state.Register();
+            }
+
             NativeMethods.ProducerSendWithCallbackCb(producer, nativeRecord, callback, IntPtr.Zero, handOver, opaque);
         }
         finally

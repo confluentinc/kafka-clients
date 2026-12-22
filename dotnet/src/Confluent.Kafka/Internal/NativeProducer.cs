@@ -89,6 +89,10 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     private Task _serializersDisposed = Task.CompletedTask;
     private int _closed;
     private int _outstanding;
+
+    // Set by the first send with an IAsyncCallback: from then on every send of this producer takes the queued
+    // per-record callback, so its completions keep waiting behind a running async callback.
+    private int _asyncCallbackSeen;
     private Action? _onTornDown;
 
     private NativeProducer(
@@ -347,8 +351,16 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             AsyncDeliveryState state = new AsyncDeliveryState(
                 _reporter, callback, asyncCallback, record.Topic, record.Partition ?? -1, cancellationToken);
             HoldOrKeep(state);
+            if (asyncCallback is not null)
+            {
+                Volatile.Write(ref _asyncCallbackSeen, 1);
+            }
+
+            IntPtr syncCallback = asyncCallback is null && Volatile.Read(ref _asyncCallbackSeen) == 0
+                ? _syncCallback
+                : IntPtr.Zero;
             IntPtr outErr = IntPtr.Zero;
-            if (!state.Send(_handle, in record, ref outErr))
+            if (!state.Send(_handle, in record, syncCallback, ref outErr))
             {
                 KafkaException.ThrowIfFfiFailed(ref outErr);
                 throw new InvalidOperationException(RecordNotBuilt);

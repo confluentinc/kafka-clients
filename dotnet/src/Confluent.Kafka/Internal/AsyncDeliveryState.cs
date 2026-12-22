@@ -55,14 +55,17 @@ internal sealed class AsyncDeliveryState : DeliveryState
         _cancellationToken = cancellationToken;
     }
 
-    internal bool Send(SafeProducerHandle producer, in SerializedProducerRecord record, ref IntPtr outErr)
+    internal bool Send(SafeProducerHandle producer, in SerializedProducerRecord record, ref IntPtr outErr) =>
+        Send(producer, in record, IntPtr.Zero, ref outErr);
+
+    internal bool Send(SafeProducerHandle producer, in SerializedProducerRecord record, IntPtr syncCallback, ref IntPtr outErr)
     {
         _handOver = GCHandle.Alloc(this);
         bool sent;
         try
         {
             sent = ProducerSendMarshal.SendWithHandOver(
-                producer, in record, ref _pins, this, s_handOver, GCHandle.ToIntPtr(_handOver), ref outErr);
+                producer, in record, ref _pins, this, syncCallback, s_handOver, GCHandle.ToIntPtr(_handOver), ref outErr);
         }
         catch
         {
