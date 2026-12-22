@@ -1624,7 +1624,8 @@ file holding the client certificate chain and its private key) or inline
 (`ssl.truststore.certificates`, `ssl.keystore.certificate.chain` with
 `ssl.keystore.key`). SASL credentials go in `sasl.jaas.config`, as in Java's
 clients, or in `sasl.username` and `sasl.password`, as in librdkafka (one form,
-not both):
+not both). The mechanism is named by `sasl.mechanism` or by librdkafka's
+`sasl.mechanisms`:
 
 <!-- snippet: fragment -->
 ```js
@@ -1642,7 +1643,7 @@ const producer = new KafkaProducer({
 
 Limitations: of the SASL mechanisms, only `PLAIN` is supported (any other,
 Java's `GSSAPI` default included, fails the configuration with a
-`ConfigError`), so `sasl.mechanism` must be set under `SASL_*`. Keys and
+`ConfigError`), so the mechanism (`sasl.mechanism` or `sasl.mechanisms`) must be set under `SASL_*`. Keys and
 certificates must be PEM (no JKS or PKCS12), and encrypted private keys are
 rejected. `SslConfigs.DEFAULT_SSL_KEYSTORE_TYPE` / `DEFAULT_SSL_TRUSTSTORE_TYPE`
 are Java's `JKS`; the client's own default is `PEM`. A password-type value of
