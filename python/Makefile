@@ -122,8 +122,7 @@ verify-except-grpc-arm: test-except-grpc-arm
 verify-macos: test-unit
 	$(MAKE) test-integration
 
-# Unit tests only (pytest test/unit). The gRPC multilanguage arm runs on Linux
-# only; this is what the macOS verify job runs.
+# Unit tests only (pytest test/unit).
 test-unit: build
 	pip install .[dev] || pip install --no-dependencies .[dev]
 	$(call selected_run,--section python.unit --default test/unit -- python -m pytest {} -v)

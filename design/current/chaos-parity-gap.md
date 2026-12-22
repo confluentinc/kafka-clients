@@ -3,7 +3,7 @@
 Status: living checklist · Date: 2026-09-04 (code-level audit) · Owner: Pranav Rathi
 
 Compares our chaos / fault-injection harness (`tests/chaos/`,
-`tests/common/broker_control.rs`) against librdkafka's
+`tests/chaos/broker_control.rs`) against librdkafka's
 `tests/chaos/chaos.py` on the `dev_kip-932_chaos-test-harness` branch.
 Legend: ✅ done · 🟡 partial · ❌ missing · ⏸ deferred by scope decision.
 

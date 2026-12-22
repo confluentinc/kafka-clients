@@ -593,7 +593,7 @@ everything else to the controller or least-loaded node), and log-dir requests
 fan out per broker. `describe_replica_log_dirs` is built on
 `DescribeLogDirsRequest` and reshaped into current/future-dir `ReplicaLogDirInfo`.
 The log-dirs integration suite drives a real cross-directory replica move
-against a broker fixture with two `KAFKA_LOG_DIRS`.
+against a broker fixture with two log directories.
 
 ## Elections, reassignments, offsets
 

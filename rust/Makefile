@@ -39,7 +39,7 @@ CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.ex
 	test-integration-grpc-python test-integration-grpc-c test-integration-grpc-dotnet \
 	test-integration-grpc-dotnet-aot test-integration-admin-examples-dotnet \
 	test-integration-grpc-js chaos-javascript \
-	test-integration-perf test-integration-perf-macos producer-perf-test verify verify-macos test-server \
+	test-integration-perf test-integration-perf-macos producer-perf-test verify verify-macos test-server test-kafka-test-server \
 	format-check check-generated lint clippy-default-features test-ssl-factory-default-features doc-check package-check check-api-compat audit bump-version install-rust-analyzer clean
 
 build:
@@ -127,6 +127,10 @@ build-tests-all-features:
 test-server:
 	cd ../tools/kafka-test-server && ./gradlew --quiet installDist $(if $(KAFKA_VERSION),-PkafkaVersion=$(KAFKA_VERSION))
 
+# The test server's own tests.
+test-kafka-test-server:
+	cd ../tools/kafka-test-server && ./gradlew --quiet test $(if $(KAFKA_VERSION),-PkafkaVersion=$(KAFKA_VERSION))
+
 test: build
 	# --workspace, not the root package alone: `cargo test` from the root only
 	# builds and tests `confluent-kafka-rust`, so `generator` (the wire-protocol
@@ -182,6 +186,7 @@ test: build
 test-all-features: build-tests-all-features test-server
 	$(CARGO_TEST) --all-features -- --skip __grpc
 	$(CARGO_TEST) -p xtask -p generator
+	$(MAKE) test-kafka-test-server
 
 # Functional integration tests only. The performance tests live in their own
 # `performance` cargo test target (tests/performance/main.rs), so `--test

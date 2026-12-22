@@ -2517,7 +2517,7 @@ crate::multilanguage_test!(test_close_flushes_pending, close_flushes_pending_inn
 crate::multilanguage_test!(test_close, close_inner, producer_send_cluster_config());
 
 // `kafka.api.SslProducerSendTest`: the `BaseProducerSendTest` bodies over the
-// SSL listener, on every backend (`SendTestSecurity::apply_for`); the
+// SSL listener, on every backend (`SendTestSecurity::producer_config`); the
 // verification consumer and the admin stay native.
 
 /// `SslProducerSendTest.testSendOffset`.

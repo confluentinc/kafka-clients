@@ -54,7 +54,7 @@ reflection is on: `grpcurl -plaintext 127.0.0.1:<port> list`.
 | `CreateCluster` | starts a cluster and waits until its brokers are ready; returns its `id`, addresses, CA certificate and SASL credentials | `INVALID_ARGUMENT`; `INTERNAL` if it does not start |
 | `DestroyCluster(id)` | stops it and deletes its data | `NOT_FOUND` |
 | `ListClusters()` | every live cluster | — |
-| `ShutdownBroker(id, node_id)`, `StartBroker(id, node_id)` | a clean stop, and a start with the same addresses and data | `NOT_FOUND`; `FAILED_PRECONDITION` if already so, or for combined nodes |
+| `ShutdownBroker(id, node_id)`, `StartBroker(id, node_id)` | a clean stop, and a start with the same addresses and data | `NOT_FOUND`; `FAILED_PRECONDITION` if already so, or for any node of a combined cluster |
 | `WaitForReadyBrokers(id, timeout_ms)` | waits until every running broker sees exactly the running ones | `NOT_FOUND`; `DEADLINE_EXCEEDED` |
 
 - Node ids are the test kit's: brokers from 0, dedicated controllers from 3000. In a combined

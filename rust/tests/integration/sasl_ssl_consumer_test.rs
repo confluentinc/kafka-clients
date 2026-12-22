@@ -69,9 +69,9 @@ fn plain_jaas_config(username: &str, password: &str) -> String {
 }
 
 /// Single-broker cluster with KIP-848 (`group.protocol=consumer`) enabled.
-/// The cluster always exposes the SASL_SSL listener on port 9097
-/// (see `tests/common/kafka_cluster.rs`); replication factor is 1 for a
-/// single broker.
+/// The cluster always exposes a SASL_SSL listener (see
+/// `tests/common/kafka_cluster.rs`); replication factor is 1 for a single
+/// broker.
 fn cluster_config_sasl_ssl_kip848() -> ClusterConfig {
     let mut props = BTreeMap::new();
     props.insert(
@@ -88,7 +88,7 @@ fn cluster_config_sasl_ssl_kip848() -> ClusterConfig {
     cfg
 }
 
-/// Build a SASL_SSL `ConsumerConfig` (PLAIN, KIP-848) against port 9097.
+/// Build a SASL_SSL `ConsumerConfig` (PLAIN, KIP-848) against the SASL_SSL listener.
 fn make_sasl_ssl_consumer_config(
     bootstrap: &str,
     group_id: &str,

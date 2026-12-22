@@ -155,14 +155,16 @@ build-dotnet: rust-lib
 # test selection's `dotnet.solution` narrows it further. The build always runs.
 DOTNET_TEST_FILTER ?=
 
+# The Kafka test server is for the integration tests, so it is built only when no
+# filter leaves them out.
 test-dotnet: build-dotnet
-	$(call selected_run,--section dotnet.solution -- $(MAKE) -C $(RUST_PROJECT_ROOT) test-server)
+	$(if $(DOTNET_TEST_FILTER),,$(call selected_run,--section dotnet.solution -- $(MAKE) -C $(RUST_PROJECT_ROOT) test-server))
 	$(call selected_run,--section dotnet.solution --dotnet --dotnet-filter '$(DOTNET_TEST_FILTER)' -- $(DOTNET) test -c $(DOTNET_CONFIG) $(CARGO_PROFILE_PROP) -f net10.0 $(SOLUTION) {})
 	$(MAKE) test-soak-dotnet
 
 # test-dotnet without the integration tests (the unit and soak tests still run),
-# for macOS, where Python's job also runs only its unit tests, so the
-# broker-backed tests run on Linux only.
+# for macOS, where Python's job also runs only its unit tests: this binding's
+# own broker-backed tests run on Linux and Windows.
 test-dotnet-macos:
 	$(MAKE) DOTNET_TEST_FILTER='FullyQualifiedName!~Confluent.Kafka.IntegrationTests' test-dotnet
 

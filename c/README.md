@@ -95,8 +95,11 @@ cd build && ctest --output-on-failure
 
 The C arm of the multilanguage integration suite (`__grpc_c`) runs the Rust
 test harness against `grpc_server/`; `make test-integration` builds the server
-and runs it. The brokers come from the Java test server in
-`tools/kafka-test-server`, which needs a JDK 21 or later.
+and runs it, which needs CMake and the gRPC C++ and protobuf development
+packages (`libgrpc++-dev`, `libprotobuf-dev`, `protobuf-compiler`,
+`protobuf-compiler-grpc` and `pkg-config` on Ubuntu).
+The brokers come from the Java test server in `tools/kafka-test-server`, which
+needs a JDK 21 or later.
 
 ## Make targets
 
@@ -108,7 +111,7 @@ first. Run it here, or as `make -C c <target>` from the repository root:
 make build                # cmake configure + build into build/
 make test                 # test-unit, then test-integration
 make test-unit            # ctest only
-make test-integration     # gRPC server + the __grpc_c arm (needs a JDK)
+make test-integration     # gRPC server + the __grpc_c arm (needs gRPC C++ and a JDK)
 make test-integration-ssl # the same over SSL (also -sasl-ssl)
 make verify               # what CI runs on Linux; verify-macos on macOS
 make producer-perf-test   # env-driven benchmark on the release library (needs a broker)

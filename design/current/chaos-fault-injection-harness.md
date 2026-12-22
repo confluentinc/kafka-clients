@@ -103,7 +103,7 @@ tests/chaos/             # NEW test binary (own [[test]] target, feature-gated)
 xtask/src/main.rs        # NEW: `xtask chaos [--scenario …]` subcommand -> runs the test target
 ```
 
-`broker_control.rs` lives in `tests/common/` (not `src/`) because it is
+`broker_control.rs` lives in `tests/chaos/` (not `src/`) because it is
 test-only infrastructure — it is **not** a translated Java class and must not
 leak into the shipped client (DoD #7: no non-Java structs in `src/`). The chaos
 harness likewise is test code, so its orchestration types are exempt from the

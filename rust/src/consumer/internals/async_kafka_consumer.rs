@@ -17203,9 +17203,9 @@ mod tests {
     /// zero interval), `poll()` loops without blocking. It must still yield
     /// every iteration, or it monopolises its tokio worker: on a
     /// `current_thread` runtime a co-scheduled task would not run until
-    /// `poll()` returns. In the integration harness that task was the
-    /// `BrokerProxy` forwarding the very heartbeat response the spin was
-    /// waiting for, so every first join stalled for the 30 s request timeout.
+    /// `poll()` returns. When that task was a proxy forwarding the very heartbeat
+    /// response the spin was waiting for, every first join stalled for the
+    /// 30 s request timeout.
     ///
     /// Mutation check: without the `yield_now` in `poll_inner` the spawned
     /// task has not run at all by the time `poll()` returns 300 ms later, and

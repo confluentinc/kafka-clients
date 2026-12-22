@@ -2007,8 +2007,7 @@ fn comparable_config(config: &Config) -> Config {
 // last of them. Same Java sources, same bounds, same failure messages.
 // ---------------------------------------------------------------------------
 
-/// Admin config for the backend under test. `bootstrap` must be reachable from
-/// the backend: see [`bootstrap_for`].
+/// Admin config for the backend under test, which connects to `bootstrap`.
 ///
 /// The timeouts match `admin_topics_test`'s original `admin_for`, which every
 /// converted scenario inherits.

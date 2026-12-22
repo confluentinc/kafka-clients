@@ -997,7 +997,8 @@ Cargo features: `integration-tests`, `multilanguage-tests`, `ffi`.
   above understates the suite.
 - Infrastructure lives in `tests/common/`: `ClusterConfig`, `ClusterPool`,
   `KafkaCluster`, `TestContext`, `BackendFactory` / `BackendPool`, and
-  `test_certs` for certificate generation.
+  `kafka_test_server` for the Java test server, which runs the clusters and
+  generates their certificates.
 - The `performance` target is `test = false` in `Cargo.toml`, so latency
   budgets never run under full-suite load. Invoke it explicitly.
 
