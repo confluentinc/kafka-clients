@@ -16,16 +16,29 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
   password; they print `[hidden]` in its place: "Invalid login module control
   flag '[hidden]' in JAAS config" and "Value not specified for key '[hidden]'
   in JAAS config".
-- `sasl.jaas.config` names the PLAIN login module
-  `common.security.plain.PlainLoginModule`, its Rust module path written with
-  dots. Java's class name,
-  `org.apache.kafka.common.security.plain.PlainLoginModule`, is rejected.
-  Earlier releases did not read the name, so a value written for Java's
-  clients worked; it now fails the client's constructor with "No LoginModule found
-  for org.apache.kafka.common.security.plain.PlainLoginModule". Remove
-  `org.apache.kafka.` from the name.
-- Under a SASL security protocol, a client built without `sasl.jaas.config`
-  fails its constructor with Java's message, "Could not find a 'KafkaClient'
+- `sasl.jaas.config` names the PLAIN login module by Java's class name,
+  `org.apache.kafka.common.security.plain.PlainLoginModule`, so a value
+  written for Java's clients works unchanged. Earlier releases did not read
+  the name; a value that names another module now fails the client's
+  constructor with "No LoginModule found for <name>".
+- New configuration keys `sasl.username` and `sasl.password`, as in
+  librdkafka: the credentials of SASL/PLAIN, in place of `sasl.jaas.config`,
+  which stays for compatibility with Java's clients. Set both: one without
+  the other fails `ProducerConfig::new`, `ConsumerConfig::new` and
+  `AdminClientConfig::new` (and so the clients' constructors) with
+  `ConfigError` "sasl.username and sasl.password must be set", as in
+  librdkafka. Set one form: either key next to `sasl.jaas.config` fails them
+  with "sasl.username and sasl.password cannot be set together with
+  sasl.jaas.config". Both values
+  are trimmed, as every configuration value is, and the client's
+  configuration log prints `[hidden]` for both. The mechanism is still named
+  by Java's `sasl.mechanism`: librdkafka's `sasl.mechanisms` is not read, so
+  a configuration that sets only that key fails with "Invalid value GSSAPI
+  for configuration sasl.mechanism: only PLAIN is supported by this client",
+  `GSSAPI` being the default.
+- Under a SASL security protocol, a client built with neither
+  `sasl.jaas.config` nor `sasl.username` and `sasl.password` fails its
+  constructor with Java's message, "Could not find a 'KafkaClient'
   entry in the JAAS configuration. System property
   'java.security.auth.login.config' is not set".
 - A PLAIN login module without a `username` or a `password` no longer fails

@@ -755,15 +755,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 props.insert(k.trim().to_string(), v.trim().to_string());
             }
         }
-        // The file is in Java's form, because the Java load generator and
-        // kafka-topics.sh read it too, so its login module is Java's class
-        // name. This client names a login module by its Rust module path,
-        // which is that name without `org.apache.kafka.`.
-        if let Some(jaas) = props.get_mut("sasl.jaas.config")
-            && let Some(module) = jaas.strip_prefix("org.apache.kafka.")
-        {
-            *jaas = module.to_string();
-        }
         println!("Client config: loaded {path} (SASL/SSL etc.)");
     }
     println!(
