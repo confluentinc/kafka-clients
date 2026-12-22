@@ -276,6 +276,34 @@ def test_sasl_username_and_password_are_checked_by_the_core() -> None:
         "sasl.username and sasl.password cannot be set together with sasl.jaas.config")
 
 
+def test_sasl_mechanisms_is_read_as_sasl_mechanism() -> None:
+    # sasl.mechanisms is librdkafka's name for sasl.mechanism. It is not a
+    # Java key, so the binding passes it through as an unknown key and the
+    # core reads it as sasl.mechanism: alone it names the mechanism, and
+    # beside sasl.mechanism it must name the same one.
+    from confluent_kafka.common.config import ConfigError
+    from confluent_kafka.producer import KafkaProducer
+
+    sasl = {"bootstrap.servers": "localhost:1",
+            "security.protocol": "SASL_PLAINTEXT"}
+    with pytest.raises(ConfigError) as exc:
+        KafkaProducer(configs={**sasl, "sasl.mechanisms": "SCRAM-SHA-256"})
+    assert str(exc.value) == (
+        "Invalid value SCRAM-SHA-256 for configuration sasl.mechanism: "
+        "only PLAIN is supported by this client")
+    with pytest.raises(ConfigError) as exc:
+        KafkaProducer(configs={**sasl,
+                               "sasl.mechanisms": "PLAIN",
+                               "sasl.username": "alice"})
+    assert str(exc.value) == "sasl.username and sasl.password must be set"
+    with pytest.raises(ConfigError) as exc:
+        KafkaProducer(configs={**sasl,
+                               "sasl.mechanism": "PLAIN",
+                               "sasl.mechanisms": "SCRAM-SHA-256"})
+    assert str(exc.value) == (
+        "sasl.mechanism and sasl.mechanisms cannot name different mechanisms")
+
+
 def test_an_undefined_ssl_password_is_reported_as_unused() -> None:
     # The core leaves ssl.keystore.password undefined (PEM is its only store
     # format, and Java rejects a store password with PEM), so a value set for
