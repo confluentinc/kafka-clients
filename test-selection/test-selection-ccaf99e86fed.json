@@ -1,0 +1,38 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M python/pyproject.toml"
+  ],
+  "created": 1797941469,
+  "head": "ccaf99e86fede4fabc57c96645990f4d57db774d",
+  "merge_base": "488d75116faeb2fd6e31ba442183d222ef410bc7",
+  "python": {
+    "grpc": [],
+    "integration": [],
+    "performance": [],
+    "soak": [],
+    "static": [],
+    "typecheck": [],
+    "unit": [],
+    "verifiable_clients": []
+  },
+  "reasons": {
+    "python.grpc": "The Python gRPC Dockerfiles copy python/pyproject.toml to build the binding these gRPC tests run against.",
+    "python.integration": "pyproject.toml is a build file, and its dev extras (pytest, testcontainers) are installed into the venv these tests run in.",
+    "python.performance": "pyproject.toml is a build file, and its dev extras are installed into the venv these tests run in.",
+    "python.soak": "pyproject.toml is a build file, and soak/build.sh pip-installs the package from it.",
+    "python.static": "pyproject.toml is a build file, and its dev extras are installed into the venv these tests run in.",
+    "python.typecheck": "The change pins the mypy version that runs `mypy --strict` over confluent_kafka.",
+    "python.unit": "pyproject.toml is a build file, and its dev extras are installed into the venv every Python test runs in.",
+    "python.verifiable_clients": "pyproject.toml is a build file, and this suite's make target also runs the pinned mypy --strict over verifiable_clients.",
+    "rust.xtask": "bump_version and error_hierarchy tests read the real python/pyproject.toml (the project version and the packages list)."
+  },
+  "rust": {
+    "xtask": [
+      "bump_version::",
+      "error_hierarchy::"
+    ]
+  },
+  "tree": "cc743887d49f13c8efb257ba3407b897652f2750",
+  "version": 2
+}
