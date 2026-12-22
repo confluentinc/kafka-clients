@@ -47,6 +47,13 @@ internal class DeliveryState
 
     private static readonly NativeMethods.CallbackOnCompletion s_onCompletion = OnCompletion;
 
+    private static readonly NativeMethods.CallbackOnCompletionSync s_onSyncCompletion = OnSyncCompletion;
+
+    // Set on the thread running a synchronous delivery callback (the producer's I/O task, or the sending thread for a
+    // record refused inside its send), so the producer treats a call from it as one from a callback.
+    [ThreadStatic]
+    private static bool s_inSyncCallback;
+
     private static readonly Action<Task, object?> s_onAsyncCallbackEnded = OnAsyncCallbackEnded;
 
     private readonly DeliveryReporter _reporter;
@@ -123,6 +130,39 @@ internal class DeliveryState
         }
 
         return callback;
+    }
+
+    // Whether the calling thread is inside a synchronous delivery callback.
+    internal static bool InSyncCallback => s_inSyncCallback;
+
+    // The producer's one synchronous callback handle, which every record sent with it shares; each record tells its
+    // state through its opaque (Ticket), read back from the metadata on completion.
+    internal static IntPtr NewSyncCallback()
+    {
+        IntPtr outErr = IntPtr.Zero;
+        IntPtr callback = NativeMethods.CallbackNewSync(IntPtr.Zero, s_onSyncCompletion, ref outErr);
+        KafkaException.ThrowIfFfiFailed(ref outErr);
+        return callback;
+    }
+
+    // Records still in flight keep the function and their own opaque, so the handle may go before they complete.
+    internal static void DestroySyncCallback(IntPtr callback)
+    {
+        if (callback == IntPtr.Zero)
+        {
+            return;
+        }
+
+        IntPtr outErr = IntPtr.Zero;
+        NativeMethods.CallbackDestroy(callback, ref outErr);
+        FreeError(outErr);
+    }
+
+    // The record's opaque for the synchronous callback: the handle that finds this state again, freed by Release.
+    internal IntPtr Ticket()
+    {
+        _self = GCHandle.Alloc(this);
+        return GCHandle.ToIntPtr(_self);
     }
 
     internal void HoldProducer(SafeProducerHandle producer) => _producer = producer;
@@ -243,6 +283,80 @@ internal class DeliveryState
         catch (Exception)
         {
             // Never unwind into native.
+        }
+    }
+
+    // Called by the producer where the record completes (its I/O task, or inside the send that refused the record):
+    // runs the user's callback there, then completes the future, as Java's ProducerBatch fires its thunks before
+    // done(). A callback's throw is stored in `outErr` for the producer, which logs it or lets it leave the send.
+    private static void OnSyncCompletion(IntPtr self, IntPtr metadata, IntPtr error, IntPtr outErr)
+    {
+        try
+        {
+            IntPtr readErr = IntPtr.Zero;
+            IntPtr ticket = NativeMethods.RecordMetadataOpaque(metadata, ref readErr);
+            FreeError(readErr);
+            if (ticket != IntPtr.Zero)
+            {
+                ((DeliveryState)GCHandle.FromIntPtr(ticket).Target!).ArriveSync(metadata, error, outErr);
+            }
+        }
+        catch (Exception)
+        {
+            // Never unwind into native.
+        }
+    }
+
+    private void ArriveSync(IntPtr metadata, IntPtr error, IntPtr outErr)
+    {
+        _failure = FailureOf(error);
+        try
+        {
+            _delivered = RecordMetadataMarshal.CopyOut(metadata);
+        }
+        catch (Exception unreadable)
+        {
+            _delivered = new RecordMetadata(_topic, _partition, -1L, -1L, -1, -1);
+            _failure ??= unreadable;
+        }
+
+        IntPtr report = IntPtr.Zero;
+        bool outer = s_inSyncCallback;
+        s_inSyncCallback = true;
+        try
+        {
+            if (_callback is not null)
+            {
+                try
+                {
+                    _callback.OnCompletion(_delivered, _failure);
+                }
+                catch (Exception thrown)
+                {
+                    report = ReportOf(thrown, CallbackThrew);
+                }
+            }
+        }
+        finally
+        {
+            s_inSyncCallback = outer;
+            try
+            {
+                CompleteFuture();
+            }
+            finally
+            {
+                if (report != IntPtr.Zero && outErr != IntPtr.Zero)
+                {
+                    Marshal.WriteIntPtr(outErr, report);
+                }
+                else
+                {
+                    FreeError(report);
+                }
+
+                Release();
+            }
         }
     }
 

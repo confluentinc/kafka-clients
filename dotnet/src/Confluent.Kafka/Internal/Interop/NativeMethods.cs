@@ -1090,6 +1090,23 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_producer_Callback_new_async_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr CallbackNew(IntPtr self, CallbackOnCompletion onCompletion, ref IntPtr outErr);
 
+    // The synchronous form: one handle serves every record, each telling its own context through the record's opaque,
+    // and the producer calls it where the record completes, on its I/O task; `outErr` is a `kafka_common_Error_t **`.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void CallbackOnCompletionSync(IntPtr self, IntPtr metadata, IntPtr error, IntPtr outErr);
+
+    [DllImport(DllName, EntryPoint = "kafka_producer_Callback_new_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr CallbackNewSync(IntPtr self, CallbackOnCompletionSync onCompletion, ref IntPtr outErr);
+
+    [DllImport(DllName, EntryPoint = "kafka_producer_Callback_destroy_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void CallbackDestroy(IntPtr self, ref IntPtr outErr);
+
+    [DllImport(DllName, EntryPoint = "kafka_producer_ProducerRecord__set_opaque_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void ProducerRecordSetOpaque(IntPtr self, IntPtr opaque, ref IntPtr outErr);
+
+    [DllImport(DllName, EntryPoint = "kafka_producer_RecordMetadata__opaque_err", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr RecordMetadataOpaque(IntPtr self, ref IntPtr outErr);
+
     [DllImport(DllName, EntryPoint = "kafka_producer_Producer__set_callback_result_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerSetCallbackResult(
         SafeProducerHandle self, long callbackId, IntPtr result, IntPtr error, ref IntPtr outErr);

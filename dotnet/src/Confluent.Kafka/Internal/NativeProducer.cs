@@ -75,6 +75,10 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     private static readonly NativeMethods.ProducerListCallback s_listCompletion = OnListCompletion;
 
     private readonly SafeProducerHandle _handle;
+
+    // The one synchronous delivery callback every record of a real producer's blocking Send shares; zero for a mock,
+    // whose sends keep the queued per-record callback.
+    private readonly IntPtr _syncCallback;
     private readonly CompletionThread _completion;
     private readonly DeliveryReporter _reporter;
     private readonly long _maxBlockMs;
@@ -99,6 +103,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _completion = new CompletionThread(
             completionThreadName, DrainOf(handle, _uses), CompletionThread.CallsInFlightOf(_uses), KeepAliveOf(handle));
         _reporter = new DeliveryReporter(handle, _completion);
+        _syncCallback = handle is SafeMockProducerHandle ? IntPtr.Zero : DeliveryState.NewSyncCallback();
         handle.ReleaseAfterDestroy(AfterDestroy);
     }
 
@@ -370,7 +375,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             bool sent;
             try
             {
-                future = ProducerSendMarshal.Send(_handle, in record, state, ref outErr, out sent);
+                future = ProducerSendMarshal.Send(_handle, in record, state, _syncCallback, ref outErr, out sent);
             }
             catch
             {
@@ -950,7 +955,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
 
     private bool IsMock => _handle is SafeMockProducerHandle;
 
-    private bool InCallback => _completion.IsCurrentThread || _reporter.InAsyncCallback;
+    private bool InCallback =>
+        _completion.IsCurrentThread || _reporter.InAsyncCallback || DeliveryState.InSyncCallback;
 
     private TimeSpan WaitTimeout => _completion.IsCurrentThread ? MaxBlock : Timeout.InfiniteTimeSpan;
 
@@ -1339,6 +1345,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _completion.ReleaseNotifyOpaque();
         _reporter.BeginDestroy();
         _reporter.ReleaseKept();
+        DeliveryState.DestroySyncCallback(_syncCallback);
     }
 
     // The serializers the producer was given are disposed once the producer is closed, on the thread that closed,
