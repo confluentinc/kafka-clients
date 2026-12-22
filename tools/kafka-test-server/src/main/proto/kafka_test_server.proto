@@ -179,7 +179,7 @@ message Cluster {
   string ca_certificate_pem = 5;
   // SASL/PLAIN credentials of the SASL listeners.
   // A cluster that sets its own
-  // listener.name.<listener>.plain.sasl.jaas.config has its own users instead.
+  // `listener.name.<listener>.plain.sasl.jaas.config` has its own users instead.
   string sasl_username = 6;
   string sasl_password = 7;
   // The first fatal failure inside the cluster, such as a broker that asked
