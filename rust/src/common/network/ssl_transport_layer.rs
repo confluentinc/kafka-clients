@@ -56,7 +56,7 @@ use crate::common::protocol::Errors;
 
 use std::future::Future;
 use std::io;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::pin::Pin;
 
@@ -688,17 +688,13 @@ impl TransportLayer for SslTransportLayer {
     /// Zero-free appending read (Phase 28): identical to
     /// [`try_read`](Self::try_read) steps 1–2 (non-blocking `read_tls` +
     /// `process_new_packets`), but step 3 appends the decrypted plaintext
-    /// onto `buf` via `Read::take(limit).read_to_end(...)` — `read_to_end`
-    /// writes into the `Vec`'s spare capacity without pre-zeroing it, so the
-    /// receive buffer never pays the `vec![0u8; n]` memset of the whole
+    /// onto `buf` straight from rustls's own chunks, so the receive buffer
+    /// never pays the `vec![0u8; n]` memset of the whole
     /// payload. Error/EOF mapping matches `try_read` exactly:
     /// - appended > 0 → `Ok(appended)` (progress; terminal conditions
     ///   resurface on the next call),
     /// - nothing appended + socket closed → `Ok(0)` (EOF),
     /// - nothing appended + socket open → `Err(WouldBlock)`.
-    ///
-    /// (`read_to_end`'s documented contract: on error, all bytes read so far
-    /// have already been appended to `buf`.)
     fn try_read_append(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
         let c = match &mut self.state {
             SslState::Ready(c) => c,
@@ -713,32 +709,30 @@ impl TransportLayer for SslTransportLayer {
         // Steps 1 and 2: have decrypted plaintext ready, if there is any.
         let tcp_eof = Self::fill_plaintext(c)?;
 
-        // Step 3: append buffered plaintext (no zeroing).
+        // Step 3: append the decrypted chunks. Not `read_to_end`: rustls's reader implements
+        // `read_buf` on nightly only, so std would zero the spare capacity before each read.
         let start = buf.len();
-        match c.conn.reader().take(limit as u64).read_to_end(buf) {
-            Ok(_) => {
-                let appended = buf.len() - start;
-                if appended > 0 {
-                    Ok(appended)
-                } else if tcp_eof {
-                    // Plaintext drained AND socket closed -> propagate EOF.
-                    Ok(0)
-                } else {
-                    // No plaintext yet; ask caller to come back later.
-                    Err(io::Error::from(io::ErrorKind::WouldBlock))
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let appended = buf.len() - start;
-                if appended > 0 {
-                    Ok(appended)
-                } else if tcp_eof {
-                    Ok(0)
-                } else {
-                    Err(e)
-                }
-            },
-            Err(e) => Err(e),
+        let mut reader = c.conn.reader();
+        while buf.len() - start < limit {
+            match reader.fill_buf() {
+                // Clean end of the TLS stream; the socket's own EOF decides the result below.
+                Ok([]) => break,
+                Ok(chunk) => {
+                    let n = chunk.len().min(limit - (buf.len() - start));
+                    buf.extend_from_slice(&chunk[..n]);
+                    reader.consume(n);
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let appended = buf.len() - start;
+        if appended > 0 || tcp_eof {
+            // Progress, or plaintext drained AND socket closed -> `Ok(0)` is EOF.
+            Ok(appended)
+        } else {
+            // No plaintext yet; ask caller to come back later.
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
         }
     }
 
