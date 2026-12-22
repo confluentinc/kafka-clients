@@ -225,6 +225,7 @@ The JavaScript client, npm package `@confluentinc/kafka-javascript` in `javascri
   | The other `tsc` settings, such as the JavaScript target, and the oldest TypeScript version (Q74). | Parked for design discussions 2. |
   | Schema Registry's release for 4.x (Q75). | The Schema Registry team's decision. Check later that it has shipped. |
   | Where Schema Registry's source lives once `master` becomes the 4.x mirror (Q75). | Parked for design discussions 2, with the Schema Registry team. |
+  | How a user supplies custom login and token handlers, which also replace 1.x's OAuth token callback (Configuration, Q56), checked against TypeScript first. | With the binding's owners, when the first auth task that takes a handler starts. |
 
 ---
 
@@ -1664,6 +1665,41 @@ on are `DECISIONS.md` entries 56 to 61. What this binding adds:
   getters answer values, with no completion to order (`VALUE_INTERFACES`);
   `check-exception-word` keeps the mock's five setters' parameters, Java's
   public fields.
+
+### Auth
+
+The general auth rules in the repository's `.claude/rules/auth.md` govern the
+Rust core and C. They reach this binding only through the bullets below, which
+cite them (auth.md §6, §9, §10, §11); this binding's own "Ground truth" still
+decides its questions. A contract change is a *(deviation)* with its Why,
+agreed in review (JS conventions, Documentation; auth.md §10).
+
+- **Configuration.** The auth keys reach the core as plain values under
+  Java's names, in the client's `configs` (JS conventions, Configuration).
+  The binding adds no auth key and no auth logic: the core checks the values
+  and runs every handshake (boundary rule 1).
+- **Secrets.** A password, client secret or token never appears in the
+  binding's error messages, in what `util.inspect` prints for one of its
+  objects, in a `toString()` or a `toJSON()` (and so `JSON.stringify`), or in
+  what it sends to `process.emitWarning` or a log (auth.md §6). A secret is held
+  only in a `#private` field, which `util.inspect` doesn't print, never in a data
+  class's public field. `toJSON()` output is frozen once released (JS
+  conventions, Stability), so a secret left in it can never be taken out.
+- **Errors.** The auth error classes come from the FFI enum through
+  `cargo xtask generate-error-codes` (`rust/xtask/src/error_hierarchy/js.rs`),
+  as every other error does (JS conventions, Errors). None is hand-written
+  (auth.md §9).
+- **Testing.** Each mechanism's scenario runs through the gRPC server
+  (`grpc-server/`, the `Js` backend) and the binding's own suites
+  (`test/unit`, `test/integration`), as auth.md §11 requires.
+- **Docs and migration.** The README's "Security" section, and in
+  `MIGRATION.md` a map from librdkafka's keys, which 1.x uses, to the Java
+  keys.
+- **Task rules.** How a user supplies custom login and token handlers shapes
+  what a caller writes, so it is a convention, checked against TypeScript first
+  (JS conventions, General rules), and is under Not decided yet. Each auth task
+  adds the binding's other rules for it here. Until a task decides one, an
+  agent that reaches it stops and asks.
 
 ### The admin client
 
