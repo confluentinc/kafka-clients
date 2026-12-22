@@ -89,6 +89,33 @@ class TestServerTest {
             "throw new IllegalStateException(\"mocked\")");
     private static final String HALT = LIST_OFFSETS_INTERCEPTOR.formatted("Exit.halt(7, \"mocked halt\")");
 
+    private static final String INACTIVE_CONTROLLER = """
+            package it;
+
+            import static net.bytebuddy.matcher.ElementMatchers.named;
+
+            import io.confluent.kafka.mockinjector.api.Interceptors;
+            import io.confluent.kafka.mockinjector.api.MockInterceptor;
+            import net.bytebuddy.agent.builder.AgentBuilder;
+            import net.bytebuddy.asm.Advice;
+
+            public class InactiveController implements MockInterceptor {
+                @Override
+                public AgentBuilder configure(AgentBuilder builder, String registrationId) {
+                    return builder.type(named("org.apache.kafka.controller.QuorumController"))
+                            .transform(Interceptors.advice(registrationId)
+                                    .advice(named("curClaimEpoch"), Exit.class.getName()));
+                }
+
+                public static class Exit {
+                    @Advice.OnMethodExit
+                    static void exit(@Advice.Return(readOnly = false) int epoch) {
+                        epoch = -1;
+                    }
+                }
+            }
+            """;
+
     @TempDir
     static Path data;
     private static ServerProcess server;
@@ -294,6 +321,42 @@ class TestServerTest {
             }
             assertEquals(0, Clients.latestOffset(b, "topic"));
         }
+    }
+
+    @Test
+    void aControllerThatIsNotActiveIsReportedWithinTheTimeout() {
+        Cluster cluster = server.create(1, 1, true);
+        upload(INACTIVE_CONTROLLER);
+        long start = System.nanoTime();
+        ServerProcess.assertStatus(Status.Code.DEADLINE_EXCEEDED, () -> server.clusters.waitForReadyBrokers(
+                WaitForReadyBrokersRequest.newBuilder().setId(cluster.getId()).setTimeoutMs(500).build()));
+        assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(20), "waited past its timeout");
+    }
+
+    @Test
+    void aDestroyedClusterLeavesNoBrokerInMemory() throws Exception {
+        Cluster cluster = server.create(2, 1, true);
+        try (Admin admin = Clients.admin(cluster)) {
+            Clients.createTopic(admin, "topic", 2, 2);
+        }
+        assertEquals(2, liveBrokers());
+        server.destroy(cluster);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (liveBrokers() > 0) {
+            assertTrue(System.nanoTime() < deadline, "a stopped broker is still referenced");
+            Thread.sleep(200);
+        }
+    }
+
+    // The histogram counts live objects only: it starts with a full collection.
+    private static long liveBrokers() throws Exception {
+        Process jcmd = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "jcmd").toString(),
+                Long.toString(server.process.pid()), "GC.class_histogram").redirectErrorStream(true).start();
+        String output = new String(jcmd.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, jcmd.waitFor(), output);
+        return output.lines().map(line -> line.trim().split("\\s+"))
+                .filter(columns -> columns.length > 3 && columns[3].equals("kafka.server.BrokerServer"))
+                .mapToLong(columns -> Long.parseLong(columns[1])).sum();
     }
 
     @Test

@@ -250,7 +250,8 @@ protocol unchanged.
 
 The Kafka test server needs a JDK 21 or later: `JAVA_HOME`, or `java` on the
 `PATH`. `KAFKA_TEST_SERVER_ADDRESS` makes the harness use a server that is already
-running instead of starting one. Its logs and the brokers' data are under
+running instead of starting one; each run leaves a few clusters in it, so restart it from
+time to time. Its logs and the brokers' data are under
 `rust/target/kafka-test-server`.
 
 CI runs each binding's arms under all three protocols, one job each.

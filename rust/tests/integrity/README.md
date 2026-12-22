@@ -21,13 +21,13 @@ There are two forms, on one harness (`tests/common/integrity/`):
   Two of them check compatibility with the Java client, using Apache Kafka's
   own tools, run by the test server:
 
-  - Rust writers, and `kafka-console-consumer.sh` (read_committed) as the
+  - Rust writers, and Kafka's `ConsoleConsumer` (read_committed) as the
     final read-back (`tests/common/integrity/java.rs`). Every check below
     applies: binary records of every shape and size, every codec, committed
     and aborted transactions. The tool prints each field through Kafka's
     `BytesDeserializer`, which escapes every non-printable byte, and the
     exact bytes are decoded back.
-  - `kafka-verifiable-producer.sh` writes, with every codec, and a Rust
+  - Kafka's `VerifiableProducer` writes, with every codec, and a Rust
     consumer must read exactly the records Java acked, at their partition and
     offset. Java's only writing tools read text, so these records are text
     (`"0"` to `"N"`, with repeating keys), not self-checking records.

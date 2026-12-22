@@ -106,7 +106,7 @@ impl RecreateSettle {
 
 /// A running chaos harness for one scenario.
 ///
-/// Holds its **own** [`KafkaCluster`] (never the pooled one — chaos
+/// Holds its **own** [`BrokerProcesses`] (never the pooled one — chaos
 /// stops/kills brokers, which would corrupt other tests and race pool
 /// eviction; see the design doc §2). Tear it down with [`Self::teardown`] (or
 /// drop it).

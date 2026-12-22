@@ -210,20 +210,19 @@ pub fn two_log_dir_cluster() -> ClusterConfig {
 /// that the individual `PlaintextConsumer*Test` suites used to set in their own
 /// private config helpers. All of these are harmless to apply universally:
 ///
-/// - `GROUP_COORDINATOR_REBALANCE_PROTOCOLS=classic,consumer` enables KIP-848.
-/// - `OFFSETS_TOPIC_REPLICATION_FACTOR=3` / `OFFSETS_TOPIC_NUM_PARTITIONS=1`
+/// - `group.coordinator.rebalance.protocols=classic,consumer` enables KIP-848.
+/// - `offsets.topic.replication.factor=3` / `offsets.topic.num.partitions=1`
 ///   shape the internal offsets topic.
-/// - `GROUP_MIN_SESSION_TIMEOUT_MS=100` / `GROUP_MAX_SESSION_TIMEOUT_MS=60000`
+/// - `group.min.session.timeout.ms=100` / `group.max.session.timeout.ms=60000`
 ///   only *widen* the accepted session-timeout window.
-/// - `GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS=500` /
-///   `GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS=500` only *speed up* the
+/// - `group.consumer.heartbeat.interval.ms=500` /
+///   `group.consumer.min.heartbeat.interval.ms=500` only *speed up* the
 ///   KIP-848 heartbeat round-trip so rebalances settle fast.
-/// - `GROUP_INITIAL_REBALANCE_DELAY_MS=10` speeds the first rebalance.
+/// - `group.initial.rebalance.delay.ms=10` speeds the first rebalance.
 ///
 /// The only behaviorally-observable difference between suites is
-/// `NUM_PARTITIONS` (auto-created topics get this many partitions, since the
-/// harness has no admin client — see [`super::test_context`]). It is therefore
-/// the single parameter: suites that mirror Java's `createTopic(name, 2, ...)`
+/// `num.partitions`, the partition count of the topics these suites let the
+/// broker create. It is therefore the single parameter: suites that mirror Java's `createTopic(name, 2, ...)`
 /// pass `2`, the single-partition suites pass `1`.
 ///
 /// Routing every compatible suite through this one helper keeps the cluster

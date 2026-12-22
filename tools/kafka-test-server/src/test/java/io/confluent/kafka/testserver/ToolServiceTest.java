@@ -19,16 +19,19 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import com.google.protobuf.ByteString;
 import io.confluent.kafka.testserver.proto.Cluster;
+import io.confluent.kafka.testserver.proto.KafkaToolServiceGrpc;
 import io.confluent.kafka.testserver.proto.RunToolRequest;
 import io.confluent.kafka.testserver.proto.SecurityProtocol;
 import io.confluent.kafka.testserver.proto.StopToolRequest;
 import io.confluent.kafka.testserver.proto.ToolResult;
 import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
 import org.apache.kafka.clients.admin.Admin;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -104,6 +107,42 @@ class ToolServiceTest {
             StopToolRequest stop = StopToolRequest.newBuilder().setId(id).build();
             assertNotEquals(0, server.tools.stopTool(stop).getExitCode());
             ServerProcess.assertStatus(Status.Code.NOT_FOUND, () -> server.tools.stopTool(stop));
+        }
+    }
+
+    @Test
+    void aRunningToolEndsWithTheServer(@TempDir Path directory) throws Exception {
+        try (ServerProcess own = new ServerProcess(directory)) {
+            // Never answered: the server goes away first.
+            KafkaToolServiceGrpc.newStub(own.tools.getChannel()).runTool(RunToolRequest.newBuilder()
+                    .setMainClass("org.apache.kafka.tools.consumer.ConsoleConsumer")
+                    .addAllArgs(List.of("--bootstrap-server", "127.0.0.1:1", "--topic", "none")).build(),
+                    new StreamObserver<>() {
+                        @Override
+                        public void onNext(ToolResult result) {
+                        }
+
+                        @Override
+                        public void onError(Throwable error) {
+                        }
+
+                        @Override
+                        public void onCompleted() {
+                        }
+                    });
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            List<ProcessHandle> tools = List.of();
+            while (tools.isEmpty()) {
+                assertTrue(System.nanoTime() < deadline, "the tool did not start");
+                Thread.sleep(50);
+                tools = own.process.children().toList();
+            }
+            // Past the short time in which a new process is not registered yet.
+            Thread.sleep(500);
+            assertTrue(own.stop(Duration.ofSeconds(20)), "still running after its input ended");
+            for (ProcessHandle tool : tools) {
+                tool.onExit().get(20, TimeUnit.SECONDS);
+            }
         }
     }
 

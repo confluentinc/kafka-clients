@@ -19,7 +19,9 @@
 //! the test process. The server exits, closing its clusters, when its standard
 //! input closes, so it goes away with the test process however that ends.
 //! `KAFKA_TEST_SERVER_ADDRESS` (`host:port`) makes the tests use a server that
-//! already runs instead.
+//! already runs instead. Such a server keeps the clusters still in the pool when
+//! the test process ends, and the mocks of a test process that was killed, so
+//! restart it from time to time.
 //!
 //! The calls run on a runtime of their own. Each `#[tokio::test]` has a runtime
 //! that ends with it, and a channel shared by all of them would end with the

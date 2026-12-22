@@ -86,7 +86,8 @@ public final class ToolRunner {
      */
     public Result run(Command command, Duration timeout)
             throws IOException, InterruptedException, ToolTimeoutException {
-        RunningTool tool = launch(command);
+        String id = start(command);
+        RunningTool tool = running.get(id);
         try {
             if (timeout.isZero()) {
                 tool.process.waitFor();
@@ -96,6 +97,7 @@ public final class ToolRunner {
             }
             return tool.result();
         } finally {
+            running.remove(id);
             tool.close();
         }
     }
@@ -132,7 +134,7 @@ public final class ToolRunner {
         }
     }
 
-    /** Kills every started tool. */
+    /** Kills every tool that runs. */
     public void killAll() {
         running.values().forEach(tool -> tool.process.destroyForcibly());
     }

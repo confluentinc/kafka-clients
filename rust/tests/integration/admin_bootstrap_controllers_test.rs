@@ -37,10 +37,10 @@
 //! # How the harness differs from Java's
 //!
 //! - **Topology.** Java's `@ClusterTestDefaults(types = {Type.KRAFT})` runs
-//!   separate controller nodes (ids from 3000). Here every node is a combined
-//!   (`broker,controller`) node of a pooled [`Type::CoKraft`] cluster, so a
-//!   node's controller id is its broker id. The controllers are reached through a PLAINTEXT controller
-//!   listener, and the broker arms use the PLAINTEXT broker listener, as Java's
+//!   separate controller nodes (ids from 3000). Here, except for
+//!   `testSendRequestToWrongNodeType`, the clusters are pooled [`Type::CoKraft`]
+//!   ones, whose one controller is also broker 0. The controllers are reached
+//!   through a PLAINTEXT controller listener, and the broker arms use the PLAINTEXT broker listener, as Java's
 //!   `Admin.create` with no security keys does, whatever protocol the run
 //!   selects.
 //! - **Shared clusters.** Java gives every test a fresh cluster. Here the
@@ -80,21 +80,17 @@
 //!   `testIncrementalAlterConfigsByAllControllersWithDynamicQuorum`
 //!   (`standalone = true`): the harness formats a static quorum
 //!   (`controller.quorum.voters`), not a dynamic one.
-//! - `clients-integration-tests`' `StaticBrokerConfigTest`: three of its four
-//!   tests use `admin(Map.of(), true)`, to describe the configs of a
-//!   controller-only node (id 3000) and compare them with a broker's. Two of
-//!   them give only one of the two nodes a static config. That needs separate
-//!   controller nodes reachable from the clients, which this harness cannot
-//!   provide (see above).
-//! - Other controller-side tests that need what the combined-node harness does
-//!   not have, so they are not translated on purpose:
-//!   - `DescribeFeaturesTest.testSendRequestToWrongNodeType` sends to a
-//!     controller-only node through `bootstrap.servers` and to a broker-only
-//!     node through `bootstrap.controllers`. A combined node is both, so
-//!     neither request reaches the wrong node type.
-//!   - `DescribeFeaturesTest.testUnstableApiVersions` gives two controller-only
-//!     nodes (3000, 3001) different `unstable.api.versions.enable` values,
-//!     which needs controller nodes of their own.
+//! - `clients-integration-tests`' `StaticBrokerConfigTest`: two of its tests
+//!   give only one node of the cluster a static config, while the test server
+//!   applies the same properties to every node; the other two
+//!   (`testInternalConfigsDoNotReturn*`) look every returned config up in the
+//!   server's own `ConfigDef`s, inside the JVM, to check that it is not an
+//!   internal one.
+//! - Other controller-side tests that need what the harness does not have, so
+//!   they are not translated on purpose:
+//!   - `DescribeFeaturesTest.testUnstableApiVersions` gives nodes of one cluster
+//!     different values of a server property; the test server applies the same
+//!     properties to every node.
 //!   - `KRaftClusterTest.testUnregisterBroker(true)`: this client has no
 //!     `unregisterBroker`, in either mode.
 //!   - `SslAdminIntegrationTest.testListNodesFromControllers` /
@@ -400,6 +396,26 @@ async fn describe_features_by_controllers<F: AdminBackendFactory>(ctx: &mut Test
 /// Translates `testDescribeFeatures`.
 async fn describe_features_by_brokers<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
     describe_features(ctx, factory, false).await;
+}
+
+/// Translates `clients-integration-tests`'
+/// `DescribeFeaturesTest.testSendRequestToWrongNodeType`: a controller is not
+/// reached through `bootstrap.servers`, nor a broker through
+/// `bootstrap.controllers`. Java asserts only that each call fails; the node is
+/// unknown to the client, so what ends the call is its timeout.
+async fn send_request_to_wrong_node_type<F: AdminBackendFactory>(ctx: &mut TestContext, factory: &F) {
+    let backend = factory.name();
+    let controller = *ctx.cluster().controller_ids().first().expect("the cluster has a controller");
+    for (using_bootstrap_controllers, node_id) in [(false, controller), (true, 0)] {
+        let admin = create_admin(factory, admin_config(ctx, using_bootstrap_controllers)).await;
+        let options = DescribeFeaturesOptions::new().set_node_id(node_id).set_timeout_ms(Some(1000));
+        let error = admin
+            .describe_features(options)
+            .await
+            .expect_err("a node of the wrong type is not reachable");
+        assert!(error.is_timeout_error(), "{backend} backend: node {node_id}: {error}");
+        close(admin, backend).await;
+    }
 }
 
 /// Java's `testUpdateFeatures(clusterInstance, usingBootstrapControllers)`: an
@@ -963,6 +979,11 @@ multilanguage_admin_test!(test_describe_cluster_by_controllers, describe_cluster
 multilanguage_admin_test!(test_describe_cluster, describe_cluster_by_brokers);
 multilanguage_admin_test!(test_describe_features_by_controllers, describe_features_by_controllers);
 multilanguage_admin_test!(test_describe_features, describe_features_by_brokers);
+multilanguage_admin_test!(
+    test_send_request_to_wrong_node_type,
+    send_request_to_wrong_node_type,
+    ClusterConfig::kraft_dedicated(1, 1)
+);
 multilanguage_admin_test!(test_update_features_by_controllers, update_features_by_controllers);
 multilanguage_admin_test!(test_update_features, update_features_by_brokers);
 multilanguage_admin_test!(

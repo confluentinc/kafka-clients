@@ -33,8 +33,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
+import com.yammer.metrics.core.MetricsRegistry;
 import io.confluent.kafka.testserver.cluster.ClusterException.Kind;
 import kafka.server.BrokerServer;
+import kafka.server.ControllerServer;
 import org.apache.kafka.common.network.ListenerName;
 import org.apache.kafka.common.security.auth.SecurityProtocol;
 import org.apache.kafka.common.test.KafkaClusterTestKit;
@@ -44,6 +46,7 @@ import org.apache.kafka.metadata.bootstrap.BootstrapMetadata;
 import org.apache.kafka.server.common.Feature;
 import org.apache.kafka.server.common.MetadataVersion;
 import org.apache.kafka.server.fault.FaultHandlerException;
+import org.apache.kafka.server.metrics.KafkaYammerMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -117,7 +120,7 @@ public final class TestCluster {
             // Remembers the ports the brokers got.
             brokers();
             started = true;
-        } catch (Exception e) {
+        } catch (Exception | AssertionError e) {
             close();
             throw e instanceof ClusterException known ? known
                     : new ClusterException(Kind.INTERNAL, "Cannot start the cluster: " + describe(e), e);
@@ -240,8 +243,7 @@ public final class TestCluster {
             }
         });
         try {
-            Controller controller = kit.waitForActiveController();
-            controller.waitForReadyBrokers(running.size())
+            activeController(deadline).waitForReadyBrokers(running.size())
                     .get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             while (!seesExactly(brokers, running)) {
                 if (System.nanoTime() >= deadline) {
@@ -257,6 +259,21 @@ public final class TestCluster {
             throw new ClusterException(Kind.INTERNAL, "Interrupted while waiting for the brokers", e);
         } catch (ExecutionException e) {
             throw new ClusterException(Kind.INTERNAL, "The controller failed: " + describe(e), e);
+        }
+    }
+
+    // The kit's own wait takes 60 s whatever the caller's limit, and ends with an AssertionError.
+    private Controller activeController(long deadline) throws InterruptedException, TimeoutException {
+        while (true) {
+            for (ControllerServer server : kit.controllers().values()) {
+                if (server.controller().isActive()) {
+                    return server.controller();
+                }
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new TimeoutException();
+            }
+            Thread.sleep(20);
         }
     }
 
@@ -277,6 +294,7 @@ public final class TestCluster {
             } catch (Exception e) {
                 LOG.warn("Cluster {} did not close cleanly", id, e);
             }
+            releaseMetrics();
         }
         extraPorts.values().forEach(ports -> allocator.release(ports.values()));
         extraPorts.clear();
@@ -285,6 +303,13 @@ public final class TestCluster {
         } catch (IOException e) {
             LOG.warn("Cannot delete the data of cluster {}", id, e);
         }
+    }
+
+    // Stopped brokers leave gauges in the registry of the process, and each keeps its whole broker in
+    // memory. Those of the clusters still running go too: nothing here reads them.
+    private static void releaseMetrics() {
+        MetricsRegistry registry = KafkaYammerMetrics.defaultRegistry();
+        List.copyOf(registry.allMetrics().keySet()).forEach(registry::removeMetric);
     }
 
     private void inThreadGroup(String name, Callable<Void> action) throws Exception {

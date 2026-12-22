@@ -71,7 +71,9 @@ static LRU_CLOCK: AtomicU64 = AtomicU64::new(0);
 /// Process-global pool of shared Kafka cluster instances.
 ///
 /// Each unique `ClusterConfig` gets at most one running cluster. What is left
-/// in it when the process exits needs no cleanup: the test server exits too.
+/// in it when the process exits needs no cleanup, since the test server exits
+/// too, unless it is a reused one (`KAFKA_TEST_SERVER_ADDRESS`), which keeps
+/// them until it is restarted.
 static CLUSTER_POOL: LazyLock<Mutex<HashMap<ClusterConfig, PoolEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Evicts least-recently-used idle clusters until at most `keep` remain live.
