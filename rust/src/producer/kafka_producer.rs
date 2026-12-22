@@ -919,6 +919,8 @@ impl<K, V> KafkaProducer<K, V> {
     ///
     /// Java's constructors without serializers are not translated: Rust cannot
     /// instantiate the class named by `key.serializer`.
+    ///
+    /// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
     #[doc(alias = "org.apache.kafka.clients.producer.KafkaProducer#KafkaProducer(Map,Serializer,Serializer)")]
     pub fn new(
         config: ProducerConfig,
@@ -1055,13 +1057,15 @@ impl<K, V> KafkaProducer<K, V> {
             &config.client_id,
             log_context.clone(),
         )
-        // Java's reachable failure here is `SslFactory.configure` throwing
-        // `ConfigException` (`SslFactory#configure`) — the missing-argument
-        // `IllegalArgumentException`s in `ChannelBuilders.create` cannot be reached
-        // from a `ProducerConfig`, which always supplies both sub-configs. So the
-        // class is `ConfigException`, inside the `KafkaException` hierarchy;
-        // `illegal_argument` put it outside, where `is_kafka_error()` is `false`.
-        .map_err(|e| Error::config_message(format!("Failed to create channel builder: {}", e)))?;
+        // Java's reachable failures here are the JAAS errors of
+        // `JaasContext.loadClientContext` (`IllegalArgumentException`, which the
+        // builder returns as they are) and `SslFactory.configure` throwing
+        // `ConfigException`, which the builder returns as a `ConfigError`
+        // "Failed to create channel builder: …". The missing-argument
+        // `IllegalArgumentException`s of `ChannelBuilders.create` cannot be
+        // reached from a `ProducerConfig`, which always supplies both
+        // sub-configs.
+        ?;
         let mut selector = Selector::with_defaults_and_log_context(
             config.connections_max_idle_ms,
             channel_builder,
@@ -4975,6 +4979,46 @@ mod tests {
 
         assert_eq!("Failed to construct kafka producer", error.message());
         assert_eq!(2, init_count.load(Ordering::SeqCst));
+        assert_eq!(2, close_count.load(Ordering::SeqCst), "both serializers are closed once");
+    }
+
+    /// A malformed `sasl.jaas.config` fails construction with Java's
+    /// `IllegalArgumentException` from `JaasContext.loadClientContext` as the
+    /// cause of the "Failed to construct kafka producer" wrap; the password is
+    /// not in the error.
+    #[test]
+    fn test_malformed_jaas_config_fails_construction() {
+        let init_count = AtomicUsize::new(0);
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), "localhost:9999".to_string()),
+            ("security.protocol".to_string(), "SASL_PLAINTEXT".to_string()),
+            ("sasl.mechanism".to_string(), "PLAIN".to_string()),
+            (
+                "sasl.jaas.config".to_string(),
+                "org.apache.kafka.common.security.plain.PlainLoginModule made-up-S3cr3t;".to_string(),
+            ),
+        ]);
+        let config = ProducerConfig::new(&props).expect("valid config");
+
+        let error = KafkaProducer::<String, String>::new(
+            config,
+            MockSerializer::new(&init_count, &close_count),
+            MockSerializer::new(&init_count, &close_count),
+        )
+        .expect_err("a malformed sasl.jaas.config fails construction");
+
+        assert_eq!("Failed to construct kafka producer", error.message());
+        let cause = error
+            .kafka_error()
+            .and_then(|e| e.source())
+            .expect("the JAAS failure is the cause");
+        assert!(cause.is_local_illegal_argument_error(), "{cause:?}");
+        assert_eq!("Invalid login module control flag '[hidden]' in JAAS config", cause.message());
+        assert!(
+            !format!("{error:?} {error}").contains("S3cr3t"),
+            "the error printed the password"
+        );
         assert_eq!(2, close_count.load(Ordering::SeqCst), "both serializers are closed once");
     }
 

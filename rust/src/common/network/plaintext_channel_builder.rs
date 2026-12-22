@@ -23,6 +23,7 @@
 //! the `PlaintextTransportLayer` internally and wraps it with a
 //! `PlaintextAuthenticator` in a `KafkaChannel`.
 
+use super::AuthenticatorCreator;
 use super::ChannelBuilder;
 use super::ChannelMetadataRegistry;
 use super::KafkaChannel;
@@ -65,14 +66,8 @@ impl ChannelBuilder for PlaintextChannelBuilder {
         metadata_registry: Box<dyn ChannelMetadataRegistry>,
     ) -> io::Result<KafkaChannel> {
         let transport_layer = Box::new(PlaintextTransportLayer::connected(stream));
-        let authenticator = Box::new(PlaintextAuthenticator::new());
-        Ok(KafkaChannel::new(
-            id,
-            transport_layer,
-            authenticator,
-            max_receive_size,
-            metadata_registry,
-        ))
+        let authenticator_creator: AuthenticatorCreator = Box::new(|| Ok(Box::new(PlaintextAuthenticator::new())));
+        KafkaChannel::new(id, transport_layer, authenticator_creator, max_receive_size, metadata_registry)
     }
 
     fn close(&mut self) {
