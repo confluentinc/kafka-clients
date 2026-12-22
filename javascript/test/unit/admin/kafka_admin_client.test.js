@@ -1818,9 +1818,9 @@ describe("an admin call whose answer the addon can't build", () => {
 
   test('a timed get() that times out rejects with the failure at its deadline, and leaves the future to its untimed wait', async () => {
     const client = admin();
+    const values = /** @type {Map<string, KafkaFuture<void>>} */ (client.deleteTopics(['t']).topicNameValues());
+    const future = /** @type {KafkaFuture<void>} */ (values.get('t'));
     try {
-      const values = /** @type {Map<string, KafkaFuture<void>>} */ (client.deleteTopics(['t']).topicNameValues());
-      const future = /** @type {KafkaFuture<void>} */ (values.get('t'));
       native.faultNext('error');
       const started = performance.now();
       const { outcome, error } = await settledWithin(future.get({ timeout: 50 }), 5000);
@@ -1833,6 +1833,9 @@ describe("an admin call whose answer the addon can't build", () => {
       assert.equal(future.isDone(), false);
     } finally {
       await client.close({ timeout: 0 });
+      // A close that waits for nothing returns before the call has failed, and
+      // the error built then would take the step the next test arms.
+      await settledWithin(future.get(), 5000);
     }
   }, 20000);
 
