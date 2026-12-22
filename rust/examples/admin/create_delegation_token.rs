@@ -28,7 +28,7 @@
 //! ```text
 //! cargo run --example admin_create_delegation_token -- \
 //!     -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=SCRAM-SHA-256 \
-//!     -X 'sasl.jaas.config=common.security.scram.ScramLoginModule required username="admin" password="secret";' \
+//!     -X 'sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="admin" password="secret";' \
 //!     --renewer=User:bob
 //! ```
 
