@@ -67,5 +67,10 @@ tools/java-perf-test/bin/
 !/javascript/examples/tsconfig.eslint.json
 # The platform packages' manifests (javascript/npm/README.md), published as committed.
 !/javascript/npm/*/package.json
+# The performance tests' baseline clients (javascript/bench/README.md): their
+# manifest is tracked, their install is not.
+!/javascript/bench/baseline/package.json
+/javascript/bench/baseline/node_modules/
+/javascript/bench/baseline/package-lock.json
 # The interface check's baseline (javascript/scripts/api_report.js).
 !/javascript/api/*.json
