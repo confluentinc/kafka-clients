@@ -248,14 +248,15 @@ impl ChunkedRecordAccumulator {
 
         // KAFKA-20864 (`cc6d42206f`, Apache Kafka trunk, ported ahead of 4.4): this append's share
         // of max.block.ms, as an absolute deadline. Blocking allocations bound themselves against
-        // it. Retries that never block are bounded by it through return_if_no_more_retries_allowed:
-        // they are allowed while time is left. All retries bounded consistently (retry failed
-        // extension, retry on partition change).
+        // it. KAFKA-21470 (apache/kafka#24191, ported ahead of merge): a retry after a denied
+        // non-blocking extension is bounded by it through return_if_no_more_retries_allowed.
+        // Retries that waited for nothing (partition switch, batch changed by a concurrent
+        // appender) are not: they always run, as in the full strategy, so they cannot fail an
+        // append that has no time to block.
         let deadline_ms = RecordAccumulator::append_deadline_ms(now_ms, max_time_to_block);
 
-        // The first pass is always allowed; the deadline is enforced on every retry after it.
-        let mut first_pass = true;
-
+        // The first pass is always allowed; the deadline is enforced only on a retry after a
+        // denied allocation.
         // Whether the non-blocking extension was denied memory on the pass that just ended (only
         // memory exhaustion case a pass can survive because it's non-blocking, all others fail).
         // Cleared once the next pass has read it, so it can only ever describe the pass
@@ -267,15 +268,11 @@ impl ChunkedRecordAccumulator {
         let mut chosen_partition = partition;
 
         loop {
-            if let Err(error) = base.return_if_no_more_retries_allowed(
-                first_pass,
-                deadline_ms,
-                non_blocking_memory_allocation_denied,
-                topic,
-            ) {
+            if let Err(error) =
+                base.return_if_no_more_retries_allowed(deadline_ms, non_blocking_memory_allocation_denied, topic)
+            {
                 return Err(AppendFailure::boxed(error, callback.take(), chosen_partition));
             }
-            first_pass = false;
             non_blocking_memory_allocation_denied = false;
             let effective_partition = if unknown_partition {
                 let mut partitioner = topic_info.built_in_partitioner.lock().unwrap();
@@ -2207,15 +2204,16 @@ mod tests {
 
     /// A successful extension acquire whose chunks fall short, because a concurrent appender took
     /// the capacity first, so the append comes back for more with the deadline already gone. Every
-    /// acquire this append made was granted, so it gives up with a plain timeout and charges the
-    /// pool no buffer-exhausted drop.
+    /// acquire this append made was granted, so the deadline does not apply to the retry: it
+    /// extends again without blocking and the record lands, and the pool is charged no
+    /// buffer-exhausted drop.
     ///
-    /// Translated from `ChunkedRecordAccumulatorTest.testExtensionRetryPastDeadlineFailsAfterInsufficientAttach`.
+    /// Translated from `ChunkedRecordAccumulatorTest.testExtensionRetryPastDeadlineStillAppendsAfterInsufficientAttach`
+    /// (KAFKA-21470, apache/kafka#24191).
     #[tokio::test]
-    async fn test_extension_retry_past_deadline_fails_after_insufficient_attach() {
+    async fn test_extension_retry_past_deadline_still_appends_after_insufficient_attach() {
         struct Hooks {
-            injecting: AtomicBool,
-            extension_acquires: AtomicI32,
+            injected: AtomicBool,
             value: Vec<u8>,
             time: Arc<MockTime>,
             cluster: Cluster,
@@ -2231,21 +2229,16 @@ mod tests {
                     let chunks = accum.real_allocate_chunks(total_size, max_time_to_block_ms).await?;
                     if max_time_to_block_ms == 0
                         && self
-                            .injecting
+                            .injected
                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
                     {
-                        self.extension_acquires.fetch_add(1, Ordering::SeqCst);
                         // Takes the capacity this acquire was sized against, so the attach that
                         // follows is too small and the append has to come back for more.
-                        let injected =
-                            append_with(accum, &self.time, &self.cluster, PARTITION1, &self.value, MAX_BLOCK_TIME_MS)
-                                .await;
-                        // Leave the append with no max.block.ms left, so its retry is refused.
+                        append_with(accum, &self.time, &self.cluster, PARTITION1, &self.value, MAX_BLOCK_TIME_MS)
+                            .await?;
+                        // Leave the append with no max.block.ms left for its retry.
                         self.time.sleep(MAX_BLOCK_TIME_MS + 1);
-                        // Java's `finally`.
-                        self.injecting.store(false, Ordering::SeqCst);
-                        injected?;
                     }
                     Ok(chunks)
                 })
@@ -2256,8 +2249,7 @@ mod tests {
         let chunk_size = 256;
         let value = vec![0u8; 350]; // needs 2 chunks, so the open batch always needs an extension for it
         let hooks = Arc::new(Hooks {
-            injecting: AtomicBool::new(false),
-            extension_acquires: AtomicI32::new(0),
+            injected: AtomicBool::new(false),
             value: value.clone(),
             time: Arc::clone(&fx.time),
             cluster: fx.cluster.clone(),
@@ -2267,38 +2259,24 @@ mod tests {
         // Tiny first record opens the batch.
         fx.append(&accum, &[0u8; 1]).await.unwrap();
 
-        let error = fx.append(&accum, &value).await.err().unwrap();
-        // ProducerBufferExhausted is Java's BufferExhaustedException, a TimeoutException
-        // subclass, so this must be the plain Timeout variant.
+        fx.append(&accum, &value).await.unwrap();
+
         assert!(
-            matches!(error, Error::Timeout(_)),
-            "the pass that gave up was not denied memory, so it must fail with a timeout: {error:?}"
-        );
-        assert!(
-            error.message().contains("kept retrying"),
-            "the failure must be the timeout return_if_no_more_retries_allowed raises when a retry finds the \
-             deadline gone, but was: {}",
-            error.message()
-        );
-        assert_eq!(
-            "Failed to append a record to topic test within max.block.ms. The append kept retrying because \
-             concurrent appends changed the state it read.",
-            error.message()
+            hooks.injected.load(Ordering::SeqCst),
+            "the interleaving under test was never reached"
         );
         assert_eq!(
             0.0,
             fx.buffer_exhausted_total(),
             "every acquire this append made was granted, so no drop may be charged to the pool"
         );
-
+        // Only the one open batch is expected: the opening record, the injected concurrent
+        // append, and the record under test.
         assert_eq!(
-            1,
-            hooks.extension_acquires.load(Ordering::SeqCst),
-            "the retry must be refused at the top of the loop, before it can acquire again"
+            vec![3],
+            record_counts(&accum),
+            "the record must land on the retry even though the deadline has passed"
         );
-        // Only the one open batch is expected: the opening record and the injected concurrent
-        // append; the record under test never landed.
-        assert_eq!(vec![2], record_counts(&accum), "the refused record must not have landed");
         accum.base().close();
     }
 
@@ -2375,10 +2353,10 @@ mod tests {
 
     /// Appends 100-byte records until one needs an extension, which the pool refuses after
     /// replacing the batch it was sized against and spending the whole of the append's budget. The
-    /// deadline is enforced strictly on that append: the retry gives up even though the roomier
-    /// replacement batch would take the record with no allocation at all, so the deadline bounds
-    /// the loop as well as the waiting inside it. The pool refused this append, so the failure
-    /// carries the type, metric and diagnosis of an exhausted pool.
+    /// deadline is enforced strictly on the retry that follows a refusal: it gives up even though
+    /// the roomier replacement batch would take the record with no allocation at all. The pool
+    /// refused this append, so the failure carries the type, metric and diagnosis of an exhausted
+    /// pool.
     ///
     /// Java's `@ParameterizedTest @ValueSource(booleans = {false, true})` over the two ways an
     /// append arrives at its retry with no time left, as a loop:
@@ -2386,8 +2364,9 @@ mod tests {
     /// - `zero_max_block_time = false`: a normal `max.block.ms`, spent by an acquire that
     ///   succeeded.
     /// - `zero_max_block_time = true`: `max.block.ms` of 0, which is legal and whose deadline is
-    ///   behind the append before it starts, so such a producer gets a single pass and cannot
-    ///   survive a concurrent change to the batch it was sized against.
+    ///   behind the append before it starts, so such a producer cannot survive a refused
+    ///   extension acquire, even one refused only because the batch it was sized against was
+    ///   replaced.
     ///
     /// Translated from `ChunkedRecordAccumulatorTest.testRetryPastDeadlineIsRefusedEvenWhenTheRecordNeedsNoMemory`.
     #[tokio::test]
@@ -2447,9 +2426,11 @@ mod tests {
         }
     }
 
-    /// When the sticky partition keeps changing between the peek and the check under the deque
-    /// lock, the append abandons every pass without acquiring anything, so only this bound stops
-    /// it. The hook stands in for the concurrent appender that moves the partition.
+    /// When the sticky partition changes between the peek and the check under the deque lock, the
+    /// append abandons the pass without acquiring or waiting for anything, so the retry is not
+    /// charged against `max.block.ms`: it runs even with the deadline gone, as in the full
+    /// strategy, and the record lands. The hook stands in for the concurrent appender that moves
+    /// the partition.
     ///
     /// Java's override moves the sticky partition (`updatePartitionInfo(partitionInfo, batchSize,
     /// cluster, true)`) and lets `super.partitionChanged` detect the new `StickyPartitionInfo`.
@@ -2457,9 +2438,10 @@ mod tests {
     /// `RecordAccumulator::partition_changed`), and this cluster has one partition, so the hook
     /// reports the move itself.
     ///
-    /// Translated from `ChunkedRecordAccumulatorTest.testPartitionChangeRetriesBoundedByMaxBlockTime`.
+    /// Translated from `ChunkedRecordAccumulatorTest.testPartitionChangeRetriesNotBoundedByMaxBlockTime`
+    /// (KAFKA-21470, apache/kafka#24191).
     #[tokio::test]
-    async fn test_partition_change_retries_bounded_by_max_block_time() {
+    async fn test_partition_change_retries_not_bounded_by_max_block_time() {
         struct Hooks {
             forced_switches: AtomicI32,
             time: Arc<MockTime>,
@@ -2472,11 +2454,10 @@ mod tests {
                 unknown_partition: bool,
                 _cluster: &Cluster,
             ) -> Option<bool> {
-                // Capped so a regressed bound fails an assertion rather than spinning forever.
                 if unknown_partition && self.forced_switches.load(Ordering::SeqCst) < 5 {
                     self.forced_switches.fetch_add(1, Ordering::SeqCst);
-                    // Leave no time, so the append gets its first pass and the retry after it
-                    // gives up.
+                    // Leave no time, so every retry after the first pass runs with the deadline
+                    // gone.
                     self.time.sleep(MAX_BLOCK_TIME_MS + 1);
                     return Some(true);
                 }
@@ -2489,27 +2470,103 @@ mod tests {
         let hooks = Arc::new(Hooks { forced_switches: AtomicI32::new(0), time: Arc::clone(&fx.time) });
         let accum = fx.hooked(1024, fx.pool(16 * chunk_size as i64, chunk_size), hooks.clone());
 
-        let error = fx
-            .append_to(&accum, RecordMetadata::UNKNOWN_PARTITION, &[0u8; 100], MAX_BLOCK_TIME_MS)
+        fx.append_to(&accum, RecordMetadata::UNKNOWN_PARTITION, &[0u8; 100], MAX_BLOCK_TIME_MS)
             .await
-            .err()
             .unwrap();
-        assert!(
-            matches!(error, Error::Timeout(_)),
-            "the pass that gave up was not denied memory, so it must fail with a timeout: {error:?}"
-        );
-        assert!(
-            error.message().contains("kept retrying"),
-            "the failure must be the timeout return_if_no_more_retries_allowed raises when a retry finds the \
-             deadline gone, but was: {}",
-            error.message()
-        );
+
         assert_eq!(
-            1,
+            5,
             hooks.forced_switches.load(Ordering::SeqCst),
-            "the partition must be moved exactly once: the first pass must run, and the retry after it must give \
-             up on the spent deadline rather than re-read the partition"
+            "every forced switch must have been retried"
         );
+        // The record must have opened a batch, and landed despite the spent deadline.
+        assert_eq!(
+            vec![1],
+            record_counts(&accum),
+            "the record must land despite the spent deadline"
+        );
+        accum.base().close();
+    }
+
+    /// A producer with `max.block.ms=0` sending records with no key and no partition must not have
+    /// a record refused just because the built-in partitioner switched partition on that append. A
+    /// single task is enough: the switch is deferred while the open batch is not full, and
+    /// completed by the next append once the sender has drained the batch, which makes that append
+    /// retry its pass.
+    ///
+    /// Java runs it on the one-partition fixture cluster, where `partitionChanged` still sees a
+    /// switch because it compares `StickyPartitionInfo` identity. The Rust `partition_changed`
+    /// compares partition numbers (see `RecordAccumulator::partition_changed`), so on one
+    /// partition a switch would never retry and the test would not reach the path under test;
+    /// here the topic has three partitions, and the stand-in sender drains all of them.
+    ///
+    /// Translated from `ChunkedRecordAccumulatorTest.testZeroMaxBlockTimeSurvivesStickyPartitionSwitch`
+    /// (KAFKA-21470, apache/kafka#24191).
+    #[tokio::test]
+    async fn test_zero_max_block_time_survives_sticky_partition_switch() {
+        const PARTITIONS: i32 = 3;
+        let fx = fixture();
+        let node1 = Node::new(0, "localhost".to_string(), 1111);
+        let part_metadata = (0..PARTITIONS)
+            .map(|partition| crate::common::requests::PartitionMetadata {
+                error: Errors::None,
+                topic_partition: TopicPartition::new(TOPIC.to_string(), partition),
+                leader_id: Some(node1.id()),
+                leader_epoch: None,
+                replica_ids: vec![],
+                in_sync_replica_ids: vec![],
+                offline_replica_ids: vec![],
+            })
+            .collect();
+        let cluster = MetadataSnapshot::new(
+            None,
+            HashMap::from([(node1.id(), node1)]),
+            part_metadata,
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            None,
+            HashMap::new(),
+        )
+        .cluster()
+        .clone();
+        let chunk_size = 256;
+        let accum = fx.accumulator(1024, chunk_size, 16 * chunk_size as i64);
+
+        let records = 100;
+        let mut drained_records = 0;
+        for _ in 0..records {
+            accum
+                .append(
+                    TOPIC,
+                    RecordMetadata::UNKNOWN_PARTITION,
+                    0,
+                    None,
+                    Some(&[0u8; 100]),
+                    &[],
+                    None,
+                    0, // maxTimeToBlock
+                    fx.time.milliseconds(),
+                    &cluster,
+                )
+                .await
+                .map_err(|failure| failure.error)
+                .unwrap();
+            // Stand in for the sender with linger.ms=0: drain and complete whatever is queued.
+            for partition in 0..PARTITIONS {
+                let tp = TopicPartition::new(TOPIC.to_string(), partition);
+                let drained: Vec<ProducerBatch> =
+                    accum.base().with_deque_for_test(&tp, |deque| deque.drain(..).collect());
+                for mut batch in drained {
+                    batch.close();
+                    drained_records += batch.record_count;
+                    accum.base().complete_and_deallocate_batch(&mut batch);
+                }
+            }
+        }
+        // 100 records of over 100 bytes each against a 1024 byte batch.size cross the switch
+        // threshold many times over, so a refused retry would have surfaced as an error above.
+        assert_eq!(records, drained_records, "every record must have been accepted");
         accum.base().close();
     }
 
@@ -2535,17 +2592,17 @@ mod tests {
         accum.base().close();
     }
 
-    /// An append that gives up still holding the stream it allocated for a new batch refunds it to
+    /// An append that fails still holding the stream it allocated for a new batch refunds it to
     /// the pool. The stream is allocated on one pass and carried unattached across a partition
-    /// switch, so the pass that finds nothing left to spend leaves it for the `finally` (the
-    /// [`ChunkedAppendGuard`]) to return.
+    /// switch; the producer is closed before the retry can use it, so the append fails and leaves
+    /// the stream for the `finally` (the [`ChunkedAppendGuard`]) to return.
     ///
-    /// Translated from `ChunkedRecordAccumulatorTest.testGivingUpRefundsAnUnattachedNewBatchStream`.
+    /// Translated from `ChunkedRecordAccumulatorTest.testGivingUpRefundsAnUnattachedNewBatchStream`
+    /// (as KAFKA-21470, apache/kafka#24191, changed it).
     #[tokio::test]
     async fn test_giving_up_refunds_an_unattached_new_batch_stream() {
         struct StreamAllocatedPool {
             stream_allocated: Arc<AtomicBool>,
-            time: Arc<MockTime>,
         }
         impl ChunkedAccumulatorTestHooks for StreamAllocatedPool {
             fn allocate_chunks<'a>(
@@ -2556,17 +2613,43 @@ mod tests {
             ) -> HookFuture<'a> {
                 Box::pin(async move {
                     let chunks = accum.real_allocate_chunks(total_size, max_time_to_block_ms).await?;
-                    // Use up the time on the acquire that succeeded, standing in for a blocking
-                    // acquire that waited out the whole of max.block.ms before getting its memory.
-                    if self
-                        .stream_allocated
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        self.time.sleep(MAX_BLOCK_TIME_MS + 1);
-                    }
+                    self.stream_allocated.store(true, Ordering::SeqCst);
                     Ok(chunks)
                 })
+            }
+        }
+
+        /// Java's `activeWhile` lambda closes the accumulator through `accumRef`; a
+        /// `PartitionChange` predicate cannot reach the accumulator it is installed in, so this
+        /// hook does the same from `partition_changed`, which is handed it.
+        struct CloseOnPartitionChange {
+            inner: PartitionChange,
+            stream_allocated: Arc<AtomicBool>,
+        }
+        impl ChunkedAccumulatorTestHooks for CloseOnPartitionChange {
+            fn allocate_chunks<'a>(
+                &'a self,
+                accum: &'a ChunkedRecordAccumulator,
+                total_size: i32,
+                max_time_to_block_ms: i64,
+            ) -> HookFuture<'a> {
+                self.inner.allocate_chunks(accum, total_size, max_time_to_block_ms)
+            }
+
+            fn partition_changed(
+                &self,
+                accum: &ChunkedRecordAccumulator,
+                topic_info: &TopicInfo,
+                unknown_partition: bool,
+                cluster: &Cluster,
+            ) -> Option<bool> {
+                // Java's `partitionInfo != null && activeWhile.getAsBoolean() && ...`, with
+                // `activeWhile` closing the producer once the stream is held; it is evaluated
+                // before the retry cap, so it closes whatever the cap says.
+                if unknown_partition && self.stream_allocated.load(Ordering::SeqCst) {
+                    accum.base().close();
+                }
+                self.inner.partition_changed(accum, topic_info, unknown_partition, cluster)
             }
         }
 
@@ -2577,14 +2660,18 @@ mod tests {
         let retries = Arc::new(AtomicI32::new(0));
         let pool = fx.pool(total_memory, chunk_size);
         let active = Arc::clone(&stream_allocated);
-        // The cap allows two retries so a regressed bound spins no further than an assertion
-        // failure; a correct bound takes the single retry asserted below, holding the stream
-        // across it.
-        let hooks = Arc::new(PartitionChange {
-            active_while: Box::new(move || active.load(Ordering::SeqCst)),
-            retries: Arc::clone(&retries),
-            max_retries: 2,
-            pool: Some(Arc::new(StreamAllocatedPool { stream_allocated, time: Arc::clone(&fx.time) })),
+        // One retry, with the stream held across it. The producer is closed as the partition
+        // moves, so the pass after it fails before the stream can back a batch.
+        let hooks = Arc::new(CloseOnPartitionChange {
+            inner: PartitionChange {
+                active_while: Box::new(move || active.load(Ordering::SeqCst)),
+                retries: Arc::clone(&retries),
+                max_retries: 1,
+                pool: Some(Arc::new(StreamAllocatedPool {
+                    stream_allocated: Arc::clone(&stream_allocated),
+                })),
+            },
+            stream_allocated,
         });
         let accum = fx.hooked(8192, Arc::clone(&pool), hooks);
 
@@ -2594,13 +2681,13 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            matches!(error, Error::Timeout(_)),
-            "the pass that gave up was not denied memory, so it must fail with a timeout: {error:?}"
+            error.message().contains("Producer closed"),
+            "the append must fail because the producer closed, but was: {error:?}"
         );
         assert_eq!(
             1,
             retries.load(Ordering::SeqCst),
-            "the stream must have been held across the retry that gave up"
+            "the stream must have been held across the retry that failed"
         );
         assert_eq!(
             total_memory,
@@ -2612,21 +2699,24 @@ mod tests {
 
     /// A refusal describes only the pass it happened on. The extension acquire is refused, then
     /// the pass after it retries because the sticky partition moved, asking the pool for nothing
-    /// at all, and it is that pass which runs out of time. The append gives up with a plain timeout
-    /// and charges the pool no buffer-exhausted drop.
+    /// at all, and that pass uses up the rest of `max.block.ms`. The pass after it was not preceded
+    /// by a refusal, so it runs despite the spent deadline: the record lands in the roomy
+    /// replacement batch and the pool is charged no buffer-exhausted drop.
     ///
-    /// Translated from `ChunkedRecordAccumulatorTest.testPartitionChangeTimeoutAfterExtensionFail`.
+    /// Translated from `ChunkedRecordAccumulatorTest.testPartitionChangeRetryAfterExtensionFailIgnoresDeadline`
+    /// (KAFKA-21470, apache/kafka#24191).
     #[tokio::test]
-    async fn test_partition_change_timeout_after_extension_fail() {
+    async fn test_partition_change_retry_after_extension_fail_ignores_deadline() {
         let fx = fixture();
         let refusals = Arc::new(AtomicI32::new(0));
         let retries = Arc::new(AtomicI32::new(0));
 
-        // The refusal leaves time on the clock, so the pass after it runs rather than giving up.
+        // A chunk many times a record's size, so the replacement batch takes the retried record
+        // with no allocation. The refusal leaves time on the clock, so the pass after it runs
+        // rather than giving up.
         let pool_hooks = refusing_extension_after_batch_replaced(&fx, &refusals, 0);
-        // Exactly one retry, on the pass right after the refusal — and it is that pass which
-        // spends the rest of max.block.ms, so the pass after it gives up having asked the pool for
-        // nothing.
+        // Exactly one retry, on the pass right after the refusal, and it is that pass which spends
+        // the rest of max.block.ms.
         let refused = Arc::clone(&refusals);
         let time = Arc::clone(&fx.time);
         let hooks = Arc::new(PartitionChange {
@@ -2641,17 +2731,16 @@ mod tests {
             max_retries: 1,
             pool: Some(pool_hooks),
         });
-        let accum = fx.hooked(8192, fx.pool(16 * 256, 256), hooks);
+        let accum = fx.hooked(8192, fx.pool(16 * 1024, 1024), hooks);
 
-        fx.append_to(&accum, RecordMetadata::UNKNOWN_PARTITION, &[0u8; 100], MAX_BLOCK_TIME_MS)
-            .await
-            .unwrap();
-
-        let error = fx
-            .append_to(&accum, RecordMetadata::UNKNOWN_PARTITION, &[0u8; 100], MAX_BLOCK_TIME_MS)
-            .await
-            .err()
-            .unwrap();
+        for _ in 0..50 {
+            if refusals.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            fx.append_to(&accum, RecordMetadata::UNKNOWN_PARTITION, &[0u8; 100], MAX_BLOCK_TIME_MS)
+                .await
+                .unwrap();
+        }
 
         assert_eq!(
             1,
@@ -2663,20 +2752,16 @@ mod tests {
             retries.load(Ordering::SeqCst),
             "the interleaving under test was never reached"
         );
-        assert!(
-            matches!(error, Error::Timeout(_)),
-            "the pass that gave up was not denied memory, so it must fail with a timeout: {error:?}"
-        );
-        assert!(
-            error.message().contains("kept retrying"),
-            "the failure must be the timeout return_if_no_more_retries_allowed raises when a retry finds the \
-             deadline gone, but was: {}",
-            error.message()
+        // Only the replacement batch is expected.
+        assert_eq!(
+            vec![2],
+            record_counts(&accum),
+            "the record must land in the replacement batch despite the spent deadline"
         );
         assert_eq!(
             0.0,
             fx.buffer_exhausted_total(),
-            "the pass that gave up never asked the pool, so no drop may be attributed to it"
+            "the append succeeded, so no drop may be attributed to the pool"
         );
         accum.base().close();
     }
