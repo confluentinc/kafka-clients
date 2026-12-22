@@ -506,6 +506,11 @@ fn tree_without(repo: &Path, commit: Option<&str>, excluded: &[String]) -> anyho
     let scratch = PathBuf::from(scratch);
     if commit.is_none() && index.exists() {
         fs::copy(&index, &scratch).with_context(|| format!("copying {}", index.display()))?;
+        // The copy keeps the index's time: git reads a file again only when it
+        // is not older than the index, so under a newer one it would miss an
+        // edit that kept the size and was made in the second of the index.
+        let modified = fs::metadata(&index).and_then(|metadata| metadata.modified())?;
+        fs::File::options().write(true).open(&scratch)?.set_modified(modified)?;
     }
     let envs = [("GIT_INDEX_FILE", scratch.as_os_str())];
     let tree = (|| {
@@ -1909,6 +1914,8 @@ fn dotnet_filter(base: &str, names: Option<&[String]>) -> Vec<String> {
 mod tests {
     use serde_json::json;
 
+    use std::time::SystemTime;
+
     use super::*;
 
     fn strings(items: &[&str]) -> Vec<String> {
@@ -2282,6 +2289,41 @@ mod tests {
         fs::write(repo.join("a.txt"), "a\n").unwrap();
         assert_eq!(tree(), clean);
         assert_eq!(git(&["status", "--porcelain"]), "", "the real index is left as it is");
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// Git compares a file with its index entry by whole seconds and size, and
+    /// reads its content only when it is not older than the index: the scratch
+    /// copy of the index must not look newer than the index.
+    #[test]
+    fn test_working_tree_sees_an_edit_within_the_second_of_the_index() {
+        let repo = env::temp_dir().join(format!("test-selection-racy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| git_in(&repo, &[], args).unwrap();
+        let file = repo.join("a.txt");
+        let second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let date = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(second)
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        // The change time, which a test cannot set, would give the edit away.
+        git(&["config", "core.trustctime", "false"]);
+        fs::write(&file, "a\n").unwrap();
+        date(&file);
+        git(&["add", "-A"]);
+        let clean = git(&["write-tree"]);
+        // Last, because `write-tree` writes the index too.
+        date(&repo.join(".git").join("index"));
+
+        fs::write(&file, "b\n").unwrap();
+        date(&file);
+        assert_ne!(working_tree(&repo, &strings(&["test-selection"])).unwrap(), clean);
         fs::remove_dir_all(&repo).unwrap();
     }
 
