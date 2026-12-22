@@ -978,7 +978,7 @@ impl ConsumerConfig {
     ///
     /// # Translation notes
     ///
-    /// WARNING: only `sasl.mechanism(s)=PLAIN`; `sasl.username` needs `sasl.password`.
+    /// WARNING: `sasl.mechanism` must be `PLAIN`.
     // Every value is parsed to its `ConfigDef` type and checked by its
     // validator, then Java's `postProcessParsedConfig` runs:
     // `postValidateSaslMechanismConfig`, `warnDisablingExponentialBackoff`,
