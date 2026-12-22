@@ -448,13 +448,11 @@ keys go to all of them, and an unprefixed key that only one client knows (e.g.
 
 Five traps, all encoded in the code rather than left to be rediscovered:
 
-1. **`sasl.username` / `sasl.password` do not exist in this client.** The only
-   credential path is `sasl.jaas.config`, in JAAS form. The login module is
-   named as below, not by Java's class name (`org.apache.kafka. ...`), which
-   the client rejects:
+1. **The soak does not take `sasl.username` / `sasl.password`.** Its only
+   credential path is `sasl.jaas.config`, in Java JAAS form:
 
    ```
-   sasl.jaas.config=common.security.plain.PlainLoginModule required username="KEY" password="SECRET";
+   sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="KEY" password="SECRET";
    ```
 
    Copying the Python soak's `ccloud.config` verbatim yields a mystery auth

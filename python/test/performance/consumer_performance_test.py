@@ -114,7 +114,7 @@ def sasl_config_from_env(v2=False):
         return {}
     if not v2:
         sasl_jaas_config = (
-            "common.security.plain.PlainLoginModule required \n\t"
+            "org.apache.kafka.common.security.plain.PlainLoginModule required \n\t"
             f"username=\"{username}\" \n\tpassword=\"{password}\";")
         return {
             "security.protocol": security_protocol,

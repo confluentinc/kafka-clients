@@ -252,6 +252,30 @@ def test_unsupported_sasl_mechanism_is_rejected_by_the_core() -> None:
         "only PLAIN is supported by this client")
 
 
+def test_sasl_username_and_password_are_checked_by_the_core() -> None:
+    # sasl.username and sasl.password are librdkafka's form of the credentials
+    # sasl.jaas.config holds. They are not Java keys, so the binding passes
+    # them through as unknown keys and the core checks them: one without the
+    # other, or either one beside sasl.jaas.config, fails the construction.
+    from confluent_kafka.common.config import ConfigError
+    from confluent_kafka.producer import KafkaProducer
+
+    sasl = {"bootstrap.servers": "localhost:1",
+            "security.protocol": "SASL_PLAINTEXT",
+            "sasl.mechanism": "PLAIN"}
+    with pytest.raises(ConfigError) as exc:
+        KafkaProducer(configs={**sasl, "sasl.username": "alice"})
+    assert str(exc.value) == "sasl.username and sasl.password must be set"
+    with pytest.raises(ConfigError) as exc:
+        KafkaProducer(configs={
+            **sasl,
+            "sasl.username": "alice",
+            "sasl.jaas.config":
+                "org.apache.kafka.common.security.plain.PlainLoginModule required;"})
+    assert str(exc.value) == (
+        "sasl.username and sasl.password cannot be set together with sasl.jaas.config")
+
+
 def test_an_undefined_ssl_password_is_reported_as_unused() -> None:
     # The core leaves ssl.keystore.password undefined (PEM is its only store
     # format, and Java rejects a store password with PEM), so a value set for
