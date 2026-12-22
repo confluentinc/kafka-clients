@@ -190,7 +190,7 @@ test('ProducerConfigTest.testCaseInsensitiveSecurityProtocol: the producer takes
     ...BOOTSTRAP,
     'security.protocol': saslSslLowerCase,
     [SaslConfigs.SASL_MECHANISM]: 'PLAIN',
-    [SaslConfigs.SASL_JAAS_CONFIG]: 'common.security.plain.PlainLoginModule required username="u" password="p";',
+    [SaslConfigs.SASL_JAAS_CONFIG]: 'org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="p";',
   });
   await producer.close({ timeout: 0 });
 });

@@ -76,7 +76,7 @@ function plain(protocol, username, password) {
     'bootstrap.servers': protocol === 'SASL_SSL' ? saslSsl : saslPlaintext,
     'security.protocol': protocol,
     'sasl.mechanism': 'PLAIN',
-    'sasl.jaas.config': `common.security.plain.PlainLoginModule required username="${username}" password="${password}";`,
+    'sasl.jaas.config': `org.apache.kafka.common.security.plain.PlainLoginModule required username="${username}" password="${password}";`,
     ...(protocol === 'SASL_SSL' ? { 'ssl.truststore.location': certPath('ca.pem') } : {}),
   };
 }

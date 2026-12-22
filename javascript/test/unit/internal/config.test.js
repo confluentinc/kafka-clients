@@ -304,6 +304,32 @@ test('an unsupported SASL mechanism is rejected by the core', () => {
   });
 });
 
+test('sasl.username and sasl.password are checked by the core', () => {
+  // librdkafka's form of the credentials sasl.jaas.config holds. They are
+  // not Java keys, so the binding passes them through as unknown keys and
+  // the core checks them: one without the other, or either one beside
+  // sasl.jaas.config, fails the producer's construction.
+  const sasl = { 'bootstrap.servers': 'localhost:1', 'security.protocol': 'SASL_PLAINTEXT', 'sasl.mechanism': 'PLAIN' };
+  assert.throws(() => new KafkaProducer({ configs: { ...sasl, 'sasl.username': 'alice' } }), {
+    name: 'ConfigError',
+    message: 'sasl.username and sasl.password must be set',
+  });
+  assert.throws(
+    () =>
+      new KafkaProducer({
+        configs: {
+          ...sasl,
+          'sasl.username': 'alice',
+          'sasl.jaas.config': 'org.apache.kafka.common.security.plain.PlainLoginModule required;',
+        },
+      }),
+    {
+      name: 'ConfigError',
+      message: 'sasl.username and sasl.password cannot be set together with sasl.jaas.config',
+    },
+  );
+});
+
 test('an undefined SSL password is reported as unused', () => {
   // The core leaves ssl.keystore.password undefined (PEM is its only store
   // format, and Java rejects a store password with PEM), so a value set for

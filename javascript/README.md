@@ -1622,8 +1622,9 @@ package root.
 as files (`ssl.truststore.location`, and for mTLS `ssl.keystore.location`, one
 file holding the client certificate chain and its private key) or inline
 (`ssl.truststore.certificates`, `ssl.keystore.certificate.chain` with
-`ssl.keystore.key`). SASL credentials go in `sasl.jaas.config`, the only way to
-give them:
+`ssl.keystore.key`). SASL credentials go in `sasl.jaas.config`, as in Java's
+clients, or in `sasl.username` and `sasl.password`, as in librdkafka (one form,
+not both):
 
 <!-- snippet: fragment -->
 ```js
@@ -1633,7 +1634,7 @@ const producer = new KafkaProducer({
     'security.protocol': 'SASL_SSL',
     'sasl.mechanism': 'PLAIN',
     'sasl.jaas.config':
-      'common.security.plain.PlainLoginModule required username="alice" password="secret";',
+      'org.apache.kafka.common.security.plain.PlainLoginModule required username="alice" password="secret";',
     'ssl.truststore.location': '/etc/kafka/ca.pem',
   },
 });

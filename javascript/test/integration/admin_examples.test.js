@@ -532,7 +532,7 @@ if (SKIP_SASL) console.log(`skipping the delegation-token example test: ${SKIP_S
       '-X',
       'sasl.mechanism=PLAIN',
       '-X',
-      'sasl.jaas.config=common.security.plain.PlainLoginModule required username="admin" password="admin-secret";',
+      'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";',
     ];
     /** @param {string} name @param {string[]} args */
     const runSasl = (name, args) => run(name, [...config, ...args], sasl);
