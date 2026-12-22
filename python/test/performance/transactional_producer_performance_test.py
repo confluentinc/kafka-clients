@@ -457,9 +457,9 @@ def sasl_config_from_env(for_v2):
         }
     # The Java client (and the Java seed producer) needs the login module that
     # matches the mechanism: ScramLoginModule for SCRAM-SHA-256/512.
-    login_module = ("org.apache.kafka.common.security.scram.ScramLoginModule"
+    login_module = ("common.security.scram.ScramLoginModule"
                     if sasl_mechanism.startswith("SCRAM")
-                    else "org.apache.kafka.common.security.plain.PlainLoginModule")
+                    else "common.security.plain.PlainLoginModule")
     jaas = (
         f"{login_module} required \n\t"
         f"username=\"{sasl_username}\" \n\tpassword=\"{sasl_password}\";")
