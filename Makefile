@@ -120,7 +120,7 @@ verify-commit-checks: submodules
 # javascript/ first (typescript and eslint are devDependencies); its
 # broker-backed tests and gRPC arms run in CI's own jobs
 # (test-javascript-except-grpc-arm, test-integration-javascript and
-# verify-javascript-macos, in .semaphore/semaphore.yml). Its build is the
+# test-javascript-macos, in .semaphore/semaphore.yml). Its build is the
 # addon and the TypeScript library. javascript/Makefile expects the Rust library
 # already built, so these targets build it first.
 build-javascript:
@@ -201,7 +201,7 @@ test-lint-javascript:
 verify-javascript: test-javascript lint-javascript test-lint-javascript
 
 # macOS verify-javascript: the unit tests, then the gRPC multilanguage arm, as
-# python/'s `verify-macos` does.
+# python/'s `verify-macos` does. CI runs the two in jobs of their own.
 verify-javascript-macos: test-javascript-macos
 	$(MAKE) test-integration-javascript
 
