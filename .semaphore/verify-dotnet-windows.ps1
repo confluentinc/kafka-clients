@@ -177,6 +177,15 @@ try {
             $dotnet, 'test', $run.Project, '--no-build', '-f', $run.Tfm,
             '--blame-hang-timeout', '15m', '--blame-hang-dump-type', 'none') + $properties + @('{}'))
     Write-Output "The selected $Suite tests passed ($Platform)"
+} catch {
+    # The brokers' warnings and errors, which a test that failed because of them does not show.
+    Get-ChildItem (Join-Path $repo 'rust\target\kafka-test-server\*.log') -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Output "== The first and last lines of $($_.FullName)"
+        Get-Content $_.FullName -TotalCount 200
+        Write-Output '...'
+        Get-Content $_.FullName -Tail 2000
+    }
+    throw
 } finally {
     Pop-Location
 }
