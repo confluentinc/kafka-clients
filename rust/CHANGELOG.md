@@ -39,11 +39,11 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
   with "sasl.username and sasl.password cannot be set together with
   sasl.jaas.config". Both values
   are trimmed, as every configuration value is, and the client's
-  configuration log prints `[hidden]` for both. The mechanism is still named
-  by Java's `sasl.mechanism`: librdkafka's `sasl.mechanisms` is not read, so
-  a configuration that sets only that key fails with "Invalid value GSSAPI
-  for configuration sasl.mechanism: only PLAIN is supported by this client",
-  `GSSAPI` being the default.
+  configuration log prints `[hidden]` for both. The mechanism is named
+  by Java's `sasl.mechanism` or by librdkafka's `sasl.mechanisms`, which is
+  read as `sasl.mechanism`. Both may be set when they name the same
+  mechanism; otherwise the configuration fails with "sasl.mechanism and
+  sasl.mechanisms cannot name different mechanisms".
 - Under a SASL security protocol, a client built with neither
   `sasl.jaas.config` nor `sasl.username` and `sasl.password` fails its
   constructor with Java's message, "Could not find a 'KafkaClient'
