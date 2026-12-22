@@ -31,11 +31,14 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import IO, Any
 
+from confluent_kafka import ExecutionError
 from confluent_kafka.admin import Admin, NewPartitions, NewTopic, OffsetSpec
 from confluent_kafka.common import TopicPartition
+from confluent_kafka.common.errors import UnknownTopicOrPartitionError
 
 _REPOSITORY = Path(__file__).resolve().parents[2]
 _INSTALL = _REPOSITORY / "tools/kafka-test-server/build/install/kafka-test-server"
@@ -171,11 +174,21 @@ class TestBroker:
         refused with NOT_LEADER_OR_FOLLOWER and the next one accepted; the
         broker then answers every retry of the first with
         OUT_OF_ORDER_SEQUENCE_NUMBER, until it expires. ListOffsets meets the
-        same leader check as a produce and writes nothing."""
-        self._admin.list_offsets(topic_partition_offsets={
-            TopicPartition(topic=topic, partition=partition): OffsetSpec.latest()
-            for partition in range(partitions)
-        }).all().get(timeout=30.0)
+        same leader check as a produce and writes nothing. It retries while a
+        partition has no leader, but not while the broker does not know the
+        topic yet."""
+        latest = {TopicPartition(topic=topic, partition=partition): OffsetSpec.latest()
+                  for partition in range(partitions)}
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                self._admin.list_offsets(topic_partition_offsets=latest).all().get(timeout=30.0)
+                return
+            except ExecutionError as error:
+                if (not isinstance(error.__cause__, UnknownTopicOrPartitionError)
+                        or time.monotonic() > deadline):
+                    raise
+            time.sleep(0.05)
 
     def start_producer_performance(self, topic: str, num_records: int, record_size: int,
                                    throughput: int) -> TestTool:

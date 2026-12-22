@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading.Tasks;
 
 using Confluent.Kafka.Admin;
 using Confluent.Kafka.Common;
+using Confluent.Kafka.Common.Errors;
 using Confluent.Kafka.Performance.Tests;
 
 namespace Confluent.Kafka.IntegrationTests;
@@ -45,7 +48,7 @@ internal static class BrokerTopics
     // leadership. An idempotent producer that sends in between can have its first batch refused with
     // NOT_LEADER_OR_FOLLOWER and the next one accepted; the broker then answers every retry of the first with
     // OUT_OF_ORDER_SEQUENCE_NUMBER, until it expires. ListOffsets meets the same leader check as a produce and writes
-    // nothing.
+    // nothing. It retries while a partition has no leader, but not while the broker does not know the topic yet.
     private static async Task WaitForPartitionLeadersAsync(IAsyncAdmin admin, string topic, int partitions)
     {
         var latest = new Dictionary<TopicPartition, OffsetSpec>();
@@ -54,7 +57,20 @@ internal static class BrokerTopics
             latest[new TopicPartition(topic, partition)] = OffsetSpec.Latest();
         }
 
-        await admin.ListOffsets(latest).All().Get();
+        var waited = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                await admin.ListOffsets(latest).All().Get();
+                return;
+            }
+            catch (ExecutionException e)
+                when (e.InnerException is UnknownTopicOrPartitionException && waited.Elapsed < TimeSpan.FromSeconds(30))
+            {
+                await Task.Delay(50);
+            }
+        }
     }
 
     private static IAsyncAdmin CreateAdmin(KafkaBrokerFixture broker) =>
