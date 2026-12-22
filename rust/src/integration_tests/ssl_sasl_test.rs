@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 
 use crate::admin::AdminClientConfig;
 use crate::common::config::{SaslConfigs, SslConfigs};
+use crate::common::network::ChannelBuilders;
 use crate::common::network::NetworkSend;
 use crate::common::network::SaslChannelBuilder;
 use crate::common::network::Selectable;
@@ -36,6 +37,7 @@ use crate::common::network::selectable::USE_DEFAULT_BUFFER_SIZE;
 use crate::common::protocol::{ApiKeys, ByteBufferAccessor, Errors};
 use crate::common::requests::ConcreteResponse;
 use crate::common::requests::{RequestBuilder, RequestHeader, RequestHeaderOptionsBuilder, api_versions_request};
+use crate::common::security::JaasContext;
 use crate::common::security::auth::SecurityProtocol;
 use crate::common::security::ssl::SslFactory;
 use crate::common::utils::internals::LogContext;
@@ -100,7 +102,14 @@ fn sasl_client_config(mechanism: &str, login_module: &str, username: &str, passw
     ])
 }
 
-const PLAIN_LOGIN_MODULE: &str = "org.apache.kafka.common.security.plain.PlainLoginModule";
+/// Helper: the JAAS contexts `ChannelBuilders::client_channel_builder` hands
+/// to `SaslChannelBuilder`: the client context, keyed by the mechanism.
+fn jaas_contexts(sasl_config: &SaslConfigs) -> HashMap<String, JaasContext> {
+    let jaas_context = JaasContext::load_client_context(sasl_config).expect("valid test JAAS config");
+    HashMap::from([(sasl_config.mechanism.clone(), jaas_context)])
+}
+
+const PLAIN_LOGIN_MODULE: &str = "common.security.plain.PlainLoginModule";
 
 /// Helper: create a Selector with SslChannelBuilder.
 fn create_ssl_selector(ca_cert_pem: &str) -> Selector {
@@ -117,32 +126,32 @@ fn create_ssl_selector_with(ca_cert_pem: &str, extra: &[(&str, &str)]) -> Select
 /// Helper: create a Selector with SaslChannelBuilder for SASL_PLAINTEXT.
 fn create_sasl_plaintext_selector(username: &str, password: &str) -> Selector {
     let sasl_config = sasl_client_config("PLAIN", PLAIN_LOGIN_MODULE, username, password);
-    let channel_builder = SaslChannelBuilder::new(
+    let channel_builder = ChannelBuilders::client_channel_builder(
         SecurityProtocol::SaslPlaintext,
-        sasl_config.sasl_config(),
         None,
+        Some(sasl_config.sasl_config()),
         None,
         "integration-test",
         LogContext::empty(),
     )
     .unwrap();
-    Selector::with_defaults(Selector::NO_IDLE_TIMEOUT_MS, Box::new(channel_builder))
+    Selector::with_defaults(Selector::NO_IDLE_TIMEOUT_MS, channel_builder)
 }
 
 /// Helper: create a Selector with SaslChannelBuilder for SASL_SSL.
 fn create_sasl_ssl_selector(username: &str, password: &str, ca_cert_pem: &str) -> Selector {
-    let ssl_factory = SslFactory::new(ssl_client_config(ca_cert_pem).ssl_config()).unwrap();
+    let ssl_config = ssl_client_config(ca_cert_pem);
     let sasl_config = sasl_client_config("PLAIN", PLAIN_LOGIN_MODULE, username, password);
-    let channel_builder = SaslChannelBuilder::new(
+    let channel_builder = ChannelBuilders::client_channel_builder(
         SecurityProtocol::SaslSsl,
-        sasl_config.sasl_config(),
-        Some(ssl_factory),
+        Some(ssl_config.ssl_config()),
+        Some(sasl_config.sasl_config()),
         None,
         "integration-test",
         LogContext::empty(),
     )
     .unwrap();
-    Selector::with_defaults(Selector::NO_IDLE_TIMEOUT_MS, Box::new(channel_builder))
+    Selector::with_defaults(Selector::NO_IDLE_TIMEOUT_MS, channel_builder)
 }
 
 /// Helper: poll until the channel is fully ready (transport + auth complete).
@@ -456,14 +465,14 @@ async fn test_sasl_wrong_credentials() {
 async fn test_sasl_unsupported_mechanism() {
     let sasl_config = sasl_client_config(
         "SCRAM-SHA-256",
-        "org.apache.kafka.common.security.scram.ScramLoginModule",
+        "common.security.scram.ScramLoginModule",
         SASL_USERNAME,
         SASL_PASSWORD,
     );
     let error = SaslChannelBuilder::new(
         SecurityProtocol::SaslPlaintext,
-        sasl_config.sasl_config(),
-        None,
+        jaas_contexts(sasl_config.sasl_config()),
+        &sasl_config.sasl_config().mechanism,
         None,
         "integration-test",
         LogContext::empty(),

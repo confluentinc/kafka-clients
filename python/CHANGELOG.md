@@ -18,6 +18,35 @@ Before GA the public API is not stable, and an interface may change even in a mi
 
 ### Changed
 
+- `sasl.jaas.config` is parsed as the Java client parses it: a value Java
+  rejects (a module line with no terminating `;`, no control flag, a login
+  module this client does not have, an unquoted value
+  that starts with `/` or `-` or is a number, an empty value) fails the
+  client's constructor with Java's message, as the `__cause__` of its
+  `KafkaError`, such as "JAAS config entry not terminated by semi-colon".
+  Two of Java's messages quote a token of the value, which can be part of a
+  password; they print `[hidden]` in its place: "Invalid login module control
+  flag '[hidden]' in JAAS config" and "Value not specified for key '[hidden]'
+  in JAAS config".
+- `sasl.jaas.config` names the PLAIN login module
+  `common.security.plain.PlainLoginModule`, its Rust module path written with
+  dots. Java's class name,
+  `org.apache.kafka.common.security.plain.PlainLoginModule`, is rejected.
+  Earlier releases did not read the name, so a value written for Java's
+  clients worked; it now fails the client's constructor with "No LoginModule found
+  for org.apache.kafka.common.security.plain.PlainLoginModule". Remove
+  `org.apache.kafka.` from the name.
+- Under a SASL security protocol, a client built without `sasl.jaas.config`
+  fails its constructor with Java's "Could not find a 'KafkaClient' entry …"
+  message.
+- A PLAIN login module without a `username` or a `password` no longer fails
+  the constructor. As in Java, the client is built and each connection fails.
+  The core names the cause in its "Error connecting to node …" line, which it
+  prints on stderr when `RUST_LOG` enables it (`RUST_LOG=warn`); it is not a
+  `logging` record. With `RUST_LOG` unset, nothing names the cause.
+- Clients with the same SASL settings share one login. The core prints
+  "Successfully logged in." once per new login, on stderr under
+  `RUST_LOG=info`.
 - A `None` for an argument Java requires reaches the Rust core, which answers
   with Java's error and message: a `NullPointerException` is Python's
   `TypeError`, with the core's message and its "null" spelled "None"

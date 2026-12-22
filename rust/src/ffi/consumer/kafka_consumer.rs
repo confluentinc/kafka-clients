@@ -156,11 +156,13 @@ unsafe fn deserializer_from(
 ///
 /// # Translation notes
 ///
-/// The consumer gets its own copy of `config`, with its `client.id`, so `config`
-/// can build further consumers. A `NULL` deserializer makes that side's `void *`
-/// a `kafka_Bytes_t *` owned by the records. A constructor that fails after
-/// taking the deserializers closes them, as Java's does, without waiting for a C
-/// deserializer's `close` to report.
+/// The consumer copies `config`, so `config` can build further consumers. A
+/// `NULL` deserializer makes that side's `void *` a `kafka_Bytes_t *` owned by
+/// the records. A constructor that fails after taking the deserializers closes
+/// them, as Java's does, without waiting for a C deserializer's `close` to
+/// report.
+///
+/// WARNING: `sasl.jaas.config` rejects Java class names and hides malformed tokens.
 ///
 /// # Safety
 ///

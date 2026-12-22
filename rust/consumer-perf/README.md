@@ -109,7 +109,7 @@ python3 tools/deploy_and_run_perf/deploy_and_run_perf.py user@host \
 | `--fetch-max-bytes` | (client default, 50 MiB) | consumer `fetch.max.bytes` |
 | `--max-poll-records` | (client default, 500) | consumer `max.poll.records` |
 | `--compression-type` | (producer default) | producer `compression.type`: `none` / `gzip` / `snappy` / `lz4` / `zstd` |
-| `--client-config` | (none) | Kafka client properties file (e.g. SASL_SSL credentials): merged into the consumer config, and given to the producer (`--producer.config`) and `kafka-topics.sh` (`--command-config`) |
+| `--client-config` | (none) | Kafka client properties file (e.g. SASL_SSL credentials): merged into the consumer config, and given to the producer (`--producer.config`) and `kafka-topics.sh` (`--command-config`). It is in Java's form, so `sasl.jaas.config` names Java's login module class; the harness gives the Rust consumer the same name without `org.apache.kafka.`, which is how this client names a login module |
 | `-v, --verbose` | (off) | log every poll (record counts / heartbeats) |
 
 `--selftest-cpu` runs a standalone CPU/RSS sampler check (burns CPU, prints

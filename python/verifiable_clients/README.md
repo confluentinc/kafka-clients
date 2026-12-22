@@ -112,7 +112,10 @@ Save it as `tests/python-globals.json` and bring the cluster up with
 - SASL: the client implements only the PLAIN mechanism, so GSSAPI and SCRAM
   cases fail at construction. A SASL_PLAINTEXT client gets its login
   configuration as a multi-line `sasl.jaas.config` in the properties file,
-  which the tools read; a SASL_SSL client, and the delegation-token test, get
+  which the tools read and pass on as it is. It names Java's login module
+  class, which the client rejects (it takes
+  `common.security.plain.PlainLoginModule`), so that case fails at
+  construction too; a SASL_SSL client, and the delegation-token test, get
   it only as a JAAS file named in `KAFKA_OPTS`
   (`-Djava.security.auth.login.config`), which only a JVM reads.
 - Tests that copy records with Java's transactional message copier, or run

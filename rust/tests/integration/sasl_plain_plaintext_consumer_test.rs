@@ -42,7 +42,7 @@ const MECHANISMS: &str = "PLAIN";
 /// [`SASL_USERNAME`] / [`SASL_PASSWORD`] in this harness).
 fn sasl_jaas() -> String {
     format!(
-        "org.apache.kafka.common.security.plain.PlainLoginModule required \
+        "common.security.plain.PlainLoginModule required \
          username=\"{SASL_USERNAME}\" password=\"{SASL_PASSWORD}\";"
     )
 }

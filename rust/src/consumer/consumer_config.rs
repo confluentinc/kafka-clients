@@ -1567,6 +1567,7 @@ mod tests {
 
     use super::*;
     use crate::common::config::types::Password;
+    use crate::common::security::jaas_context::jaas_option;
     use crate::test_log_capture::capture_logs;
     use log::Level;
 
@@ -1932,13 +1933,18 @@ mod tests {
         props.insert("sasl.mechanism".to_string(), "PLAIN".to_string());
         props.insert(
             "sasl.jaas.config".to_string(),
-            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"alice\" password=\"secret\";"
-                .to_string(),
+            "common.security.plain.PlainLoginModule required username=\"alice\" password=\"secret\";".to_string(),
         );
         let c = ConsumerConfig::new(&props).unwrap();
         assert_eq!(c.sasl_config.mechanism, "PLAIN");
-        assert_eq!(c.sasl_config.resolve_username().as_deref(), Some("alice"));
-        assert_eq!(c.sasl_config.resolve_password().as_deref(), Some("secret"));
+        assert!(
+            jaas_option(&c.sasl_config, "username").as_deref() == Some("alice"),
+            "the JAAS username option"
+        );
+        assert!(
+            jaas_option(&c.sasl_config, "password").as_deref() == Some("secret"),
+            "the JAAS password option"
+        );
     }
 
     /// Rust-only (`CommonClientConfigs::post_validate_supported_sasl_mechanism`):
@@ -1948,7 +1954,7 @@ mod tests {
     /// `ConfigError`. Under `PLAINTEXT` the mechanism is inert, as in Java.
     #[test]
     fn test_unsupported_sasl_mechanism_rejected() {
-        let jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";";
+        let jaas = "common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";";
         let build = |extra: &[(&str, &str)]| {
             let mut props = base_props();
             for (k, v) in extra {
@@ -2010,7 +2016,7 @@ mod tests {
         let secrets = [
             (
                 "sasl.jaas.config",
-                "org.apache.kafka.common.security.plain.PlainLoginModule required \
+                "common.security.plain.PlainLoginModule required \
                  username=\"jaas-user\" password=\"jaas-S3cr3t\";",
             ),
             ("ssl.truststore.certificates", "TRUSTSTORE-CERTIFICATES-PEM"),
@@ -2035,7 +2041,10 @@ mod tests {
         let c = ConsumerConfig::new(&props).unwrap();
 
         // The secrets did reach the config; they are only hidden from `Debug`.
-        assert_eq!(c.sasl_config.resolve_password().as_deref(), Some("jaas-S3cr3t"));
+        assert!(
+            jaas_option(&c.sasl_config, "password").as_deref() == Some("jaas-S3cr3t"),
+            "the JAAS password option"
+        );
         assert_eq!(
             c.ssl_config.keystore_key.as_ref().map(Password::value),
             Some("KEYSTORE-KEY-PEM")
@@ -2060,13 +2069,15 @@ mod tests {
         }
     }
 
-    /// Empty `sasl.jaas.config` → `None`.
+    /// An empty `sasl.jaas.config` is set, as in Java: the config keeps it,
+    /// and under a SASL protocol `JaasContext` then fails to parse it ("Login
+    /// module not specified in JAAS config").
     #[test]
-    fn test_sasl_jaas_config_empty_is_none() {
+    fn test_sasl_jaas_config_empty_is_set() {
         let mut props = base_props();
         props.insert("sasl.jaas.config".to_string(), String::new());
         let c = ConsumerConfig::new(&props).unwrap();
-        assert_eq!(c.sasl_config.jaas_config, None);
+        assert_eq!(c.sasl_config.jaas_config.as_ref().map(Password::value), Some(""));
     }
 
     /// `ssl.*` keys land on `ssl_config` via the shared helper.
@@ -2102,8 +2113,7 @@ mod tests {
         props.insert("sasl.mechanism".to_string(), "PLAIN".to_string());
         props.insert(
             "sasl.jaas.config".to_string(),
-            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"admin\" password=\"admin-secret\";"
-                .to_string(),
+            "common.security.plain.PlainLoginModule required username=\"admin\" password=\"admin-secret\";".to_string(),
         );
         let c = ConsumerConfig::new(&props).unwrap();
         assert_eq!(c.security_protocol, SecurityProtocol::SaslPlaintext);
@@ -2124,8 +2134,7 @@ mod tests {
         props.insert("sasl.mechanism".to_string(), "PLAIN".to_string());
         props.insert(
             "sasl.jaas.config".to_string(),
-            "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"admin\" password=\"admin-secret\";"
-                .to_string(),
+            "common.security.plain.PlainLoginModule required username=\"admin\" password=\"admin-secret\";".to_string(),
         );
         let c = ConsumerConfig::new(&props).unwrap();
         let builder = ChannelBuilders::client_channel_builder(
