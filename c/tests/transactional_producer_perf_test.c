@@ -2036,8 +2036,8 @@ static void spawn_seed_producer(long seed_count) {
             // The Java seed producer needs the login module matching the
             // mechanism (ScramLoginModule for SCRAM-SHA-256/512).
             const char *login_module = strncmp(SASL_MECHANISM, "SCRAM", 5) == 0
-                ? "org.apache.kafka.common.security.scram.ScramLoginModule"
-                : "org.apache.kafka.common.security.plain.PlainLoginModule";
+                ? "common.security.scram.ScramLoginModule"
+                : "common.security.plain.PlainLoginModule";
             fprintf(pf, "bootstrap.servers=%s\n", BOOTSTRAP_SERVERS);
             fprintf(pf, "security.protocol=%s\n", SECURITY_PROTOCOL);
             fprintf(pf, "sasl.mechanism=%s\n", SASL_MECHANISM);
