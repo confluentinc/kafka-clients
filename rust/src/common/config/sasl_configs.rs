@@ -65,7 +65,7 @@ impl SaslConfigs {
     ///
     /// The login module is named by its Rust module path written with dots,
     /// `common.security.plain.PlainLoginModule`. Java's class name, which starts
-    /// with `org.apache.kafka.`, is rejected: "No LoginModule found for <name>".
+    /// with `org.apache.kafka.`, is rejected: "No LoginModule found for `<name>`".
     pub const SASL_JAAS_CONFIG: &str = "sasl.jaas.config";
 
     /// The GSSAPI (Kerberos) mechanism name.
