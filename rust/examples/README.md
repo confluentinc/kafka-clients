@@ -111,7 +111,7 @@ also overrides `KAFKA_BOOTSTRAP_SERVERS`:
 cargo run --example admin_list_topics -- \
     -X bootstrap.servers=broker:9093 -X security.protocol=SASL_SSL \
     -X sasl.mechanism=PLAIN \
-    -X 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="p";'
+    -X 'sasl.jaas.config=common.security.plain.PlainLoginModule required username="u" password="p";'
 ```
 
 Run an example with `--help` to see its usage line. The shared argument
