@@ -29,7 +29,6 @@ using Confluent.Kafka.Performance.Tests;
 using Confluent.Kafka.Producer;
 using Confluent.Kafka.UnitTests;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Confluent.Kafka.IntegrationTests;
 
@@ -69,15 +68,13 @@ public sealed class KafkaProducerBrokerTests
     };
 
     private readonly KafkaBrokerFixture _broker;
-    private readonly ITestOutputHelper _output;
 
-    public KafkaProducerBrokerTests(KafkaBrokerFixture broker, ITestOutputHelper output)
+    public KafkaProducerBrokerTests(KafkaBrokerFixture broker)
     {
         _broker = broker;
-        _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncSend_WithCachedMetadata_CompletesTheFirstStageInsideTheCall()
     {
         string topic = await TopicAsync();
@@ -95,7 +92,7 @@ public sealed class KafkaProducerBrokerTests
         Assert.Equal(1L, (await second.Get(s_get)).Offset());
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task ARecordTakenAtOnce_IsNotHeldBehindOneWaitingOnAnotherThread()
     {
         string topic = await TopicAsync();
@@ -134,7 +131,7 @@ public sealed class KafkaProducerBrokerTests
         Assert.Equal(1, first.Get(s_partitionWait).Partition());
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncSend_ARecordTakenAtOnce_IsNotHeldBehindOneWaitingOnAnotherThread()
     {
         string topic = await TopicAsync();
@@ -158,7 +155,7 @@ public sealed class KafkaProducerBrokerTests
         Assert.Equal(1, (await first.Get(s_partitionWait)).Partition());
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Send_ReportsTheSerializedSizesAndTheTimestamp()
     {
         string topic = await TopicAsync();
@@ -169,7 +166,7 @@ public sealed class KafkaProducerBrokerTests
         AssertDelivered(producer.Send(TombstoneRecord(topic)).Get(s_get), keySize: -1, valueSize: -1);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncSend_ReportsTheSerializedSizesAndTheTimestamp()
     {
         string topic = await TopicAsync();
@@ -180,7 +177,7 @@ public sealed class KafkaProducerBrokerTests
         AssertDelivered(await (await producer.Send(TombstoneRecord(topic))).Get(s_get), keySize: -1, valueSize: -1);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Send_DeliversTheRecordHeaders()
     {
         string topic = await TopicAsync();
@@ -193,7 +190,7 @@ public sealed class KafkaProducerBrokerTests
         AssertHeaders(s_headers, ConsumedHeaders(topic));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Send_DeliversHeaderObjectsAndHeadersAddedBeforeTheSend()
     {
         string topic = await TopicAsync();
@@ -215,7 +212,7 @@ public sealed class KafkaProducerBrokerTests
             ConsumedHeaders(topic));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncSend_DeliversTheRecordHeaders()
     {
         string topic = await TopicAsync();
@@ -229,7 +226,7 @@ public sealed class KafkaProducerBrokerTests
         AssertHeaders(s_headers, ConsumedHeaders(topic));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Send_DeliversUserHeadersGivenAddedAndAddedByTheSerializer()
     {
         string topic = await TopicAsync();
@@ -242,7 +239,7 @@ public sealed class KafkaProducerBrokerTests
         AssertHeaders(s_userHeaders, ConsumedHeaders(topic));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncSend_DeliversUserHeadersGivenAddedAndAddedByTheSerializer()
     {
         string topic = await TopicAsync();
@@ -256,7 +253,7 @@ public sealed class KafkaProducerBrokerTests
         AssertHeaders(s_userHeaders, ConsumedHeaders(topic));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Send_DeliversAnArraySliceAndNativeMemoryUnchanged()
     {
         string topic = await TopicAsync();
@@ -275,7 +272,7 @@ public sealed class KafkaProducerBrokerTests
         Assert.Equal(IndexPattern(NativeValueLength), consumed.Value);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncSend_NativeMemoryOverwrittenAndFreedAfterTheFirstStage_IsDeliveredUnchanged()
     {
         string topic = await TopicAsync();
@@ -298,7 +295,7 @@ public sealed class KafkaProducerBrokerTests
         Assert.Equal(IndexPattern(NativeValueLength), consumed.Value);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Send_KeepsAnEmptyKeyOrValueApartFromANullOne()
     {
         string topic = await TopicAsync();
@@ -315,7 +312,7 @@ public sealed class KafkaProducerBrokerTests
         AssertEmptyApartFromNull(ConsumedKeysAndValues(topic, count: 2));
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncSend_KeepsAnEmptyKeyOrValueApartFromANullOne()
     {
         string topic = await TopicAsync();
@@ -436,7 +433,6 @@ public sealed class KafkaProducerBrokerTests
 
     private async Task<string> TopicAsync()
     {
-        await _broker.EnsureStartedAsync(_output);
         string topic = "dotnet-producer-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         await _broker.CreateTopicAsync(topic, partitions: 1);
         return topic;
@@ -446,7 +442,7 @@ public sealed class KafkaProducerBrokerTests
     {
         Dictionary<string, object?> configs = new Dictionary<string, object?>
         {
-            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["bootstrap.servers"] = _broker.BootstrapServers,
         };
         if (maxBlockMs is int ms)
         {
@@ -507,7 +503,7 @@ public sealed class KafkaProducerBrokerTests
     {
         Dictionary<string, object?> configs = new Dictionary<string, object?>
         {
-            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["bootstrap.servers"] = _broker.BootstrapServers,
             ["group.protocol"] = "consumer",
             ["group.id"] = "dotnet-read-back-" + Guid.NewGuid().ToString("N").Substring(0, 12),
             ["enable.auto.commit"] = "false",

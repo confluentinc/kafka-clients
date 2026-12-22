@@ -22,7 +22,7 @@
 //! `cargo xtask chaos` does. The test binaries are built once, up front, and
 //! executed directly, so a source edit made while the matrix runs does not
 //! reach its later runs. Runs are strictly sequential: every run owns a
-//! dedicated Docker cluster, and two at once would compete for the host; for
+//! dedicated broker cluster, and two at once would compete for the host; for
 //! the same reason one output directory takes one runner at a time
 //! (`runner.lock`).
 //!
@@ -106,14 +106,16 @@ const SILENT_PHASES: &[&str] = &[
 /// How long to sample a stalled test process's stacks before it is signalled,
 /// so a wedge leaves evidence of where it was stuck.
 const STALL_SAMPLE_SECS: &str = "5";
-/// The longest a `docker` command may take; Docker Desktop can hang.
-const DOCKER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a `ps` may take.
+const PS_TIMEOUT: Duration = Duration::from_secs(60);
 /// The harness's notice when it had to force-exit a process that passed but
 /// did not terminate after teardown; libtest's summary never prints then.
 pub(crate) const FORCED_EXIT_AFTER_PASS: &str = "chaos: FORCED EXIT after a PASS verdict";
-/// The harness's line naming its cluster's Docker network,
-/// `kafka-net-<suffix>`; the cluster's brokers are `kafka-<n>-<suffix>`.
-const CLUSTER_NETWORK_LINE: &str = "chaos: cluster network ";
+/// The harness's line naming its cluster's directory,
+/// `target/chaos-cluster-<suffix>`, printed before any broker starts.
+const CLUSTER_DIRECTORY_LINE: &str = "chaos: cluster directory ";
+/// The start of a cluster directory's name.
+const CLUSTER_DIRECTORY_PREFIX: &str = "chaos-cluster-";
 
 /// The outcome of a run that failed with only the known recreate defect on
 /// every attempt.
@@ -398,14 +400,14 @@ pub fn run(raw: &[String]) -> anyhow::Result<()> {
             stopped = true;
             break;
         }
-        match harness_broker_containers() {
+        match harness_brokers() {
             Some(leftovers) if !leftovers.is_empty() => log.line(&format!(
-                "WARNING: broker containers from an earlier cluster are still present ({}); they compete \
-                 with this run for the host",
-                leftovers.join(", ")
+                "WARNING: brokers of another chaos cluster are running ({}); they compete with this run for \
+                 the host",
+                leftovers.iter().map(Broker::to_string).collect::<Vec<_>>().join(", ")
             )),
             Some(_) => {},
-            None => log.line("WARNING: could not list Docker containers (`docker ps` failed or timed out)"),
+            None => log.line("WARNING: could not list the running brokers (`ps` failed or timed out)"),
         }
         log.line(&format!(
             "[{}/{total}] {run_id} — {} — starting",
@@ -1087,11 +1089,6 @@ fn execute(
         // everything it started (native gRPC backends) together.
         .process_group(0);
 
-    // Harness clusters already present before this run, to tell what the run
-    // left behind when it does not name its cluster. `None`: Docker could
-    // not say.
-    let containers_before: Option<BTreeSet<String>> = harness_broker_containers().map(|c| c.into_iter().collect());
-
     let started = now_utc();
     let clock = Instant::now();
     let mut child = command.spawn().context("spawning the chaos test")?;
@@ -1143,7 +1140,7 @@ fn execute(
     // Lossy: a client log line cut mid-character must not cost the result.
     let text = String::from_utf8_lossy(&fs::read(&log_path).unwrap_or_default()).into_owned();
     let mut parsed = parse_run_log(&text, ended);
-    clean_up_cluster(parsed.cluster_network.as_deref(), containers_before.as_ref(), log, &run_id);
+    clean_up_cluster(parsed.cluster_directory.as_deref(), log, &run_id);
     match ended {
         Ended::TimedOut => parsed.reasons.insert(
             0,
@@ -1422,95 +1419,76 @@ fn output_with_timeout(command: &mut Command, timeout: Duration) -> Option<(Exit
     Some((status?, bytes))
 }
 
-/// The stdout of a successful `docker` command, bounded by [`DOCKER_TIMEOUT`].
-fn docker_output(args: &[&str]) -> Option<String> {
-    let (status, stdout) = output_with_timeout(Command::new("docker").args(args), DOCKER_TIMEOUT)?;
-    status.success().then(|| String::from_utf8_lossy(&stdout).into_owned())
+/// A broker process of a chaos cluster.
+#[derive(Debug, PartialEq)]
+struct Broker {
+    pid: String,
+    /// The cluster's directory, the one its log line names.
+    cluster: PathBuf,
+    /// `broker-<node id>`.
+    node: String,
 }
 
-/// Every harness broker container (`kafka-<node>-<suffix>`), running or not.
-/// `None` when Docker could not list them: that is not "there are none".
-fn harness_broker_containers() -> Option<Vec<String>> {
-    let names = docker_output(&["ps", "-a", "--format", "{{.Names}}"])?;
-    Some(
-        names
-            .lines()
-            .filter(|name| is_harness_broker_name(name))
-            .map(str::to_string)
-            .collect(),
-    )
+impl std::fmt::Display for Broker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} pid {}", self.cluster.join(&self.node).display(), self.pid)
+    }
+}
+
+/// Every running broker process of a chaos cluster. `None` when `ps` could not
+/// say: that is not "there are none".
+fn harness_brokers() -> Option<Vec<Broker>> {
+    let (status, stdout) = output_with_timeout(Command::new("ps").args(["-ww", "-eo", "pid=,args="]), PS_TIMEOUT)?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&stdout).lines().filter_map(parse_broker).collect())
+}
+
+/// The broker a `ps` line (`<pid> <command line>`) shows, if it is one: a JVM
+/// running `kafka.Kafka <cluster directory>/broker-<n>/server.properties`.
+fn parse_broker(line: &str) -> Option<Broker> {
+    let (pid, command) = line.trim_start().split_once(' ')?;
+    let (_, properties) = command.split_once(" kafka.Kafka ")?;
+    let node = Path::new(properties.trim_end().strip_suffix("/server.properties")?);
+    let cluster = node.parent()?;
+    is_cluster_directory(cluster).then_some(())?;
+    Some(Broker {
+        pid: pid.to_string(),
+        cluster: cluster.to_path_buf(),
+        node: node.file_name()?.to_str()?.to_string(),
+    })
 }
 
 /// Remove what is left of the run's cluster. A killed run never reaches the
 /// harness's teardown, and a later run must not share the host with its
-/// brokers; but only this run's cluster may go — another harness or
-/// integration-test cluster may be running beside the matrix. The run's own
-/// cluster is the one on the network its log names; a log that names none
-/// (the harness died before its cluster was up, or predates that line) only
-/// gets a warning about what appeared during the run.
-fn clean_up_cluster(network: Option<&str>, before: Option<&BTreeSet<String>>, log: &mut MatrixLog, run_id: &str) {
-    if let Some(network) = network {
-        let removed = remove_cluster(network);
-        if !removed.is_empty() {
-            log.line(&format!(
-                "{run_id}: removed the cluster it left behind ({}, network {network})",
-                removed.join(", ")
-            ));
-        }
-        return;
-    }
-    let (Some(before), Some(after)) = (before, harness_broker_containers()) else {
+/// brokers; but only this run's cluster may go, since another harness may be
+/// running beside the matrix. The run's own cluster is the one in the
+/// directory its log names; a run that died before that line started no broker.
+fn clean_up_cluster(directory: Option<&Path>, log: &mut MatrixLog, run_id: &str) {
+    let Some(directory) = directory else {
         return;
     };
-    let appeared: Vec<String> = after.into_iter().filter(|name| !before.contains(name)).collect();
-    if !appeared.is_empty() {
+    let brokers: Vec<Broker> = harness_brokers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|broker| broker.cluster == directory)
+        .collect();
+    for broker in &brokers {
+        let _ = Command::new("kill").args(["-KILL", &broker.pid]).status();
+    }
+    let left_behind = directory.exists();
+    if left_behind {
+        if let Err(e) = fs::remove_dir_all(directory) {
+            log.line(&format!("{run_id}: WARNING: could not remove {}: {e}", directory.display()));
+        }
+    }
+    if left_behind || !brokers.is_empty() {
         log.line(&format!(
-            "{run_id}: WARNING: broker containers appeared during the run ({}), but its log names no cluster \
-             network, so they are left alone; remove them by hand if they are this run's",
-            appeared.join(", ")
+            "{run_id}: removed the cluster it left behind ({}, {} running brokers)",
+            directory.display(),
+            brokers.len()
         ));
     }
-}
-
-/// Remove every container on cluster network `network` (`kafka-net-<suffix>`)
-/// — its brokers, and any gRPC backend container attached to it — and every
-/// `kafka-<n>-<suffix>` broker even if it is no longer attached (a stopped
-/// one), with their volumes; then the network, which Docker refuses to remove
-/// while a container is still on it. Returns the containers removed.
-fn remove_cluster(network: &str) -> Vec<String> {
-    let Some(suffix) = network.strip_prefix("kafka-net-") else {
-        return Vec::new();
-    };
-    let mut members: BTreeSet<String> = docker_output(&[
-        "ps",
-        "-a",
-        "--filter",
-        &format!("network={network}"),
-        "--format",
-        "{{.Names}}",
-    ])
-    .unwrap_or_default()
-    .lines()
-    .map(str::trim)
-    .filter(|name| !name.is_empty())
-    .map(str::to_string)
-    .collect();
-    members.extend(
-        harness_broker_containers()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|name| name.splitn(3, '-').nth(2) == Some(suffix)),
-    );
-    // Never anything of the ducktape environment, whatever it is attached to.
-    members.retain(|name| !name.starts_with("ducker"));
-    let members: Vec<String> = members.into_iter().collect();
-    if !members.is_empty() {
-        let mut args = vec!["rm", "-f", "-v"];
-        args.extend(members.iter().map(String::as_str));
-        let _ = docker_output(&args);
-    }
-    let _ = docker_output(&["network", "rm", network]);
-    members
 }
 
 /// What a run's log says about it.
@@ -1525,8 +1503,8 @@ struct ParsedLog {
     /// The verifier's `KNOWN DEFECT:` label, when the failure matched the
     /// known multi-topic recreate defect's signature.
     known_defect: Option<String>,
-    /// The Docker network of the run's cluster, `kafka-net-<suffix>`.
-    cluster_network: Option<String>,
+    /// The directory of the run's cluster.
+    cluster_directory: Option<PathBuf>,
 }
 
 fn parse_run_log(log: &str, ended: Ended) -> ParsedLog {
@@ -1563,7 +1541,7 @@ fn parse_run_log(log: &str, ended: Ended) -> ParsedLog {
     let mut panic_message = None;
     let mut aborted_by: Option<String> = None;
     let mut known_defect = None;
-    let mut cluster_network = None;
+    let mut cluster_directory = None;
     let lines: Vec<&str> = log.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -1592,9 +1570,9 @@ fn parse_run_log(log: &str, ended: Ended) -> ParsedLog {
         {
             reports_dir = Some(dir.trim().to_string());
         }
-        if let Some(network) = trimmed.strip_prefix(CLUSTER_NETWORK_LINE).map(str::trim) {
-            if is_cluster_network_name(network) {
-                cluster_network = Some(network.to_string());
+        if let Some(directory) = trimmed.strip_prefix(CLUSTER_DIRECTORY_LINE).map(str::trim) {
+            if is_cluster_directory(Path::new(directory)) {
+                cluster_directory = Some(PathBuf::from(directory));
             }
         }
         if let Some(message) = trimmed.strip_prefix("chaos: ABORTED by a panic in the run: ") {
@@ -1627,7 +1605,7 @@ fn parse_run_log(log: &str, ended: Ended) -> ParsedLog {
         produce_rate,
         reports_dir,
         known_defect,
-        cluster_network,
+        cluster_directory,
     }
 }
 
@@ -1643,43 +1621,30 @@ fn parse_producer_rate(line: &str) -> Option<(f64, f64)> {
     Some((rate.trim().parse().ok()?, mib.trim().parse().ok()?))
 }
 
-fn is_harness_broker_name(name: &str) -> bool {
-    let mut parts = name.splitn(3, '-');
-    parts.next() == Some("kafka")
-        && parts
-            .next()
-            .is_some_and(|node| !node.is_empty() && node.chars().all(|c| c.is_ascii_digit()))
-        && parts.next().is_some_and(|suffix| !suffix.is_empty())
+/// `<absolute path>/target/chaos-cluster-<suffix>`, the suffix plain
+/// alphanumerics: a harness cluster's directory, safe to act on.
+fn is_cluster_directory(directory: &Path) -> bool {
+    directory.is_absolute()
+        && directory.parent().is_some_and(|parent| parent.ends_with("target"))
+        && directory
+            .file_name()
+            .and_then(|name| name.to_str()?.strip_prefix(CLUSTER_DIRECTORY_PREFIX))
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// `kafka-net-<suffix>`, the suffix plain alphanumerics: a harness cluster
-/// network, safe to act on.
-fn is_cluster_network_name(name: &str) -> bool {
-    name.strip_prefix("kafka-net-")
-        .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphanumeric()))
-}
-
-/// Host, Docker and source-tree facts recorded with the results.
-/// The `apache/kafka` tag the chaos runs use, resolved as `KAFKA_TAG` in
-/// `tests/common/kafka_cluster.rs` resolves it: `INTEGRATION_TEST_BROKER_TAG`
-/// (trimmed) when set and non-empty — the child test processes inherit this
-/// environment — else the `DEFAULT_KAFKA_TAG` constant read from
-/// `cluster_src`, else `"unknown"`.
-fn broker_tag(env_tag: Option<&str>, cluster_src: Option<&str>) -> String {
-    if let Some(tag) = env_tag.map(str::trim).filter(|t| !t.is_empty()) {
-        return tag.to_string();
-    }
-    cluster_src
-        .and_then(|src| {
-            src.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("const DEFAULT_KAFKA_TAG: &str = \"")
-                    .map(|r| r.trim_end_matches("\";").to_string())
-            })
+/// The Apache Kafka version of the brokers: that of the `kafka-clients` jar
+/// among `jars`, the file names in the installed test server's `lib`.
+fn broker_version(jars: impl IntoIterator<Item = String>) -> String {
+    jars.into_iter()
+        .find_map(|jar| {
+            let version = jar.strip_prefix("kafka-clients-")?.strip_suffix(".jar")?;
+            // The `test-fixtures` jar has the same prefix.
+            (!version.ends_with("-test-fixtures")).then(|| version.to_string())
         })
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Host and source-tree facts recorded with the results.
 fn describe_environment(options: &Options) -> String {
     let capture = |program: &str, args: &[&str]| {
         Command::new(program)
@@ -1692,27 +1657,15 @@ fn describe_environment(options: &Options) -> String {
     let commit = capture("git", &["rev-parse", "--short", "HEAD"]);
     let branch = capture("git", &["rev-parse", "--abbrev-ref", "HEAD"]);
     let dirty = !capture("git", &["status", "--porcelain", "--", "src", "tests", "xtask"]).is_empty();
-    let docker = {
-        let raw = capture("docker", &["info", "--format", "{{.NCPU}} {{.MemTotal}}"]);
-        match raw.split_once(' ') {
-            Some((cpus, bytes)) => match bytes.parse::<u64>() {
-                Ok(bytes) => format!("{cpus} CPUs, {:.1} GiB memory", bytes as f64 / (1u64 << 30) as f64),
-                Err(_) => raw.clone(),
-            },
-            None => raw.clone(),
-        }
-    };
-    // The broker tag lives in the shared test cluster code; read it rather
-    // than restate it here, so the record cannot drift from what ran.
-    let kafka_tag = broker_tag(
-        std::env::var("INTEGRATION_TEST_BROKER_TAG").ok().as_deref(),
-        fs::read_to_string(package_root().join("tests/common/kafka_cluster.rs"))
-            .ok()
-            .as_deref(),
+    // Read from the installed jars, so the record cannot drift from what ran.
+    let kafka_version = broker_version(
+        fs::read_dir(package_root().join("../tools/kafka-test-server/build/install/kafka-test-server/lib"))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok()),
     );
-    let kafka_image = format!("apache/kafka:{kafka_tag}");
     format!(
-        "started: {}\nbranch: {branch}\ncommit: {commit}{}\nmatrix: {}\nprotocols: {}\nmessage sizes: {}\nproducer rate: {} records/s per topic\nrun timeout: {} min\ndocker: {docker}\nbroker image: {kafka_image}\nhost: {}\n",
+        "started: {}\nbranch: {branch}\ncommit: {commit}{}\nmatrix: {}\nprotocols: {}\nmessage sizes: {}\nproducer rate: {} records/s per topic\nrun timeout: {} min\nbroker version: {kafka_version}\nhost: {}\n",
         now_utc(),
         if dirty { " (uncommitted changes in src/tests/xtask)" } else { "" },
         options.matrix.display(),
@@ -1974,16 +1927,17 @@ mod tests {
     use std::io::{BufRead as _, BufReader};
 
     #[test]
-    fn broker_tag_follows_kafka_cluster_rs() {
-        let src = fs::read_to_string(package_root().join("tests/common/kafka_cluster.rs")).unwrap();
-        // The real file: the default constant is found, so the record is never `unknown`.
-        let default = broker_tag(None, Some(&src));
-        assert_ne!(default, "unknown");
-        assert!(src.contains(&format!("const DEFAULT_KAFKA_TAG: &str = \"{default}\";")));
-        // The override wins, trimmed; a blank override falls back to the default.
-        assert_eq!(broker_tag(Some(" 4.4.0-rc4 "), Some(&src)), "4.4.0-rc4");
-        assert_eq!(broker_tag(Some("  "), Some(&src)), default);
-        assert_eq!(broker_tag(None, None), "unknown");
+    fn the_broker_version_is_that_of_the_clients_jar() {
+        let jars = |names: &[&str]| broker_version(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            jars(&[
+                "kafka-clients-4.4.0-test-fixtures.jar",
+                "kafka-raft-4.4.0.jar",
+                "kafka-clients-4.4.0.jar"
+            ]),
+            "4.4.0"
+        );
+        assert_eq!(jars(&[]), "unknown");
     }
 
     fn strings(args: &[&str]) -> Vec<String> {
@@ -2372,19 +2326,24 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out
     }
 
     #[test]
-    fn the_cluster_network_is_read_from_the_run_log() {
-        let log = "chaos: cluster network kafka-net-1a2b3c4d\n=== Chaos verdict: PASS ===\n";
+    fn the_cluster_directory_is_read_from_the_run_log() {
+        let log = "chaos: cluster directory /w/rust/target/chaos-cluster-1a2b3c4d\n=== Chaos verdict: PASS ===\n";
         assert_eq!(
-            parse_run_log(log, Ended::Exited).cluster_network.as_deref(),
-            Some("kafka-net-1a2b3c4d")
+            parse_run_log(log, Ended::Exited).cluster_directory.as_deref(),
+            Some(Path::new("/w/rust/target/chaos-cluster-1a2b3c4d"))
         );
         // Anything else on that line is not acted on.
-        let odd = "chaos: cluster network kafka-net-x; docker rm everything\n";
-        assert_eq!(parse_run_log(odd, Ended::Exited).cluster_network, None);
-        assert!(is_cluster_network_name("kafka-net-1a2b3c4d"));
-        assert!(!is_cluster_network_name("kafka-net-"));
-        assert!(!is_cluster_network_name("ducknet"));
-        assert!(!is_cluster_network_name("kafka-net-a b"));
+        for odd in [
+            "/w/rust/target/chaos-cluster-",
+            "/w/rust/target/chaos-cluster-x y",
+            "/w/rust/target/chaos-cluster-x/..",
+            "/w/rust/target",
+            "/w/chaos-cluster-1a2b3c4d",
+            "target/chaos-cluster-1a2b3c4d",
+        ] {
+            let log = format!("chaos: cluster directory {odd}\n");
+            assert_eq!(parse_run_log(&log, Ended::Exited).cluster_directory, None, "{odd}");
+        }
     }
 
     #[test]
@@ -2576,13 +2535,22 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out
     }
 
     #[test]
-    fn only_harness_broker_containers_count_as_leftovers() {
-        assert!(is_harness_broker_name("kafka-1-a1b2c3"));
-        assert!(is_harness_broker_name("kafka-12-x"));
-        assert!(!is_harness_broker_name("ducker01"));
-        assert!(!is_harness_broker_name("kafka-net-abc"));
-        assert!(!is_harness_broker_name("kafka-grpc-server"));
-        assert!(!is_harness_broker_name("kafka-1-"));
+    fn only_the_brokers_of_a_chaos_cluster_are_recognised() {
+        let line =
+            "  42 /jdk/bin/java -Xmx512m -cp /l/* kafka.Kafka /w/target/chaos-cluster-1a2b/broker-2/server.properties";
+        assert_eq!(
+            parse_broker(line),
+            Some(Broker {
+                pid: "42".to_string(),
+                cluster: PathBuf::from("/w/target/chaos-cluster-1a2b"),
+                node: "broker-2".to_string(),
+            })
+        );
+        assert_eq!(parse_broker("42 java kafka.Kafka /tmp/server.properties"), None);
+        assert_eq!(
+            parse_broker("42 tail /w/target/chaos-cluster-1a2b/broker-2/server.properties"),
+            None
+        );
     }
 
     #[test]

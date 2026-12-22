@@ -27,8 +27,7 @@
 //!
 //! Both tests are multilanguage scenarios ([`multilanguage_test!`]): the
 //! producer also runs on the Python (sync, asyncio), C and .NET (sync, asyncio)
-//! backends, over the SASL_PLAINTEXT or SASL_SSL listener its backend reaches
-//! (the CONTAINER listener of that protocol for a containerized backend), and
+//! backends, over the same SASL_PLAINTEXT or SASL_SSL listener, and
 //! each name gains the backend suffix (`__rust`, `__grpc_python`,
 //! `__grpc_python_async`, `__grpc_c`, `__grpc_dotnet`, `__grpc_dotnet_async`).
 
@@ -58,7 +57,7 @@ fn cluster_config() -> ClusterConfig {
     let mut config = kip848_3_broker(1);
     config
         .server_properties
-        .insert("KAFKA_CONNECTIONS_MAX_REAUTH_MS".to_string(), SESSION_LIFETIME_MS.to_string());
+        .insert("connections.max.reauth.ms".to_string(), SESSION_LIFETIME_MS.to_string());
     config
 }
 
@@ -146,11 +145,7 @@ async fn sasl_plain_producer_reauthenticates_before_its_session_expires<F: Produ
     factory: &F,
 ) {
     let backend = factory.name();
-    let bootstrap = if factory.needs_container_bootstrap() {
-        ctx.container_sasl_plaintext_bootstrap_servers()
-    } else {
-        ctx.sasl_plaintext_bootstrap_servers()
-    };
+    let bootstrap = ctx.sasl_plaintext_bootstrap_servers();
     let props = with_producer_props(sasl_plain_props(bootstrap, "SASL_PLAINTEXT"));
     let producer = factory
         .create(props)
@@ -175,11 +170,7 @@ async fn sasl_ssl_producer_reauthenticates_before_its_session_expires<F: Produce
     factory: &F,
 ) {
     let backend = factory.name();
-    let bootstrap = if factory.needs_container_bootstrap() {
-        ctx.container_sasl_ssl_bootstrap_servers()
-    } else {
-        ctx.sasl_ssl_bootstrap_servers()
-    };
+    let bootstrap = ctx.sasl_ssl_bootstrap_servers();
     let mut props = sasl_plain_props(bootstrap, "SASL_SSL");
     props.extend([
         ("ssl.truststore.certificates".to_string(), ctx.ca_cert_pem().to_string()),

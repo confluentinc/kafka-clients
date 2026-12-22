@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration tests for the admin topic CRUD RPCs against a real Kafka 4.2.0
+//! Integration tests for the admin topic CRUD RPCs against a real Kafka
 //! broker.
 //!
 //! Mirrors the topic-management scenarios in Java's
@@ -622,7 +622,7 @@ async fn create_topics_against_unreachable_broker_fails<F: AdminBackendFactory>(
     // Port 1 is reserved and never listening; a short api timeout keeps the
     // scenario fast, since the failure is a timeout rather than a refusal (the
     // client retries metadata until the deadline, as Java does).
-    let mut config = admin_config_for(factory, ctx);
+    let mut config = admin_config_for(ctx);
     config.insert("bootstrap.servers".to_string(), "127.0.0.1:1".to_string());
     config.insert("default.api.timeout.ms".to_string(), "3000".to_string());
     config.insert("request.timeout.ms".to_string(), "1000".to_string());

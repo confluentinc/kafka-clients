@@ -30,15 +30,6 @@ public sealed class PerfV3SmokeTests : IClassFixture<KafkaBrokerFixture>
 {
     private const string SmokeClientVersion = "3";
 
-    // By platform, not a drift probe, as Python's _SKIP_CROSS_CLOCK; the producer smokes use one clock and still run.
-    private const string CrossClockReason =
-        "consumer e2e latency needs the feeder and consumer to share a clock, which macOS does not " +
-        "guarantee across the Docker VM boundary (Colima drifts; Docker Desktop currently does not). " +
-        "Skipped unconditionally on macOS for parity with the Python suite; runs on Linux, where the " +
-        "broker container shares the host clock";
-
-    private static readonly bool s_skipCrossClock = OperatingSystem.IsMacOS();
-
     // Producer settings the caller's environment must not carry into the smoke, so it runs the harness defaults.
     private static readonly string[] s_producerDefaultKeys =
     {
@@ -55,27 +46,32 @@ public sealed class PerfV3SmokeTests : IClassFixture<KafkaBrokerFixture>
         _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public Task Producer_Smoke_Sync() => RunProducerSmokeAsync("producer-perf-smoke", asyncMode: false);
 
-    [SkippableFact]
+    [Fact]
     public Task Producer_Smoke_Async() => RunProducerSmokeAsync("producer-perf-smoke-async", asyncMode: true);
 
-    [SkippableFact]
+    [Fact]
     public Task Consumer_Smoke_Sync() => RunConsumerSmokeAsync("consumer-perf-smoke", asyncMode: false);
 
-    [SkippableFact]
+    [Fact]
     public Task Consumer_Smoke_Async() => RunConsumerSmokeAsync("consumer-perf-smoke-async", asyncMode: true);
+
+    // With Kafka's own tool: this project does not reference the binding (see its csproj).
+    private Task CreateTopicAsync(string topic) =>
+        _broker.RunToolAsync(
+            "org.apache.kafka.tools.TopicCommand",
+            "--bootstrap-server", _broker.BootstrapServers, "--create", "--topic", topic, "--partitions", "4");
 
     private async Task RunProducerSmokeAsync(string topic, bool asyncMode)
     {
-        await _broker.EnsureStartedAsync(_output).ConfigureAwait(false);
-        await _broker.CreateTopicAsync(topic, partitions: 4).ConfigureAwait(false);
+        await CreateTopicAsync(topic).ConfigureAwait(false);
 
         var env = new Dictionary<string, string>
         {
             ["MODE"] = "producer",
-            ["BOOTSTRAP_SERVERS"] = _broker.ExternalBootstrap!,
+            ["BOOTSTRAP_SERVERS"] = _broker.BootstrapServers,
             ["TOPIC_NAME"] = topic,
             ["CLIENT_VERSION"] = SmokeClientVersion,
             ["ASYNC"] = asyncMode ? "True" : "False",
@@ -106,17 +102,13 @@ public sealed class PerfV3SmokeTests : IClassFixture<KafkaBrokerFixture>
 
     private async Task RunConsumerSmokeAsync(string topic, bool asyncMode)
     {
-        // Before EnsureStartedAsync, so PERF_REQUIRE_DOCKER cannot turn this platform skip into a failure.
-        Skip.If(s_skipCrossClock, CrossClockReason);
+        await CreateTopicAsync(topic).ConfigureAwait(false);
 
-        await _broker.EnsureStartedAsync(_output).ConfigureAwait(false);
-        await _broker.CreateTopicAsync(topic, partitions: 4).ConfigureAwait(false);
-
-        // As Python's _smoke_env: FETCH_MIN_BYTES=1 so low-rate fetches return at once; the load is in-container.
+        // As Python's _smoke_env: FETCH_MIN_BYTES=1 so low-rate fetches return at once; the load is Kafka's ProducerPerformance.
         var env = new Dictionary<string, string>
         {
             ["MODE"] = "consumer",
-            ["BOOTSTRAP_SERVERS"] = _broker.ExternalBootstrap!,
+            ["BOOTSTRAP_SERVERS"] = _broker.BootstrapServers,
             ["TOPIC_NAME"] = topic,
             ["CLIENT_VERSION"] = SmokeClientVersion,
             ["ASYNC"] = asyncMode ? "True" : "False",
@@ -144,7 +136,7 @@ public sealed class PerfV3SmokeTests : IClassFixture<KafkaBrokerFixture>
         int attempt = 0;
         for (attempt = 1; attempt <= attempts; attempt++)
         {
-            await _broker.ProducePerfInContainerAsync(topic, numRecords: 10000, recordSize: 2048, throughput: 100).ConfigureAwait(false);
+            string feeder = await _broker.StartProducerPerformanceAsync(topic, numRecords: 10000, recordSize: 2048, throughput: 100).ConfigureAwait(false);
 
             string stdout;
             string stderr;
@@ -154,9 +146,9 @@ public sealed class PerfV3SmokeTests : IClassFixture<KafkaBrokerFixture>
             }
             finally
             {
-                // Unlike Python, stop this attempt's feeder, so a retry does not stack a second one.
-                long killed = await _broker.StopPerfInContainerAsync(topic).ConfigureAwait(false);
-                _output.WriteLine($">>> stopped in-container feeder for {topic} (pkill rc={killed})");
+                // So that a retry does not stack a second feeder.
+                _output.WriteLine($">>> stopped the feeder of {topic}:");
+                _output.WriteLine(await _broker.StopToolAsync(feeder).ConfigureAwait(false));
             }
 
             _output.WriteLine(stdout);

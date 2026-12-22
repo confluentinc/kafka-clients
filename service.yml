@@ -105,7 +105,7 @@ semaphore:
       branch: master
       at: "0 2 * * 0"
       pipeline_file: .semaphore/chaos-javascript.yml
-      description: Weekly (Sundays 02:00 UTC), or by hand, run the chaos harness (cargo xtask chaos, rust/tests/chaos) four times on a three-broker cluster, the Node.js clients in their gRPC container (make chaos-javascript), twice with the Node.js producer and the Rust consumer, then twice with the Rust producer and the Node.js consumer, each pairing under leader changes and partition reassignments every cycle without broker restarts, then an unclean broker roll under the idempotent producer -- and fail when an acknowledged record is lost, duplicated or out of order. Not part of the pull-request or release checks.
+      description: Weekly (Sundays 02:00 UTC), or by hand, run the chaos harness (cargo xtask chaos, rust/tests/chaos) four times on a three-broker cluster, the Node.js clients behind their gRPC server (make chaos-javascript), twice with the Node.js producer and the Rust consumer, then twice with the Rust producer and the Node.js consumer, each pairing under leader changes and partition reassignments every cycle without broker restarts, then an unclean broker roll under the idempotent producer -- and fail when an acknowledged record is lost, duplicated or out of order. Not part of the pull-request or release checks.
     - name: soak-javascript
       branch: master
       at: "0 2 * * 6"

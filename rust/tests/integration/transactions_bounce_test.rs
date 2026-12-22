@@ -37,14 +37,12 @@
 //!
 //! Java's `IntegrationTestHarness` runs four in-JVM brokers plus an isolated
 //! KRaft controller; here that is [`ClusterConfig::kraft_dedicated`]`(4, 1)`
-//! with the class's `overridingProps` as broker environment. Java pre-allocates
+//! with the class's `overridingProps` as server properties. Java pre-allocates
 //! fixed ports (`FixedPortTestUtils`) so a bounced broker comes back on the same
-//! address; the harness gives that for free (each broker's advertised ports are
-//! held by its `BrokerProxy` across a restart). `server.shutdown()` +
-//! `awaitShutdown()` / `server.startup()` become
-//! `KafkaCluster::shutdown_broker` / `start_broker` (a `docker stop` sends
-//! SIGTERM, so `controlled.shutdown.enable=true` still applies). A gRPC
-//! backend's container reaches a restarted broker at the same address.
+//! address; `KafkaCluster::start_broker` does that for every broker.
+//! `server.shutdown()` + `awaitShutdown()` / `server.startup()` become
+//! `KafkaCluster::shutdown_broker` / `start_broker` (a clean shutdown, so
+//! `controlled.shutdown.enable=true` still applies).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,18 +83,18 @@ const BROKER_COUNT: u16 = 4;
 /// dedicated cluster of `brokerCount` brokers plus one isolated controller.
 fn bounce_cluster_config() -> ClusterConfig {
     let props: BTreeMap<String, String> = [
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false".to_string()),
-        ("KAFKA_MESSAGE_MAX_BYTES", SERVER_MESSAGE_MAX_BYTES.to_string()),
-        ("KAFKA_CONTROLLED_SHUTDOWN_ENABLE", "true".to_string()),
-        ("KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE", "false".to_string()),
-        ("KAFKA_AUTO_LEADER_REBALANCE_ENABLE", "false".to_string()),
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS", "1".to_string()),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "3".to_string()),
-        ("KAFKA_MIN_INSYNC_REPLICAS", "2".to_string()),
-        ("KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS", "10".to_string()),
-        ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0".to_string()),
-        ("KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS", "1".to_string()),
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "3".to_string()),
+        ("auto.create.topics.enable", "false".to_string()),
+        ("message.max.bytes", SERVER_MESSAGE_MAX_BYTES.to_string()),
+        ("controlled.shutdown.enable", "true".to_string()),
+        ("unclean.leader.election.enable", "false".to_string()),
+        ("auto.leader.rebalance.enable", "false".to_string()),
+        ("offsets.topic.num.partitions", "1".to_string()),
+        ("offsets.topic.replication.factor", "3".to_string()),
+        ("min.insync.replicas", "2".to_string()),
+        ("group.min.session.timeout.ms", "10".to_string()),
+        ("group.initial.rebalance.delay.ms", "0".to_string()),
+        ("transaction.state.log.num.partitions", "1".to_string()),
+        ("transaction.state.log.replication.factor", "3".to_string()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -139,11 +137,7 @@ async fn create_transactional_producer<F: ProducerBackendFactory>(
     transactional_id: &str,
 ) -> F::Producer {
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("acks".to_string(), "all".to_string()),
         ("batch.size".to_string(), "512".to_string()),
         ("transactional.id".to_string(), transactional_id.to_string()),
@@ -165,11 +159,7 @@ async fn create_backend_consumer_and_subscribe<F: ConsumerBackendFactory>(
     topics: Vec<String>,
     read_committed: bool,
 ) -> Box<dyn confluent_kafka::consumer::DynConsumer<Vec<u8>, Vec<u8>>> {
-    let mut props = consumer_props(
-        ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap()),
-        group_id,
-        read_committed,
-    );
+    let mut props = consumer_props(ctx.protocol_bootstrap_servers(), group_id, read_committed);
     ctx.apply_security(&mut props);
     let mut consumer = factory
         .create(props)

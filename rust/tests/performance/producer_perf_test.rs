@@ -21,7 +21,7 @@
 //!
 //! Two ways to run:
 //!
-//! * As part of the integration suite (short, asserted, Docker broker):
+//! * As part of the integration suite (short, asserted, test server broker):
 //!   `cargo test --features integration-tests --test performance -- producer_perf_test --nocapture`
 //!   The in-suite defaults are short (10 s, 2 KiB values, ~100 msg/s) so the
 //!   run is quick and the latency budget is meaningful.
@@ -35,7 +35,7 @@
 //!
 //! | Variable               | Default            | Description                                |
 //! |------------------------|--------------------|--------------------------------------------|
-//! | `BOOTSTRAP_SERVERS`    | (Docker)           | Kafka broker address                       |
+//! | `BOOTSTRAP_SERVERS`    | (test server)      | Kafka broker address                       |
 //! | `TOPIC_NAME`           | `test-topic`       | Topic to produce to                        |
 //! | `NUM_MESSAGES`         | `0` (time-based)   | Total messages (0 = unlimited)             |
 //! | `LIMIT_RPS`            | `0` unlimited *    | Rate limit in msg/s (0 = unlimited)        |
@@ -692,7 +692,7 @@ async fn producer_perf_test() {
     let _ = env_logger::builder().is_test(false).try_init();
 
     let mut config = PerfTestConfig::from_env();
-    // In-suite integration run (no external broker → an ephemeral Docker
+    // In-suite integration run (no external broker → an ephemeral test server
     // cluster): keep it short, rate-limited and latency-asserted so it fits the
     // normal test suite. Standalone benchmarks point BOOTSTRAP_SERVERS at a real
     // broker (or set the env vars explicitly) and get the full defaults.
@@ -1183,7 +1183,7 @@ async fn producer_perf_test() {
             "  \"buffer_memory_allocation_strategy\": \"{strategy}\"\n",
             "}}\n"
         ),
-        // `topic` is the actual topic produced to (the in-suite Docker run
+        // `topic` is the actual topic produced to (the in-suite run
         // creates a uniquely-prefixed one), not the TOPIC_NAME config default.
         topic = topic,
         strategy = config.allocation_strategy(),

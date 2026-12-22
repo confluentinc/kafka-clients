@@ -21,7 +21,7 @@
 //! [multilanguage] test_commit_and_committed backend=grpc_python setup=0.84s elapsed=12.34s result=ok
 //! ```
 //!
-//! `setup` is the time to get the cluster and the backend container, `elapsed`
+//! `setup` is the time to get the cluster and the backend server, `elapsed`
 //! the time of the scenario body. The line is written through
 //! [`std::io::stderr`] rather than `eprintln!`: libtest captures the print
 //! macros of a passing test, not a direct write to the stream, so the line
