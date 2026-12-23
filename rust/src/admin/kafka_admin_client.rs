@@ -396,7 +396,9 @@ impl KafkaAdminClient {
     /// `bootstrap.controllers` are set
     /// ([`determine_bootstrap_type`](Self::determine_bootstrap_type)), the
     /// bootstrap addresses cannot be resolved, the channel builder cannot be
-    /// created, or `default.api.timeout.ms` is set explicitly below
+    /// created (that failure is the source of `Failed to create new
+    /// NetworkClient`, as Java's `ClientUtils.createNetworkClient` wraps it),
+    /// or `default.api.timeout.ms` is set explicitly below
     /// `request.timeout.ms`
     /// ([`configure_default_api_timeout_ms`](Self::configure_default_api_timeout_ms)).
     #[doc(alias = "org.apache.kafka.clients.admin.KafkaAdminClient#KafkaAdminClient")]
@@ -499,9 +501,11 @@ impl KafkaAdminClient {
         // A JAAS error keeps Java's class (`IllegalArgumentException`), and a
         // TLS error is the `ConfigError` "Failed to create channel builder: …"
         // (`ConfigException` in Java,
-        // `org.apache.kafka.common.security.ssl.SslFactory#configure`). Same as
-        // `KafkaProducer::new`.
-        ?;
+        // `org.apache.kafka.common.security.ssl.SslFactory#configure`). Java
+        // builds the channel builder inside `ClientUtils.createNetworkClient`,
+        // whose `catch` wraps the failure as "Failed to create new
+        // NetworkClient". Same as `KafkaProducer::new`.
+        .map_err(ClientUtils::create_network_client_error)?;
         let mut selector = Selector::with_defaults_and_log_context(
             config.connections_max_idle_ms(),
             channel_builder,
@@ -527,13 +531,16 @@ impl KafkaAdminClient {
         client.set_metadata_cluster_check_enable(config.metadata_cluster_check_enable());
         // `ClientUtils.createNetworkClient` passes
         // `bootstrapConfiguration(config, bootstrapAddressesToUse)` to the
-        // `NetworkClient` constructor.
-        client.set_bootstrap_configuration(ClientUtils::bootstrap_configuration(
-            config.bootstrap_resolve_timeout_ms(),
-            config.client_dns_lookup(),
-            config.retry_backoff_ms(),
-            bootstrap,
-        )?);
+        // `NetworkClient` constructor, inside the same `try`.
+        client.set_bootstrap_configuration(
+            ClientUtils::bootstrap_configuration(
+                config.bootstrap_resolve_timeout_ms(),
+                config.client_dns_lookup(),
+                config.retry_backoff_ms(),
+                bootstrap,
+            )
+            .map_err(ClientUtils::create_network_client_error)?,
+        );
 
         let (admin, runnable) = Self::build(client, metadata_manager, &config, client_id, time, log_context)?;
         // Java's constructor reads its settings through the config's getters,
@@ -8336,10 +8343,11 @@ mod tests {
         );
     }
 
-    /// A malformed `sasl.jaas.config` fails creation with Java's
-    /// `IllegalArgumentException` from `JaasContext.loadClientContext`,
-    /// wrapped in the constructor's `KafkaException`; the password is not in
-    /// the error.
+    /// A malformed `sasl.jaas.config` fails creation with Java's chain: the
+    /// constructor's `KafkaException`, caused by
+    /// `ClientUtils.createNetworkClient`'s "Failed to create new
+    /// NetworkClient", caused by the `IllegalArgumentException` from
+    /// `JaasContext.loadClientContext`; the password is not in the error.
     #[tokio::test]
     async fn test_malformed_jaas_config_fails_creation() {
         let config = new_conf_map(&[
@@ -8353,9 +8361,14 @@ mod tests {
         ]);
         let error = KafkaAdminClient::new(config).expect_err("creation must fail");
         assert_eq!(error.message(), "Failed to create new KafkaAdminClient");
-        let cause: &Error = std::error::Error::source(&error)
+        let network_client: &Error = std::error::Error::source(&error)
             .and_then(|e| e.downcast_ref::<Error>())
             .expect("the cause is a crate Error");
+        assert!(matches!(network_client, Error::KafkaError(_)), "got {network_client:?}");
+        assert_eq!(network_client.message(), "Failed to create new NetworkClient");
+        let cause: &Error = std::error::Error::source(network_client)
+            .and_then(|e| e.downcast_ref::<Error>())
+            .expect("the NetworkClient failure has a crate Error as its cause");
         assert!(cause.is_local_illegal_argument_error(), "got {cause:?}");
         assert_eq!(cause.message(), "Value not specified for key '[hidden]' in JAAS config");
         assert!(

@@ -1064,8 +1064,10 @@ impl<K, V> KafkaProducer<K, V> {
         // "Failed to create channel builder: …". The missing-argument
         // `IllegalArgumentException`s of `ChannelBuilders.create` cannot be
         // reached from a `ProducerConfig`, which always supplies both
-        // sub-configs.
-        ?;
+        // sub-configs. Java builds the channel builder inside
+        // `ClientUtils.createNetworkClient`, whose `catch` wraps the failure
+        // as "Failed to create new NetworkClient".
+        .map_err(ClientUtils::create_network_client_error)?;
         let mut selector = Selector::with_defaults_and_log_context(
             config.connections_max_idle_ms,
             channel_builder,
@@ -1100,13 +1102,16 @@ impl<K, V> KafkaProducer<K, V> {
         client.set_metadata_cluster_check_enable(config.metadata_cluster_check_enable);
         // `ClientUtils.createNetworkClient` passes
         // `bootstrapConfiguration(config, bootstrap.servers)` to the
-        // `NetworkClient` constructor (KIP-909).
-        client.set_bootstrap_configuration(ClientUtils::bootstrap_configuration(
-            config.bootstrap_resolve_timeout_ms,
-            config.client_dns_lookup,
-            config.retry_backoff_ms,
-            &config.bootstrap_servers,
-        )?);
+        // `NetworkClient` constructor (KIP-909), inside the same `try`.
+        client.set_bootstrap_configuration(
+            ClientUtils::bootstrap_configuration(
+                config.bootstrap_resolve_timeout_ms,
+                config.client_dns_lookup,
+                config.retry_backoff_ms,
+                &config.bootstrap_servers,
+            )
+            .map_err(ClientUtils::create_network_client_error)?,
+        );
 
         // 8. Create the metrics registry. Java creates `this.metrics` early in
         //    the constructor (`KafkaProducer#KafkaProducer`), before the
@@ -4982,10 +4987,11 @@ mod tests {
         assert_eq!(2, close_count.load(Ordering::SeqCst), "both serializers are closed once");
     }
 
-    /// A malformed `sasl.jaas.config` fails construction with Java's
-    /// `IllegalArgumentException` from `JaasContext.loadClientContext` as the
-    /// cause of the "Failed to construct kafka producer" wrap; the password is
-    /// not in the error.
+    /// A malformed `sasl.jaas.config` fails construction with Java's chain:
+    /// "Failed to construct kafka producer", caused by
+    /// `ClientUtils.createNetworkClient`'s "Failed to create new
+    /// NetworkClient", caused by the `IllegalArgumentException` from
+    /// `JaasContext.loadClientContext`; the password is not in the error.
     #[test]
     fn test_malformed_jaas_config_fails_construction() {
         let init_count = AtomicUsize::new(0);
@@ -5009,15 +5015,67 @@ mod tests {
         .expect_err("a malformed sasl.jaas.config fails construction");
 
         assert_eq!("Failed to construct kafka producer", error.message());
-        let cause = error
+        let network_client = error
             .kafka_error()
             .and_then(|e| e.source())
-            .expect("the JAAS failure is the cause");
+            .expect("the NetworkClient failure is the cause");
+        assert!(matches!(network_client, Error::KafkaError(_)), "{network_client:?}");
+        assert_eq!("Failed to create new NetworkClient", network_client.message());
+        let cause = network_client
+            .kafka_error()
+            .and_then(|e| e.source())
+            .expect("the JAAS failure is the cause of the NetworkClient failure");
         assert!(cause.is_local_illegal_argument_error(), "{cause:?}");
         assert_eq!("Invalid login module control flag '[hidden]' in JAAS config", cause.message());
         assert!(
             !format!("{error:?} {error}").contains("S3cr3t"),
             "the error printed the password"
+        );
+        assert_eq!(2, close_count.load(Ordering::SeqCst), "both serializers are closed once");
+    }
+
+    /// A `sasl.jaas.config` whose first token quotes the credentials names
+    /// them as the login module. Java's "No LoginModule found for …" prints
+    /// that token; here it prints `[hidden]`, so the credentials are in no
+    /// level of the constructor's error.
+    #[test]
+    fn test_jaas_module_name_holding_credentials_is_hidden() {
+        let init_count = AtomicUsize::new(0);
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let props = HashMap::from([
+            ("bootstrap.servers".to_string(), "localhost:9999".to_string()),
+            ("security.protocol".to_string(), "SASL_PLAINTEXT".to_string()),
+            ("sasl.mechanism".to_string(), "PLAIN".to_string()),
+            (
+                "sasl.jaas.config".to_string(),
+                "\"username=made-up-user made-up-S3cr3t\" required;".to_string(),
+            ),
+        ]);
+        let config = ProducerConfig::new(&props).expect("valid config");
+
+        let error = KafkaProducer::<String, String>::new(
+            config,
+            MockSerializer::new(&init_count, &close_count),
+            MockSerializer::new(&init_count, &close_count),
+        )
+        .expect_err("an unknown login module fails construction");
+
+        assert_eq!("Failed to construct kafka producer", error.message());
+        let network_client = error
+            .kafka_error()
+            .and_then(|e| e.source())
+            .expect("the NetworkClient failure is the cause");
+        assert_eq!("Failed to create new NetworkClient", network_client.message());
+        let cause = network_client
+            .kafka_error()
+            .and_then(|e| e.source())
+            .expect("the login failure is the cause of the NetworkClient failure");
+        assert!(matches!(cause, Error::KafkaError(_)), "{cause:?}");
+        assert_eq!("No LoginModule found for [hidden]", cause.message());
+        let rendered = format!("{error:?} {error}");
+        assert!(
+            !rendered.contains("made-up-user") && !rendered.contains("S3cr3t"),
+            "the error printed the credentials"
         );
         assert_eq!(2, close_count.load(Ordering::SeqCst), "both serializers are closed once");
     }
