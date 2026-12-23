@@ -1805,9 +1805,14 @@ mod tests {
             "no heartbeat should be sent while a previous one is in-flight"
         );
 
-        // Another interval elapses; still in-flight -> EMPTY.
-        let result = mgr.poll(2 * DEFAULT_HEARTBEAT_INTERVAL_MS);
+        // Another interval elapses; still in-flight -> EMPTY. Both waits are
+        // the retry backoff, not 0, which would be a busy loop (KAFKA-21031,
+        // not in Kafka 4.4.0).
+        let now = 2 * DEFAULT_HEARTBEAT_INTERVAL_MS;
+        let result = mgr.poll(now);
         assert_eq!(result.unsent_requests.len(), 0);
+        assert_eq!(DEFAULT_RETRY_BACKOFF_MS, result.time_until_next_poll_ms);
+        assert_eq!(DEFAULT_RETRY_BACKOFF_MS, mgr.maximum_time_to_wait(now));
     }
 
     /// JOINING-state variant of
