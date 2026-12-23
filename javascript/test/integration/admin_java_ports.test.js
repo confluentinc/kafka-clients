@@ -825,6 +825,8 @@ async function produce(topic, count) {
     const topic = fresh('partition-result');
     const group = fresh('partition-result-group');
     const other = new TopicPartition({ topic: 'other', partition: 9 });
+    // No broker listens there, so its calls always time out.
+    const unreachable = Admin.create({ 'bootstrap.servers': '127.0.0.1:1' });
     try {
       await createTopics(admin, [topic]);
       const tp = new TopicPartition({ topic, partition: 0 });
@@ -833,11 +835,11 @@ async function produce(topic, count) {
       assert.equal(await done.all().get(), null);
       await assertFails(done.partitionResult(other), IllegalArgumentError, `Alter offset for partition "${other}" was not attempted`);
 
-      // A call that fails as a whole (its deadline already passed).
-      const failed = admin.alterConsumerGroupOffsets({
+      // A call that fails as a whole.
+      const failed = unreachable.alterConsumerGroupOffsets({
         groupId: group,
         offsets,
-        options: new AlterConsumerGroupOffsetsOptions({ timeoutMs: 0 }),
+        options: new AlterConsumerGroupOffsetsOptions({ timeoutMs: 100 }),
       });
       const callError = await failureOf(failed.all());
       assert.ok(callError instanceof TimeoutError, String(callError));
@@ -845,6 +847,7 @@ async function produce(topic, count) {
       assert.equal(partitionError.constructor, callError.constructor);
       assert.equal(partitionError.message, callError.message);
     } finally {
+      await unreachable.close();
       await admin
         .deleteConsumerGroups([group])
         .all()

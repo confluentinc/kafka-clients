@@ -542,6 +542,27 @@ fn bounce_cluster_config() -> ClusterConfig {
     ClusterConfig::kraft_dedicated(BROKER_COUNT, 1).set_server_properties(props)
 }
 
+/// [`bounce_cluster_config`] with `broker.session.timeout.ms=2000`, for the tests
+/// that check committed offsets while brokers fail.
+///
+/// Deviation: a loaded host can hold back the heartbeats of every broker of the
+/// test server for longer than Java's 300 ms, and the controller then fences
+/// healthy brokers. That leaves one replica in sync, and with unclean leader
+/// election the next failover loses committed offsets, or the group itself
+/// (`commitSync` fails with "The group id does not exist.").
+///
+/// `test_async_close` checks a committed offset too but keeps 300 ms: its `close`
+/// after a coordinator stopped has 3 s, which the longer session can exceed.
+fn committed_offsets_cluster_config() -> ClusterConfig {
+    let mut cfg = bounce_cluster_config();
+    cfg.server_properties
+        .insert(
+        "broker.session.timeout.ms".to_string(),
+        std::env::var("TRIAL_SESSION_MS").unwrap_or_else(|_| "2000".to_string()),
+    );
+    cfg
+}
+
 /// [`bounce_cluster_config`] without `broker.heartbeat.interval.ms=50` and
 /// `broker.session.timeout.ms=300`, so Kafka's defaults (2 s and 9 s) apply, for
 /// [`async_subscribe_when_topic_unavailable`].
@@ -790,7 +811,7 @@ async fn async_consumer_consumption_with_broker_failures<F: ConsumerBackendFacto
 multilanguage_consumer_test!(
     test_async_consumer_consumption_with_broker_failures,
     async_consumer_consumption_with_broker_failures,
-    bounce_cluster_config()
+    committed_offsets_cluster_config()
 );
 
 /// The records [`consumer_reads_from_restarted_leader`] produces before and
@@ -1085,7 +1106,7 @@ async fn async_consumer_seek_and_commit_with_broker_failures<F: ConsumerBackendF
 multilanguage_consumer_test!(
     test_async_consumer_seek_and_commit_with_broker_failures,
     async_consumer_seek_and_commit_with_broker_failures,
-    bounce_cluster_config()
+    committed_offsets_cluster_config()
 );
 
 /// Java's `receiveExactRecords(poller, numRecords, timeoutMs)`:

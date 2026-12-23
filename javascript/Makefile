@@ -116,11 +116,14 @@ test: test-except-grpc-arm
 	$(MAKE) test-integration-grpc
 
 # Everything `test` runs except the gRPC multilanguage arm
-# (test-integration-grpc), as python/'s `test-except-grpc-arm`. CI runs its two
-# halves in jobs of their own, through the root targets of the same names with
+# (test-integration-grpc), as python/'s `test-except-grpc-arm`. The short stress
+# is a recipe line here, not test-broker's: it builds again, so under `make -j`
+# it must start after the tests that need no broker too. CI runs the two halves
+# in jobs of their own, through the root targets of the same names with
 # `test-javascript-`: test-no-broker in "verify-javascript (Linux amd64)" and
 # test-broker in "verify-javascript (Linux amd64) — plaintext".
-test-except-grpc-arm: test-no-broker test-broker
+test-except-grpc-arm: test-no-broker test-integration
+	$(MAKE) test-stress
 
 # The tests and checks that need no broker.
 test-no-broker: test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples test-verifiable-clients test-grpc-server
