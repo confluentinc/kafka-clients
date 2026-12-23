@@ -12,17 +12,25 @@ Before GA the public API is not stable, and an interface may change even in a mi
   rejects (a module line with no terminating `;`, no control flag, a login
   module this client does not have, an unquoted value
   that starts with `/` or `-` or is a number, an empty value) fails the
-  client's `Create` with Java's message, as the `InnerException` of its
+  client's `Create` with Java's message, in the `InnerException` chain of its
   `KafkaException`, such as "JAAS config entry not terminated by semi-colon".
   Two of Java's messages quote a token of the value, which can be part of a
   password; they print `[hidden]` in its place: "Invalid login module control
   flag '[hidden]' in JAAS config" and "Value not specified for key '[hidden]'
-  in JAAS config".
+  in JAAS config". "No LoginModule found for <name>" prints `[hidden]` for a
+  name that is not written as a class name (letters, digits, `.`, `_`, `$`),
+  which only a quoted first token can be.
 - `sasl.jaas.config` names the PLAIN login module by Java's class name,
   `org.apache.kafka.common.security.plain.PlainLoginModule`, so a value
   written for Java's clients works unchanged. Earlier releases did not read
   the name; a value that names another module now fails the client's
   `Create` with "No LoginModule found for <name>".
+- A failure while a client builds its network client (a TLS store that
+  cannot be loaded, a `sasl.jaas.config` error) is now the `InnerException`
+  of a `KafkaException` "Failed to create new NetworkClient", which is the
+  `InnerException` of the `KafkaException` from the client's `Create`, as in
+  the Java client. In earlier releases the failure was that exception's
+  direct `InnerException`.
 - New configuration keys `sasl.username` and `sasl.password`, as in
   librdkafka: the credentials of SASL/PLAIN, in place of `sasl.jaas.config`,
   which stays for compatibility with Java's clients. Set both: one without
