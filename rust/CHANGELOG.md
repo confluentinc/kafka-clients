@@ -16,19 +16,29 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
 
 - **Breaking:** `sasl.jaas.config` is parsed as the Java client parses it. A
   value Java rejects now fails the client's constructor with Java's message,
-  as its cause: a module line with no terminating `;` ("JAAS config entry not
-  terminated by semi-colon"), no control flag, a login module this client does
+  in its cause chain: a module line with no terminating `;` ("JAAS config
+  entry not terminated by semi-colon"), no control flag, a login module this client does
   not have ("No LoginModule found for <name>"), an unquoted value
   that starts with `/` or `-` or is a number, or an empty value.
   Two of Java's messages quote a token of the value, which can be part of a
   password; they print `[hidden]` in its place: "Invalid login module control
   flag '[hidden]' in JAAS config" and "Value not specified for key '[hidden]'
-  in JAAS config".
+  in JAAS config". "No LoginModule found for <name>" prints `[hidden]` for a
+  name that is not written as a class name (letters, digits, `.`, `_`, `$`),
+  which only a quoted first token can be.
 - **Breaking:** `sasl.jaas.config` names the PLAIN login module by Java's
   class name, `org.apache.kafka.common.security.plain.PlainLoginModule`, so a
   value written for Java's clients works unchanged. Earlier releases did not
   read the name; a value that names another module now fails the client's
   constructor with "No LoginModule found for <name>".
+- **Breaking:** A failure while a client builds its network client (a TLS
+  store that cannot be loaded, a `sasl.jaas.config` error) is now the cause
+  of a Kafka error "Failed to create new NetworkClient", which is the cause
+  of the constructor's error ("Failed to construct kafka producer", "Failed
+  to construct kafka consumer", "Failed to create new KafkaAdminClient"), as
+  Java's `ClientUtils.createNetworkClient` wraps it. In earlier releases the
+  failure was the constructor error's direct cause, so code that reads that
+  cause to find a TLS `ConfigError` now finds it one level down.
 - New configuration keys `sasl.username` and `sasl.password`, as in
   librdkafka: the credentials of SASL/PLAIN, in place of `sasl.jaas.config`,
   which stays for compatibility with Java's clients. Set both: one without
