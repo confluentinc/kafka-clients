@@ -25,8 +25,8 @@ import net.bytebuddy.asm.Advice;
 /**
  * Binds the sockets that {@code KafkaClusterTestKit} opens itself to the loopback address.
  *
- * <p>The kit binds them to every address, on a port the OS picks. macOS then lets another process
- * bind 127.0.0.1 with the same port, and gives it the connections meant for the broker.
+ * <p>The kit binds them to every address, on a port the OS picks. macOS may pick one that another
+ * process already listens on at 127.0.0.1, which then gets the connections meant for the broker.
  */
 public final class LoopbackListeners {
 

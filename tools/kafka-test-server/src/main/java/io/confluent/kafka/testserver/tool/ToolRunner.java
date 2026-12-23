@@ -27,6 +27,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import io.confluent.kafka.testserver.cluster.DataDirectory;
 
 /**
@@ -34,6 +37,8 @@ import io.confluent.kafka.testserver.cluster.DataDirectory;
  * class path: most of them end by stopping their process.
  */
 public final class ToolRunner {
+
+    private static final Logger LOG = LoggerFactory.getLogger(ToolRunner.class);
 
     private final Map<String, RunningTool> running = new ConcurrentHashMap<>();
     private final Path dataDirectory;
@@ -217,9 +222,14 @@ public final class ToolRunner {
             return new Result(process.exitValue(), Files.readAllBytes(stdout()), Files.readAllBytes(stderr()));
         }
 
-        void close() throws IOException, InterruptedException {
+        void close() throws InterruptedException {
             kill();
-            DataDirectory.delete(directory);
+            try {
+                DataDirectory.delete(directory);
+            } catch (IOException e) {
+                // Windows keeps a deleted file until its last reader, such as a scanner, closes it.
+                LOG.warn("Cannot delete the directory of a tool", e);
+            }
         }
     }
 }
