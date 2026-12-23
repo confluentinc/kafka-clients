@@ -2,103 +2,80 @@ import java.net.*;
 import java.nio.channels.*;
 import java.util.*;
 
-/** Trial only: can a loopback listener get the port of a wildcard one? */
+/** Trial only: can a wildcard and a loopback listener get the same port from the OS? */
 public class PortShadow {
+    static final int HELD = 1000, BINDS = 60000;
+
     public static void main(String[] a) throws Exception {
-        for (String holder : List.of("wildcard", "loopback")) {
+        for (boolean wildcardFirst : new boolean[] {true, false}) {
             for (String options : List.of("none", "reuseaddr", "reuseport")) {
-                run(holder, options);
+                run(wildcardFirst, options);
             }
-        }
-        for (String options : List.of("none", "reuseaddr", "reuseport")) {
-            loopbackFirst(options);
         }
     }
 
-    /** The other order: the loopback listeners are there when the wildcard ones ask for a port. */
-    static void loopbackFirst(String options) throws Exception {
-        Map<Integer, ServerSocketChannel> loopback = new HashMap<>();
-        List<ServerSocketChannel> wildcard = new ArrayList<>();
-        try {
-            for (int i = 0; i < 1000; i++) {
-                ServerSocketChannel s = ServerSocketChannel.open(StandardProtocolFamily.INET);
-                s.setOption(StandardSocketOptions.SO_REUSEADDR, !options.equals("none"));
-                if (options.equals("reuseport")) {
-                    s.setOption(StandardSocketOptions.SO_REUSEPORT, true);
-                }
-                s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
-                s.configureBlocking(false);
-                loopback.put(s.socket().getLocalPort(), s);
+    static ServerSocketChannel open(boolean wildcard, String options) throws Exception {
+        ServerSocketChannel s;
+        if (wildcard) {
+            s = ServerSocketChannel.open();
+            s.bind(new InetSocketAddress(0));
+        } else {
+            s = ServerSocketChannel.open(StandardProtocolFamily.INET);
+            s.setOption(StandardSocketOptions.SO_REUSEADDR, !options.equals("none"));
+            if (options.equals("reuseport")) {
+                s.setOption(StandardSocketOptions.SO_REUSEPORT, true);
             }
-            int shared = 0, stolen = 0;
-            for (int i = 0; i < 3000; i++) {
-                ServerSocketChannel s = ServerSocketChannel.open();
-                s.bind(new InetSocketAddress(0));
-                s.configureBlocking(false);
-                wildcard.add(s);
-                int port = s.socket().getLocalPort();
-                ServerSocketChannel first = loopback.get(port);
-                if (first != null) {
-                    shared++;
-                    try (SocketChannel c = SocketChannel.open(new InetSocketAddress("127.0.0.1", port))) {
-                        Thread.sleep(5);
-                        SocketChannel other = first.accept();
-                        if (other != null) {
-                            stolen++;
-                            other.close();
-                        }
-                    }
-                }
-            }
-            System.out.printf("PORTS loopback first=%s: shared=%d stolen=%d of 3000%n", options, shared, stolen);
-        } catch (Exception e) {
-            System.out.printf("PORTS loopback first=%s: %s after %d%n", options, e, wildcard.size());
-        } finally {
-            for (var s : loopback.values()) s.close();
-            for (var s : wildcard) s.close();
+            s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
         }
+        s.configureBlocking(false);
+        return s;
     }
 
-    static void run(String holder, String options) throws Exception {
+    static void run(boolean wildcardFirst, String options) throws Exception {
         Map<Integer, ServerSocketChannel> held = new HashMap<>();
-        List<ServerSocketChannel> others = new ArrayList<>();
+        Set<Integer> seen = new HashSet<>();
+        int shared = 0, checked = 0, toLoopback = 0, wraps = 0, previous = 0, done = 0;
+        String failure = "";
         try {
-            for (int i = 0; i < 1000; i++) {
-                ServerSocketChannel s = ServerSocketChannel.open();
-                s.bind(holder.equals("wildcard") ? new InetSocketAddress(0)
-                        : new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-                s.configureBlocking(false);
+            for (int i = 0; i < HELD; i++) {
+                ServerSocketChannel s = open(wildcardFirst, options);
                 held.put(s.socket().getLocalPort(), s);
             }
-            int shared = 0, stolen = 0;
-            for (int i = 0; i < 3000; i++) {
-                ServerSocketChannel s = ServerSocketChannel.open(StandardProtocolFamily.INET);
-                s.setOption(StandardSocketOptions.SO_REUSEADDR, !options.equals("none"));
-                if (options.equals("reuseport")) {
-                    s.setOption(StandardSocketOptions.SO_REUSEPORT, true);
-                }
-                s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
-                s.configureBlocking(false);
-                others.add(s);
-                int port = s.socket().getLocalPort();
-                if (held.containsKey(port)) {
+            for (; done < BINDS; done++) {
+                // Closed at once: the ports must come round again.
+                try (ServerSocketChannel s = open(!wildcardFirst, options)) {
+                    int port = s.socket().getLocalPort();
+                    seen.add(port);
+                    if (port < previous) {
+                        wraps++;
+                    }
+                    previous = port;
+                    ServerSocketChannel first = held.get(port);
+                    if (first == null) {
+                        continue;
+                    }
                     shared++;
-                    try (SocketChannel c = SocketChannel.open(new InetSocketAddress("127.0.0.1", port))) {
-                        Thread.sleep(5);
-                        SocketChannel other = s.accept();
-                        if (other != null) {
-                            stolen++;
-                            other.close();
+                    if (checked < 50) {
+                        checked++;
+                        ServerSocketChannel loopback = wildcardFirst ? s : first;
+                        try (SocketChannel c = SocketChannel.open(new InetSocketAddress("127.0.0.1", port))) {
+                            Thread.sleep(5);
+                            SocketChannel other = loopback.accept();
+                            if (other != null) {
+                                toLoopback++;
+                                other.close();
+                            }
                         }
                     }
                 }
             }
-            System.out.printf("PORTS held=%s other=%s: shared=%d stolen=%d of 3000%n", holder, options, shared, stolen);
         } catch (Exception e) {
-            System.out.printf("PORTS held=%s other=%s: %s after %d%n", holder, options, e, others.size());
+            failure = " " + e;
         } finally {
             for (var s : held.values()) s.close();
-            for (var s : others) s.close();
         }
+        System.out.printf("PORTS first=%s loopback=%s: shared=%d of %d, to the loopback listener=%d of %d,"
+                + " distinct=%d decreases=%d%s%n", wildcardFirst ? "wildcard" : "loopback", options,
+                shared, done, toLoopback, checked, seen.size(), wraps, failure);
     }
 }

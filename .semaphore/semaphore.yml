@@ -260,4 +260,4 @@ blocks:
       jobs:
         - name: "trial ports (macOS arm64)"
           commands:
-            - ulimit -n 10000; for i in 1 2 3; do "$JAVA_HOME/bin/java" .semaphore/trial/PortShadow.java; done
+            - ulimit -n 10000; sysctl net.inet.ip.portrange; "$JAVA_HOME/bin/java" .semaphore/trial/PortShadow.java
