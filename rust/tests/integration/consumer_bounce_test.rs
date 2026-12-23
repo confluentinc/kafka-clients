@@ -550,6 +550,9 @@ fn bounce_cluster_config() -> ClusterConfig {
 /// healthy brokers. That leaves one replica in sync, and with unclean leader
 /// election the next failover loses committed offsets, or the group itself
 /// (`commitSync` fails with "The group id does not exist.").
+///
+/// `test_async_close` checks a committed offset too but keeps 300 ms: its `close`
+/// after a coordinator stopped has 3 s, which the longer session can exceed.
 fn committed_offsets_cluster_config() -> ClusterConfig {
     let mut cfg = bounce_cluster_config();
     cfg.server_properties
