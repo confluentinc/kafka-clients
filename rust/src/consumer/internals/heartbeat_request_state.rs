@@ -126,12 +126,19 @@ impl HeartbeatRequestState {
     }
 
     /// Returns the time remaining until the next heartbeat is due (ms).
-    /// If the timer is already expired, returns the remaining backoff.
+    /// If the timer is already expired, returns the remaining backoff, or the
+    /// retry backoff while a request is in flight.
     ///
-    /// Java: `timeToNextHeartbeatMs(long currentTimeMs)`.
+    /// Java: `timeToNextHeartbeatMs(long currentTimeMs)`, with the fix of
+    /// KAFKA-21031, which is not in Kafka 4.4.0.
     #[doc(alias = "org.apache.kafka.clients.consumer.internals.HeartbeatRequestState#timeToNextHeartbeatMs")]
     pub(crate) fn time_to_next_heartbeat_ms(&self, current_time_ms: i64) -> i64 {
         if self.timer_is_expired(current_time_ms) {
+            if self.request_in_flight() {
+                // The heartbeat timer can expire while a request is in flight, and the backoff since the
+                // last response may already be exhausted. Wait the retry backoff to avoid a busy loop.
+                return self.retry_backoff_ms();
+            }
             return self.request_state.remaining_backoff_ms(current_time_ms);
         }
         self.timer_remaining_ms(current_time_ms)
@@ -335,6 +342,28 @@ mod tests {
 
         assert!(!state.can_send_request(now));
         assert!(state.time_to_next_heartbeat_ms(now) > 0);
+    }
+
+    /// Translated from
+    /// `HeartbeatRequestStateTest#testTimeToNextHeartbeatMsWhileRequestInFlightDoesNotSpin`
+    /// (KAFKA-21031, not in Kafka 4.4.0).
+    #[test]
+    fn test_time_to_next_heartbeat_ms_while_request_in_flight_does_not_spin() {
+        let mut now = 0i64;
+        let mut state = make_state(now);
+        state.on_send_attempt(now);
+        state.reset_timer();
+        state.on_successful_attempt(now);
+
+        // The next heartbeat is still in flight when the interval expires.
+        now += HEARTBEAT_INTERVAL_MS;
+        assert!(state.can_send_request(now));
+        state.on_send_attempt(now);
+        state.reset_timer();
+        now += HEARTBEAT_INTERVAL_MS;
+
+        assert!(!state.can_send_request(now));
+        assert_eq!(RETRY_BACKOFF_MS, state.time_to_next_heartbeat_ms(now));
     }
 
     /// Translated from

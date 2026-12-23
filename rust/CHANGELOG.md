@@ -4,6 +4,14 @@ All notable changes to the `confluent-kafka` crate are documented in this file.
 
 ## [Unreleased]
 
+### Consumer
+
+- A consumer no longer uses a whole CPU core while a heartbeat is waiting for a
+  slow or stopped group coordinator. Once the heartbeat interval had passed,
+  `poll()` and the background task ran without pausing until the coordinator
+  answered or a new one was found. This is the fix of KAFKA-21031, which Apache
+  Kafka 4.4.0 does not have.
+
 ### Common
 
 - Over TLS, a response slightly larger than 16 KiB no longer disconnects the
