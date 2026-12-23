@@ -21,7 +21,7 @@
 //! ```text
 //! SendApiVersionsRequest → ReceiveApiVersionsResponse
 //!   → SendHandshakeRequest → ReceiveHandshakeResponse
-//!   → Initial (send PLAIN token) → Intermediate (receive response)
+//!   → Initial (send the initial token) → Intermediate (exchange tokens)
 //!   → ClientComplete (if using SaslAuthenticate header) → Complete
 //! ```
 //!
@@ -34,11 +34,10 @@
 //!   → Intermediate → ... → Complete
 //! ```
 //!
-//! Currently supports PLAIN mechanism only (RFC 4616); the client
+//! The tokens come from the mechanism's SASL client, which the authenticator
+//! creates when it is built. Only `PLAIN` has a client so far; the client
 //! configurations reject any other `sasl.mechanism` when they are built
-//! (`CommonClientConfigs::post_validate_supported_sasl_mechanism`), so no other
-//! mechanism reaches this authenticator through a client. The state machine is
-//! designed for extensibility to SCRAM and other challenge-response mechanisms.
+//! (`CommonClientConfigs::post_validate_supported_sasl_mechanism`).
 //!
 //! # Non-blocking Design
 //!
@@ -51,7 +50,8 @@
 use crate::SaslAuthenticateRequestData;
 use crate::SaslHandshakeRequestData;
 use crate::common::Error;
-use crate::common::errors::{IllegalSaslStateError, UnsupportedSaslMechanismError};
+use crate::common::config::config_def::ParsedValue;
+use crate::common::errors::{IllegalSaslStateError, SaslAuthenticationError, UnsupportedSaslMechanismError};
 use crate::common::network;
 use crate::common::network::Authenticator;
 use crate::common::network::ByteBufferSend;
@@ -70,12 +70,14 @@ use crate::common::requests::SaslHandshakeRequest;
 use crate::common::requests::SaslHandshakeResponse;
 use crate::common::requests::api_versions_request;
 use crate::common::requests::{RequestHeader, RequestHeaderOptionsBuilder};
+use crate::common::security::auth::AuthenticateCallbackHandler;
+use crate::common::security::jdk::{Sasl, SaslClient, Subject};
 
 use crate::common::utils::Time;
 use crate::common::utils::internals::LogContext;
 use crate::kafka_debug;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -131,23 +133,24 @@ pub enum SaslState {
     ReauthInitial,
 }
 
-/// SASL client authenticator that implements the SASL PLAIN authentication flow.
+/// The client side of SASL authentication: the Kafka framing around the
+/// exchange of tokens with the mechanism's SASL client.
 ///
 /// Translated from `org.apache.kafka.common.security.authenticator.SaslClientAuthenticator`.
 ///
-/// This implementation supports PLAIN mechanism only (RFC 4616). The token format
-/// is `\0username\0password`. The client configurations reject any other
-/// `sasl.mechanism` when they are built, so a client never sends this token
-/// under another mechanism's name.
+/// The SASL client is created with the authenticator, from the callback
+/// handler and the subject of the client's login, so the credentials are read
+/// when the connection is built. The tokens hold credentials, so none is
+/// logged or put in an error.
 ///
 /// # Re-authentication
 ///
 /// When the broker gives the session a lifetime (`connections.max.reauth.ms`,
 /// KIP-368), the authenticator schedules re-authentication at a random point
 /// between 85% and 95% of it, and the channel re-authenticates on its first
-/// write after that point ([`KafkaChannel::maybe_begin_client_reauthentication`]).
-/// Java re-authenticates with a new authenticator; this one starts over itself
-/// ([`Authenticator::reauthenticate`]).
+/// write after that point ([`KafkaChannel::maybe_begin_client_reauthentication`]),
+/// with a new authenticator, which reads the shared subject again and takes
+/// over from this one ([`Authenticator::reauthenticate`]).
 ///
 /// [`KafkaChannel::maybe_begin_client_reauthentication`]: crate::common::network::KafkaChannel::maybe_begin_client_reauthentication
 #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator")]
@@ -156,16 +159,23 @@ pub struct SaslClientAuthenticator {
     state: SaslState,
     /// SASL mechanism name (e.g., "PLAIN").
     mechanism: String,
-    /// Username for PLAIN authentication.
-    username: String,
-    /// Password for PLAIN authentication.
-    password: String,
+    /// The subject of the client's login, shared with the login.
+    subject: Subject,
+    /// The service name, from the login.
+    service_principal: String,
+    /// The SASL client of the exchange.
+    sasl_client: Box<dyn SaslClient>,
+    /// The client's `sasl.*` configuration, handed to the SASL client as its
+    /// properties.
+    configs: Arc<BTreeMap<String, Option<ParsedValue>>>,
+    /// The client principal, the authorization id of a GSSAPI client; `None`
+    /// for the other mechanisms.
+    client_principal_name: Option<String>,
+    /// The handler the SASL client asks for credentials.
+    callback_handler: Arc<dyn AuthenticateCallbackHandler>,
     /// The node identifier for this connection.
     node: String,
     /// The broker hostname.
-    /// Used by GSSAPI/Kerberos for service principal construction; retained for
-    /// future mechanism support.
-    #[expect(dead_code)]
     host: String,
     /// The Kafka client ID for request headers.
     client_id: String,
@@ -219,34 +229,72 @@ impl SaslClientAuthenticator {
     pub const SASL_CLIENT_AUTHENTICATOR_MIN_RESERVED_CORRELATION_ID: i32 =
         Self::SASL_CLIENT_AUTHENTICATOR_MAX_RESERVED_CORRELATION_ID - 7;
 
-    /// Creates a new `SaslClientAuthenticator`.
+    /// Creates a new `SaslClientAuthenticator`, and its SASL client.
     ///
     /// # Arguments
     ///
-    /// * `mechanism` - SASL mechanism name (e.g., "PLAIN")
-    /// * `username` - Username for PLAIN authentication
-    /// * `password` - Password for PLAIN authentication
+    /// * `configs` - The client's `sasl.*` configuration
+    /// * `callback_handler` - The handler the SASL client asks for credentials
     /// * `node` - Node identifier for this connection
+    /// * `subject` - The subject of the client's login
+    /// * `service_principal` - The service name, from the login
     /// * `host` - Broker hostname
+    /// * `mechanism` - SASL mechanism name (e.g., "PLAIN")
     /// * `client_id` - Kafka client ID for request headers
     /// * `time` - The clock the session's re-authentication time is computed with
+    /// * `log_context` - Contextual log prefix
+    ///
+    /// # Errors
+    ///
+    /// `Error::is_sasl_authentication_error` "Failed to configure
+    /// SaslClientAuthenticator" if the SASL client cannot be created, caused
+    /// by the reason.
     #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator#SaslClientAuthenticator")]
     #[expect(clippy::too_many_arguments)]
     pub fn new(
-        mechanism: &str,
-        username: &str,
-        password: &str,
+        configs: Arc<BTreeMap<String, Option<ParsedValue>>>,
+        callback_handler: Arc<dyn AuthenticateCallbackHandler>,
         node: &str,
+        subject: Subject,
+        service_principal: &str,
         host: &str,
+        mechanism: &str,
         client_id: &str,
         time: Arc<dyn Time>,
         log_context: LogContext,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        // Determine client principal from subject for Kerberos to use as
+        // authorization id for the SaslClient. For other mechanisms, the
+        // authenticated principal (username for PLAIN and SCRAM) is used as
+        // authorization id. Hence the principal is not specified for creating
+        // the SaslClient. GSSAPI's `firstPrincipal(subject)` comes with its
+        // client.
+        let client_principal_name = None;
+        let sasl_client = Self::create_sasl_client(
+            &configs,
+            callback_handler.as_ref(),
+            &subject,
+            client_principal_name.as_deref(),
+            service_principal,
+            host,
+            mechanism,
+            &log_context,
+        )
+        .map_err(|error| {
+            Error::SaslAuthentication(SaslAuthenticationError::with_source(
+                "Failed to configure SaslClientAuthenticator",
+                error,
+            ))
+        })?;
         let mut authenticator = Self {
             state: SaslState::SendApiVersionsRequest,
             mechanism: mechanism.to_string(),
-            username: username.to_string(),
-            password: password.to_string(),
+            subject,
+            service_principal: service_principal.to_string(),
+            sasl_client,
+            configs,
+            client_principal_name,
+            callback_handler,
             node: node.to_string(),
             host: host.to_string(),
             client_id: client_id.to_string(),
@@ -262,7 +310,50 @@ impl SaslClientAuthenticator {
             log_context,
         };
         authenticator.set_sasl_state(SaslState::SendApiVersionsRequest);
-        authenticator
+        Ok(authenticator)
+    }
+
+    /// Creates the SASL client of the mechanism, running as `subject`.
+    ///
+    /// # Errors
+    ///
+    /// `Error::is_sasl_authentication_error` "Failed to create SaslClient with
+    /// mechanism <mechanism>", caused by the factory's error if it failed.
+    #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator#createSaslClient")]
+    #[expect(clippy::too_many_arguments)]
+    fn create_sasl_client(
+        configs: &BTreeMap<String, Option<ParsedValue>>,
+        callback_handler: &dyn AuthenticateCallbackHandler,
+        subject: &Subject,
+        client_principal_name: Option<&str>,
+        service_principal: &str,
+        host: &str,
+        mechanism: &str,
+        log_context: &LogContext,
+    ) -> Result<Box<dyn SaslClient>, Error> {
+        let mechs = [mechanism];
+        kafka_debug!(
+            log_context,
+            "Creating SaslClient: client={};service={};serviceHostname={};mechs={:?}",
+            client_principal_name.unwrap_or("null"),
+            service_principal,
+            host,
+            mechs
+        );
+        let failed = || format!("Failed to create SaslClient with mechanism {mechanism}");
+        match Sasl::create_sasl_client(
+            &mechs,
+            client_principal_name,
+            service_principal,
+            host,
+            configs,
+            callback_handler,
+            Some(subject),
+        ) {
+            Ok(Some(sasl_client)) => Ok(sasl_client),
+            Ok(None) => Err(Error::SaslAuthentication(SaslAuthenticationError::new(failed()))),
+            Err(error) => Err(Error::SaslAuthentication(SaslAuthenticationError::with_source(failed(), error))),
+        }
     }
 
     /// Returns the current SASL state.
@@ -310,19 +401,45 @@ impl SaslClientAuthenticator {
         Ok(header)
     }
 
-    /// Creates a PLAIN SASL token in RFC 4616 format: `\0username\0password`.
+    /// The SASL client's answer to `sasl_token`, the server's token, or, when
+    /// `is_initial`, its initial response; the empty token itself when the
+    /// mechanism has no initial response. `None` when there is nothing to
+    /// send.
     ///
-    /// For PLAIN, the token is always the same regardless of whether this is
-    /// an initial token or a challenge response.
+    /// # Errors
+    ///
+    /// - `Error::is_illegal_sasl_state_error` when there is no server token;
+    /// - `Error::is_sasl_authentication_error` when the SASL client cannot
+    ///   answer, caused by its error.
     #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator#createSaslToken")]
-    fn create_sasl_token(&self) -> Vec<u8> {
-        // PLAIN token: \0<username>\0<password>
-        let mut token = Vec::with_capacity(1 + self.username.len() + 1 + self.password.len());
-        token.push(0);
-        token.extend_from_slice(self.username.as_bytes());
-        token.push(0);
-        token.extend_from_slice(self.password.as_bytes());
-        token
+    fn create_sasl_token(&mut self, sasl_token: Option<&[u8]>, is_initial: bool) -> io::Result<Option<Vec<u8>>> {
+        let Some(sasl_token) = sasl_token else {
+            return Err(authentication_io_error(Error::IllegalSaslState(IllegalSaslStateError::new(
+                "Error authenticating with the Kafka Broker: received a `null` saslToken.",
+            ))));
+        };
+        if is_initial && !self.sasl_client.has_initial_response() {
+            return Ok(Some(sasl_token.to_vec()));
+        }
+        // Java evaluates the challenge as the subject (`callAs`); the SASL
+        // client asked its callback handler, with the subject, when it was
+        // created.
+        match self.sasl_client.evaluate_challenge(sasl_token) {
+            Ok(token) => Ok(token),
+            Err(error) => {
+                // Java adds hints for a Kerberos error and treats a transient
+                // one as an I/O error the client retries; that comes with the
+                // GSSAPI client. Any other failure is fatal. The error carries
+                // the SASL client's message, never a token.
+                let message = format!(
+                    "An error: ({error}) occurred when evaluating SASL token received from the Kafka Broker. Kafka \
+                     Client will go to AUTHENTICATION_FAILED state."
+                );
+                Err(authentication_io_error(Error::SaslAuthentication(
+                    SaslAuthenticationError::with_source(message, error),
+                )))
+            },
+        }
     }
 
     /// Sends an API request through the transport layer.
@@ -344,24 +461,34 @@ impl SaslClientAuthenticator {
         }
     }
 
-    /// Sends the initial SASL token (PLAIN: `\0username\0password`).
-    ///
-    /// Corresponds to `sendInitialToken()` and `sendSaslClientToken()` in Java.
+    /// Sends the SASL client's initial token.
     #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator#sendInitialToken")]
     async fn send_initial_token(&mut self, transport: &mut (dyn TransportLayer + Send)) -> io::Result<()> {
-        self.send_sasl_client_token(transport).await
+        self.send_sasl_client_token(&[], true, transport).await.map(|_| ())
     }
 
-    /// Sends a SASL client token to the server.
+    /// Sends a SASL client token to server if required. This may be an initial
+    /// token to start SASL token exchange or response to a challenge from the
+    /// server.
     ///
-    /// For PLAIN, this always sends the token. When `sasl_authenticate_version`
-    /// is `-1` (legacy mode), the token is sent as a size-prefixed raw byte
-    /// buffer. Otherwise, it's wrapped in a SaslAuthenticate request.
+    /// When `sasl_authenticate_version` is `-1` (legacy mode), the token is
+    /// sent as a size-prefixed raw byte buffer. Otherwise, it's wrapped in a
+    /// SaslAuthenticate request.
     ///
-    /// Returns `true` if a token was sent.
+    /// Returns `true` if a token was sent to the server.
     #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator#sendSaslClientToken")]
-    async fn send_sasl_client_token(&mut self, transport: &mut (dyn TransportLayer + Send)) -> io::Result<()> {
-        let sasl_token = self.create_sasl_token();
+    async fn send_sasl_client_token(
+        &mut self,
+        server_token: &[u8],
+        is_initial: bool,
+        transport: &mut (dyn TransportLayer + Send),
+    ) -> io::Result<bool> {
+        if self.sasl_client.is_complete() {
+            return Ok(false);
+        }
+        let Some(sasl_token) = self.create_sasl_token(Some(server_token), is_initial)? else {
+            return Ok(false);
+        };
         let send: Box<dyn network::Send> =
             if self.sasl_authenticate_version == SaslClientAuthenticator::DISABLE_KAFKA_SASL_AUTHENTICATE_HEADER {
                 Box::new(ByteBufferSend::size_prefixed(bytes::Bytes::from(sasl_token)))
@@ -374,7 +501,8 @@ impl SaslClientAuthenticator {
                 let byte_buffer_send = concrete.to_send(&header)?;
                 Box::new(byte_buffer_send)
             };
-        self.send_request(send, transport).await
+        self.send_request(send, transport).await?;
+        Ok(true)
     }
 
     /// Flushes the outbound buffer to the transport and updates interest ops.
@@ -747,26 +875,27 @@ impl SaslClientAuthenticator {
             },
             SaslState::Intermediate => {
                 let server_token = self.receive_token(transport).await?;
-                if server_token.is_some() {
-                    // For PLAIN mechanism, the client is always complete after
-                    // the initial token exchange. The saslClient.isComplete()
-                    // check in Java always returns true for PLAIN after
-                    // evaluateChallenge, and sendSaslClientToken returns false
-                    // (no additional token to send), making noResponsesPending
-                    // true. So for PLAIN we go directly to Complete.
-                    //
-                    // The CLIENT_COMPLETE state is used by challenge-response
-                    // mechanisms (SCRAM) where the client sends a final response
-                    // and waits for the server's acknowledgment.
-                    self.set_sasl_state(SaslState::Complete);
+                let no_responses_pending = match server_token {
+                    Some(server_token) => !self.send_sasl_client_token(&server_token, false, transport).await?,
+                    // I/O incomplete: return and try again.
+                    None => false,
+                };
+                // For versions without SASL_AUTHENTICATE header, SASL exchange
+                // may be complete after a token is sent to server. For versions
+                // with SASL_AUTHENTICATE header, server always sends a response
+                // to each SASL_AUTHENTICATE request.
+                if self.sasl_client.is_complete() {
+                    if self.sasl_authenticate_version == SaslClientAuthenticator::DISABLE_KAFKA_SASL_AUTHENTICATE_HEADER
+                        || no_responses_pending
+                    {
+                        self.set_sasl_state(SaslState::Complete);
+                    } else {
+                        self.set_sasl_state(SaslState::ClientComplete);
+                    }
                 }
-                // server_token is None -> I/O incomplete, return and try again
             },
             SaslState::ClientComplete => {
-                // This state is used by challenge-response mechanisms (SCRAM)
-                // where the client has sent its final token and waits for the
-                // server's acknowledgment via SaslAuthenticate.
-                // For PLAIN, we never enter this state.
+                // The client sent its last token; the server answers it.
                 let server_response = self.receive_token(transport).await?;
                 if server_response.is_some() {
                     self.set_sasl_state(SaslState::Complete);
@@ -776,7 +905,11 @@ impl SaslClientAuthenticator {
                 // Nothing to do
             },
             SaslState::Failed => {
-                return Err(io::Error::other("SASL handshake has already failed"));
+                // Should never get here since the error would have been
+                // propagated earlier.
+                return Err(io::Error::other(Error::local_illegal_state(
+                    "SASL handshake has already failed",
+                )));
             },
         }
         Ok(())
@@ -807,42 +940,32 @@ impl Authenticator for SaslClientAuthenticator {
         self.state == SaslState::Complete
     }
 
-    /// Begins re-authentication with the versions negotiated by the original
-    /// authentication, then sends the SASL handshake.
-    ///
-    /// Java builds a new authenticator for this, which reads the original
-    /// `ApiVersionsResponse` from the previous one (`reauthInfo.apiVersionsResponse()`)
-    /// and closes it. This authenticator is the previous one, so it keeps that
-    /// response and starts over: the session lifetime and the re-authentication
-    /// time of the previous session are cleared, as they are null on a new
-    /// authenticator, and the receive the channel had in progress becomes the
-    /// buffer the authenticator reads into first.
+    /// Begins re-authentication with the versions the original authentication
+    /// negotiated, which this new authenticator reads from the previous one
+    /// before closing it, then sends the SASL handshake. The receive the
+    /// channel had in progress becomes the buffer it reads into first.
+    #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator#reauthenticate")]
     fn reauthenticate<'a>(
         &'a mut self,
         mut reauthentication_context: ReauthenticationContext,
         transport: &'a mut (dyn TransportLayer + Send),
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let api_versions_response_from_original_authentication = self
-                .reauth_info
-                .api_versions_response_from_original_authentication
-                .take()
-                .or_else(|| self.reauth_info.api_versions_response_received_from_broker.take())
-                .ok_or_else(|| {
+            let previous_authenticator = reauthentication_context.previous_authenticator();
+            let api_versions_response_from_original_authentication =
+                previous_authenticator.api_versions_response().cloned().ok_or_else(|| {
                     // Java's `Objects.requireNonNull`: the channel re-authenticates
                     // only once it is ready, so the original exchange happened.
-                    io::Error::other("Cannot re-authenticate before the original authentication completed")
+                    io::Error::other(Error::local_illegal_state(
+                        "Cannot re-authenticate before the original authentication completed",
+                    ))
                 })?;
+            previous_authenticator.close();
             self.reauth_info
                 .reauthenticating_with_api_versions_response_from_original_authentication_reauthentication_begin_nanos(
                     api_versions_response_from_original_authentication,
                     reauthentication_context.reauthentication_begin_nanos(),
                 );
-            self.reauth_info.positive_session_lifetime_ms = None;
-            self.reauth_info.client_session_reauthentication_time_nanos = None;
-            self.current_request_header = None;
-            self.net_out_buffer = None;
-            self.pending_sasl_state = None;
             self.net_in_buffer = reauthentication_context.network_receive();
             self.set_sasl_state(SaslState::ReauthProcessOrigApiVersionsResponse); // Will set immediately
             self.authenticate_impl(transport).await
@@ -861,8 +984,13 @@ impl Authenticator for SaslClientAuthenticator {
         self.reauth_info.poll_response_received_during_reauthentication()
     }
 
+    fn api_versions_response(&self) -> Option<&ApiVersionsResponse> {
+        self.reauth_info.api_versions_response()
+    }
+
+    #[doc(alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator#close")]
     fn close(&mut self) {
-        // No resources to release for PLAIN mechanism.
+        self.sasl_client.dispose();
     }
 }
 
@@ -904,6 +1032,19 @@ impl ReauthInfo {
         self.api_versions_response_from_original_authentication =
             Some(api_versions_response_from_original_authentication);
         self.reauthentication_begin_nanos = reauthentication_begin_nanos;
+    }
+
+    /// The original authentication's `ApiVersionsResponse`: the one taken over
+    /// when re-authenticating, else the one received.
+    #[doc(
+        alias = "org.apache.kafka.common.security.authenticator.SaslClientAuthenticator$ReauthInfo#apiVersionsResponse"
+    )]
+    fn api_versions_response(&self) -> Option<&ApiVersionsResponse> {
+        if self.reauthenticating() {
+            self.api_versions_response_from_original_authentication.as_ref()
+        } else {
+            self.api_versions_response_received_from_broker.as_ref()
+        }
     }
 
     /// Returns `true` if this authenticator is re-authenticating, or has
@@ -1000,12 +1141,15 @@ mod tests {
     use crate::SaslAuthenticateResponseData;
     use crate::SaslHandshakeResponseData;
     use crate::api_versions_response_data::ApiVersion;
+    use crate::common::config::SaslConfigs;
+    use crate::common::config::types::Password;
     use crate::common::network::InterestOps;
     use crate::common::network::{authentication_error, is_authentication_error};
     use crate::common::protocol::Message;
     use crate::common::protocol::ObjectSerializationCache;
     use crate::common::protocol::Writable;
     use crate::common::requests::ResponseHeader;
+    use crate::common::security::authenticator::SaslClientCallbackHandler;
     use crate::common::utils::{MockTime, SystemTime};
 
     use std::collections::VecDeque;
@@ -1280,39 +1424,156 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Authenticators over a PLAIN login
+    // -----------------------------------------------------------------------
+
+    /// The subject `PlainLoginModule` fills from `username="alice"
+    /// password="secret"` (made-up credentials).
+    fn plain_subject() -> Subject {
+        let subject = Subject::default();
+        subject.add_public_credential("alice".to_string());
+        subject.add_private_credential(Password::new("secret"));
+        subject
+    }
+
+    fn plain_callback_handler() -> Arc<dyn AuthenticateCallbackHandler> {
+        let mut handler = SaslClientCallbackHandler::default();
+        handler.configure(&SaslConfigs::default(), "PLAIN", &[]);
+        Arc::new(handler)
+    }
+
+    fn authenticator_for(
+        subject: Subject,
+        callback_handler: Arc<dyn AuthenticateCallbackHandler>,
+        client_id: &str,
+        time: Arc<dyn Time>,
+    ) -> Result<SaslClientAuthenticator, Error> {
+        SaslClientAuthenticator::new(
+            Arc::new(BTreeMap::new()),
+            callback_handler,
+            "node-0",
+            subject,
+            "kafka",
+            "broker1",
+            "PLAIN",
+            client_id,
+            time,
+            LogContext::empty(),
+        )
+    }
+
+    /// A PLAIN authenticator, as the channel builder creates one.
+    fn plain_authenticator(client_id: &str, time: Arc<dyn Time>) -> SaslClientAuthenticator {
+        authenticator_for(plain_subject(), plain_callback_handler(), client_id, time).unwrap()
+    }
+
+    // -----------------------------------------------------------------------
     // Tests
     // -----------------------------------------------------------------------
 
-    /// Test 1: PLAIN token generation matches RFC 4616 format.
+    /// Test 1: PLAIN token generation matches RFC 4616 format: the SASL
+    /// client's initial response, from the subject's credentials.
     #[test]
     fn test_plain_token_generation() {
-        let auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "client-1",
-            Arc::new(SystemTime),
-            LogContext::empty(),
+        let mut auth = plain_authenticator("client-1", Arc::new(SystemTime));
+        let token = auth.create_sasl_token(Some(&[]), true).unwrap();
+        assert_eq!(token.as_deref(), Some(&b"\0alice\0secret"[..]));
+        assert!(auth.sasl_client.is_complete());
+    }
+
+    /// Java's `createSaslToken` refuses a `null` server token.
+    #[test]
+    fn test_null_token_is_an_illegal_sasl_state() {
+        let mut auth = plain_authenticator("client-1", Arc::new(SystemTime));
+        let err = auth.create_sasl_token(None, false).unwrap_err();
+        let error = authentication_error(&err).expect("an authentication failure");
+        assert!(matches!(error, Error::IllegalSaslState(_)), "{error:?}");
+        assert_eq!(
+            error.message(),
+            "Error authenticating with the Kafka Broker: received a `null` saslToken."
         );
-        let token = auth.create_sasl_token();
-        assert_eq!(token, b"\0alice\0secret");
+    }
+
+    /// A SASL client that cannot answer fails the authentication, as Java's
+    /// `createSaslToken` does for a non-Kerberos failure, with the client's
+    /// error as the cause and no token in the message.
+    #[test]
+    fn test_evaluate_challenge_failure_is_an_authentication_failure() {
+        let mut auth = plain_authenticator("client-1", Arc::new(SystemTime));
+        auth.create_sasl_token(Some(&[]), true).unwrap();
+        let err = auth.create_sasl_token(Some(b"challenge"), false).unwrap_err();
+        let error = authentication_error(&err).expect("an authentication failure");
+        assert!(error.is_sasl_authentication_error(), "{error:?}");
+        assert_eq!(
+            error.message(),
+            "An error: (LocalIllegalStateError: PLAIN authentication already completed) occurred when evaluating \
+             SASL token received from the Kafka Broker. Kafka Client will go to AUTHENTICATION_FAILED state."
+        );
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("LocalIllegalStateError: PLAIN authentication already completed")
+        );
+    }
+
+    /// The chain of each error, from the outermost.
+    fn chain(error: &Error) -> Vec<String> {
+        let mut chain = vec![error.to_string()];
+        let mut source = std::error::Error::source(error);
+        while let Some(cause) = source {
+            chain.push(cause.to_string());
+            source = cause.source();
+        }
+        chain
+    }
+
+    /// A login without a password or without a username creates no SASL
+    /// client, with Java's chain: the authenticator, then the factory, then
+    /// the JDK's PLAIN client and, for the password, the callback handler.
+    /// Neither the username nor the password appears in it.
+    #[test]
+    fn test_missing_credentials_fail_the_authenticator() {
+        let no_password = Subject::default();
+        no_password.add_public_credential("msc-user".to_string());
+        let error = authenticator_for(no_password, plain_callback_handler(), "c", Arc::new(SystemTime))
+            .err()
+            .expect("no password");
+        assert!(error.is_sasl_authentication_error(), "{error:?}");
+        assert_eq!(
+            chain(&error),
+            [
+                "SaslAuthenticationError: Failed to configure SaslClientAuthenticator",
+                "SaslAuthenticationError: Failed to create SaslClient with mechanism PLAIN",
+                "Cannot get userid/password",
+                "Could not login: the client is being asked for a password, but the Kafka client code \
+                 does not currently support obtaining a password from the user.",
+            ]
+        );
+
+        let no_username = Subject::default();
+        no_username.add_private_credential(Password::new("msc-made-up"));
+        let error = authenticator_for(no_username, plain_callback_handler(), "c", Arc::new(SystemTime))
+            .err()
+            .expect("no username");
+        assert_eq!(
+            chain(&error),
+            [
+                "SaslAuthenticationError: Failed to configure SaslClientAuthenticator",
+                "SaslAuthenticationError: Failed to create SaslClient with mechanism PLAIN",
+                "PLAIN: authorization ID and password must be specified",
+            ]
+        );
+        for link in chain(&error) {
+            assert!(
+                !link.contains("msc-made-up") && !link.contains("msc-user"),
+                "a credential was printed"
+            );
+        }
     }
 
     /// Test 2: Initial state is SendApiVersionsRequest and complete() is false.
     #[test]
     fn test_initial_state() {
-        let auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "client-1",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let auth = plain_authenticator("client-1", Arc::new(SystemTime));
         assert_eq!(auth.sasl_state(), SaslState::SendApiVersionsRequest);
         assert!(!auth.complete());
     }
@@ -1320,16 +1581,7 @@ mod tests {
     /// Test 3: Correlation ID management uses reserved range.
     #[test]
     fn test_correlation_id_management() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "client-1",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("client-1", Arc::new(SystemTime));
         let id1 = auth.next_correlation_id();
         assert!(SaslClientAuthenticator::is_reserved(id1));
         assert_eq!(
@@ -1354,16 +1606,7 @@ mod tests {
     /// debug and release builds.
     #[test]
     fn test_correlation_id_wraps_on_overflow() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "client-1",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("client-1", Arc::new(SystemTime));
         // Exhaust all 8 reserved IDs
         for i in 0..8 {
             let id = auth.next_correlation_id();
@@ -1403,16 +1646,7 @@ mod tests {
     /// Test 5: Version negotiation extracts SASL versions from ApiVersionsResponse.
     #[test]
     fn test_version_negotiation() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "client-1",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("client-1", Arc::new(SystemTime));
 
         let mut data = ApiVersionsResponseData::new();
         data.set_error_code(Errors::None.code());
@@ -1440,16 +1674,7 @@ mod tests {
     /// Test 6: Successful full authentication flow with mock transport.
     #[tokio::test]
     async fn test_successful_authentication() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
 
         // Step 1: Send ApiVersionsRequest
@@ -1505,16 +1730,7 @@ mod tests {
     /// Test 7: Unsupported mechanism error in handshake response.
     #[tokio::test]
     async fn test_unsupported_mechanism() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
 
         // Send ApiVersionsRequest
@@ -1558,16 +1774,7 @@ mod tests {
     /// Test 8: Authentication failure in SaslAuthenticateResponse.
     #[tokio::test]
     async fn test_auth_failure() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "wrong",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
 
         // Send ApiVersionsRequest
@@ -1621,16 +1828,7 @@ mod tests {
     /// Drives a fresh authenticator to `Intermediate` and answers its token with
     /// a SaslAuthenticate response carrying `error` and `error_message`.
     async fn authenticate_response_error(error: &Errors, error_message: Option<&str>) -> io::Error {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "wrong",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
         auth.authenticate_impl(&mut transport).await.unwrap();
         transport.enqueue_read_data(&build_api_versions_response_bytes(
@@ -1683,16 +1881,7 @@ mod tests {
     /// Test 9: Legacy raw token mode (sasl_authenticate_version == -1).
     #[tokio::test]
     async fn test_raw_token_mode() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
 
         // Send ApiVersionsRequest
@@ -1760,16 +1949,7 @@ mod tests {
     /// Test 10: Illegal SASL state error in handshake response.
     #[tokio::test]
     async fn test_handle_sasl_handshake_illegal_state() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
 
         // Send ApiVersionsRequest
@@ -1811,16 +1991,7 @@ mod tests {
     /// `IllegalSaslStateException` naming the code by its constant.
     #[tokio::test]
     async fn test_handle_sasl_handshake_unknown_error_code() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
         auth.authenticate_impl(&mut transport).await.unwrap();
         transport.enqueue_read_data(&build_api_versions_response_bytes(
@@ -1853,16 +2024,7 @@ mod tests {
     /// the Java try-catch in `receiveKafkaResponse()`.
     #[tokio::test]
     async fn test_parse_error_sets_state_to_failed() {
-        let mut auth = SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "test-client",
-            Arc::new(SystemTime),
-            LogContext::empty(),
-        );
+        let mut auth = plain_authenticator("test-client", Arc::new(SystemTime));
         let mut transport = MockTransportLayer::new();
 
         // Send ApiVersionsRequest to advance state and set current_request_header
@@ -1902,15 +2064,26 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn authenticator_with_time(time: Arc<dyn Time>) -> SaslClientAuthenticator {
-        SaslClientAuthenticator::new(
-            "PLAIN",
-            "alice",
-            "secret",
-            "node-0",
-            "broker1",
-            "test-client",
-            time,
-            LogContext::empty(),
+        plain_authenticator("test-client", time)
+    }
+
+    /// The channel's re-authentication: a new authenticator over the same
+    /// login, and the context handing it the previous one.
+    fn successor(
+        previous: SaslClientAuthenticator,
+        network_receive: Option<NetworkReceive>,
+        now_nanos: i64,
+    ) -> (SaslClientAuthenticator, ReauthenticationContext) {
+        let next = authenticator_for(
+            previous.subject.clone(),
+            Arc::clone(&previous.callback_handler),
+            &previous.client_id,
+            Arc::clone(&previous.time),
+        )
+        .unwrap();
+        (
+            next,
+            ReauthenticationContext::new(Box::new(previous), network_receive, now_nanos),
         )
     }
 
@@ -1964,10 +2137,11 @@ mod tests {
     /// Begins re-authentication and answers its SaslHandshake, leaving `auth`
     /// waiting for the answer to its token. Returns that request's header.
     async fn reauthenticate_through_handshake(
-        auth: &mut SaslClientAuthenticator,
+        previous: SaslClientAuthenticator,
         transport: &mut MockTransportLayer,
-        reauthentication_context: ReauthenticationContext,
-    ) -> RequestHeader {
+        now_nanos: i64,
+    ) -> (SaslClientAuthenticator, RequestHeader) {
+        let (mut auth, reauthentication_context) = successor(previous, None, now_nanos);
         auth.reauthenticate(reauthentication_context, transport).await.unwrap();
         let handshake = written_request_headers(transport.written_data())
             .pop()
@@ -1984,7 +2158,8 @@ mod tests {
         let mut headers = written_request_headers(transport.written_data());
         assert_eq!(headers.len(), 1, "one SaslAuthenticate");
         transport.write_data.clear();
-        headers.pop().unwrap()
+        let header = headers.pop().unwrap();
+        (auth, header)
     }
 
     /// Java's `ReauthInfo.setAuthenticationEndAndSessionReauthenticationTimes`:
@@ -2043,9 +2218,8 @@ mod tests {
         time.sleep(9_600);
 
         let begin = time.nanoseconds();
-        auth.reauthenticate(ReauthenticationContext::new(None, begin), &mut transport)
-            .await
-            .unwrap();
+        let (mut auth, context) = successor(auth, None, begin);
+        auth.reauthenticate(context, &mut transport).await.unwrap();
         assert!(!auth.complete());
         assert_eq!(auth.sasl_state(), SaslState::ReauthReceiveHandshakeOrOtherResponse);
         // The previous session's re-authentication time is gone with it.
@@ -2127,9 +2301,8 @@ mod tests {
         partial.read_from(&mut first_bytes).await.unwrap();
         assert!(!partial.complete());
 
-        auth.reauthenticate(ReauthenticationContext::new(Some(partial), time.nanoseconds()), &mut transport)
-            .await
-            .unwrap();
+        let (mut auth, context) = successor(auth, Some(partial), time.nanoseconds());
+        auth.reauthenticate(context, &mut transport).await.unwrap();
         transport.enqueue_read_data(&earlier_response[7..]);
         auth.authenticate_impl(&mut transport).await.unwrap();
 
@@ -2163,9 +2336,8 @@ mod tests {
         first_bytes.enqueue_read_data(&frame[..16]);
         partial.read_from(&mut first_bytes).await.unwrap();
 
-        auth.reauthenticate(ReauthenticationContext::new(Some(partial), time.nanoseconds()), &mut transport)
-            .await
-            .unwrap();
+        let (mut auth, context) = successor(auth, Some(partial), time.nanoseconds());
+        auth.reauthenticate(context, &mut transport).await.unwrap();
         transport.enqueue_read_data(&frame[16..]);
         let largest_allocation = {
             let _tracking = crate::AllocTrackingGuard::new();
@@ -2224,13 +2396,11 @@ mod tests {
         time.sleep(9_600);
         transport.blocked_writes = true;
 
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            auth.reauthenticate(ReauthenticationContext::new(None, time.nanoseconds()), &mut transport),
-        )
-        .await
-        .expect("re-authentication must not wait for the socket")
-        .unwrap();
+        let (mut auth, context) = successor(auth, None, time.nanoseconds());
+        tokio::time::timeout(std::time::Duration::from_secs(5), auth.reauthenticate(context, &mut transport))
+            .await
+            .expect("re-authentication must not wait for the socket")
+            .unwrap();
         assert!(transport.written_data().is_empty());
         assert!(transport.interest_ops.contains(InterestOps::OP_WRITE));
 
@@ -2253,12 +2423,7 @@ mod tests {
         complete_authentication(&mut auth, &mut transport, 10_000).await;
         time.sleep(9_600);
 
-        let token = reauthenticate_through_handshake(
-            &mut auth,
-            &mut transport,
-            ReauthenticationContext::new(None, time.nanoseconds()),
-        )
-        .await;
+        let (mut auth, token) = reauthenticate_through_handshake(auth, &mut transport, time.nanoseconds()).await;
         transport.enqueue_read_data(&build_sasl_authenticate_response_bytes(
             token.correlation_id(),
             &Errors::SaslAuthenticationFailed,
@@ -2271,6 +2436,148 @@ mod tests {
         assert!(matches!(error, Error::SaslAuthentication(_)), "{error:?}");
         assert_eq!(error.message(), "Authentication failed: Invalid username or password");
         assert_eq!(auth.sasl_state(), SaslState::Failed);
+    }
+
+    /// The token a re-authentication sends is built from the subject at that
+    /// time, by the new authenticator.
+    #[tokio::test]
+    async fn test_reauthentication_token_uses_the_refreshed_credentials() {
+        let time = Arc::new(MockTime::new());
+        let subject = plain_subject();
+        let mut auth =
+            authenticator_for(subject.clone(), plain_callback_handler(), "test-client", time.clone()).unwrap();
+        let mut transport = MockTransportLayer::new();
+        complete_authentication(&mut auth, &mut transport, 10_000).await;
+        subject.remove_private_credential(&Password::new("secret"));
+        subject.add_private_credential(Password::new("rotated"));
+        time.sleep(9_600);
+
+        let (mut auth, context) = successor(auth, None, time.nanoseconds());
+        auth.reauthenticate(context, &mut transport).await.unwrap();
+        let handshake = written_request_headers(transport.written_data()).pop().unwrap();
+        transport.write_data.clear();
+        transport.enqueue_read_data(&build_sasl_handshake_response_bytes(
+            handshake.correlation_id(),
+            &Errors::None,
+            vec!["PLAIN".to_string()],
+            auth.sasl_handshake_version(),
+        ));
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        let written = transport.written_data();
+        let contains = |needle: &[u8]| written.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"\0alice\0rotated"), "the refreshed password is sent");
+        assert!(!contains(b"\0alice\0secret"), "the old password is not sent");
+    }
+
+    /// The previous authenticator is closed by the new one, which disposes its
+    /// SASL client.
+    #[tokio::test]
+    async fn test_reauthentication_closes_the_previous_authenticator() {
+        struct Recording(Arc<std::sync::atomic::AtomicBool>);
+        impl SaslClient for Recording {
+            fn has_initial_response(&self) -> bool {
+                true
+            }
+            fn evaluate_challenge(&mut self, _challenge: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+                Ok(None)
+            }
+            fn is_complete(&self) -> bool {
+                true
+            }
+            fn dispose(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let time = Arc::new(MockTime::new());
+        let mut auth = authenticator_with_time(time.clone());
+        let mut transport = MockTransportLayer::new();
+        complete_authentication(&mut auth, &mut transport, 10_000).await;
+        let disposed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        auth.sasl_client = Box::new(Recording(Arc::clone(&disposed)));
+        let (mut next, context) = successor(auth, None, time.nanoseconds());
+        assert!(!disposed.load(std::sync::atomic::Ordering::Relaxed));
+        next.reauthenticate(context, &mut transport).await.unwrap();
+        assert!(disposed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// A SASL client that answers a challenge: the initial token, the server's
+    /// challenge, the client's last token, then the server's answer to it in
+    /// `ClientComplete`, as Java runs a challenge-response mechanism with the
+    /// SaslAuthenticate header.
+    #[tokio::test]
+    async fn test_challenge_response_through_client_complete() {
+        struct ChallengeResponse {
+            step: u8,
+        }
+        impl SaslClient for ChallengeResponse {
+            fn has_initial_response(&self) -> bool {
+                true
+            }
+            fn evaluate_challenge(&mut self, challenge: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+                self.step += 1;
+                match self.step {
+                    1 => Ok(Some(b"client-first".to_vec())),
+                    2 if challenge == b"server-first" => Ok(Some(b"client-final".to_vec())),
+                    _ => Err(Error::kafka_message("unexpected challenge")),
+                }
+            }
+            fn is_complete(&self) -> bool {
+                self.step >= 2
+            }
+            fn dispose(&mut self) {}
+        }
+
+        let mut auth = authenticator_with_time(Arc::new(MockTime::new()));
+        auth.sasl_client = Box::new(ChallengeResponse { step: 0 });
+        let mut transport = MockTransportLayer::new();
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        transport.enqueue_read_data(&build_api_versions_response_bytes(
+            SaslClientAuthenticator::SASL_CLIENT_AUTHENTICATOR_MIN_RESERVED_CORRELATION_ID,
+            ApiKeys::SASL_HANDSHAKE.latest_version(),
+            ApiKeys::SASL_AUTHENTICATE.latest_version(),
+        ));
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        transport.enqueue_read_data(&build_sasl_handshake_response_bytes(
+            SaslClientAuthenticator::SASL_CLIENT_AUTHENTICATOR_MIN_RESERVED_CORRELATION_ID + 1,
+            &Errors::None,
+            vec!["PLAIN".to_string()],
+            auth.sasl_handshake_version(),
+        ));
+        transport.write_data.clear();
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        assert_eq!(auth.sasl_state(), SaslState::Intermediate);
+        let first = written_request_headers(transport.written_data()).pop().unwrap();
+        assert!(contains(transport.written_data(), b"client-first"));
+        transport.write_data.clear();
+
+        // The server's challenge: the client answers and is complete, but the
+        // server answers each SaslAuthenticate, so the authenticator waits.
+        transport.enqueue_read_data(&build_sasl_authenticate_response_bytes(
+            first.correlation_id(),
+            &Errors::None,
+            None,
+            b"server-first",
+            auth.sasl_authenticate_version(),
+        ));
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        assert_eq!(auth.sasl_state(), SaslState::ClientComplete);
+        assert!(contains(transport.written_data(), b"client-final"));
+        let last = written_request_headers(transport.written_data()).pop().unwrap();
+
+        transport.enqueue_read_data(&build_sasl_authenticate_response_bytes(
+            last.correlation_id(),
+            &Errors::None,
+            None,
+            b"server-final",
+            auth.sasl_authenticate_version(),
+        ));
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        assert_eq!(auth.sasl_state(), SaslState::Complete);
+        assert!(auth.complete());
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
     }
 
     /// A second re-authentication still uses the versions of the original
@@ -2286,12 +2593,8 @@ mod tests {
 
         for round in 0..2 {
             time.sleep(9_600);
-            let token = reauthenticate_through_handshake(
-                &mut auth,
-                &mut transport,
-                ReauthenticationContext::new(None, time.nanoseconds()),
-            )
-            .await;
+            let token;
+            (auth, token) = reauthenticate_through_handshake(auth, &mut transport, time.nanoseconds()).await;
             transport.enqueue_read_data(&build_sasl_authenticate_response_bytes_with_session_lifetime(
                 token.correlation_id(),
                 &Errors::None,

@@ -518,22 +518,23 @@ fn blocking_deadline(config: &HashMap<String, String>) -> Duration {
         .max(DEFAULT_RPC_DEADLINE)
 }
 
-/// Rebuilds an [`Error`] from its wire form, with its cause.
+/// Rebuilds an [`Error`] from its wire form, with its causes.
 ///
-/// The cause (the proto's `cause`, one level deep) is rebuilt from its code and
-/// message and attached where the error's class takes one: a bare
-/// `KafkaException`, as Java's `KafkaException(String, Throwable)`, so
-/// [`Error::source`] answers as the native error's does. For any other class
-/// the cause is not attached, so a test asserting on `source()` there sees
-/// `None` and fails, rather than passing on a rebuilt guess.
+/// The cause (the proto's `cause`) is rebuilt from its code and message, with
+/// its own cause by the same rule, and attached where the error's class takes
+/// one: a bare `KafkaException`, as Java's `KafkaException(String, Throwable)`,
+/// so [`Error::source`] answers as the native error's does down the chain. For
+/// any other class the cause is not attached, so a test asserting on `source()`
+/// there sees `None` and fails, rather than passing on a rebuilt guess.
 pub(crate) fn kafka_error_from_proto(mut p: proto::KafkaError) -> Error {
     use crate::common::error_code::UNKNOWN_SERVER_ERROR;
 
     let cause = p.cause.take().map(|cause| {
-        kafka_error_without_cause(proto::KafkaError {
+        kafka_error_from_proto(proto::KafkaError {
             code: cause.code,
             message: cause.message,
             bare_kafka_error: cause.bare_kafka_error,
+            cause: cause.cause.map(|inner| *inner),
             ..Default::default()
         })
     });
@@ -681,7 +682,7 @@ mod tests {
     use crate::common::error_code::UNKNOWN_SERVER_ERROR;
 
     fn cause(code: i32, message: &str) -> Option<proto::KafkaErrorCause> {
-        Some(proto::KafkaErrorCause { code, message: message.to_string(), bare_kafka_error: false })
+        Some(proto::KafkaErrorCause { code, message: message.to_string(), bare_kafka_error: false, cause: None })
     }
 
     /// A bare `KafkaException` with a cause rebuilds with that cause, of its class.
@@ -700,6 +701,33 @@ mod tests {
         assert!(matches!(source, Error::InvalidPidMapping(_)), "got {source:?}");
         assert_eq!(source.message(), "bad mapping");
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    /// A bare `KafkaException` whose cause is a bare `KafkaException` with a
+    /// cause of its own rebuilds the whole chain, as a client constructor's
+    /// error over "Failed to create new NetworkClient".
+    #[test]
+    fn bare_kafka_error_keeps_its_cause_chain() {
+        let error = kafka_error_from_proto(proto::KafkaError {
+            code: UNKNOWN_SERVER_ERROR,
+            message: "Failed to construct kafka producer".to_string(),
+            bare_kafka_error: true,
+            cause: Some(proto::KafkaErrorCause {
+                code: UNKNOWN_SERVER_ERROR,
+                message: "Failed to create new NetworkClient".to_string(),
+                bare_kafka_error: true,
+                cause: cause(LOCAL_ILLEGAL_STATE, "state").map(Box::new),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(error.message(), "Failed to construct kafka producer");
+        let network_client = error.source().expect("a cause");
+        assert!(matches!(network_client, Error::KafkaError(_)), "got {network_client:?}");
+        assert_eq!(network_client.message(), "Failed to create new NetworkClient");
+        let innermost = network_client.source().expect("the cause's cause");
+        assert!(innermost.is_local_illegal_state_error(), "got {innermost:?}");
+        assert_eq!(innermost.message(), "state");
+        assert!(innermost.source().is_none());
     }
 
     /// Any other class is rebuilt without the cause, so `source()` is `None`.
