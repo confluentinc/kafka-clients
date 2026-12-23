@@ -50,15 +50,23 @@ internal sealed class V3Delivery : ICallback
 /// <summary>Producer-metric prints shared by the two v3 producer backends.</summary>
 internal static class V3ProducerMetrics
 {
+    // Temporary: the buffer-pool, batch, queue-time and request-latency metrics, to tell where a record's latency goes.
+    private static readonly string[] s_printed =
+    {
+        "compression-rate-avg", "bufferpool-wait-ratio", "bufferpool-wait-time-ns-total", "buffer-available-bytes",
+        "batch-size-avg", "records-per-request-avg", "record-queue-time-avg", "record-queue-time-max",
+        "request-latency-avg",
+    };
+
     internal static void PrintCompressionRateAvg(Func<IReadOnlyDictionary<MetricName, IMetric>> metrics)
     {
         try
         {
             foreach (KeyValuePair<MetricName, IMetric> kv in metrics())
             {
-                if (kv.Key.Name() == "compression-rate-avg")
+                if (kv.Key.Group() == "producer-metrics" && Array.IndexOf(s_printed, kv.Key.Name()) >= 0)
                 {
-                    Console.WriteLine($"[METRIC] compression-rate-avg = {FormatMetricValue(kv.Value.MetricValue())}");
+                    Console.WriteLine($"[METRIC] {kv.Key.Name()} = {FormatMetricValue(kv.Value.MetricValue())}");
                 }
             }
         }
