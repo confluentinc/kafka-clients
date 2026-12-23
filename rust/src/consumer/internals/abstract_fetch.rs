@@ -119,14 +119,6 @@ pub(crate) struct AbstractFetch {
     /// its per-lookup cost shows on the per-fetch path (Phase 25).
     session_handlers: FxHashMap<i32, FetchSessionHandler>,
 
-    /// DIAGNOSTIC (not in Java): per-node instant the in-flight fetch was sent,
-    /// used only to log the fetch round-trip time (send -> response) under the
-    /// `fetch_diag` log target. RTT localizes where end-to-end latency goes:
-    /// a large RTT means the broker held the fetch (fetch.max.wait.ms /
-    /// fetch.min.bytes), not consumer-side processing. Opt-in via
-    /// `RUST_LOG=fetch_diag=info`; zero cost when that target is disabled.
-    fetch_sent_at: FxHashMap<i32, std::time::Instant>,
-
     /// Per-node negotiated API versions. Java's `AbstractFetch` holds this
     /// to decide, on a KIP-951 leadership change, whether the new leader
     /// supports a usable `OffsetsForLeaderEpoch` version before validating
@@ -180,7 +172,6 @@ impl AbstractFetch {
             nodes_with_pending_fetch_requests: FxHashSet::default(),
             closed: false,
             session_handlers: FxHashMap::default(),
-            fetch_sent_at: FxHashMap::default(),
             api_versions,
             metrics_manager,
         }
@@ -338,10 +329,6 @@ impl AbstractFetch {
         debug!("Sending fetch request to broker {}", fetch_target.id());
         debug!("Adding pending request for node {}", fetch_target.id());
         self.nodes_with_pending_fetch_requests.insert(fetch_target.id());
-        // DIAGNOSTIC: stamp the send time so handle_fetch_success can log RTT.
-        if log::log_enabled!(target: "fetch_diag", log::Level::Info) {
-            self.fetch_sent_at.insert(fetch_target.id(), std::time::Instant::now());
-        }
         builder
     }
 
@@ -411,34 +398,6 @@ impl AbstractFetch {
         // record buffer is never copied between the wire-decoded response and
         // the CompletedFetch.
         let response_data = response.into_response_data(handler.session_topic_names(), request_version);
-
-        // DIAGNOSTIC (fetch_diag target): log the fetch round-trip time and
-        // payload so we can attribute end-to-end latency. A large RTT means the
-        // broker held the fetch open (fetch.max.wait.ms / fetch.min.bytes), i.e.
-        // the latency is broker-side wait, NOT consumer-side processing.
-        if log::log_enabled!(target: "fetch_diag", log::Level::Info) {
-            let rtt_ms = self
-                .fetch_sent_at
-                .remove(&fetch_target.id())
-                .map(|t| t.elapsed().as_millis())
-                .unwrap_or(0);
-            let parts_with_data = response_data
-                .values()
-                .filter(|pd| crate::common::requests::FetchResponse::records_size(pd) > 0)
-                .count();
-            let total_bytes: i64 = response_data
-                .values()
-                .map(|pd| crate::common::requests::FetchResponse::records_size(pd) as i64)
-                .sum();
-            log::info!(
-                target: "fetch_diag",
-                "fetch response node={} rtt_ms={} parts_with_data={} record_bytes={}",
-                fetch_target.id(),
-                rtt_ms,
-                parts_with_data,
-                total_bytes
-            );
-        }
 
         // The set of partitions in this response. Translates Java's
         // `Set<TopicPartition> partitions = new HashSet<>(responseData.keySet())`.
