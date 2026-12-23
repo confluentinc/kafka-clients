@@ -151,14 +151,24 @@ try {
         $sampler = Start-Process powershell -PassThru -NoNewWindow -ArgumentList '-NoProfile', '-File', (Join-Path $PSScriptRoot 'trial-sampler.ps1'), '-Out', $samples, '-Jcmd', (Join-Path $env:JAVA_HOME 'bin\jcmd.exe')
         $others = '--skip', '__rust', '--skip', '__grpc_c', '--skip', '__grpc_js', '--skip', '__grpc_python'
         $cargo = '--locked', '--all-features', '--target', $triple, '--test', 'integration', '--'
-        foreach ($phase in @(
-                @{ Name = 'all'; Args = @('consumer_bounce_test') },
-                @{ Name = 'bounce only'; Args = @('test_async_consumer_consumption_with_broker_failures') },
-                @{ Name = 'group size only'; Args = @('when_group_passes_max_size') },
-                @{ Name = 'all again'; Args = @('consumer_bounce_test') })) {
-            Add-Content $samples "PHASE $($phase.Name)"
-            Write-Output "== PHASE $($phase.Name)"
-            & cargo @('test') @cargo @($phase.Args) @others
+        $logs = Join-Path $repo 'rust\target\kafka-test-server'
+        foreach ($phase in 1..4) {
+            $session = if ($phase % 2) { 300 } else { 2000 }
+            $env:TRIAL_SESSION_MS = $session
+            Get-ChildItem $logs -Filter *.log -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
+            $env:JAVA_TOOL_OPTIONS = "-Dtestserver.log.level=INFO -Xlog:gc:file=trial-gc-$phase.log:time"
+            Add-Content $samples "PHASE $phase session=$session"
+            Write-Output "== PHASE $phase session=$session"
+            & cargo @('test') @cargo 'acl' 'admin' 'consumer_bounce_test' @others
+            Remove-Item Env:JAVA_TOOL_OPTIONS
+            $fenced = (Get-ChildItem $logs -Filter *.log | Select-String -Pattern 'Fencing broker' | Measure-Object).Count
+            Add-Content $samples "FENCED $phase session=$session count=$fenced"
+            $gcLog = Get-ChildItem $repo, (Join-Path $repo 'rust'), $logs, (Join-Path $repo 'tools\kafka-test-server') -Filter "trial-gc-$phase.log" | Select-Object -First 1
+            $pauses = Select-String -Path $gcLog.FullName -Pattern 'Pause.* (?<ms>[\d.]+)ms$'
+            $sum = ($pauses | ForEach-Object { [double]$_.Matches[0].Groups['ms'].Value } | Measure-Object -Sum -Maximum)
+            Add-Content $samples ("GC {0} count={1} total={2:n0}ms max={3:n0}ms" -f $phase, $sum.Count, $sum.Sum, $sum.Maximum)
+            $pauses | Sort-Object { -[double]$_.Matches[0].Groups['ms'].Value } | Select-Object -First 6 | ForEach-Object { Add-Content $samples ("GCTOP {0} {1}" -f $phase, $_.Line) }
+            $pauses | Select-Object -Last 2 | ForEach-Object { Add-Content $samples ("GCLAST {0} {1}" -f $phase, $_.Line) }
         }
         Stop-Process -Id $sampler.Id
         Write-Output '== SAMPLES'
