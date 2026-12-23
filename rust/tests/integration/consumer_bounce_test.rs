@@ -556,7 +556,10 @@ fn bounce_cluster_config() -> ClusterConfig {
 fn committed_offsets_cluster_config() -> ClusterConfig {
     let mut cfg = bounce_cluster_config();
     cfg.server_properties
-        .insert("broker.session.timeout.ms".to_string(), "2000".to_string());
+        .insert(
+        "broker.session.timeout.ms".to_string(),
+        std::env::var("TRIAL_SESSION_MS").unwrap_or_else(|_| "2000".to_string()),
+    );
     cfg
 }
 
