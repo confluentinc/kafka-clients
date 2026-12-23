@@ -117,7 +117,10 @@ missing static file and the allow-list check), so a later task finds them in the
   - a JAAS error is Java's `IllegalArgumentException`, raised before the builder exists as in
     `ChannelBuilders.create`;
   - an unknown module is the `KafkaException` that `configure` wraps around the `LoginException`;
-  - each stays under the existing "Failed to construct …" wrapper.
+  - each is the cause of "Failed to create new NetworkClient", the `KafkaException` that
+    `ClientUtils.createNetworkClient` throws from its `catch`, which is the cause of the existing
+    "Failed to construct …" wrapper. That level is new for the TLS errors too: earlier releases
+    had them as the wrapper's direct cause, and the changelogs say so.
 
   The comment at those sites, which says Java's JAAS errors can't be reached, is updated.
 
@@ -178,7 +181,10 @@ missing static file and the allow-list check), so a later task finds them in the
   key '…'" and "Invalid login module control flag '…'" can be part of a password. For a quoted
   password value of `ab`, a line break, then `cd`, Java says "Value not specified for key 'cd' in
   JAAS config". Both messages print `[hidden]`, the text of Java's `Password.toString()`, in its
-  place. That needs a `WARNING` and a proposed entry in `doc-contract-changes.md` for each of
+  place. A quoted first token is the login module's name whatever it holds, so "No LoginModule
+  found for …" prints `[hidden]` too for a name that is not written as a class name (letters,
+  digits, `.`, `_`, `$`); a name written as one, known or not, is printed as in Java.
+  That needs a `WARNING` and a proposed entry in `doc-contract-changes.md` for each of
   `crate::producer::KafkaProducer::new`, `crate::consumer::KafkaConsumer::new`,
   `crate::admin::AdminClient::create`, `kafka_producer_KafkaProducer_new`,
   `kafka_consumer_KafkaConsumer_new` and `kafka_admin_AdminClient_create`. They are accepted in the
@@ -302,6 +308,9 @@ Java. Proposed home: one crate-private module, `common::security::jdk`.
   - SaslChannelBuilderTest: the two close tests, the release-on-failure test, and
     `testClientChannelBuilderWithBrokerConfigs` for PLAIN over SASL_PLAINTEXT and SASL_SSL
     (broker keys set as unknown properties).
+  - KafkaConsumerTest: `testConstructorFailsOnNetworkClientConstructorFailure`, whose unknown
+    login module pins the constructor's cause chain. Its last two links are one here, because
+    `LoginException` has no Rust error yet.
 - **Skip, with the reason in the file:**
   - the 3 `testLoadForServer*` tests and `testServerLoginManager`, which are broker-only;
   - `testNativeGssapiCredentials`, which is broker-side GSSAPI;
@@ -319,7 +328,8 @@ Java. Proposed home: one crate-private module, `common::security::jdk`.
     print a secret, in `Debug`, `Display` or an error message.
 - **On every client variant:** beside the wrong-password scenarios in
   `client_authentication_failure_test.rs`, one where a malformed `sasl.jaas.config` fails each
-  client's constructor with Java's message, and the password in it doesn't appear in the error.
+  client's constructor with Java's message under Java's cause chain, and the password in it
+  doesn't appear in the error.
 - Test credentials are made up, and no assertion prints one.
 - **Run before review:**
   - `make verify` (unit tests and lints, every language);
@@ -333,7 +343,7 @@ Java. Proposed home: one crate-private module, `common::security::jdk`.
 
 ## User-visible changes (for the PR description and the release changelog)
 
-The first two are marked `**Breaking:**` in the Rust changelog.
+The first three are marked `**Breaking:**` in the Rust changelog.
 
 - `sasl.jaas.config` is parsed as Java parses it. A string Java rejects now fails the
   constructor with Java's message: no `;`, no control flag, a short module name such as
@@ -344,6 +354,10 @@ The first two are marked `**Breaking:**` in the Rust changelog.
   `org.apache.kafka.common.security.plain.PlainLoginModule`, so a line written for Java's
   clients works unchanged. Earlier releases did not read the name; a line naming another module
   now fails with "No LoginModule found for <name>".
+- A failure while a client builds its network client (a TLS store that can't be loaded, a
+  `sasl.jaas.config` error) is the cause of "Failed to create new NetworkClient", which is the
+  cause of the constructor's error, as in Java. Earlier releases had it as the constructor
+  error's direct cause, so this also moves the released TLS errors one level down.
 - New keys `sasl.username` and `sasl.password`, librdkafka's: the
   SASL/PLAIN credentials in place of `sasl.jaas.config`, which stays for compatibility with
   Java's clients. The configuration turns them into the PLAIN login module's JAAS entry, so the
