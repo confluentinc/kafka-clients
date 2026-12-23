@@ -55,13 +55,14 @@ dotnet-consumer-2  dotnet  consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb
 
 # The JavaScript clients: this repository's client on the Rust core,
 # @confluentinc/kafka-javascript 1.x on librdkafka through its KafkaJS API, and
-# KafkaJS. The producer tests of the .NET batches with the test plan's fixed
-# 10k and 100k msg/s, and its transactions: the EOS pipeline, 16 producers at
-# once and 36 partitions. The consumer tests at the .NET group's rates (all
+# KafkaJS. The producer tests of the .NET batches, the keyed one on the
+# incremental allocation strategy, with the test plan's fixed 10k and 100k
+# msg/s, and its transactions: the EOS pipeline, 16 producers at once and 36
+# partitions. The consumer tests at the .NET group's rates (all
 # three clients held 300k msg/s of 1 KiB in a local check) and the plan's 5 MB/s
 # and compressed loads. 39 tests: at 15 minutes measured and 3 of warmup the
 # batches take ~10 h, ~13 h 12 min, ~9 h and ~7 h.
 javascript-producer-1  javascript  producer-max-1kb-200p producer-max-100b-200p producer-max-100kb-200p producer-fixed-10k-1kb-200p producer-fixed-100k-1kb-200p producer-max-10kb-36p-gzip producer-max-10kb-36p-lz4 producer-max-10kb-36p-zstd producer-max-10kb-36p-snappy producer-max-1kb-200p-acks1
-javascript-producer-2  javascript  producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-acks0 producer-max-1kb-200p-key100b producer-max-1kb-36p-lz4 txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50 txn-fixed-10k-1kb-200p-1000rpt-eos txn-max-1kb-200p-1000rpt-16p txn-max-1kb-36p-1000rpt
+javascript-producer-2  javascript  producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-acks0 producer-max-1kb-200p-key100b-incremental producer-max-1kb-36p-lz4 txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50 txn-fixed-10k-1kb-200p-1000rpt-eos txn-max-1kb-200p-1000rpt-16p txn-max-1kb-36p-1000rpt
 javascript-consumer-1  javascript  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-36p-librdkafka-poll consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-100b-36p consumer-max-1kb-200p
 javascript-consumer-2  javascript  consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy

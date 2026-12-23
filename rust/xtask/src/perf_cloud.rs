@@ -734,6 +734,26 @@ impl Arm {
         env
     }
 
+    /// Whether its producer harness reads `BUFFER_MEMORY_ALLOCATION_STRATEGY`:
+    /// the Rust-core and Java clients do, and KafkaJS through the harness's
+    /// accumulator. The librdkafka clients have no such setting (their queue
+    /// counts the bytes of the records it holds and reserves no batch), so they
+    /// run a test that sets it as they run one that does not, and the report
+    /// shows `–` for them.
+    pub(crate) fn reads_allocation_strategy(self) -> bool {
+        matches!(
+            self,
+            Arm::Rust
+                | Arm::Java
+                | Arm::PythonSyncRust
+                | Arm::PythonAsyncRust
+                | Arm::DotnetSyncRust
+                | Arm::DotnetAsyncRust
+                | Arm::JavascriptRust
+                | Arm::JavascriptKafkajs
+        )
+    }
+
     /// `ENABLE_IDEMPOTENCE` as this harness reads it: the C harness turns it
     /// on only for exactly `True`; the others pass the value to the client
     /// configuration, which takes `true` / `false`.
@@ -1019,9 +1039,9 @@ const SETTINGS: &[Setting] = &[
     number_setting("MAX_IN_FLIGHT", Kind::Positive, 1_000_000, PRODUCING),
     // MiB: 16 GiB.
     number_setting("BUFFER_MEMORY", Kind::Positive, 16_384, PRODUCING),
-    // Read by the Rust, Java and Rust-core Python and .NET producer harnesses only (Kafka 4.4; see
-    // `check_allocation_strategy` and `PerfTest::check_arms`); librdkafka has
-    // no such setting and runs at its own queue.
+    // Read by the Rust, Java and Rust-core Python, .NET and JavaScript producer harnesses and by the
+    // KafkaJS harness's accumulator (Kafka 4.4; see `check_allocation_strategy` and
+    // `Arm::reads_allocation_strategy`); librdkafka has no such setting and runs at its own queue.
     setting(
         "BUFFER_MEMORY_ALLOCATION_STRATEGY",
         Kind::AllocationStrategy,
@@ -1182,32 +1202,6 @@ impl PerfTest {
                 self.id
             );
         }
-        // The report would show the strategy for clients that ran without it.
-        if self.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY").is_some() {
-            let reads = |a: &Arm| {
-                matches!(
-                    a,
-                    Arm::Rust
-                        | Arm::Java
-                        | Arm::PythonSyncRust
-                        | Arm::PythonAsyncRust
-                        | Arm::DotnetSyncRust
-                        | Arm::DotnetAsyncRust
-                        | Arm::JavascriptRust
-                )
-            };
-            if let Some(arm) = arms.iter().find(|a| !reads(a)) {
-                bail!(
-                    "test `{}`: only the Rust, Java and Rust-core Python, .NET and JavaScript clients read \
-                     BUFFER_MEMORY_ALLOCATION_STRATEGY, and the {} client does not; run the rust group with \
-                     --clients rust,java, the python group with --clients python-sync-rust,python-async-rust, the \
-                     dotnet group with --clients dotnet-sync-rust,dotnet-async-rust or the javascript group with \
-                     --clients javascript-rust",
-                    self.id,
-                    arm.id()
-                );
-            }
-        }
         // Their harnesses count the warmup in records, LIMIT_RPS × the warmup
         // seconds (`consumer_args`), which an unbounded load does not give.
         if self.workload == Workload::Consumer && self.number("LIMIT_RPS") == 0 {
@@ -1231,6 +1225,8 @@ impl PerfTest {
             .iter()
             // Read by the driver, below and in `consumer_args`.
             .filter(|(k, _)| k != "LIBRDKAFKA_BATCH")
+            // A librdkafka client runs as it runs without it.
+            .filter(|(k, _)| k != "BUFFER_MEMORY_ALLOCATION_STRATEGY" || arm.reads_allocation_strategy())
             .map(|(k, v)| {
                 let v = if k == "ENABLE_IDEMPOTENCE" {
                     arm.idempotence_value(v == "true").to_string()
@@ -4836,60 +4832,54 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
     }
 
     #[test]
-    fn the_allocation_strategy_runs_only_the_clients_that_read_it() {
+    fn the_allocation_strategy_reaches_only_the_clients_that_read_it() {
+        let readers = [
+            Arm::Rust,
+            Arm::Java,
+            Arm::PythonSyncRust,
+            Arm::PythonAsyncRust,
+            Arm::DotnetSyncRust,
+            Arm::DotnetAsyncRust,
+            Arm::JavascriptRust,
+            Arm::JavascriptKafkajs,
+        ];
         for strategy in ["incremental", "full"] {
             let test = parse_scenario(
                 &format!("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 BUFFER_MEMORY_ALLOCATION_STRATEGY={strategy}"),
                 Group::Rust,
             )
             .unwrap();
-            test.check_arms(&[Arm::Rust, Arm::Java]).unwrap();
-            test.check_arms(&[Arm::Java]).unwrap();
-            test.check_arms(&[Arm::DotnetSyncRust, Arm::DotnetAsyncRust]).unwrap();
-            test.check_arms(&[Arm::PythonSyncRust, Arm::PythonAsyncRust]).unwrap();
-            test.check_arms(&[Arm::JavascriptRust]).unwrap();
-            for (arms, arm) in [
-                (Group::Rust.arms(), "librdkafka"),
-                (Group::Python.arms(), "python-sync-librdkafka"),
-                (&[Arm::PythonAsyncLibrdkafka][..], "python-async-librdkafka"),
-                (Group::Dotnet.arms(), "dotnet-sync-librdkafka"),
-                (
-                    &[Arm::DotnetAsyncRust, Arm::DotnetAsyncLibrdkafka][..],
-                    "dotnet-async-librdkafka",
-                ),
-                (Group::Javascript.arms(), "javascript-librdkafka"),
-                (&[Arm::JavascriptRust, Arm::JavascriptKafkajs][..], "javascript-kafkajs"),
-            ] {
-                assert_eq!(
-                    test.check_arms(arms).unwrap_err().to_string(),
-                    format!(
-                        "test `{}`: only the Rust, Java and Rust-core Python, .NET and JavaScript clients read \
-                         BUFFER_MEMORY_ALLOCATION_STRATEGY, and the {arm} client does not; run the rust group with \
-                         --clients rust,java, the python group with --clients python-sync-rust,python-async-rust, the \
-                         dotnet group with --clients dotnet-sync-rust,dotnet-async-rust or the javascript group with \
-                         --clients javascript-rust",
-                        test.id
-                    )
-                );
+            for group in [Group::Rust, Group::Python, Group::Dotnet, Group::Javascript] {
+                // Every client runs it, the librdkafka ones without the setting.
+                test.check_arms(group.arms()).unwrap();
+                for &arm in group.arms() {
+                    let given = test
+                        .env_for(arm)
+                        .into_iter()
+                        .find(|(k, _)| k == "BUFFER_MEMORY_ALLOCATION_STRATEGY")
+                        .map(|(_, v)| v);
+                    let expected = readers.contains(&arm).then(|| strategy.to_string());
+                    assert_eq!(given, expected, "{}", arm.id());
+                }
             }
         }
-        // As `check` takes the checked-in test.
-        let parse = |clients: &str| {
+        // As `check` takes the checked-in test, which the javascript group's
+        // batch runs on its three clients.
+        let parse = |group: &str| {
             RunOptions::parse(
                 &strings(&[
                     "--group",
-                    "rust",
+                    group,
                     "--clients",
-                    clients,
+                    "all",
                     "--tests",
                     "producer-max-1kb-200p-key100b-incremental",
                 ]),
                 false,
             )
         };
-        assert!(parse("all").is_err());
-        assert!(parse("rust,librdkafka").is_err());
-        check(&parse("rust,java").unwrap()).unwrap();
+        check(&parse("rust").unwrap()).unwrap();
+        check(&parse("javascript").unwrap()).unwrap();
     }
 
     #[test]

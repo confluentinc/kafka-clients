@@ -421,24 +421,30 @@ fn parameters(test: &PerfTest) -> Vec<(String, String)> {
 }
 
 /// The label of the buffer allocation strategy, a parameter-table row unless
-/// the clients report it (see [`reported_strategies`]).
+/// the results table shows it per client (see [`strategies_per_client`]).
 const STRATEGY_NAME: &str = "Buffer allocation strategy";
 
-/// Whether a client of `result` reported the `buffer.memory.allocation.strategy`
-/// it ran with: the results table then shows it per client.
-fn reported_strategies(result: &TestResult) -> bool {
-    result.arms.iter().any(|a| {
+/// Whether the results table shows each client's
+/// `buffer.memory.allocation.strategy`: when a client of `result` reported the
+/// one it ran with, or when the test sets one and a client without the
+/// setting (a librdkafka one) ran it, so the test's row would read as that
+/// client's too.
+fn strategies_per_client(result: &TestResult) -> bool {
+    let reported = result.arms.iter().any(|a| {
         a.metrics
             .as_ref()
             .is_some_and(|m| m.buffer_memory_allocation_strategy.is_some())
-    })
+    });
+    reported
+        || (result.test.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY").is_some()
+            && result.arms.iter().any(|a| !a.arm.reads_allocation_strategy()))
 }
 
 /// `result`'s test settings as parameter-table rows, without the buffer
 /// allocation strategy when its results table shows it per client.
 fn result_parameters(result: &TestResult) -> Vec<(String, String)> {
     let mut rows = parameters(&result.test);
-    if reported_strategies(result) {
+    if strategies_per_client(result) {
         rows.retain(|(name, _)| name != STRATEGY_NAME);
     }
     rows
@@ -771,10 +777,11 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
             .collect();
         let _ = writeln!(out, "| {} | {} |", row.label, cells.join(" | "));
     }
-    // The strategy each client ran with, when one reports it: the one it
-    // reports, else the one the test sets (which the Rust and Java harnesses
-    // read).
-    if reported_strategies(result) {
+    // The strategy each client ran with (see `strategies_per_client`): the
+    // one it reports, else the one the test sets if it reads it (the Rust and
+    // Java harnesses read it without reporting it); `–` for the librdkafka
+    // clients, which have none.
+    if strategies_per_client(result) {
         let cells: Vec<String> = columns
             .iter()
             .map(|c| match c {
@@ -782,7 +789,7 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
                     .and_then(|m| m.buffer_memory_allocation_strategy.clone())
                     .or_else(|| {
                         test.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY")
-                            .filter(|_| find(&result.arms, *arm).is_some())
+                            .filter(|_| arm.reads_allocation_strategy() && find(&result.arms, *arm).is_some())
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| "–".to_string()),
@@ -1558,9 +1565,10 @@ mod tests {
             ),
             "{md}"
         );
+        // The librdkafka clients have no strategy, whatever the test sets.
         assert_eq!(
             line_starting(&md, "| Buffer allocation strategy |"),
-            "| Buffer allocation strategy | incremental | incremental | full | incremental |  |  |"
+            "| Buffer allocation strategy | incremental | – | full | – |  |  |"
         );
         // Shown per client, not also as a test parameter.
         assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
@@ -1574,6 +1582,24 @@ mod tests {
         let md = render(Group::Rust, &[Arm::Rust], None, &set);
         assert!(!md.contains("| Buffer allocation strategy |"), "{md}");
         assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
+
+        // No client reports it, but a librdkafka client ran it: shown per
+        // client, so the test's setting does not read as librdkafka's too.
+        let mixed = vec![TestResult {
+            test: test("t rust PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=0 BUFFER_MEMORY_ALLOCATION_STRATEGY=incremental"),
+            arms: Group::Rust
+                .arms()
+                .iter()
+                .map(|&a| arm(a, Outcome::Passed, Some(metrics(a.id(), 1_000.0, 9.0))))
+                .collect(),
+        }];
+        let md = render(Group::Rust, Group::Rust.arms(), None, &mixed);
+        assert_eq!(
+            line_starting(&md, "| Buffer allocation strategy |"),
+            "| Buffer allocation strategy | incremental | – | incremental |  |  |"
+        );
+        assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
+        assert_rectangular(&md);
     }
 
     #[test]

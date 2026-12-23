@@ -160,6 +160,7 @@ the closest equivalent and says so. Unset settings keep each client's default.
 | `batch.size` 1 MiB | `batch.size` | `batch.size` | the harness's accumulator |
 | `max.request.size` 8 MiB | `max.request.size` | `message.max.bytes` | the accumulator's drain size |
 | `buffer.memory` 32 MiB | `buffer.memory` | `queue.buffering.max.kbytes` 32768 (no message cap), plus the byte cap on unacknowledged records | the accumulator's accounting |
+| allocation strategy `full` (the keyed test: `incremental`, D12) | `buffer.memory.allocation.strategy` | none: librdkafka reserves no batch | the accumulator's |
 | max in flight | client default, 5 | librdkafka's default (1,000,000), as the Python librdkafka arms (the list's 1,000 is the C arm's) | 5 (harness) |
 | `acks` all | `acks` | `acks` (the KafkaJS interface refuses `send({ acks })`) | `send({ acks })` |
 | idempotence off | `enable.idempotence` | `enable.idempotence` | `idempotent` |
@@ -262,6 +263,9 @@ What #329 did for .NET:
   reading a variable and scans `javascript/bench/`.
 - The report's two comparisons, the help text and the unit tests that mirror the
   .NET group's.
+- A test that sets `BUFFER_MEMORY_ALLOCATION_STRATEGY` runs on every client (D12). The
+  KafkaJS accumulator reads it. The librdkafka clients don't get it and run as
+  without it, and the report shows `–` for them. The driver used to refuse them.
 
 ### 3. Tests and batches (`tools/perf-cloud/`)
 
@@ -276,7 +280,7 @@ started from maps onto the presets like this:
 | Idempotence | `producer-max-1kb-36p-idempotent`, `producer-max-1kb-200p-idempotent` | 6 and 1,000 partitions |
 | Transactions | `txn-max-1kb-200p-{100,1000,10000}rpt`, `txn-max-1kb-200p-1000rpt-abort50`, `txn-fixed-10k-1kb-200p` | the EOS pipeline, 36 partitions, 16 concurrent producers |
 | Fixed rate, acks | `producer-fixed-10k-1kb-200p`, `producer-fixed-100k-1kb-200p`, `producer-max-1kb-200p-acks0`, `-acks1` | the 16 kB batch rows |
-| Other | `producer-max-1kb-200p-key100b` | several producer instances (the contract has no setting for it); 1,000 partitions |
+| Other | `producer-max-1kb-200p-key100b-incremental` (D12) | several producer instances (the contract has no setting for it); 1,000 partitions |
 | Consumer | `consumer-fixed-5k-1kb-{36p,200p}`, `consumer-fixed-500-10kb-{36p,200p}`, the codec and fetch-tuned tests | rates the JavaScript clients can hold (decision D2) |
 
 Which of the missing rows to add is decision D4.
@@ -393,6 +397,15 @@ Each group is one commit per phase, tested and reviewed once at the end of the g
   off for KafkaJS too, with `setNoDelay` in the harness's socket factory, as the
   November audit did. Recommended: (a); the report says so. Kafka clients write each
   request in one piece, so the difference should be small.
+- **D12. The keyed test's buffer allocation.** Under `full`, the default of this client
+  and of Java's, every open batch reserves the whole 1 MiB `batch.size`. In the keyed
+  test, 32 MiB then holds 32 open batches for 200 partitions, so this client and the
+  KafkaJS accumulator wait for memory while librdkafka, which reserves no batch, keeps
+  sending. Decided on 23 December: the group's batch runs the keyed test on
+  `incremental` (`producer-max-1kb-200p-key100b-incremental`) on all three clients.
+  This client and the KafkaJS accumulator reserve 16 KiB chunks as a batch grows, and
+  librdkafka runs as before. The `full` test stays in the group as the control, out of
+  the batch. The other groups' batches still run `full`.
 
 ## What the build found
 
@@ -505,7 +518,13 @@ What the replay showed of the clients themselves, for the report's readers:
   near 77 transactions a second with 100 or 1,000 records each.
 - The keyed test collapses under the `full` strategy for the Rust-core client and for
   KafkaJS's Java accumulator, as it does in the other groups; librdkafka reserves no
-  batch.
+  batch. Under `incremental` (D12), run on 23 December at the same 30 + 120 s, the
+  Rust-core client sent 179,312 msg/s, KafkaJS 112,301 and librdkafka 215,091, against
+  6,504, 6,685 and 225,808 under `full`. The Rust-core client failed 6 of its 21.7
+  million records ("Failed to append a record … within max.block.ms. The append kept
+  retrying because concurrent appends changed the state it read."), so its run failed:
+  KAFKA-21470, which Java's producer has too, and which the core takes when Java
+  fixes it.
 - The Rust-core consumer kept every fixed rate, but at 300k msg/s of 1 KiB into 200
   partitions its p50 was 61 ms, against 11 ms for librdkafka and 24 ms for KafkaJS,
   and unbounded it read 290k msg/s at 61% CPU where librdkafka read 423k at 168%: its

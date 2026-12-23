@@ -60,6 +60,7 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
 | `linger.ms`, `batch.size` | its own | its own | the accumulator's |
 | `max.request.size` | its own | `message.max.bytes` | the most a drain sends to one broker |
 | `buffer.memory` (32 MiB) | its own | `queue.buffering.max.kbytes` (no message cap), and the bound on records sent and not completed | the accumulator's |
+| `buffer.memory.allocation.strategy` (`full`; the keyed test `incremental`) | its own | none: librdkafka reserves no batch | the accumulator's |
 | `max.in.flight.requests.per.connection` | its default, 5 | librdkafka's default, as the Python and .NET librdkafka arms | 5 drains per broker, KafkaJS's `maxInFlightRequests` 5 |
 | partitioner | the client's (CRC-32, sticky null keys) | `consistent_random`, librdkafka's default | murmur2 for keys, sticky null keys switched as KIP-794 does |
 | retries | client default | librdkafka's default | 120 retries from 100 ms to 1 s, about Java's two minutes |
@@ -93,12 +94,15 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   partitioner and 5 retries. The harness passes librdkafka's keys at the top of the configuration instead, so the
   client runs on librdkafka's defaults, as the other librdkafka arms do. A record its queue refuses (`Local: Queue
   full`) is sent again after 1 ms and counted (`queue_full_retries`).
-- **Keyed records with the `full` strategy** (`producer-max-1kb-200p-key100b`). Under `full`, the default of this
-  client and of Java's, each open batch reserves the whole 1 MiB `batch.size`, so 32 MiB of `buffer.memory` holds
-  32 open batches while 100-byte keys spread the records over 200 partitions: sends wait for memory and the
-  throughput falls to a few thousand records a second. librdkafka reserves no batch, and the KafkaJS accumulator
-  does as Java does. The Rust-core arms of the other groups run this test the same way; `tools/perf-cloud/tests.txt`
-  has the `incremental` and 256 MiB controls.
+- **The keyed test runs on `incremental`** (`producer-max-1kb-200p-key100b-incremental`). Under `full`, the default
+  of this client and of Java's, each open batch reserves the whole 1 MiB `batch.size`, so 32 MiB of `buffer.memory`
+  holds 32 open batches while 100-byte keys spread the records over 200 partitions. Sends then wait for memory:
+  locally this client sent 6,504 records a second and KafkaJS 6,685, against librdkafka's 225,808. Under
+  `incremental` (KIP-1332) this client and the KafkaJS accumulator take 16 KiB chunks as a batch grows, and
+  librdkafka, which reserves no batch, runs as before: locally 179,312, 112,301 and 215,091 records a second.
+  `producer-max-1kb-200p-key100b`, on `full`, stays in the group as the control. Until the core has the fix for
+  KAFKA-21470, this client fails the few records whose append has to start over (6 of 21.7 million locally), so its
+  run of the test fails and the report shows its numbers without a Δ.
 - **KafkaJS's lz4 codec is `lz4-napi`'s, not `kafkajs-lz4`.** The codec KafkaJS's documentation names does not last
   a run: its 2.0.0-beta.0 leaks WebAssembly memory on every decompression and aborts the process after about a
   million batches (two minutes of the lz4 consumer test), and its 1.2.1 reads about 40 MB/s. The harness registers

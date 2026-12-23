@@ -306,6 +306,8 @@ class Producer {
     this.c = c;
     this.topic = c.topic;
     this.s = accumulatorSettings(c, false);
+    // Written to results.json, as the Rust-core backend writes its own.
+    this.bufferMemoryAllocationStrategy = c.useDefaults ? null : this.s.allocationStrategy;
     this.compression = kafkajsCompression(this.kafkajs, this.s.compression);
     this.messages = messages;
     this.producerOptions = {

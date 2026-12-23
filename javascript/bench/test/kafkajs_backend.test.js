@@ -55,6 +55,18 @@ test('both KafkaJS consumers register the snappy, lz4 and zstd codecs, whatever 
   }
 });
 
+test("the KafkaJS producer reports its accumulator's allocation strategy: the test's, else full, none with USE_DEFAULTS", () => {
+  const common = require('../performance_common');
+  const { Producer } = require('../backends/kafkajs');
+  // Enough of KafkaJS for an uncompressed producer's constructor.
+  const kafkajs = { CompressionTypes: { None: 0 }, CompressionCodecs: {} };
+  const strategy = (env) =>
+    new Producer(common.producerContractFromEnv({ CLIENT_VERSION: 'kafkajs', ...env }), [], kafkajs).bufferMemoryAllocationStrategy;
+  assert.equal(strategy({}), 'full');
+  assert.equal(strategy({ BUFFER_MEMORY_ALLOCATION_STRATEGY: 'incremental' }), 'incremental');
+  assert.equal(strategy({ BUFFER_MEMORY_ALLOCATION_STRATEGY: 'incremental', USE_DEFAULTS: 'True' }), null);
+});
+
 /**
  * A socket stand-in with Node's writable state.
  *
