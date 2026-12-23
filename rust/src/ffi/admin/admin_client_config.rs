@@ -103,7 +103,8 @@ pub(crate) unsafe fn admin_client_config_ref<'a>(
 /// # Errors
 ///
 /// - `kafka_common_Error_is_config_error` if a value fails to parse or validate, or a SASL
-///   `security.protocol` has an empty `sasl.mechanism` or one other than `PLAIN`
+///   `security.protocol` has an empty `sasl.mechanism` or one other than `PLAIN`, or
+///   `sasl.mechanism` and `sasl.mechanisms` name different mechanisms
 ///
 /// # Safety
 ///

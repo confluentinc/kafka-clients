@@ -619,6 +619,20 @@ impl ClientUtils {
         )
     }
 
+    /// The error `org.apache.kafka.clients.ClientUtils#createNetworkClient`
+    /// throws from its `catch (Throwable t)`:
+    /// `new KafkaException("Failed to create new NetworkClient", t)`.
+    ///
+    /// Java builds the channel builder, the `Selector`, the bootstrap
+    /// configuration and the `NetworkClient` inside that `try`. The Rust
+    /// clients build them inline, their `NetworkClient` types differing, so
+    /// each fallible step of that block maps its error through this function.
+    /// Java's `closeQuietly` of the selector and the channel builder is their
+    /// drop.
+    pub(crate) fn create_network_client_error(cause: Error) -> Error {
+        Error::kafka_message_source("Failed to create new NetworkClient", cause)
+    }
+
     /// Splits `address` into its host and its port digits, or `None` if it
     /// does not match.
     ///

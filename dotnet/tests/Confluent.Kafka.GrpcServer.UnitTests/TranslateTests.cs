@@ -278,13 +278,30 @@ public sealed class TranslateTests
     }
 
     [Fact]
-    public void ACauseWithAnId_IsCarriedOneLevelDeep()
+    public void ACauseWithAnId_IsCarriedWithItsOwnCause()
     {
-        KafkaException cause = new KafkaException("inner", new IllegalStateException("innermost"));
+        IllegalStateException innermost = new IllegalStateException("innermost");
+        KafkaException cause = new KafkaException("inner", innermost);
         Proto.KafkaError proto = Translate.ToProto(new KafkaException("outer", cause));
 
         Assert.NotNull(proto.Cause);
         Assert.Equal((-1, "inner", true), (proto.Cause.Code, proto.Cause.Message, proto.Cause.BareKafkaError));
+        Assert.NotNull(proto.Cause.Cause);
+        Assert.Equal(
+            (Translate.ToProto(innermost).Code, "innermost", false),
+            (proto.Cause.Cause.Code, proto.Cause.Cause.Message, proto.Cause.Cause.BareKafkaError));
+        Assert.Null(proto.Cause.Cause.Cause);
+    }
+
+    [Fact]
+    public void ACauseChain_StopsAtACauseWithNoId()
+    {
+        KafkaException cause = new KafkaException("inner", new InvalidOperationException("plain"));
+        Proto.KafkaError proto = Translate.ToProto(new KafkaException("outer", cause));
+
+        Assert.NotNull(proto.Cause);
+        Assert.Equal("inner", proto.Cause.Message);
+        Assert.Null(proto.Cause.Cause);
     }
 
     [Fact]

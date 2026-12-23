@@ -249,15 +249,33 @@ internal static class Translate
         }
 
         proto.BareKafkaError = IsBareKafkaError(proto.Code, error);
-        if (error.InnerException is { } cause && KafkaException.FfiIdOf(cause) is int causeCode)
+        if (CauseToProto(error.InnerException) is { } cause)
         {
-            proto.Cause = new Proto.KafkaErrorCause
-            {
-                Code = causeCode,
-                Message = WithoutDotNetSuffix(cause),
-                BareKafkaError = IsBareKafkaError(causeCode, cause),
-            };
+            proto.Cause = cause;
         }
+    }
+
+    // The proto form of an error's cause and of the cause's own causes, down the chain (Java's
+    // getCause()); null when the cause is not a client error.
+    private static Proto.KafkaErrorCause? CauseToProto(Exception? cause)
+    {
+        if (cause is null || KafkaException.FfiIdOf(cause) is not int code)
+        {
+            return null;
+        }
+
+        var proto = new Proto.KafkaErrorCause
+        {
+            Code = code,
+            Message = WithoutDotNetSuffix(cause),
+            BareKafkaError = IsBareKafkaError(code, cause),
+        };
+        if (CauseToProto(cause.InnerException) is { } inner)
+        {
+            proto.Cause = inner;
+        }
+
+        return proto;
     }
 
     private static bool IsBareKafkaError(int code, Exception error) =>

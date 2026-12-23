@@ -24,6 +24,14 @@
 
 #![expect(dead_code)]
 
+mod abstract_login;
+mod default_login;
+mod login_manager;
 mod sasl_client_authenticator;
+mod sasl_client_callback_handler;
 
+pub(crate) use abstract_login::AbstractLogin;
+pub(crate) use default_login::DefaultLogin;
+pub(crate) use login_manager::{LoginClass, LoginManager};
 pub use sasl_client_authenticator::SaslClientAuthenticator;
+pub(crate) use sasl_client_callback_handler::SaslClientCallbackHandler;
