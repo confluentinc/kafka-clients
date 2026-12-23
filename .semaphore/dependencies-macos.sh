@@ -31,6 +31,7 @@ if ! command -v brew >/dev/null 2>&1; then
   retry env NONINTERACTIVE=1 /bin/bash /tmp/homebrew-install.sh
 fi
 eval "$(/opt/homebrew/bin/brew shellenv)"
+export HOMEBREW_NO_ASK=1
 retry brew install cmake
 # The Kafka test server the integration tests run needs a JDK.
 retry brew install openjdk@21
