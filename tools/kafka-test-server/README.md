@@ -69,8 +69,9 @@ reflection is on: `grpcurl -plaintext 127.0.0.1:<port> list`.
 - On Windows the server changes Kafka: `WindowsLogRename` closes a partition's files while
   Kafka renames their directory, which Windows refuses with the files open. Without it,
   deleting a topic or moving a replica takes the disk offline.
-  `WindowsFileMove` tries again to replace a state file that another process, such as a virus
-  scanner, has open.
+  `WindowsFileRetry` tries again, for 5 s, to replace a state file or to delete a topic's file
+  that another process, such as a virus scanner, has open. It logs a warning with the first
+  error and the outcome.
 
 ### KafkaToolService
 
