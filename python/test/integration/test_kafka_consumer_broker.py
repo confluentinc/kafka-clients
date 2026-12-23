@@ -42,7 +42,7 @@
   ``testPollSendsRequestToJoin`` (the rest are named in
   ``test/unit/test_kafka_consumer.py``).
 
-Skips without Docker (``kafka_broker``).
+Needs the Kafka test server (``kafka_broker``).
 """
 
 from __future__ import annotations
@@ -68,7 +68,6 @@ from confluent_kafka.consumer import (
 )
 from confluent_kafka.producer import KafkaProducer, ProducerRecord
 
-from .conftest import create_topic
 
 
 class _NoOpListener(ConsumerRebalanceListener):
@@ -87,9 +86,9 @@ DEADLINE = 60.0
 
 def _topic(broker: Any, values: list[str]) -> str:
     topic = f"py-consumer-{uuid.uuid4().hex[:12]}"
-    create_topic(broker, topic)
+    broker.create_topic(topic)
     producer: KafkaProducer[str, str] = KafkaProducer(
-        configs={"bootstrap.servers": broker.external_bootstrap},
+        configs={"bootstrap.servers": broker.bootstrap_servers},
         key_serializer=string_serializer(), value_serializer=string_serializer())
     try:
         for value in values:
@@ -102,7 +101,7 @@ def _topic(broker: Any, values: list[str]) -> str:
 
 def _configs(broker: Any, **extra: Any) -> dict[str, Any]:
     configs: dict[str, Any] = {
-        "bootstrap.servers": broker.external_bootstrap, "group.protocol": "consumer",
+        "bootstrap.servers": broker.bootstrap_servers, "group.protocol": "consumer",
         "group.id": f"py-group-{uuid.uuid4().hex[:12]}", "auto.offset.reset": "earliest",
         "enable.auto.commit": "false",
     }
@@ -410,7 +409,7 @@ class _Producing:
     def __init__(self, broker: Any, topic: str, partitions: int) -> None:
         self._stop = threading.Event()
         self._producer: KafkaProducer[bytes, bytes] = KafkaProducer(
-            configs={"bootstrap.servers": broker.external_bootstrap, "linger.ms": 5})
+            configs={"bootstrap.servers": broker.bootstrap_servers, "linger.ms": 5})
         self._thread = threading.Thread(target=self._run, args=(topic, partitions), daemon=True)
         self._thread.start()
 
@@ -452,7 +451,7 @@ class _Member:
 
 def _rebalance_topic(broker: Any) -> str:
     topic = f"py-consumer-rebalance-{uuid.uuid4().hex[:12]}"
-    create_topic(broker, topic, partitions=4)
+    broker.create_topic(topic, partitions=4)
     return topic
 
 
@@ -619,7 +618,7 @@ def test_async_commit_nowait_during_a_rebalance_runs_the_listener_on_the_loop(
 # ---------------------------------------------------------------------------
 def test_async_rejected_call_does_not_stall_the_polling_task(kafka_broker: Any) -> None:
     topic = f"py-consumer-notify-{uuid.uuid4().hex[:12]}"
-    create_topic(kafka_broker, topic, partitions=2)
+    kafka_broker.create_topic(topic, partitions=2)
     configs = _configs(kafka_broker)
 
     async def main() -> None:
@@ -882,9 +881,9 @@ def test_commit_callback_of_a_failed_commit_gets_null_offsets(kafka_broker: Any)
 # ---------------------------------------------------------------------------
 def _transactional_topic(broker: Any, values: list[str]) -> str:
     topic = f"py-consumer-txn-{uuid.uuid4().hex[:12]}"
-    create_topic(broker, topic)
+    broker.create_topic(topic)
     producer: KafkaProducer[str, str] = KafkaProducer(
-        configs={"bootstrap.servers": broker.external_bootstrap,
+        configs={"bootstrap.servers": broker.bootstrap_servers,
                  "transactional.id": f"py-txn-{uuid.uuid4().hex[:12]}"},
         key_serializer=string_serializer(), value_serializer=string_serializer())
     try:
@@ -928,7 +927,7 @@ def test_next_offsets_skip_the_transaction_marker(kafka_broker: Any) -> None:
 # ---------------------------------------------------------------------------
 def _produce(broker: Any, topic: str, partition: int, values: list[str]) -> None:
     producer: KafkaProducer[str, str] = KafkaProducer(
-        configs={"bootstrap.servers": broker.external_bootstrap},
+        configs={"bootstrap.servers": broker.bootstrap_servers},
         key_serializer=string_serializer(), value_serializer=string_serializer())
     try:
         for value in values:
@@ -941,7 +940,7 @@ def _produce(broker: Any, topic: str, partition: int, values: list[str]) -> None
 
 def _two_partition_topic(broker: Any, values: list[str]) -> str:
     topic = f"py-consumer-2p-{uuid.uuid4().hex[:12]}"
-    create_topic(broker, topic, partitions=2)
+    broker.create_topic(topic, partitions=2)
     for partition in (0, 1):
         _produce(broker, topic, partition, values)
     return topic

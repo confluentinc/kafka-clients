@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration tests against a real Kafka broker in Docker that drive the
+//! Integration tests against a real Kafka broker that drive the
 //! crate's internals directly (`Selector`, the request/response wrappers,
 //! `SslFactory`). They live in the crate rather than under `tests/`, because
 //! those types are not public API (`org.apache.kafka.common.{network,

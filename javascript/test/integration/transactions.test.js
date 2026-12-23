@@ -40,7 +40,8 @@ const {
 const { StringDeserializer, StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { CommitFailedError, KafkaConsumer, MockConsumer, OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
-const { brokerContainer, createTopic, waitForBroker } = require('./_fetch_records');
+const { createTopic, waitForBroker } = require('./_fetch_records');
+const { brokerControl } = require('../_test_server');
 const { testBroker } = require('./_security');
 const { createConsumerGroupMetadata } = require('../_internal');
 
@@ -692,7 +693,7 @@ function txnMetric(producer, name) {
         }),
         {
           constructor: CommitFailedError,
-          message: 'Transaction offset Commit failed due to consumer group metadata mismatch: Specified group generation id is not valid.',
+          message: 'Transaction offset Commit failed due to consumer group metadata mismatch: The group id does not exist.',
         },
       );
       await assert.rejects(producer.commitTransaction(), {
@@ -894,28 +895,28 @@ function txnMetric(producer, name) {
   120_000,
 );
 
-// The broker container's control: the tests that pause the broker run only
-// when the Makefile started it.
-const CONTAINER = brokerContainer();
-const SKIP_CONTAINER = SKIP_PLAINTEXT_ONLY || CONTAINER === null;
-if (!SKIP_PLAINTEXT_ONLY && CONTAINER === null)
-  console.log('skipping the transaction tests that pause the broker: KAFKA_CONTAINER is not set');
+// The tests that pause the broker run only on a test server the Makefile
+// started.
+const CONTROL = brokerControl();
+const SKIP_CONTROL = SKIP_PLAINTEXT_ONLY || CONTROL === null;
+if (!SKIP_PLAINTEXT_ONLY && CONTROL === null)
+  console.log('skipping the transaction tests that pause the broker: no test server the Makefile started');
 
 /**
- * Runs `body` with the broker container paused, unpausing it afterwards
- * whatever happens.
+ * Runs `body` with the broker paused, unpausing it afterwards whatever
+ * happens.
  *
  * @template T
  * @param {() => Promise<T>} body
  * @returns {Promise<T>}
  */
 async function withBrokerPaused(body) {
-  const container = /** @type {NonNullable<typeof CONTAINER>} */ (CONTAINER);
-  container.pause();
+  const control = /** @type {NonNullable<typeof CONTROL>} */ (CONTROL);
+  control.pause();
   try {
     return await body();
   } finally {
-    container.unpause();
+    control.unpause();
     await waitForBroker(BOOTSTRAP);
   }
 }
@@ -1064,7 +1065,7 @@ const ERROR_STATE = 'Cannot execute transactional method because we are in an er
   120_000,
 );
 
-(SKIP_CONTAINER ? test.skip : test)(
+(SKIP_CONTROL ? test.skip : test)(
   'a timed-out commitTransaction() can only be retried: abortTransaction() is refused, and the retried commit commits',
   async () => {
     const [topic] = await newTopic('commit-timeout');
@@ -1099,7 +1100,7 @@ const ERROR_STATE = 'Cannot execute transactional method because we are in an er
 
 // The retry half of KafkaProducerTest#testInitTransactionTimeout, which Java
 // scripts with a MockClient.
-(SKIP_CONTAINER ? test.skip : test)(
+(SKIP_CONTROL ? test.skip : test)(
   'a timed-out initTransactions() succeeds when retried, and a transaction then commits',
   async () => {
     const [topic] = await newTopic('init-timeout');

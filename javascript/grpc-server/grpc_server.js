@@ -38,12 +38,11 @@
 // Environment:
 //   GRPC_PROTO_DIR  directory holding the four .proto files (required)
 //   GRPC_HOST       address to bind, default 127.0.0.1 (the server is
-//                   unauthenticated; the Docker image sets 0.0.0.0)
+//                   unauthenticated)
 //   GRPC_PORT       port to bind, default 50054; 0 binds an ephemeral port
 // Once serving it prints "js server: listening on <host>:<port>" to stderr with
-// the bound port, which the Rust BackendPool waits for (container mode matches
-// "listening", native mode parses the port from the last ':'-separated field)
-// -- keep that format stable.
+// the bound port, which the Rust BackendPool waits for (it parses the
+// port from the last ':'-separated field) -- keep that format stable.
 
 const path = require('node:path');
 

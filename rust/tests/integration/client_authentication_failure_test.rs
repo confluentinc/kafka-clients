@@ -31,8 +31,7 @@
 //! Every test is a multilanguage scenario ([`multilanguage_consumer_test!`],
 //! [`multilanguage_test!`], [`multilanguage_admin_test!`]): the client under
 //! test also runs on the Python (sync, asyncio), C and .NET (sync, asyncio)
-//! backends, over the SASL_PLAINTEXT listener its backend reaches (the
-//! CONTAINER SASL_PLAINTEXT listener for a containerized backend). Each name
+//! backends, over the same SASL_PLAINTEXT listener. Each name
 //! gains the backend suffix (`__rust`, `__grpc_python`, `__grpc_python_async`,
 //! `__grpc_c`, `__grpc_dotnet`, `__grpc_dotnet_async`). The clients take bytes,
 //! not Java's strings: no record reaches the broker.
@@ -62,13 +61,9 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// Java's `saslClientConfigs` with `TestJaasConfig.setClientOptions("PLAIN",
 /// USERNAME, "anotherpassword")`: the right user, a password the broker
-/// rejects, over the SASL_PLAINTEXT listener the backend reaches.
-fn invalid_credentials_props(ctx: &TestContext, needs_container_bootstrap: bool) -> HashMap<String, String> {
-    let bootstrap = if needs_container_bootstrap {
-        ctx.container_sasl_plaintext_bootstrap_servers()
-    } else {
-        ctx.sasl_plaintext_bootstrap_servers()
-    };
+/// rejects, over the SASL_PLAINTEXT listener.
+fn invalid_credentials_props(ctx: &TestContext) -> HashMap<String, String> {
+    let bootstrap = ctx.sasl_plaintext_bootstrap_servers();
     HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap.to_string()),
         ("security.protocol".to_string(), "SASL_PLAINTEXT".to_string()),
@@ -93,7 +88,7 @@ fn assert_sasl_authentication_error(backend: &str, err: &Error) {
 async fn consumer_with_invalid_credentials<F: ConsumerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let backend = factory.name();
     let topic = ctx.topic("test");
-    let mut props = invalid_credentials_props(ctx, factory.needs_container_bootstrap());
+    let mut props = invalid_credentials_props(ctx);
     props.insert("group.protocol".to_string(), "consumer".to_string());
     let mut consumer = factory
         .create(props)
@@ -134,7 +129,7 @@ async fn producer_with_invalid_credentials<F: ProducerBackendFactory>(ctx: &mut 
     let backend = factory.name();
     let topic = ctx.topic("test");
     let producer = factory
-        .create(invalid_credentials_props(ctx, factory.needs_container_bootstrap()))
+        .create(invalid_credentials_props(ctx))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: producer constructs: {e}"));
 
@@ -165,7 +160,7 @@ async fn admin_client_with_invalid_credentials<F: AdminBackendFactory>(ctx: &mut
     let backend = factory.name();
     let topic = ctx.topic("test");
     let admin = factory
-        .create(invalid_credentials_props(ctx, factory.needs_container_bootstrap()))
+        .create(invalid_credentials_props(ctx))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: admin: {e}"));
 
@@ -206,7 +201,7 @@ async fn transactional_producer_with_invalid_credentials<F: ProducerBackendFacto
     factory: &F,
 ) {
     let backend = factory.name();
-    let mut props = invalid_credentials_props(ctx, factory.needs_container_bootstrap());
+    let mut props = invalid_credentials_props(ctx);
     props.insert("transactional.id".to_string(), ctx.group_id("txclient-1"));
     props.insert("enable.idempotence".to_string(), "true".to_string());
     let producer = factory

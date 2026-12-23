@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration tests for the admin feature RPCs against a real Kafka 4.2.0
+//! Integration tests for the admin feature RPCs against a real Kafka
 //! broker.
 //!
 //! Mirrors the describeFeatures / updateFeatures scenarios in Java's

@@ -115,8 +115,7 @@ under `RUST_LOG`.
 
 `chaos_workload.js` is the `ChaosWorkloadService` of
 `rust/multilanguage-test-server/proto/chaos_service.proto` for the JavaScript
-gRPC server (`javascript/grpc-server/`, image
-`confluent-kafka-rust/javascript-grpc-server`, which copies the module in).
+gRPC server (`javascript/grpc-server/`).
 Its producer loop is the asyncio Python server's, step for step: it sends on
 the harness's schedule, awaiting each `send()` to its hand-over only, and
 reports every record from its delivery callback. Its consumer loop is the
@@ -130,9 +129,8 @@ or with `commitAsync`, as the harness asks. The harness runs them as
     cargo xtask chaos --workload producer:rust --workload consumer:javascript --cycles 3
 
 (`Backend::Js` in `rust/tests/chaos/workload.rs`, over `BackendKind::Js`).
-`make chaos-javascript` and `make chaos-javascript-native`, from the
-repository root, run each pairing under two schedules, leader movement and an
-unclean broker roll. The server registers the service with
+`make chaos-javascript`, from the repository root, runs each pairing under two
+schedules, leader movement and an unclean broker roll. The server registers the service with
 
     const { ChaosWorkloadService } = require('../verifiable_clients/chaos_workload');
     const chaos = new ChaosWorkloadService({ errorToProto: kafkaErrorToProto });

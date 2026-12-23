@@ -216,7 +216,11 @@ async function retryUnknown(call) {
         .createPartitions({ newPartitions: { [topic]: NewPartitions.increaseTo(3) } })
         .all()
         .get();
-      const grown = await retryUnknown(() => present(admin.describeTopics([topic]).allTopicNames()));
+      // The broker learns of the new partition a little after the controller accepted it.
+      const grown = await retryUntil(
+        () => present(admin.describeTopics([topic]).allTopicNames()),
+        (topics) => topics.get(topic)?.partitions.length === 3,
+      );
       assert.equal(grown.get(topic)?.partitions.length, 3);
 
       const records = new TopicPartitionMap([[new TopicPartition({ topic, partition: 0 }), RecordsToDelete.beforeOffset(0n)]]);
@@ -492,6 +496,9 @@ async function retryUntil(call, accept) {
         .get();
       const tp0 = new TopicPartition({ topic, partition: 0 });
       const tp1 = new TopicPartition({ topic, partition: 1 });
+
+      // The broker refuses offsets for a topic it does not know yet.
+      await retryUnknown(() => present(admin.describeTopics([topic]).allTopicNames()));
 
       // An empty group: its offsets can be altered, which creates it.
       const altered = admin.alterConsumerGroupOffsets({
@@ -944,7 +951,7 @@ const {
       assert.ok(supported.minVersion() <= version.maxVersionLevel() && version.maxVersionLevel() <= supported.maxVersion());
       // The node the request goes to, given: the single broker's own view.
       const fromNode = await admin
-        .describeFeatures(new featureAdmin.DescribeFeaturesOptions({ nodeId: 1 }))
+        .describeFeatures(new featureAdmin.DescribeFeaturesOptions({ nodeId: 0 }))
         .featureMetadata()
         .get();
       assert.ok(present(fromNode.finalizedFeatures().get('metadata.version')).equals(version));
@@ -972,15 +979,15 @@ const {
       );
       const refused = await failureOf(unknown.all());
       assert.ok(refused instanceof InvalidUpdateVersionError, String(refused));
-      assert.equal(
+      // The id is the active controller's, which describeCluster() does not give.
+      assert.match(
         refused.message,
-        'The update failed for all features since the following feature had an error: Invalid update version 1 for feature ' +
-          'no.such.feature. Local controller 1 does not support this feature.',
+        /^The update failed for all features since the following feature had an error: Invalid update version 1 for feature no\.such\.feature\. Local controller \d+ does not support this feature\.$/,
       );
 
       // No controller has this id. metadata.version 33 is the first to support
       // controller unregistration (KAFKA-20395): a broker that cannot reach it
-      // (the pinned Kafka 4.3 image) does not offer the RPC, which the core
+      // (Kafka 4.3) does not offer the RPC, which the core
       // reports itself; one finalized below it refuses the request; otherwise
       // the controller refuses the unknown id.
       const UNREGISTER_CONTROLLER_LEVEL = 33;

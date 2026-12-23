@@ -338,8 +338,10 @@ test("(deviation) a mock call's futures show their outcome on a later event-loop
   assert.equal(await clusterId.get(), MockAdminClient.DEFAULT_CLUSTER_ID);
   const nodes = result.nodes();
   const timedOut = (mock.timeoutNextRequest(1), mock.listTopics().namesToListings());
-  // The core's tasks answer within a few turns of the event loop.
-  for (let i = 0; i < 100 && !(nodes.isDone() && timedOut.isDone()); i++) await new Promise((resolve) => setImmediate(resolve));
+  // The core's tasks answer from their own threads, which a busy machine can
+  // run late: wait by time, not by a number of turns.
+  const deadline = Date.now() + 10_000;
+  while (!(nodes.isDone() && timedOut.isDone()) && Date.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
   assert.equal(nodes.isDone(), true);
   assert.equal(nodes.getNow({ valueIfAbsent: null })?.length, 1);
   assert.equal(timedOut.isCompletedExceptionally(), true);
@@ -2303,24 +2305,27 @@ const VALUE_FAILED = /^Node-API call failed: converting an admin future's answer
 const CLOSE_FAILED = /^Node-API call failed: converting a close's answer \(/;
 
 /**
- * Turns the event loop until the future is done.
+ * Turns the event loop until the future is done, for 5 s at most: less
+ * than the tests' own timeout, so that a failure says what never happened.
  *
  * @param {KafkaFuture<unknown>} future
  */
 async function untilDone(future) {
-  for (let i = 0; i < 1000 && !future.isDone(); i++) await new Promise((resolve) => setImmediate(resolve));
+  const deadline = Date.now() + 5_000;
+  while (!future.isDone() && Date.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
   assert.ok(future.isDone(), 'the future never completed');
 }
 
 /**
  * Turns the event loop until the addon took every failure armed for `step`:
  * each check disarms them and arms those left again, on the JS thread, where
- * the addon takes them.
+ * the addon takes them. It waits 5 s at most, as untilDone.
  *
  * @param {'error' | 'value'} step
  */
 async function untilTaken(step) {
-  for (let i = 0; i < 1000; i++) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
     const left = native.faultNext(null).length;
     if (left === 0) return;
     native.faultNext(step, left);

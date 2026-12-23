@@ -19,9 +19,8 @@
 // AddPartitionsTest, ListOffsetsIntegrationTest, DynamicGroupConfigIntegrationTest)
 // where one broker with no authorizer is enough. Runs only when
 // KAFKA_BOOTSTRAP_SERVERS is set (`make -C javascript test-integration`
-// starts a scratch broker, Kafka 4.3.1, node id 1, one log directory). The
-// broker's texts are asserted as that image gives them; where Java 4.4's test
-// expects another text, the comment says so.
+// starts a broker, node id 0, one log directory). The broker's texts are
+// asserted as Kafka 4.4 gives them.
 
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
@@ -78,7 +77,8 @@ const {
 const quota = require('@confluentinc/kafka-javascript/common/quota');
 const { OffsetAndMetadata } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
-const { docker, waitForBroker } = require('./_fetch_records');
+const { HAS_TEST_SERVER, withTestServer } = require('../_test_server');
+const { waitForBroker } = require('./_fetch_records');
 
 /** @typedef {import('@confluentinc/kafka-javascript/admin').Admin} AdminClient */
 
@@ -86,9 +86,8 @@ const { docker, waitForBroker } = require('./_fetch_records');
 const BOOTSTRAP = /** @type {string} */ (process.env.KAFKA_BOOTSTRAP_SERVERS);
 const SKIP = BOOTSTRAP ? false : 'KAFKA_BOOTSTRAP_SERVERS is not set: no broker to administer';
 if (SKIP) console.log(`skipping the integration tests: ${SKIP}`);
-const CONTAINER = process.env.KAFKA_CONTAINER;
-const SKIP_CONTAINER = SKIP || (CONTAINER ? false : 'KAFKA_CONTAINER is not set: no broker container to run a console consumer in');
-if (SKIP_CONTAINER && !SKIP) console.log(`skipping the classic-group test: ${SKIP_CONTAINER}`);
+const SKIP_TOOLS = SKIP || (HAS_TEST_SERVER ? false : 'KAFKA_TEST_SERVER_ADDRESS is not set: no test server to run a console consumer');
+if (SKIP_TOOLS && !SKIP) console.log(`skipping the classic-group test: ${SKIP_TOOLS}`);
 
 beforeAll(async () => {
   if (!SKIP) await waitForBroker(BOOTSTRAP);
@@ -435,7 +434,7 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
           [same]: NewPartitions.increaseTo(3),
           [fewer]: NewPartitions.increaseTo(2),
           [unknown]: NewPartitions.increaseTo(4),
-          [mismatch]: NewPartitions.increaseTo({ totalCount: 6, newAssignments: [[1]] }),
+          [mismatch]: NewPartitions.increaseTo({ totalCount: 6, newAssignments: [[0]] }),
           [unknownBroker]: NewPartitions.increaseTo({ totalCount: 4, newAssignments: [[7]] }),
         },
       });
@@ -500,18 +499,10 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
       await sleep(500);
       assert.equal(present((await configOf(admin, group)).get(KEY)).value(), '50000');
 
-      // Java 4.4's DynamicGroupConfigIntegrationTest expects "consumer.session.timeout.ms
-      // must be in the range 45000 to 60000 inclusive."; the 4.3.1 broker names the bound it broke.
-      await assertFails(
-        alter(admin, group, [op(KEY, '1000', 'SET')]),
-        InvalidConfigurationError,
-        'consumer.session.timeout.ms must be greater than or equal to group.consumer.min.session.timeout.ms',
-      );
-      await assertFails(
-        alter(admin, group, [op(KEY, '70000', 'SET')]),
-        InvalidConfigurationError,
-        'consumer.session.timeout.ms must be less than or equal to group.consumer.max.session.timeout.ms',
-      );
+      // The message of Java's DynamicGroupConfigIntegrationTest.
+      const outOfRange = 'consumer.session.timeout.ms must be in the range 45000 to 60000 inclusive.';
+      await assertFails(alter(admin, group, [op(KEY, '1000', 'SET')]), InvalidConfigurationError, outOfRange);
+      await assertFails(alter(admin, group, [op(KEY, '70000', 'SET')]), InvalidConfigurationError, outOfRange);
 
       assert.equal(await alter(admin, group, [op(KEY, null, 'DELETE')]).get(), null);
       const reset = await configOf(admin, group, (c) => c.get(KEY)?.value() === '45000');
@@ -591,10 +582,10 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
 // #testIncrementalAlterConfigsForLog4jLogLevelsDoesNotWorkWithInvalidConfigs,
 // #testAlterConfigsForLog4jLogLevelsDoesNotWork).
 (SKIP ? test.skip : test)(
-  "BROKER_LOGGER: describe broker 1's loggers, SET a level and read it back, reset it to the root's; the misuses",
+  "BROKER_LOGGER: describe broker 0's loggers, SET a level and read it back, reset it to the root's; the misuses",
   async () => {
     const admin = newAdmin();
-    const loggers = new ConfigResource({ type: ConfigResource.Type.BROKER_LOGGER, name: '1' });
+    const loggers = new ConfigResource({ type: ConfigResource.Type.BROKER_LOGGER, name: '0' });
     const LOGGER = 'kafka.server.ReplicaManager';
     try {
       const described = await configOf(admin, loggers);
@@ -643,10 +634,10 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
 // tests read: DEFAULT, STATIC_BROKER, DYNAMIC_DEFAULT_BROKER and DYNAMIC_BROKER,
 // with the synonyms in the broker's precedence order.
 (SKIP ? test.skip : test)(
-  'describeConfigs: documentation only when asked, each source and the synonym order, two resources named 1, and the unknown resources',
+  'describeConfigs: documentation only when asked, each source and the synonym order, two resources named 0, and the unknown resources',
   async () => {
     const admin = newAdmin();
-    const broker = new ConfigResource({ type: ConfigResource.Type.BROKER, name: '1' });
+    const broker = new ConfigResource({ type: ConfigResource.Type.BROKER, name: '0' });
     const brokerDefault = new ConfigResource({ type: ConfigResource.Type.BROKER, name: '' });
     const KEY = 'log.retention.bytes';
     try {
@@ -665,7 +656,7 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
       /** @param {ConfigEntry | null} e */
       const synonymsOf = (e) => e?.synonyms()?.map((s) => [s.source(), s.value()]);
       // The broker reads an entry's value before its synonyms, so a describe that
-      // overlaps broker 1 applying the alter can pair the old value with the new
+      // overlaps broker 0 applying the alter can pair the old value with the new
       // synonyms: wait until the value, the source and the synonyms all agree.
       const synonyms = await configOf(
         admin,
@@ -695,12 +686,12 @@ const configOf = (admin, resource, accept = () => true, options = new DescribeCo
       assert.equal(atDefault.value(), '1073741824000');
       assert.equal(atDefault.source(), ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG);
 
-      // A TOPIC and a BROKER both named 1 are two keys.
-      const topicOne = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: '1' });
-      const both = admin.describeConfigs([topicOne, broker]);
+      // A TOPIC and a BROKER both named 0 are two keys.
+      const topicZero = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: '0' });
+      const both = admin.describeConfigs([topicZero, broker]);
       assert.equal(both.values().size, 2);
       assert.ok(present(await present(both.values().get(broker)).get()).get('log.dirs'));
-      assert.equal((await failureOf(both.values().get(topicOne))).constructor, UnknownTopicOrPartitionError);
+      assert.equal((await failureOf(both.values().get(topicZero))).constructor, UnknownTopicOrPartitionError);
 
       // Java's testDescribeConfigsNonexistent asserts the classes only.
       const none = new ConfigResource({ type: ConfigResource.Type.TOPIC, name: 'none_topic' });
@@ -773,14 +764,14 @@ async function produce(topic, count) {
         .get();
       assert.equal(earliest.offset(), 3n);
 
-      const dirs = await present(admin.describeLogDirs([1]).descriptions().get(1)).get();
+      const dirs = await present(admin.describeLogDirs([0]).descriptions().get(0)).get();
       const [dir] = [...dirs.keys()];
       const replicaDirs = await admin
-        .describeReplicaLogDirs([new TopicPartitionReplica({ topic: filled, partition: 0, brokerId: 1 })])
+        .describeReplicaLogDirs([new TopicPartitionReplica({ topic: filled, partition: 0, brokerId: 0 })])
         .all()
         .get();
       assert.equal(replicaDirs.size, 1);
-      const info = present(replicaDirs.get(new TopicPartitionReplica({ topic: filled, partition: 0, brokerId: 1 })));
+      const info = present(replicaDirs.get(new TopicPartitionReplica({ topic: filled, partition: 0, brokerId: 0 })));
       assert.equal(info.getCurrentReplicaLogDir(), dir);
       assert.equal(info.getFutureReplicaLogDir(), null);
     } finally {
@@ -834,6 +825,8 @@ async function produce(topic, count) {
     const topic = fresh('partition-result');
     const group = fresh('partition-result-group');
     const other = new TopicPartition({ topic: 'other', partition: 9 });
+    // No broker listens there, so its calls always time out.
+    const unreachable = Admin.create({ 'bootstrap.servers': '127.0.0.1:1' });
     try {
       await createTopics(admin, [topic]);
       const tp = new TopicPartition({ topic, partition: 0 });
@@ -842,11 +835,11 @@ async function produce(topic, count) {
       assert.equal(await done.all().get(), null);
       await assertFails(done.partitionResult(other), IllegalArgumentError, `Alter offset for partition "${other}" was not attempted`);
 
-      // A call that fails as a whole (its deadline already passed).
-      const failed = admin.alterConsumerGroupOffsets({
+      // A call that fails as a whole.
+      const failed = unreachable.alterConsumerGroupOffsets({
         groupId: group,
         offsets,
-        options: new AlterConsumerGroupOffsetsOptions({ timeoutMs: 0 }),
+        options: new AlterConsumerGroupOffsetsOptions({ timeoutMs: 100 }),
       });
       const callError = await failureOf(failed.all());
       assert.ok(callError instanceof TimeoutError, String(callError));
@@ -854,6 +847,7 @@ async function produce(topic, count) {
       assert.equal(partitionError.constructor, callError.constructor);
       assert.equal(partitionError.message, callError.message);
     } finally {
+      await unreachable.close();
       await admin
         .deleteConsumerGroups([group])
         .all()
@@ -867,39 +861,38 @@ async function produce(topic, count) {
 );
 
 // PlaintextAdminIntegrationTest#testDescribeClassicGroups and #testListGroups:
-// a classic group with a member, run by the broker image's console consumer
-// with group.protocol=classic in the broker's container, through the port
-// the broker listens on and advertises inside the container as outside.
-(SKIP_CONTAINER ? test.skip : test)(
+// a classic group with a member, Kafka's console consumer with
+// group.protocol=classic, run by the test server.
+(SKIP_TOOLS ? test.skip : test)(
   'testDescribeClassicGroups: a classic group with a member, described and listed as a STABLE classic group',
   async () => {
-    const container = /** @type {string} */ (CONTAINER);
-    const port = BOOTSTRAP.split(':').pop();
     const admin = newAdmin();
     const topic = fresh('classic');
     const group = fresh('classic-group');
     const clientId = fresh('classic-client');
-    const run = `${process.pid}-${count++}`;
+    /** @type {string | null} */
+    let tool = null;
+    // Ends the console consumer, and gives what it wrote.
+    const stopConsumer = async () => {
+      if (tool === null) return '';
+      const id = tool;
+      tool = null;
+      const { stdout, stderr } = await withTestServer((server) => server.stopTool(id));
+      return `${stdout}${stderr}`;
+    };
     try {
       await createTopics(admin, [topic], 2);
-      docker([
-        'exec',
-        '-d',
-        container,
-        'sh',
-        '-c',
-        `echo $$ > /tmp/cc-${run}.pid; exec /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:${port} ` +
-          `--topic ${topic} --group ${group} --consumer-property group.protocol=classic --consumer-property client.id=${clientId} ` +
-          `--timeout-ms 60000 > /tmp/cc-${run}.out 2>&1`,
-      ]);
+      tool = await withTestServer((server) =>
+        server.startTool('org.apache.kafka.tools.consumer.ConsoleConsumer', [
+          ...['--bootstrap-server', BOOTSTRAP, '--topic', topic, '--group', group, '--timeout-ms', '60000'],
+          ...['--consumer-property', 'group.protocol=classic', '--consumer-property', `client.id=${clientId}`],
+        ]),
+      );
       // The group exists once the consumer has joined it.
       /** @type {Map<string, import('@confluentinc/kafka-javascript/admin').ClassicGroupDescription> | null} */
       let groups = null;
       for (const deadline = Date.now() + 60_000; groups === null;) {
-        assert.ok(
-          Date.now() < deadline,
-          `the console consumer did not join ${group}: ${docker(['exec', container, 'cat', `/tmp/cc-${run}.out`])}`,
-        );
+        if (Date.now() >= deadline) assert.fail(`the console consumer did not join ${group}: ${await stopConsumer()}`);
         try {
           const described = await admin.describeClassicGroups([group]).all().get();
           const g = described.get(group);
@@ -934,11 +927,7 @@ async function produce(topic, count) {
       assert.equal(listing.protocol(), 'consumer');
       assert.equal(listing.isSimpleConsumerGroup(), false);
     } finally {
-      try {
-        docker(['exec', container, 'sh', '-c', `kill $(cat /tmp/cc-${run}.pid) 2>/dev/null; true`]);
-      } catch {
-        // the container is gone
-      }
+      await stopConsumer();
       await deleteTopics(admin, [topic]);
       await admin.close();
     }
@@ -1350,7 +1339,10 @@ const sha512 = new ScramCredentialInfo({ mechanism: ScramMechanism.SCRAM_SHA_512
       ]);
       assert.deepEqual([...upserted.values().keys()], [name]);
       assert.equal(await upserted.all().get(), null);
-      const scram = await retryUntil(() => admin.describeUserScramCredentials([name]).users());
+      const scram = await retryUntil(
+        () => admin.describeUserScramCredentials([name]).users(),
+        (users) => users.length === 1,
+      );
       assert.deepEqual(scram, [name]);
       assert.equal((await admin.describeUserScramCredentials([name]).description(name).get()).name, name);
 

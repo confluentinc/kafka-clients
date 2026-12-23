@@ -16,15 +16,19 @@
 
 // The admin client over SSL and mTLS, as ssl.test.js checks the producer:
 // runs only when the SSL broker's variables are set (`make -C javascript
-// test-integration-ssl` starts the broker and writes the certificates). The
-// broker's certificate is valid for localhost only, so a connection to
-// 127.0.0.1 is a hostname mismatch.
+// test-integration-ssl` starts the brokers and writes the certificates). The
+// broker's certificate is valid for 127.0.0.1 only, so a connection to
+// localhost is a hostname mismatch.
 
 const assert = require('node:assert/strict');
 
 const { ExecutionError } = require('@confluentinc/kafka-javascript');
 const { Admin, DescribeClusterOptions, NewTopic } = require('@confluentinc/kafka-javascript/admin');
-const { AuthenticationError, SslAuthenticationError } = require('@confluentinc/kafka-javascript/common/errors');
+const {
+  AuthenticationError,
+  SslAuthenticationError,
+  UnknownTopicOrPartitionError,
+} = require('@confluentinc/kafka-javascript/common/errors');
 const { certPath, freshTopic, pem } = require('./_security');
 
 /** @typedef {import('@confluentinc/kafka-javascript/admin').AdminClientConfigs} AdminClientConfigs */
@@ -43,13 +47,33 @@ const ssl = /** @type {string} */ (SSL);
 const mtls = /** @type {string} */ (MTLS);
 
 /**
- * The bootstrap address of `bootstrap` with its host replaced by 127.0.0.1,
- * an address the broker's certificate does not name.
+ * The bootstrap address of `bootstrap` with its host replaced by localhost,
+ * a name the broker's certificate does not have.
  *
  * @param {string} bootstrap
  */
-function byAddress(bootstrap) {
-  return `127.0.0.1:${bootstrap.split(':').pop()}`;
+function byName(bootstrap) {
+  return `localhost:${bootstrap.split(':').pop()}`;
+}
+
+/**
+ * A future's value, retried while the broker answers that the topic is not
+ * known yet: the controller creates a topic before the broker's metadata has it.
+ *
+ * @template T
+ * @param {() => import('@confluentinc/kafka-javascript/common').KafkaFuture<T>} call
+ * @returns {Promise<T>}
+ */
+async function retryUnknown(call) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call().get();
+    } catch (error) {
+      const cause = /** @type {{ cause?: unknown }} */ (error).cause;
+      if (attempt >= 20 || !(cause instanceof UnknownTopicOrPartitionError)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
 }
 
 /**
@@ -71,10 +95,11 @@ async function adminRoundTrip(configs, what) {
       .all()
       .get();
     // A Result of topic names has allTopicNames().
-    const byName = /** @type {NonNullable<ReturnType<ReturnType<typeof admin.describeTopics>['allTopicNames']>>} */ (
-      admin.describeTopics([topic]).allTopicNames()
-    );
-    const description = (await byName.get()).get(topic);
+    const byName = () =>
+      /** @type {NonNullable<ReturnType<ReturnType<typeof admin.describeTopics>['allTopicNames']>>} */ (
+        admin.describeTopics([topic]).allTopicNames()
+      );
+    const description = (await retryUnknown(byName)).get(topic);
     assert.equal(description?.name, topic);
     assert.equal(description?.partitions.length, 1);
     await admin.deleteTopics([topic]).all().get();
@@ -190,7 +215,7 @@ async function describeClusterFailure(configs) {
   "a host the broker's certificate does not name fails the call with SslAuthenticationError under 'https'",
   async () => {
     const failure = await describeClusterFailure({
-      'bootstrap.servers': byAddress(ssl),
+      'bootstrap.servers': byName(ssl),
       'security.protocol': 'SSL',
       'ssl.truststore.location': certPath('ca.pem'),
       'ssl.endpoint.identification.algorithm': 'https',
@@ -209,7 +234,7 @@ async function describeClusterFailure(configs) {
   async () => {
     await adminRoundTrip(
       {
-        'bootstrap.servers': byAddress(ssl),
+        'bootstrap.servers': byName(ssl),
         'security.protocol': 'SSL',
         'ssl.truststore.location': certPath('ca.pem'),
         'ssl.endpoint.identification.algorithm': '',
