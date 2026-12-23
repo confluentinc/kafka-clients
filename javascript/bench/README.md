@@ -107,7 +107,7 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   run on libuv's thread pool, 4 threads, so its batches compress in parallel; its snappy (`snappyjs`) runs on the
   JavaScript thread. librdkafka compresses on the thread of the broker a batch goes to, so against a
   single broker it has one thread for it. Against one local broker, KafkaJS's gzip outran both other clients.
-- **Nagle.** Each client keeps its default: off in this client, on in librdkafka and KafkaJS.
+- **Nagle.** Each client keeps its default: off in this client and librdkafka, on in KafkaJS.
 - **The new client's callback** is a block that returns nothing: the client awaits a returned value as a Promise,
   which costs throughput.
 

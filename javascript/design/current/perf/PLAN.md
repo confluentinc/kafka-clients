@@ -166,7 +166,7 @@ the closest equivalent and says so. Unset settings keep each client's default.
 | compression none | `compression.type` | `compression.type` | `send({ compression })`, with `kafkajs-snappy`, `@kafkajs/zstd` (level 3) and a codec over `lz4-napi`'s frames for the codecs KafkaJS doesn't ship |
 | partitioner | the core's, CRC-32 (`consistent_random`), sticky null keys | `partitioner=consistent_random`, as the Python and .NET librdkafka arms (D10) | the accumulator: murmur2 for keys, sticky null keys |
 | retries | client default | librdkafka's default (D10) | a budget like Java's delivery timeout (D10) |
-| socket options | client default (no Nagle) | client default (Nagle on) | D11 |
+| socket options | client default (no Nagle) | client default (no Nagle: `socket.nagle.disable` defaults to true) | D11 |
 | how a record is sent | `await send({ record, callback })`, which resolves at the hand-over | `producer.send({ topic, messages: [m] })` per record, not awaited, with the byte cap and the queue-full retry | appended to the accumulator, which calls `send()` per drain |
 
 confluent-kafka-js's KafkaJS interface takes librdkafka's keys at the top of its
@@ -387,13 +387,12 @@ Each group is one commit per phase, tested and reviewed once at the end of the g
   the Python and .NET librdkafka arms also use, and librdkafka's retries), and give
   KafkaJS a retry budget of about 120 s and a 10 s connect timeout, as the November
   audit did. None of this changes a healthy run's numbers.
-- **D11. Nagle.** The new client turns Nagle off, as Java does. librdkafka and KafkaJS
-  leave it on by default, and the Python and .NET groups' librdkafka arms keep
-  librdkafka's default. (a) Each client's default, as the other groups. (b) Nagle off
-  for all three: `socket.nagle.disable` for confluent-kafka-js, `setNoDelay` for
-  KafkaJS, as the November audit did for KafkaJS. Recommended: (a), so the librdkafka
-  arm matches the other groups' librdkafka arms; the report says so. Kafka clients
-  write each request in one piece, so the difference should be small.
+- **D11. Nagle.** The new client turns Nagle off, as Java does, and so does librdkafka
+  (`socket.nagle.disable` defaults to true). KafkaJS leaves it on: Node's sockets keep
+  it unless told otherwise. (a) Each client's default, as the other groups. (b) Nagle
+  off for KafkaJS too, with `setNoDelay` in the harness's socket factory, as the
+  November audit did. Recommended: (a); the report says so. Kafka clients write each
+  request in one piece, so the difference should be small.
 
 ## What the build found
 
