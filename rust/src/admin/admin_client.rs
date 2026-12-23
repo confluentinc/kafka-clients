@@ -47,8 +47,9 @@ impl AdminClient {
     /// - `Error::is_kafka_error` (`Failed to create new KafkaAdminClient`, the
     ///   cause as its source) if neither or both of `bootstrap.servers` and
     ///   `bootstrap.controllers` are set, the bootstrap addresses cannot be
-    ///   resolved, the channel builder cannot be created, or
-    ///   `default.api.timeout.ms` is set explicitly below `request.timeout.ms`.
+    ///   resolved, the channel builder cannot be created (under `Failed to
+    ///   create new NetworkClient`), or `default.api.timeout.ms` is set
+    ///   explicitly below `request.timeout.ms`.
     ///   For the first and the last the source answers `Error::is_config_error`,
     ///   as Java's `KafkaAdminClient.determineBootstrapType` and
     ///   `KafkaAdminClient.configureDefaultApiTimeoutMs` throw.
@@ -60,7 +61,7 @@ impl AdminClient {
     ///
     /// # Translation notes
     ///
-    /// Takes the parsed `AdminClientConfig`, not Java's map.
+    /// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
     #[doc(alias = "org.apache.kafka.clients.admin.AdminClient#create")]
     pub fn create(config: AdminClientConfig) -> Result<Box<dyn Admin>, Error> {
         Ok(Box::new(KafkaAdminClient::new(config)?))
