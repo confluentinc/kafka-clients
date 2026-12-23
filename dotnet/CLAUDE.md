@@ -93,7 +93,7 @@ bindings/dotnet/
 │        └─ Interop/                      ← P/Invoke boundary — unsafe lives only here
 └─ tests/
    ├─ Confluent.Kafka.UnitTests/          ← Mock* unit tests
-   └─ Confluent.Kafka.IntegrationTests/   ← broker-backed tests (Testcontainers), as python/test/integration
+   └─ Confluent.Kafka.IntegrationTests/   ← broker-backed tests (the Kafka test server), as python/test/integration
 ```
 
 (Folders are organizational; C# accessibility is still the `internal` keyword +
@@ -221,10 +221,11 @@ package, read from `kafka/`. There is no inner `src/` inside the project: the ou
   defines `CONFLUENT_KAFKA_NETSTANDARD2_0` for the tests whose library behaviour differs between the
   builds (ledger 652), and is in the solution, so every `dotnet test -f net10.0` of it runs both.
 - `tests/Confluent.Kafka.IntegrationTests/` — the binding's broker-backed tests, as Python's
-  `test/integration`: a Testcontainers broker from the perf suite's `KafkaBrokerFixture.cs`
-  (linked, not referenced), net10.0, in the solution. Without Docker the tests skip.
-  Testcontainers and `Xunit.SkippableFact` are test-only packages here and in the perf suite,
-  never in `src/` or `Confluent.Kafka.UnitTests` (ledger 213).
+  `test/integration`: a cluster of the Kafka test server (`tools/kafka-test-server`) from the perf
+  suite's `KafkaBrokerFixture.cs` (linked, not referenced), net10.0, in the solution. They need a
+  JDK and the built server (`make test-server`), and fail without them. `Grpc.Net.Client` and
+  `Google.Protobuf`, which call the server, are test-only packages here and in the perf suite,
+  never in `src/` or `Confluent.Kafka.UnitTests`.
 
 ---
 
@@ -1940,8 +1941,8 @@ touch the public Java shape (§3/§4).
 
 - **No broker** — `MockProducer` / `MockConsumer` (unit tests; also how to iterate without infra).
 - **Your own local broker** — `bootstrap.servers` is just a config key.
-- **Integration** — spin a broker via testcontainers (needs Docker), not a
-  checked-in compose file.
+- **Integration** — a cluster of the Kafka test server (`tools/kafka-test-server`, needs a JDK,
+  no Docker), which the fixture starts, or the server `KAFKA_TEST_SERVER_ADDRESS` names.
 
 ### 7.4 Test conventions
 - Unit tests hold a `MockProducer` / `MockConsumer` (manual-drive via
@@ -1966,12 +1967,15 @@ are satisfied (`definition-of-done.md`).
 
 The gate is `make verify-dotnet`, run from the repository root. It runs format, the unit tests, the
 broker-backed integration tests and the soak tests on net10.0 (the unit tests also against the netstandard2.0 build), the `__grpc_dotnet` and `__grpc_dotnet_async`
-multilanguage arms over the two .NET gRPC images, and the perf stage. CI runs it on Linux as two
-jobs, `make -C dotnet verify-except-grpc-arm` and the plaintext gRPC arm `make -C dotnet test-integration`,
-and runs the arms again over SSL and SASL_SSL. On macOS, CI runs `make test-dotnet-macos-docker` (the
-unit tests, without the integration tests, as Python's macOS job runs `test-unit` only), then starts
-Colima and runs `make test-integration-dotnet-native`: the arms with the gRPC server as a native
-process, with no perf stage. The arms skip no test. The gRPC server's own unit tests are a local
+multilanguage arms with the .NET gRPC server as a native process, the admin examples against a
+broker, and the perf stage. CI runs it on Linux as three jobs, `make -C dotnet verify-except-grpc-arm` the plaintext gRPC arm `make -C dotnet test-integration`
+and the admin examples `make -C dotnet test-examples-integration-dotnet`, and runs the arms again over
+SSL, over SASL_SSL and against the Native AOT server (`test-integration-aot`). On macOS, CI runs
+`make -C dotnet test-dotnet-macos` (the unit and soak tests, without the integration tests, as Python's
+macOS job runs `test-unit` only), the plaintext gRPC arm and the Native AOT one, with no perf stage. On
+Windows, `.semaphore/verify-dotnet-windows.ps1` runs one suite per job: on x64 the unit tests of each
+library build, the Native AOT check, the integration tests and the plaintext gRPC arm, and on x86 the
+unit tests only. The arms skip no test. The gRPC server's own unit tests are a local
 gate, outside CI: `make -C dotnet test-grpc-server-dotnet`. A separate Linux job,
 `coverage-dotnet (Linux amd64)`, runs `make coverage-dotnet` and keeps the unit tests' coverage
 report as the workflow artifact `coverage/dotnet.tar.gz`; it reports only and fails on no coverage level.

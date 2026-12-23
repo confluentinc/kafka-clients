@@ -30,7 +30,7 @@ import io.confluent.kafka.testserver.cluster.ClusterManager;
 import io.confluent.kafka.testserver.cluster.DataDirectory;
 import io.confluent.kafka.testserver.cluster.ExitGuard;
 import io.confluent.kafka.testserver.cluster.LoopbackListeners;
-import io.confluent.kafka.testserver.cluster.WindowsFileMove;
+import io.confluent.kafka.testserver.cluster.WindowsFileRetry;
 import io.confluent.kafka.testserver.cluster.WindowsLogRename;
 import io.confluent.kafka.testserver.grpc.ClusterService;
 import io.confluent.kafka.testserver.grpc.ToolService;
@@ -110,7 +110,7 @@ public final class TestServer {
         Instrumentation instrumentation = ByteBuddyAgent.install();
         LoopbackListeners.install(instrumentation);
         WindowsLogRename.installIfNeeded(instrumentation);
-        WindowsFileMove.installIfNeeded(instrumentation);
+        WindowsFileRetry.installIfNeeded(instrumentation);
         RegistrationStore registrations = new RegistrationStore(
                 InMemoryJavaCompiler.forCurrentJvm(),
                 new ByteBuddyInterceptorRegistrar(instrumentation),

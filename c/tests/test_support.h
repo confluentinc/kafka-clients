@@ -143,13 +143,16 @@ static inline int callback_pump_wait_notify(callback_pump_t *pump) {
     return fired;
 }
 
-/* Runs `execute_callbacks` once, accumulating the returned count. */
+/* Runs `execute_callbacks` once, accumulating the returned count. The signal is
+ * consumed before the drain: a hook that fires during the drain announces a
+ * callback the drain may not have seen, so clearing it afterwards would lose
+ * that wakeup. */
 static inline int32_t callback_pump_execute(callback_pump_t *pump) {
-    int32_t executed = pump->execute(pump->client);
-    atomic_fetch_add(&pump->executed, executed);
     pthread_mutex_lock(&pump->mutex);
     pump->signalled = 0;
     pthread_mutex_unlock(&pump->mutex);
+    int32_t executed = pump->execute(pump->client);
+    atomic_fetch_add(&pump->executed, executed);
     return executed;
 }
 
