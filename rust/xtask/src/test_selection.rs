@@ -126,7 +126,7 @@ const DOTNET_SUITES: &[(&str, &str, &[&str])] = &[
         "solution",
         "the tests of Confluent.Kafka.sln: dotnet/tests/Confluent.Kafka.UnitTests (the mock clients, no broker; \
          dotnet/tests/Confluent.Kafka.UnitTests.NetStandard runs the same tests against the library's netstandard2.0 \
-         build) and dotnet/tests/Confluent.Kafka.IntegrationTests (a Testcontainers broker)",
+         build) and dotnet/tests/Confluent.Kafka.IntegrationTests (a cluster of the Kafka test server)",
         &["Confluent.Kafka.UnitTests", "Confluent.Kafka.IntegrationTests"],
     ),
     ("soak", "dotnet/soak/SoakClient.Tests", &["Confluent.Kafka.Soak.Tests"]),
@@ -506,6 +506,11 @@ fn tree_without(repo: &Path, commit: Option<&str>, excluded: &[String]) -> anyho
     let scratch = PathBuf::from(scratch);
     if commit.is_none() && index.exists() {
         fs::copy(&index, &scratch).with_context(|| format!("copying {}", index.display()))?;
+        // The copy keeps the index's time: git reads a file again only when it
+        // is not older than the index, so under a newer one it would miss an
+        // edit that kept the size and was made in the second of the index.
+        let modified = fs::metadata(&index).and_then(|metadata| metadata.modified())?;
+        fs::File::options().write(true).open(&scratch)?.set_modified(modified)?;
     }
     let envs = [("GIT_INDEX_FILE", scratch.as_os_str())];
     let tree = (|| {
@@ -1611,13 +1616,13 @@ fn split_harness(harness: &[String]) -> (Vec<String>, Vec<String>) {
 
 /// Runs one test executable as `cargo test` does, with only the selected tests.
 fn run_unit(unit: &Unit, harness: &[String], choice: &Choice, library_paths: &[PathBuf]) -> anyhow::Result<bool> {
-    let args: Vec<String> = match choice {
+    let runs: Vec<Vec<String>> = match choice {
         Choice::Skip => return Ok(true),
-        Choice::All => harness.to_vec(),
+        Choice::All => vec![harness.to_vec()],
         Choice::Only(filters) => {
             let (given, rest) = split_harness(harness);
             if given.is_empty() {
-                harness.iter().chain(filters).cloned().collect()
+                vec![harness.iter().chain(filters).cloned().collect()]
             } else {
                 // libtest ORs its filters, so the intersection of the
                 // invocation's filters and the selection's is listed first.
@@ -1633,12 +1638,43 @@ fn run_unit(unit: &Unit, harness: &[String], choice: &Choice, library_paths: &[P
                     );
                     return Ok(true);
                 }
-                rest.into_iter().chain(["--exact".to_string()]).chain(names).collect()
+                let options: Vec<String> = rest.into_iter().chain(["--exact".to_string()]).collect();
+                split_names(names, MAX_NAMES_LENGTH)
+                    .into_iter()
+                    .map(|names| options.iter().cloned().chain(names).collect())
+                    .collect()
             }
         },
     };
-    eprintln!("     Running {} ({})", unit.key, unit.executable.display());
-    Ok(unit_command(unit, library_paths).args(&args).status()?.success())
+    // Every run happens, as libtest runs every test after a failure.
+    let mut passed = true;
+    for args in runs {
+        eprintln!("     Running {} ({})", unit.key, unit.executable.display());
+        passed &= unit_command(unit, library_paths).args(&args).status()?.success();
+    }
+    Ok(passed)
+}
+
+/// The most characters of test names [`run_unit`] puts on one command line:
+/// Windows allows 32,767 for the whole of it.
+const MAX_NAMES_LENGTH: usize = 24_000;
+
+/// Splits `names`, in order, into groups of at most `limit` characters, each
+/// name counted with the space before it. A longer name is a group of its own.
+fn split_names(names: Vec<String>, limit: usize) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut length = 0;
+    for name in names {
+        length += name.len() + 1;
+        match groups.last_mut() {
+            Some(group) if length <= limit => group.push(name),
+            _ => {
+                length = name.len() + 1;
+                groups.push(vec![name]);
+            },
+        }
+    }
+    groups
 }
 
 /// The names of the tests the executable runs with these libtest arguments.
@@ -1689,6 +1725,8 @@ fn unit_command(unit: &Unit, library_paths: &[PathBuf]) -> Command {
 fn library_path_variable() -> &'static str {
     if cfg!(target_os = "macos") {
         "DYLD_FALLBACK_LIBRARY_PATH"
+    } else if cfg!(windows) {
+        "PATH"
     } else {
         "LD_LIBRARY_PATH"
     }
@@ -1876,10 +1914,25 @@ fn dotnet_filter(base: &str, names: Option<&[String]>) -> Vec<String> {
 mod tests {
     use serde_json::json;
 
+    use std::time::SystemTime;
+
     use super::*;
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_split_names_keeps_every_name_within_the_limit() {
+        let names: Vec<String> = (0..10).map(|i| format!("test_{i}")).collect();
+        // Each name counts 7: two fit in 14 and in 20, three in 21.
+        for (limit, size) in [(14, 2), (20, 2), (21, 3), (70, 10), (1, 1)] {
+            let groups = split_names(names.clone(), limit);
+            assert_eq!(groups.concat(), names, "limit {limit}");
+            assert_eq!(groups[0].len(), size, "limit {limit}");
+            assert_eq!(groups.len(), 10usize.div_ceil(size), "limit {limit}");
+        }
+        assert!(split_names(Vec::new(), 10).is_empty());
     }
 
     #[test]
@@ -2236,6 +2289,41 @@ mod tests {
         fs::write(repo.join("a.txt"), "a\n").unwrap();
         assert_eq!(tree(), clean);
         assert_eq!(git(&["status", "--porcelain"]), "", "the real index is left as it is");
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// Git compares a file with its index entry by whole seconds and size, and
+    /// reads its content only when it is not older than the index: the scratch
+    /// copy of the index must not look newer than the index.
+    #[test]
+    fn test_working_tree_sees_an_edit_within_the_second_of_the_index() {
+        let repo = env::temp_dir().join(format!("test-selection-racy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| git_in(&repo, &[], args).unwrap();
+        let file = repo.join("a.txt");
+        let second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let date = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(second)
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        // The change time, which a test cannot set, would give the edit away.
+        git(&["config", "core.trustctime", "false"]);
+        fs::write(&file, "a\n").unwrap();
+        date(&file);
+        git(&["add", "-A"]);
+        let clean = git(&["write-tree"]);
+        // Last, because `write-tree` writes the index too.
+        date(&repo.join(".git").join("index"));
+
+        fs::write(&file, "b\n").unwrap();
+        date(&file);
+        assert_ne!(working_tree(&repo, &strings(&["test-selection"])).unwrap(), clean);
         fs::remove_dir_all(&repo).unwrap();
     }
 

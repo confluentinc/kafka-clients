@@ -17,7 +17,8 @@ consume-transform-produce round trip (``initTransactions``,
 ``beginTransaction``, ``send``, ``sendOffsetsToTransaction`` with the
 consumer's ``groupMetadata()``, ``commitTransaction``), and an aborted
 transaction, whose records a ``read_committed`` consumer never returns while a
-``read_uncommitted`` one does. Skips without Docker (``kafka_broker``)."""
+``read_uncommitted`` one does. Needs the Kafka test
+server (``kafka_broker``)."""
 
 from __future__ import annotations
 

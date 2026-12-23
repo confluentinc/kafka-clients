@@ -369,8 +369,7 @@ test('every source file carries the Apache 2.0 header of Confluent Inc.', () => 
     ...sourceFiles(['src', 'native', 'scripts', 'test', 'tools', 'examples', 'grpc-server', 'verifiable_clients']),
     'Makefile',
     'tsconfig.json',
-    'Dockerfile.grpc',
-  ].filter((f) => /\.(js|ts|c|h)$|(^|\/)binding\.gyp$|(^|\/)addon\.exports\.map$|^Makefile$|^tsconfig\.json$|^Dockerfile\.grpc$/.test(f));
+  ].filter((f) => /\.(js|ts|c|h)$|(^|\/)binding\.gyp$|(^|\/)addon\.exports\.map$|^Makefile$|^tsconfig\.json$/.test(f));
   assert.ok(
     files.includes('native/binding.gyp') && files.includes('native/addon.exports.map'),
     'native/ has no binding.gyp or addon.exports.map',

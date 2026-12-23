@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use confluent_kafka::admin::{Admin, NewPartitionReassignment, PartitionReassignment};
 use confluent_kafka::common::{ElectionType, TopicCollection, TopicPartition};
 
-use super::common::broker_control::{BrokerControl, StopKind};
+use super::broker_control::{BrokerControl, StopKind};
 use super::reports::ReportsHandle;
 
 /// How long [`verify_leader_plan`] waits for the planned leaders.
@@ -102,8 +102,6 @@ pub enum ChaosAction {
     /// has re-registered (bounded by `wait_up`). Every partition, the group
     /// coordinator and the controller quorum are unavailable for the whole
     /// outage, so the clients must buffer, retry and rediscover everything.
-    /// Automates the manual `docker kill` / `docker start` of the whole
-    /// cluster the Sep 2026 matrix did by hand.
     AllBrokersDown {
         nodes: Vec<u16>,
         outage: Duration,
@@ -181,8 +179,8 @@ impl ChaosAction {
                 let down_state = leaders_of_topics(topics, admin).await;
                 log_leader_migration_all(&format!("broker {node_id} down"), &before, &down_state, reports);
 
-                let started_at = brokers.start(*node_id).await;
-                wait_restarted(brokers, admin, *node_id, &started_at, *wait_up, topics).await;
+                brokers.start(*node_id);
+                wait_restarted(brokers, admin, *node_id, *wait_up, topics).await;
                 let after = leaders_of_topics(topics, admin).await;
                 log_leader_migration_all(&format!("broker {node_id} back up"), &down_state, &after, reports);
                 eprintln!("chaos: broker {node_id} back up");
@@ -209,13 +207,15 @@ impl ChaosAction {
                 // cluster crash.
                 futures_util::future::join_all(nodes.iter().map(|n| brokers.stop(*n, StopKind::Unclean))).await;
                 tokio::time::sleep(*outage).await;
-                let started_at = futures_util::future::join_all(nodes.iter().map(|n| brokers.start(*n))).await;
+                for node_id in nodes {
+                    brokers.start(*node_id);
+                }
                 // The brokers recover in parallel; wait for each in turn (the
                 // first wait dominates). No topic list: after a whole-cluster
                 // crash every replica restarts together, so there is no ISR to
                 // rejoin that the process start does not already cover.
-                for (node_id, started_at) in nodes.iter().zip(&started_at) {
-                    wait_restarted(brokers, admin, *node_id, started_at, *wait_up, &[]).await;
+                for node_id in nodes {
+                    wait_restarted(brokers, admin, *node_id, *wait_up, &[]).await;
                 }
                 eprintln!("chaos: all brokers back up after the outage");
             },
@@ -223,8 +223,8 @@ impl ChaosAction {
     }
 }
 
-/// Wait, within `wait_up` overall, until a broker started at `started_at` (the
-/// daemon-side start time [`BrokerControl::start`] returned) is genuinely back:
+/// Wait, within `wait_up` overall, until a broker that was just started is genuinely
+/// back:
 ///
 /// 1. the new process has logged `Kafka Server started`
 ///    ([`BrokerControl::wait_server_started`]);
@@ -243,12 +243,11 @@ async fn wait_restarted(
     brokers: &BrokerControl<'_>,
     admin: &dyn Admin,
     node_id: u16,
-    started_at: &str,
     wait_up: Duration,
     topics: &[String],
 ) {
     let deadline = Instant::now() + wait_up;
-    let started = brokers.wait_server_started(node_id, started_at, wait_up).await;
+    let started = brokers.wait_server_started(node_id, wait_up).await;
     assert!(
         started,
         "broker {node_id} did not log `Kafka Server started` within {wait_up:?} of its restart"

@@ -1511,12 +1511,14 @@ function nativeHeld() {
 }
 
 /**
- * Turns the event loop until `holds()` is true.
+ * Turns the event loop until `holds()` is true, for 5 s at most: less than the
+ * tests' own timeout, so that a failure says what never happened.
  *
  * @param {() => boolean} holds the condition
  */
 async function untilHolds(holds) {
-  for (let i = 0; i < 1000 && !holds(); i++) await new Promise((resolve) => setImmediate(resolve));
+  const deadline = Date.now() + 5_000;
+  while (!holds() && Date.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
   assert.ok(holds(), 'the condition never held');
 }
 

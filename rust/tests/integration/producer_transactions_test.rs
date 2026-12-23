@@ -15,7 +15,8 @@
 //! Broker integration tests for producer idempotence and transactions
 //! (Milestone 11, PLAN §Phase-8).
 //!
-//! Every scenario here is a multilanguage scenario: [`crate::multilanguage_test`]
+//! Every scenario here, except `test_multiple_markers_one_leader` (native backend
+//! only, see its documentation), is a multilanguage scenario: [`crate::multilanguage_test`]
 //! runs its body once per backend (native Rust, Python sync, Python asyncio and
 //! C through their gRPC servers), so the clients under test — every producer,
 //! and the consumer whose `group_metadata()` a producer's
@@ -27,7 +28,7 @@
 //! [`delayed_fetch_includes_aborted_transaction`]).
 //!
 //! These are the four scenarios §Phase-8 specifies, against the pooled
-//! testcontainers cluster:
+//! cluster:
 //!
 //! 1. idempotent produce surviving a forced epoch bump
 //!    → `test_idempotent_produce_survives_a_forced_epoch_bump`
@@ -54,7 +55,8 @@
 //!   `test_read_committed_consumer_should_not_see_undecided_data`
 //! - `testDelayedFetchIncludesAbortedTransaction` →
 //!   `test_delayed_fetch_includes_aborted_transaction`
-//! - `testMultipleMarkersOneLeader` → `test_multiple_markers_one_leader`
+//! - `testMultipleMarkersOneLeader` → `test_multiple_markers_one_leader`, on the
+//!   native backend
 //! - `testFencingOnTransactionExpiration` → `test_fencing_on_transaction_expiration`
 //!   (on its own cluster config, for the abort-cleanup interval)
 //! - `testInitTransactionsTimeout` → `test_init_transactions_timeout`,
@@ -124,7 +126,7 @@
 //! # Cluster sharing
 //!
 //! All four use [`kip848_3_broker`], the config the `PlaintextConsumer*` suites
-//! already use, so they share its pooled container rather than starting one of
+//! already use, so they share its pooled cluster rather than starting one of
 //! their own (`tests/common/cluster_pool.rs`). Three brokers is not incidental:
 //! `transaction.state.log.replication.factor` defaults to 3, so `__transaction_state`
 //! cannot be created on a single-broker cluster and `init_transactions` would fail.
@@ -175,7 +177,7 @@ use confluent_kafka::producer::ProducerConfig;
 use confluent_kafka::producer::RecordMetadata;
 use confluent_kafka::producer::{ProducerRecord, ProducerRecordOptionsBuilder};
 
-use crate::common::backend_factory::{ConsumerBackendFactory, ProducerBackendFactory};
+use crate::common::backend_factory::{ConsumerBackendFactory, ProducerBackendFactory, RustNativeFactory};
 use crate::common::cluster_config::{ClusterConfig, kip848_3_broker, txn_single_broker};
 use crate::common::test_context::TestContext;
 use crate::common::test_utils;
@@ -229,11 +231,7 @@ async fn backend_consumer<F: ConsumerBackendFactory>(
     ctx: &TestContext,
     props: &mut HashMap<String, String>,
 ) -> Box<dyn DynConsumer<Vec<u8>, Vec<u8>>> {
-    props.insert(
-        "bootstrap.servers".to_string(),
-        ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-            .to_string(),
-    );
+    props.insert("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string());
     ctx.apply_security(props);
     factory
         .create(props.clone())
@@ -249,11 +247,7 @@ async fn backend_producer<F: ProducerBackendFactory>(
     configs: HashMap<String, String>,
 ) -> F::Producer {
     let mut props = configs;
-    props.insert(
-        "bootstrap.servers".to_string(),
-        ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-            .to_string(),
-    );
+    props.insert("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string());
     ctx.apply_security(&mut props);
     factory
         .create(props)
@@ -300,7 +294,7 @@ const EXPIRED_TRANSACTION_ABORT_WAIT: Duration = Duration::from_secs(60);
 
 fn cluster_config() -> ClusterConfig {
     // Two partitions, matching the `PlaintextConsumer*` suites, so the pooled
-    // container is shared with them.
+    // cluster is shared with them.
     kip848_3_broker(2)
 }
 
@@ -328,20 +322,12 @@ fn make_txn_config(bootstrap: &str, transactional_id: &str) -> HashMap<String, S
     ])
 }
 
-/// [`make_txn_config`] for the factory's reachable bootstrap
-/// ([`TestContext::protocol_bootstrap_servers_for`]), with the selected
-/// protocol's security keys injected for every backend — the gRPC/container
-/// backends connect over the CONTAINER-family SSL / SASL_SSL listener, and the
-/// keys travel through the gRPC config map to the containerized client.
-fn make_txn_config_for<F: ProducerBackendFactory>(
-    factory: &F,
-    ctx: &TestContext,
-    transactional_id: &str,
-) -> HashMap<String, String> {
-    let mut config = make_txn_config(
-        ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap()),
-        transactional_id,
-    );
+/// [`make_txn_config`] for the run's bootstrap addresses
+/// ([`TestContext::protocol_bootstrap_servers`]), with the selected
+/// protocol's security keys injected for every backend; they travel through the
+/// gRPC config map to a gRPC backend's client.
+fn make_txn_config_for(ctx: &TestContext, transactional_id: &str) -> HashMap<String, String> {
+    let mut config = make_txn_config(ctx.protocol_bootstrap_servers(), transactional_id);
     ctx.apply_security(&mut config);
     config
 }
@@ -519,7 +505,7 @@ async fn drain_for(consumer: &mut Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>, budget
 /// either a deliberately-induced abortable error or a cluster with
 /// `transaction.version` finalized at 2 (where every `EndTxn` returns a bumped
 /// epoch). The latter is a different `ClusterConfig`, so it would fork this suite
-/// off the pooled container the `PlaintextConsumer*` tests share; the former is
+/// off the pooled cluster the `PlaintextConsumer*` tests share; the former is
 /// awkward to induce reliably against a real broker. Neither is worth it when the
 /// reset already has three unit tests — hence: keep the scenario, and describe
 /// only what it proves.
@@ -539,7 +525,7 @@ async fn idempotent_produce_survives_a_forced_epoch_bump<F: ProducerBackendFacto
 
     // First incarnation: a complete transaction at the original epoch.
     let first = factory
-        .create(make_txn_config_for(factory, ctx, &txn_id))
+        .create(make_txn_config_for(ctx, &txn_id))
         .await
         .expect("create the first transactional producer");
     first.init_transactions().await.expect("initTransactions");
@@ -550,7 +536,7 @@ async fn idempotent_produce_survives_a_forced_epoch_bump<F: ProducerBackendFacto
     // Second incarnation with the same transactional id: initTransactions bumps
     // the epoch and fences the first.
     let second = factory
-        .create(make_txn_config_for(factory, ctx, &txn_id))
+        .create(make_txn_config_for(ctx, &txn_id))
         .await
         .expect("create the second transactional producer");
     second.init_transactions().await.expect("initTransactions must bump the epoch");
@@ -666,7 +652,7 @@ async fn transactional_records_are_visible_only_after_commit_inner<F: ProducerBa
     send_all(&seeder, &topic, 0, &["seed"]).await;
 
     let producer = factory
-        .create(make_txn_config_for(factory, ctx, &format!("{topic}-txn-id")))
+        .create(make_txn_config_for(ctx, &format!("{topic}-txn-id")))
         .await
         .expect("create transactional producer");
     producer.init_transactions().await.expect("initTransactions");
@@ -734,7 +720,7 @@ async fn aborted_transaction_records_are_discarded_inner<F: ProducerBackendFacto
     let tp = TopicPartition::new(topic.clone(), 0);
 
     let producer = factory
-        .create(make_txn_config_for(factory, ctx, &format!("{topic}-txn-id")))
+        .create(make_txn_config_for(ctx, &format!("{topic}-txn-id")))
         .await
         .expect("create transactional producer");
     producer.init_transactions().await.expect("initTransactions");
@@ -828,11 +814,7 @@ async fn consume_transform_produce_with_offsets_inner<F: ProducerBackendFactory 
     // TxnOffsetCommit the producer sends on its behalf. It lives on the
     // producer's backend, so it reaches the broker at the producer's address.
     let input_group = ctx.group_id("txn-ctp-group");
-    let mut input_config = consumer_config(
-        ctx.protocol_bootstrap_servers_for(ProducerBackendFactory::needs_container_bootstrap(factory)),
-        &input_group,
-        "read_committed",
-    );
+    let mut input_config = consumer_config(ctx.protocol_bootstrap_servers(), &input_group, "read_committed");
     ctx.apply_security(&mut input_config);
     let mut input_consumer = ConsumerBackendFactory::create(factory, input_config)
         .await
@@ -856,7 +838,7 @@ async fn consume_transform_produce_with_offsets_inner<F: ProducerBackendFactory 
     // (whose group_metadata() feeds send_offsets_to_transaction) cross the gRPC
     // boundary; every verification consumer stays native.
     let txn_id = format!("{output_topic}-txn-id");
-    let producer = ProducerBackendFactory::create(factory, make_txn_config_for(factory, ctx, &txn_id))
+    let producer = ProducerBackendFactory::create(factory, make_txn_config_for(ctx, &txn_id))
         .await
         .expect("create transactional producer");
     producer.init_transactions().await.expect("initTransactions");
@@ -1575,7 +1557,7 @@ crate::multilanguage_test!(
 /// Translates `TransactionsTest.testEmptyAbortAfterCommit`
 /// (`TransactionsTest.scala:1043-1057`). Java's `@CsvSource` lists only the
 /// `consumer, true` (`isTV2Enabled`) row — there is no TV1 row to translate — and
-/// the pooled `apache/kafka:4.2.0` KRaft brokers finalize `transaction.version=2`,
+/// the pooled KRaft brokers (Kafka 4.4.0 by default) finalize `transaction.version=2`,
 /// so no downgrade is needed.
 async fn empty_abort_after_commit<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let (topic1, _topic2) = create_txn_test_topics(ctx).await;
@@ -2160,21 +2142,12 @@ async fn send_transactional_messages_with_value_range<P: Producer<Vec<u8>, Vec<u
 /// Translates `TransactionsTest.testMultipleMarkersOneLeader`
 /// (`TransactionsTest.scala:654-688`).
 ///
-/// Deviation: `transaction.timeout.ms` is 300 s rather than Java's 60 s
-/// default. A gRPC backend's `Send` reply waits for the record's ack, so the
-/// 10000 sends of the aborted transaction go one round trip at a time and take
-/// longer than 60 s; at Java's timeout the coordinator aborts the transaction
-/// mid-way (`InvalidProducerEpoch` on the rest). The timeout is not what the
-/// test checks, and the native arm runs with the same value.
+/// Runs on the native backend only: a gRPC backend's `Send` reply waits for the
+/// record's ack, so its 11000 sends go one round trip at a time and take about
+/// two minutes, longer than Java's 60 s `transaction.timeout.ms`.
 async fn multiple_markers_one_leader<F: ProducerBackendFactory>(ctx: &mut TestContext, factory: &F) {
     let bootstrap = ctx.bootstrap_servers().to_string();
-    let first_producer = create_transactional_producer_with_transaction_timeout_ms(
-        factory,
-        ctx,
-        &ctx.group_id("transactional-producer"),
-        300_000,
-    )
-    .await;
+    let first_producer = create_transactional_producer(factory, ctx, &ctx.group_id("transactional-producer")).await;
     let mut consumer = create_read_committed_consumer(&bootstrap, &ctx.group_id("transactional-group"));
     let mut un_committed_consumer =
         create_read_uncommitted_consumer(&bootstrap, &ctx.group_id("non-transactional-group"));
@@ -2248,28 +2221,33 @@ async fn multiple_markers_one_leader<F: ProducerBackendFactory>(ctx: &mut TestCo
     first_producer.close().await.expect("producer close");
     ctx.cleanup().await;
 }
-crate::multilanguage_test!(test_multiple_markers_one_leader, multiple_markers_one_leader, cluster_config());
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_multiple_markers_one_leader() {
+    let mut ctx = TestContext::new(cluster_config()).await;
+    multiple_markers_one_leader(&mut ctx, &RustNativeFactory).await;
+}
 
 /// `TransactionsTest`'s cluster with its abort-cleanup interval
 /// (`TransactionsTest.scala:61-75`), for the one test that depends on it.
 ///
 /// The other `TransactionsTest` translations share [`kip848_3_broker`]'s pooled
-/// container (see the deviations above), but
+/// cluster (see the deviations above), but
 /// `transaction.abort.timed.out.transaction.cleanup.interval.ms=200` is what lets
 /// the coordinator expire a 300 ms transaction inside
 /// `test_fencing_on_transaction_expiration`'s 600 ms sleep — at the broker
 /// default (10 s) the transaction would still be open. So this config adds that
 /// property, plus Java's `__transaction_state` shape (3 partitions, RF 2, min ISR
 /// 2) and disabled auto-creation, on top of the KIP-848 settings, and gets its
-/// own pooled container.
+/// own pooled cluster.
 fn transactions_test_expiration_cluster() -> ClusterConfig {
     let mut config = kip848_3_broker(2);
     for (key, value) in [
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
-        ("KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS", "3"),
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "2"),
-        ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "2"),
-        ("KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS", "200"),
+        ("auto.create.topics.enable", "false"),
+        ("transaction.state.log.num.partitions", "3"),
+        ("transaction.state.log.replication.factor", "2"),
+        ("transaction.state.log.min.isr", "2"),
+        ("transaction.abort.timed.out.transaction.cleanup.interval.ms", "200"),
     ] {
         config.server_properties.insert(key.to_string(), value.to_string());
     }
@@ -2440,7 +2418,7 @@ async fn fencing_on_transaction_expiration<F: ProducerBackendFactory>(ctx: &mut 
     // transaction expired up to 500 ms after it began (300 ms timeout, 200 ms
     // check interval), then writes the abort markers; until they reach the
     // partition leader it still takes the old epoch, and the second send
-    // succeeds. On CI's container brokers the abort can end after the sleep, so
+    // succeeds. On a loaded host the abort can end after the sleep, so
     // wait until the coordinator lists the transaction in COMPLETE_ABORT. On a
     // timeout the panic gives the state the coordinator listed last, or the
     // listing's error, followed by `stuck_abort_report`. The wait is a loop of
@@ -2562,9 +2540,9 @@ crate::multilanguage_test!(
 //   - The remaining broker overrides Java sets (`__transaction_state` /
 //     `__consumer_offsets` partition counts, auto-create disabled, controlled
 //     shutdown, abort-cleanup interval, ...) are not reproduced: none reaches an
-//     assertion here, and each would fork the pooled container.
+//     assertion here, and each would fork the pooled cluster.
 //   - `ProducerIntegrationTest` runs each test at `transaction.version` 0, 1 and
-//     2 (`@ClusterFeature`). The `apache/kafka:4.2.0` brokers are formatted at
+//     2 (`@ClusterFeature`). The harness brokers are formatted at
 //     the latest metadata version, which finalizes `transaction.version=2`, and
 //     the harness cannot re-format them at a lower level. The TV2 row runs on
 //     the pooled cluster; the TV0 / TV1 rows run the same body on a
@@ -2575,7 +2553,7 @@ crate::multilanguage_test!(
 
 /// The dedicated copy of [`txn_single_broker`] a `ProducerIntegrationTest` TV0 /
 /// TV1 row runs on: the downgrade is cluster-wide, so it must never touch a
-/// pooled container. The TV2 row (the image default) runs on the pooled
+/// pooled cluster. The TV2 row (the broker default) runs on the pooled
 /// [`txn_single_broker`] itself.
 fn producer_integration_dedicated_cluster() -> ClusterConfig {
     ClusterConfig { dedicated: true, ..txn_single_broker() }
@@ -2902,15 +2880,15 @@ crate::multilanguage_test!(
 /// auto-create disabled, a
 /// one-partition RF-1 `__transaction_state`, and a 2 s abort-cleanup interval.
 /// The interval differs from every other config here, so this is its own pooled
-/// container.
+/// cluster.
 fn admin_fence_producers_cluster() -> ClusterConfig {
     let props = BTreeMap::from([
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE".to_string(), "false".to_string()),
-        ("KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS".to_string(), "1".to_string()),
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR".to_string(), "1".to_string()),
-        ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR".to_string(), "1".to_string()),
+        ("auto.create.topics.enable".to_string(), "false".to_string()),
+        ("transaction.state.log.num.partitions".to_string(), "1".to_string()),
+        ("transaction.state.log.replication.factor".to_string(), "1".to_string()),
+        ("transaction.state.log.min.isr".to_string(), "1".to_string()),
         (
-            "KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS".to_string(),
+            "transaction.abort.timed.out.transaction.cleanup.interval.ms".to_string(),
             "2000".to_string(),
         ),
     ]);
@@ -3111,7 +3089,7 @@ crate::multilanguage_test!(
 //     `ctx.group_id`), because the cluster is pooled and both classes' tests
 //     share it (concurrently, and across repeated runs of the same test).
 //   - `TransactionsExpirationTest` runs each scenario at `transaction.version` 1
-//     and 2 (`@ClusterFeature`). The `apache/kafka:4.2.0` brokers are formatted
+//     and 2 (`@ClusterFeature`). The harness brokers are formatted
 //     at the latest metadata version, which finalizes `transaction.version=2`,
 //     and the harness cannot re-format them at a lower level. The TV2 rows run
 //     on the pooled cluster; the TV1 rows run the same body on a
@@ -3135,19 +3113,19 @@ crate::multilanguage_test!(
 fn expiration_cluster(transactional_id_expiration_ms: &str, producer_id_expiration_ms: &str) -> ClusterConfig {
     let mut config = kip848_3_broker(1);
     for (key, value) in [
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
-        ("KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS", "3"),
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "2"),
-        ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "2"),
-        ("KAFKA_CONTROLLED_SHUTDOWN_ENABLE", "true"),
-        ("KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE", "false"),
-        ("KAFKA_AUTO_LEADER_REBALANCE_ENABLE", "false"),
-        ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
-        ("KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS", "200"),
-        ("KAFKA_TRANSACTIONAL_ID_EXPIRATION_MS", transactional_id_expiration_ms),
-        ("KAFKA_TRANSACTION_REMOVE_EXPIRED_TRANSACTION_CLEANUP_INTERVAL_MS", "500"),
-        ("KAFKA_PRODUCER_ID_EXPIRATION_MS", producer_id_expiration_ms),
-        ("KAFKA_PRODUCER_ID_EXPIRATION_CHECK_INTERVAL_MS", "500"),
+        ("auto.create.topics.enable", "false"),
+        ("transaction.state.log.num.partitions", "3"),
+        ("transaction.state.log.replication.factor", "2"),
+        ("transaction.state.log.min.isr", "2"),
+        ("controlled.shutdown.enable", "true"),
+        ("unclean.leader.election.enable", "false"),
+        ("auto.leader.rebalance.enable", "false"),
+        ("group.initial.rebalance.delay.ms", "0"),
+        ("transaction.abort.timed.out.transaction.cleanup.interval.ms", "200"),
+        ("transactional.id.expiration.ms", transactional_id_expiration_ms),
+        ("transaction.remove.expired.transaction.cleanup.interval.ms", "500"),
+        ("producer.id.expiration.ms", producer_id_expiration_ms),
+        ("producer.id.expiration.check.interval.ms", "500"),
     ] {
         config.server_properties.insert(key.to_string(), value.to_string());
     }
@@ -3171,7 +3149,7 @@ fn transactions_expiration_cluster() -> ClusterConfig {
 
 /// The dedicated copy of [`transactions_expiration_cluster`] a
 /// `TransactionsExpirationTest` TV1 row runs on: the downgrade is cluster-wide,
-/// so it must never touch a pooled container. The TV2 rows (the image default)
+/// so it must never touch a pooled cluster. The TV2 rows (the broker default)
 /// run on the pooled [`transactions_expiration_cluster`] itself.
 fn transactions_expiration_dedicated_cluster() -> ClusterConfig {
     ClusterConfig { dedicated: true, ..transactions_expiration_cluster() }
@@ -3813,13 +3791,11 @@ crate::multilanguage_test!(
 // ---------------------------------------------------------------------------
 //
 // These `TransactionsTest` translations stop brokers, so they cannot share the
-// pooled [`kip848_3_broker`] container the other translations use: each starts a
+// pooled [`kip848_3_broker`] cluster the other translations use: each starts a
 // dedicated `Type::Kraft` cluster of Java's shape — `brokerCount = 3`
 // (`TransactionsTest.scala:47`) plus one isolated controller — carrying the full
 // `overridingProps` (`TransactionsTest.scala:61-76`), one per backend arm. A
-// gRPC backend's container reaches the restarted brokers as the native client
-// does (each broker's advertised ports survive a restart). Each runs on every
-// backend.
+// restarted broker keeps its addresses. Each runs on every backend.
 
 /// `TransactionsTest.overridingProps` (`TransactionsTest.scala:61-76`) on a
 /// dedicated `Type::Kraft` cluster of `brokerCount = 3` brokers and one
@@ -3830,16 +3806,16 @@ crate::multilanguage_test!(
 /// combined controller), as the harness does with every server property.
 fn transactions_test_dedicated_cluster() -> ClusterConfig {
     let props = [
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
-        ("KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS", "1"),
-        ("KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS", "3"),
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "2"),
-        ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "2"),
-        ("KAFKA_CONTROLLED_SHUTDOWN_ENABLE", "true"),
-        ("KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE", "false"),
-        ("KAFKA_AUTO_LEADER_REBALANCE_ENABLE", "false"),
-        ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
-        ("KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS", "200"),
+        ("auto.create.topics.enable", "false"),
+        ("offsets.topic.num.partitions", "1"),
+        ("transaction.state.log.num.partitions", "3"),
+        ("transaction.state.log.replication.factor", "2"),
+        ("transaction.state.log.min.isr", "2"),
+        ("controlled.shutdown.enable", "true"),
+        ("unclean.leader.election.enable", "false"),
+        ("auto.leader.rebalance.enable", "false"),
+        ("group.initial.rebalance.delay.ms", "0"),
+        ("transaction.abort.timed.out.transaction.cleanup.interval.ms", "200"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -3883,7 +3859,7 @@ async fn test_timeout<F: ProducerBackendFactory + ConsumerBackendFactory>(
     if need_init_and_send_msg {
         // The setup shares the 3000 ms `max.block.ms` with the step under test,
         // and on a freshly started cluster the transaction coordinator can take
-        // longer to load (a TLS client in a backend container on a busy CI host).
+        // longer to load (a TLS client on a busy host).
         // `org.apache.kafka.clients.producer.KafkaProducer#initTransactions` is
         // safe to retry after a `TimeoutException`, so the setup retries; the
         // timed step below keeps Java's single attempt.
@@ -4018,8 +3994,8 @@ crate::multilanguage_test!(
 /// `test_failure_to_fence_epoch_tv2`).
 ///
 /// Java formats the `isTV2Enabled = false` cluster with `transaction.version=1`
-/// (`QuorumTestHarness.scala:284-286`); the harness image formats every
-/// cluster at the 4.2.0 default (`transaction.version=2`), so the TV1 row
+/// (`QuorumTestHarness.scala:284-286`); the test server formats every
+/// cluster at the broker's default (`transaction.version=2`), so the TV1 row
 /// downgrades the finalized feature to 1 with `Admin::update_features` on its
 /// dedicated cluster before any producer exists — the approach
 /// `consumer_test.rs` uses for `group.version` — and waits until every broker
@@ -4136,7 +4112,7 @@ async fn downgrade_transaction_version_to_1(ctx: &TestContext) {
 /// wait until every broker's `DescribeFeatures` reports the finalized `level` —
 /// the harness stand-in for Java's `@ClusterFeature(feature =
 /// TRANSACTION_VERSION, version = level)`, which formats the cluster at that
-/// level. The harness image always formats at the 4.2.0 default (TV2), so the
+/// level. The test server always formats at the broker's default (TV2), so the
 /// cluster must be [`ClusterConfig::dedicated`]: the downgrade is cluster-wide.
 async fn downgrade_transaction_version(ctx: &TestContext, level: i16) {
     use confluent_kafka::admin::DescribeFeaturesOptions;
@@ -4259,7 +4235,7 @@ async fn partition_zero_leader(ctx: &TestContext, topic: &str) -> i32 {
 ///
 /// Translates `TransactionsTest.testBumpTransactionalEpochWithTV2Enabled`
 /// (`TransactionsTest.scala:900-967`), row `consumer, true`. TV2 is the
-/// harness image's default `transaction.version`, so no downgrade is needed.
+/// broker's default `transaction.version`, so no downgrade is needed.
 ///
 /// Deviations:
 ///   - Java reads the partition leader's `producerStateManager` in process;
@@ -4438,7 +4414,7 @@ crate::multilanguage_test!(
 /// Translates `TransactionsTest.testBumpTransactionalEpochWithTV2Disabled`
 /// (`TransactionsTest.scala:815-893`), row `consumer, false`. Java runs the
 /// `isTV2Enabled = false` row on a cluster formatted at `transaction.version=1`
-/// (`QuorumTestHarness.scala:284-286`); the harness image formats at TV2, so the
+/// (`QuorumTestHarness.scala:284-286`); the test server formats at TV2, so the
 /// dedicated cluster is downgraded to 1 before any producer exists (as
 /// [`failure_to_fence_epoch`] does).
 ///
@@ -4631,8 +4607,7 @@ crate::multilanguage_test!(
 // (4) additionally uses `send_offsets_to_transaction`. The *producer* crosses
 // the gRPC boundary, and so does scenario 4's input transform-consumer, whose
 // `group_metadata()` handle feeds `send_offsets_to_transaction` on the same
-// server. The seed producer and every verification consumer stay native,
-// reading the same broker at its host listener.
+// server. The seed producer and every verification consumer stay native.
 
 crate::multilanguage_test!(
     test_transactional_records_are_visible_only_after_commit,
@@ -4655,7 +4630,7 @@ crate::multilanguage_test!(
 /// [`consume_transform_produce_with_offsets_inner`] like its TV2 row
 /// (`test_consume_transform_produce_with_offsets`). The body runs on a
 /// [`ClusterConfig::dedicated`] copy of [`cluster_config`] whose finalized
-/// `transaction.version` is first downgraded (the image formats at TV2).
+/// `transaction.version` is first downgraded (the test server formats at TV2).
 fn consume_transform_produce_dedicated_cluster() -> ClusterConfig {
     ClusterConfig { dedicated: true, ..cluster_config() }
 }

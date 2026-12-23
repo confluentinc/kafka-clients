@@ -2,6 +2,15 @@
 
 All notable changes to the `confluent-kafka` crate are documented in this file.
 
+## [Unreleased]
+
+### Common
+
+- Over TLS, a response slightly larger than 16 KiB no longer disconnects the
+  client with "received plaintext buffer full". A retried request met the same
+  response size again, so the call could time out: describing a broker's
+  configuration was one such case.
+
 ## [1.1.0] - 2026-11-30
 
 ### Producer

@@ -22,11 +22,8 @@
 // admin requests (Metadata v4, CreateTopics v4, DeleteTopics v3,
 // CreatePartitions v1, IncrementalAlterConfigs v0) create and change the
 // topics a test needs. It speaks to one broker (the single-broker test
-// cluster). The container control at the end works only when the Makefile
-// started that broker (KAFKA_CONTAINER), so the suite still runs against any
-// KAFKA_BOOTSTRAP_SERVERS.
+// cluster).
 
-const { spawnSync } = require('node:child_process');
 const net = require('node:net');
 const zlib = require('node:zlib');
 
@@ -304,7 +301,7 @@ function settleOn(socket, closed, start) {
 /**
  * How long a request waits for its response: longer than any timeout a
  * request here gives the broker (CreateTopics' 30 s), so only a response that
- * never comes reaches it, as after a pause of the broker's container.
+ * never comes reaches it, as after a pause of the broker.
  */
 const RESPONSE_TIMEOUT_MS = 45000;
 
@@ -733,20 +730,6 @@ async function alterTopicConfigs(bootstrap, topic, configs) {
   }
 }
 
-// The broker's container, when the Makefile started it (KAFKA_CONTAINER):
-// `null` otherwise, so a test that needs it skips against any other broker.
-
-/**
- * Runs `docker <args>` and returns its stdout; throws on failure.
- *
- * @param {string[]} args
- */
-function docker(args) {
-  const run = spawnSync('docker', args, { encoding: 'utf8', timeout: 120000 });
-  if (run.status !== 0) throw new Error(`docker ${args.join(' ')} failed (${run.status}): ${run.stderr}`);
-  return run.stdout;
-}
-
 /**
  * Waits until the broker answers a Metadata request.
  *
@@ -766,26 +749,6 @@ async function waitForBroker(bootstrap, timeoutMs = 60000) {
   }
 }
 
-/**
- * The broker container's control, or `null` when the Makefile did not start
- * it (KAFKA_CONTAINER unset).
- *
- * @returns {{ name: string, pause(): void, unpause(): void, restart(bootstrap: string): Promise<void> } | null}
- */
-function brokerContainer() {
-  const name = process.env.KAFKA_CONTAINER;
-  if (!name) return null;
-  return {
-    name,
-    pause: () => void docker(['pause', name]),
-    unpause: () => void docker(['unpause', name]),
-    restart: async (bootstrap) => {
-      docker(['restart', '--time', '0', name]);
-      await waitForBroker(bootstrap);
-    },
-  };
-}
-
 module.exports = {
   fetchRecords,
   fetchBatches,
@@ -797,7 +760,5 @@ module.exports = {
   deleteTopic,
   createPartitions,
   alterTopicConfigs,
-  brokerContainer,
-  docker,
   waitForBroker,
 };

@@ -33,8 +33,7 @@
 //! ([`multilanguage_test!`], [`multilanguage_consumer_test!`],
 //! [`multilanguage_admin_test!`]), and its name gains the backend suffix
 //! (`__rust`, `__grpc_python`, `__grpc_python_async`, `__grpc_c`,
-//! `__grpc_dotnet`, `__grpc_dotnet_async`). The `.invalid` host does not
-//! resolve inside a backend container either. The resolvable-host test, which
+//! `__grpc_dotnet`, `__grpc_dotnet_async`). The resolvable-host test, which
 //! had all three clients under test in one body, is one scenario per client
 //! (`test_{admin,producer,consumer}_bootstraps_asynchronously_with_positive_timeout`):
 //! the client under test comes from the backend, the other two are native
@@ -200,7 +199,7 @@ multilanguage_admin_test!(
 /// (see `consumer_test.rs`).
 fn cluster_config_with_kip848() -> ClusterConfig {
     ClusterConfig::with_properties(BTreeMap::from([(
-        "KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS".to_string(),
+        "group.coordinator.rebalance.protocols".to_string(),
         "classic,consumer".to_string(),
     )]))
 }
@@ -218,11 +217,8 @@ fn async_bootstrap(mut props: HashMap<String, String>) -> HashMap<String, String
 /// The properties of the client under test: the bootstrap its backend reaches
 /// over the run's protocol, with that protocol's security keys, bootstrapping
 /// asynchronously.
-fn backend_props(ctx: &TestContext, needs_container_bootstrap: bool) -> HashMap<String, String> {
-    let mut props = HashMap::from([(
-        "bootstrap.servers".to_string(),
-        ctx.protocol_bootstrap_servers_for(needs_container_bootstrap).to_string(),
-    )]);
+fn backend_props(ctx: &TestContext) -> HashMap<String, String> {
+    let mut props = HashMap::from([("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string())]);
     ctx.apply_security(&mut props);
     async_bootstrap(props)
 }
@@ -327,7 +323,7 @@ async fn admin_bootstraps_asynchronously_with_positive_timeout<F: AdminBackendFa
     let backend = factory.name();
     let topic = ctx.topic("bootstrap_resolve_async");
     let admin = factory
-        .create(backend_props(ctx, factory.needs_container_bootstrap()))
+        .create(backend_props(ctx))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: admin: {e}"));
     admin_backend::create_topic(&admin, &topic, 1, 1).await;
@@ -363,7 +359,7 @@ async fn producer_bootstraps_asynchronously_with_positive_timeout<F: ProducerBac
     let admin = native_admin_creates_topic(ctx, &topic).await;
 
     let producer = factory
-        .create(backend_props(ctx, factory.needs_container_bootstrap()))
+        .create(backend_props(ctx))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: producer: {e}"));
     produce_one_record(&producer, backend, &topic).await;
@@ -391,10 +387,7 @@ async fn consumer_bootstraps_asynchronously_with_positive_timeout<F: ConsumerBac
     native_produce_one_record(ctx, &topic).await;
 
     let mut consumer = factory
-        .create(with_consumer_props(
-            ctx,
-            backend_props(ctx, factory.needs_container_bootstrap()),
-        ))
+        .create(with_consumer_props(ctx, backend_props(ctx)))
         .await
         .unwrap_or_else(|e| panic!("{backend} backend: consumer: {e}"));
     consume_one_record(&mut consumer, backend, &topic).await;

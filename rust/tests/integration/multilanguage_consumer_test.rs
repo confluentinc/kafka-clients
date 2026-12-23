@@ -93,7 +93,7 @@ async fn assign_and_consume<F: ConsumerBackendFactory>(ctx: &mut TestContext, fa
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     consumer
@@ -113,7 +113,7 @@ async fn subscribe_and_consume<F: ConsumerBackendFactory>(ctx: &mut TestContext,
     produce(ctx, &topic, &[("k", "hello")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     consumer.subscribe_with_topics(vec![topic.clone()]).await.expect("subscribe");
@@ -131,7 +131,7 @@ async fn commit_and_committed<F: ConsumerBackendFactory>(ctx: &mut TestContext, 
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -159,7 +159,7 @@ async fn seek_and_offsets<F: ConsumerBackendFactory>(ctx: &mut TestContext, fact
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -185,7 +185,7 @@ async fn pause_resume<F: ConsumerBackendFactory>(ctx: &mut TestContext, factory:
     produce(ctx, &topic, &[("k", "v")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -210,7 +210,7 @@ async fn seek_to_beginning_end<F: ConsumerBackendFactory>(ctx: &mut TestContext,
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -242,7 +242,7 @@ async fn unsubscribe_clears_subscription<F: ConsumerBackendFactory>(ctx: &mut Te
     produce(ctx, &topic, &[("k", "v")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     consumer.subscribe_with_topics(vec![topic.clone()]).await.expect("subscribe");
@@ -259,7 +259,7 @@ async fn partitions_for_metadata<F: ConsumerBackendFactory>(ctx: &mut TestContex
     produce(ctx, &topic, &[("k", "v")]).await; // ensure the topic exists
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let infos = consumer.partitions_for(&topic).await.expect("partitions_for");
@@ -278,7 +278,7 @@ async fn offsets_for_times_lookup<F: ConsumerBackendFactory>(ctx: &mut TestConte
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -302,7 +302,7 @@ async fn list_topics_contains<F: ConsumerBackendFactory>(ctx: &mut TestContext, 
     produce(ctx, &topic, &[("k", "v")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let topics = consumer.list_topics().await.expect("list_topics");
@@ -321,7 +321,7 @@ async fn commit_explicit_offsets<F: ConsumerBackendFactory>(ctx: &mut TestContex
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -358,7 +358,7 @@ async fn metrics_reports_backend_registry<F: ConsumerBackendFactory>(ctx: &mut T
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -447,7 +447,7 @@ async fn rebalance_listener_logs_assigned_and_revoked<F: ConsumerBackendFactory>
     produce(ctx, &topic_b, &[("k", "vb")]).await;
 
     let (mut consumer, log) = factory
-        .create_with_callback_log(consumer_config_for(factory, ctx, &format!("{topic_a}-grp")))
+        .create_with_callback_log(consumer_config_for(ctx, &format!("{topic_a}-grp")))
         .await
         .expect("create consumer with callback log");
 
@@ -511,7 +511,7 @@ async fn commit_async_callback_logs_offsets<F: ConsumerBackendFactory>(ctx: &mut
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1")]).await;
 
     let (mut consumer, log) = factory
-        .create_with_callback_log(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create_with_callback_log(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer with callback log");
     // assign() rather than subscribe() so no rebalance interleaves with the
@@ -578,7 +578,7 @@ async fn subscribe_pattern_and_consume<F: ConsumerBackendFactory>(ctx: &mut Test
     produce(ctx, &topic, &[("k0", "p0"), ("k1", "p1")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     consumer
@@ -611,7 +611,7 @@ async fn pattern_listener_logs_assigned_and_revoked<F: ConsumerBackendFactory>(c
     produce(ctx, &topic_b, &[("k", "vb")]).await;
 
     let (mut consumer, log) = factory
-        .create_with_callback_log(consumer_config_for(factory, ctx, &format!("{topic_a}-grp")))
+        .create_with_callback_log(consumer_config_for(ctx, &format!("{topic_a}-grp")))
         .await
         .expect("create consumer with callback log");
 
@@ -689,7 +689,7 @@ async fn commit_async_offsets_callback_logs_offsets<F: ConsumerBackendFactory>(c
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2")]).await;
 
     let (mut consumer, log) = factory
-        .create_with_callback_log(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create_with_callback_log(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer with callback log");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -767,7 +767,7 @@ async fn poll_with_explicit_timeout<F: ConsumerBackendFactory>(ctx: &mut TestCon
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -805,7 +805,7 @@ async fn timed_commit_committed_and_position<F: ConsumerBackendFactory>(ctx: &mu
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -872,7 +872,7 @@ async fn timed_offset_lookups<F: ConsumerBackendFactory>(ctx: &mut TestContext, 
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2"), ("k3", "v3")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -948,7 +948,7 @@ async fn seek_with_offset_and_metadata_resumes_there<F: ConsumerBackendFactory>(
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2"), ("k3", "v3")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -990,7 +990,7 @@ async fn two_member_group<F: ConsumerBackendFactory>(
 ) -> (Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>, Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>) {
     create_topic_with_partitions(ctx, topic, 2).await;
     let mut under_test = factory
-        .create(consumer_config_for(factory, ctx, group))
+        .create(consumer_config_for(ctx, group))
         .await
         .expect("create consumer under test");
     under_test
@@ -1005,7 +1005,7 @@ async fn two_member_group<F: ConsumerBackendFactory>(
     );
 
     let mut observer = RustNativeFactory
-        .create(consumer_config_for(&RustNativeFactory, ctx, group))
+        .create(consumer_config_for(ctx, group))
         .await
         .expect("create observer");
     observer
@@ -1113,7 +1113,7 @@ async fn wakeup_breaks_a_blocking_poll<F: ConsumerBackendFactory>(ctx: &mut Test
     produce(ctx, &topic, &[("k", "v")]).await;
 
     let (mut consumer, log) = factory
-        .create_with_callback_log(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create_with_callback_log(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
@@ -1172,10 +1172,7 @@ async fn group_metadata_and_assignment_after_poll<F: ConsumerBackendFactory>(ctx
     let group = format!("{topic}-grp");
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2")]).await;
 
-    let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &group))
-        .await
-        .expect("create consumer");
+    let mut consumer = factory.create(consumer_config_for(ctx, &group)).await.expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);
     consumer.subscribe_with_topics(vec![topic.clone()]).await.expect("subscribe");
     assert_eq!(collect(&mut consumer, 3, Duration::from_secs(30)).await.len(), 3);
@@ -1220,7 +1217,7 @@ async fn current_lag_after_consuming_everything<F: ConsumerBackendFactory>(ctx: 
     produce(ctx, &topic, &[("k0", "v0"), ("k1", "v1"), ("k2", "v2")]).await;
 
     let mut consumer = factory
-        .create(consumer_config_for(factory, ctx, &format!("{topic}-grp")))
+        .create(consumer_config_for(ctx, &format!("{topic}-grp")))
         .await
         .expect("create consumer");
     let tp = TopicPartition::new(topic.clone(), 0);

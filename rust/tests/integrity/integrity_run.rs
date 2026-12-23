@@ -166,12 +166,12 @@ fn read_properties(path: &str) -> Props {
 /// three ways with `min.insync.replicas=2`, as a production cluster would be.
 fn local_cluster() -> ClusterConfig {
     let props: BTreeMap<String, String> = [
-        ("KAFKA_MIN_INSYNC_REPLICAS", "2"),
-        ("KAFKA_DEFAULT_REPLICATION_FACTOR", "3"),
-        ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "3"),
-        ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "3"),
-        ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "2"),
-        ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
+        ("min.insync.replicas", "2"),
+        ("default.replication.factor", "3"),
+        ("offsets.topic.replication.factor", "3"),
+        ("transaction.state.log.replication.factor", "3"),
+        ("transaction.state.log.min.isr", "2"),
+        ("auto.create.topics.enable", "false"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))

@@ -67,13 +67,6 @@ pub trait AdminBackendFactory {
 
     /// Short backend label used in test names and log messages.
     fn name(&self) -> &'static str;
-
-    /// Whether this backend needs the container-internal bootstrap addresses
-    /// (true for the gRPC backends). See
-    /// [`ProducerBackendFactory::needs_container_bootstrap`].
-    fn needs_container_bootstrap(&self) -> bool {
-        false
-    }
 }
 
 /// Abstraction over a `Box<dyn DynConsumer<Vec<u8>, Vec<u8>>>` source.
@@ -102,12 +95,6 @@ pub trait ConsumerBackendFactory {
 
     /// Short backend label used in test names and log messages.
     fn name(&self) -> &'static str;
-
-    /// Whether this backend needs the container-internal bootstrap addresses
-    /// (true for the gRPC backends). See [`ProducerBackendFactory::needs_container_bootstrap`].
-    fn needs_container_bootstrap(&self) -> bool {
-        false
-    }
 }
 
 /// Abstraction over a `Producer<Vec<u8>, Vec<u8>>` source.
@@ -138,17 +125,6 @@ pub trait ProducerBackendFactory {
 
     /// Short backend label used in test names and log messages.
     fn name(&self) -> &'static str;
-
-    /// Whether this backend needs the container-internal bootstrap
-    /// addresses (true for the gRPC backends in container mode, since the
-    /// broker's host-loopback addresses aren't reachable from inside their
-    /// containers; false in native mode, where the server runs on the host —
-    /// see [`crate::common::backend_pool::BackendMode`]). Tests pick between
-    /// [`TestContext::bootstrap_servers`] and
-    /// [`TestContext::container_bootstrap_servers`] based on this.
-    fn needs_container_bootstrap(&self) -> bool {
-        false
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +204,7 @@ impl ConsumerBackendFactory for RustNativeFactory {
 
 // ---------------------------------------------------------------------------
 // PythonGrpc / CGrpc — both wrap a MultilanguageProducer pointed at their
-// respective gRPC backend container. Gated on multilanguage-tests since
+// respective gRPC backend server. Gated on multilanguage-tests since
 // they pull in tonic + the proto crate.
 // ---------------------------------------------------------------------------
 
@@ -263,9 +239,8 @@ mod grpc_backends {
         Ok((Box::new(consumer), log))
     }
 
-    /// Backend that drives python/producer.py through a gRPC
-    /// server running in the
-    /// `confluent-kafka-rust/python-grpc-server:<MULTILANG_IMAGE_TAG>` Docker image.
+    /// Backend that drives the Python binding's sync clients through a gRPC
+    /// server, `python/grpc_server.py`.
     pub struct PythonGrpcFactory {
         channel: Channel,
         /// The same backend without the channel's per-request timeout, for the
@@ -283,8 +258,6 @@ mod grpc_backends {
         type Producer = MultilanguageProducer;
 
         async fn create(&self, config: HashMap<String, String>) -> Result<Self::Producer, Error> {
-            // Caller is responsible for passing a backend-reachable
-            // bootstrap — see `needs_container_bootstrap`.
             MultilanguageProducer::new(self.channel.clone(), self.untimed_channel.clone(), config, "python").await
         }
 
@@ -297,10 +270,6 @@ mod grpc_backends {
 
         fn name(&self) -> &'static str {
             "python"
-        }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
         }
     }
 
@@ -325,10 +294,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "python"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     impl AdminBackendFactory for PythonGrpcFactory {
@@ -345,17 +310,12 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "python"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     /// Backend that drives the *asyncio-native* python client
-    /// (`AsyncKafkaProducer` / `AsyncKafkaConsumer`) through a gRPC server
-    /// running in the `confluent-kafka-rust/python-async-grpc-server:<MULTILANG_IMAGE_TAG>`
-    /// Docker image. Identical wiring to [`PythonGrpcFactory`] — only the
-    /// backend label (used in logs) differs.
+    /// (`AsyncKafkaProducer` / `AsyncKafkaConsumer`) through a gRPC server,
+    /// `python/grpc_server_async.py`. Identical wiring to
+    /// [`PythonGrpcFactory`] — only the backend label (used in logs) differs.
     pub struct PythonAsyncGrpcFactory {
         channel: Channel,
         /// The same backend without the channel's per-request timeout, for the
@@ -386,10 +346,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "python_async"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     impl ConsumerBackendFactory for PythonAsyncGrpcFactory {
@@ -413,10 +369,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "python_async"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     impl AdminBackendFactory for PythonAsyncGrpcFactory {
@@ -433,15 +385,11 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "python_async"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
-    /// Backend that drives the public C FFI through a gRPC server running
-    /// in the `confluent-kafka-rust/c-grpc-server:<MULTILANG_IMAGE_TAG>` Docker image (a
-    /// thin grpc++ wrapper that calls `kafka_producer_*`).
+    /// Backend that drives the public C FFI through a gRPC server,
+    /// `kafka_grpc_server` (a thin grpc++ wrapper that calls
+    /// `kafka_producer_*`).
     pub struct CGrpcFactory {
         channel: Channel,
         /// The same backend without the channel's per-request timeout, for the
@@ -472,10 +420,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "c"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     impl ConsumerBackendFactory for CGrpcFactory {
@@ -498,18 +442,14 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "c"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     /// Backend that drives the .NET binding's synchronous
     /// `KafkaProducer<Vec<u8>, Vec<u8>>` / `KafkaConsumer<Vec<u8>, Vec<u8>>` through a
-    /// gRPC server running in the `confluent-kafka-rust/dotnet-grpc-server:<MULTILANG_IMAGE_TAG>` Docker
-    /// image (consumer M8/P1; producer M12/P1).
+    /// gRPC server, `Confluent.Kafka.GrpcServer` in its sync flavor (consumer M8/P1;
+    /// producer M12/P1).
     ///
-    /// The image serves `ProducerService`, `ConsumerService` and `AdminService` (Python-parity
+    /// The server serves `ProducerService`, `ConsumerService` and `AdminService` (Python-parity
     /// — one server per flavor hosts all of them), so this factory implements
     /// [`ProducerBackendFactory`], [`ConsumerBackendFactory`] and [`AdminBackendFactory`],
     /// mirroring the python / c factories. The producer arm puts .NET into the
@@ -543,10 +483,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "dotnet"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     impl ConsumerBackendFactory for DotnetGrpcFactory {
@@ -570,16 +506,12 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "dotnet"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     /// Backend that drives the .NET binding's *asynchronous*
     /// `AsyncKafkaProducer<Vec<u8>, Vec<u8>>` / `AsyncKafkaConsumer<Vec<u8>, Vec<u8>>` through
-    /// a gRPC server running in the `confluent-kafka-rust/dotnet-async-grpc-server:<MULTILANG_IMAGE_TAG>` Docker
-    /// image (consumer M8/P2; producer M12/P1). The async twin of [`DotnetGrpcFactory`] —
+    /// a gRPC server, `Confluent.Kafka.GrpcServer` in its async flavor
+    /// (consumer M8/P2; producer M12/P1). The async twin of [`DotnetGrpcFactory`] —
     /// identical wiring, only the backend label (used in logs / client-id defaults) differs,
     /// mirroring [`PythonGrpcFactory`] vs [`PythonAsyncGrpcFactory`].
     ///
@@ -614,10 +546,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "dotnet_async"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     impl ConsumerBackendFactory for DotnetAsyncGrpcFactory {
@@ -641,10 +569,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "dotnet_async"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     impl AdminBackendFactory for CGrpcFactory {
@@ -661,13 +585,9 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "c"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
-    /// M15/P12: the sync .NET image also serves `AdminService`, through the sync
+    /// M15/P12: the sync .NET server also serves `AdminService`, through the sync
     /// `AdminServiceImpl` over the binding's `IAdmin` (blocking `KafkaFuture`s since
     /// M15/P14). Its [`DotnetAsyncGrpcFactory`] twin follows.
     impl AdminBackendFactory for DotnetGrpcFactory {
@@ -684,13 +604,9 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "dotnet"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
-    /// M15/P14: the async .NET image serves `AdminService` too, through
+    /// M15/P14: the async .NET server serves `AdminService` too, through
     /// `AsyncAdminServiceImpl` over the binding's `IAsyncAdmin` (awaited
     /// `AsyncKafkaFuture`s). Since the sync/async split the two flavours run different
     /// managed code, so each gets its own arm, as `python` / `python_async` do. Identical
@@ -709,18 +625,12 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "dotnet_async"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     /// Backend that drives the Node.js producer (`javascript/src/producer`),
     /// consumer (`javascript/src/consumer`) and admin client
     /// (`javascript/src/admin`) through
-    /// `javascript/grpc-server/grpc_server.js`, natively or in the
-    /// `confluent-kafka-rust/javascript-grpc-server:<MULTILANG_IMAGE_TAG>`
-    /// Docker image.
+    /// `javascript/grpc-server/grpc_server.js`.
     ///
     /// The server registers `ProducerService`, `ConsumerService` and
     /// `AdminService`, and the producer, consumer and admin macros each have
@@ -755,10 +665,6 @@ mod grpc_backends {
         fn name(&self) -> &'static str {
             "js"
         }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
-        }
     }
 
     /// The admin client of the JavaScript server's `AdminService`
@@ -777,10 +683,6 @@ mod grpc_backends {
 
         fn name(&self) -> &'static str {
             "js"
-        }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
         }
     }
 
@@ -809,10 +711,6 @@ mod grpc_backends {
 
         fn name(&self) -> &'static str {
             "js"
-        }
-
-        fn needs_container_bootstrap(&self) -> bool {
-            crate::common::backend_pool::uses_containers()
         }
     }
 }

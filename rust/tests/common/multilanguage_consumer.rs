@@ -1092,10 +1092,10 @@ fn consumer_record_from_proto(r: proto::ConsumerRecord) -> ConsumerRecord<Vec<u8
     // key and value would make every size assertion pass on the gRPC arms.
     let serialized_key_size = r
         .serialized_key_size
-        .expect("the gRPC server sent a ConsumerRecord without serialized_key_size (a stale image?)");
+        .expect("the gRPC server sent a ConsumerRecord without serialized_key_size (a stale server build?)");
     let serialized_value_size = r
         .serialized_value_size
-        .expect("the gRPC server sent a ConsumerRecord without serialized_value_size (a stale image?)");
+        .expect("the gRPC server sent a ConsumerRecord without serialized_value_size (a stale server build?)");
     let options = ConsumerRecordOptionsBuilder::new()
         .set_topic(r.topic)
         .set_partition(r.partition)

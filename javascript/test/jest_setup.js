@@ -40,6 +40,10 @@
 // test/static/jest_setup.test.js runs each of these through Jest and checks
 // its outcome.
 
+// Jest's own process ended, killed for example: its result has no reader, so
+// the process of this test file ends too (test/jest_runner.mjs).
+if (process.send) process.once('disconnect', () => process.exit(1));
+
 /**
  * A test or hook function, or a `test.each` row's: it takes the row's values,
  * then Jest's `done` when it declares one more parameter.

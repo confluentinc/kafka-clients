@@ -23,7 +23,7 @@
 use std::time::Duration;
 
 use super::actions::ChaosAction;
-use super::common::broker_control::StopKind;
+use super::broker_control::StopKind;
 use super::harness::{CONSUMER_STOP_DEADLINE, ChaosHarness, PRODUCER_STOP_DEADLINE};
 use super::isolation::{self, signals};
 use super::run_test::{ProtectedRun, drive_protected};
@@ -42,7 +42,7 @@ const DRAIN: Duration = Duration::from_secs(15);
 /// ([`drive_protected`]): watchdogs, signal handling, bounded close phases,
 /// a bounded workload stop when the scenario panics, and a forced exit.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "chaos: slow, Docker-heavy, destructive; run with --ignored"]
+#[ignore = "chaos: slow, heavy, destructive; run with --ignored"]
 async fn simple_flow_clean_broker_roll() {
     isolation::claim_process_for_scenario("simple_flow_test::simple_flow_clean_broker_roll");
     signals::install();

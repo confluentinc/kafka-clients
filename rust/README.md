@@ -112,7 +112,9 @@ cargo test --workspace
 - Runs the unit tests and the tests that need no broker, including round-trip
   wire protocol and generated message tests.
 
-The broker-backed suites are behind cargo features and need Docker:
+The broker-backed suites are behind cargo features. Their Kafka clusters run in
+the Java test server of `tools/kafka-test-server`, which needs a JDK 21 or later
+and is built once with `make test-server`:
 
 ```bash
 cargo test --features integration-tests --test integration
@@ -120,7 +122,7 @@ cargo test --all-features -- --skip __grpc   # everything, minus the gRPC arms
 ```
 
 The five `__grpc_*` arms of the multilanguage suite need the bindings' gRPC
-images; `make -C python test-integration`, `make -C c test-integration` and
+servers; `make -C python test-integration`, `make -C c test-integration` and
 `make -C dotnet test-integration`, from the repository root, build those first.
 [design/current/multilanguage-tests.md](../design/current/multilanguage-tests.md)
 explains how the harness works.
@@ -134,8 +136,9 @@ explains how the harness works.
 make build                # release build, feature ffi
 make test                 # cargo test --workspace, then with feature ffi
 make test-all-features    # all features, skipping the gRPC arms
-make test-integration     # functional integration suite (Docker)
+make test-integration     # functional integration suite (needs a JDK)
 make test-integration-perf
+make test-server          # the Kafka test server
 make format-check lint doc-check
 make verify               # what CI runs on Linux; verify-macos on macOS
 make clean
@@ -146,7 +149,7 @@ make clean
 ```bash
 cargo xtask coverage          # Unit tests, HTML report at coverage/html/index.html
 cargo xtask coverage-lcov     # Unit tests, lcov output at coverage/lcov.info
-cargo xtask coverage-all      # Unit + integration tests (requires Docker)
+cargo xtask coverage-all      # Unit + integration tests (needs the test server)
 ```
 
 ## Regenerating Code

@@ -3,7 +3,7 @@
 Status: living checklist · Date: 2026-09-04 (code-level audit) · Owner: Pranav Rathi
 
 Compares our chaos / fault-injection harness (`tests/chaos/`,
-`tests/common/broker_control.rs`) against librdkafka's
+`tests/chaos/broker_control.rs`) against librdkafka's
 `tests/chaos/chaos.py` on the `dev_kip-932_chaos-test-harness` branch.
 Legend: ✅ done · 🟡 partial · ❌ missing · ⏸ deferred by scope decision.
 
@@ -55,8 +55,8 @@ row below is out of scope until KIP-932 lands in `src/`
 
 | Action | librdkafka | Ours | Backing API (ours) |
 |---|---|---|---|
-| Broker roll — clean (SIGTERM) | ✅ | ✅ | `docker stop` |
-| Broker roll — unclean (SIGKILL) | ✅ | ✅ `--unclean` (verified) | `docker kill` |
+| Broker roll — clean (SIGTERM) | ✅ | ✅ | `SIGTERM` of the broker process |
+| Broker roll — unclean (SIGKILL) | ✅ | ✅ `--unclean` (verified) | `SIGKILL` of the broker process |
 | Multi-cycle roll, seeded order | ✅ | ✅ `--cycles` + `--seed` (verified 3 brokers × 1 cycle) | — |
 | `change-leader` (preferred election, no data move) | ✅ | ✅ `--change-leader` (effect-verified) | reorder replicas (same set, no data move) → elect preferred → **verify EACH partition's leader == planned first replica** (A3, ≥⅔ tolerance for transient election failures) |
 | `reassign-partitions` (data move) | ✅ | ✅ `--reassign-partitions` (verified) | describe_topics → rotate replicas → alter → poll until complete → elect preferred leaders → **assert replica set changed AND verify EACH partition's leader == planned first replica** (A3) |
@@ -65,7 +65,7 @@ row below is out of scope until KIP-932 lands in `src/`
 | Topic delete/recreate (delayed dwell) | ✅ | ✅ `--topic-recreate --dwell-s N` (effect-verified) | " |
 | Consumer add/remove mid-run (rebalance) | ✅ | ✅ `--rebalance-add-cycle N` / `--rebalance-remove-cycle N` (verified) | FuturesUnordered live set + WorkloadPool add/remove |
 | Rebalance overlapping a broker roll in time (`--rebalance-mid-roll`) | ✅ | ✅ `--rebalance-mid-roll` | fires the add/remove **inside the roll's down-window** (`ChaosAction::execute_with_hook`), so the group reassignment is in flight while leaders migrate — a leader change and an assignment change around the same time. Falls back to top-of-cycle when no roll fires that cycle. |
-| Leave one broker down permanently | ✅ | ✅ `--leave-broker-down` | `docker stop` without start |
+| Leave one broker down permanently | ✅ | ✅ `--leave-broker-down` | `SIGTERM` without a restart |
 | **Compose multiple fault *types* in one run** (broker roll **and** topic-chaos, layered) | ✅ (`--topic-chaos` / `--rebalance-mid-roll` overlay a broker roll) | ✅ (A1) broker rolling is the default fault; layer more with `--topic-recreate [N]` / `--reassign-partitions [N]` / `--change-leader [N]` (optional per-N-cycle cadence), `--no-broker-roll` for pure migration | e.g. `--topic-recreate 2 --reassign-partitions 3` rolls brokers every cycle, recreates on even cycles, reassigns on cycle 3. Mirrors chaos.py (rolling implicit, faults layered on). |
 
 **Composition note (methodology fix):** rows above audit whether each fault
@@ -80,8 +80,8 @@ this doc omitted this row and so overstated action-matrix parity.
 | Backend | librdkafka | Ours |
 |---|---|---|
 | Native client | ✅ (C, in-proc-ish) | ✅ Rust in-process |
-| Python binding | — (N/A) | ✅ wired: `--workload consumer:python` starts the python gRPC-server container (auto-selects `multilanguage-tests`) |
-| C binding | ✅ (it *is* C) | ✅ wired: `--workload consumer:c` starts the c gRPC-server container |
+| Python binding | — (N/A) | ✅ wired: `--workload consumer:python` starts the python gRPC server (auto-selects `multilanguage-tests`) |
+| C binding | ✅ (it *is* C) | ✅ wired: `--workload consumer:c` starts the c gRPC server |
 | .NET binding | — | ✅ wired: `--workload consumer:dotnet` / `consumer:dotnet-async` starts the .NET gRPC server (sync / async flavor) |
 | External arbitrary binary | ✅ (spawns any) | ❌ (deliberately not in first cut) |
 | Producer restart accounting | ✅ | N/A — our workloads are in-process, they don't restart |
@@ -168,11 +168,10 @@ are materially behind, and #3/#6 apply to the current (non-share) consumer.
 
 ## 9. Deliberate divergences (not gaps)
 
-- **No Python/trivup runner** — CLAUDE.md §6 (xtask over scripts). Docker
-  `stop`/`kill`/`start` already equals trivup SIGTERM/SIGKILL.
+- **No Python/trivup runner** — CLAUDE.md §6 (xtask over scripts). The
+  harness sends the same SIGTERM/SIGKILL to the broker processes it starts.
 - **In-process Rust workload** instead of a spawned binary — so no
   producer/consumer *restart* accounting is needed (they never restart).
-- **Docker/testcontainers** cluster instead of native processes.
 
 ---
 

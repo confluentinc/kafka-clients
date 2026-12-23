@@ -35,6 +35,9 @@ blocks:
         commands:
           - . .semaphore/job-start.sh
           - ./.semaphore/dependencies.sh
+          # The Kafka test server the soak runs against needs a JDK.
+          - sudo apt install -y openjdk-21-jdk-headless
+          - export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
       jobs:
         - name: "soak-javascript (Linux amd64)"
           commands:

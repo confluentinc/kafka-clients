@@ -30,7 +30,8 @@ the failing partition is paused or sought past
 partition back after each failure (``confluent_kafka/consumer/_poll.py:176-185``)
 and returns the other partition's records between the errors. The first test
 asserts what the client does; the second, a strict xfail, Java's behaviour, a
-deviation for the owner to decide. Skips without Docker (``kafka_broker``)."""
+deviation for the owner to decide. Needs the Kafka test
+server (``kafka_broker``)."""
 
 from __future__ import annotations
 
