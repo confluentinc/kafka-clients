@@ -216,7 +216,11 @@ async function retryUnknown(call) {
         .createPartitions({ newPartitions: { [topic]: NewPartitions.increaseTo(3) } })
         .all()
         .get();
-      const grown = await retryUnknown(() => present(admin.describeTopics([topic]).allTopicNames()));
+      // The broker learns of the new partition a little after the controller accepted it.
+      const grown = await retryUntil(
+        () => present(admin.describeTopics([topic]).allTopicNames()),
+        (topics) => topics.get(topic)?.partitions.length === 3,
+      );
       assert.equal(grown.get(topic)?.partitions.length, 3);
 
       const records = new TopicPartitionMap([[new TopicPartition({ topic, partition: 0 }), RecordsToDelete.beforeOffset(0n)]]);
@@ -492,6 +496,9 @@ async function retryUntil(call, accept) {
         .get();
       const tp0 = new TopicPartition({ topic, partition: 0 });
       const tp1 = new TopicPartition({ topic, partition: 1 });
+
+      // The broker refuses offsets for a topic it does not know yet.
+      await retryUnknown(() => present(admin.describeTopics([topic]).allTopicNames()));
 
       // An empty group: its offsets can be altered, which creates it.
       const altered = admin.alterConsumerGroupOffsets({

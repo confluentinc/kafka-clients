@@ -2305,12 +2305,13 @@ const VALUE_FAILED = /^Node-API call failed: converting an admin future's answer
 const CLOSE_FAILED = /^Node-API call failed: converting a close's answer \(/;
 
 /**
- * Turns the event loop until the future is done, for 10 s at most.
+ * Turns the event loop until the future is done, for 5 s at most: less
+ * than the tests' own timeout, so that a failure says what never happened.
  *
  * @param {KafkaFuture<unknown>} future
  */
 async function untilDone(future) {
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 5_000;
   while (!future.isDone() && Date.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
   assert.ok(future.isDone(), 'the future never completed');
 }
@@ -2318,12 +2319,12 @@ async function untilDone(future) {
 /**
  * Turns the event loop until the addon took every failure armed for `step`:
  * each check disarms them and arms those left again, on the JS thread, where
- * the addon takes them. It waits 10 s at most.
+ * the addon takes them. It waits 5 s at most, as untilDone.
  *
  * @param {'error' | 'value'} step
  */
 async function untilTaken(step) {
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const left = native.faultNext(null).length;
     if (left === 0) return;
