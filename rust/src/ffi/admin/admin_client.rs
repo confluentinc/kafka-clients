@@ -38,7 +38,7 @@ use crate::ffi::ffi_guard;
 ///
 /// - `kafka_common_Error_is_kafka_error` (`Failed to create new KafkaAdminClient`, the cause as
 ///   its source) if the bootstrap addresses cannot be resolved or the channel builder cannot be
-///   created.
+///   created (under `Failed to create new NetworkClient`).
 ///
 /// # Errors
 ///
@@ -46,10 +46,10 @@ use crate::ffi::ffi_guard;
 /// KafkaAdminClient`, whose cause is the failure: neither or both of
 /// `bootstrap.servers` and `bootstrap.controllers` are set (a config error, as
 /// Java's `KafkaAdminClient.determineBootstrapType` throws), the bootstrap
-/// addresses cannot be resolved, the channel builder cannot be created, or
-/// `default.api.timeout.ms` is set explicitly below `request.timeout.ms` (a
-/// config error, as Java's `KafkaAdminClient.configureDefaultApiTimeoutMs`
-/// throws).
+/// addresses cannot be resolved, the channel builder cannot be created (under
+/// `Failed to create new NetworkClient`), or `default.api.timeout.ms` is set
+/// explicitly below `request.timeout.ms` (a config error, as Java's
+/// `KafkaAdminClient.configureDefaultApiTimeoutMs` throws).
 ///
 /// # Translation notes
 ///

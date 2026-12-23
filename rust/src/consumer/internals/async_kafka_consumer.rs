@@ -3727,9 +3727,11 @@ where
         // which the builder returns as a `ConfigError` "Failed to create channel
         // builder: …". The missing-argument `IllegalArgumentException`s of
         // `ChannelBuilders.create` cannot be reached from a `ConsumerConfig`,
-        // which always supplies both sub-configs. Same as `KafkaProducer::new`
-        // and `KafkaAdminClient`.
-        ?;
+        // which always supplies both sub-configs. Java builds the channel
+        // builder inside `ClientUtils.createNetworkClient`, whose `catch` wraps
+        // the failure as "Failed to create new NetworkClient". Same as
+        // `KafkaProducer::new` and `KafkaAdminClient`.
+        .map_err(ClientUtils::create_network_client_error)?;
         let mut selector = Selector::with_defaults_and_log_context(
             config.connections_max_idle_ms,
             channel_builder,
@@ -3758,7 +3760,8 @@ where
             // `none` / `rebootstrap`, so `for_name` cannot fail here.
             config.metadata_recovery_rebootstrap_trigger_ms,
             MetadataRecoveryStrategy::for_name(config.metadata_recovery_strategy())
-                .map_err(Error::local_illegal_argument)?,
+                .map_err(Error::local_illegal_argument)
+                .map_err(ClientUtils::create_network_client_error)?,
             log_context.clone(),
         );
         network_client.set_time(Arc::clone(&time));
@@ -3768,13 +3771,17 @@ where
         // `ClientUtils.createNetworkClient(config, bootstrap.servers, ...)` passes
         // `bootstrapConfiguration(config, bootstrapServers)` to the
         // `NetworkClient` constructor (KIP-909,
-        // `org.apache.kafka.clients.consumer.internals.NetworkClientDelegate#supplier`).
-        network_client.set_bootstrap_configuration(ClientUtils::bootstrap_configuration(
-            config.bootstrap_resolve_timeout_ms(),
-            config.client_dns_lookup(),
-            config.retry_backoff_ms(),
-            config.bootstrap_servers(),
-        )?);
+        // `org.apache.kafka.clients.consumer.internals.NetworkClientDelegate#supplier`),
+        // inside the same `try`.
+        network_client.set_bootstrap_configuration(
+            ClientUtils::bootstrap_configuration(
+                config.bootstrap_resolve_timeout_ms(),
+                config.client_dns_lookup(),
+                config.retry_backoff_ms(),
+                config.bootstrap_servers(),
+            )
+            .map_err(ClientUtils::create_network_client_error)?,
+        );
         let mut network_client_delegate_inner = NetworkClientDelegate::new(
             &config,
             network_client,
@@ -9487,8 +9494,10 @@ mod tests {
     }
 
     /// A channel-builder failure (here an unreadable truststore) is Java's
-    /// `ConfigException` (`SslFactory#configure`), the cause of the
-    /// "Failed to construct kafka consumer" wrap.
+    /// `ConfigException` (`SslFactory#configure`), the cause of
+    /// `ClientUtils.createNetworkClient`'s "Failed to create new
+    /// NetworkClient", itself the cause of the "Failed to construct kafka
+    /// consumer" wrap.
     #[tokio::test(flavor = "multi_thread")]
     async fn channel_builder_failure_is_a_config_error() {
         use std::collections::HashMap;
@@ -9520,10 +9529,16 @@ mod tests {
         .expect_err("an unreadable truststore must fail construction");
 
         assert_eq!("Failed to construct kafka consumer", err.message());
-        let cause = err
+        let network_client = err
             .kafka_error()
             .and_then(|e| e.source())
-            .expect("the channel-builder failure is the cause");
+            .expect("the NetworkClient failure is the cause");
+        assert!(matches!(network_client, Error::KafkaError(_)), "{network_client:?}");
+        assert_eq!("Failed to create new NetworkClient", network_client.message());
+        let cause = network_client
+            .kafka_error()
+            .and_then(|e| e.source())
+            .expect("the channel-builder failure is the cause of the NetworkClient failure");
         assert!(cause.is_config_error(), "cause must be a ConfigError, got: {cause:?}");
         assert!(cause.is_kafka_error(), "{cause:?}");
         assert!(
@@ -9534,8 +9549,10 @@ mod tests {
     }
 
     /// A JAAS error keeps Java's class, `IllegalArgumentException`, as the
-    /// cause of the "Failed to construct kafka consumer" wrap, and the
-    /// password of a malformed `sasl.jaas.config` is not in it.
+    /// cause of `ClientUtils.createNetworkClient`'s "Failed to create new
+    /// NetworkClient", itself the cause of the "Failed to construct kafka
+    /// consumer" wrap, and the password of a malformed `sasl.jaas.config` is
+    /// not in it.
     #[tokio::test(flavor = "multi_thread")]
     async fn jaas_failure_is_an_illegal_argument_error() {
         use std::collections::HashMap;
@@ -9573,10 +9590,16 @@ mod tests {
             .expect_err("a malformed sasl.jaas.config must fail construction");
 
             assert_eq!("Failed to construct kafka consumer", err.message());
-            let cause = err
+            let network_client = err
                 .kafka_error()
                 .and_then(|e| e.source())
-                .expect("the JAAS failure is the cause");
+                .expect("the NetworkClient failure is the cause");
+            assert!(matches!(network_client, Error::KafkaError(_)), "{network_client:?}");
+            assert_eq!("Failed to create new NetworkClient", network_client.message());
+            let cause = network_client
+                .kafka_error()
+                .and_then(|e| e.source())
+                .expect("the JAAS failure is the cause of the NetworkClient failure");
             assert!(cause.is_local_illegal_argument_error(), "{cause:?}");
             assert_eq!(message, cause.message());
             assert!(!format!("{err:?} {err}").contains("S3cr3t"), "the error printed the password");
