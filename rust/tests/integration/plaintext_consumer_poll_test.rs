@@ -22,7 +22,7 @@
 //! These tests exercise the consumer **poll path** semantics
 //! (`max.poll.records`, `max.poll.interval.ms`, `poll(Duration::ZERO)`,
 //! `NoOffsetForPartition`, and recovery after a delayed-revocation fence)
-//! against a real 3-broker Kafka 4.2.0 cluster with KIP-848
+//! against a real 3-broker Kafka cluster with KIP-848
 //! (`group.protocol=consumer`) enabled.
 //!
 //! Every test is a multilanguage scenario ([`multilanguage_consumer_test!`]):
@@ -190,18 +190,9 @@ fn cluster_config_with_kip848_3brokers() -> ClusterConfig {
 /// Default `auto.offset.reset=earliest` and `enable.auto.commit=false`
 /// so the tests' explicit `seek` / `commit_sync` calls are the only
 /// offset-state transitions.
-fn consumer_config<F: ConsumerBackendFactory>(
-    ctx: &TestContext,
-    factory: &F,
-    group_id: &str,
-    overrides: &[(&str, &str)],
-) -> HashMap<String, String> {
+fn consumer_config(ctx: &TestContext, group_id: &str, overrides: &[(&str, &str)]) -> HashMap<String, String> {
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),
         ("client.id".to_string(), "integration-test-consumer".to_string()),
@@ -223,7 +214,7 @@ async fn create_consumer<F: ConsumerBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> BytesConsumer {
     factory
-        .create(consumer_config(ctx, factory, group_id, overrides))
+        .create(consumer_config(ctx, group_id, overrides))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }
@@ -237,7 +228,7 @@ async fn create_consumer_with_log<F: ConsumerBackendFactory>(
     overrides: &[(&str, &str)],
 ) -> (BytesConsumer, ConsumerCallbackLog) {
     factory
-        .create_with_callback_log(consumer_config(ctx, factory, group_id, overrides))
+        .create_with_callback_log(consumer_config(ctx, group_id, overrides))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }
@@ -696,9 +687,9 @@ async fn async_consumer_max_poll_interval_ms<F: ConsumerBackendFactory>(ctx: &mu
     create_test_topic(ctx, &topic, 2).await;
 
     // Java's test uses max.poll.interval.ms=1000 (sleeps 3s). The
-    // Rust translation runs against a 3-broker testcontainers cluster
-    // whose first-heartbeat → assignment round-trip latency on a fresh
-    // KIP-848 group can exceed 1000ms, expiring the poll-timer during
+    // Rust translation runs against a 3-broker cluster shared with other
+    // tests, whose first-heartbeat → assignment latency on a fresh
+    // KIP-848 group can exceed 1000ms on a loaded host, expiring the poll-timer during
     // the initial join window (Issue 10 in COMMENTS.DONE.1.md). The
     // test's behavioral contract is "fence-rejoin after the poll
     // interval elapses without a poll" — preserved here by using
@@ -743,7 +734,7 @@ async fn async_consumer_max_poll_interval_ms<F: ConsumerBackendFactory>(ctx: &mu
     // After we extend longer than max.poll a rebalance should be
     // triggered. Java sleeps 3s (max.poll.interval.ms=1000); Rust
     // sleeps 7s (max.poll.interval.ms=5000) — same intent, longer
-    // wall-clock to compensate for broker latency on testcontainers.
+    // wall-clock to compensate for broker latency on a loaded host.
     tokio::time::sleep(Duration::from_secs(7)).await;
 
     // Java: `awaitRebalance` then `assertEquals(2, callsToAssigned)` /

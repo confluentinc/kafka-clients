@@ -24,7 +24,6 @@ using Confluent.Kafka.Consumer;
 using Confluent.Kafka.Performance.Tests;
 
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Confluent.Kafka.IntegrationTests;
 
@@ -42,15 +41,13 @@ public sealed class RebalanceListenerExceptionBrokerTests
     private static readonly TimeSpan s_deadline = TimeSpan.FromSeconds(60);
 
     private readonly KafkaBrokerFixture _broker;
-    private readonly ITestOutputHelper _output;
 
-    public RebalanceListenerExceptionBrokerTests(KafkaBrokerFixture broker, ITestOutputHelper output)
+    public RebalanceListenerExceptionBrokerTests(KafkaBrokerFixture broker)
     {
         _broker = broker;
-        _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Poll_ThrowsAListenersKafkaExceptionAsTheSameInstance()
     {
         string topic = await NewTopicAsync();
@@ -68,7 +65,7 @@ public sealed class RebalanceListenerExceptionBrokerTests
         }
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Poll_ThrowsAListenersKafkaExceptionWithItsPayload()
     {
         string topic = await NewTopicAsync();
@@ -89,7 +86,7 @@ public sealed class RebalanceListenerExceptionBrokerTests
         }
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Poll_WrapsAListenersOtherException()
     {
         string topic = await NewTopicAsync();
@@ -111,7 +108,7 @@ public sealed class RebalanceListenerExceptionBrokerTests
         }
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncPoll_ThrowsAListenersWakeupExceptionAsTheSameInstance()
     {
         string topic = await NewTopicAsync();
@@ -145,7 +142,7 @@ public sealed class RebalanceListenerExceptionBrokerTests
         }
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Unsubscribe_ThrowsAListenersKafkaExceptionAsTheSameInstance()
     {
         string topic = await NewTopicAsync();
@@ -166,31 +163,31 @@ public sealed class RebalanceListenerExceptionBrokerTests
         }
     }
 
-    [SkippableFact]
+    [Fact]
     public Task SubscribeToNoTopics_ThrowsAListenersKafkaExceptionAsTheSameInstance() =>
         AssertAnUnsubscribingCallThrowsTheListenersExceptionAsync(consumer => consumer.Subscribe(Array.Empty<string>()));
 
-    [SkippableFact]
+    [Fact]
     public Task SubscribeToNoTopicsWithAListener_ThrowsTheCurrentListenersKafkaExceptionAsTheSameInstance() =>
         AssertAnUnsubscribingCallThrowsTheListenersExceptionAsync(
             consumer => consumer.Subscribe(Array.Empty<string>(), new RaisingListener()));
 
-    [SkippableFact]
+    [Fact]
     public Task AssignNoPartitions_ThrowsAListenersKafkaExceptionAsTheSameInstance() =>
         AssertAnUnsubscribingCallThrowsTheListenersExceptionAsync(
             consumer => consumer.Assign(Array.Empty<TopicPartition>()));
 
-    [SkippableFact]
+    [Fact]
     public Task AsyncSubscribeToNoTopics_ThrowsAListenersKafkaExceptionAsTheSameInstance() =>
         AssertAnAsyncUnsubscribingCallThrowsTheListenersExceptionAsync(
             consumer => consumer.Subscribe(Array.Empty<string>()));
 
-    [SkippableFact]
+    [Fact]
     public Task AsyncAssignNoPartitions_ThrowsAListenersKafkaExceptionAsTheSameInstance() =>
         AssertAnAsyncUnsubscribingCallThrowsTheListenersExceptionAsync(
             consumer => consumer.Assign(Array.Empty<TopicPartition>()));
 
-    [SkippableFact]
+    [Fact]
     public async Task Close_WrapsAListenersKafkaException()
     {
         string topic = await NewTopicAsync();
@@ -283,7 +280,6 @@ public sealed class RebalanceListenerExceptionBrokerTests
 
     private async Task<string> NewTopicAsync()
     {
-        await _broker.EnsureStartedAsync(_output);
         string topic = "dotnet-listener-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         await _broker.CreateTopicAsync(topic, partitions: 1);
         return topic;
@@ -296,7 +292,7 @@ public sealed class RebalanceListenerExceptionBrokerTests
     private Dictionary<string, object?> Configs() =>
         new Dictionary<string, object?>
         {
-            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["bootstrap.servers"] = _broker.BootstrapServers,
             ["group.protocol"] = "consumer",
             ["group.id"] = "dotnet-listener-" + Guid.NewGuid().ToString("N").Substring(0, 12),
             ["auto.offset.reset"] = "earliest",

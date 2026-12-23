@@ -11,13 +11,8 @@ RUST_PROFILE ?= debug
 # all-features build.
 RUST_BUILD_TARGET = $(if $(filter release-cdylib,$(RUST_PROFILE)),build-cdylib,$(if $(filter release,$(RUST_PROFILE)),build-all-features,devel-build-all-features))
 BUILD_DIR = build
-# The tag of the gRPC image; rust/tests/common/backend_pool.rs reads the same
-# variable. Override it per worktree so concurrent sessions do not share images.
-MULTILANG_IMAGE_TAG ?= dev
-GRPC_IMAGE_TAG ?= confluent-kafka-rust/c-grpc-server:$(MULTILANG_IMAGE_TAG)
-# Native (non-container) gRPC server builds for the multilanguage harness,
-# written under the Rust target dir, where rust/tests/common/backend_pool.rs
-# looks for them in MULTILANG_BACKEND_MODE=native.
+# The gRPC server of the multilanguage harness, written under the Rust target
+# dir, where rust/tests/common/backend_pool.rs looks for it.
 GRPC_NATIVE_DIR = $(RUST_PROJECT_ROOT)/target/grpc-native
 GRPC_PROTO_DIR = $(RUST_PROJECT_ROOT)/multilanguage-test-server/proto
 ARCH := $(shell uname -m)
@@ -41,8 +36,8 @@ selected_run = (cd $(RUST_PROJECT_ROOT) && cargo -q xtask selected-run -C $(CURD
 # Every target builds what it needs first: the Rust library of $(RUST_PROFILE)
 # (rust-lib) and, for the host build, the Unity submodule the unit tests use.
 .PHONY: rust-lib build devel-build test test-unit test-integration test-integration-ssl \
-	test-integration-sasl-ssl test-integration-native verify verify-except-grpc-arm verify-macos producer-perf-test \
-	grpc-image grpc-native clean
+	test-integration-sasl-ssl verify verify-except-grpc-arm verify-macos producer-perf-test \
+	grpc-native clean
 
 # The Rust library and its headers, built by rust/Makefile; a cargo no-op once
 # they are current.
@@ -72,61 +67,27 @@ verify: test
 # their own.
 verify-except-grpc-arm: test-unit
 
-# The macOS gate: the unit tests, then the gRPC multilanguage arm with the gRPC
-# server as a native host process, since the Linux container arm cannot run on
-# macOS.
-verify-macos: test-unit
-	$(MAKE) test-integration-native
+# The macOS gate, the same one.
+verify-macos: test
 
 test-unit: build
 	$(call selected_run,--section c.unit --ctest -C $(CURDIR)/$(BUILD_DIR) -- ctest --output-on-failure {})
 
-# The C-backend arm of the multilanguage suite: build the gRPC server image,
-# then run the `__grpc_c` tests of the Rust harness against it.
-#
-# Cross-arch guard: Dockerfile.grpc COPYs the *host-built*
-# rust/target/$(RUST_PROFILE)/libconfluent_kafka.a (+ confluent_kafka.h) straight into
-# a Linux container and links it with the container's GNU ld. On a non-Linux
-# host that artifact is the wrong object format (Mach-O on macOS), so the image
-# cannot build/link. Cross-compiling host->Linux is out of scope for a dev-box
-# run, so off Linux this SELF-SKIPS with a loud notice and exits 0. It is NOT
-# skipped in CI, which runs on Linux. The skip is honest -- it never claims the
-# container arm passed, only that this host cannot build the Linux image.
-#
-# The image build is invoked *inside* the recipe (rather than as a
-# prerequisite) so the skip also short-circuits the Docker build.
-test-integration: rust-lib
-	@if [ "$$(uname -s)" != "Linux" ]; then \
-		printf '\n========================================================================\n'; \
-		printf 'SKIP C test-integration: host is %s, not Linux.\n' "$$(uname -s)"; \
-		printf '\n'; \
-		printf 'The C gRPC-server image COPYs the host-built\n'; \
-		printf '  rust/target/$(RUST_PROFILE)/libconfluent_kafka.a\n'; \
-		printf 'into a Linux container and links it with GNU ld. On this host that\n'; \
-		printf 'artifact is Mach-O, so the image cannot build/link.\n'; \
-		printf 'This container arm runs only in CI'"'"'s Linux verify-c gRPC arm jobs.\n'; \
-		printf 'Run it natively on this host with: %smake -C c test-integration-native\n' \
-			"$${INTEGRATION_TEST_PROTOCOL:+INTEGRATION_TEST_PROTOCOL=$$INTEGRATION_TEST_PROTOCOL }"; \
-		printf '========================================================================\n\n'; \
-	else \
-		$(call selected_run,--section c.integration -- $(MAKE) -C $(CURDIR) grpc-image) && \
-		$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-c; \
-	fi
+# The C-backend arm of the multilanguage suite: build the gRPC server and the
+# Kafka test server, then run the `__grpc_c` tests of the Rust harness, which
+# runs both as child processes.
+test-integration:
+	$(call selected_run,--section c.integration -- $(MAKE) -C $(CURDIR) grpc-native)
+	$(call selected_run,--section c.integration -- $(MAKE) -C $(RUST_PROJECT_ROOT) test-server)
+	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-c
 
-# The same arm over the SSL / SASL_SSL CONTAINER listeners (CTLSONLY :9100 /
-# CSASLTLS :9101), which INTEGRATION_TEST_PROTOCOL selects
-# (rust/tests/common/test_context.rs); the harness passes the matching TLS and
-# SASL settings to the gRPC server. They inherit the non-Linux skip.
+# The same arm over the SSL / SASL_SSL listeners, which INTEGRATION_TEST_PROTOCOL
+# selects (rust/tests/common/test_context.rs); the harness passes the matching
+# TLS and SASL settings to the gRPC server.
 test-integration-ssl:
 	INTEGRATION_TEST_PROTOCOL=ssl $(MAKE) test-integration
 test-integration-sasl-ssl:
 	INTEGRATION_TEST_PROTOCOL=sasl_ssl $(MAKE) test-integration
-
-# The C arm with the gRPC server as a host process instead of a container
-# (MULTILANG_BACKEND_MODE=native, rust/tests/common/backend_pool.rs): only the
-# broker runs in Docker. Used on macOS; also works on Linux.
-test-integration-native: grpc-native
-	$(MAKE) -C $(RUST_PROJECT_ROOT) test-integration-grpc-c-native
 
 # C producer performance benchmark (opt-in; needs a reachable broker). Same
 # env-var contract as the Rust `producer-perf-test`; select the backend with
@@ -137,20 +98,7 @@ producer-perf-test: RUST_PROFILE = release-cdylib
 producer-perf-test: build
 	./$(BUILD_DIR)/producer_perf_test
 
-# C++ gRPC server image for the multilang test harness. Context is the repo
-# root; it copies libconfluent_kafka.a from rust/target/$(RUST_PROFILE)/.
-# Needs only the Rust artifacts: the Dockerfile runs cmake on
-# grpc_server/ inside the container, so the host-side `build` contributes
-# nothing the image consumes.
-grpc-image: rust-lib
-	docker build \
-		-t $(GRPC_IMAGE_TAG) \
-		--build-arg RUST_PROFILE=$(RUST_PROFILE) \
-		-f $(REPO_ROOT)/c/Dockerfile.grpc \
-		$(REPO_ROOT)
-
-# The C++ gRPC server for the native (host-process) C arm, linked against the
-# host's libconfluent_kafka.a. Requires the gRPC C++ and protobuf development
+# The C++ gRPC server of the C arm, linked against libconfluent_kafka.a. Requires the gRPC C++ and protobuf development
 # packages (headers, protoc, grpc_cpp_plugin, pkg-config) on the host.
 grpc-native: rust-lib
 	cmake -S grpc_server -B $(GRPC_NATIVE_DIR)/c-build -DCMAKE_BUILD_TYPE=Release \

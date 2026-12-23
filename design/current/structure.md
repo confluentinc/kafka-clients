@@ -43,10 +43,10 @@ it needs first: the bindings build the Rust library they link
 (`make -C rust devel-build-all-features`, or the release build), `c/` its Unity
 submodule, `python/` the shared `venv/` it runs in. The root `Makefile` holds
 no single-language target: only those that span several languages (`build`,
-`test`, `verify`, `verify-commit`, `test-integration-perf`,
-`build-grpc-images`) or the whole repository (submodules, git hooks,
-`bump-version`, the test selection). A binding's `test-integration` builds its
-gRPC image(s) and then calls
+`test`, `verify`, `verify-commit`, `test-integration-perf`) or the whole
+repository (submodules, git hooks,
+`bump-version`, the test selection). A binding's `test-integration` builds the
+Kafka test server and its gRPC server(s) and then calls
 `make -C rust test-integration-grpc-{python,c,dotnet}` for the matching arm of
 the multilanguage suite.
 
@@ -75,7 +75,7 @@ rust/src/               # 777 .rs files
 ├── test_alloc_tracker.rs   # #[cfg(test)] only — hot-path allocation budgets
 ├── integration_tests/      # #[cfg(all(test, feature = "integration-tests"))]:
 │                           # api_versions, connection, metadata, ssl_sasl —
-│                           # Docker suites that need crate-private types
+│                           # broker suites that need crate-private types
 │
 ├── admin/              # org.apache.kafka.clients.admin (see below)
 ├── consumer/           # org.apache.kafka.clients.consumer (see below)
@@ -376,7 +376,7 @@ rust/src/ffi/           # feature-gated: --features ffi; 269 files, 2354 exporte
 rust/xtask/ffi-baseline.txt   # burn-down baseline of check-ffi-translation (5 by-design lines)
 
 c/
-├── CMakeLists.txt, Makefile, Dockerfile.grpc, README.md
+├── CMakeLists.txt, Makefile, README.md
 ├── tests/{test_kafka_producer,test_kafka_consumer,test_kafka_admin,
 │          test_mock_producer,test_mock_consumer,test_mock_admin,
 │          test_consumer_callbacks,test_kafka_future,test_serialization,
@@ -395,7 +395,7 @@ python/
 ├── _confluentkafka.c   # hand-written C extension
 ├── tinycthread.{c,h}, c11threads_compat.h   # C11 threads shim (macOS)
 ├── grpc_server.py, grpc_server_async.py, grpc_translate.py, grpc_chaos.py
-├── Dockerfile.grpc, Dockerfile.grpc.async, requirements-grpc{,-tools}.txt
+├── requirements-grpc{,-tools}.txt
 ├── examples/
 ├── test/{unit,integration,static,performance}/, soak/, tools/
 └── setup.py, pyproject.toml, Makefile, README.md
@@ -437,13 +437,15 @@ rust/tests/                  # 59 .rs files across 4 cargo test targets
 │   ├── mod.rs
 │   ├── cluster_config.rs       # ClusterConfig, SecurityMode,
 │   │                           # authorizer_single_broker() fixture
-│   ├── cluster_pool.rs         # process-global pool of shared containers
-│   ├── kafka_cluster.rs        # Docker wrapper (KAFKA_TAG 4.2.0)
+│   ├── cluster_pool.rs         # process-global pool of shared clusters
+│   ├── kafka_test_server.rs    # starts the Java test server, gRPC clients of its API
+│   ├── kafka_cluster.rs        # one cluster of the test server
+│   ├── mock_injector.rs        # mock classes injected into the brokers
 │   ├── backend_factory.rs, backend_pool.rs, admin_backend.rs
 │   ├── multilanguage_{producer,consumer,admin}.rs,
 │   │   multilanguage_{test,consumer_test,admin_test}_macro.rs
 │   ├── callback_log.rs, error_code.rs
-│   └── test_certs.rs, test_context.rs, test_utils.rs
+│   └── test_context.rs, test_utils.rs
 ├── producer/           # target `producer`: main.rs + mock_producer_test.rs
 ├── consumer/           # target `consumer`: main.rs, async_kafka_consumer_test.rs,
 │                       # mock_consumer_test.rs, trait_surface_check.rs,
@@ -453,7 +455,7 @@ rust/tests/                  # 59 .rs files across 4 cargo test targets
 │                       # `cargo xtask chaos` (chaos-fault-injection-harness.md)
 ├── performance/        # target `performance`, `test = false` in Cargo.toml —
 │                       # excluded from plain `cargo test`; run explicitly
-└── integration/        # 27 test files + main.rs, Docker required
+└── integration/        # test files + main.rs, need the Kafka test server
     ├── producer_test.rs, producer_transactions_test.rs
     ├── consumer_test.rs, consumer_topic_creation_test.rs,
     │   plaintext_consumer{,_assign,_callback,_commit,_fetch,_poll,
@@ -591,7 +593,7 @@ everything else to the controller or least-loaded node), and log-dir requests
 fan out per broker. `describe_replica_log_dirs` is built on
 `DescribeLogDirsRequest` and reshaped into current/future-dir `ReplicaLogDirInfo`.
 The log-dirs integration suite drives a real cross-directory replica move
-against a broker fixture with two `KAFKA_LOG_DIRS`.
+against a broker fixture with two log directories.
 
 ## Elections, reassignments, offsets
 

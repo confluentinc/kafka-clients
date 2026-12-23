@@ -299,7 +299,7 @@ impl ChaosConfig {
             return Err(format!("--partitions must be >= 1, got {partitions}"));
         }
         // The harness narrows the count to `u16` for the cluster preset, and a
-        // few dockerised brokers cannot host much more than this anyway.
+        // few brokers on one host cannot host much more than this anyway.
         if partitions > MAX_PARTITIONS {
             return Err(format!("--partitions {partitions} exceeds the limit of {MAX_PARTITIONS}"));
         }
@@ -424,23 +424,13 @@ impl ChaosConfig {
             ));
         }
 
-        // `--security-protocol`: which broker listener every client uses. A
-        // gRPC backend whose server runs in a sibling container reaches the
-        // broker through the container-network twin of that listener, which
-        // every protocol has; a natively launched server uses the host
-        // listeners like the Rust client.
+        // `--security-protocol`: which broker listener every client uses.
         let security_protocol = {
             let raw = env_str(var, "CHAOS_SECURITY_PROTOCOL", "plaintext");
             SecurityProtocol::parse(&raw).ok_or_else(|| {
                 format!("CHAOS_SECURITY_PROTOCOL must be plaintext, ssl, sasl_plaintext or sasl_ssl, got '{raw}'")
             })?
         };
-        // A gRPC workload's backend mode is checked up front, as
-        // `backend_pool` panics on a value it does not know.
-        if workloads.iter().any(|w| w.backend.is_grpc()) {
-            grpc_backends_use_containers(lookup)?;
-        }
-
         // Faults, librdkafka-style: broker rolling is implicit (default-on)
         // unless `--no-broker-roll`. Other faults are layered on via valued
         // flags, each with an optional per-N-cycle cadence (env value = the
@@ -574,7 +564,7 @@ impl ChaosConfig {
             None => None,
         };
         // Brokers are addressed by 1-based node id; an index outside the
-        // cluster would panic inside `BrokerControl::container_id` mid-run, and
+        // cluster would panic inside `BrokerControl` mid-run, and
         // leaving the only broker down leaves nothing to roll.
         if let Some(node) = leave_broker_down {
             if node < 1 || node > brokers {
@@ -990,25 +980,6 @@ fn env_str(var: &dyn Fn(&str) -> Option<String>, key: &str, default: &str) -> St
     var(key).unwrap_or_else(|| default.to_string())
 }
 
-/// Whether the gRPC backends' servers will run in containers, from
-/// `MULTILANG_BACKEND_MODE` with the same rule as `backend_pool::BackendMode`
-/// (unset: containers on Linux, host processes elsewhere). Read here rather
-/// than from `backend_pool`, which only exists with `multilanguage-tests`, so
-/// the check also runs in the config pre-validation pass.
-///
-/// `lookup` is the raw variable source, NOT the empty-as-unset view the rest of
-/// the configuration uses: `backend_pool` reads the variable directly and
-/// panics on an empty value, so an empty value is rejected here rather than
-/// treated as unset.
-fn grpc_backends_use_containers(lookup: &dyn Fn(&str) -> Option<String>) -> Result<bool, String> {
-    match lookup("MULTILANG_BACKEND_MODE").as_deref() {
-        Some("container") => Ok(true),
-        Some("native") => Ok(false),
-        Some(other) => Err(format!("MULTILANG_BACKEND_MODE must be container or native, got '{other}'")),
-        None => Ok(cfg!(target_os = "linux")),
-    }
-}
-
 /// Check that the KRaft controller quorum survives the configured faults.
 ///
 /// Every broker is also a controller voter (`tests/common/kafka_cluster.rs`),
@@ -1302,33 +1273,15 @@ mod tests {
     }
 
     /// A gRPC-backed workload takes the run's security protocol like a Rust
-    /// one, in either backend mode: the brokers' container-network listeners
-    /// cover all four protocols, as the host ones do.
+    /// one.
     #[test]
     fn grpc_workloads_accept_every_protocol_their_listeners_cover() {
         let workloads = ("CHAOS_WORKLOADS", "producer:python,consumer:c");
-        for mode in ["container", "native"] {
-            for protocol in ["plaintext", "ssl", "sasl_plaintext", "sasl_ssl"] {
-                let cfg = parse(&[
-                    workloads,
-                    ("CHAOS_SECURITY_PROTOCOL", protocol),
-                    ("MULTILANG_BACKEND_MODE", mode),
-                ])
-                .unwrap_or_else(|e| panic!("{protocol} in {mode} mode should be accepted: {e}"));
-                assert_eq!(cfg.security_protocol, SecurityProtocol::parse(protocol).unwrap());
-            }
+        for protocol in ["plaintext", "ssl", "sasl_plaintext", "sasl_ssl"] {
+            let cfg = parse(&[workloads, ("CHAOS_SECURITY_PROTOCOL", protocol)])
+                .unwrap_or_else(|e| panic!("{protocol} should be accepted: {e}"));
+            assert_eq!(cfg.security_protocol, SecurityProtocol::parse(protocol).unwrap());
         }
-
-        // Rust-only runs never consult the backend mode.
-        parse(&[
-            ("CHAOS_SECURITY_PROTOCOL", "sasl_plaintext"),
-            ("MULTILANG_BACKEND_MODE", "container"),
-        ])
-        .expect("rust workloads connect through the host listeners");
-        assert_eq!(
-            parse_err(&[workloads, ("MULTILANG_BACKEND_MODE", "docker")]),
-            "MULTILANG_BACKEND_MODE must be container or native, got 'docker'"
-        );
     }
 
     /// The .NET backends parse like the other gRPC ones, and an unknown
@@ -1366,21 +1319,16 @@ mod tests {
         assert!(cfg.workloads[1].backend.is_grpc());
     }
 
-    /// A .NET workload takes SASL_PLAINTEXT like the other gRPC ones, in
-    /// either backend mode: a containerised server uses the brokers'
-    /// container-network SASL_PLAINTEXT listener, a native one the host one.
+    /// A .NET workload takes SASL_PLAINTEXT like the other gRPC ones.
     #[test]
-    fn dotnet_workloads_accept_sasl_plaintext_in_both_modes() {
+    fn dotnet_workloads_accept_sasl_plaintext() {
         for workloads in ["producer:rust,consumer:dotnet-async", "producer:dotnet,consumer:rust"] {
-            for mode in ["container", "native"] {
-                let cfg = parse(&[
-                    ("CHAOS_WORKLOADS", workloads),
-                    ("CHAOS_SECURITY_PROTOCOL", "sasl_plaintext"),
-                    ("MULTILANG_BACKEND_MODE", mode),
-                ])
-                .unwrap_or_else(|e| panic!("{workloads} in {mode} mode should be accepted: {e}"));
-                assert_eq!(cfg.security_protocol, SecurityProtocol::SaslPlaintext);
-            }
+            let cfg = parse(&[
+                ("CHAOS_WORKLOADS", workloads),
+                ("CHAOS_SECURITY_PROTOCOL", "sasl_plaintext"),
+            ])
+            .unwrap_or_else(|e| panic!("{workloads} should be accepted: {e}"));
+            assert_eq!(cfg.security_protocol, SecurityProtocol::SaslPlaintext);
         }
     }
 
@@ -1885,21 +1833,6 @@ mod tests {
         .expect("every parameter applies");
         assert!(cfg.unclean && cfg.rebalance_mid_roll);
         assert_eq!((cfg.stop_s, cfg.dwell_s), (8, 3));
-    }
-
-    /// `backend_pool` panics on an empty `MULTILANG_BACKEND_MODE`, so a gRPC
-    /// run rejects it instead of reading it as unset; a Rust-only run never
-    /// consults it.
-    #[test]
-    fn rejects_an_empty_backend_mode_for_grpc_workloads() {
-        assert_eq!(
-            parse_err(&[
-                ("CHAOS_WORKLOADS", "producer:python,consumer:c"),
-                ("MULTILANG_BACKEND_MODE", "")
-            ]),
-            "MULTILANG_BACKEND_MODE must be container or native, got ''"
-        );
-        parse(&[("MULTILANG_BACKEND_MODE", "")]).expect("rust workloads ignore the backend mode");
     }
 
     #[test]

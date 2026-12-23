@@ -10,11 +10,8 @@
 # integration tests. Kept separate from the parent c/CMakeLists.txt so the
 # existing C unit-test build doesn't pull in gRPC / protobuf.
 #
-# Built in two places:
-#   - inside c/Dockerfile.grpc, which stages the default layout below
-#     (libconfluent_kafka.a in lib/, the header in include/, protos in proto/);
-#   - natively on the host by `make -C c grpc-native`, which passes
-#     RUST_LIB_DIR, RUST_INCLUDE_DIR and PROTO_DIR to point at the repo tree.
+# Built by `make -C c grpc-native`, which passes RUST_LIB_DIR, RUST_INCLUDE_DIR
+# and PROTO_DIR.
 
 cmake_minimum_required(VERSION 3.16)
 project(kafka_grpc_server LANGUAGES CXX)
@@ -23,7 +20,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Default to the locations the Dockerfile stages; the native build overrides them.
+# The make target overrides these defaults.
 set(RUST_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib" CACHE PATH "libconfluent_kafka location")
 set(RUST_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" CACHE PATH "C FFI header dir")
 # All four protos are generated; consumer_service.proto and

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! The final read-back done by Apache Kafka's Java client instead of the Rust
-//! one: `kafka-console-consumer.sh`, run in a broker container, reads every
-//! topic from the start (read_committed) and each record it prints goes to the
+//! one: Java's `ConsoleConsumer`, run by the test server, reads every topic
+//! from the start (read_committed) and each record it prints goes to the
 //! [`Ledger`] exactly as a Rust-read record does, so the Java client is held
 //! to every check of a run: digest, exact count, order, aborted transactions.
 //!
@@ -24,6 +24,7 @@
 //! field can then hold a tab (the field separator), a newline or the header
 //! separator (`\x1f`), and each one is decoded back to its exact bytes.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use confluent_kafka::common::header::{RecordHeader, RecordHeaders};
@@ -31,12 +32,11 @@ use confluent_kafka::consumer::{ConsumerRecord, ConsumerRecordOptionsBuilder};
 
 use super::checker::{Event, Ledger};
 use super::workload::TopicSpec;
+use crate::common::kafka_test_server::KafkaTestServer;
 
-/// Where the Java console consumer runs: a broker container, and the
-/// bootstrap servers it reaches the brokers at from inside it.
+/// The cluster the Java console consumer reads.
 #[derive(Clone, Debug)]
 pub struct JavaReader {
-    pub container: String,
     pub bootstrap: String,
 }
 
@@ -54,50 +54,56 @@ pub async fn java_final_read_back(reader: &JavaReader, topics: &[TopicSpec], led
     let mut complete = true;
     for topic in topics {
         let deserializer = "org.apache.kafka.common.serialization.BytesDeserializer";
-        // `stdout.encoding`: header keys are printed as strings (`hé`).
-        let script = format!(
-            "KAFKA_OPTS=-Dstdout.encoding=UTF-8 timeout 600 /opt/kafka/bin/kafka-console-consumer.sh \
-             --bootstrap-server {bootstrap} --topic {name} --from-beginning \
-             --isolation-level read_committed --timeout-ms {idle} \
-             --property print.timestamp=true --property print.partition=true \
-             --property print.offset=true --property print.headers=true --property print.key=true \
-             --property key.deserializer={deserializer} --property value.deserializer={deserializer} \
-             --property headers.deserializer={deserializer} \
-             --property headers.separator=$'\\x1f' --property null.literal='{NULL_LITERAL}'",
-            bootstrap = reader.bootstrap,
-            name = topic.name,
-            idle = IDLE_TIMEOUT.as_millis(),
-        );
-        let container = reader.container.clone();
-        let output = tokio::task::spawn_blocking(move || {
-            std::process::Command::new("docker")
-                .args(["exec", &container, "bash", "-c", &script])
-                .output()
-        })
-        .await
-        .expect("docker exec task");
-        let output = match output {
-            Ok(output) if output.status.success() => output,
-            Ok(output) => {
-                ledger.event(
-                    Event::ConsumerError,
-                    format!(
-                        "Java read-back of {}: {}: {}",
-                        topic.name,
-                        output.status,
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
-                );
-                complete = false;
-                continue;
-            },
-            Err(e) => {
-                ledger.event(Event::ConsumerError, format!("Java read-back of {}: {e}", topic.name));
-                complete = false;
-                continue;
-            },
-        };
-        for line in output.stdout.split(|b| *b == b'\n') {
+        let idle = IDLE_TIMEOUT.as_millis().to_string();
+        let properties = [
+            "print.timestamp=true".to_string(),
+            "print.partition=true".to_string(),
+            "print.offset=true".to_string(),
+            "print.headers=true".to_string(),
+            "print.key=true".to_string(),
+            format!("key.deserializer={deserializer}"),
+            format!("value.deserializer={deserializer}"),
+            format!("headers.deserializer={deserializer}"),
+            "headers.separator=\x1f".to_string(),
+            format!("null.literal={NULL_LITERAL}"),
+        ];
+        let mut args = vec![
+            "--bootstrap-server",
+            &reader.bootstrap,
+            "--topic",
+            &topic.name,
+            "--from-beginning",
+            "--isolation-level",
+            "read_committed",
+            "--timeout-ms",
+            &idle,
+        ];
+        for property in &properties {
+            args.extend(["--property", property]);
+        }
+        let output = KafkaTestServer::get()
+            .run_tool(
+                "org.apache.kafka.tools.consumer.ConsoleConsumer",
+                &args,
+                Vec::new(),
+                HashMap::new(),
+                Duration::from_secs(600),
+            )
+            .await;
+        if output.exit_code != 0 {
+            ledger.event(
+                Event::ConsumerError,
+                format!(
+                    "Java read-back of {}: exit code {}: {}",
+                    topic.name,
+                    output.exit_code,
+                    output.stderr.trim()
+                ),
+            );
+            complete = false;
+            continue;
+        }
+        for line in output.stdout.lines().map(str::as_bytes) {
             // The tool also prints notices (a deprecated option) on stdout.
             if !line.starts_with(b"CreateTime:") {
                 continue;

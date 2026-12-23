@@ -904,7 +904,7 @@ fn coverage_lcov() -> anyhow::Result<()> {
 /// environment of `cargo llvm-cov show-env`, in its target directory, and the
 /// report is made afterwards.
 fn coverage_all() -> anyhow::Result<()> {
-    println!("Running full test coverage (unit + integration, requires Docker)...");
+    println!("Running full test coverage (unit + integration, requires a JDK)...");
     fs::create_dir_all("coverage")?;
     let target_dir = env::current_dir()?.join("target").join("llvm-cov-target");
     let target_env = [("CARGO_TARGET_DIR".to_owned(), target_dir.display().to_string())];
@@ -951,11 +951,11 @@ fn coverage_all() -> anyhow::Result<()> {
 }
 
 fn test_multilanguage() -> anyhow::Result<()> {
-    println!("Running multilanguage integration tests (requires Docker)...");
-    println!("This builds the python + c gRPC server images, then runs");
+    println!("Running multilanguage integration tests (requires a JDK)...");
+    println!("This builds the python + c gRPC servers, then runs");
     println!("`cargo test --features integration-tests,multilanguage-tests`.");
-    // Delegated to python/Makefile and c/Makefile, which keep the image-build
-    // steps and build what the images copy first.
+    // Delegated to python/Makefile and c/Makefile, which build the
+    // gRPC servers and the Kafka test server first.
     run_command("make", &["-C", "../python", "test-integration"])?;
     run_command("make", &["-C", "../c", "test-integration"])
 }
@@ -1001,9 +1001,8 @@ fn producer_perf_test() -> anyhow::Result<()> {
 /// Runs the long-running data-integrity test (`tests/integrity`): by default
 /// half an hour of writers and a transactional copier, all at once, read by a
 /// restarting consumer group and checked by a final read-back of every record.
-/// Against the cluster in
-/// `BOOTSTRAP_SERVERS`, or a local three-broker one when it is unset, whose
-/// image tag defaults to Apache Kafka 4.4.0 (`INTEGRATION_TEST_BROKER_TAG`).
+/// It runs against the cluster in `BOOTSTRAP_SERVERS`, or, when it is unset, a
+/// three-broker one of the Kafka test server (`tools/kafka-test-server`).
 /// Configure it through environment variables, listed in
 /// `tests/integrity/README.md`; extra arguments go to the test binary.
 fn integrity_test() -> anyhow::Result<()> {
@@ -1029,12 +1028,7 @@ fn integrity_test() -> anyhow::Result<()> {
     .to_vec();
     args.extend(env::args().skip(2));
 
-    let mut command = Command::new("cargo");
-    command.args(&args);
-    if env::var_os("INTEGRATION_TEST_BROKER_TAG").is_none() {
-        command.env("INTEGRATION_TEST_BROKER_TAG", "4.4.0");
-    }
-    let status = command.status()?;
+    let status = Command::new("cargo").args(&args).status()?;
     if !status.success() {
         anyhow::bail!("Command failed: cargo {}", args.join(" "));
     }
@@ -1045,7 +1039,7 @@ fn integrity_test() -> anyhow::Result<()> {
 /// consumer), the single-command entry point at parity with librdkafka's
 /// `chaos.py`.
 ///
-/// It stands up a dedicated Docker cluster and stops/kills/restarts its
+/// It stands up a dedicated cluster of broker processes and stops/kills/restarts its
 /// brokers, so it is slow, destructive, and excluded from the default sweep
 /// (`test = false` + `#[ignore]`). CLI flags are translated to `CHAOS_*`
 /// environment variables and forwarded to the `chaos_run` test (the same
@@ -1072,7 +1066,7 @@ fn chaos() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("🔥 Running chaos / fault-injection runner (Docker required)...");
+    println!("🔥 Running chaos / fault-injection runner (JDK required)...");
     println!("   Slow and destructive to its own cluster; not part of `cargo test`.");
 
     // `--repeat N` is an xtask-level loop control (the chaos_until_fail.sh
@@ -1210,9 +1204,8 @@ only once (except --workload).
                          connect through: plaintext (default) | ssl |
                          sasl_plaintext | sasl_ssl. SSL trusts the cluster CA;
                          SASL is PLAIN as admin/admin-secret. Applies to
-                         every backend (sasl_plaintext is unavailable to a
-                         containerised gRPC server); the harness's own admin
-                         stays on PLAINTEXT
+                         every backend; the harness's own admin stays on
+                         PLAINTEXT
   --rps N                producer target records/sec, 0 = max (1000)
   --stop-s N             seconds a broker stays down per roll (5)
   --up-wait-s N          max seconds to wait for a restarted broker to become
@@ -1650,7 +1643,7 @@ fn parse_chaos_flags(raw: &[String]) -> anyhow::Result<Vec<(String, String)>> {
 }
 
 /// SIGHUP, SIGINT and SIGTERM, recorded instead of ending the process, so the
-/// chaos tasks can stop the run they started — its Docker cluster included —
+/// chaos tasks can stop the run they started — its broker processes included —
 /// before they exit. std has no signal API and xtask takes no `libc`
 /// dependency, so `signal(3)` is declared directly; the three numbers are the
 /// same on Linux and macOS. `exec` resets a caught signal to its default, so
@@ -1834,8 +1827,7 @@ const SMOKE_MAIN_RS: &str = include_str!("../smoke/main.rs");
 const SMOKE_MAIN_RS_PATH: &str = "xtask/smoke/main.rs";
 /// Edition of the generated smoke project.
 const SMOKE_EDITION: &str = "2024";
-/// Broker image started by `--with-broker`. It must match the image and tag used
-/// by the integration tests (`KAFKA_TAG` in `tests/common/kafka_cluster.rs`).
+/// Broker image started by `--with-broker`.
 const SMOKE_KAFKA_IMAGE: &str = "apache/kafka:4.2.0";
 /// Maximum time `--with-broker` waits for the broker to report that it has started.
 const SMOKE_BROKER_STARTUP: std::time::Duration = std::time::Duration::from_secs(120);
@@ -2931,9 +2923,9 @@ fn print_help() {
   lint-fix        Run clippy and automatically fix what it can
   coverage        Run unit test coverage (HTML report)
   coverage-lcov   Run unit test coverage (lcov for CI)
-  coverage-all    Run all test coverage including integration (requires Docker)
-  test-multilanguage  Run producer integration tests against rust/python/c backends (requires Docker)
-  producer-perf-test  Run the env-driven producer performance benchmark (requires Docker or BOOTSTRAP_SERVERS)
+  coverage-all    Run all test coverage including integration (requires a JDK)
+  test-multilanguage  Run producer integration tests against rust/python/c backends (requires a JDK)
+  producer-perf-test  Run the env-driven producer performance benchmark (requires a JDK or BOOTSTRAP_SERVERS)
   package-check   Package the crate as the crates.io release does (without ffi-macros), validate
                   its contents and its 3 MiB size limit, then build and run the offline smoke
                   test (xtask/smoke/main.rs) in a new project that depends on it. Packaging
@@ -3015,7 +3007,7 @@ fn print_help() {
                                      the entries (`<ctest>` or `<ctest>:<function>`) going to
                                      them in $C_TEST_FILTER; with --dotnet for a `dotnet test
                                      --filter` on the names, and-ed with EXPR
-  chaos           Flag-driven chaos / fault-injection runner for producer + consumer (requires Docker)
+  chaos           Flag-driven chaos / fault-injection runner for producer + consumer (requires a JDK)
                     e.g. cargo xtask chaos --brokers 3 --cycles 3 --unclean \
                              --workload producer:rust --workload consumer:rust
                     --scenario NAME runs a named #[ignore] smoke test instead;
@@ -3023,7 +3015,7 @@ fn print_help() {
                     `cargo xtask chaos --help` lists every flag
   chaos-matrix    Run every scenario of a matrix file across security protocols and
                   message sizes, one after another, saving each run's logs and
-                  reports and keeping a running summary (requires Docker)
+                  reports and keeping a running summary (requires a JDK)
                     e.g. cargo xtask chaos-matrix --matrix my-matrix.txt \
                              --protocols plaintext,ssl,sasl_ssl --msg-sizes 100,1048576 --rps 1000
                     --out DIR (default target/chaos-matrix/<matrix name>; re-running resumes)
@@ -3041,7 +3033,7 @@ fn print_help() {
                   cycle, pass/fail counts, recent results, failures, time estimate
                     e.g. cargo xtask chaos-matrix-status --watch 30
                     --out DIR (default: the most recently active matrix)
-  transactional-producer-perf-test  Run the env-driven transactional producer performance benchmark (requires Docker or BOOTSTRAP_SERVERS)
+  transactional-producer-perf-test  Run the env-driven transactional producer performance benchmark (requires a JDK or BOOTSTRAP_SERVERS)
   perf-cloud      Run the producer, transactional and consumer performance harnesses
                   against a remote SASL_SSL cluster (e.g. Confluent Cloud) and compare the clients:
                   list / check / build / run; `cargo xtask perf-cloud help` lists the flags

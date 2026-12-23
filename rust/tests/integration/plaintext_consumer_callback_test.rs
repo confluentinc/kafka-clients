@@ -175,7 +175,7 @@ async fn create_consumer<F: ConsumerBackendFactory>(
     group_id: &str,
 ) -> (BytesConsumer, ConsumerCallbackLog) {
     factory
-        .create_with_callback_log(consumer_config_for(factory, ctx, group_id))
+        .create_with_callback_log(consumer_config_for(ctx, group_id))
         .await
         .unwrap_or_else(|e| panic!("{} backend: create consumer: {e}", factory.name()))
 }

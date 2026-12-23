@@ -70,17 +70,17 @@ type BytesConsumer = dyn DynConsumer<Vec<u8>, Vec<u8>>;
 
 /// Cluster config with broker-side `auto.create.topics.enable` toggled.
 /// The cluster pool keys on `ClusterConfig`, so the `true` and `false`
-/// variants get distinct containers — mirroring Java's two
+/// variants get distinct clusters — mirroring Java's two
 /// `ClusterConfig.defaultBuilder()` entries from `autoCreateTopicsConfigs`.
 fn cluster_config_auto_create(broker_allows: bool) -> ClusterConfig {
     let mut props = BTreeMap::new();
     props.insert(
-        "KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS".to_string(),
+        "group.coordinator.rebalance.protocols".to_string(),
         "classic,consumer".to_string(),
     );
-    props.insert("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR".to_string(), "1".to_string());
+    props.insert("offsets.topic.replication.factor".to_string(), "1".to_string());
     props.insert(
-        "KAFKA_AUTO_CREATE_TOPICS_ENABLE".to_string(),
+        "auto.create.topics.enable".to_string(),
         if broker_allows { "true" } else { "false" }.to_string(),
     );
     ClusterConfig::with_properties(props)
@@ -93,11 +93,7 @@ async fn make_consumer<F: ConsumerBackendFactory>(
     allow_auto_create: bool,
 ) -> Box<BytesConsumer> {
     let mut props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap())
-                .to_string(),
-        ),
+        ("bootstrap.servers".to_string(), ctx.protocol_bootstrap_servers().to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("group.id".to_string(), group_id.to_string()),
         ("client.id".to_string(), "integration-test-consumer".to_string()),

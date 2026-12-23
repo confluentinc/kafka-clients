@@ -25,7 +25,6 @@ using Confluent.Kafka.Performance.Tests;
 
 using Confluent.Kafka.Producer;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Confluent.Kafka.IntegrationTests;
 
@@ -47,15 +46,13 @@ public sealed class SerdeConfigCreateBrokerTests
     private static readonly TimeSpan s_poll = TimeSpan.FromSeconds(0.5);
 
     private readonly KafkaBrokerFixture _broker;
-    private readonly ITestOutputHelper _output;
 
-    public SerdeConfigCreateBrokerTests(KafkaBrokerFixture broker, ITestOutputHelper output)
+    public SerdeConfigCreateBrokerTests(KafkaBrokerFixture broker)
     {
         _broker = broker;
-        _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task KafkaProducerAndKafkaConsumer_BuiltFromTheirConfigurationAlone_RoundTripARecord()
     {
         string topic = await TopicAsync();
@@ -78,7 +75,7 @@ public sealed class SerdeConfigCreateBrokerTests
         AssertRoundTrip(calls, record);
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task AsyncKafkaProducerAndAsyncKafkaConsumer_BuiltFromTheirConfigurationAlone_RoundTripARecord()
     {
         string topic = await TopicAsync();
@@ -151,7 +148,6 @@ public sealed class SerdeConfigCreateBrokerTests
 
     private async Task<string> TopicAsync()
     {
-        await _broker.EnsureStartedAsync(_output);
         string topic = "dotnet-serde-config-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         await _broker.CreateTopicAsync(topic, partitions: 1);
         return topic;
@@ -160,7 +156,7 @@ public sealed class SerdeConfigCreateBrokerTests
     private Dictionary<string, object?> ProducerConfigs() =>
         new Dictionary<string, object?>
         {
-            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["bootstrap.servers"] = _broker.BootstrapServers,
             ["key.serializer.encoding"] = "UTF-16LE",
             ["value.serializer.encoding"] = "UTF-16BE",
         };
@@ -168,7 +164,7 @@ public sealed class SerdeConfigCreateBrokerTests
     private Dictionary<string, object?> ConsumerConfigs() =>
         new Dictionary<string, object?>
         {
-            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["bootstrap.servers"] = _broker.BootstrapServers,
             ["group.protocol"] = "consumer",
             ["group.id"] = "dotnet-serde-config-" + Guid.NewGuid().ToString("N").Substring(0, 12),
             ["auto.offset.reset"] = "earliest",

@@ -16,7 +16,7 @@
 #
 # The helpers of the Windows scripts of semaphore.yml (build-dotnet-native.ps1,
 # verify-dotnet-windows.ps1, test-nupkg.ps1), dot-sourced by each: running native commands,
-# verified downloads, retries, and the .NET install of one platform. Windows PowerShell 5.1, the
+# verified downloads, retries, the .NET install of one platform and the JDK install. Windows PowerShell 5.1, the
 # shell of the Windows agents.
 
 $ErrorActionPreference = 'Stop'
@@ -95,4 +95,23 @@ function Install-DotNet {
     $dotnet = Join-Path $root 'dotnet.exe'
     Invoke-Native $dotnet @('--info') | Out-Host
     return $dotnet
+}
+
+# Installs the JDK that builds and runs the Kafka test server (tools/kafka-test-server), and points
+# this process at it. A JDK, not a JRE: the server compiles the tests' mock interceptors.
+function Install-Jdk {
+    $version = '21.0.13.1_2'
+    $root = Join-Path $ToolsDir "jdk-$version"
+    if (-not (Test-Path $root)) {
+        $zip = Join-Path $ToolsDir "jdk-$version.zip"
+        Invoke-Retry {
+            Get-VerifiedDownload -Path $zip `
+                -Uri "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_$version.zip" `
+                -Sha256 'bbebea1469996b276683c9299c227b294f85c847039c82633218186a4ad4fbf2'
+        }
+        Expand-Archive -Path $zip -DestinationPath $root -Force
+    }
+    # The archive holds one directory, named after the version.
+    $env:JAVA_HOME = (Get-ChildItem -Directory $root | Select-Object -First 1).FullName
+    Invoke-Native (Join-Path $env:JAVA_HOME 'bin\java.exe') @('-version')
 }

@@ -40,9 +40,9 @@ const SELECTOR_MAX_POLL_ITERATIONS: usize = 100;
 ///
 /// PLAINTEXT uses a plain channel. For SSL and SASL_SSL the broker certificate
 /// is trusted through the cluster CA and hostname verification stays at its
-/// default (enabled), since the certificate's SANs cover `127.0.0.1`,
-/// `localhost` and the broker container names. SASL_SSL authenticates with
-/// SASL/PLAIN as `admin` / `admin-secret`.
+/// default (enabled), since the certificate's SANs cover `127.0.0.1` and
+/// `localhost`. SASL_SSL authenticates with SASL/PLAIN as `admin` /
+/// `admin-secret`.
 ///
 /// The `ssl.*` / `sasl.*` settings are the ones [`TestContext::apply_security`]
 /// gives every client this run, parsed the way a client parses them: the
