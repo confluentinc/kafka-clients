@@ -754,16 +754,16 @@ async fn async_consumer_async_commit<F: ConsumerBackendFactory>(ctx: &mut TestCo
     // Java pre-creates the GROUP_METADATA_TOPIC_NAME (offsets) topic up front to
     // prevent transient RetriableCommitFailed errors during the async commits
     // below (`org.apache.kafka.clients.consumer.PlaintextConsumerCommitTest#testAsyncCommit`).
-    // This test uses a
-    // `committed()` query instead: it discovers the coordinator and makes the
-    // broker create the offsets topic, so the five async commits all succeed
-    // rather than racing coordinator load. The topic is not created explicitly
-    // because the cluster is pooled and its group coordinator is shared with
-    // other tests.
-    let _ = consumer
-        .committed(std::slice::from_ref(&tp))
+    // This test makes a synchronous commit instead, on the partition it does not
+    // check: it is retried until the coordinator has loaded the group and knows
+    // the new topic, which `create_test_topic` awaits on the partition leaders
+    // only. The offsets topic is not created explicitly because the cluster is
+    // pooled and its group coordinator is shared with other tests.
+    let ready = TopicPartition::new(topic.clone(), 1);
+    consumer
+        .commit_sync_with_offsets(HashMap::from([(ready, OffsetAndMetadata::new(0).expect("OffsetAndMetadata"))]))
         .await
-        .unwrap_or_else(|e| panic!("{backend} backend: committed (coordinator readiness) should succeed: {e}"));
+        .unwrap_or_else(|e| panic!("{backend} backend: commit_sync (coordinator readiness) should succeed: {e}"));
 
     let count = 5;
     for i in 1..=count {

@@ -1646,8 +1646,7 @@ on are `DECISIONS.md` entries 56 to 61. What this binding adds:
   `read_uncommitted`, and the committed offsets with its `committed()`; the
   admin client checks what no reader sees, `describeTransactions` for the
   coordinator's state after a close and `fenceProducers` for fencing (entry
-  57). The scratch broker's PLAINTEXT listener is on the published port
-  (entry 60).
+  57).
 - **The gRPC server** serves the five RPCs (`grpc-server/grpc_server.js`),
   each `await producer.<call>()`, an error going out through
   `kafkaErrorToProto`; `SendOffsetsToTransaction` reads its
@@ -2095,8 +2094,8 @@ binding:
   `javascript/` is mirrored read-only to `confluent-kafka-javascript` and
   released from `<major>.<minor>.x` branches.
 - CI runs the binding on Node 22 (every suite), and on Node 24 and Node 26
-  (the static, unit and typing tests, and the broker-backed tests against the
-  scratch broker `test-integration` starts), as the JS conventions ask (CI
+  (the static, unit and typing tests, and the broker-backed tests against a
+  cluster of the Kafka test server, `tools/kafka-test-server`), as the JS conventions ask (CI
   on Node 22, 24 and 26, Q73). The gRPC arms and the SSL and SASL_SSL tests
   run on Node 22. CI also runs the unit and broker-backed tests on Bun and on
   Deno (`make test-javascript-bun`, `make test-javascript-deno`), each
