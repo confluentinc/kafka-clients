@@ -544,7 +544,7 @@ The Rust code lives in `rust/`, the bindings in `python/` and `c/`. Run the `car
 - **Check Generated**: `cargo xtask check-generated` (validates generated code formatting only)
 - **Coverage (unit)**: `cargo xtask coverage` (report at rust/coverage/html/index.html)
 - **Coverage (lcov)**: `cargo xtask coverage-lcov` (writes rust/coverage/lcov.info)
-- **Coverage (all tests)**: `cargo xtask coverage-all` (requires Docker)
+- **Coverage (all tests)**: `cargo xtask coverage-all` (requires a JDK)
 
 ## Definition of Done
 Follow the DoD described in [definition-of-done.md](.claude/rules/definition-of-done.md).
