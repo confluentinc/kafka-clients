@@ -193,7 +193,62 @@ internal static unsafe class ProducerSendMarshal
         return key;
     }
 
+    // A record without headers, or with headers and no timestamp, is built by one constructor call; only a record
+    // with both goes through the OptionsBuilder, which the C ABI's constructors do not cover.
     internal static IntPtr BuildRecord(in SerializedProducerRecord record, IntPtr key, IntPtr value, ref IntPtr outErr)
+    {
+        List<IHeader>? entries = record.Headers?.Entries;
+        if (entries is null || entries.Count == 0)
+        {
+            return NewRecord(record.Topic, record.Partition ?? -1, record.Timestamp ?? -1, key, value, IntPtr.Zero, ref outErr);
+        }
+
+        if (record.Timestamp is null)
+        {
+            IntPtr headers = IntPtr.Zero;
+            try
+            {
+                if (!BuildHeaders(entries, ref headers, ref outErr))
+                {
+                    return IntPtr.Zero;
+                }
+
+                return NewRecord(record.Topic, record.Partition ?? -1, -1, key, value, headers, ref outErr);
+            }
+            finally
+            {
+                if (headers != IntPtr.Zero)
+                {
+                    DestroyHeaders(headers);
+                }
+            }
+        }
+
+        return BuildRecordWithOptions(in record, key, value, ref outErr);
+    }
+
+    private static IntPtr NewRecord(
+        string topic, int partition, long timestamp, IntPtr key, IntPtr value, IntPtr headers, ref IntPtr outErr)
+    {
+        int capacity = Utf8Marshal.QuestionMarkUtf8.GetMaxByteCount(topic.Length) + 1;
+        if (capacity <= MaxStackStringBytes)
+        {
+            byte* buffer = stackalloc byte[capacity];
+            WriteUtf8(topic, buffer, capacity);
+            return Construct((IntPtr)buffer, partition, timestamp, key, value, headers, ref outErr);
+        }
+
+        using Utf8Marshal.PinnedUtf8String pinned = Utf8Marshal.Pin(topic);
+        return Construct(pinned.Pointer, partition, timestamp, key, value, headers, ref outErr);
+    }
+
+    private static IntPtr Construct(
+        IntPtr topic, int partition, long timestamp, IntPtr key, IntPtr value, IntPtr headers, ref IntPtr outErr) =>
+        headers == IntPtr.Zero
+            ? NativeMethods.ProducerRecordWithPartitionTimestampKey(topic, partition, timestamp, key, value, ref outErr)
+            : NativeMethods.ProducerRecordWithPartitionKeyHeaders(topic, partition, key, value, headers, ref outErr);
+
+    private static IntPtr BuildRecordWithOptions(in SerializedProducerRecord record, IntPtr key, IntPtr value, ref IntPtr outErr)
     {
         IntPtr builder = NativeMethods.ProducerRecordOptionsBuilderNew(ref outErr);
         if (builder == IntPtr.Zero)
@@ -279,6 +334,18 @@ internal static unsafe class ProducerSendMarshal
             return true;
         }
 
+        if (!BuildHeaders(entries, ref headers, ref outErr))
+        {
+            return false;
+        }
+
+        NativeMethods.ProducerRecordOptionsBuilderSetHeaders(builder, headers, ref outErr);
+        return outErr == IntPtr.Zero;
+    }
+
+    // On failure `headers` may still hold the handle, which the caller destroys.
+    private static bool BuildHeaders(List<IHeader> entries, ref IntPtr headers, ref IntPtr outErr)
+    {
         headers = NativeMethods.RecordHeadersNew(ref outErr);
         if (headers == IntPtr.Zero)
         {
@@ -291,12 +358,6 @@ internal static unsafe class ProducerSendMarshal
             AddHeader(view, entries[i], ref outErr);
         }
 
-        if (outErr != IntPtr.Zero)
-        {
-            return false;
-        }
-
-        NativeMethods.ProducerRecordOptionsBuilderSetHeaders(builder, headers, ref outErr);
         return outErr == IntPtr.Zero;
     }
 

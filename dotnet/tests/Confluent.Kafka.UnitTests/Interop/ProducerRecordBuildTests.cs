@@ -28,7 +28,7 @@ using Xunit;
 namespace Confluent.Kafka.UnitTests.Interop;
 
 /// <summary>
-/// The native record the send builds through the record OptionsBuilder, read back: its topic, partition, timestamp,
+/// The native record the send builds, by a constructor or the OptionsBuilder, read back: its topic, partition, timestamp,
 /// key, value and headers, a header's null value as <see langword="null"/>, an empty one as an empty array, and a
 /// non-ASCII or long key decoded unchanged; a record without headers has none.
 /// </summary>
@@ -41,8 +41,10 @@ public sealed class ProducerRecordBuildTests
 
     private static readonly byte[] s_valueWithNul = { 0x01, 0x00, 0xFF };
 
-    [Fact]
-    public void BuildRecord_WithHeaders_ReadsBackEveryFieldAndEachHeaderInOrder()
+    [Theory]
+    [InlineData(42L)]
+    [InlineData(null)]
+    public void BuildRecord_WithHeaders_ReadsBackEveryFieldAndEachHeaderInOrder(long? timestamp)
     {
         RecordHeaders headers = new RecordHeaders();
         headers
@@ -56,14 +58,14 @@ public sealed class ProducerRecordBuildTests
         byte[] value = Bytes("value");
         using NativeBytes keyBytes = new NativeBytes(key);
         using NativeBytes valueBytes = new NativeBytes(value);
-        SerializedProducerRecord record = new SerializedProducerRecord(NonAsciiTopic, 3, 42L, key, value, headers);
+        SerializedProducerRecord record = new SerializedProducerRecord(NonAsciiTopic, 3, timestamp, key, value, headers);
 
         IntPtr native = Build(record, keyBytes.Pointer, valueBytes.Pointer);
         try
         {
             Assert.Equal(NonAsciiTopic, Topic(native));
             Assert.Equal(3, Read(native, RecordNative.Partition));
-            Assert.Equal(42L, Read(native, RecordNative.Timestamp));
+            Assert.Equal(timestamp ?? -1L, Read(native, RecordNative.Timestamp));
             Assert.Equal(keyBytes.Pointer, Read(native, RecordNative.Key));
             Assert.Equal(valueBytes.Pointer, Read(native, RecordNative.Value));
 
@@ -98,6 +100,34 @@ public sealed class ProducerRecordBuildTests
             Assert.Equal(-1L, Read(native, RecordNative.Timestamp));
             Assert.Equal(IntPtr.Zero, Read(native, RecordNative.Key));
             Assert.Equal(IntPtr.Zero, Read(native, RecordNative.Value));
+            Assert.Empty(HeadersOf(native));
+        }
+        finally
+        {
+            Destroy(native);
+        }
+    }
+
+    [Theory]
+    [InlineData(NonAsciiTopic)]
+    [InlineData(null)]
+    public void BuildRecord_WithoutHeaders_ReadsBackEveryField(string? topic)
+    {
+        topic ??= new string('t', 400) + "-é";
+        byte[] key = Bytes("key");
+        byte[] value = Bytes("value");
+        using NativeBytes keyBytes = new NativeBytes(key);
+        using NativeBytes valueBytes = new NativeBytes(value);
+        SerializedProducerRecord record = new SerializedProducerRecord(topic, 3, 42L, key, value, null);
+
+        IntPtr native = Build(record, keyBytes.Pointer, valueBytes.Pointer);
+        try
+        {
+            Assert.Equal(topic, Topic(native));
+            Assert.Equal(3, Read(native, RecordNative.Partition));
+            Assert.Equal(42L, Read(native, RecordNative.Timestamp));
+            Assert.Equal(keyBytes.Pointer, Read(native, RecordNative.Key));
+            Assert.Equal(valueBytes.Pointer, Read(native, RecordNative.Value));
             Assert.Empty(HeadersOf(native));
         }
         finally
