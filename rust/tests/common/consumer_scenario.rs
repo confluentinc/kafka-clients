@@ -28,7 +28,6 @@ use confluent_kafka::common::serialization::ByteArraySerializer;
 use confluent_kafka::consumer::DynConsumer;
 use confluent_kafka::producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord};
 
-use crate::common::backend_factory::ConsumerBackendFactory;
 use crate::common::callback_log::{CallbackLogEntry, ConsumerCallbackLog};
 use crate::common::test_context::TestContext;
 
@@ -37,8 +36,7 @@ pub fn b(s: &str) -> Vec<u8> {
     s.as_bytes().to_vec()
 }
 
-/// Consumer config for the backend under test. `bootstrap` must be reachable
-/// from the backend (container listener for a gRPC backend, host loopback for Rust).
+/// Consumer config for the backend under test.
 pub fn consumer_config(bootstrap: &str, group_id: &str) -> HashMap<String, String> {
     HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap.to_string()),
@@ -50,26 +48,18 @@ pub fn consumer_config(bootstrap: &str, group_id: &str) -> HashMap<String, Strin
     ])
 }
 
-/// [`consumer_config`] for the backend's reachable bootstrap over the run's
-/// selected protocol, with the matching security keys injected. Every backend —
-/// native and gRPC/container alike — connects over the run's protocol; the keys
-/// travel through the gRPC config map to the containerized client.
-pub fn consumer_config_for<F: ConsumerBackendFactory>(
-    factory: &F,
-    ctx: &TestContext,
-    group_id: &str,
-) -> HashMap<String, String> {
-    let mut config = consumer_config(
-        ctx.protocol_bootstrap_servers_for(factory.needs_container_bootstrap()),
-        group_id,
-    );
+/// [`consumer_config`] for the brokers' addresses over the run's selected
+/// protocol, with the matching security keys injected. Every backend, native
+/// and gRPC alike, connects over the run's protocol; the keys travel through
+/// the gRPC config map to a gRPC backend's client.
+pub fn consumer_config_for(ctx: &TestContext, group_id: &str) -> HashMap<String, String> {
+    let mut config = consumer_config(ctx.protocol_bootstrap_servers(), group_id);
     ctx.apply_security(&mut config);
     config
 }
 
-/// Produce `records` to `topic` with a native in-process Rust producer on the
-/// host-loopback bootstrap (the producer always runs in this process), over the
-/// run's selected protocol.
+/// Produce `records` to `topic` with a native Rust producer, always in this
+/// process, over the run's selected protocol.
 pub async fn produce(ctx: &TestContext, topic: &str, records: &[(&str, &str)]) {
     let mut props = HashMap::from([
         ("acks".to_string(), "all".to_string()),

@@ -26,6 +26,7 @@
 #
 # Usage, from the repository root:
 #   .\.semaphore\build-dotnet-native.ps1 -Platform x64|x86 -OutDir <dir> [-RustProfile release|debug]
+#     [-RustTests]
 # Writes <dir>\<rid>\confluent_kafka.dll and <dir>\<rid>\confluent_kafka_bindings.h, the header of
 # that library's C ABI. <dir> must not exist or be empty. The library also stays in
 # rust\target\<triple>\<release-cdylib|debug>, where the library project reads it with
@@ -37,6 +38,8 @@
 # trust store, and no webpki-roots.
 # -RustProfile debug is the library the Linux and macOS binding tests link: the debug
 # all-features build of rust/Makefile's devel-build-all-features, for verify-dotnet-windows.ps1.
+# -RustTests, with -RustProfile debug, also compiles the Rust integration tests, in the same Cargo
+# run: a later one would compile the library again.
 
 param(
     [Parameter(Mandatory = $true)]
@@ -46,7 +49,8 @@ param(
     [string] $OutDir,
     # Not $Profile, which PowerShell already defines.
     [ValidateSet('release', 'debug')]
-    [string] $RustProfile = 'release'
+    [string] $RustProfile = 'release',
+    [switch] $RustTests
 )
 
 . (Join-Path $PSScriptRoot 'windows-tools.ps1')
@@ -55,6 +59,9 @@ $NasmVersion = '2.16.03'
 # nasm.us publishes no checksums; this is the SHA-256 of the archive it served when it was pinned.
 $NasmSha256 = '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
 
+if ($RustTests -and $RustProfile -ne 'debug') {
+    throw '-RustTests needs -RustProfile debug'
+}
 $triple = $WindowsTriples[$Platform]
 $rid = $WindowsRids[$Platform]
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -129,9 +136,12 @@ try {
     $buildArgs = if ($RustProfile -eq 'release') {
         @('--profile', 'release-cdylib', '--no-default-features', '--features', $cdylibFeatures)
     } else {
-        # rust/Makefile's devel-build-all-features without its integration test binary, which no
-        # Windows job runs; the test profile's output directory is debug.
+        # rust/Makefile's devel-build-all-features, with its integration test binary only when asked;
+        # the test profile's output directory is debug.
         @('--all-features', '--profile', 'test', '--lib')
+        if ($RustTests) {
+            '--test', 'integration'
+        }
     }
     Invoke-Retry { Invoke-Native cargo (@('build', '--locked') + $buildArgs + @('--target', $triple)) }
 } finally {

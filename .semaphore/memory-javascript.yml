@@ -8,7 +8,7 @@ name: Memory checks of the JavaScript client
 #     against it with gcc's libasan preloaded into Node;
 #   - `make -C javascript test-memory-mutation`: each mutant of the addon, built
 #     in a scratch copy, must make the memory probes that guard what it breaks
-#     fail (its scratch broker started by the target).
+#     fail (its broker is the Kafka test server's, which the target starts).
 #
 # This pipeline is not part of semaphore.yml, so none of its jobs is listed in
 # REQUIRED_CI_JOBS (create-release-tag.yml): a release does not wait for it.
@@ -43,4 +43,7 @@ blocks:
             - make -C javascript test-asan
         - name: "javascript test-memory-mutation (Linux amd64)"
           commands:
+            # The Kafka test server the probes run against needs a JDK.
+            - sudo apt install -y openjdk-21-jdk-headless
+            - export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
             - make -C javascript test-memory-mutation

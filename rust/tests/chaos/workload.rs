@@ -160,15 +160,8 @@ pub type TopicIds = Arc<std::sync::Mutex<std::collections::HashMap<String, Uuid>
 /// Immutable per-run context handed to every workload.
 #[derive(Clone)]
 pub struct WorkloadContext {
-    /// Client-facing bootstrap (host-mapped ports) for the Rust backend — the
-    /// listener matching the run's `--security-protocol`.
+    /// The addresses of the listener matching the run's `--security-protocol`.
     pub bootstrap: String,
-    /// Container-network bootstrap for the gRPC (python/c) backends when their
-    /// server runs in a sibling container (`MULTILANG_BACKEND_MODE=container`),
-    /// which must reach the broker by container hostname: the CONTAINER
-    /// listener matching the run's `--security-protocol`. A natively launched
-    /// server runs on the host and uses [`Self::bootstrap`] instead.
-    pub container_bootstrap: String,
     /// Client-side security keys for the run's `--security-protocol`
     /// (`workload_config::security_props`); empty for PLAINTEXT. Merged into
     /// every producer / consumer config.
@@ -194,37 +187,10 @@ pub struct WorkloadContext {
 }
 
 impl WorkloadContext {
-    /// Bootstrap appropriate for `backend`: container-internal for a gRPC
-    /// backend whose server runs in a container, host-mapped for the in-process
-    /// Rust backend and for a natively launched gRPC server. Same rule as the
-    /// multilanguage factories' `needs_container_bootstrap`.
-    pub(crate) fn bootstrap_for(&self, backend: Backend) -> &str {
-        if backend.is_grpc() && grpc_uses_containers() {
-            &self.container_bootstrap
-        } else {
-            &self.bootstrap
-        }
-    }
-
     /// The current id of `topic`, or `Uuid::ZERO_UUID` if the harness has not
     /// resolved it.
     pub(crate) fn topic_id_for(&self, topic: &str) -> Uuid {
         topic_id_in(&self.topic_ids, topic)
-    }
-}
-
-/// Whether the gRPC backends' servers run in containers on the cluster's
-/// Docker network (`backend_pool::BackendMode::Container`) rather than as host
-/// processes. Without the `multilanguage-tests` feature there are no gRPC
-/// backends, so the answer is never consulted.
-fn grpc_uses_containers() -> bool {
-    #[cfg(feature = "multilanguage-tests")]
-    {
-        super::common::backend_pool::uses_containers()
-    }
-    #[cfg(not(feature = "multilanguage-tests"))]
-    {
-        false
     }
 }
 
@@ -313,8 +279,7 @@ pub trait Workload {
 }
 
 /// Build a workload from its spec, wiring it to its backend and the shared
-/// ledgers. `broker_network` is the Docker network the chaos cluster runs on —
-/// a gRPC (python/c) backend's server container attaches to it. Async because
+/// ledgers. Async because
 /// starting a gRPC server and opening its channel are async.
 ///
 /// Returns `Err` with a clear message if a gRPC backend is requested without
@@ -323,7 +288,6 @@ pub async fn build_workload(
     spec: &WorkloadSpec,
     ctx: WorkloadContext,
     verifier: Arc<dyn Verifier>,
-    broker_network: &str,
 ) -> Result<Box<dyn Workload>, String> {
     match (spec.role, spec.backend) {
         (Role::Producer, Backend::Rust) => Ok(Box::new(ProducerWorkload {
@@ -338,7 +302,7 @@ pub async fn build_workload(
             ctx,
             verifier,
         })),
-        (_, _) if spec.backend.is_grpc() => build_grpc_workload(spec, ctx, verifier, broker_network).await,
+        (_, _) if spec.backend.is_grpc() => build_grpc_workload(spec, ctx, verifier).await,
         _ => unreachable!("rust backends handled above"),
     }
 }
@@ -348,11 +312,10 @@ async fn build_grpc_workload(
     spec: &WorkloadSpec,
     _ctx: WorkloadContext,
     _verifier: Arc<dyn Verifier>,
-    _broker_network: &str,
 ) -> Result<Box<dyn Workload>, String> {
     Err(format!(
         "workload '{}' needs a gRPC binding backend, which requires the `multilanguage-tests` \
-         feature (and the python/c gRPC-server Docker image). Re-run with \
+         feature (and the binding's gRPC server, built). Re-run with \
          `--features multilanguage-tests`.",
         spec.label()
     ))
@@ -363,14 +326,12 @@ async fn build_grpc_workload(
     spec: &WorkloadSpec,
     ctx: WorkloadContext,
     verifier: Arc<dyn Verifier>,
-    broker_network: &str,
 ) -> Result<Box<dyn Workload>, String> {
     use super::common::backend_pool::{BackendKind, get_or_start};
     use super::remote_workload::RemoteWorkload;
 
-    // Start (or reuse) the backend's gRPC server, attached to the chaos
-    // cluster's Docker network when it runs in a container — exactly as the
-    // multilanguage test harness does — and hand it the whole workload.
+    // Start (or reuse) the backend's gRPC server, as the multilanguage test
+    // harness does, and hand it the whole workload.
     let kind = match spec.backend {
         Backend::Python => BackendKind::Python,
         Backend::PythonAsync => BackendKind::PythonAsync,
@@ -380,7 +341,7 @@ async fn build_grpc_workload(
         Backend::Js => BackendKind::Js,
         Backend::Rust => unreachable!("rust handled by build_workload"),
     };
-    let handle = get_or_start(kind, broker_network).await;
+    let handle = get_or_start(kind).await;
     let channel = handle.untimed_channel().await;
     Ok(Box::new(RemoteWorkload::new(spec.clone(), ctx, verifier, channel)))
 }
@@ -423,7 +384,7 @@ where
 
     async fn run(self: Box<Self>, stop: Arc<AtomicBool>) {
         eprintln!("chaos: starting workload {}", self.label());
-        let bootstrap = self.ctx.bootstrap_for(self.spec.backend).to_string();
+        let bootstrap = self.ctx.bootstrap.clone();
         let producer = self
             .factory
             .create(producer_props(
@@ -807,7 +768,7 @@ where
     }
 
     async fn run(self: Box<Self>, stop: Arc<AtomicBool>) {
-        let bootstrap = self.ctx.bootstrap_for(self.spec.backend).to_string();
+        let bootstrap = self.ctx.bootstrap.clone();
         let label = self.spec.label();
         let mut consumer = self
             .factory
@@ -957,7 +918,6 @@ mod tests {
     fn ctx_with(topic_ids: TopicIds) -> WorkloadContext {
         WorkloadContext {
             bootstrap: String::new(),
-            container_bootstrap: String::new(),
             security: HashMap::new(),
             topic: "t".into(),
             topics: vec!["t".into()],
@@ -977,7 +937,9 @@ mod tests {
     #[tokio::test]
     async fn rebalance_listener_records_each_callback_and_commits_on_revoke() {
         let verifier = Arc::new(ConservationVerifier::new());
-        let mock: MockConsumer<Vec<u8>, Vec<u8>> = MockConsumer::new("earliest").expect("valid auto.offset.reset");
+        let mut mock: MockConsumer<Vec<u8>, Vec<u8>> = MockConsumer::new("earliest").expect("valid auto.offset.reset");
+        // A closed consumer rejects the commit the listener makes on revoke.
+        mock.close().await.expect("close");
         let listener = ChaosRebalanceListener {
             consumer: "consumer-rust-1".into(),
             handle: mock.handle(),
@@ -997,7 +959,7 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(verdict.listener_consumers, 1);
-        // One revoked callback → one commit attempt, which the mock handle rejects.
+        // One revoked callback → one commit attempt, which the closed consumer rejects.
         assert_eq!(verdict.revoke_commit_errors, 1);
         assert_eq!(verdict.commit_errors, 0);
         assert!(

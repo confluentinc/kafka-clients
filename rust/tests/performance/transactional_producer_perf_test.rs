@@ -80,10 +80,9 @@
 //! is fully populated before the clock starts.
 //!
 //! Two documented deviations from the KAFKA_BIN path:
-//!  * In-suite (the ephemeral Docker cluster): seeded in-process by
+//!  * In-suite (the ephemeral test server cluster): seeded in-process by
 //!    `seed_source_topic` (a high-throughput non-transactional producer run before
-//!    the measured clock), because this path must run WITHOUT a Kafka bin dir or
-//!    Java on PATH.
+//!    the measured clock), because this path must run WITHOUT a Kafka bin dir.
 //!  * Fallback (no `KAFKA_BIN`, external broker): the caller is assumed to have
 //!    pre-populated `SOURCE_TOPIC` by equivalent means.
 //!
@@ -127,7 +126,7 @@
 //!
 //! Two ways to run:
 //!
-//! * As part of the integration suite (short, asserted, Docker broker):
+//! * As part of the integration suite (short, asserted, test server broker):
 //!   `cargo test --features integration-tests --test performance -- transactional_producer_perf_test --nocapture`
 //!
 //! * As an env-driven benchmark binary (long runs, external broker):
@@ -145,7 +144,7 @@
 //! | `TXN_MODE`                    | `produce`  | `produce` or `eos`              |
 //! | `SOURCE_TOPIC`                | (unset)    | EOS mode only: topic consumed/transformed (required for `eos`) |
 //! | `GROUP_ID`                    | `<TRANSACTIONAL_ID>-eos-consumer` | EOS consumer group id (shared across producers) |
-//! | `KAFKA_BIN`                   | (unset)    | EOS mode only: dir with `kafka-producer-perf-test.sh`; set => self-seed `SOURCE_TOPIC` (canonical). Unset (external broker) => assume pre-populated |
+//! | `KAFKA_BIN` | (unset)    | EOS mode only: dir with `kafka-producer-perf-test.sh`; set => self-seed `SOURCE_TOPIC` (canonical). Unset (external broker) => assume pre-populated |
 //! | `SEED_THROUGHPUT`             | `-1`       | EOS seed producer `--throughput` (`-1` = peak/unbounded); a positive value caps the seed rate |
 //! | `SEED_COUNT`                  | (sized)    | EOS seed producer `--num-records`; default sized to cover the window (`num_messages`, else `rate×(duration+30)`) |
 //!
@@ -1619,8 +1618,8 @@ async fn run_eos_producer(
 
 /// Seed the source topic with `count` records using a plain (non-transactional),
 /// HIGH-THROUGHPUT producer, so the in-suite EOS run has data to consume. This is
-/// the IN-SUITE-ONLY seeder: the ephemeral Docker path must run without a Kafka
-/// bin dir or Java on PATH, so it cannot use the canonical `KAFKA_BIN` →
+/// the IN-SUITE-ONLY seeder: the in-suite path must run without a Kafka
+/// bin dir, so it cannot use the canonical `KAFKA_BIN` →
 /// `kafka-producer-perf-test.sh` seeding (`spawn_seed_producer`) that every
 /// external-broker run uses (see the module header).
 ///
@@ -1825,7 +1824,7 @@ async fn transactional_producer_perf_test() {
         other => panic!("Unknown TXN_MODE '{other}' (expected 'produce' or 'eos')"),
     };
 
-    // In-suite integration run (no external broker → an ephemeral Docker
+    // In-suite integration run (no external broker → an ephemeral test server
     // cluster): keep it short and rate-limited so it fits the normal test suite.
     if config.bootstrap_servers.is_empty() {
         if std::env::var("TEST_DURATION_SECONDS").is_err() {
@@ -1858,14 +1857,14 @@ async fn transactional_producer_perf_test() {
     let message_size = config.message_size() as u64;
 
     // --- Broker setup ---
-    // A single-broker Docker cluster needs the transaction-state-log topic to be
+    // A single-broker cluster needs the transaction-state-log topic to be
     // creatable with RF=1 (the broker default is 3), otherwise
     // `init_transactions()` cannot find/create a transaction coordinator.
     let in_suite = config.bootstrap_servers.is_empty();
     let (_ctx, bootstrap_servers, topic, source_topic) = if in_suite {
         let mut props = std::collections::BTreeMap::new();
-        props.insert("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR".to_string(), "1".to_string());
-        props.insert("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR".to_string(), "1".to_string());
+        props.insert("transaction.state.log.replication.factor".to_string(), "1".to_string());
+        props.insert("transaction.state.log.min.isr".to_string(), "1".to_string());
         let mut ctx = TestContext::new(ClusterConfig::with_properties(props)).await;
         let topic = ctx.topic(&config.topic_name);
         // EOS needs a distinct (prefixed) source topic in-suite.
@@ -2052,8 +2051,8 @@ async fn transactional_producer_perf_test() {
     if eos_mode {
         let source = source_topic.clone().expect("eos requires a source topic");
         if in_suite {
-            // In-suite EXCEPTION (kept deliberately): the ephemeral Docker path
-            // must run WITHOUT a Kafka bin dir or Java on PATH, so it seeds the
+            // In-suite EXCEPTION (kept deliberately): the in-suite path
+            // must run WITHOUT a Kafka bin dir, so it seeds the
             // source with the in-process non-transactional producer below. This
             // is the one path that does not use the canonical KAFKA_BIN seeder.
             let seed_count = if config.num_messages > 0 {

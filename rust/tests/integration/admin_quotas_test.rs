@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration tests for the admin client-quota RPCs against a real Kafka 4.2.0
+//! Integration tests for the admin client-quota RPCs against a real Kafka
 //! broker.
 //!
 //! Mirrors the describeClientQuotas / alterClientQuotas scenarios in Java's
@@ -434,7 +434,7 @@ async fn client_id_controller_mutation_quota_throttles_only_that_client<F: Admin
     wait_for_value(&setup, &client_id_filter(&throttled_id), &entity, CONTROLLER_MUTATION_RATE, 0.1).await;
 
     let with_client_id = |id: &str| {
-        let mut config = admin_config_for(factory, ctx);
+        let mut config = admin_config_for(ctx);
         config.insert("client.id".to_string(), id.to_string());
         config
     };

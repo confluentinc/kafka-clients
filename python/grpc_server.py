@@ -28,9 +28,8 @@ returning the result over gRPC. See
 design/history/MILESTONE-6/DESIGN-multilanguage-tests.md and
 design/history/Milestone-11/PLAN-multilanguage-admin.md.
 
-The server listens on GRPC_HOST:GRPC_PORT (default 127.0.0.1:50051; the
-Docker image sets GRPC_HOST=0.0.0.0 and the test pool maps 50051 to a
-random host port via testcontainers). GRPC_PORT=0 binds an ephemeral port.
+The server listens on GRPC_HOST:GRPC_PORT (default 127.0.0.1:50051: it is
+unauthenticated). GRPC_PORT=0 binds an ephemeral port.
 
 Sync grpc.server + thread pool is used because the sync clients block the
 calling thread: KafkaProducer completes each KafkaFuture on its
@@ -1678,9 +1677,8 @@ def main():
         stream=sys.stderr,
     )
     port = int(os.environ.get("GRPC_PORT", "50051"))
-    # Defaults to 127.0.0.1 because the server is unauthenticated; the Docker
-    # image sets GRPC_HOST=0.0.0.0 so it is reachable from outside the
-    # container. GRPC_PORT=0 binds an ephemeral port.
+    # Defaults to 127.0.0.1 because the server is unauthenticated. GRPC_PORT=0
+    # binds an ephemeral port.
     host = os.environ.get("GRPC_HOST", "127.0.0.1")
     # A chaos workload's RunProducer / RunConsumer stream holds a worker for the
     # whole run, so the pool must leave room for those plus the unary calls
