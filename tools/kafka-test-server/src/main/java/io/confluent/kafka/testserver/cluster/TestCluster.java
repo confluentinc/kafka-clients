@@ -76,6 +76,7 @@ public final class TestCluster {
     private final Path directory;
     private final Map<Integer, Map<SecurityProtocol, Integer>> extraPorts = new TreeMap<>();
     private final Map<Integer, Integer> plaintextPorts = new HashMap<>();
+    private final List<Integer> kitPorts = new ArrayList<>();
     private KafkaClusterTestKit kit;
     private volatile boolean started;
     private volatile String halt = "";
@@ -105,13 +106,15 @@ public final class TestCluster {
                 }
                 extraPorts.put(node, byProtocol);
             }
+            // The kit opens one PLAINTEXT socket per broker and one CONTROLLER socket per controller.
+            kitPorts.addAll(allocator.reserve(spec.brokers() + spec.controllers()));
             inThreadGroup("start", () -> {
                 TestKitNodes nodes = nodes();
                 KafkaClusterTestKit.Builder builder = new KafkaClusterTestKit.Builder(nodes)
                         // DataDirectory deletes it: the kit fails on Windows' read-only files.
                         .setDeleteOnClose(false);
                 properties().forEach(builder::setConfigProp);
-                kit = builder.build();
+                kit = LoopbackListeners.onPorts(kitPorts, builder::build);
                 kit.format();
                 kit.startup();
                 return null;
@@ -300,6 +303,8 @@ public final class TestCluster {
         }
         extraPorts.values().forEach(ports -> allocator.release(ports.values()));
         extraPorts.clear();
+        allocator.release(kitPorts);
+        kitPorts.clear();
         try {
             DataDirectory.delete(directory);
         } catch (IOException e) {
