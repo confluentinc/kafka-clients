@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::common::Error;
+use crate::common::config::types::Password;
 
 /// One login module of a JAAS login configuration: the module's class name,
 /// its control flag and its options.
@@ -31,6 +32,8 @@ use crate::common::Error;
 /// Its `Debug` prints the number of options, never their names or values: the
 /// values hold the credentials, and a password written unquoted with a space
 /// and an `=` in it parses as two options, so part of it can land in a name.
+/// It prints the module's name as [`Self::printable_login_module_name`] gives
+/// it.
 #[derive(Clone)]
 pub(crate) struct AppConfigurationEntry {
     login_module_name: String,
@@ -69,6 +72,28 @@ impl AppConfigurationEntry {
         &self.login_module_name
     }
 
+    /// Returns the module's name as an error message or a `Debug` may print
+    /// it: the name itself when it is written as a class name (letters,
+    /// digits, `.`, `_` and `$`), and `[hidden]` otherwise.
+    ///
+    /// The JDK has no such method: it prints the name as it is. A quoted first
+    /// token of `sasl.jaas.config` is the module's name whatever it holds, so
+    /// a value that quotes the credentials there would put them in "No
+    /// LoginModule found for …". A name written as a class name, known or
+    /// not, is printed as the JDK prints it. `[hidden]` is the text
+    /// `JaasConfig`'s messages print for a token, `Password.toString()`'s.
+    pub(crate) fn printable_login_module_name(&self) -> &str {
+        let written_as_a_class_name = self
+            .login_module_name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '$'));
+        if written_as_a_class_name {
+            &self.login_module_name
+        } else {
+            Password::HIDDEN
+        }
+    }
+
     /// Returns the module's control flag.
     #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn get_control_flag(&self) -> LoginModuleControlFlag {
@@ -84,7 +109,7 @@ impl AppConfigurationEntry {
 impl fmt::Debug for AppConfigurationEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppConfigurationEntry")
-            .field("login_module_name", &self.login_module_name)
+            .field("login_module_name", &self.printable_login_module_name())
             .field("control_flag", &self.control_flag)
             .field("options", &self.options.len())
             .finish()
@@ -148,5 +173,40 @@ mod tests {
             format!("{entry:?}"),
             "AppConfigurationEntry { login_module_name: \"a.B\", control_flag: Required, options: 3 }"
         );
+    }
+
+    /// A name written as a class name is printed, known or not; any other
+    /// text, which only a quoted first token of `sasl.jaas.config` can be, is
+    /// not, in the printable name and in `Debug`.
+    #[test]
+    fn test_printable_login_module_name() {
+        let entry_named = |name: &str| {
+            AppConfigurationEntry::new(name.to_owned(), LoginModuleControlFlag::Required, HashMap::new()).unwrap()
+        };
+        for name in [
+            "org.apache.kafka.common.security.plain.PlainLoginModule",
+            "com.example.NoSuchModule",
+            "PlainLoginModule",
+            "a.B$C_1",
+            "é.Ünïcode",
+        ] {
+            assert_eq!(entry_named(name).printable_login_module_name(), name);
+        }
+        for name in [
+            "username=u made-up-S3cr3t",
+            "made-up-S3cr3t",
+            "made up",
+            "a/b",
+            "a\"b",
+            " a.B",
+        ] {
+            let entry = entry_named(name);
+            assert_eq!(entry.printable_login_module_name(), "[hidden]", "{name:?}");
+            assert_eq!(entry.get_login_module_name(), name);
+            for rendered in [format!("{entry:?}"), format!("{entry:#?}")] {
+                assert!(!rendered.contains(name), "the name leaked: {rendered}");
+                assert!(rendered.contains("[hidden]"), "{rendered}");
+            }
+        }
     }
 }

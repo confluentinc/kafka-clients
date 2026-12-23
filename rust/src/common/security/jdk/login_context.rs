@@ -41,7 +41,9 @@ use super::login_module::new_login_module;
 /// `login` initializes the module once, then runs its `login`, then its
 /// `commit`, or its `abort` when either fails. A module is found by Java's
 /// class name (`new_login_module`); an unknown name fails `login` with
-/// "No LoginModule found for <name>".
+/// "No LoginModule found for <name>", the name printed as
+/// `AppConfigurationEntry::printable_login_module_name` gives it: `[hidden]`
+/// for a name that is not written as a class name, which the JDK would print.
 pub(crate) struct LoginContext {
     name: String,
     subject: Subject,
@@ -146,7 +148,10 @@ impl LoginContext {
         if self.module.is_none() {
             let name = self.entry.get_login_module_name();
             let Some(mut module) = new_login_module(name) else {
-                return Err(Error::kafka_message(format!("No LoginModule found for {name}")));
+                return Err(Error::kafka_message(format!(
+                    "No LoginModule found for {}",
+                    self.entry.printable_login_module_name()
+                )));
             };
             module.initialize(
                 &self.subject,
@@ -169,7 +174,7 @@ impl fmt::Debug for LoginContext {
         f.debug_struct("LoginContext")
             .field("name", &self.name)
             .field("subject", &self.subject)
-            .field("module", &self.entry.get_login_module_name())
+            .field("module", &self.entry.printable_login_module_name())
             .field("login_called", &self.login_called)
             .finish_non_exhaustive()
     }
@@ -320,5 +325,31 @@ mod tests {
         context.login().unwrap();
         let rendered = format!("{context:?}");
         assert!(!rendered.contains("lc-dbg-user") && !rendered.contains("lc-dbg-made-up"));
+    }
+
+    /// A quoted first token is the module's name whatever it holds. When it
+    /// is not written as a class name, the login's and the logout's errors
+    /// and the context's `Debug` print `[hidden]` in its place, where the JDK
+    /// prints the token.
+    #[test]
+    fn test_unknown_login_module_not_written_as_a_class_name_is_hidden() {
+        for flag in FLAGS {
+            let mut context = context_for(&format!("\"username=lc-user lc-made-up-S3cr3t\" {flag};"));
+            let error = context.login().unwrap_err();
+            assert!(error.is_kafka_error(), "{error:?}");
+            assert_eq!(error.message(), "No LoginModule found for [hidden]");
+            assert_eq!(context.logout().unwrap_err().message(), "No LoginModule found for [hidden]");
+            for rendered in [
+                format!("{error:?}"),
+                error.to_string(),
+                format!("{context:?}"),
+                format!("{context:#?}"),
+            ] {
+                assert!(
+                    !rendered.contains("lc-user") && !rendered.contains("S3cr3t"),
+                    "the module name leaked: {rendered}"
+                );
+            }
+        }
     }
 }
