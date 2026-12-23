@@ -246,6 +246,21 @@ global_job_config:
   # own epilogue (see "CI results" in the header).
 
 blocks:
+  - name: "Trial (macOS arm64)"
+    dependencies: []
+    execution_time_limit:
+      minutes: 20
+    task:
+      agent:
+        machine:
+          type: s1-macos-15-arm64-8
+      prologue:
+        commands:
+          - source ./.semaphore/dependencies-macos.sh
+      jobs:
+        - name: "trial ports (macOS arm64)"
+          commands:
+            - ulimit -n 10000; for i in 1 2 3; do "$JAVA_HOME/bin/java" .semaphore/trial/PortShadow.java; done
   - name: "Verify language bindings (Windows amd64)"
     # The .NET client on Windows, whose package carries a win-x64 and a win-x86
     # library. Each job builds the library of its platform, then runs one suite
