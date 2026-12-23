@@ -4164,7 +4164,12 @@ test("librdkafka and 1.x keys are inert: listed as unused, and linger.ms keeps J
       (e) => {
         assert.equal(/** @type {Error} */ (e).constructor, KafkaError);
         assert.equal(/** @type {Error} */ (e).message, 'Failed to construct kafka producer');
-        const cause = /** @type {Error} */ (e).cause;
+        // Java's ClientUtils#createNetworkClient wraps the channel builder's failure.
+        const networkClient = /** @type {Error} */ (e).cause;
+        assert.ok(networkClient instanceof KafkaError, String(networkClient));
+        assert.equal(networkClient.constructor, KafkaError);
+        assert.equal(networkClient.message, 'Failed to create new NetworkClient');
+        const cause = networkClient.cause;
         assert.ok(cause instanceof ConfigError, String(cause));
         assert.equal(cause.message, message);
         return true;
@@ -4175,7 +4180,9 @@ test("librdkafka and 1.x keys are inert: listed as unused, and linger.ms keeps J
   // Java's SslChannelBuilder#configure builds the SslFactory, which loads the
   // stores, while KafkaProducer#KafkaProducer builds its channel builder, so a
   // store that cannot be loaded fails the construction, never the first
-  // connection; KafkaProducer#KafkaProducer wraps the failure as
+  // connection; ClientUtils#createNetworkClient wraps the failure as
+  // KafkaException("Failed to create new NetworkClient", t), and
+  // KafkaProducer#KafkaProducer wraps that as
   // KafkaException("Failed to construct kafka producer", t).
   test('a missing truststore file fails the construction with the core ConfigError', () => {
     const missing = path.join(dir, 'missing-truststore.pem');
@@ -4285,6 +4292,8 @@ test("librdkafka and 1.x keys are inert: listed as unused, and linger.ms keeps J
     const output = r.stdout + r.stderr;
     // Each channel was reached: the errors and the logs the secrets could be in.
     assert.ok(r.stdout.endsWith('done\n'), r.stdout);
+    // Java's chain: the constructor's error, ClientUtils#createNetworkClient's, then JaasConfig's.
+    assert.ok(r.stdout.includes('construction KafkaError Failed to create new NetworkClient'), r.stdout);
     assert.ok(r.stdout.includes('construction IllegalArgumentError JAAS config entry not terminated by semi-colon'), r.stdout);
     assert.ok(
       r.stdout.includes('construction IllegalArgumentError Login module control flag is not available in the JAAS config'),
