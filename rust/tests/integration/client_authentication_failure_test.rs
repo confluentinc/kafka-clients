@@ -265,10 +265,6 @@ fn malformed_jaas_props(ctx: &TestContext, needs_container_bootstrap: bool) -> H
 /// by `ClientUtils.createNetworkClient`'s bare Kafka error "Failed to create
 /// new NetworkClient", caused by `JaasConfig`'s illegal-argument error, and
 /// that none holds the password.
-///
-/// The gRPC backends report an error's cause one level deep (the proto's
-/// `KafkaErrorCause`), so the JAAS error, the cause of the cause, is asserted
-/// on the Rust backend, which hands over the client's own error.
 fn assert_malformed_jaas_error(backend: &str, err: &Error, message: &str) {
     assert!(
         matches!(err, Error::KafkaError(_)),
@@ -287,13 +283,15 @@ fn assert_malformed_jaas_error(backend: &str, err: &Error, message: &str) {
         "Failed to create new NetworkClient",
         "{backend} backend: {err:?}"
     );
-    if backend == "rust" {
-        let cause = std::error::Error::source(network_client)
-            .and_then(|cause| cause.downcast_ref::<Error>())
-            .unwrap_or_else(|| panic!("the JAAS error is the NetworkClient error's cause: {err:?}"));
-        assert!(cause.is_local_illegal_argument_error(), "{cause:?}");
-        assert_eq!(cause.message(), "JAAS config entry not terminated by semi-colon");
-    }
+    let cause = std::error::Error::source(network_client)
+        .and_then(|cause| cause.downcast_ref::<Error>())
+        .unwrap_or_else(|| panic!("{backend} backend: the JAAS error is the NetworkClient error's cause: {err:?}"));
+    assert!(cause.is_local_illegal_argument_error(), "{backend} backend: {cause:?}");
+    assert_eq!(
+        cause.message(),
+        "JAAS config entry not terminated by semi-colon",
+        "{backend} backend: {err:?}"
+    );
     // An error's `Debug` prints its causes too.
     for rendering in [
         err.to_string(),
