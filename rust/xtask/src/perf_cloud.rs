@@ -34,6 +34,10 @@
 //! - `dotnet`: the .NET clients on the Rust core (this repository's binding)
 //!   and on librdkafka (Confluent.Kafka 2.x from NuGet), sync and async,
 //!   compared as the Python clients are.
+//! - `javascript`: the Node.js client on the Rust core (this repository's
+//!   `@confluentinc/kafka-javascript` 4.x), `@confluentinc/kafka-javascript`
+//!   1.x on librdkafka through its KafkaJS API, and KafkaJS. The Rust-core
+//!   client is compared with each of the other two.
 //!
 //! A test's `WORKLOAD` is `producer` (the producer harnesses, the default),
 //! `transactional` (the transactional producer harnesses, in `TXN_MODE`
@@ -201,6 +205,8 @@ const HARNESS_VARS: &[&str] = &[
     "KAFKA_BIN",
     "KEY_SIZE",
     "LIBRDKAFKA_BATCH",
+    // The JavaScript harnesses: another copy of the librdkafka-based client.
+    "LIBRDKAFKA_JS_DIR",
     "LIBRDKAFKA_PYTHON",
     "LIMIT_RPS",
     "LINGER_MS",
@@ -266,10 +272,26 @@ fn is_dotnet_runtime_setting(var: &str) -> bool {
         && !DOTNET_KEPT_PREFIXES.iter().any(|p| var.starts_with(p))
 }
 
+/// The Node.js runtime's settings (its flags, its module path, libuv's thread
+/// pool), which would change the javascript group's clients only, and the
+/// clients' logging switches, which would slow one of its clients alone:
+/// `NODE_DEBUG` turns on the Rust-backed client's debug lines,
+/// `KAFKAJS_LOG_LEVEL` the logging of KafkaJS and of the librdkafka client's
+/// KafkaJS interface, and the `KAFKAJS_DEBUG_*` pair KafkaJS's protocol dumps.
+const NODE_RUNTIME_VARS: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "UV_THREADPOOL_SIZE",
+    "NODE_DEBUG",
+    "KAFKAJS_LOG_LEVEL",
+    "KAFKAJS_DEBUG_PROTOCOL_BUFFERS",
+    "KAFKAJS_DEBUG_EXTENDED_PROTOCOL_BUFFERS",
+];
+
 /// Remove from `command`'s environment every [`HARNESS_VARS`] entry and every
-/// inherited .NET runtime setting.
+/// inherited .NET and Node.js runtime setting.
 fn scrub_environment(command: &mut Command) {
-    for var in HARNESS_VARS {
+    for var in HARNESS_VARS.iter().chain(NODE_RUNTIME_VARS) {
         command.env_remove(var);
     }
     for (var, _) in std::env::vars_os() {
@@ -362,12 +384,14 @@ const USAGES: &[(&str, &str)] = &[
 ];
 
 const HELP_NOTES: &str = "  G is `rust` (Rust, librdkafka, Java), `python` (Rust- and librdkafka-backed
-  Python clients, sync and async) or `dotnet` (.NET clients on the Rust core and
-  on librdkafka, sync and async). C is `all` (the default) or the group's
-  clients to run: rust, librdkafka, java / python-sync-rust,
-  python-sync-librdkafka, python-async-rust, python-async-librdkafka /
-  dotnet-sync-rust, dotnet-sync-librdkafka, dotnet-async-rust,
-  dotnet-async-librdkafka.
+  Python clients, sync and async), `dotnet` (.NET clients on the Rust core and
+  on librdkafka, sync and async) or `javascript` (the Node.js client on the
+  Rust core, the librdkafka-based one through its KafkaJS API, and KafkaJS).
+  C is `all` (the default) or the group's clients to run: rust, librdkafka,
+  java / python-sync-rust, python-sync-librdkafka, python-async-rust,
+  python-async-librdkafka / dotnet-sync-rust, dotnet-sync-librdkafka,
+  dotnet-async-rust, dotnet-async-librdkafka / javascript-rust,
+  javascript-librdkafka, javascript-kafkajs.
   B is a batch of the group's tests, run one after another on the same cluster,
   e.g. producer-basic-perf-python.
   S is one test given by its settings, as in the tests file, e.g.
@@ -385,6 +409,7 @@ pub(crate) enum Group {
     Rust,
     Python,
     Dotnet,
+    Javascript,
 }
 
 impl Group {
@@ -393,7 +418,8 @@ impl Group {
             "rust" => Ok(Group::Rust),
             "python" => Ok(Group::Python),
             "dotnet" => Ok(Group::Dotnet),
-            other => bail!("unknown client group `{other}` (expected `rust`, `python` or `dotnet`)"),
+            "javascript" => Ok(Group::Javascript),
+            other => bail!("unknown client group `{other}` (expected `rust`, `python`, `dotnet` or `javascript`)"),
         }
     }
 
@@ -402,6 +428,7 @@ impl Group {
             Group::Rust => "rust",
             Group::Python => "python",
             Group::Dotnet => "dotnet",
+            Group::Javascript => "javascript",
         }
     }
 
@@ -421,6 +448,7 @@ impl Group {
                 Arm::DotnetAsyncRust,
                 Arm::DotnetAsyncLibrdkafka,
             ],
+            Group::Javascript => &[Arm::JavascriptRust, Arm::JavascriptLibrdkafka, Arm::JavascriptKafkajs],
         }
     }
 
@@ -497,6 +525,9 @@ pub(crate) enum Arm {
     DotnetSyncLibrdkafka,
     DotnetAsyncRust,
     DotnetAsyncLibrdkafka,
+    JavascriptRust,
+    JavascriptLibrdkafka,
+    JavascriptKafkajs,
 }
 
 impl Arm {
@@ -514,6 +545,9 @@ impl Arm {
             Arm::DotnetSyncLibrdkafka => "dotnet-sync-librdkafka",
             Arm::DotnetAsyncRust => "dotnet-async-rust",
             Arm::DotnetAsyncLibrdkafka => "dotnet-async-librdkafka",
+            Arm::JavascriptRust => "javascript-rust",
+            Arm::JavascriptLibrdkafka => "javascript-librdkafka",
+            Arm::JavascriptKafkajs => "javascript-kafkajs",
         }
     }
 
@@ -532,6 +566,9 @@ impl Arm {
             Arm::DotnetSyncLibrdkafka => ".NET sync (librdkafka)",
             Arm::DotnetAsyncRust => ".NET async (Rust)",
             Arm::DotnetAsyncLibrdkafka => ".NET async (librdkafka)",
+            Arm::JavascriptRust => "JavaScript (Rust)",
+            Arm::JavascriptLibrdkafka => "JavaScript (librdkafka)",
+            Arm::JavascriptKafkajs => "KafkaJS",
         }
     }
 
@@ -552,6 +589,9 @@ impl Arm {
             (Workload::Producer, Arm::DotnetSyncLibrdkafka) => "dotnet-librdkafka",
             (Workload::Producer, Arm::DotnetAsyncRust) => "dotnet-rust-async",
             (Workload::Producer, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async",
+            (Workload::Producer, Arm::JavascriptRust) => "javascript-rust",
+            (Workload::Producer, Arm::JavascriptLibrdkafka) => "javascript-librdkafka",
+            (Workload::Producer, Arm::JavascriptKafkajs) => "javascript-kafkajs",
             (Workload::Transactional, Arm::Rust) => "rust-txn",
             (Workload::Transactional, Arm::Librdkafka) => "librdkafka-txn",
             (Workload::Transactional, Arm::Java) => "java-txn",
@@ -563,6 +603,9 @@ impl Arm {
             (Workload::Transactional, Arm::DotnetSyncLibrdkafka) => "dotnet-librdkafka-txn",
             (Workload::Transactional, Arm::DotnetAsyncRust) => "dotnet-rust-async-txn",
             (Workload::Transactional, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async-txn",
+            (Workload::Transactional, Arm::JavascriptRust) => "javascript-rust-txn",
+            (Workload::Transactional, Arm::JavascriptLibrdkafka) => "javascript-librdkafka-txn",
+            (Workload::Transactional, Arm::JavascriptKafkajs) => "javascript-kafkajs-txn",
             (Workload::Consumer, Arm::Rust) => "rust-consumer",
             (Workload::Consumer, Arm::Librdkafka) => "librdkafka-consumer",
             (Workload::Consumer, Arm::Java) => "java-consumer",
@@ -574,6 +617,9 @@ impl Arm {
             (Workload::Consumer, Arm::DotnetSyncLibrdkafka) => "dotnet-librdkafka-consumer",
             (Workload::Consumer, Arm::DotnetAsyncRust) => "dotnet-rust-async-consumer",
             (Workload::Consumer, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async-consumer",
+            (Workload::Consumer, Arm::JavascriptRust) => "javascript-rust-consumer",
+            (Workload::Consumer, Arm::JavascriptLibrdkafka) => "javascript-librdkafka-consumer",
+            (Workload::Consumer, Arm::JavascriptKafkajs) => "javascript-kafkajs-consumer",
         }
     }
 
@@ -630,6 +676,13 @@ impl Arm {
                 c.arg(dotnet_harness(repo, self.dotnet_harness_name().unwrap_or_default()));
                 c
             },
+            // `CLIENT_VERSION` picks the client ([`Arm::own_env`]); the
+            // harness writes metrics.jsonl where METRICS_FILE says.
+            Arm::JavascriptRust | Arm::JavascriptLibrdkafka | Arm::JavascriptKafkajs => {
+                let mut c = Command::new(node());
+                c.arg(javascript_harness(repo, workload));
+                c
+            },
         }
     }
 
@@ -674,8 +727,31 @@ impl Arm {
                 let is_async = matches!(self, Arm::DotnetAsyncRust | Arm::DotnetAsyncLibrdkafka);
                 set("ASYNC", if is_async { "True" } else { "False" });
             },
+            Arm::JavascriptRust => set("CLIENT_VERSION", "3"),
+            Arm::JavascriptLibrdkafka => set("CLIENT_VERSION", "2"),
+            Arm::JavascriptKafkajs => set("CLIENT_VERSION", "kafkajs"),
         }
         env
+    }
+
+    /// Whether its producer harness reads `BUFFER_MEMORY_ALLOCATION_STRATEGY`:
+    /// the Rust-core and Java clients do, and KafkaJS through the harness's
+    /// accumulator. The librdkafka clients have no such setting (their queue
+    /// counts the bytes of the records it holds and reserves no batch), so they
+    /// run a test that sets it as they run one that does not, and the report
+    /// shows `–` for them.
+    pub(crate) fn reads_allocation_strategy(self) -> bool {
+        matches!(
+            self,
+            Arm::Rust
+                | Arm::Java
+                | Arm::PythonSyncRust
+                | Arm::PythonAsyncRust
+                | Arm::DotnetSyncRust
+                | Arm::DotnetAsyncRust
+                | Arm::JavascriptRust
+                | Arm::JavascriptKafkajs
+        )
     }
 
     /// `ENABLE_IDEMPOTENCE` as this harness reads it: the C harness turns it
@@ -711,6 +787,11 @@ impl Arm {
             Arm::DotnetSyncLibrdkafka | Arm::DotnetAsyncLibrdkafka => {
                 vec![dotnet_harness(repo, DOTNET_LIBRDKAFKA_HARNESS)]
             },
+            // The client's addon, with the Rust client linked in, and its
+            // compiled library.
+            Arm::JavascriptRust => vec![javascript_addon(repo), repo.join("javascript/dist/index.js")],
+            Arm::JavascriptLibrdkafka => vec![javascript_baseline(repo, "@confluentinc/kafka-javascript")],
+            Arm::JavascriptKafkajs => vec![javascript_baseline(repo, "kafkajs")],
         }
     }
 }
@@ -766,10 +847,12 @@ const DOTNET_LIBRDKAFKA_HARNESS: &str = "PerfV2";
 /// supported runtime, and the runner installs a single SDK.
 const DOTNET_FRAMEWORK: &str = "net10.0";
 
-/// The cargo profile of the C library a Release build of the .NET binding
-/// links, `Confluent.Kafka.csproj` reading it from `rust/target/<profile>/`:
-/// the library as the package ships it (rust/Makefile's `build-cdylib`).
-const DOTNET_CARGO_PROFILE: &str = "release-cdylib";
+/// The cargo profile of the Rust client's C library as the packages ship it
+/// (rust/Makefile's `build-cdylib`): a Release build of the .NET binding links
+/// it from `rust/target/<profile>/` (`Confluent.Kafka.csproj`), and the
+/// JavaScript client's addon links it in statically from there
+/// (javascript/Makefile's `PROFILE`).
+const CDYLIB_PROFILE: &str = "release-cdylib";
 
 /// The cargo features of the library the packages ship: the one-word
 /// `CDYLIB_FEATURES` line of rust/Makefile, which `build-cdylib` builds.
@@ -812,6 +895,42 @@ fn native_library_name() -> &'static str {
     } else {
         "libconfluent_kafka.so"
     }
+}
+
+fn node() -> String {
+    std::env::var("NODE").unwrap_or_else(|_| "node".to_string())
+}
+
+fn npm() -> String {
+    std::env::var("NPM").unwrap_or_else(|_| "npm".to_string())
+}
+
+/// The JavaScript performance tests (javascript/bench/README.md).
+fn javascript_bench_dir(repo: &Path) -> PathBuf {
+    repo.join("javascript/bench")
+}
+
+fn javascript_harness(repo: &Path, workload: Workload) -> PathBuf {
+    let bench = javascript_bench_dir(repo);
+    match workload {
+        Workload::Producer => bench.join("producer_performance_test.js"),
+        Workload::Transactional => bench.join("transactional_producer_performance_test.js"),
+        Workload::Consumer => bench.join("consumer_performance_test.js"),
+    }
+}
+
+/// The Node.js client's addon, the Rust client linked in statically as the
+/// npm package ships it.
+fn javascript_addon(repo: &Path) -> PathBuf {
+    repo.join("javascript/native/build/Release/confluent-kafka-javascript.node")
+}
+
+/// The `package.json` of a baseline client installed in bench/baseline/.
+fn javascript_baseline(repo: &Path, package: &str) -> PathBuf {
+    javascript_bench_dir(repo)
+        .join("baseline/node_modules")
+        .join(package)
+        .join("package.json")
 }
 
 fn repo_root() -> &'static Path {
@@ -920,9 +1039,9 @@ const SETTINGS: &[Setting] = &[
     number_setting("MAX_IN_FLIGHT", Kind::Positive, 1_000_000, PRODUCING),
     // MiB: 16 GiB.
     number_setting("BUFFER_MEMORY", Kind::Positive, 16_384, PRODUCING),
-    // Read by the Rust, Java and Rust-core Python and .NET producer harnesses only (Kafka 4.4; see
-    // `check_allocation_strategy` and `PerfTest::check_arms`); librdkafka has
-    // no such setting and runs at its own queue.
+    // Read by the Rust, Java and Rust-core Python, .NET and JavaScript producer harnesses and by the
+    // KafkaJS harness's accumulator (Kafka 4.4; see `check_allocation_strategy` and
+    // `Arm::reads_allocation_strategy`); librdkafka has no such setting and runs at its own queue.
     setting(
         "BUFFER_MEMORY_ALLOCATION_STRATEGY",
         Kind::AllocationStrategy,
@@ -1083,37 +1202,13 @@ impl PerfTest {
                 self.id
             );
         }
-        // The report would show the strategy for clients that ran without it.
-        if self.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY").is_some() {
-            let reads = |a: &Arm| {
-                matches!(
-                    a,
-                    Arm::Rust
-                        | Arm::Java
-                        | Arm::PythonSyncRust
-                        | Arm::PythonAsyncRust
-                        | Arm::DotnetSyncRust
-                        | Arm::DotnetAsyncRust
-                )
-            };
-            if let Some(arm) = arms.iter().find(|a| !reads(a)) {
-                bail!(
-                    "test `{}`: only the Rust, Java and Rust-core Python and .NET clients read \
-                     BUFFER_MEMORY_ALLOCATION_STRATEGY, and the {} client does not; run the rust group with \
-                     --clients rust,java, the python group with --clients python-sync-rust,python-async-rust or the \
-                     dotnet group with --clients dotnet-sync-rust,dotnet-async-rust",
-                    self.id,
-                    arm.id()
-                );
-            }
-        }
         // Their harnesses count the warmup in records, LIMIT_RPS × the warmup
         // seconds (`consumer_args`), which an unbounded load does not give.
         if self.workload == Workload::Consumer && self.number("LIMIT_RPS") == 0 {
             if let Some(arm) = arms.iter().find(|a| matches!(a, Arm::Rust | Arm::Java | Arm::Librdkafka)) {
                 bail!(
-                    "test `{}`: a consumer test with an unbounded load (LIMIT_RPS=0) runs only the Python and .NET clients, \
-                     whose warmup is timed; the {} client counts its warmup in records at LIMIT_RPS",
+                    "test `{}`: a consumer test with an unbounded load (LIMIT_RPS=0) runs only the Python, .NET and \
+                     JavaScript clients, whose warmup is timed; the {} client counts its warmup in records at LIMIT_RPS",
                     self.id,
                     arm.id()
                 );
@@ -1130,6 +1225,8 @@ impl PerfTest {
             .iter()
             // Read by the driver, below and in `consumer_args`.
             .filter(|(k, _)| k != "LIBRDKAFKA_BATCH")
+            // A librdkafka client runs as it runs without it.
+            .filter(|(k, _)| k != "BUFFER_MEMORY_ALLOCATION_STRATEGY" || arm.reads_allocation_strategy())
             .map(|(k, v)| {
                 let v = if k == "ENABLE_IDEMPOTENCE" {
                     arm.idempotence_value(v == "true").to_string()
@@ -1159,15 +1256,17 @@ impl PerfTest {
         if PRODUCING.contains(&self.workload) && self.setting("BUFFER_MEMORY").is_none() {
             env.push(("BUFFER_MEMORY".to_string(), PLAN_BUFFER_MEMORY_MIB.to_string()));
         }
-        // The Python and .NET harnesses' librdkafka backends read
+        // The Python, .NET and JavaScript harnesses' librdkafka backends read
         // MAX_POLL_RECORDS as their batch only (librdkafka has no
-        // max.poll.records), and POLL_SINGLE as one poll per record.
+        // max.poll.records), and POLL_SINGLE as one poll per record (the
+        // JavaScript one's eachMessage).
         if matches!(
             arm,
             Arm::PythonSyncLibrdkafka
                 | Arm::PythonAsyncLibrdkafka
                 | Arm::DotnetSyncLibrdkafka
                 | Arm::DotnetAsyncLibrdkafka
+                | Arm::JavascriptLibrdkafka
         ) {
             match LibrdkafkaRead::of(self) {
                 Some(LibrdkafkaRead::Poll) => env.push(("POLL_SINGLE".to_string(), "True".to_string())),
@@ -2152,22 +2251,7 @@ fn build(group: Group) -> anyhow::Result<()> {
             // The library as the package ships it, in the folder a Release
             // build of the binding reads it from; the publish copies it next
             // to PerfV3.dll.
-            let makefile_path = rust.join("Makefile");
-            let makefile =
-                fs::read_to_string(&makefile_path).with_context(|| format!("reading {}", makefile_path.display()))?;
-            step(
-                "Rust client C library (FFI)",
-                Command::new(cargo())
-                    .args([
-                        "build",
-                        "--profile",
-                        DOTNET_CARGO_PROFILE,
-                        "--no-default-features",
-                        "--features",
-                    ])
-                    .arg(cdylib_features(&makefile)?)
-                    .current_dir(&rust),
-            )?;
+            build_cdylib(&rust)?;
             for harness in [DOTNET_RUST_HARNESS, DOTNET_LIBRDKAFKA_HARNESS] {
                 let project = dotnet_perf_dir(repo).join(harness).join(format!("{harness}.csproj"));
                 // The NuGet packages, retried, apart from the build, so a
@@ -2194,6 +2278,42 @@ fn build(group: Group) -> anyhow::Result<()> {
                 )?;
             }
         },
+        Group::Javascript => {
+            for (tool, var) in [(node(), "NODE"), (npm(), "NPM")] {
+                let found = Command::new(&tool).arg("--version").output();
+                if !found.is_ok_and(|o| o.status.success()) {
+                    bail!("`{tool} --version` failed; install Node.js 22 or later, or point ${var} at it");
+                }
+            }
+            let javascript = repo.join("javascript");
+            // The client as its npm package ships it: the library built as the
+            // packages ship it, linked statically into the addon.
+            build_cdylib(&rust)?;
+            // Its build tools (typescript, node-gyp's headers), retried, apart
+            // from the build, so a build error is not.
+            fetch_step(
+                "JavaScript client: npm ci",
+                Command::new(npm())
+                    .args(["ci", "--no-audit", "--no-fund"])
+                    .current_dir(&javascript),
+            )?;
+            step(
+                "JavaScript client (addon and library)",
+                Command::new("make")
+                    .arg("-C")
+                    .arg(&javascript)
+                    .args(["build", "CONFLUENT_KAFKA_LINK=static"])
+                    .arg(format!("PROFILE={CDYLIB_PROFILE}"))
+                    .arg(format!("NODE={}", node())),
+            )?;
+            // The baselines, at the versions bench/baseline/package.json pins.
+            fetch_step(
+                "JavaScript baselines: npm install",
+                Command::new(npm())
+                    .args(["install", "--no-package-lock", "--no-audit", "--no-fund"])
+                    .current_dir(javascript_bench_dir(repo).join("baseline")),
+            )?;
+        },
     }
     for arm in group.arms() {
         for workload in [Workload::Producer, Workload::Transactional, Workload::Consumer] {
@@ -2218,11 +2338,32 @@ fn build(group: Group) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The Rust client's C library as the packages ship it: rust/Makefile's
+/// `build-cdylib`, its profile and features.
+fn build_cdylib(rust: &Path) -> anyhow::Result<()> {
+    let makefile_path = rust.join("Makefile");
+    let makefile =
+        fs::read_to_string(&makefile_path).with_context(|| format!("reading {}", makefile_path.display()))?;
+    step(
+        "Rust client C library (FFI)",
+        Command::new(cargo())
+            .args([
+                "build",
+                "--profile",
+                CDYLIB_PROFILE,
+                "--no-default-features",
+                "--features",
+            ])
+            .arg(cdylib_features(&makefile)?)
+            .current_dir(rust),
+    )
+}
+
 /// The sources `build` makes `artifact` (one of [`Arm::prerequisites`]) from,
 /// for `run` to tell a stale one: a jar built against an older kafka-clients
 /// would silently ignore a setting it does not know. Empty for the venvs,
 /// whose interpreter is the system's. A .NET project's `bin` and `obj` are
-/// not sources (see [`is_dotnet_build_output`]).
+/// not sources (see [`is_build_output`]).
 fn artifact_sources(repo: &Path, artifact: &Path) -> Vec<PathBuf> {
     let java = repo.join("tools/java-perf-test");
     let compare = consumer_compare_dir(repo);
@@ -2272,6 +2413,19 @@ fn artifact_sources(repo: &Path, artifact: &Path) -> Vec<PathBuf> {
                 repo.join("rust/src"),
             ],
         ),
+        (
+            javascript_addon(repo),
+            vec![repo.join("javascript/native"), repo.join("rust/src")],
+        ),
+        (repo.join("javascript/dist/index.js"), vec![repo.join("javascript/src")]),
+        (
+            javascript_baseline(repo, "@confluentinc/kafka-javascript"),
+            vec![javascript_bench_dir(repo).join("baseline/package.json")],
+        ),
+        (
+            javascript_baseline(repo, "kafkajs"),
+            vec![javascript_bench_dir(repo).join("baseline/package.json")],
+        ),
     ];
     table
         .into_iter()
@@ -2291,7 +2445,7 @@ fn changed_since_built(artifact: &Path, sources: &[PathBuf]) -> anyhow::Result<O
     let built = modified(artifact)?;
     let mut pending: Vec<PathBuf> = sources.to_vec();
     while let Some(path) = pending.pop() {
-        if is_dotnet_build_output(&path) {
+        if is_build_output(&path) {
             continue;
         }
         if path.is_dir() {
@@ -2305,16 +2459,25 @@ fn changed_since_built(artifact: &Path, sources: &[PathBuf]) -> anyhow::Result<O
     Ok(None)
 }
 
-/// Whether `path` is a .NET project's `bin` or `obj` folder (next to its
-/// `.csproj`), which every build rewrites and the publish lives in: not a
-/// source.
-fn is_dotnet_build_output(path: &Path) -> bool {
-    let named = path.file_name().is_some_and(|n| n == "bin" || n == "obj");
-    named
-        && path.is_dir()
-        && path.parent().and_then(|p| fs::read_dir(p).ok()).is_some_and(|mut entries| {
-            entries.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "csproj")))
-        })
+/// Whether `path` is a build's output folder, which every build rewrites:
+/// a .NET project's `bin` or `obj` (next to its `.csproj`, the publish lives
+/// in `bin`), or node-gyp's `build` (next to its `binding.gyp`, the addon
+/// lives in it). Not a source.
+fn is_build_output(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let beside = |is_project: &dyn Fn(&Path) -> bool| {
+        path.is_dir()
+            && path
+                .parent()
+                .and_then(|p| fs::read_dir(p).ok())
+                .is_some_and(|mut entries| entries.any(|e| e.is_ok_and(|e| is_project(&e.path()))))
+    };
+    if name == "bin" || name == "obj" {
+        return beside(&|p| p.extension().is_some_and(|x| x == "csproj"));
+    }
+    name == "build" && beside(&|p| p.file_name().is_some_and(|n| n == "binding.gyp"))
 }
 
 fn step(what: &str, command: &mut Command) -> anyhow::Result<()> {
@@ -2800,6 +2963,31 @@ fn run_info(options: &RunOptions) -> RunInfo {
             None => version.clone(),
         })
     });
+    // The Node.js runtime and the JavaScript clients the harnesses load.
+    let javascript_arms = [Arm::JavascriptRust, Arm::JavascriptLibrdkafka, Arm::JavascriptKafkajs];
+    let node_version = if uses(&javascript_arms) {
+        let mut command = Command::new(node());
+        scrub_environment(&mut command);
+        stdout_of(command.arg("--version"))
+    } else {
+        None
+    };
+    let repo = repo_root();
+    let javascript_client = if uses(&[Arm::JavascriptRust]) {
+        package_version(&repo.join("javascript/package.json"))
+    } else {
+        None
+    };
+    let javascript_librdkafka = if uses(&[Arm::JavascriptLibrdkafka]) {
+        package_version(&javascript_baseline(repo, "@confluentinc/kafka-javascript"))
+    } else {
+        None
+    };
+    let kafkajs = if uses(&[Arm::JavascriptKafkajs]) {
+        package_version(&javascript_baseline(repo, "kafkajs"))
+    } else {
+        None
+    };
     // A limit is positive; anything else (e.g. a `0` meaning "not reported")
     // would flag every result as near it.
     let ingress = env("PERF_CLUSTER_INGRESS_MB_S")
@@ -2834,6 +3022,10 @@ fn run_info(options: &RunOptions) -> RunInfo {
         (".NET TieredPGO", dotnet_fact("tiered_pgo")),
         ("Confluent.Kafka version (.NET, Rust core)", dotnet_binding),
         ("Confluent.Kafka version (NuGet)", dotnet_nuget),
+        ("Node.js", node_version),
+        ("@confluentinc/kafka-javascript version (Rust core)", javascript_client),
+        ("@confluentinc/kafka-javascript version (npm)", javascript_librdkafka),
+        ("kafkajs version", kafkajs),
     ] {
         if let Some(value) = value {
             facts.push((label.to_string(), value));
@@ -2881,6 +3073,18 @@ fn parse_key_values(text: &str) -> BTreeMap<String, String> {
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .filter(|(k, _)| !k.is_empty() && !k.contains(' '))
         .collect()
+}
+
+/// The `version` of an npm package's `package.json`, with the librdkafka it
+/// bundles when it says (`1.11.1 (librdkafka 2.16.0)`); `None` when the file
+/// is missing or has no version.
+fn package_version(package_json: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(package_json).ok()?).ok()?;
+    let version = v.get("version")?.as_str()?;
+    Some(match v.get("librdkafka").and_then(serde_json::Value::as_str) {
+        Some(librdkafka) => format!("{version} (librdkafka {librdkafka})"),
+        None => version.to_string(),
+    })
 }
 
 /// A command's standard output, trimmed, when it ran, succeeded and printed
@@ -3446,7 +3650,10 @@ fn consumer_args(ctx: &ArmContext<'_>) -> Vec<String> {
         | Arm::DotnetSyncRust
         | Arm::DotnetSyncLibrdkafka
         | Arm::DotnetAsyncRust
-        | Arm::DotnetAsyncLibrdkafka => {
+        | Arm::DotnetAsyncLibrdkafka
+        | Arm::JavascriptRust
+        | Arm::JavascriptLibrdkafka
+        | Arm::JavascriptKafkajs => {
             return Vec::new();
         },
     };
@@ -3967,7 +4174,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
     #[test]
     fn the_checked_in_tests_file_is_valid() {
         let tests = load_tests().unwrap();
-        for group in [Group::Rust, Group::Python, Group::Dotnet] {
+        for group in [Group::Rust, Group::Python, Group::Dotnet, Group::Javascript] {
             assert!(tests.iter().any(|t| t.applies_to(group)), "no test for {}", group.name());
         }
     }
@@ -4625,71 +4832,71 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
     }
 
     #[test]
-    fn the_allocation_strategy_runs_only_the_clients_that_read_it() {
+    fn the_allocation_strategy_reaches_only_the_clients_that_read_it() {
+        let readers = [
+            Arm::Rust,
+            Arm::Java,
+            Arm::PythonSyncRust,
+            Arm::PythonAsyncRust,
+            Arm::DotnetSyncRust,
+            Arm::DotnetAsyncRust,
+            Arm::JavascriptRust,
+            Arm::JavascriptKafkajs,
+        ];
         for strategy in ["incremental", "full"] {
             let test = parse_scenario(
                 &format!("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0 BUFFER_MEMORY_ALLOCATION_STRATEGY={strategy}"),
                 Group::Rust,
             )
             .unwrap();
-            test.check_arms(&[Arm::Rust, Arm::Java]).unwrap();
-            test.check_arms(&[Arm::Java]).unwrap();
-            test.check_arms(&[Arm::DotnetSyncRust, Arm::DotnetAsyncRust]).unwrap();
-            test.check_arms(&[Arm::PythonSyncRust, Arm::PythonAsyncRust]).unwrap();
-            for (arms, arm) in [
-                (Group::Rust.arms(), "librdkafka"),
-                (Group::Python.arms(), "python-sync-librdkafka"),
-                (&[Arm::PythonAsyncLibrdkafka][..], "python-async-librdkafka"),
-                (Group::Dotnet.arms(), "dotnet-sync-librdkafka"),
-                (
-                    &[Arm::DotnetAsyncRust, Arm::DotnetAsyncLibrdkafka][..],
-                    "dotnet-async-librdkafka",
-                ),
-            ] {
-                assert_eq!(
-                    test.check_arms(arms).unwrap_err().to_string(),
-                    format!(
-                        "test `{}`: only the Rust, Java and Rust-core Python and .NET clients read \
-                         BUFFER_MEMORY_ALLOCATION_STRATEGY, and the {arm} client does not; run the rust group with \
-                         --clients rust,java, the python group with --clients python-sync-rust,python-async-rust or \
-                         the dotnet group with --clients dotnet-sync-rust,dotnet-async-rust",
-                        test.id
-                    )
-                );
+            for group in [Group::Rust, Group::Python, Group::Dotnet, Group::Javascript] {
+                // Every client runs it, the librdkafka ones without the setting.
+                test.check_arms(group.arms()).unwrap();
+                for &arm in group.arms() {
+                    let given = test
+                        .env_for(arm)
+                        .into_iter()
+                        .find(|(k, _)| k == "BUFFER_MEMORY_ALLOCATION_STRATEGY")
+                        .map(|(_, v)| v);
+                    let expected = readers.contains(&arm).then(|| strategy.to_string());
+                    assert_eq!(given, expected, "{}", arm.id());
+                }
             }
         }
-        // As `check` takes the checked-in test.
-        let parse = |clients: &str| {
+        // As `check` takes the checked-in test, which the javascript group's
+        // batch runs on its three clients.
+        let parse = |group: &str| {
             RunOptions::parse(
                 &strings(&[
                     "--group",
-                    "rust",
+                    group,
                     "--clients",
-                    clients,
+                    "all",
                     "--tests",
                     "producer-max-1kb-200p-key100b-incremental",
                 ]),
                 false,
             )
         };
-        assert!(parse("all").is_err());
-        assert!(parse("rust,librdkafka").is_err());
-        check(&parse("rust,java").unwrap()).unwrap();
+        check(&parse("rust").unwrap()).unwrap();
+        check(&parse("javascript").unwrap()).unwrap();
     }
 
     #[test]
-    fn an_unbounded_consumer_load_runs_only_the_python_and_dotnet_clients() {
+    fn an_unbounded_consumer_load_runs_only_the_python_dotnet_and_javascript_clients() {
         let test = parse_scenario("WORKLOAD=consumer PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=0", Group::Python).unwrap();
         assert_eq!(test.id, "consumer-max-1b-1p");
         test.check_arms(Group::Python.arms()).unwrap();
         test.check_arms(Group::Dotnet.arms()).unwrap();
+        test.check_arms(Group::Javascript.arms()).unwrap();
         for arm in [Arm::Rust, Arm::Java, Arm::Librdkafka] {
             let err = test.check_arms(&[arm]).unwrap_err().to_string();
             assert_eq!(
                 err,
                 format!(
                     "test `consumer-max-1b-1p`: a consumer test with an unbounded load (LIMIT_RPS=0) runs only the \
-                     Python and .NET clients, whose warmup is timed; the {} client counts its warmup in records at LIMIT_RPS",
+                     Python, .NET and JavaScript clients, whose warmup is timed; the {} client counts its warmup in \
+                     records at LIMIT_RPS",
                     arm.id()
                 )
             );
@@ -4919,6 +5126,121 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             [PathBuf::from(
                 "/repo/dotnet/tests/Performance/PerfV2/bin/publish/PerfV2.dll"
             )]
+        );
+    }
+
+    #[test]
+    fn javascript_arms_pick_the_client_and_the_workload_harness() {
+        let repo = Path::new("/repo");
+        for workload in [Workload::Producer, Workload::Transactional, Workload::Consumer] {
+            for (arm, version) in [
+                (Arm::JavascriptRust, "3"),
+                (Arm::JavascriptLibrdkafka, "2"),
+                (Arm::JavascriptKafkajs, "kafkajs"),
+            ] {
+                let env: BTreeMap<String, String> = arm.own_env(repo, workload).into_iter().collect();
+                assert_eq!(
+                    env,
+                    BTreeMap::from([("CLIENT_VERSION".to_string(), version.to_string())]),
+                    "{arm:?}"
+                );
+                // One harness per workload, run in the arm's directory.
+                let command = arm.command(repo, workload);
+                assert_eq!(command.get_program(), node().as_str());
+                let harness = match workload {
+                    Workload::Producer => "/repo/javascript/bench/producer_performance_test.js",
+                    Workload::Transactional => "/repo/javascript/bench/transactional_producer_performance_test.js",
+                    Workload::Consumer => "/repo/javascript/bench/consumer_performance_test.js",
+                };
+                assert_eq!(command.get_args().collect::<Vec<_>>(), [harness], "{arm:?}");
+                assert!(command.get_current_dir().is_none(), "{arm:?}");
+            }
+        }
+        // The harnesses read the idempotence flag as the client configuration
+        // spells it.
+        assert_eq!(Arm::JavascriptKafkajs.idempotence_value(true), "true");
+        assert_eq!(Arm::JavascriptLibrdkafka.idempotence_value(false), "false");
+        let clients: Vec<&str> = Group::Javascript
+            .arms()
+            .iter()
+            .flat_map(|a| {
+                [Workload::Producer, Workload::Consumer, Workload::Transactional].map(|w| a.expected_client(w))
+            })
+            .collect();
+        assert_eq!(
+            clients,
+            [
+                "javascript-rust",
+                "javascript-rust-consumer",
+                "javascript-rust-txn",
+                "javascript-librdkafka",
+                "javascript-librdkafka-consumer",
+                "javascript-librdkafka-txn",
+                "javascript-kafkajs",
+                "javascript-kafkajs-consumer",
+                "javascript-kafkajs-txn",
+            ]
+        );
+        assert_eq!(
+            Arm::JavascriptRust.prerequisites(repo, Workload::Consumer),
+            [
+                PathBuf::from("/repo/javascript/native/build/Release/confluent-kafka-javascript.node"),
+                PathBuf::from("/repo/javascript/dist/index.js")
+            ]
+        );
+        assert_eq!(
+            Arm::JavascriptLibrdkafka.prerequisites(repo, Workload::Producer),
+            [PathBuf::from(
+                "/repo/javascript/bench/baseline/node_modules/@confluentinc/kafka-javascript/package.json"
+            )]
+        );
+        assert_eq!(
+            Arm::JavascriptKafkajs.prerequisites(repo, Workload::Transactional),
+            [PathBuf::from(
+                "/repo/javascript/bench/baseline/node_modules/kafkajs/package.json"
+            )]
+        );
+        // The harnesses exist, and pick the clients and name them as above.
+        let common = fs::read_to_string(javascript_bench_dir(repo_root()).join("performance_common.js")).unwrap();
+        assert!(common.contains("const CLIENT_VERSIONS = ['3', '2', 'kafkajs'];"));
+        assert!(common.contains("{ 3: 'rust', 2: 'librdkafka', kafkajs: 'kafkajs' }"));
+        assert!(common.contains("return `javascript-${backend}${suffix}`;"));
+        for workload in [Workload::Producer, Workload::Transactional, Workload::Consumer] {
+            let source = fs::read_to_string(javascript_harness(repo_root(), workload)).unwrap();
+            let suffix = match workload {
+                Workload::Producer => "common.clientName(c.clientVersion)",
+                Workload::Transactional => "common.clientName(c.clientVersion, '-txn')",
+                Workload::Consumer => "common.clientName(cfg.clientVersion, '-consumer')",
+            };
+            assert!(source.contains(suffix), "{workload:?}");
+        }
+    }
+
+    #[test]
+    fn the_scrub_removes_the_node_runtime_settings() {
+        let mut command = Command::new("true");
+        for var in NODE_RUNTIME_VARS {
+            command.env(var, "x");
+        }
+        scrub_environment(&mut command);
+        let envs: BTreeMap<String, Option<String>> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        for var in NODE_RUNTIME_VARS {
+            assert_eq!(envs.get(*var), Some(&None), "{var}");
+        }
+        for logging in [
+            "NODE_DEBUG",
+            "KAFKAJS_LOG_LEVEL",
+            "KAFKAJS_DEBUG_PROTOCOL_BUFFERS",
+            "KAFKAJS_DEBUG_EXTENDED_PROTOCOL_BUFFERS",
+        ] {
+            assert!(NODE_RUNTIME_VARS.contains(&logging), "{logging} slows one client alone");
+        }
+        assert!(
+            !NODE_RUNTIME_VARS.contains(&"NODE_EXTRA_CA_CERTS"),
+            "a CA bundle is the host's, not a tuning"
         );
     }
 
@@ -5193,6 +5515,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             Arm::PythonAsyncLibrdkafka,
             Arm::DotnetSyncLibrdkafka,
             Arm::DotnetAsyncLibrdkafka,
+            Arm::JavascriptLibrdkafka,
         ] {
             let polled = env(&poll, arm);
             assert_eq!(get(&polled, "POLL_SINGLE"), ["True"], "{arm:?}");
@@ -5206,6 +5529,8 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             Arm::PythonAsyncRust,
             Arm::DotnetSyncRust,
             Arm::DotnetAsyncRust,
+            Arm::JavascriptRust,
+            Arm::JavascriptKafkajs,
         ] {
             for scenario in [&poll, &batch] {
                 let e = env(scenario, arm);
@@ -5218,6 +5543,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             .iter()
             .chain(Group::Rust.arms())
             .chain(Group::Dotnet.arms())
+            .chain(Group::Javascript.arms())
         {
             for scenario in [&poll, &batch] {
                 assert!(get(&env(scenario, *arm), "LIBRDKAFKA_BATCH").is_empty(), "{arm:?}");
@@ -5439,6 +5765,10 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             "Has(",
             "ParseInt(",
             "Environment.GetEnvironmentVariable(",
+            // The JavaScript harnesses' helpers (performance_common.js).
+            "envString(env, ",
+            "envInt(env, ",
+            "envBool(env, ",
         ];
         let name = |quoted: &str| -> Option<String> {
             let quote = quoted.chars().next().filter(|c| matches!(c, '"' | '\''))?;
@@ -5452,6 +5782,23 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         for read in READS {
             for (i, _) in source.match_indices(read) {
                 names.extend(name(source[i + read.len()..].trim_start()));
+            }
+        }
+        // JavaScript's property reads: `process.env.X`, and `env.X` of the
+        // environment a harness was given.
+        for prefix in ["process.env.", "env."] {
+            for (i, _) in source.match_indices(prefix) {
+                let before = source[..i].chars().last();
+                if prefix == "env." && before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                    continue;
+                }
+                let rest = &source[i + prefix.len()..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(rest.len());
+                if end > 1 && !rest[end..].starts_with(|c: char| c.is_ascii_lowercase()) {
+                    names.push(rest[..end].to_string());
+                }
             }
         }
         for (i, _) in source.match_indices(" in os.environ") {
@@ -5483,6 +5830,12 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             ),
             ["PARTITIONS", "MODE", "ASYNC"]
         );
+        let mut js = env_reads(
+            "envInt(env, 'KEY_SIZE', 0) envString(env, \"TOPIC_NAME\", 't') envBool(env, name, 'False') \
+             process.env.LIBRDKAFKA_JS_DIR `${env.ABORT_RATE}` env.length process.env.HOME2x myenv.NOT_READ",
+        );
+        js.sort();
+        assert_eq!(js, ["ABORT_RATE", "KEY_SIZE", "LIBRDKAFKA_JS_DIR", "TOPIC_NAME"]);
         let repo = repo_root();
         let mut sources = vec![
             "rust/tests/performance/producer_perf_test.rs",
@@ -5508,6 +5861,16 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             for entry in fs::read_dir(dotnet_perf_dir(repo).join(harness)).unwrap() {
                 let path = entry.unwrap().path();
                 if path.extension().is_some_and(|x| x == "cs") {
+                    sources.push(path);
+                }
+            }
+        }
+        // The JavaScript harnesses and their backends, not their tests.
+        let bench = javascript_bench_dir(repo);
+        for dir in [bench.clone(), bench.join("backends")] {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|x| x == "js") {
                     sources.push(path);
                 }
             }
@@ -5544,8 +5907,14 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         assert_eq!(Group::parse("dotnet").unwrap(), Group::Dotnet);
         assert_eq!(Group::Dotnet.name(), "dotnet");
         assert_eq!(
+            Group::Javascript.arms(),
+            &[Arm::JavascriptRust, Arm::JavascriptLibrdkafka, Arm::JavascriptKafkajs]
+        );
+        assert_eq!(Group::parse("javascript").unwrap(), Group::Javascript);
+        assert_eq!(Group::Javascript.name(), "javascript");
+        assert_eq!(
             Group::parse("java").unwrap_err().to_string(),
-            "unknown client group `java` (expected `rust`, `python` or `dotnet`)"
+            "unknown client group `java` (expected `rust`, `python`, `dotnet` or `javascript`)"
         );
     }
 
@@ -5739,7 +6108,12 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 PathBuf::from("/repo/tools/java-perf-test/src")
             ]
         );
-        for arm in Group::Rust.arms().iter().chain(Group::Dotnet.arms()) {
+        for arm in Group::Rust
+            .arms()
+            .iter()
+            .chain(Group::Dotnet.arms())
+            .chain(Group::Javascript.arms())
+        {
             for workload in [Workload::Producer, Workload::Transactional, Workload::Consumer] {
                 for path in arm.prerequisites(repo, workload) {
                     assert!(!artifact_sources(repo, &path).is_empty(), "{}", path.display());
@@ -5767,6 +6141,41 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         );
     }
 
+    /// node-gyp's `build`, next to its `binding.gyp`, is build output: the
+    /// addon's sources sit beside it.
+    #[test]
+    fn a_node_gyp_build_folder_is_not_a_source() {
+        let dir = std::env::temp_dir().join(format!("perf-cloud-node-gyp-{}", std::process::id()));
+        let native = dir.join("native");
+        fs::create_dir_all(native.join("build/Release")).unwrap();
+        fs::create_dir_all(dir.join("other/build")).unwrap();
+        fs::write(native.join("binding.gyp"), "").unwrap();
+        fs::write(native.join("addon.c"), "").unwrap();
+        assert!(is_build_output(&native.join("build")));
+        assert!(!is_build_output(&native.join("build/Release")));
+        assert!(!is_build_output(&dir.join("other/build")));
+        assert!(!is_build_output(&native));
+        // An addon built after its sources is current, whatever its build
+        // folder holds.
+        let addon = native.join("build/Release/addon.node");
+        fs::write(&addon, "").unwrap();
+        fs::write(native.join("build/Release/later.o"), "").unwrap();
+        assert_eq!(changed_since_built(&addon, std::slice::from_ref(&native)).unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
+        let repo = Path::new("/repo");
+        assert_eq!(
+            artifact_sources(repo, &javascript_addon(repo)),
+            [
+                PathBuf::from("/repo/javascript/native"),
+                PathBuf::from("/repo/rust/src")
+            ]
+        );
+        assert_eq!(
+            artifact_sources(repo, &javascript_baseline(repo, "kafkajs")),
+            [PathBuf::from("/repo/javascript/bench/baseline/package.json")]
+        );
+    }
+
     /// A .NET project's `bin` and `obj` are build output, not sources; a
     /// folder of that name elsewhere is a source.
     #[test]
@@ -5777,10 +6186,10 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         fs::create_dir_all(project.join("obj")).unwrap();
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::write(project.join("P.csproj"), "").unwrap();
-        assert!(is_dotnet_build_output(&project.join("bin")));
-        assert!(is_dotnet_build_output(&project.join("obj")));
-        assert!(!is_dotnet_build_output(&dir.join("bin")));
-        assert!(!is_dotnet_build_output(&project));
+        assert!(is_build_output(&project.join("bin")));
+        assert!(is_build_output(&project.join("obj")));
+        assert!(!is_build_output(&dir.join("bin")));
+        assert!(!is_build_output(&project));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5811,12 +6220,38 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             .lines()
             .find(|line| line.contains("<CargoProfileDir") && line.contains("== 'Release'"))
             .expect("Confluent.Kafka.csproj sets CargoProfileDir for Release");
-        assert!(
-            release.contains(&format!(">{DOTNET_CARGO_PROFILE}</CargoProfileDir>")),
-            "{release}"
-        );
+        assert!(release.contains(&format!(">{CDYLIB_PROFILE}</CargoProfileDir>")), "{release}");
         let cargo_toml = fs::read_to_string(repo_root().join("rust/Cargo.toml")).unwrap();
-        assert!(cargo_toml.contains(&format!("[profile.{DOTNET_CARGO_PROFILE}]")));
+        assert!(cargo_toml.contains(&format!("[profile.{CDYLIB_PROFILE}]")));
+    }
+
+    /// `build` writes the C library where the JavaScript client's build
+    /// links it from, and reads the baselines' versions as `run` reports them.
+    #[test]
+    fn the_javascript_build_puts_the_library_where_the_addon_reads_it() {
+        let makefile = fs::read_to_string(repo_root().join("javascript/Makefile")).unwrap();
+        assert!(makefile.contains("CONFLUENT_KAFKA_LIB_DIR ?= $(RUST_PROJECT_ROOT)/target/$(PROFILE)"));
+        assert!(makefile.contains("CONFLUENT_KAFKA_LINK ?= dynamic"));
+        let gyp = fs::read_to_string(repo_root().join("javascript/native/binding.gyp")).unwrap();
+        assert!(gyp.contains("CONFLUENT_KAFKA_LINK"), "binding.gyp reads the link mode");
+        let baseline = fs::read_to_string(javascript_bench_dir(repo_root()).join("baseline/package.json")).unwrap();
+        let baseline: serde_json::Value = serde_json::from_str(&baseline).unwrap();
+        for package in ["@confluentinc/kafka-javascript", "kafkajs"] {
+            let pinned = baseline["dependencies"][package].as_str().unwrap();
+            assert!(
+                pinned.chars().all(|c| c.is_ascii_digit() || c == '.'),
+                "{package} {pinned} is not exact"
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("perf-cloud-package-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("package.json");
+        fs::write(&file, r#"{"name": "x", "version": "1.11.1", "librdkafka": "2.16.0"}"#).unwrap();
+        assert_eq!(package_version(&file).as_deref(), Some("1.11.1 (librdkafka 2.16.0)"));
+        fs::write(&file, r#"{"version": "2.2.4"}"#).unwrap();
+        assert_eq!(package_version(&file).as_deref(), Some("2.2.4"));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(package_version(&dir.join("missing.json")), None);
     }
 
     #[test]

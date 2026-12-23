@@ -1,0 +1,189 @@
+# JavaScript performance harnesses
+
+| File | Measures |
+|---|---|
+| `producer_performance_test.js` | The producer: throughput, the latency from a send to its acknowledgement, CPU and RSS |
+| `consumer_performance_test.js` | The consumer: throughput and end-to-end latency of a load Kafka's `kafka-producer-perf-test.sh` produces |
+| `transactional_producer_performance_test.js` | Transactions: `TXN_MODE=produce`, or `eos` (consume, produce, send the offsets, commit) |
+| `performance_common.js` | What the three share: the settings, the message shape, the histograms, `metrics.jsonl` and `results.json` |
+| `backends/` | One module per client: `rust.js`, `librdkafka.js`, `kafkajs.js`, and the accumulator KafkaJS gets (`kafkajs_accumulator.js`) |
+| `baseline/package.json` | The two baseline clients and KafkaJS's codecs, pinned |
+| `test/` | Their tests, with no broker: `make -C javascript test-bench` |
+
+`CLIENT_VERSION` picks the client, one per process:
+
+| `CLIENT_VERSION` | Client | `client` in `results.json` |
+|---|---|---|
+| `3` (default) | This repository's client, on the Rust core (`make -C javascript build`) | `javascript-rust` |
+| `2` | `@confluentinc/kafka-javascript` 1.x on librdkafka, through its KafkaJS API | `javascript-librdkafka` |
+| `kafkajs` | KafkaJS 2.x | `javascript-kafkajs` |
+
+The consumer and transactional harnesses add `-consumer` and `-txn` to the name. The harnesses keep the contract of
+the Rust, C, Java, Python and .NET harnesses: the same environment variables, message shape, warmup, pacing and
+`results.json` and `metrics.jsonl` keys (`python/test/performance/`). The tests in `test/` check the keys against
+the Python sources.
+
+The baselines are installed apart from the client under test, whose npm name the 1.x client has:
+
+```sh
+cd javascript/bench/baseline && npm install --no-package-lock
+```
+
+`LIBRDKAFKA_JS_DIR` points at a built confluent-kafka-javascript checkout instead.
+
+## Run them through `cargo xtask perf-cloud`
+
+The `javascript` group runs three arms: `javascript-rust`, `javascript-librdkafka` and `javascript-kafkajs`. The
+report compares the first with each of the other two. From `rust/`:
+
+```sh
+cargo xtask perf-cloud build --group javascript
+cargo xtask perf-cloud check --group javascript --batch javascript-producer-1
+```
+
+`build` builds the Rust client's C library as the npm package ships it (`release-cdylib`), links it statically into
+the addon, compiles the TypeScript, and installs the baselines. The driver runs `node <harness>` (`$NODE` overrides
+`node`) with `CLIENT_VERSION` set per arm. It removes inherited `NODE_OPTIONS`, `NODE_PATH` and
+`UV_THREADPOOL_SIZE`, and the logging switches that would slow one client alone (`NODE_DEBUG`, `KAFKAJS_LOG_LEVEL`,
+`KAFKAJS_DEBUG_PROTOCOL_BUFFERS`, `KAFKAJS_DEBUG_EXTENDED_PROTOCOL_BUFFERS`). The tests and batches are in
+`tools/perf-cloud/`.
+
+## Fairness
+
+A test sets the same settings for every client, in each client's own keys. Where a client has no such setting, it
+gets the closest equivalent, listed here. Unset settings keep each client's default.
+
+### Producer
+
+| Setting | `javascript-rust` | `javascript-librdkafka` | `javascript-kafkajs` |
+|---|---|---|---|
+| `linger.ms`, `batch.size` | its own | its own | the accumulator's |
+| `max.request.size` | its own | `message.max.bytes` | the most a drain sends to one broker |
+| `buffer.memory` (32 MiB) | its own | `queue.buffering.max.kbytes` (no message cap), and the bound on records sent and not completed | the accumulator's |
+| `buffer.memory.allocation.strategy` (`full`; the keyed test `incremental`) | its own | none: librdkafka reserves no batch | the accumulator's |
+| `max.in.flight.requests.per.connection` | its default, 5 | librdkafka's default, as the Python and .NET librdkafka arms | 5 drains per broker, KafkaJS's `maxInFlightRequests` 5 |
+| partitioner | the client's (CRC-32, sticky null keys) | `consistent_random`, librdkafka's default | murmur2 for keys, sticky null keys switched as KIP-794 does |
+| retries | client default | librdkafka's default | 120 retries from 100 ms to 1 s, about Java's two minutes |
+| compression | its own | its own | `kafkajs-snappy`, `@kafkajs/zstd` at level 3, and `lz4-napi`'s frames (gzip is built in) |
+| a record's send | `await send({ record, callback })`, which resolves at the hand-over | one `send({ topic, messages: [record] })`, not awaited | appended to the accumulator |
+
+- **The KafkaJS accumulator.** KafkaJS sends what `send()` is given at once and has no `linger.ms`, `batch.size`,
+  `buffer.memory` or `max.request.size`. The harness puts Java's accumulator in front of it: per-partition
+  batches, ready on `batch.size` or `linger.ms`, and `buffer.memory` reserved per batch as Java's `BufferPool` does
+  (`full`, or `incremental`'s 16 KiB chunks). As Java's sender drains each ready broker, the harness sends each
+  ready leader its own `send()` of at most `max.request.size`, with the first batch of each of the leader's
+  partitions, ready or not, round-robin, and at most 5 in flight per leader. KafkaJS's `send()` resolves when the
+  broker answers, so a slow broker holds only its own drains.
+- **KafkaJS with `acks=0`** resolves `send()` as soon as it writes the request, and Node holds what the socket
+  cannot take yet, without bound: an accumulator freeing the memory then would count records still in Node's
+  buffer as sent, and RSS grew by 700 MiB in 40 s. Java completes an `acks=0` send once its bytes are written to
+  the socket. So the harness completes a KafkaJS `acks=0` drain once its broker's sockets have written it (it
+  builds them through KafkaJS's `socketFactory` option, as KafkaJS's default does), and `buffer.memory` bounds it
+  as it bounds Java's.
+- **KafkaJS groups a `send()`'s messages per partition** by copying the partition's array for each message, so
+  its cost per record grows with the records one `send()` carries for a partition: about 0.5 µs at 1,000 (a 1 MiB
+  batch of 1 KiB records) against 0.2 µs at 100, on an Apple M-series laptop. The batches are the ones Java's
+  producer would build, and a KafkaJS app sending batches of that size pays the same.
+- **confluent-kafka-js's delivery reports.** librdkafka's queue limit covers a record until its delivery report
+  leaves librdkafka. The report then waits in the client's C++ dispatcher, an unbounded queue that the event loop
+  drains 100 at a time. At a high rate the reports outpace the event loop and pile up: run unbounded, RSS grew to
+  8.7 GB and latency to minutes. The harness bounds the bytes sent and not completed at `buffer.memory`, as
+  Java's `send()` blocks on it, and resumes once a batch's worth is free. `results.json` counts the waits
+  (`buffer_memory_waits`).
+- **confluent-kafka-js's KafkaJS API without a `kafkaJS` block.** With one, the API forces the `murmur2_random`
+  partitioner and 5 retries. The harness passes librdkafka's keys at the top of the configuration instead, so the
+  client runs on librdkafka's defaults, as the other librdkafka arms do. A record its queue refuses (`Local: Queue
+  full`) is sent again after 1 ms and counted (`queue_full_retries`).
+- **The keyed test runs on `incremental`** (`producer-max-1kb-200p-key100b-incremental`). Under `full`, the default
+  of this client and of Java's, each open batch reserves the whole 1 MiB `batch.size`, so 32 MiB of `buffer.memory`
+  holds 32 open batches while 100-byte keys spread the records over 200 partitions. Sends then wait for memory:
+  locally this client sent 6,504 records a second and KafkaJS 6,685, against librdkafka's 225,808. Under
+  `incremental` (KIP-1332) this client and the KafkaJS accumulator take 16 KiB chunks as a batch grows, and
+  librdkafka, which reserves no batch, runs as before: locally 179,312, 112,301 and 215,091 records a second.
+  `producer-max-1kb-200p-key100b`, on `full`, stays in the group as the control. Until the core has the fix for
+  KAFKA-21470, this client fails the few records whose append has to start over (6 of 21.7 million locally), so its
+  run of the test fails and the report shows its numbers without a Δ.
+- **KafkaJS's lz4 codec is `lz4-napi`'s, not `kafkajs-lz4`.** The codec KafkaJS's documentation names does not last
+  a run: its 2.0.0-beta.0 leaks WebAssembly memory on every decompression and aborts the process after about a
+  million batches (two minutes of the lz4 consumer test), and its 1.2.1 reads about 40 MB/s. The harness registers
+  a codec over `lz4-napi`'s asynchronous frame functions, which write and read the frames Kafka uses.
+- **Where each client compresses.** KafkaJS's gzip (Node's `zlib`), lz4 (`lz4-napi`) and zstd (`@kafkajs/zstd`)
+  run on libuv's thread pool, 4 threads, so its batches compress in parallel; its snappy (`snappyjs`) runs on the
+  JavaScript thread. librdkafka compresses on the thread of the broker a batch goes to, so against a
+  single broker it has one thread for it. Against one local broker, KafkaJS's gzip outran both other clients.
+- **Nagle.** Each client keeps its default: off in this client and librdkafka, on in KafkaJS.
+- **The new client's callback** is a block that returns nothing: the client awaits a returned value as a Promise,
+  which costs throughput.
+
+### Consumer
+
+| Setting | `javascript-rust` | `javascript-librdkafka` | `javascript-kafkajs` |
+|---|---|---|---|
+| group protocol | `consumer` (KIP-848) | `consumer` | classic (KafkaJS has no KIP-848) |
+| read loop | `poll()` | `run({ eachBatch })`, `eachMessage` with `LIBRDKAFKA_BATCH=0` | `run({ eachBatch })` |
+| records a read | `max.poll.records` (500) | `js.consumer.max.batch.size`, `MAX_POLL_RECORDS` (500), or `LIBRDKAFKA_BATCH` | one partition's fetch |
+| `fetch.max.wait.ms` | its default, 500 | librdkafka's, 500 | `maxWaitTimeInMs` 500 (KafkaJS's default is 5,000) |
+| `fetch.max.bytes` | its default, 50 MiB | librdkafka's, 50 MiB | `maxBytes` 50 MiB (KafkaJS's default is 10 MiB) |
+| offset commits | auto-commit every 5 s | auto-commit every 5 s | the harness commits every 5 s |
+| retries | client default | librdkafka's default | 120, as the producer's (KafkaJS's consumer default is 5) |
+| start | `latest` | `latest` | `fromBeginning: false` |
+
+- **confluent-kafka-js** hands `eachBatch` 32 records by default. The harness sets `js.consumer.max.batch.size` to
+  the most a Java poll returns. Its fetch settings take librdkafka's names, since the API's `maxBytes` sets the
+  per-partition limit.
+- **KafkaJS** commits the offsets after every batch, awaited, when `autoCommit` is on. Java's consumer commits in
+  the background every 5 s, so the harness turns `autoCommit` off and commits the positions read every 5 s, off
+  the read path (`offset_commits` in `results.json`).
+- **KafkaJS reports a failure after `run()` only through its `CRASH` event.** The harness fails the run when
+  KafkaJS does not restart the consumer, and counts the restarts (`consumer_restarts` in `results.json`): a
+  restarted consumer reads again from the last commit, so the records since then count twice.
+- **KafkaJS decompresses only gzip by itself.** Both KafkaJS consumers register the snappy, lz4 and zstd codecs,
+  since the load's compression is the test's.
+- **The latency clock** is read once per poll for this client, as in Python, and once per `eachBatch` for the
+  other two (per record with `eachMessage`). A batch is one partition's share of a fetch, so a later share's
+  latency includes the harness's counting of the earlier ones, a few microseconds.
+- CRC checks and isolation keep each client's default, as in the other groups.
+
+### Transactions
+
+| | `javascript-rust` | `javascript-librdkafka` | `javascript-kafkajs` |
+|---|---|---|---|
+| calls | `initTransactions`, `beginTransaction`, `send`, `sendOffsetsToTransaction`, `commitTransaction`, `abortTransaction` | `connect` (initializes), `transaction`, `send`, `sendOffsets`, `commit`, `abort` | `transaction`, `send`, `sendOffsets`, `commit`, `abort` |
+| batching | the client's | librdkafka's | the accumulator, flushed before each commit and abort, one drain per broker at a time |
+| EOS consumer | KIP-848, `read_committed` | KIP-848, `read_committed` | classic, `readUncommitted: false` |
+
+A commit, abort or send-offsets call that fails with a retriable error is made again, up to 3 times, as the Rust, C
+and .NET harnesses do. An abort an error forces, rather than `ABORT_RATE`, fails the run. Some differences belong
+to the clients and show in their numbers:
+
+- **librdkafka's commit waits for `linger.ms`.** Against a local broker, a transaction of 100 records took about
+  12 ms to commit with `linger.ms` 5 and about 4 ms with `linger.ms` 0; this client's took about 1 ms.
+- **A KafkaJS abort sends the transaction's records first.** KafkaJS has no accumulator: an app's records go out
+  with `send()`, before it can abort. The harness flushes the accumulator before an abort for the same reason, so
+  KafkaJS's abort costs the produce requests, `AddPartitionsToTxn` and EndTxn. Java's producer, as this client,
+  drops the batches it has not sent and sends EndTxn.
+- **KafkaJS's next transaction can find the coordinator still writing the last one's markers.** The broker then
+  refuses `AddPartitionsToTxn` with `CONCURRENT_TRANSACTIONS`, and KafkaJS logs it and retries after its backoff.
+  On a broker with transactions v2 (KIP-890), this client, as Java's, adds the partitions with its produce
+  requests and sends no `AddPartitionsToTxn`.
+- **KafkaJS's idempotent producer sends one request per broker at a time.**
+- **In an `eos` test, confluent-kafka-js flushes before each control call**, as the Python librdkafka harness does:
+  an abort that purges records already given sequence numbers leaves the next transaction out of sequence.
+
+## Run them by hand
+
+Against a broker at `localhost:9092`, from `javascript/`:
+
+```sh
+make build
+CLIENT_VERSION=3 TOPIC_NAME=perf PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 node bench/producer_performance_test.js
+CLIENT_VERSION=kafkajs KAFKA_BIN=~/kafka/bin TOPIC_NAME=perf-c PARTITIONS=36 THROUGHPUT=50000 \
+  node bench/consumer_performance_test.js
+CLIENT_VERSION=2 TXN_MODE=eos SOURCE_TOPIC=perf-src KAFKA_BIN=~/kafka/bin TOPIC_NAME=perf-t LIMIT_RPS=10000 \
+  RECORDS_PER_TRANSACTION=1000 node bench/transactional_producer_performance_test.js
+```
+
+`CREATE_TOPIC` (default `True`) deletes and re-creates the topic first, with the librdkafka client's admin. A
+consumer run starts its own load with `KAFKA_BIN` (`THROUGHPUT` records/s); an `eos` run fills `SOURCE_TOPIC`
+with it first. Each run writes `results.json` (`RESULTS_FILE`) and a `metrics.jsonl` line per second
+(`METRICS_FILE`).
