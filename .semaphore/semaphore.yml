@@ -797,7 +797,9 @@ blocks:
     # the last two over PLAINTEXT with their clusters in the Java test server
     # (tools/kafka-test-server). The agent's shell is
     # PowerShell, so the block starts with job-start.ps1 and records its result
-    # in its own epilogue (see the global prologue and epilogue).
+    # in its own epilogue (see the global prologue and epilogue). The job names
+    # are ASCII, with a hyphen where the other blocks have an em dash: see
+    # .semaphore/ci-result.ps1.
     dependencies: []
     execution_time_limit:
       minutes: 120
@@ -816,31 +818,31 @@ blocks:
           commands:
             - .\.semaphore\ci-result.ps1 failed
       jobs:
-        - name: "verify-dotnet (Windows amd64) — net462 unit tests"
+        - name: "verify-dotnet (Windows amd64) - net462 unit tests"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite net462
-        - name: "verify-dotnet (Windows amd64) — net10.0 unit tests"
+        - name: "verify-dotnet (Windows amd64) - net10.0 unit tests"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite net10.0
-        - name: "verify-dotnet (Windows amd64) — netstandard2.0 unit tests"
+        - name: "verify-dotnet (Windows amd64) - netstandard2.0 unit tests"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite netstandard2.0
-        - name: "verify-dotnet (Windows amd64) — Native AOT"
+        - name: "verify-dotnet (Windows amd64) - Native AOT"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite aot
-        - name: "verify-dotnet (Windows amd64) — integration tests"
+        - name: "verify-dotnet (Windows amd64) - integration tests"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite integration
-        - name: "verify-dotnet (Windows amd64) — plaintext gRPC arm"
+        - name: "verify-dotnet (Windows amd64) - plaintext gRPC arm"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x64 -Suite multilanguage
-        - name: "verify-dotnet (Windows x86) — net462 unit tests"
+        - name: "verify-dotnet (Windows x86) - net462 unit tests"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite net462
-        - name: "verify-dotnet (Windows x86) — net10.0 unit tests"
+        - name: "verify-dotnet (Windows x86) - net10.0 unit tests"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite net10.0
-        - name: "verify-dotnet (Windows x86) — netstandard2.0 unit tests"
+        - name: "verify-dotnet (Windows x86) - netstandard2.0 unit tests"
           commands:
             - .\.semaphore\verify-dotnet-windows.ps1 -Platform x86 -Suite netstandard2.0
 
