@@ -146,56 +146,46 @@ public sealed class PublicMockConsumerSlotsAtCloseTests
     }
 
     [Fact]
-    public async Task Async_CloseRefusedWhileAnotherThreadsPollHoldsTheConsumer_LeavesTheRestPollable()
+    public async Task Async_CloseRefusedByTheCoreWhilePartitionsAreLost_LeavesTheRecordPollable()
     {
-        // The mock has no hook to hold a poll open, so a large batch on t-0 keeps the poll inside the consumer long
-        // enough for a close from another thread to be refused; the test repeats until one is. The record on t-1 is
-        // paused, so that poll leaves it in the table.
+        // The listener holds the loss of t-1, and so the core, until the test releases it; the record is on t-0, which
+        // stays assigned. The close comes from the thread that started the loss: the binding's owner check passes that
+        // thread, so it is the core that refuses.
         TopicPartition t1 = new TopicPartition(Topic, 1);
-        for (int iteration = 0; iteration < 100; iteration++)
+        AsyncMockConsumer<object, object> consumer = new AsyncMockConsumer<object, object>("earliest");
+        await using IAsyncDisposable disposal = TestTimeout.AsyncDisposal(consumer);
+        using ManualResetEventSlim entered = new ManualResetEventSlim();
+        TaskCompletionSource<bool> release =
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await consumer.Subscribe(new[] { Topic }, new RevokedListener(async () =>
         {
-            AsyncMockConsumer<object, object> consumer = await AsyncWithRecords(RaceRecords, t1);
-            try
-            {
-                consumer.AddRecord(new ConsumerRecord<object, object>(Topic, 1, 0, _key, _value));
-                await consumer.Pause(new[] { t1 });
-                using ManualResetEventSlim started = new ManualResetEventSlim();
-                Task<ConsumerRecords<object, object>> polling = Task.Run(async () =>
-                {
-                    started.Set();
-                    return await consumer.Poll(TimeSpan.FromSeconds(5));
-                });
-                started.Wait();
-                Thread.SpinWait(2000);
+            entered.Set();
+            await release.Task.ConfigureAwait(false);
+        }));
+        await consumer.Rebalance(new[] { s_t0, t1 });
+        await consumer.Seek(s_t0, 0);
+        consumer.AddRecord(new ConsumerRecord<object, object>(Topic, 0, 0, _key, _value));
 
-                Task closing = Task.Run(() => consumer.Close());
-                try
-                {
-                    await TestTimeout.Run(() => closing, s_deadline);
-                    await PollOutcome(polling, wakeAllowed: false);
-                    continue;
-                }
-                catch (ConcurrentModificationException)
-                {
-                }
+        Task losing = consumer.LosePartitions(new[] { t1 });
+        Exception? refusal;
+        try
+        {
+            Assert.True(entered.Wait(s_deadline), "the listener never ran");
+            Task closing = consumer.Close();
+            refusal = await Record.ExceptionAsync(() => TestTimeout.Run(() => closing, s_deadline));
 
-                Assert.Equal(RaceRecords, (await TestTimeout.Run(() => polling, s_deadline)).Count());
-                Assert.False(consumer.Closed());
-                AssertTable(consumer, 1);
-                await consumer.Resume(new[] { t1 });
-                ConsumerRecord<object, object> record =
-                    Assert.Single((await consumer.Poll(TimeSpan.FromMilliseconds(1))).Records(t1));
-                Assert.Same(_key, record.Key());
-                Assert.Same(_value, record.Value());
-                return;
-            }
-            finally
-            {
-                await TestTimeout.DisposeAsync(consumer);
-            }
+            // Only the table: the test may be on another thread now, whose calls to the consumer are refused.
+            AssertTable(consumer, 1);
+        }
+        finally
+        {
+            release.TrySetResult(true);
         }
 
-        Assert.Fail("No close was refused while a poll held the consumer in 100 attempts.");
+        Assert.IsType<ConcurrentModificationException>(refusal);
+        await TestTimeout.Run(() => losing, s_deadline);
+        AssertOpenWithTheRecord(consumer);
+        AssertPollsTheRecord(await consumer.Poll(TimeSpan.FromMilliseconds(1)));
     }
 
     [Fact]
@@ -371,16 +361,11 @@ public sealed class PublicMockConsumerSlotsAtCloseTests
         return consumer;
     }
 
-    private static async Task<AsyncMockConsumer<object, object>> AsyncWithRecords(int count, TopicPartition? alsoAssigned = null)
+    private static async Task<AsyncMockConsumer<object, object>> AsyncWithRecords(int count)
     {
         AsyncMockConsumer<object, object> consumer = new AsyncMockConsumer<object, object>("earliest");
-        await consumer.Assign(alsoAssigned is null ? new[] { s_t0 } : new[] { s_t0, alsoAssigned });
+        await consumer.Assign(new[] { s_t0 });
         await consumer.Seek(s_t0, 0);
-        if (alsoAssigned is not null)
-        {
-            await consumer.Seek(alsoAssigned, 0);
-        }
-
         for (int offset = 0; offset < count; offset++)
         {
             consumer.AddRecord(new ConsumerRecord<object, object>(Topic, 0, offset, offset, offset));
@@ -423,6 +408,18 @@ public sealed class PublicMockConsumerSlotsAtCloseTests
         (MockRecordSlots<object, object>)consumer.GetType()
             .GetField("_slots", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(consumer)!;
+
+    // A partition loss reaches OnPartitionsRevoked too, as Java's default onPartitionsLost calls it.
+    private sealed class RevokedListener : IAsyncConsumerRebalanceListener
+    {
+        private readonly Func<Task> _onRevoked;
+
+        internal RevokedListener(Func<Task> onRevoked) => _onRevoked = onRevoked;
+
+        public Task OnPartitionsRevoked(IReadOnlyCollection<TopicPartition> partitions) => _onRevoked();
+
+        public Task OnPartitionsAssigned(IReadOnlyCollection<TopicPartition> partitions) => Task.CompletedTask;
+    }
 
     private sealed class DelegateCallback : IOffsetCommitCallback
     {

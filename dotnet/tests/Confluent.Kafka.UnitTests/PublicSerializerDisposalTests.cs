@@ -270,7 +270,11 @@ public sealed class PublicSerializerDisposalTests
             Assert.Equal(1, value.Disposals);
             Assert.Equal(1, key.DestroysSeen);
             Assert.False(pumpAliveAtDisposal, "a serializer was disposed before the pump thread was joined");
-            Assert.True(send.IsCompleted, "the teardown did not settle the send's first stage");
+
+            // The teardown settles the first stage; the Task ends in a continuation that may still be queued.
+            Assert.True(
+                await Task.WhenAny(send, Task.Delay(Deadline)) == send,
+                "the teardown did not settle the send's first stage");
         }
         finally
         {

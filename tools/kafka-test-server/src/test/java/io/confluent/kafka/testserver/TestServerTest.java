@@ -265,6 +265,12 @@ class TestServerTest {
         Cluster cluster = server.create(3, 1, false);
         assertEquals(List.of(3000), cluster.getControllersList().stream().map(Controller::getNodeId).toList());
         assertEquals(List.of(0, 1, 2), cluster.getBrokersList().stream().map(Broker::getNodeId).toList());
+        // An outgoing connection could take a stopped broker's port in the ephemeral range, from 32768 on Linux.
+        for (Broker each : cluster.getBrokersList()) {
+            assertTrue(each.getListenersList().stream().allMatch(listener -> listener.getPort() < 32_768),
+                    each.toString());
+        }
+        assertTrue(cluster.getControllers(0).getPort() < 32_768, cluster.getControllers(0).toString());
         BrokerRequest broker = BrokerRequest.newBuilder().setId(cluster.getId()).setNodeId(1).build();
         WaitForReadyBrokersRequest ready = WaitForReadyBrokersRequest.newBuilder().setId(cluster.getId()).build();
 
