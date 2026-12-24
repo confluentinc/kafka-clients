@@ -1,3 +1,22 @@
+---
+paths:
+  - "src/Confluent.Kafka/Internal/**"
+  - "src/Confluent.Kafka/Common/KafkaException.cs"
+  - "src/Confluent.Kafka/Confluent.Kafka.csproj"
+  - "src/Confluent.Kafka/Packaging/**"
+  - "tests/Confluent.Kafka.UnitTests/Interop/**"
+  - "tests/Confluent.Kafka.UnitTests/KafkaException*"
+  - "tests/Confluent.Kafka.UnitTests/FromFfiErrorClassTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/ErrorPayloadReaderTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/ConsumerCompletionTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicProducerFirstStageTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicAdminCreateTopicsTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicAdminListTopicsTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicAdminListPartitionsRecordsTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicUserHeaderTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/SerializationTests.cs"
+---
+
 # .NET binding — FFI marshalling & ownership
 
 Deep-dive rules for marshalling across the C ABI (`confluent_kafka_bindings.h`,
@@ -721,7 +740,7 @@ hazard, fixed by pinning.)
     a bound), on both sends: nothing of a header outlives the record build, and the managed send
     allocates nothing per header. A `null` value crosses as `NULL` data; an empty value as a non-null
     pointer with length 0 (the sentinel byte above: `fixed` over an empty array yields `NULL`, which the
-    ABI reads as a `null` value). The copy is a recorded deviation from root `CLAUDE.md` §14 (ledger 301):
+    ABI reads as a `null` value). The copy is a recorded deviation from `rust/CLAUDE.md` §14 (ledger 301):
     the C API has no borrowed header value (ledger 305), as for Python's binding.
   - **Headers are read through `IHeader`.** The record's `RecordHeaders` may hold a user's `IHeader`, which
     may answer differently at each call. The send reads its `Value()` once, in the build, and checks its key
@@ -2149,7 +2168,7 @@ the binding *before* the FFI call and raise the class Java raises there — neve
 (§A5). Preconditions are a separate surface because they are programmer errors, not Kafka
 outcomes — Java raises `IllegalArgument`/`IllegalState`, Python its Java-named errors
 (`IllegalArgumentError`, `IllegalStateError`) and `TypeError` for Java's `NullPointerException`
-(root `CLAUDE.md`, Python Binding Conventions: Types, the `Objects.requireNonNull` row, and
+(`python/CLAUDE.md`, Python Binding Conventions: Types, the `Objects.requireNonNull` row, and
 Implementation over the FFI, exception 4), all before the native call; ours must too, *and must* because
 the ABI would otherwise answer with its own -32 or -4 error instead of Java's. A check the binding makes in
 the core's place throws the core's class. The wakeup shape keeps Java's once-only semantics on
@@ -2633,7 +2652,7 @@ The C shapes (BH at `25a4d475`):
   - **Composition** (decision 4a): `All()` and the refinements are built over the Result's flavour's
     engine, `KafkaFutureImpl` or `AsyncKafkaFutureImpl` (`AllOf`, `ThenApply`), where Java builds them
     with `allOf` / `thenApply`. A Result whose Java
-    `all()` is its own future takes that future. This is Python's split (root `CLAUDE.md`,
+    `all()` is its own future takes that future. This is Python's split (`python/CLAUDE.md`,
     Futures). The C `kafka_common_KafkaFuture_all_of` and `_then_apply` are not used.
   - **Options** (ledger 176): each RPC builds its C options with `<X>Options_new`, which carries
     the core's Java defaults, then calls `set_<field>` only for the setters that ran, in the order

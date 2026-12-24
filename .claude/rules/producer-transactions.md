@@ -1,3 +1,18 @@
+---
+paths:
+  - "rust/src/producer/**"
+  - "rust/tests/producer/**"
+  - "rust/src/ffi/producer/**"
+  - "python/confluent_kafka/producer/**"
+  - "python/test/**/*producer*"
+  - "python/test/**/*transaction*"
+  - "c/tests/*producer*"
+  - "rust/src/common/requests/**"
+  - "rust/tests/integration/*producer*"
+  - "rust/tests/integration/*transaction*"
+  - "python/_confluentkafka.c"
+---
+
 # Producer transaction translation rules
 
 This file consolidates design decisions specific to translating the Kafka
