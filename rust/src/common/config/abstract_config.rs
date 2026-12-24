@@ -280,13 +280,6 @@ impl AbstractConfig {
     ///
     /// As [`Self::get_short`], for a `PASSWORD`.
     #[doc(alias = "org.apache.kafka.common.config.AbstractConfig#getPassword")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the public getPassword is deferred (a public Password); AbstractConfigTest uses it"
-        )
-    )]
     pub(crate) fn get_password(&self, key: &str) -> Result<Option<&Password>, Error> {
         as_password(key, self.get(key)?)
     }
@@ -514,6 +507,28 @@ impl<'a> ValuesReader<'a> {
     pub(crate) fn password_or_null(&mut self, key: &'static str) -> Result<Option<&'a Password>, Error> {
         let value = self.value(key)?;
         as_password(key, value)
+    }
+
+    /// The entries of Java's channel-builder configs whose key starts with
+    /// `prefix`: every parsed value, and the original value of each key no
+    /// definition parsed, as
+    /// `org.apache.kafka.common.network.ChannelBuilders#channelBuilderConfigs`
+    /// builds them for a client. Java reads them as a map, which marks no key
+    /// used, so none is recorded as read.
+    pub(crate) fn configs_with_prefix(&self, prefix: &str) -> std::collections::BTreeMap<String, Option<ParsedValue>> {
+        let mut configs: std::collections::BTreeMap<String, Option<ParsedValue>> = self
+            .config
+            .values
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (key, value) in &self.config.originals {
+            if key.starts_with(prefix) && !configs.contains_key(key) {
+                configs.insert(key.clone(), value.clone());
+            }
+        }
+        configs
     }
 
     /// Moves the keys `other` read into this reader's record.
@@ -781,6 +796,31 @@ mod tests {
             "TestConfig values: \n\tboolean = true\n\tdouble = 4.5\n\tint = 2\n\tlist = [a, b]\n\tlong = 3\n\tnull.int \
              = null\n\tpassword = [hidden]\n\tshort = 1\n\tstring = s\n"
         );
+    }
+
+    /// `sasl.username` and `sasl.password`, librdkafka's keys, are both
+    /// `PASSWORD`s: the values log prints neither value, as librdkafka's
+    /// configuration dump prints `[redacted]` for both.
+    #[test]
+    fn test_log_all_message_hides_sasl_username_and_password() {
+        static SASL_DEF: LazyLock<ConfigDef> =
+            LazyLock::new(|| crate::common::config::SaslConfigs::add_client_sasl_support(ConfigDef::new()));
+        let config = AbstractConfig::new(
+            &SASL_DEF,
+            map(&[
+                ("sasl.username", "flat-user".into()),
+                ("sasl.password", "flat-S3cr3t".into()),
+            ]),
+            false,
+        )
+        .unwrap();
+        let message = config.all_message("TestConfig");
+        for key in ["sasl.username", "sasl.password"] {
+            assert!(message.contains(&format!("\t{key} = [hidden]\n")), "{key}: {message}");
+        }
+        for value in ["flat-user", "flat-S3cr3t"] {
+            assert!(!message.contains(value), "{value} leaked: {message}");
+        }
     }
 
     static POST_DEF: LazyLock<ConfigDef> = LazyLock::new(|| {
