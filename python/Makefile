@@ -55,7 +55,8 @@ LIBRDKAFKA_PYTHON ?= $(LIBRDKAFKA_VENV)/bin/python
 # extension against the Rust library of $(PROFILE), which `build` builds first.
 export CONFLUENT_KAFKA_LIB_DIR = $(RUST_PROJECT_ROOT)/target/$(PROFILE)
 
-.PHONY: venv venv-librdkafka rust-lib init build test test-except-grpc-arm test-unit check verify \
+.PHONY: venv venv-librdkafka rust-lib init build test test-except-grpc-arm test-no-broker \
+	test-broker test-unit check verify \
 	verify-except-grpc-arm verify-macos typecheck \
 	check-static docs test-soak test-verifiable-clients test-integration test-integration-ssl \
 	test-integration-sasl-ssl test-performance \
@@ -100,24 +101,32 @@ build: venv rust-lib
 test: test-except-grpc-arm
 	$(MAKE) test-integration
 
-# Everything `test` runs except the gRPC multilanguage arm (`test-integration`).
-test-except-grpc-arm: build
-	pip install .[dev] || pip install --no-dependencies .[dev]
-	$(call selected_run,--section python.unit --default test/unit -- python -m pytest {} -v)
-	$(call selected_run,--section python.integration -- $(MAKE) -C $(CURDIR) test-server-stubs)
-	$(call selected_run,--section python.integration --default test/integration -- python -m pytest {} -v)
+# Everything `test` runs except the gRPC multilanguage arm (`test-integration`):
+# the tests that need no broker, then the broker-backed ones, as a recipe line so
+# that under `make -j` the two never install into the venv at once.
+test-except-grpc-arm: test-no-broker
+	$(MAKE) test-broker
+
+# The tests that need no broker: unit, soak and verifiable_clients.
+test-no-broker: test-unit
 	$(MAKE) test-soak
 	$(MAKE) test-verifiable-clients
+
+# The broker-backed binding tests (test/integration).
+test-broker: build
+	pip install .[dev] || pip install --no-dependencies .[dev]
+	$(call selected_run,--section python.integration -- $(MAKE) -C $(CURDIR) test-server-stubs)
+	$(call selected_run,--section python.integration --default test/integration -- python -m pytest {} -v)
 
 # The Python gate: the tests, then the latency smoke run. The checks that are
 # not tests are `check`, which CI runs in "check-python (Linux amd64)".
 verify: test
 	$(MAKE) test-performance
 
-# `verify` without the gRPC multilanguage arm: the CI job "verify-python (Linux
-# amd64) — plaintext". CI runs the arm in "verify-python (Linux amd64) —
-# plaintext gRPC arm" (`test-integration`), as it runs the ssl / sasl_ssl arms
-# in jobs of their own.
+# `verify` without the gRPC multilanguage arm, which CI runs as two jobs (see
+# .semaphore/semaphore.yml). CI runs the arm in "verify-python (Linux amd64) —
+# plaintext gRPC arm" (`test-integration`), as it runs the ssl / sasl_ssl arms in
+# jobs of their own.
 verify-except-grpc-arm: test-except-grpc-arm
 	$(MAKE) test-performance
 
