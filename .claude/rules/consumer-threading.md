@@ -9,6 +9,9 @@ paths:
   - "python/test/**/*consumer*"
   - "c/tests/*consumer*"
   - "dotnet/src/Confluent.Kafka/Consumer/**"
+  - "rust/src/common/record/**"
+  - "rust/tests/integration/*consumer*"
+  - "python/_confluentkafka.c"
 ---
 
 # Consumer translation rules

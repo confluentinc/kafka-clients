@@ -231,7 +231,7 @@ package, read from `kafka/`. There is no inner `src/` inside the project: the ou
 
 ## 3 · The target: the .NET API shape
 
-Read [design/api-shape.md](design/api-shape.md) before changing the binding's public API; `dotnet/CLAUDE.md §3 rule N` citations refer to the rules there.
+Read [design/api-shape.md](design/api-shape.md) before changing the binding's public API or the behaviour of a public call, even when no signature changes; `dotnet/CLAUDE.md §3 rule N` citations refer to the rules there.
 
 ---
 

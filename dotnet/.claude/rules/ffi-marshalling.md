@@ -2,6 +2,8 @@
 paths:
   - "src/Confluent.Kafka/Internal/**"
   - "src/Confluent.Kafka/Common/KafkaException.cs"
+  - "src/Confluent.Kafka/Confluent.Kafka.csproj"
+  - "src/Confluent.Kafka/Packaging/**"
   - "tests/Confluent.Kafka.UnitTests/**"
 ---
 

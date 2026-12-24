@@ -2,6 +2,8 @@
 paths:
   - "rust/src/**"
   - "rust/tests/**"
+  - "rust/xtask/doc-baseline.txt"
+  - "design/current/doc-contract-changes.md"
 ---
 
 # Documentation rules

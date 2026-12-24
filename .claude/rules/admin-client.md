@@ -6,6 +6,10 @@ paths:
   - "python/confluent_kafka/admin/**"
   - "python/test/**/*admin*"
   - "c/tests/*admin*"
+  - "rust/src/common/requests/**"
+  - "rust/src/common/kafka_future.rs"
+  - "rust/tests/integration/admin_*"
+  - "python/_confluentkafka.c"
 ---
 
 # Admin client translation rules

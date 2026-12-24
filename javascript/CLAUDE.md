@@ -230,7 +230,7 @@ The JavaScript client, npm package `@confluentinc/kafka-javascript` in `javascri
 
 ## The binding's notes
 
-Read [design/binding-notes.md](design/binding-notes.md) before changing the binding's internals; it records the binding's design decisions and their reasons.
+Read [design/binding-notes.md](design/binding-notes.md) before changing the binding's internals, public API behaviour, packaging, generated files or the rule linter; it records the binding's design decisions and their reasons.
 
 ### Files and process
 
