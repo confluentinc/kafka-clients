@@ -1,3 +1,16 @@
+---
+paths:
+  - "rust/src/consumer/**"
+  - "rust/tests/consumer/**"
+  - "rust/src/ffi/consumer/**"
+  - "python/confluent_kafka/consumer/**"
+  - "rust/src/common/serialization/**"
+  - "rust/src/api_promises.rs"
+  - "python/test/**/*consumer*"
+  - "c/tests/*consumer*"
+  - "dotnet/src/Confluent.Kafka/Consumer/**"
+---
+
 # Consumer translation rules
 
 This file consolidates design decisions specific to translating the Kafka

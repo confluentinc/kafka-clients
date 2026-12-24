@@ -1,3 +1,13 @@
+---
+paths:
+  - "rust/src/admin/**"
+  - "rust/tests/admin/**"
+  - "rust/src/ffi/admin/**"
+  - "python/confluent_kafka/admin/**"
+  - "python/test/**/*admin*"
+  - "c/tests/*admin*"
+---
+
 # Admin client translation rules
 
 This file consolidates design decisions specific to translating the Kafka
@@ -331,8 +341,8 @@ The Admin client's C FFI is `rust/src/ffi/admin/`, one file per Java class. Ever
 `kafka_admin_Admin__execute_callbacks`. The Options objects are C handles built with
 `<X>Options_new` and their `set_*` functions.
 
-Its Python binding is the package `confluent_kafka.admin`, generated from CLAUDE.md's
-`## Python Binding Conventions` over that FFI, like the producer and consumer: `Admin`,
+Its Python binding is the package `confluent_kafka.admin`, generated from `python/CLAUDE.md`'s
+Python Binding Conventions over that FFI, like the producer and consumer: `Admin`,
 `KafkaAdminClient` and their asyncio peers call the FFI; the Options, Result and value classes and
 `MockAdminClient` with its asyncio peer are pure-Python translations of their Java sources. The
 conventions cover the admin client's specifics: `KafkaFuture` / `AsyncKafkaFuture` over the C
