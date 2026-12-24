@@ -21,8 +21,8 @@ than holding them all back for a single large proposal.
 | Language | RFC | Status |
 | --- | --- | --- |
 | Rust | `rust.md` | Proposed |
-| Python | `python.md` | Draft |
-| .NET | `dotnet.md` | Draft |
+| Python | `python.md` | Proposed |
+| .NET | `dotnet.md` | Proposed |
 | JavaScript | `javascript.md` | Planned |
 | C / C++ | `c-cpp.md` | Planned |
 | Go | `go.md` | Planned |
