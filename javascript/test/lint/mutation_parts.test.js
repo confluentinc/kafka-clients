@@ -22,7 +22,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { PARTS, MUTATIONS, casesOf, caseName } = require('./_mutations');
+const { PARTS, MUTATIONS, casesOf, caseName, treeDigest } = require('./_mutations');
+const { project } = require('./_project');
 
 test(`mutation_1.test.js to mutation_${PARTS}.test.js each run their own part, and no other test file runs one`, () => {
   const parts = Array.from({ length: PARTS }, (_, i) => `mutation_${i + 1}.test.js`);
@@ -48,4 +49,15 @@ test('the parts run every case exactly once, each under its own name', () => {
   assert.deepEqual(new Set(seen), new Set(MUTATIONS));
   const names = MUTATIONS.map(caseName);
   assert.equal(new Set(names).size, names.length);
+});
+
+test('the digest of the prepared copy changes when a file in it is changed or added', () => {
+  const root = project({ 'a.txt': 'a', 'dir/b.txt': 'b' });
+  const before = treeDigest(root);
+  assert.equal(treeDigest(root), before);
+  fs.writeFileSync(path.join(root, 'dir', 'b.txt'), 'B');
+  const changed = treeDigest(root);
+  assert.notEqual(changed, before);
+  fs.writeFileSync(path.join(root, 'dir', 'c.txt'), '');
+  assert.notEqual(treeDigest(root), changed);
 });
