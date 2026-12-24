@@ -87,15 +87,17 @@ name: build-test-release
 # and integration tests, and dotnet.grpc to the multilanguage arms, through
 # xtask's test-selection binary.
 #
-# Each verify block sets execution_time_limit to about twice its typical job
-# duration, so a hung test fails the job early instead of running until the
-# pipeline's default limit. Semaphore rejects the whole pipeline when it
-# compiles it if a job's limit is longer than its block's, or a block's or
-# job's is longer than the pipeline's (3 hours, the explicit
-# execution_time_limit below; Semaphore's default is 1 hour). The pipeline then
-# fails with no blocks run. So a job's own limit may be shorter than its
-# block's, never longer: to give a job more time than its block allows, raise
-# the block's limit or move the job to a block of its own.
+# Each verify job's execution_time_limit is about twice its typical duration,
+# so a hung test fails the job early instead of running until the pipeline's
+# default limit. A block's limit counts from when the block is scheduled,
+# including the time its jobs wait for a machine; a job's own limit counts only
+# its run. Semaphore rejects the whole pipeline when it compiles it if a job's
+# limit is longer than its block's, or a block's or job's is longer than the
+# pipeline's (3 hours, the explicit execution_time_limit below; Semaphore's
+# default is 1 hour). The pipeline then fails with no blocks run. So a job's own
+# limit may be shorter than its block's, never longer: to give a job more time
+# than its block allows, raise the block's limit or move the job to a block of
+# its own.
 #
 # All CI blocks declare `dependencies: []`, so every job starts immediately
 # and runs in parallel. Each rebuilds the Rust library it needs. Sharing one
@@ -643,15 +645,15 @@ blocks:
     # client and are covered on macOS by rust/src/integration_tests/ssl_sasl_test.rs
     # and rust/tests/integration/sasl_ssl_consumer_test.rs in the verify-rust job.
     #
-    # The block's 45 minutes is the verify-rust job's limit; each binding job
-    # sets 30 minutes of its own (a job's limit may not exceed its block's),
-    # and the Native AOT job 45, as the Linux gRPC-arm jobs do: it builds the
-    # library, AotSmoke and the AOT server before its arms. The .NET unit tests
-    # and the .NET arm took 10 minutes together on 2026-10-01, before the
-    # package check, which takes about a minute.
+    # The block's limit is high enough to absorb a wait for a macOS machine, so
+    # every job must set its own. The Native AOT job's is longer than the other
+    # binding jobs', as on Linux: it builds the library, AotSmoke and the AOT
+    # server before its arms. The .NET unit tests and the .NET arm took 10
+    # minutes together on 2026-10-01, before the package check, which takes
+    # about a minute.
     dependencies: []
     execution_time_limit:
-      minutes: 45
+      minutes: 120
     task:
       agent:
         machine:
@@ -683,6 +685,8 @@ blocks:
             - for log in rust/target/kafka-test-server/*.log; do if [ -s "$log" ]; then artifact push job --expire-in 2w "$log" || true; fi; done
       jobs:
         - name: "verify-rust (macOS arm64)"
+          execution_time_limit:
+            minutes: 45
           commands:
             # The submodule is a shallow clone; `lint-custom` reads the
             # Kafka tags pinned in xtask and fails without them.
