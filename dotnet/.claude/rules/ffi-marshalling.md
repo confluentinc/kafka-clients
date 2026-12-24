@@ -4,7 +4,10 @@ paths:
   - "src/Confluent.Kafka/Common/KafkaException.cs"
   - "src/Confluent.Kafka/Confluent.Kafka.csproj"
   - "src/Confluent.Kafka/Packaging/**"
-  - "tests/Confluent.Kafka.UnitTests/**"
+  - "tests/Confluent.Kafka.UnitTests/Interop/**"
+  - "tests/Confluent.Kafka.UnitTests/KafkaException*"
+  - "tests/Confluent.Kafka.UnitTests/FromFfiErrorClassTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/ErrorPayloadReaderTests.cs"
 ---
 
 # .NET binding — FFI marshalling & ownership

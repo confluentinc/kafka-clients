@@ -1,6 +1,6 @@
 # The target: the .NET API shape
 
-Moved from `dotnet/CLAUDE.md` §3; cited as `dotnet/CLAUDE.md §3 rule N`.
+Cited as `dotnet/CLAUDE.md §3 rule N`.
 
 Mirror the **Java** client in idiomatic C#. The producer surface is **generic-only**
 (M11/P5 — Java's single `Producer<K,V>`, no bytes sibling; the non-generic bytes types

@@ -2,7 +2,7 @@
 
 **What this is.** The rules that agents follow when they generate the JavaScript client in `javascript/`, the 4.x line of `@confluentinc/kafka-javascript`. This file holds the JavaScript client's own rules, as `dotnet/CLAUDE.md` holds .NET's.
 
-**How it loads.** Working anywhere under `javascript/` stacks two rulebooks: the root `CLAUDE.md`, then this file. `rust/CLAUDE.md` holds the Translation Rules, whose numbered items a number such as §4 names, and `python/CLAUDE.md` the Python Binding Conventions that "As in Python (Group)" points to. A path such as `src/internal/` is inside `javascript/`, and a path that starts with a top-level folder, such as `kafka/` or `design/`, is from the repository root.
+**How it loads.** Working anywhere under `javascript/` stacks two rulebooks: the root `CLAUDE.md`, then this file. When a rule here cites a number such as §4, read that item of the Translation Rules in `rust/CLAUDE.md`, and when it says "As in Python (Group)", read that group of the Python Binding Conventions in `python/CLAUDE.md`. A path such as `src/internal/` is inside `javascript/`, and a path that starts with a top-level folder, such as `kafka/` or `design/`, is from the repository root.
 
 **Design documents.** The JavaScript client's plans and status go in `javascript/design/current/`. When a milestone is finished, its documents move to `javascript/design/history/<Milestone>/`, as .NET's do in `dotnet/design/`.
 

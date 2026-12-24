@@ -1,7 +1,5 @@
 # The binding's notes
 
-Moved from `javascript/CLAUDE.md`.
-
 The Node.js client in `javascript/` is built only on the C FFI of
 `rust/CLAUDE.md` §4. It is a Node-API addon written in plain C against
 `node_api.h` (`native/`), under a thin layer written in TypeScript (`src/`),

@@ -8,10 +8,10 @@ Suggestions for changes are possible through the process highlighted in [agent-r
 **The public API in Rust is stable since version 1.0.0, C FFI is experimental and may change**
 
 ## Translation Rules
-Moved to [rust/CLAUDE.md](rust/CLAUDE.md), which loads when you work on a file under `rust/`. A citation `CLAUDE.md §N` outside `dotnet/` means section N of that file; read it before translating or changing Rust, C FFI or binding code.
+The Translation Rules are in [rust/CLAUDE.md](rust/CLAUDE.md), which loads when you work on a file under `rust/`. A citation `CLAUDE.md §N` outside `dotnet/` means section N of that file; read it before translating or changing Rust, C FFI or binding code.
 
 ## Python Binding Conventions
-Moved to [python/CLAUDE.md](python/CLAUDE.md), which loads when you work on a file under `python/`; read it too before changing code outside `python/` that generates Python bindings, such as `rust/xtask/src/admin_gen/`.
+The Python Binding Conventions are in [python/CLAUDE.md](python/CLAUDE.md), which loads when you work on a file under `python/`; read it too before changing a binding whose rules cite it (`javascript/`, `dotnet/`) or code outside `python/` that generates Python bindings, such as `rust/xtask/src/admin_gen/`.
 
 ## Where rules go
 - The root `CLAUDE.md` holds only what every task needs.
