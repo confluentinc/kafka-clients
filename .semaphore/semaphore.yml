@@ -1113,8 +1113,7 @@ blocks:
             - (cd javascript && npm ci --no-audit --no-fund)
             # TEMPORARY measurement, removed before review: sample used memory every 2 s.
             - (while sleep 2; do free -m | awk '/^Mem:/{print $3, $7}'; done > /tmp/mem-samples.txt) & echo $! > /tmp/mem-sampler.pid
-            - make test-lint-javascript
-            - kill "$(cat /tmp/mem-sampler.pid)"; free -m; sort -n /tmp/mem-samples.txt | tail -1 | awk '{print "MEASURE peak used MiB:", $1, "available then MiB:", $2}'; awk 'NR==1||$2<m{m=$2} END{print "MEASURE min available MiB:", m}' /tmp/mem-samples.txt
+            - rc=0; make test-lint-javascript || rc=$?; kill "$(cat /tmp/mem-sampler.pid)"; free -m; sort -n /tmp/mem-samples.txt | tail -1 | awk '{print "MEASURE peak used MiB:", $1, "available then MiB:", $2}'; awk 'NR==1||$2<m{m=$2} END{print "MEASURE min available MiB:", m}' /tmp/mem-samples.txt; [ "$rc" -eq 0 ]
         - name: "package-check-javascript (Linux amd64)"
           execution_time_limit:
             minutes: 30
