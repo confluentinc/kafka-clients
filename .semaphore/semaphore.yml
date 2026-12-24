@@ -269,13 +269,21 @@ blocks:
     # Rust library themselves, the debug all-features build the Rust tests use
     # (rust/Makefile's devel-build-all-features), which the Python and .NET
     # perf stages of the plaintext jobs reuse: like the Rust perf tests, they
-    # are latency smoke runs at 100 records/s with a p99 budget. The JavaScript jobs build the release all-features library instead, which javascript/Makefile links. Sharing one build via a workflow artifact was tried and
-    # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
-    # target/release, and ~48% of it is rustc incremental caches that CI never
-    # reuses), so pushing it once and pulling it twice cost more than the
-    # builds it replaced. The gRPC multilanguage arm (__grpc_c /
-    # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
-    # listener of the active protocol:
+    # are latency smoke runs at 100 records/s with a p99 budget. Sharing that
+    # debug build via a workflow artifact was tried and reverted -- the
+    # tarball came to 8.9 GiB (target/debug is ~12x target/release, and ~48%
+    # of it is rustc incremental caches that CI never reuses), so pushing it
+    # once and pulling it twice cost more than the builds it replaced. The
+    # JavaScript jobs build the release all-features library instead, which
+    # javascript/Makefile links. Each verify-javascript job's
+    # CARGO_PROFILE_RELEASE_* variables replace rust/Cargo.toml's fat LTO and
+    # single codegen unit with Cargo's defaults, which build faster and are
+    # meant to change no behavior. package-check-javascript must not set them:
+    # its Linux smoke test is this pipeline's only run of the package built
+    # with the release profile as configured. The gRPC
+    # multilanguage arm (__grpc_c / __grpc_python / __grpc_dotnet /
+    # __grpc_js) connects to the broker over the listener of the active
+    # protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
     #     `make -C python verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
@@ -478,6 +486,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - node --version && npm --version
@@ -499,6 +511,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - (cd javascript && npm ci --no-audit --no-fund)
@@ -512,6 +528,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - (cd javascript && npm ci --no-audit --no-fund)
@@ -526,6 +546,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - (cd javascript && npm ci --no-audit --no-fund)
@@ -536,6 +560,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - (cd javascript && npm ci --no-audit --no-fund)
@@ -552,6 +580,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 24
             - node --version && npm --version
@@ -564,6 +596,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 26
             - node --version && npm --version
@@ -585,6 +621,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - npm install --global --no-audit --no-fund bun@1.4.5
@@ -597,6 +637,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - npm install --global --no-audit --no-fund deno@2.9.6
@@ -764,6 +808,10 @@ blocks:
             # npm installs the devDependencies (npm ci); see the Linux block.
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - node --version && npm --version
@@ -777,6 +825,10 @@ blocks:
           env_vars:
             - name: NPM_CONFIG_REGISTRY
               value: https://registry.npmjs.org/
+            - name: CARGO_PROFILE_RELEASE_LTO
+              value: "false"
+            - name: CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+              value: "16"
           commands:
             - sem-version node 22
             - node --version && npm --version
