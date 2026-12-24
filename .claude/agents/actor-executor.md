@@ -24,7 +24,7 @@ For every task, follow this exact loop:
 - Commit with a fixup message referencing the original commit that introduced the issue and describing the fix.
 
 ### 2. Execute the Task
-- Translate Java code to Rust following all Translation Rules from CLAUDE.md.
+- Translate Java code to Rust following all Translation Rules from rust/CLAUDE.md.
 - Ensure every method from the source Java class is implemented.
 - Translate ALL corresponding tests from the Java codebase. Never skip a test unless it's genuinely irrelevant to Rust (explain why if skipping).
 - If there are blockers (missing dependencies/classes), implement those as well.
@@ -40,7 +40,7 @@ cargo xtask lint           # run 'cargo xtask lint-fix' then fix remaining manua
 
 ### 4. Self-Review
 Before committing, review your own code for:
-- Consistency with CLAUDE.md translation rules (naming, error handling, non-blocking IO, concurrency, public API parameters)
+- Consistency with rust/CLAUDE.md translation rules (naming, error handling, non-blocking IO, concurrency, public API parameters)
 - No TODOs or FIXMEs left behind
 - Apache 2.0 license headers (Confluent Inc.) on translated code, GPL+CPE only for OpenJDK-derived code
 - Proper rustdoc translated from javadoc

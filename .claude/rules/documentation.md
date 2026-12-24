@@ -1,3 +1,9 @@
+---
+paths:
+  - "rust/src/**"
+  - "rust/tests/**"
+---
+
 # Documentation rules
 
 This file details CLAUDE.md §6 ("Comments and documentation"): what the doc comment
