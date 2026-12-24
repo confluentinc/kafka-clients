@@ -270,19 +270,19 @@ blocks:
     # (rust/Makefile's devel-build-all-features), which the Python and .NET
     # perf stages of the plaintext jobs reuse: like the Rust perf tests, they
     # are latency smoke runs at 100 records/s with a p99 budget. Sharing that
-    # debug build via a workflow artifact was tried and
-    # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
-    # target/release, and ~48% of it is rustc incremental caches that CI never
-    # reuses), so pushing it once and pulling it twice cost more than the
-    # builds it replaced. The JavaScript jobs build the release all-features
-    # library instead, which javascript/Makefile links. Their
-    # CARGO_PROFILE_RELEASE_* variables (here and in the macOS block) turn off
-    # rust/Cargo.toml's release LTO and codegen-units settings, which speed the
-    # library up without changing its behavior but slow its build; the
-    # package-check-javascript job and release.yml set none of them. The gRPC
-    # multilanguage arm (__grpc_c /
-    # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
-    # listener of the active protocol:
+    # debug build via a workflow artifact was tried and reverted -- the
+    # tarball came to 8.9 GiB (target/debug is ~12x target/release, and ~48%
+    # of it is rustc incremental caches that CI never reuses), so pushing it
+    # once and pulling it twice cost more than the builds it replaced. The
+    # JavaScript jobs build the release all-features library instead, which
+    # javascript/Makefile links. Each verify-javascript job's
+    # CARGO_PROFILE_RELEASE_* variables replace rust/Cargo.toml's fat LTO and
+    # single codegen unit with Cargo's defaults, which build faster and change
+    # no behavior. package-check-javascript must not set them: it checks the
+    # package built with the release profile as configured. The gRPC
+    # multilanguage arm (__grpc_c / __grpc_python / __grpc_dotnet /
+    # __grpc_js) connects to the broker over the listener of the active
+    # protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
     #     `make -C python verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
