@@ -6114,10 +6114,10 @@ where
     ///     fetching committed offsets, looking up offsets by timestamp, or
     ///     backing off after a failure;
     ///   - (KAFKA-20854) some fetchable partition with no buffered data: it may
-    ///     have been skipped for reconnect backoff, an in-flight request or a
-    ///     missing leader, and the background task no longer wakes the buffer
-    ///     for those states, so bound the wait to retry once the condition
-    ///     clears.
+    ///     have been skipped for reconnect backoff or a missing leader, and the
+    ///     background task no longer wakes the buffer for those states, so
+    ///     bound the wait to retry once the condition clears. Unlike Java, a
+    ///     partition that a request in flight is fetching does not count.
     ///
     /// Java copies the assignment for the position check; the first two
     /// predicates here use the allocation-free `num_assigned_partitions` /
@@ -6138,11 +6138,16 @@ where
             return self.retry_backoff_ms;
         }
         let buffered = self.fetch_buffer.buffered_partitions();
+        // Not in Java: a partition a request in flight is fetching needs no
+        // bound, that request wakes the buffer when it completes. Without
+        // this an idle consumer, whose fetch is long-polling at the broker,
+        // loops every `retry.backoff.ms`.
+        let in_flight = self.fetch_buffer.in_flight_partitions();
         let has_unbuffered_fetchable = self
             .subscriptions
             .lock()
             .unwrap()
-            .has_fetchable_partitions(|tp| !buffered.contains(tp));
+            .has_fetchable_partitions(|tp| !buffered.contains(tp) && !in_flight.contains(tp));
         if has_unbuffered_fetchable {
             self.retry_backoff_ms
         } else {
@@ -17173,7 +17178,7 @@ mod tests {
         assert_eq!(retry_backoff_ms, consumer.poll_for_fetches_timeout_ms(30_000));
 
         // Positioned, but tp1 is fetchable with nothing buffered (skipped for
-        // backoff / an in-flight request / a missing leader).
+        // backoff / a missing leader).
         {
             let mut subs = handles.subscriptions.lock().unwrap();
             subs.seek(&tp0, 0).unwrap();
@@ -17182,6 +17187,15 @@ mod tests {
         consumer
             .fetch_buffer
             .add(CompletedFetch::new(tp0.clone(), PartitionData::new()));
+        assert_eq!(retry_backoff_ms, consumer.poll_for_fetches_timeout_ms(30_000));
+
+        // ... unless a request in flight is fetching tp1. One fetching only
+        // another partition does not lift the bound.
+        consumer.fetch_buffer.set_in_flight_partitions(1, vec![tp1.clone()]);
+        assert_eq!(30_000, consumer.poll_for_fetches_timeout_ms(30_000));
+        consumer.fetch_buffer.set_in_flight_partitions(1, vec![tp0.clone()]);
+        assert_eq!(retry_backoff_ms, consumer.poll_for_fetches_timeout_ms(30_000));
+        consumer.fetch_buffer.clear_in_flight_partitions(1);
         assert_eq!(retry_backoff_ms, consumer.poll_for_fetches_timeout_ms(30_000));
 
         // Everything fetchable is buffered: the full timeout.
