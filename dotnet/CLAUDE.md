@@ -187,7 +187,7 @@ package, read from `kafka/`. There is no inner `src/` inside the project: the ou
   `using` lines say, so a type of that name is written qualified there: the admin client's `Config`
   as `Admin.Config`. One type under `Common` has such a name, `Confluent.Kafka.Common.Metrics.Quota`
   (Java's `org.apache.kafka.common.metrics.Quota`, beside the namespace `Confluent.Kafka.Common.Quota`): its own
-  namespace finds it by its simple name, and the rest of `Common` writes it `Metrics.Quota` (ledger 642). Java's
+  namespace finds it by its simple name, and the rest of `Common` writes it `Metrics.Quota` (ledger 669). Java's
   `Header` is `IHeader` (ledger 596). A later one follows the same rule. CA1724 stays at its default, off.
 - **`using` lines.** A file imports each namespace it uses with one `using` line outside its
   namespace (IDE0065), in `dotnet format`'s order; there is no `global using`. Code in a
@@ -390,7 +390,7 @@ public sealed class AsyncMockProducer<TKey, TValue> : IAsyncProducer<TKey, TValu
 **Clipped to today's ABI.** The sketch is the *producer* surface the current ABI
 can back — it omits Java members the ABI doesn't expose yet (`metrics()` is **no
 longer** among them: it shipped in M11/P8, and is now a live map over the
-`kafka_common_metrics_MetricsView_t` that `kafka_producer_Producer_metrics` returns, ledger 631; and
+`kafka_common_metrics_MetricsView_t` that `kafka_producer_Producer_metrics` returns, ledger 658; and
 `send(record, Callback)` now goes through the ABI's per-record `Callback_t`, ffi §A6, decision 10;
 `ProducerRecord.headers()` shipped in M21/P2): `MockProducer.history()` and `MockProducer.uncommittedRecords()`.
 Java returns the records as they were sent, typed `ProducerRecord<K, V>`. The ABI returns the records too
@@ -494,7 +494,7 @@ public interface IConsumerCommon {               // shared sync surface (IAsyncC
     // CommitAsync, Seek and CurrentLag live on each flavor's interface (decisions 13 and 22,
     // ledger 103): the async flavor returns a Task.
 
-    // Metrics (M9/P2) — a SHIPPED sync read, Java's live view (§4, ledger 631). No ClientId(): Java's
+    // Metrics (M9/P2) — a SHIPPED sync read, Java's live view (§4, ledger 658). No ClientId(): Java's
     // clientId() is package-private and Python has no client_id() (ledger 102).
     IReadOnlyDictionary<MetricName, IMetric> Metrics();                        // Java Map<MetricName, ? extends Metric> metrics()
 
@@ -906,10 +906,10 @@ each goes when the reason it gives goes:
   an unpaired surrogate. A tag key or value of a `MetricConfig` that crosses to the core
   (`KafkaMetric.Config(MetricConfig)`, `Measure` on the measurable `KafkaMetric.Measurable()`
   returns) holding an unpaired surrogate throws `ArgumentException`, as a NUL does, because
-  `Config()` would give it back as `?` where Java's metric keeps the string (ledger 652). A
+  `Config()` would give it back as `?` where Java's metric keeps the string (ledger 679). A
   `Metrics()` lookup (`ContainsKey`, `TryGetValue`, the indexer) whose `MetricName` holds an
   unpaired surrogate in its name, group or a tag is not found, without a call into the core, rather
-  than matching a metric whose name holds the `?` the encoding would produce (ledger 653); the
+  than matching a metric whose name holds the `?` the encoding would produce (ledger 680); the
   description, which equality ignores, crosses as `?`. The trade-off: a client whose configuration
   holds an unpaired surrogate (`client.id`, a topic) registers its metrics under the `?` that
   configuration crossed as, so a lookup by the configured string does not find the client's own
@@ -1071,7 +1071,7 @@ each goes when the reason it gives goes:
   consumer mock's own methods only `addRecord` and `updatePartitions` check, which throw here too).
   Goes when the native object outlives `Close`. `Metrics()` is not on this list: it answers after close,
   as Java's, on the real clients and the mock producers, since its map reads the view the client
-  took at construction, and it throws on the mock consumers, as Java's `MockConsumer` (ledger 633).
+  took at construction, and it throws on the mock consumers, as Java's `MockConsumer` (ledger 660).
   One value differs: `kafka-metrics-count`'s `count` reads 0 once the client is closed, where Java's
   reads the number of metrics left *(recorded gap of the core: its gauge holds the registry weakly,
   and the view holds only the registry's metric map. Goes when the core's gauge reads the map)*.
@@ -1366,9 +1366,9 @@ do; ledger 105), `Wakeup()`, `Metrics()`
 (**shipped M9/P2** — `IReadOnlyDictionary<MetricName, IMetric> Metrics()`, Java
 `metrics()`; it returns Java's live view, a read-only map over the
 `kafka_common_metrics_MetricsView_t` the consumer took at construction, which reads the registry
-and not the consumer (ledger 631); on `KafkaConsumer` and `AsyncKafkaConsumer` it makes no owner
+and not the consumer (ledger 658); on `KafkaConsumer` and `AsyncKafkaConsumer` it makes no owner
 check and takes no use, as Java's takes no `acquire()`, so it answers while an op runs and after
-close (ledger 633); the mocks wait, as Java's `synchronized` mock, and after close throw Java's
+close (ledger 660); the mocks wait, as Java's `synchronized` mock, and after close throw Java's
 "This consumer has already been closed."), and
 `EnforceRebalance(string? reason
 = null)` (a no-op that only logs under KIP-848; one method collapses Java's two overloads). It
@@ -1381,7 +1381,7 @@ M19/P1: Java's `clientId()` is package-private and Python has no `client_id()` (
 producer:** `Metrics` (**shipped M11/P8** — `IReadOnlyDictionary<MetricName, IMetric> Metrics()`,
 Java `metrics()`, on **both** `IProducer` and `IAsyncProducer`; the same live view, over the
 view the producer took at construction, answering after close on the real producers and the mocks,
-ledgers 631 and 633; it holds the core's producer metrics only, none of Java's network and
+ledgers 658 and 660; it holds the core's producer metrics only, none of Java's network and
 app-info metrics: not the connection, authentication, request and I/O metrics Java's `Selector`
 adds to `producer-metrics`
 (`connection-count`, `request-total`, ...), not the per-node `producer-node-metrics` group and not
@@ -1917,7 +1917,7 @@ keeps its whole batch. Copy-out stays the default: a span deserializer and `Byte
 unchanged, and a client with only span deserializers creates no handle and no manager. No other code may store
 a `ReadOnlyMemory<byte>` over native batch memory.
 
-**Keep-alive of a metric and of the metrics view (ledgers 626, 633).** The second sanctioned keep-alive form, on the
+**Keep-alive of a metric and of the metrics view (ledgers 653, 660).** The second sanctioned keep-alive form, on the
 producers and the consumers. Each client takes one `kafka_common_metrics_MetricsView_t` at construction and keeps it in
 a `SafeMetricsViewHandle`; every map `Metrics()` returns is a new read-only wrapper over that view, which reads the
 registry at each call, so a map taken before the first record sees the metrics registered later. Each value of a map is
@@ -1934,11 +1934,11 @@ one of those metrics is kept keeps up to `buffer.memory` of native memory, which
 released *(recorded gap of the core. Goes when the pool's close returns its pooled buffers)*. `KafkaMetric` is not
 `IDisposable`. Its `Config()` copies the metric's configuration out of the owned `kafka_common_metrics_MetricConfig_t`
 that `KafkaMetric_config_err` returns, and `Config(MetricConfig)` builds a transient one that
-`KafkaMetric_set_config_err` copies, so neither keeps a native config (ledger 640). `Measurable()` returns a new
+`KafkaMetric_set_config_err` copies, so neither keeps a native config (ledger 667). `Measurable()` returns a new
 `NativeMeasurable` over the `kafka_common_metrics_Measurable_t` borrowed from the metric's handle: it holds its
-`KafkaMetric`, so the handle outlives it, and each `Measure` takes a call-scoped reference on that handle (ledger 641).
+`KafkaMetric`, so the handle outlives it, and each `Measure` takes a call-scoped reference on that handle (ledger 668).
 A metric a `QuotaViolationException` names holds a name and a value, as the error's payload carries no metric handle: it
-is not measurable, and keeps a copy of a configuration set on it (ledger 639). ffi §A2 and §B2 Category 6 give the
+is not measurable, and keeps a copy of a configuration set on it (ledger 666). ffi §A2 and §B2 Category 6 give the
 mechanics.
 
 ---

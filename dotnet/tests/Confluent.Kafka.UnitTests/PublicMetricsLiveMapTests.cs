@@ -293,7 +293,7 @@ public sealed class PublicMetricsLiveMapTests
     public void LiveMap_AKeyWithAnUnpairedSurrogate_IsNotFound_ThoughItWouldCrossAsAQuestionMark()
     {
         // The C ABI would receive an unpaired surrogate as '?', so these keys would find the metric named with '?'.
-        // The binding answers "not found" without calling the core (ledger 653); Java's map, which compares the
+        // The binding answers "not found" without calling the core (ledger 680); Java's map, which compares the
         // strings as they are, finds nothing here either.
         KafkaProducer<byte[], byte[]> real = KafkaProducer<byte[], byte[]>.Create(
             UnreachableProducer(), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
@@ -356,7 +356,7 @@ public sealed class PublicMetricsLiveMapTests
     [Fact]
     public void LiveMap_AClientWhoseClientIdHasAnUnpairedSurrogate_IsFoundOnlyUnderTheQuestionMarkItCrossedAs()
     {
-        // The binding's recorded trade-off (ledger 653), not a core divergence: the configured client.id crosses as
+        // The binding's recorded trade-off (ledger 680), not a core divergence: the configured client.id crosses as
         // '?' under the binding's string rule, so the client's metrics are registered under "?", and a lookup key with
         // the configured "\uD800" is refused before the core, as any key with an unpaired surrogate is. Java's tag
         // keeps the configured string, so Java finds the metric by "\uD800" and not by "?".

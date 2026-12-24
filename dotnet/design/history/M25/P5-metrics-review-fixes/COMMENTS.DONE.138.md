@@ -3,8 +3,8 @@
 ## 138-1 — D11 hides a client's own metrics from a lookup by the configured `client.id` / topic (Low)
 
 - **Files:** `src/Confluent.Kafka/Internal/Interop/MetricsViewMarshal.cs:117-140, 283-284` (`ToNativeName`,
-  `CrossesUnchanged`); its doc at `:121-122`; `dotnet/CLAUDE.md:878-883`; ledger 653
-  (`design/history/M25/P4-metrics-review-fixes/PLAN.md:102`).
+  `CrossesUnchanged`); its doc at `:121-122`; `dotnet/CLAUDE.md:878-883`; ledger 680
+  (`design/history/M25/P5-metrics-review-fixes/PLAN.md:102`).
 - **Defect:** a tag value the core registers often comes from the configuration (`client.id` in every
   group's `client-id` tag; a topic in the per-topic tags). Configuration strings cross with the `?` rule
   (`dotnet/CLAUDE.md` §3 **Strings**), so a `client.id` holding an unpaired surrogate is registered as `?`.
@@ -18,18 +18,18 @@
   binding returned `true` before D11.
 - **Evidence:** I ran a scratch console probe against the built net8.0 `Confluent.Kafka.dll`. The registered
   tag was `"?"`. `ContainsKey` with the configured `"\uD800"` returned `False` and with `"?"` returned `True`.
-  The ledger 653 test (`PublicMetricsLiveMapTests.cs:330-350`) uses `client.id = "?"` and looks up `"\uD800"`.
+  The ledger 680 test (`PublicMetricsLiveMapTests.cs:330-350`) uses `client.id = "?"` and looks up `"\uD800"`.
   That is the case D11 aims at, not the configured-surrogate case. The texts that justify the rule ("no
   registered name can hold one", "as Java's does") hold for the core's strings but not for the key a caller
   builds from its own configuration.
 - **Suggested fix:** this is the owner's trade-off between two corner cases, so record it either way. Either
-  keep D11 and name this case in ledger 653, the `dotnet/CLAUDE.md` **Strings** bullet and `ToNativeName`'s
+  keep D11 and name this case in ledger 680, the `dotnet/CLAUDE.md` **Strings** bullet and `ToNativeName`'s
   doc (a client whose configuration holds an unpaired surrogate is found only under `?`, the configured
   string's crossed form), dropping "as Java's does" there. Or limit the filter so that a tag value is not
   filtered, which keeps the pre-D11 lookup. Do not add a test that pins the `?` lookup (135-1).
 
 **Fixed (uncommitted; the Manager commits it with D1–D11).** Manager's decision: D11 is kept and the trade-off is recorded, with no code change.
-- `ToNativeName`'s doc (`Internal/Interop/MetricsViewMarshal.cs`), the `dotnet/CLAUDE.md` **Strings** bullet and ledger 653 no longer say "as Java's does". Each now names the case: a client whose configuration holds an unpaired surrogate (`client.id`, a topic) registers its metrics under the `?` that configuration crossed as. A lookup by the configured string therefore does not find the client's own metrics, which Java's finds; only a lookup by `?` does.
+- `ToNativeName`'s doc (`Internal/Interop/MetricsViewMarshal.cs`), the `dotnet/CLAUDE.md` **Strings** bullet and ledger 680 no longer say "as Java's does". Each now names the case: a client whose configuration holds an unpaired surrogate (`client.id`, a topic) registers its metrics under the `?` that configuration crossed as. A lookup by the configured string therefore does not find the client's own metrics, which Java's finds; only a lookup by `?` does.
 - The **Strings** bullet also carries the critic's rule suggestion: a filter justified by "the core holds no such string" also turns away keys a caller builds from its own configuration, since configuration crosses as `?`, so a new filter states its effect on those keys.
 - The existing test comment is scoped to its own case, a metric named `?`, where Java's map also finds nothing.
 - New test `PublicMetricsLiveMapTests.LiveMap_AClientWhoseClientIdHasAnUnpairedSurrogate_IsFoundOnlyUnderTheQuestionMarkItCrossedAs`, with `client.id` `"\uD800"`:
@@ -40,7 +40,7 @@
 
 ## 138-2 — `Config(MetricConfig)`'s zero-window remark names the wrong Java thread and leaves out the .NET difference (Low)
 
-- **Files:** `src/Confluent.Kafka/Common/Metrics/KafkaMetric.cs:116-119`; ledger 650
+- **Files:** `src/Confluent.Kafka/Common/Metrics/KafkaMetric.cs:116-119`; ledger 677
   (`PLAN.md:99`), D8 (`:56-60`).
 - **Defect:** the remark says Java's `Rate.windowSize` throws `ArithmeticException` "in the thread that
   records, its I/O thread". That holds only for sensors the I/O thread records. The quota check runs in
@@ -57,7 +57,7 @@
   with `ArithmeticException`. The doc points the reader at the I/O thread.
 - **Suggested fix:** say "in the thread that records the sensor (the caller's `Send` or `Poll` for some
   sensors)", and add the recorded difference: on those calls the binding throws `IllegalStateException` where
-  Java throws `ArithmeticException`. Amend ledger 650 the same way.
+  Java throws `ArithmeticException`. Amend ledger 677 the same way.
 
 **Fixed (uncommitted).**
 - `KafkaMetric.Config(MetricConfig)`'s remark now names the recording thread. Java checks the quota on each record, in the thread that records the sensor:
@@ -65,7 +65,7 @@
   - the thread that calls `poll`, for the consumer's fetch rates (`records-consumed-rate`, `bytes-consumed-rate`);
   - the I/O thread, for the rest.
 - The remark records the difference: on the first two, the binding's `Send` / `Poll` throws `IllegalStateException` (the core's caught panic) where Java's throws `ArithmeticException`.
-- Ledger 650 is amended the same way.
+- Ledger 677 is amended the same way.
 - The plan's D8 item text, the Manager's spec, is unchanged.
 
 ## 138-3 — a kept `Keys` / `Values` also keeps the view and, on a producer, the buffer pool; the retention texts list only the map (Low)
@@ -76,8 +76,8 @@
   producer is closed, or its … metric, also keeps the producer's buffer pool"); `dotnet/CLAUDE.md:1827-1832`
   ("the view: the client and every map over it", "whose map or one of those metrics is kept");
   `.claude/rules/ffi-marshalling.md:1818-1819` (§B2 Category 6; §A2's "whose view … is kept" is already
-  right); ledgers 633
-  (`design/history/M25/P3-metrics-live-view/PLAN.md:406`) and 645.
+  right); ledgers 660
+  (`design/history/M25/P4-metrics-live-view/PLAN.md:406`) and 672.
 - **Defect:** D1 made `Keys` and `Values` objects that outlive the map and hold the `SafeMetricsViewHandle`
   through their closures. A caller that keeps only `producer.Metrics().Keys`, for example in a field used to
   enumerate names later, keeps the native view alive after the producer and the map are gone. On a producer the
@@ -95,13 +95,13 @@
 - `MetricsMap`'s class doc ("A kept `Keys` or `Values` holds the view, as the map does");
 - `dotnet/CLAUDE.md` §6.4 ("the client, every map over it and every `Keys` or `Values` of one"; "whose map, a `Keys` or `Values` of one, or one of those metrics is kept");
 - `ffi-marshalling.md`: the producer handle table, the consumer table and §B2 Category 6;
-- ledgers 633 (predecessor plan) and 645.
+- ledgers 660 (predecessor plan) and 672.
 
 §A2's "whose view … is kept" was already right and is unchanged.
 
 ## 138-4 — the untranslated-test remarks: one producer test missing, one reason untrue (Low)
 
-- **File:** `tests/Confluent.Kafka.UnitTests/PublicMetricsLiveMapTests.cs:47-53, 72-80`; D6 / ledger 648
+- **File:** `tests/Confluent.Kafka.UnitTests/PublicMetricsLiveMapTests.cs:47-53, 72-80`; D6 / ledger 675
   ("every untranslated test of the metrics surface listed with its reason").
 - **Defect 1:** `KafkaProducerTest.testExplicitlyOnlyEnableClientTelemetryReporter` (`KafkaProducerTest`,
   next to `testExplicitlyOnlyEnableJmxReporter`) is not listed. The consumer's test of that name is listed; the
@@ -129,11 +129,11 @@
   Each runs against an unreachable broker, fails with `Common.Errors.TimeoutException`, then asserts Java's bound: `commit-sync-time-ns-total` / `committed-time-ns-total` `>= 999 ms`.
 - Five repeated runs were stable.
 - The untranslated bullet now lists only the tests that really need the doubles. Its reason is now: exact values that a `MockTime` produces (the poll tests), or timing calls that succeed only because a `MockClient` answers (a commit, a committed lookup, a transaction).
-- The class remarks and ledger 648 list the new translations.
+- The class remarks and ledger 675 list the new translations.
 
-## 138-5 — ledger 648 calls the untranslated step of `testAssignedPartitionsMetrics` "classic-protocol" (Low)
+## 138-5 — ledger 675 calls the untranslated step of `testAssignedPartitionsMetrics` "classic-protocol" (Low)
 
-- **File:** `design/history/M25/P4-metrics-review-fixes/PLAN.md:97`.
+- **File:** `design/history/M25/P5-metrics-review-fixes/PLAN.md:97`.
 - **Defect:** the ledger says the test is translated "without its last, classic-protocol step". Java's test is
   `@EnumSource(GroupProtocol.class)`, so it runs on both protocols, and its last step is
   `subscription.assignFromSubscribed(Set.of(tp0))`, an assignment the group makes to a subscription. Nothing in
@@ -142,7 +142,7 @@
 - **Suggested fix:** in the ledger, write "without its last step, a partition the group assigns to a
   subscription, which needs a broker's assignment", matching the test comment.
 
-**Fixed (uncommitted).** Ledger 648 now says "without its last step, a partition the group assigns to a subscription, which needs a broker's assignment", matching the test comment.
+**Fixed (uncommitted).** Ledger 675 now says "without its last step, a partition the group assigns to a subscription, which needs a broker's assignment", matching the test comment.
 
 ## 138-6 — the two commit-on-failure timing tests have a margin of about 2 ms against a wall-clock adjustment (Low)
 
@@ -183,13 +183,13 @@
 **Fixed (uncommitted).**
 - `MeasureCommitSyncDurationOnFailure` now calls `Commit(offsets, 2 s)` and `MeasureCommittedDurationOnFailure` `Committed(partitions, 2 s)`; both keep Java's `>= 999 ms` assertion.
 - Each test's comment says why the timeout exceeds the bound: the core's deadline runs on the wall clock and the metric on the monotonic clock, so a wall-clock step during the call ends it early, and the extra second keeps the bound.
-- Ledger 648 says the same.
+- Ledger 675 says the same.
 
 ## 138-7 — `Config(MetricConfig)`'s new remark lists Java's recording threads as complete, and they are not (Low)
 
 - **Files:** `src/Confluent.Kafka/Common/Metrics/KafkaMetric.cs` (the remark on `Config(MetricConfig)`: "the
   thread that calls `send` for `buffer-exhausted-rate`, the thread that calls `poll` for the consumer's fetch
-  rates …, and the I/O thread for the rest"); ledger 650 (`design/history/M25/P4-metrics-review-fixes/PLAN.md:100`), which
+  rates …, and the I/O thread for the rest"); ledger 677 (`design/history/M25/P5-metrics-review-fixes/PLAN.md:100`), which
   repeats it.
 - **Defect:** "the I/O thread for the rest" is false. Java records two more rate metrics on the thread that calls
   `send`:
@@ -209,7 +209,7 @@
   for some sensors the thread that calls `send` (`buffer-exhausted-rate`, `bufferpool-wait-ratio`,
   `record-error-rate`) or `poll` (the consumer's fetch rates), for the others the I/O thread". Then: "where the
   native core records on the `Send` or `Poll` call (`buffer-exhausted-rate`, `bufferpool-wait-ratio`, the fetch
-  rates), that call throws `IllegalStateException`". Amend ledger 650 to match.
+  rates), that call throws `IllegalStateException`". Amend ledger 677 to match.
 - **Out of scope (for `kafka-critic`, not this binding):** the core's `do_send` records no `errors` sensor. The
   only `metrics.sensor("errors")` is in `sender.rs`. So `record-error-rate` and `record-error-total` do not count
   a send that fails before the accumulator, where Java's `doSend` does. The binding text above should therefore
@@ -218,7 +218,7 @@
 **Fixed (uncommitted).**
 - The remark on `Config(MetricConfig)` no longer presents the list as complete: Java records in the thread that records the sensor, for some sensors the thread that calls `send` (`buffer-exhausted-rate`, `bufferpool-wait-ratio`, `record-error-rate`) or `poll` (the consumer's fetch rates), for the others the I/O thread.
 - Its binding clause now covers `bufferpool-wait-ratio`: where the core records on the `Send` or `Poll` call (`buffer-exhausted-rate`, `bufferpool-wait-ratio`, the fetch rates), that call throws `IllegalStateException` where Java's throws `ArithmeticException`. `record-error-rate` is not listed there, since the core's `do_send` records no `errors` sensor (the out-of-scope core gap above, for `kafka-critic`).
-- Ledger 650 matches.
+- Ledger 677 matches.
 
 ## Critic 138: checked and found correct
 
@@ -241,7 +241,7 @@
   value, NUL, surrogate) and throw `ArgumentException` with `ParamName` `config`. `HasUnpairedSurrogate` is
   correct at every position, and the tests cover a lone high surrogate at the end, a lone low one at the start,
   low-then-high, and valid pairs. No other string path changed.
-- Ledgers 631 and 633 as amended agree with the code, apart from 138-3.
+- Ledgers 658 and 660 as amended agree with the code, apart from 138-3.
 - D6: the translated consumer and producer tests assert what Java asserts. The `MetricsTest` / `SensorTest`
   untranslated lists are complete.
 - Memory safety: no new handle, pin or callback. `ToNativeName`'s `IntPtr.Zero` short-circuit frees nothing

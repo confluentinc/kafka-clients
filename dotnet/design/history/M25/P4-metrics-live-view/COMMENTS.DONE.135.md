@@ -1,10 +1,10 @@
-# COMMENTS.DONE.135 — M25/P3 (live `Metrics()` and a complete `KafkaMetric`)
+# COMMENTS.DONE.135 — M25/P4 (live `Metrics()` and a complete `KafkaMetric`)
 
 1. **[Medium] The not-measurable test pins a core divergence; the skip reasons and the "one gauge" records are not true.**
    - Commit: `74cf11e0e`.
    - Files:
      - `dotnet/tests/Confluent.Kafka.UnitTests/PublicKafkaMetricMembersTests.cs`: the test at :79-91, the remark at :36-46, the test comment at :81;
-     - `dotnet/design/history/M25/P3-metrics-live-view/PLAN.md:408` (ledger 638).
+     - `dotnet/design/history/M25/P4-metrics-live-view/PLAN.md:408` (ledger 665).
    - **(a) The test asserts the opposite of Java's answer.**
      - The translation of `KafkaMetricTest.testIsMeasurableWithGaugeProvider` runs over `kafka-metrics-count`'s `count`, and asserts `IsMeasurable() == false` and that `Measurable()` throws.
      - Java registers that metric as a `Measurable`. `org.apache.kafka.common.metrics.Metrics#Metrics` calls `addMetric(metricName("count", "kafka-metrics-count", ...), (config, now) -> metrics.size())`. Of the two 2-argument overloads, Java picks `addMetric(MetricName, Measurable)`, the more specific one, because `Measurable <: MetricValueProvider<?>`.
@@ -21,16 +21,16 @@
      - `testKafkaMetricAcceptsNonMeasurableNonGaugeProvider`: `MetricValue()` returns the provider's string `"metric value provider"`.
 
      `testConstructorWithNullProvider` tests the constructor, so its skip stands.
-   - **(c) `count` is not the only gauge the core registers.** The remark (:40-41: "the one gauge the core registers for a client"), the test comment (:81: "the only one a client has") and ledger 638 ("the one gauge the core registers") all say it is.
+   - **(c) `count` is not the only gauge the core registers.** The remark (:40-41: "the one gauge the core registers for a client"), the test comment (:81: "the only one a client has") and ledger 665 ("the one gauge the core registers") all say it is.
      - The core also registers `preferred-read-replica` per partition through `gauge::new` (`rust/src/consumer/internals/fetch_metrics_manager.rs:438`).
      - That metric is a gauge in Java too: `FetchMetricsManager` registers it as `(Gauge<Integer>) (config, now) -> subscription.preferredReadReplica(tp, 0L).orElse(-1)`.
      - `count` is only the one gauge a client has without a broker.
    - **Fix:**
      - Translate the two Java tests over a provider built through the C ABI by a test helper.
      - If a client-metric check on `count` is kept, name it as the record of the core follow-up, not as the translation of Java's test.
-     - Correct the wording in the remark, the test comment and ledger 638.
+     - Correct the wording in the remark, the test comment and ledger 665.
 
-   Fixed (fixup of 74cf11e0e): the `count` test is gone. `testIsMeasurableWithGaugeProvider`, `testKafkaMetricAcceptsNonMeasurableNonGaugeProvider`, `testToStringWithLambdaProvider` and `testToStringWithAnonymousClassProvider` are translated over providers the test registers in a registry built through test-only P/Invokes (`NativeMetricRegistry.cs`: `Metrics_new_err`, `MetricValueProvider_new_err`, `Measurable_new_err`, `MetricValue_double_err` / `_string_err`, `Metrics_add_metric_if_absent_err`, `Metrics_add_metric_with_measurable`, `Metrics_metric_err`), each kept with `MetricsViewMarshal.Keep`; the gauge test asserts only that the message begins "Not a measurable: ". `testToStringWithStatProvider` stays skipped, its reason now the core's Rust type path (a core follow-up). The remark, ledger 638 and the plan §3 follow-up no longer say "the one gauge"; the `count` divergence stays recorded in plan §3 and the STATUS Open line, with no test.
+   Fixed (fixup of 74cf11e0e): the `count` test is gone. `testIsMeasurableWithGaugeProvider`, `testKafkaMetricAcceptsNonMeasurableNonGaugeProvider`, `testToStringWithLambdaProvider` and `testToStringWithAnonymousClassProvider` are translated over providers the test registers in a registry built through test-only P/Invokes (`NativeMetricRegistry.cs`: `Metrics_new_err`, `MetricValueProvider_new_err`, `Measurable_new_err`, `MetricValue_double_err` / `_string_err`, `Metrics_add_metric_if_absent_err`, `Metrics_add_metric_with_measurable`, `Metrics_metric_err`), each kept with `MetricsViewMarshal.Keep`; the gauge test asserts only that the message begins "Not a measurable: ". `testToStringWithStatProvider` stays skipped, its reason now the core's Rust type path (a core follow-up). The remark, ledger 665 and the plan §3 follow-up no longer say "the one gauge"; the `count` divergence stays recorded in plan §3 and the STATUS Open line, with no test.
 
 2. **[Low] The `Measurable()` doc names a core message callers never see.**
    - Commit: `74cf11e0e`.
@@ -69,7 +69,7 @@ _None open._
 3. **One allowlist entry for Java's default `Measurable.value`: agree.**
    - The divergence is permanent by design: `IMeasurable : IMetricValueProvider<double>` declares `Value` on the base interface, so an `IMeasurableWithValue` would only redeclare it.
    - Java's default body is `MeasurableExtensions.Value`.
-   - The reason is recorded at the entry (ledger 637). The allowlist, which holds what is kept on purpose, is the right file.
+   - The reason is recorded at the entry (ledger 664). The allowlist, which holds what is kept on purpose, is the right file.
 4. **A not-measurable test over `kafka-metrics-count:count`: not acceptable as the translation of `testIsMeasurableWithGaugeProvider`.** See finding 1. That metric is a `Measurable` in Java, so the test pins the core's divergence. A Java-faithful input can be built through the C ABI.
 
 ## Critic 135: Not verified
@@ -88,7 +88,7 @@ Reviewed `git show 6405aee9f` against items 1 and 2 (now in `COMMENTS.DONE.135.m
   - The `count` test is gone. The remark at :36-46 now lists only true skip reasons: `measurableValue` is
     package-private; `testConstructorWithNullProvider` tests the constructor; and `testToStringWithStatProvider` hits
     the core's Rust type path. No "one gauge" wording is left in the tests, the plan or the rules.
-  - Ledger 638 and plan §3 are fixed. The `count` divergence stays recorded as a core follow-up, with no test pinning
+  - Ledger 665 and plan §3 are fixed. The `count` divergence stays recorded as a core follow-up, with no test pinning
     it.
   - STATUS says 29 cases, which matches the file: 23 `[Fact]` plus 6 `[InlineData]`.
   - `NativeMetricRegistry.cs`: every P/Invoke matches BH in name, Cdecl, `IntPtr` / `long` / `double`, and `out_err`:

@@ -489,12 +489,12 @@ awaits it (decision 9).
 The producer's `kafka_common_metrics_MetricsView_t`, taken once at construction
 (`kafka_producer_Producer_metrics_err`) and held in a `SafeMetricsViewHandle`, and a metric a
 `Metrics()` value keeps (an owned `KafkaMetric_t` in a `SafeKafkaMetricHandle`) are none of these:
-both outlive the call and the producer, and are released by the GC (§B2 Category 6, ledgers 626,
-633). What they keep is native memory the GC does not see: the view keeps the registry's metric map,
+both outlive the call and the producer, and are released by the GC (§B2 Category 6, ledgers 653,
+660). What they keep is native memory the GC does not see: the view keeps the registry's metric map,
 whose `waiting-threads`, `buffer-total-bytes` and `buffer-available-bytes` gauges hold the producer's
 `BufferPool`, and the core's close keeps the pool's pooled buffers, so a closed producer whose view or
 one of those metrics is kept keeps up to `buffer.memory` until they are released (a recorded core gap,
-ledger 645).
+ledger 672).
 
 | Handle | Category | Created by | Freed by |
 |---|---|---|---|
@@ -511,8 +511,8 @@ ledger 645).
 | `kafka_Iterator_t` (a `Metrics()` map's enumeration), `kafka_List_t` (partitions) | 3 | `MetricsView_iterator_err`; `PartitionsFor`'s `_cb` completion | the reader, after copying out, in a `finally` |
 | `kafka_common_metrics_MetricsView_t` | kept (§B2 Category 6) | `Producer_metrics_err`, once, at construction | `SafeMetricsViewHandle.ReleaseHandle` → `MetricsView_destroy_err`, when the GC releases it once the producer, every map over it and every `Keys` or `Values` of one are unreachable; never the producer's teardown |
 | `kafka_common_metrics_KafkaMetric_t`, one per `Metrics()` value | kept (§B2 Category 6) | `MetricsView_get_err`, per lookup or iterator entry | `SafeKafkaMetricHandle.ReleaseHandle` → `KafkaMetric_destroy_err`, when the GC releases its `KafkaMetric`; the metric stays registered |
-| `kafka_common_metrics_MetricConfig_t`, for a metric's `Config()` / `Config(MetricConfig)` | 2 | `KafkaMetric_config_err` (an owned copy); the binding (`MetricConfig_new_err`), with a transient `Quota_t` and `kafka_Map_t` that `set_quota_err` / `set_tags_err` copy | the binding, in a `finally`: after copying it out (its quota is borrowed, its tags map owned and freed), or after `KafkaMetric_set_config_err` / `Measurable_measure_err` read it (`MetricConfig_destroy_err`) (ledger 640) |
-| `kafka_common_metrics_Measurable_t`, from `KafkaMetric_measurable` | borrowed (§B2 Category 4) | `kafka_common_metrics_KafkaMetric_measurable`, valid as long as the metric's handle | nobody: the `NativeMeasurable` over it holds its `KafkaMetric`, and each `Measure` takes a call-scoped reference on the metric's handle (ledger 641) |
+| `kafka_common_metrics_MetricConfig_t`, for a metric's `Config()` / `Config(MetricConfig)` | 2 | `KafkaMetric_config_err` (an owned copy); the binding (`MetricConfig_new_err`), with a transient `Quota_t` and `kafka_Map_t` that `set_quota_err` / `set_tags_err` copy | the binding, in a `finally`: after copying it out (its quota is borrowed, its tags map owned and freed), or after `KafkaMetric_set_config_err` / `Measurable_measure_err` read it (`MetricConfig_destroy_err`) (ledger 667) |
+| `kafka_common_metrics_Measurable_t`, from `KafkaMetric_measurable` | borrowed (§B2 Category 4) | `kafka_common_metrics_KafkaMetric_measurable`, valid as long as the metric's handle | nobody: the `NativeMeasurable` over it holds its `KafkaMetric`, and each `Measure` takes a call-scoped reference on the metric's handle (ledger 668) |
 
 **Note — classify by the accessor, not the type.** A non-`const` return, an `out_err` slot or a
 `_cb` argument the header calls owned is **owned**: free it once. A `const *` return, an
@@ -570,7 +570,7 @@ one `PartitionsFor` delivers is the reader's). Read the signature, not the prefi
     from them survives it. Never destroy an element of an owned container on its own (the root's
     destroy frees it: a double free). Copy-out is the mode for these small metadata snapshots;
     the one value kept past an enumeration's iterator is a `Metrics()` value's own
-    `KafkaMetric_t`, taken with the view's `_get` (`dotnet/CLAUDE.md` §6.4, ledger 626).
+    `KafkaMetric_t`, taken with the view's `_get` (`dotnet/CLAUDE.md` §6.4, ledger 653).
 
 **Why:** a `SafeHandle` is the robust form of "destroy exactly once", even through exceptions.
 Every operation takes the view, so the view is the handle; the class pointer is needed only by
@@ -1309,7 +1309,7 @@ the calling thread; a `_cb` form queues them, and its own completion, for
     thread that makes it, `Close` and the state reads included. Neither `Metrics()` nor
     `EnforceRebalance()` makes an owner check, as Java leaves both outside `acquire()`.
     `Metrics()` takes no use at all: its map reads the view the consumer took at construction,
-    not the consumer's handle (§B2 Category 6, ledger 633). `EnforceRebalance()` takes only the
+    not the consumer's handle (§B2 Category 6, ledger 660). `EnforceRebalance()` takes only the
     use that keeps the handle alive, and once the consumer is closed it returns, as Java's only
     logs. A call while another thread holds a use throws
     `ConcurrentModificationException` with the core's message before anything reaches the core,
@@ -1367,7 +1367,7 @@ the calling thread; a `_cb` form queues them, and its own completion, for
     public calls over them, `Wakeup()` and `Metrics()` skip the owner check, as Java's take no
     `acquire()` *(Python's `metrics()` is a use like any call)*. `Metrics()` answers after close
     too, as Java's: its map reads the kept view, which outlives the consumer (§B2 Category 6,
-    ledger 633); the mock consumers' `Metrics()` throws Java's "This consumer has already been
+    ledger 660); the mock consumers' `Metrics()` throws Java's "This consumer has already been
     closed.", as Java's `MockConsumer`. `Wakeup()` is how another thread interrupts a wait, and the first step
     of a cross-thread `Dispose` (§B2's path list).
   - **Listeners on the async consumers** (decision 27, ledger 35): a sync listener
@@ -1621,7 +1621,7 @@ is the core's, so the binding adds none there.
    fails with -4, and the handle is still safe to destroy (BH:30638-30641 at
    `3f8a5bc6`). It does not keep the consumer alive (ledger 34 (i)). The metrics view
    and a kept metric hold no reference on their client either, and stay readable after
-   the client's destroy (ledgers 626, 633).
+   the client's destroy (ledgers 653, 660).
 
 | Handle | Category | Freed by |
 |---|---|---|
@@ -1636,10 +1636,10 @@ is the core's, so the binding adds none there.
 | `ConsumerRebalanceListener_t` | 5 — registration copied by the callee | the **binding**, right after the `subscribe_*` call returns (success or error), or when no call was made (`ConsumerRebalanceListener_destroy_err`); `self_` follows §B6 (decision 23) |
 | `OffsetCommitCallback_t` (including the no-op one a `ConsumerHandle` commit passes, ledger 104) | 5 — registration copied by the callee | the **binding**, right after the `commit_async*` call that took it returns, or when no call was made (`OffsetCommitCallback_destroy_err`); `self_` follows §B6 |
 | `ConsumerHandle_t` | 6 — caller-owned, weak to its parent | the **binding**, whenever it chooses: `ReleaseHandle` → `ConsumerHandle_destroy_err`, never during one of its own ops (BH:31940-31945 at `3f8a5bc6`). No reference on the consumer (ledger 34 (i)) |
-| `kafka_common_metrics_MetricsView_t`, taken once at construction (`Consumer_metrics_err`) | 6 — caller-owned, independent of the client | the **GC**: `SafeMetricsViewHandle.ReleaseHandle` → `MetricsView_destroy_err` once the consumer, every map over it and every `Keys` or `Values` of one are unreachable; never the consumer's teardown. No reference on the client (ledger 633) |
-| `kafka_common_metrics_KafkaMetric_t`, one per `Metrics()` value (`MetricsView_get_err`) | 6 — caller-owned, independent of the view and the client | the **GC**: `SafeKafkaMetricHandle.ReleaseHandle` → `KafkaMetric_destroy_err` when its `KafkaMetric` is collected; the metric stays registered. No reference on the client (ledger 626) |
-| `kafka_common_metrics_MetricConfig_t`, for a metric's `Config()` / `Config(MetricConfig)` (`KafkaMetric_config_err`, an owned copy, or the binding's `MetricConfig_new_err`) | 2 — flat transient | the binding, in a `finally`, after copying it out or after `KafkaMetric_set_config_err` / `Measurable_measure_err` read it (`MetricConfig_destroy_err`); its quota is borrowed, its tags map owned (ledger 640) |
-| `kafka_common_metrics_Measurable_t` (`kafka_common_metrics_KafkaMetric_measurable`) | 4 — borrowed view, valid as long as the metric's handle | **nobody**: the `NativeMeasurable` over it holds its `KafkaMetric`, and each `Measure` takes a call-scoped reference on the metric's handle (ledger 641) |
+| `kafka_common_metrics_MetricsView_t`, taken once at construction (`Consumer_metrics_err`) | 6 — caller-owned, independent of the client | the **GC**: `SafeMetricsViewHandle.ReleaseHandle` → `MetricsView_destroy_err` once the consumer, every map over it and every `Keys` or `Values` of one are unreachable; never the consumer's teardown. No reference on the client (ledger 660) |
+| `kafka_common_metrics_KafkaMetric_t`, one per `Metrics()` value (`MetricsView_get_err`) | 6 — caller-owned, independent of the view and the client | the **GC**: `SafeKafkaMetricHandle.ReleaseHandle` → `KafkaMetric_destroy_err` when its `KafkaMetric` is collected; the metric stays registered. No reference on the client (ledger 653) |
+| `kafka_common_metrics_MetricConfig_t`, for a metric's `Config()` / `Config(MetricConfig)` (`KafkaMetric_config_err`, an owned copy, or the binding's `MetricConfig_new_err`) | 2 — flat transient | the binding, in a `finally`, after copying it out or after `KafkaMetric_set_config_err` / `Measurable_measure_err` read it (`MetricConfig_destroy_err`); its quota is borrowed, its tags map owned (ledger 667) |
+| `kafka_common_metrics_Measurable_t` (`kafka_common_metrics_KafkaMetric_measurable`) | 4 — borrowed view, valid as long as the metric's handle | **nobody**: the `NativeMeasurable` over it holds its `KafkaMetric`, and each `Measure` takes a call-scoped reference on the metric's handle (ledger 668) |
 
 ⚠ **What a listener or `onComplete` receives is borrowed for the call** (M19/P1).
 The partitions handed to a listener method (BH:3668-3678 at `3f8a5bc6`) and the
@@ -1816,7 +1816,7 @@ const-ness and its header text decide, not the type name:
     P8-D1 reference and the deferred destroy it caused: a live handle no longer
     defers the consumer's destroy.
   - **Category 6 — the metrics view** (`kafka_common_metrics_MetricsView_t`, on the
-    producers and the consumers, ledger 633). Each client takes one owned view at
+    producers and the consumers, ledger 660). Each client takes one owned view at
     construction (`kafka_producer_Producer_metrics_err`, `kafka_consumer_Consumer_metrics_err`),
     before any destroy can begin (once the producer's destroy has begun the core hands out
     only an empty view), and keeps it in a `SafeMetricsViewHandle` that takes **no**
@@ -1827,15 +1827,15 @@ const-ness and its header text decide, not the type name:
     (Categories 2 and 3 above). The view reads the registry at each call and stays valid after
     the client's destroy, so a map answers after close, as Java's does, except
     `kafka-metrics-count:count`, which the core reads as 0 once the client is destroyed (ledger
-    644). It keeps the registry's metric map and what each value provider holds: on a producer
-    the buffer pool and its pooled buffers, up to `buffer.memory` (§A2, ledger 645); a `Metrics()` call
+    671). It keeps the registry's metric map and what each value provider holds: on a producer
+    the buffer pool and its pooled buffers, up to `buffer.memory` (§A2, ledger 672); a `Metrics()` call
     takes no use and makes no closed check on the real clients (the mock consumers keep
     Java's closed check). The client's teardown never frees the view; the GC releases it once
     the client, every map over it and every `Keys` or `Values` of one (each holds the view)
     are unreachable, and `ReleaseHandle` calls `MetricsView_destroy_err` once. Every view P/Invoke takes the `SafeMetricsViewHandle`, so
     the marshaller holds a call-scoped reference (CKRDA0005).
   - **Category 6 — a kept metric** (`kafka_common_metrics_KafkaMetric_t`, on the
-    producers and the consumers, ledger 626). Each `Metrics()` value is a `KafkaMetric` over
+    producers and the consumers, ledger 653). Each `Metrics()` value is a `KafkaMetric` over
     an owned metric that `kafka_common_metrics_MetricsView_get_err` returns, taken by a lookup
     or while the view's iterator entry is current (the iterator owns the entry's own
     `KafkaMetric_t` only until its next step). The metric is independent of the view and the client, so its

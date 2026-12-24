@@ -119,7 +119,7 @@ internal static class MetricsViewMarshal
     /// <see cref="IntPtr.Zero"/> when its name, group or tags would not cross the C ABI unchanged (a <c>'\0'</c>, an
     /// unpaired surrogate, which would cross as <c>'?'</c>, or a <see langword="null"/> tag value). The core holds
     /// every name as UTF-8 text with no NUL, so a lookup by such a name finds nothing, without a call into the core,
-    /// never a metric whose name holds the <c>'?'</c> (ledger 653). The trade-off: a client whose configuration holds
+    /// never a metric whose name holds the <c>'?'</c> (ledger 680). The trade-off: a client whose configuration holds
     /// an unpaired surrogate (its <c>client.id</c>, a topic) registers its metrics under the <c>'?'</c> that
     /// configuration crossed as, so a lookup by the configured string does not find them, where Java's finds them, and
     /// only a lookup by the <c>'?'</c> form does. The description is not part of the name's equality, so a
