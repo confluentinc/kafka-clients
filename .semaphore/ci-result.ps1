@@ -17,8 +17,9 @@
 # Records the result of a Windows job of semaphore.yml for create-release-tag.yml, as
 # .semaphore/job-start.sh and .semaphore/ci-result.sh do for the Linux and macOS jobs:
 # `<result> <commit tested> <job id>` in ci-result/<job name> in the workflow's artifacts. The job
-# name is mapped byte by byte, as `LC_ALL=C tr -c 'A-Za-z0-9._-' '_'` maps it, so that an em dash
-# gives the same three underscores on every agent.
+# name is mapped byte by byte, as `LC_ALL=C tr -c 'A-Za-z0-9._-' '_'` maps it. The names of the
+# Windows jobs must be ASCII: a Windows agent passes an em dash on as `?`, which gives one
+# underscore instead of three, and create-release-tag.yml then finds no result for the job.
 #
 # `running` fails the job if it cannot be recorded on a build of master or of a release branch
 # <major>.<minor>.x, and only warns elsewhere; `passed` and `failed` only warn, and the job then
