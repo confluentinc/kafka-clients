@@ -20,17 +20,20 @@
 // copy, makes exactly that rule fail. It catches a rule whose path through
 // the real sources is broken, which a fixture of the rule alone would miss.
 //
-// The cases are listed here once, and run by the four files
-// mutation_1.test.js to mutation_4.test.js, each the cases whose index in
-// MUTATIONS leaves its part when divided by PARTS (`mutationTests`), so
+// The cases are listed here once, and run by the files mutation_1.test.js
+// to mutation_<PARTS>.test.js, each the cases whose index in MUTATIONS
+// leaves its part when divided by PARTS (`mutationTests`), so
 // Jest's workers run them side by side and every case runs once, under its
-// own name (mutation_parts.test.js checks it). In each file the copy is made
-// and baselined once (`beforeAll`); each test lints a file copy of it in a
-// folder of its own, so no mutation reaches another test, and is judged from
-// its one run: the sections of the report that fail are exactly its rules,
-// ESLint's own errors and both baselines included.
+// own name (mutation_parts.test.js checks it). The copy is made and
+// baselined once per run, before the parts start (`prepareCopy`, the lint
+// project's globalSetup); each test lints a file copy of it in a folder of
+// its own, so no mutation reaches another test or the shared copy (each part
+// checks its digest last), and is judged from its one run: the sections of
+// the report that fail are exactly its rules, ESLint's own errors and both
+// baselines included.
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -1361,7 +1364,7 @@ MUTATIONS.push(
  * @returns {string}
  */
 function freshCopy(prepared) {
-  assert.ok(prepared !== undefined, 'the copy is prepared in beforeAll');
+  assert.ok(prepared !== undefined, "the copy is prepared by the lint project's globalSetup");
   const root = project({});
   fs.cpSync(prepared, root, { recursive: true });
   return root;
@@ -1383,7 +1386,7 @@ function judge(report, rules) {
 }
 
 /** How many files the cases are spread over: mutation_1.test.js to mutation_<PARTS>.test.js. */
-const PARTS = 4;
+const PARTS = 7;
 
 /**
  * The cases of part `part` (0 to PARTS - 1): those whose index in MUTATIONS
@@ -1435,25 +1438,28 @@ function mutation(rule, what) {
  */
 function mutationTests(part) {
   assert.ok(Number.isInteger(part) && part >= 0 && part < PARTS, `no part ${part}`);
-  /** The baselined copy (`realCopy`), made once for the file: never linted itself, nor handed to a test. */
-  /** @type {string | undefined} */
-  let prepared;
+  /** The baselined copy (`prepareCopy`), shared by every part: never linted itself, nor handed to a test. */
+  const prepared = process.env[COPY_ENV];
+  const preparedDigest = process.env[DIGEST_ENV];
+  assert.ok(
+    prepared !== undefined && preparedDigest !== undefined,
+    `${COPY_ENV} is unset: the lint project's globalSetup (test/lint/_global_setup.js) prepares the copy`,
+  );
 
-  beforeAll(() => {
-    prepared = realCopy();
-  });
-
-  test('the unmutated copy passes every rule', () => {
-    const root = freshCopy(prepared);
-    // Its baselines name files by relative path, as the committed ones do: a copy of it passes.
-    for (const file of ['lint-baseline.txt', 'eslint-baseline.txt']) {
-      const text = fs.readFileSync(path.join(root, file), 'utf8');
-      assert.ok(!text.includes(/** @type {string} */ (prepared)), `${file} names the prepared copy's folder`);
-      assert.ok(!text.includes(fs.realpathSync(/** @type {string} */ (prepared))), `${file} names the prepared copy's folder`);
-    }
-    const r = lint(root);
-    assert.equal(r.status, 0, r.text);
-  });
+  // The copy is shared, so its check runs once.
+  if (part === 0) {
+    test('the unmutated copy passes every rule', () => {
+      const root = freshCopy(prepared);
+      // Its baselines name files by relative path, as the committed ones do: a copy of it passes.
+      for (const file of ['lint-baseline.txt', 'eslint-baseline.txt']) {
+        const text = fs.readFileSync(path.join(root, file), 'utf8');
+        assert.ok(!text.includes(/** @type {string} */ (prepared)), `${file} names the prepared copy's folder`);
+        assert.ok(!text.includes(fs.realpathSync(/** @type {string} */ (prepared))), `${file} names the prepared copy's folder`);
+      }
+      const r = lint(root);
+      assert.equal(r.status, 0, r.text);
+    });
+  }
 
   for (const m of casesOf(part)) {
     const rules = rulesOf(m);
@@ -1495,6 +1501,45 @@ function mutationTests(part) {
       assert.throws(() => judge(r, ['check-no-todo']), assert.AssertionError);
     });
   }
+
+  test('no test of this part changed the shared prepared copy', () => {
+    assert.equal(treeDigest(prepared), preparedDigest);
+  });
 }
 
-module.exports = { PARTS, MUTATIONS, casesOf, caseName, mutationTests };
+/** The environment variables through which `prepareCopy` hands the prepared copy and its digest to the parts. */
+const COPY_ENV = 'KAFKA_JS_LINT_MUTATION_COPY';
+const DIGEST_ENV = 'KAFKA_JS_LINT_MUTATION_COPY_DIGEST';
+
+/**
+ * Makes the baselined copy (`realCopy`) once, in the process that starts the
+ * parts, and hands its path and digest to them through the environment.
+ */
+function prepareCopy() {
+  const root = realCopy();
+  process.env[COPY_ENV] = root;
+  process.env[DIGEST_ENV] = treeDigest(root);
+}
+
+/**
+ * A SHA-256 digest of every file under `root`: its relative path and its bytes.
+ *
+ * @param {string} root
+ * @returns {string}
+ */
+function treeDigest(root) {
+  const hash = crypto.createHash('sha256');
+  const files = fs
+    .readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => path.relative(root, path.join(e.parentPath, e.name)))
+    .sort();
+  for (const rel of files) {
+    hash.update(`${rel}\0`);
+    hash.update(fs.readFileSync(path.join(root, rel)));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+module.exports = { PARTS, MUTATIONS, casesOf, caseName, mutationTests, prepareCopy, treeDigest };
