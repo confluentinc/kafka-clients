@@ -1,3 +1,11 @@
+---
+paths:
+  - "rust/src/**"
+  - "rust/tests/**"
+  - "rust/xtask/doc-baseline.txt"
+  - "design/current/doc-contract-changes.md"
+---
+
 # Documentation rules
 
 This file details CLAUDE.md §6 ("Comments and documentation"): what the doc comment
