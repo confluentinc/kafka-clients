@@ -27,14 +27,13 @@ namespace Confluent.Kafka.Performance.Tests;
 [Collection(PerfEngineCollection.Name)]
 public sealed class HarnessSettingsTests
 {
+    // Temporary: unset reads as the operating system's sizes, for the cloud runs. Setting the variable to an empty string
+    // in-process deletes it, so the empty case, which keeps the client's defaults, is not testable here.
     [Fact]
-    public void SocketBufferBytes_UnsetOrEmpty_KeepsTheClientDefaults()
+    public void SocketBufferBytes_Unset_IsTheOperatingSystemSize()
     {
         Apply(new Dictionary<string, string>(StringComparer.Ordinal));
-        Assert.Null(PerfEnv.SocketBufferBytes());
-
-        Apply(new Dictionary<string, string>(StringComparer.Ordinal) { ["SOCKET_BUFFER_BYTES"] = string.Empty });
-        Assert.Null(PerfEnv.SocketBufferBytes());
+        Assert.Equal(-1, PerfEnv.SocketBufferBytes());
     }
 
     [Theory]

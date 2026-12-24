@@ -108,12 +108,18 @@ public static class PerfEnv
 
     /// <summary>
     /// <c>SOCKET_BUFFER_BYTES</c>, as the C and Rust harnesses read it: both socket buffers in bytes, <c>-1</c> for the
-    /// operating system's sizes; <c>null</c> when unset or empty, which keeps the client's defaults.
+    /// operating system's sizes; <c>-1</c> when unset (temporary, for the cloud runs); <c>null</c> when empty, which
+    /// keeps the client's defaults.
     /// </summary>
     public static int? SocketBufferBytes()
     {
         string? value = Environment.GetEnvironmentVariable("SOCKET_BUFFER_BYTES");
-        if (string.IsNullOrEmpty(value))
+        if (value is null)
+        {
+            return -1;
+        }
+
+        if (value.Length == 0)
         {
             return null;
         }
