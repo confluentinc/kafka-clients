@@ -82,6 +82,10 @@ public final class ClusterManager {
         get(id).waitForReadyBrokers(timeout);
     }
 
+    public void ensureConsistentMetadata(String id, Duration timeout) throws ClusterException {
+        get(id).ensureConsistentMetadata(timeout);
+    }
+
     void halted(Thread thread, String reason) {
         clusters.values().stream().filter(cluster -> cluster.owns(thread)).forEach(cluster -> cluster.halted(reason));
     }

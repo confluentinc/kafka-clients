@@ -28,12 +28,16 @@ pub mod cluster_config;
 #[cfg(feature = "integration-tests")]
 pub mod cluster_pool;
 #[cfg(feature = "integration-tests")]
+pub mod java_client;
+#[cfg(feature = "integration-tests")]
 pub mod kafka_cluster;
 #[cfg(feature = "integration-tests")]
 pub mod kafka_test_server;
 // Each test uses only the operations it needs.
 #[cfg(feature = "integration-tests")]
 pub mod mock_injector;
+#[cfg(feature = "integration-tests")]
+pub mod scram;
 #[cfg(feature = "integration-tests")]
 pub mod test_context;
 #[cfg(feature = "integration-tests")]

@@ -48,6 +48,11 @@ service KafkaClusterService {
   // Waits until every running broker sees exactly the running brokers as
   // alive. DEADLINE_EXCEEDED: not reached within `timeout_ms`.
   rpc WaitForReadyBrokers(WaitForReadyBrokersRequest) returns (WaitForReadyBrokersResponse);
+
+  // Waits until every running broker has applied the metadata the controllers
+  // have when the call arrives, such as a SCRAM user or an ACL created before
+  // it. DEADLINE_EXCEEDED: not reached within `timeout_ms`.
+  rpc EnsureConsistentMetadata(EnsureConsistentMetadataRequest) returns (EnsureConsistentMetadataResponse);
 }
 
 // Runs the command line tools of the Kafka distribution, each in its own JVM.
@@ -177,9 +182,10 @@ message Cluster {
   // PEM certificate of the CA that signed the brokers' certificate, for the
   // SSL and SASL_SSL listeners.
   string ca_certificate_pem = 5;
-  // SASL/PLAIN credentials of the SASL listeners.
-  // A cluster that sets its own
-  // `listener.name.<listener>.plain.sasl.jaas.config` has its own users instead.
+  // The credentials of the SASL listeners, for PLAIN, SCRAM-SHA-256 and
+  // SCRAM-SHA-512. A cluster that sets its own
+  // `listener.name.<listener>.plain.sasl.jaas.config` has its own PLAIN users
+  // instead.
   string sasl_username = 6;
   string sasl_password = 7;
   // The first fatal failure inside the cluster, such as a broker that asked
@@ -234,6 +240,14 @@ message WaitForReadyBrokersRequest {
 }
 
 message WaitForReadyBrokersResponse {}
+
+message EnsureConsistentMetadataRequest {
+  string id = 1;
+  // 0 means 60 seconds.
+  int64 timeout_ms = 2;
+}
+
+message EnsureConsistentMetadataResponse {}
 
 message RunToolRequest {
   // Main class, such as org.apache.kafka.tools.ProducerPerformance.

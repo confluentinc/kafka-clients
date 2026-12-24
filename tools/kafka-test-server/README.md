@@ -56,11 +56,15 @@ reflection is on: `grpcurl -plaintext 127.0.0.1:<port> list`.
 | `ListClusters()` | every live cluster | — |
 | `ShutdownBroker(id, node_id)`, `StartBroker(id, node_id)` | a clean stop, and a start with the same addresses and data | `NOT_FOUND`; `FAILED_PRECONDITION` if already so, or for any node of a combined cluster |
 | `WaitForReadyBrokers(id, timeout_ms)` | waits until every running broker sees exactly the running ones | `NOT_FOUND`; `DEADLINE_EXCEEDED` |
+| `EnsureConsistentMetadata(id, timeout_ms)` | waits until every running broker knows what was created before the call, such as a SCRAM user | `NOT_FOUND`; `DEADLINE_EXCEEDED` |
 
 - Node ids are the test kit's: brokers from 0, dedicated controllers from 3000. In a combined
   cluster the first `controllers` brokers are controllers too.
 - Every broker has a PLAINTEXT, an SSL, a SASL_PLAINTEXT and a SASL_SSL listener on
-  `127.0.0.1`, named after their protocol (`listener.name.ssl.…`). SASL is PLAIN.
+  `127.0.0.1`, named after their protocol (`listener.name.ssl.…`).
+- The SASL listeners accept PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512, all with the credentials
+  `CreateCluster` returns. More SCRAM users are created with an admin client, followed by
+  `EnsureConsistentMetadata`: a broker refuses a user it does not know yet.
 - `server_properties` are real Kafka property names, for every node.
 - Kafka stops its process on some failures, such as a failed log directory. Here that is
   refused, and reported in the `failure` field of that cluster; the others keep working.

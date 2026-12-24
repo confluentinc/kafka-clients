@@ -64,6 +64,16 @@ final class Clients {
         return config;
     }
 
+    /** {@link #config}, logging in with a SCRAM mechanism as the given user instead. */
+    static Map<String, Object> scramConfig(Cluster cluster, SecurityProtocol protocol, String mechanism,
+            String username, String password) {
+        Map<String, Object> config = config(cluster, protocol);
+        config.put("sasl.mechanism", mechanism);
+        config.put("sasl.jaas.config", "org.apache.kafka.common.security.scram.ScramLoginModule required username=\""
+                + username + "\" password=\"" + password + "\";");
+        return config;
+    }
+
     static Admin admin(Cluster cluster) {
         return Admin.create(config(cluster, SecurityProtocol.SECURITY_PROTOCOL_PLAINTEXT));
     }
@@ -74,7 +84,11 @@ final class Clients {
     }
 
     static void produce(Cluster cluster, SecurityProtocol protocol, String topic) throws Exception {
-        Map<String, Object> config = config(cluster, protocol);
+        produce(config(cluster, protocol), topic);
+    }
+
+    static void produce(Map<String, Object> clientConfig, String topic) throws Exception {
+        Map<String, Object> config = new HashMap<>(clientConfig);
         config.remove("default.api.timeout.ms");
         config.put("acks", "all");
         try (KafkaProducer<String, String> producer =

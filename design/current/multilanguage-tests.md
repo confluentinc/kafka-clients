@@ -229,7 +229,7 @@ its `ClusterConfig` asks for a dedicated cluster, which it alone uses and which 
 removed when the test ends.
 
 Every broker has four listeners on `127.0.0.1`: PLAINTEXT, SSL, SASL_PLAINTEXT and
-SASL_SSL (both SASL/PLAIN). The test server picks free ports and returns the
+SASL_SSL (both with PLAIN and SCRAM). The test server picks free ports and returns the
 addresses, with the CA certificate and those of the controllers (for
 `bootstrap.controllers`). A restarted broker keeps its ports.
 
@@ -280,6 +280,9 @@ CI runs each binding's arms under all three protocols, one job each.
     clusters and how they are shared.
   - `kafka_test_server.rs`, `mock_injector.rs`: the Java test server that runs the
     clusters, and the mock classes injected into the brokers.
+  - `scram.rs`: SCRAM users, and the settings to log in as one.
+  - `java_client.rs`: a login with Java's client, which tells a wrong cluster or user from a
+    fault of this client.
   - `backend_pool.rs`: starts each test server once and shares it.
   - `callback_log.rs`: the callback log and listener scripts.
   - `consumer_scenario.rs`: helpers for consumer scenarios.

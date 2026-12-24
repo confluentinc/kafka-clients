@@ -28,6 +28,8 @@ import io.confluent.kafka.testserver.proto.Controller;
 import io.confluent.kafka.testserver.proto.CreateClusterRequest;
 import io.confluent.kafka.testserver.proto.DestroyClusterRequest;
 import io.confluent.kafka.testserver.proto.DestroyClusterResponse;
+import io.confluent.kafka.testserver.proto.EnsureConsistentMetadataRequest;
+import io.confluent.kafka.testserver.proto.EnsureConsistentMetadataResponse;
 import io.confluent.kafka.testserver.proto.KafkaClusterServiceGrpc;
 import io.confluent.kafka.testserver.proto.ListClustersRequest;
 import io.confluent.kafka.testserver.proto.ListClustersResponse;
@@ -109,6 +111,16 @@ public final class ClusterService extends KafkaClusterServiceGrpc.KafkaClusterSe
             long timeoutMs = request.getTimeoutMs() == 0 ? DEFAULT_WAIT_MS : request.getTimeoutMs();
             clusters.waitForReadyBrokers(request.getId(), Duration.ofMillis(timeoutMs));
             return WaitForReadyBrokersResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void ensureConsistentMetadata(EnsureConsistentMetadataRequest request,
+            StreamObserver<EnsureConsistentMetadataResponse> response) {
+        answer(response, () -> {
+            long timeoutMs = request.getTimeoutMs() == 0 ? DEFAULT_WAIT_MS : request.getTimeoutMs();
+            clusters.ensureConsistentMetadata(request.getId(), Duration.ofMillis(timeoutMs));
+            return EnsureConsistentMetadataResponse.getDefaultInstance();
         });
     }
 

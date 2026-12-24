@@ -37,6 +37,7 @@ import io.confluent.kafka.testserver.proto.Cluster;
 import io.confluent.kafka.testserver.proto.Controller;
 import io.confluent.kafka.testserver.proto.CreateClusterRequest;
 import io.confluent.kafka.testserver.proto.DeleteRequest;
+import io.confluent.kafka.testserver.proto.EnsureConsistentMetadataRequest;
 import io.confluent.kafka.testserver.proto.ListRequest;
 import io.confluent.kafka.testserver.proto.RegisterRequest;
 import io.confluent.kafka.testserver.proto.RegistrationState;
@@ -112,6 +113,37 @@ class TestServerTest {
                     @Advice.OnMethodExit
                     static void exit(@Advice.Return(readOnly = false) int epoch) {
                         epoch = -1;
+                    }
+                }
+            }
+            """;
+
+    /** The brokers apply no metadata while this is registered. */
+    private static final String HOLD_METADATA = """
+            package it;
+
+            import static net.bytebuddy.matcher.ElementMatchers.named;
+
+            import io.confluent.kafka.mockinjector.api.Interceptors;
+            import io.confluent.kafka.mockinjector.api.MockInterceptor;
+            import io.confluent.kafka.mockinjector.api.RegistrationId;
+            import net.bytebuddy.agent.builder.AgentBuilder;
+            import net.bytebuddy.asm.Advice;
+
+            public class HoldMetadata implements MockInterceptor {
+                @Override
+                public AgentBuilder configure(AgentBuilder builder, String registrationId) {
+                    return builder.type(named("org.apache.kafka.metadata.publisher.ScramPublisher"))
+                            .transform(Interceptors.advice(registrationId)
+                                    .advice(named("onMetadataUpdate"), Enter.class.getName()));
+                }
+
+                public static class Enter {
+                    @Advice.OnMethodEnter
+                    static void enter(@RegistrationId String id) throws InterruptedException {
+                        while (Interceptors.get(id) != null) {
+                            Thread.sleep(20);
+                        }
                     }
                 }
             }
@@ -359,6 +391,21 @@ class TestServerTest {
         ServerProcess.assertStatus(Status.Code.DEADLINE_EXCEEDED, () -> server.clusters.waitForReadyBrokers(
                 WaitForReadyBrokersRequest.newBuilder().setId(cluster.getId()).setTimeoutMs(500).build()));
         assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(20), "waited past its timeout");
+    }
+
+    @Test
+    void theMetadataIsConsistentOnceTheBrokersAppliedIt() throws Exception {
+        Cluster cluster = server.create(1, 1, true);
+        EnsureConsistentMetadataRequest request =
+                EnsureConsistentMetadataRequest.newBuilder().setId(cluster.getId()).build();
+        String id = upload(HOLD_METADATA);
+        try (Admin admin = Clients.admin(cluster)) {
+            Clients.createTopic(admin, "topic", 1, 1);
+        }
+        ServerProcess.assertStatus(Status.Code.DEADLINE_EXCEEDED, () ->
+                server.clusters.ensureConsistentMetadata(request.toBuilder().setTimeoutMs(300).build()));
+        server.injector.delete(DeleteRequest.newBuilder().setId(id).build());
+        server.clusters.ensureConsistentMetadata(request);
     }
 
     @Test

@@ -77,6 +77,8 @@ dependencies {
     implementation "org.apache.kafka:kafka-server:${kafkaVersion}"
     implementation "org.apache.kafka:kafka-server-common:${kafkaVersion}"
     implementation "org.apache.kafka:kafka-metadata:${kafkaVersion}"
+    // The controllers' metadata log, whose end EnsureConsistentMetadata reads.
+    implementation "org.apache.kafka:kafka-raft:${kafkaVersion}"
     // The type of the brokers' metrics registry, in the version the Kafka distribution ships.
     implementation 'com.yammer.metrics:metrics-core:2.2.0'
     // The command line tools run by KafkaToolService.

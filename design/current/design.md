@@ -792,13 +792,10 @@ All three clients build their channel builder from `security.protocol` through
 (`kafka_producer.rs:968`), the consumer (`async_kafka_consumer.rs:1899`) and
 the admin client (`kafka_admin_client.rs:325`).
 
-> Earlier the admin client passed `SecurityProtocol::Plaintext`
-> unconditionally. Comments that give that as the reason are now stale, for
-> example `tests/integration/admin_scram_test.rs:66-71`, which also cites
-> `status.md:606-609`. The conclusion they draw still holds, but for a
-> different reason. The SCRAM and delegation-token suites can create
-> credentials but not authenticate with them, because the client implements
-> SASL/PLAIN only and both kinds of credential are used through SASL/SCRAM.
+> The SCRAM and delegation-token suites can create credentials but not
+> authenticate with them, because the client implements SASL/PLAIN only and
+> both kinds of credential are used through SASL/SCRAM. The SCRAM suite logs
+> in with Java's client instead.
 
 ### Other security types
 

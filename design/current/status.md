@@ -1249,15 +1249,6 @@ One more reference points at a document that **moved rather than vanished**:
 `src/ffi/consumer.rs:37` cites `design/current/consumer-ffi-plan.md`, which now
 lives at `design/history/Milestone-9/consumer-ffi-plan.md`.
 
-And two tests cite a line range of this file that no longer holds what they
-mean: `tests/integration/admin_delegation_tokens_test.rs:51` and
-`tests/integration/admin_scram_test.rs:71` point at `status.md:606-609` for
-the "admin client is PLAINTEXT-only" limitation. That note is the
-delegation-token "Integration deferred" bullet (Tier 3 Phase 4 above), and the
-limitation it records has since been lifted. Authenticating *with* a SCRAM
-credential or a delegation token is still not possible, but now only because
-the SASL client implements PLAIN alone.
-
 The findings those documents established are summarised in `design.md`
 ([Consumer](design.md#consumer-srcconsumer)); this note exists so the
 removal is not mistaken for the analyses never having happened.
