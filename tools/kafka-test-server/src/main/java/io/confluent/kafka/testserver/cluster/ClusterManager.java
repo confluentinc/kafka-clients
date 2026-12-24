@@ -30,23 +30,25 @@ public final class ClusterManager {
     private final Map<String, TestCluster> clusters = new ConcurrentHashMap<>();
     private final PortAllocator ports = new PortAllocator();
     private final BrokerCertificates certificates;
+    private final Map<String, String> oauthProperties;
     private final Path dataDirectory;
 
     /**
      * Creates a manager without clusters.
      *
      * @param dataDirectory where the clusters keep their data
-     * @throws GeneralSecurityException if the brokers' certificate cannot be generated
-     * @throws IOException if the brokers' certificate cannot be encoded
+     * @param certificates the certificate of every broker
+     * @param oauthProperties the OAUTHBEARER properties of a SASL listener, without its prefix
      */
-    public ClusterManager(Path dataDirectory) throws GeneralSecurityException, IOException {
+    public ClusterManager(Path dataDirectory, BrokerCertificates certificates, Map<String, String> oauthProperties) {
         this.dataDirectory = dataDirectory;
-        this.certificates = BrokerCertificates.generate();
+        this.certificates = certificates;
+        this.oauthProperties = oauthProperties;
     }
 
     public TestCluster create(ClusterSpec spec) throws ClusterException {
         spec.validate();
-        TestCluster cluster = new TestCluster(spec, certificates, ports, dataDirectory);
+        TestCluster cluster = new TestCluster(spec, certificates, oauthProperties, ports, dataDirectory);
         // Listed before it starts, so that a halt during startup finds it.
         clusters.put(cluster.id(), cluster);
         try {
@@ -80,6 +82,31 @@ public final class ClusterManager {
 
     public void waitForReadyBrokers(String id, Duration timeout) throws ClusterException {
         get(id).waitForReadyBrokers(timeout);
+    }
+
+    public void ensureConsistentMetadata(String id, Duration timeout) throws ClusterException {
+        get(id).ensureConsistentMetadata(timeout);
+    }
+
+    /**
+     * Issues a client certificate.
+     *
+     * @param commonName the name of the client
+     * @param storePassword the password of every store
+     * @param keyPassword the password of the key in them
+     * @param untrusted whether a CA signs it that no broker trusts
+     * @return the certificate, with trust stores for the brokers
+     * @throws ClusterException if it cannot be generated
+     */
+    public ClientCertificate createClientCertificate(String commonName, String storePassword, String keyPassword,
+            boolean untrusted) throws ClusterException {
+        CertificateAuthority trusted = certificates.authority();
+        try {
+            return ClientCertificate.issue(untrusted ? new CertificateAuthority() : trusted, trusted, commonName,
+                    storePassword, keyPassword);
+        } catch (GeneralSecurityException | IOException e) {
+            throw new ClusterException(Kind.INTERNAL, "Cannot issue a client certificate: " + e, e);
+        }
     }
 
     void halted(Thread thread, String reason) {

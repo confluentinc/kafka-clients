@@ -45,6 +45,7 @@ mod admin_transactions_test;
 mod base_consumer_test;
 mod bootstrap_resolution_test;
 mod client_authentication_failure_test;
+mod client_certificate_test;
 mod client_rebootstrap_test;
 mod cluster_lifecycle_test;
 mod consumer_bounce_test;
@@ -57,6 +58,7 @@ mod mock_injector_test;
 mod multilanguage_admin_test;
 #[cfg(feature = "multilanguage-tests")]
 mod multilanguage_consumer_test;
+mod oauth_login_server_test;
 mod plaintext_consumer_assign_test;
 mod plaintext_consumer_assignors_test;
 mod plaintext_consumer_callback_test;

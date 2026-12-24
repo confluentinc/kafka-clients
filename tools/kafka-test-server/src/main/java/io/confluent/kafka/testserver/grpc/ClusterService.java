@@ -16,6 +16,7 @@ package io.confluent.kafka.testserver.grpc;
 
 import java.time.Duration;
 
+import com.google.protobuf.ByteString;
 import io.confluent.kafka.testserver.cluster.ClusterException;
 import io.confluent.kafka.testserver.cluster.ClusterManager;
 import io.confluent.kafka.testserver.cluster.ClusterSpec;
@@ -23,11 +24,15 @@ import io.confluent.kafka.testserver.cluster.TestCluster;
 import io.confluent.kafka.testserver.proto.Broker;
 import io.confluent.kafka.testserver.proto.BrokerRequest;
 import io.confluent.kafka.testserver.proto.BrokerResponse;
+import io.confluent.kafka.testserver.proto.ClientCertificate;
 import io.confluent.kafka.testserver.proto.Cluster;
 import io.confluent.kafka.testserver.proto.Controller;
+import io.confluent.kafka.testserver.proto.CreateClientCertificateRequest;
 import io.confluent.kafka.testserver.proto.CreateClusterRequest;
 import io.confluent.kafka.testserver.proto.DestroyClusterRequest;
 import io.confluent.kafka.testserver.proto.DestroyClusterResponse;
+import io.confluent.kafka.testserver.proto.EnsureConsistentMetadataRequest;
+import io.confluent.kafka.testserver.proto.EnsureConsistentMetadataResponse;
 import io.confluent.kafka.testserver.proto.KafkaClusterServiceGrpc;
 import io.confluent.kafka.testserver.proto.ListClustersRequest;
 import io.confluent.kafka.testserver.proto.ListClustersResponse;
@@ -43,6 +48,8 @@ import io.grpc.stub.StreamObserver;
 public final class ClusterService extends KafkaClusterServiceGrpc.KafkaClusterServiceImplBase {
 
     private static final long DEFAULT_WAIT_MS = 60_000;
+    private static final String DEFAULT_COMMON_NAME = "client";
+    private static final String DEFAULT_STORE_PASSWORD = "changeit";
 
     private final ClusterManager clusters;
 
@@ -60,7 +67,7 @@ public final class ClusterService extends KafkaClusterServiceGrpc.KafkaClusterSe
         answer(response, () -> {
             TestCluster cluster = clusters.create(new ClusterSpec(request.getBrokers(), request.getControllers(),
                     request.getCombined(), request.getDisksPerBroker() == 0 ? 1 : request.getDisksPerBroker(),
-                    request.getServerPropertiesMap()));
+                    request.getOauth(), request.getServerPropertiesMap()));
             if (Context.current().isCancelled()) {
                 // Nobody is left to receive the id, so nobody would destroy it.
                 clusters.destroy(cluster.id());
@@ -109,6 +116,41 @@ public final class ClusterService extends KafkaClusterServiceGrpc.KafkaClusterSe
             long timeoutMs = request.getTimeoutMs() == 0 ? DEFAULT_WAIT_MS : request.getTimeoutMs();
             clusters.waitForReadyBrokers(request.getId(), Duration.ofMillis(timeoutMs));
             return WaitForReadyBrokersResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void ensureConsistentMetadata(EnsureConsistentMetadataRequest request,
+            StreamObserver<EnsureConsistentMetadataResponse> response) {
+        answer(response, () -> {
+            long timeoutMs = request.getTimeoutMs() == 0 ? DEFAULT_WAIT_MS : request.getTimeoutMs();
+            clusters.ensureConsistentMetadata(request.getId(), Duration.ofMillis(timeoutMs));
+            return EnsureConsistentMetadataResponse.getDefaultInstance();
+        });
+    }
+
+    @Override
+    public void createClientCertificate(CreateClientCertificateRequest request,
+            StreamObserver<ClientCertificate> response) {
+        answer(response, () -> {
+            String storePassword = request.getStorePassword().isEmpty()
+                    ? DEFAULT_STORE_PASSWORD : request.getStorePassword();
+            String keyPassword = request.getKeyPassword().isEmpty() ? storePassword : request.getKeyPassword();
+            var certificate = clusters.createClientCertificate(
+                    request.getCommonName().isEmpty() ? DEFAULT_COMMON_NAME : request.getCommonName(),
+                    storePassword, keyPassword, request.getUntrusted());
+            return ClientCertificate.newBuilder()
+                    .setJks(ByteString.copyFrom(certificate.jks()))
+                    .setPkcs12(ByteString.copyFrom(certificate.pkcs12()))
+                    .setLegacyPkcs12(ByteString.copyFrom(certificate.legacyPkcs12()))
+                    .setCertificateChainPem(certificate.chainPem())
+                    .setPrivateKeyPem(certificate.privateKeyPem())
+                    .setEncryptedPrivateKeyPem(certificate.encryptedPrivateKeyPem())
+                    .setTrustStoreJks(ByteString.copyFrom(certificate.trustStoreJks()))
+                    .setTrustStorePkcs12(ByteString.copyFrom(certificate.trustStorePkcs12()))
+                    .setStorePassword(storePassword)
+                    .setKeyPassword(keyPassword)
+                    .build();
         });
     }
 

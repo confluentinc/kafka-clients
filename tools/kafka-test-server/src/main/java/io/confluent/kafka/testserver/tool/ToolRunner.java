@@ -26,7 +26,9 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
+import org.apache.kafka.common.config.internals.BrokerSecurityConfigs;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,6 +41,9 @@ import io.confluent.kafka.testserver.cluster.DataDirectory;
 public final class ToolRunner {
 
     private static final Logger LOG = LoggerFactory.getLogger(ToolRunner.class);
+
+    private static final String ALLOWED_URLS = BrokerSecurityConfigs.ALLOWED_SASL_OAUTHBEARER_URLS_CONFIG;
+    private static final String ALLOWED_FILES = BrokerSecurityConfigs.ALLOWED_SASL_OAUTHBEARER_FILES_CONFIG;
 
     private final Map<String, RunningTool> running = new ConcurrentHashMap<>();
     private final Path dataDirectory;
@@ -152,7 +157,8 @@ public final class ToolRunner {
 
         Path directory = Files.createDirectories(dataDirectory.resolve("tool-" + UUID.randomUUID()));
         try {
-            Path work = Files.createDirectory(directory.resolve("work"));
+            // The real path, which is the one the tool sees.
+            Path work = Files.createDirectory(directory.resolve("work")).toRealPath();
             for (Map.Entry<String, byte[]> file : command.files().entrySet()) {
                 Files.write(work.resolve(file.getKey()), file.getValue());
             }
@@ -160,6 +166,10 @@ public final class ToolRunner {
                     ProcessHandle.current().info().command()
                             .orElse(Path.of(System.getProperty("java.home"), "bin", "java").toString()),
                     "-Xmx512m", "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
+                    // The tools are clients: Kafka refuses a token URL or an assertion file that is not listed.
+                    "-D" + ALLOWED_URLS + "=" + System.getProperty(ALLOWED_URLS, ""),
+                    "-D" + ALLOWED_FILES + "=" + command.files().keySet().stream()
+                            .map(name -> work.resolve(name).toString()).collect(Collectors.joining(",")),
                     command.mainClass()));
             line.addAll(command.args());
             RunningTool tool = new RunningTool(directory, null);

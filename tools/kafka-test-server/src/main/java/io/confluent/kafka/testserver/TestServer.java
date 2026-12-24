@@ -26,6 +26,7 @@ import io.confluent.kafka.mockinjector.compiler.InMemoryJavaCompiler;
 import io.confluent.kafka.mockinjector.grpc.MockInjectorService;
 import io.confluent.kafka.mockinjector.registry.ByteBuddyInterceptorRegistrar;
 import io.confluent.kafka.mockinjector.registry.RegistrationStore;
+import io.confluent.kafka.testserver.cluster.BrokerCertificates;
 import io.confluent.kafka.testserver.cluster.ClusterManager;
 import io.confluent.kafka.testserver.cluster.DataDirectory;
 import io.confluent.kafka.testserver.cluster.ExitGuard;
@@ -33,16 +34,20 @@ import io.confluent.kafka.testserver.cluster.LoopbackListeners;
 import io.confluent.kafka.testserver.cluster.WindowsFileRetry;
 import io.confluent.kafka.testserver.cluster.WindowsLogRename;
 import io.confluent.kafka.testserver.grpc.ClusterService;
+import io.confluent.kafka.testserver.grpc.OAuthService;
 import io.confluent.kafka.testserver.grpc.ToolService;
+import io.confluent.kafka.testserver.oauth.OAuthServer;
 import io.confluent.kafka.testserver.tool.ToolRunner;
 import io.grpc.Server;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import net.bytebuddy.agent.ByteBuddyAgent;
+import org.apache.kafka.common.config.internals.BrokerSecurityConfigs;
+import org.jose4j.lang.JoseException;
 
 /**
- * The Kafka test server: Kafka clusters, the Kafka tools and the mock injector behind one gRPC API,
- * on the loopback interface only, since it runs code sent to it.
+ * The Kafka test server: Kafka clusters, an OAuth login server, the Kafka tools and the mock injector
+ * behind one gRPC API, on the loopback interface only, since it runs code sent to it.
  *
  * <p>Once it accepts calls it prints {@value #LISTENING}{@code 127.0.0.1:<port>} on stdout. It stops
  * when its standard input ends, which happens on every OS when the process that started it dies.
@@ -104,8 +109,12 @@ public final class TestServer {
     }
 
     private static Server start(int port, Path data, ToolRunner tools)
-            throws IOException, GeneralSecurityException {
-        ClusterManager clusters = new ClusterManager(data);
+            throws IOException, GeneralSecurityException, JoseException {
+        BrokerCertificates certificates = BrokerCertificates.generate();
+        OAuthServer oauth = new OAuthServer(certificates);
+        // Kafka fetches a token or a key only from the URLs listed here.
+        System.setProperty(BrokerSecurityConfigs.ALLOWED_SASL_OAUTHBEARER_URLS_CONFIG, String.join(",", oauth.urls()));
+        ClusterManager clusters = new ClusterManager(data, certificates, oauth.brokerProperties());
         ExitGuard.install(clusters);
         Instrumentation instrumentation = ByteBuddyAgent.install();
         LoopbackListeners.install(instrumentation);
@@ -115,14 +124,18 @@ public final class TestServer {
                 InMemoryJavaCompiler.forCurrentJvm(),
                 new ByteBuddyInterceptorRegistrar(instrumentation),
                 ClassLoader.getSystemClassLoader());
-        return NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
+        Server server = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
                 .maxInboundMessageSize(MAX_REQUEST_BYTES)
                 .addService(new ClusterService(clusters))
+                .addService(new OAuthService(oauth))
                 .addService(new ToolService(tools))
                 .addService(new MockInjectorService(registrations))
                 .addService(ProtoReflectionServiceV1.newInstance())
                 .build()
                 .start();
+        // Last: its threads would keep a process alive whose start failed.
+        oauth.start();
+        return server;
     }
 
     // The clusters are not stopped: nothing outlives the process but their data, and stopping them

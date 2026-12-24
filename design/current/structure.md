@@ -441,6 +441,10 @@ rust/tests/                  # 59 .rs files across 4 cargo test targets
 │   ├── kafka_test_server.rs    # starts the Java test server, gRPC clients of its API
 │   ├── kafka_cluster.rs        # one cluster of the test server
 │   ├── mock_injector.rs        # mock classes injected into the brokers
+│   ├── scram.rs                # SCRAM users of a cluster
+│   ├── client_certificate.rs   # client certificates, in each key store format
+│   ├── oauth.rs                # clients of the test server's OAuth login server
+│   ├── java_client.rs          # a login with Java's client
 │   ├── backend_factory.rs, backend_pool.rs, admin_backend.rs
 │   ├── multilanguage_{producer,consumer,admin}.rs,
 │   │   multilanguage_{test,consumer_test,admin_test}_macro.rs
@@ -685,9 +689,8 @@ settings, and `KafkaAdminClient::new` builds its channel builder from them
 (`kafka_admin_client.rs:325`). The delegation-token and SCRAM suites still
 create and describe credentials without authenticating with them. The reason
 is no longer a PLAINTEXT-only admin client. It is that only SASL/PLAIN is
-implemented, and both credential kinds are used through SASL/SCRAM.
-`rust/tests/integration/admin_scram_test.rs:66-71` still gives the old
-reason.
+implemented, and both credential kinds are used through SASL/SCRAM. The SCRAM
+suite logs in with Java's client instead.
 
 ![Component & ownership structure](img/component-ownership.svg)
 

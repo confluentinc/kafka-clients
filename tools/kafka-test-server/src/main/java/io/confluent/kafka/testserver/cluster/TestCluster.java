@@ -22,7 +22,9 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -37,11 +39,20 @@ import com.yammer.metrics.core.MetricsRegistry;
 import io.confluent.kafka.testserver.cluster.ClusterException.Kind;
 import kafka.server.BrokerServer;
 import kafka.server.ControllerServer;
+import org.apache.kafka.common.message.AlterUserScramCredentialsRequestData;
+import org.apache.kafka.common.message.AlterUserScramCredentialsRequestData.ScramCredentialUpsertion;
+import org.apache.kafka.common.message.AlterUserScramCredentialsResponseData.AlterUserScramCredentialsResult;
+import org.apache.kafka.common.message.RequestHeaderData;
 import org.apache.kafka.common.network.ListenerName;
+import org.apache.kafka.common.protocol.Errors;
+import org.apache.kafka.common.security.auth.KafkaPrincipal;
 import org.apache.kafka.common.security.auth.SecurityProtocol;
+import org.apache.kafka.common.security.scram.internals.ScramFormatter;
+import org.apache.kafka.common.security.scram.internals.ScramMechanism;
 import org.apache.kafka.common.test.KafkaClusterTestKit;
 import org.apache.kafka.common.test.TestKitNodes;
 import org.apache.kafka.controller.Controller;
+import org.apache.kafka.controller.ControllerRequestContext;
 import org.apache.kafka.metadata.bootstrap.BootstrapMetadata;
 import org.apache.kafka.server.common.Feature;
 import org.apache.kafka.server.common.MetadataVersion;
@@ -72,6 +83,7 @@ public final class TestCluster {
     private final ThreadGroup threads = new ThreadGroup("kafka-cluster-" + id);
     private final ClusterSpec spec;
     private final BrokerCertificates certificates;
+    private final Map<String, String> oauthProperties;
     private final PortAllocator allocator;
     private final Path directory;
     private final Map<Integer, Map<SecurityProtocol, Integer>> extraPorts = new TreeMap<>();
@@ -81,9 +93,11 @@ public final class TestCluster {
     private volatile boolean started;
     private volatile String halt = "";
 
-    TestCluster(ClusterSpec spec, BrokerCertificates certificates, PortAllocator allocator, Path dataDirectory) {
+    TestCluster(ClusterSpec spec, BrokerCertificates certificates, Map<String, String> oauthProperties,
+            PortAllocator allocator, Path dataDirectory) {
         this.spec = spec;
         this.certificates = certificates;
+        this.oauthProperties = spec.oauth() ? oauthProperties : Map.of();
         this.allocator = allocator;
         this.directory = dataDirectory.resolve(id);
     }
@@ -120,6 +134,8 @@ public final class TestCluster {
                 return null;
             });
             waitForReadyBrokers(Duration.ofSeconds(60));
+            createScramUser(Duration.ofSeconds(60));
+            ensureConsistentMetadata(Duration.ofSeconds(60));
             // Remembers the ports the brokers got.
             brokers();
             started = true;
@@ -181,8 +197,15 @@ public final class TestCluster {
         // A cluster that needs other users than the one CreateCluster reports overrides these.
         String jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"" + SASL_USERNAME
                 + "\" password=\"" + SASL_PASSWORD + "\" user_" + SASL_USERNAME + "=\"" + SASL_PASSWORD + "\";";
-        props.put("listener.name.sasl_plaintext.plain.sasl.jaas.config", jaas);
-        props.put("listener.name.sasl_ssl.plain.sasl.jaas.config", jaas);
+        for (String listener : List.of("listener.name.sasl_plaintext.", "listener.name.sasl_ssl.")) {
+            props.put(listener + "plain.sasl.jaas.config", jaas);
+            // No users here: a SCRAM user is in the cluster's metadata.
+            for (ScramMechanism mechanism : ScramMechanism.values()) {
+                props.put(listener + mechanism.mechanismName().toLowerCase(Locale.ROOT) + ".sasl.jaas.config",
+                        "org.apache.kafka.common.security.scram.ScramLoginModule required;");
+            }
+            oauthProperties.forEach((name, value) -> props.put(listener + "oauthbearer." + name, value));
+        }
 
         props.putAll(spec.serverProperties());
 
@@ -194,8 +217,40 @@ public final class TestCluster {
         props.put("ssl.keystore.key", certificates.privateKeyPem());
         props.put("ssl.truststore.type", "PEM");
         props.put("ssl.truststore.certificates", certificates.caPem());
-        props.put("sasl.enabled.mechanisms", "PLAIN");
+        props.put("sasl.enabled.mechanisms", "PLAIN," + String.join(",", ScramMechanism.mechanismNames())
+                + (spec.oauth() ? ",OAUTHBEARER" : ""));
         return props;
+    }
+
+    // Gives the user of SASL/PLAIN the same password for SCRAM. The kit cannot format a cluster with
+    // SCRAM users, and the controller is asked directly because an authorizer may refuse a client.
+    private void createScramUser(Duration timeout) throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        ControllerRequestContext context = new ControllerRequestContext(
+                new RequestHeaderData(), KafkaPrincipal.ANONYMOUS, OptionalLong.empty());
+        // One request each: the controller refuses the same user twice in one.
+        for (ScramMechanism mechanism : ScramMechanism.values()) {
+            ScramFormatter formatter = new ScramFormatter(mechanism);
+            byte[] salt = formatter.secureRandomBytes();
+            int iterations = mechanism.minIterations();
+            AlterUserScramCredentialsRequestData request = new AlterUserScramCredentialsRequestData();
+            request.upsertions().add(new ScramCredentialUpsertion()
+                    .setName(SASL_USERNAME)
+                    .setMechanism(mechanism.type())
+                    .setIterations(iterations)
+                    .setSalt(salt)
+                    .setSaltedPassword(formatter.saltedPassword(SASL_PASSWORD, salt, iterations)));
+            try {
+                for (AlterUserScramCredentialsResult result : activeController(deadline)
+                        .alterUserScramCredentials(context, request)
+                        .get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS).results()) {
+                    Errors.forCode(result.errorCode()).maybeThrow();
+                }
+            } catch (TimeoutException e) {
+                throw new ClusterException(Kind.INTERNAL,
+                        "The SCRAM user was not created within " + timeout.toMillis() + " ms", e);
+            }
+        }
     }
 
     synchronized void shutdownBroker(int nodeId) throws ClusterException {
@@ -264,6 +319,33 @@ public final class TestCluster {
             throw new ClusterException(Kind.INTERNAL, "Interrupted while waiting for the brokers", e);
         } catch (ExecutionException e) {
             throw new ClusterException(Kind.INTERNAL, "The controller failed: " + describe(e), e);
+        }
+    }
+
+    /**
+     * Waits until every running broker has applied the metadata the controllers have now, so that it
+     * knows, for example, a SCRAM user created before this call.
+     *
+     * <p>The check of Kafka's own {@code ClusterInstance.ensureConsistentMetadata}.
+     */
+    synchronized void ensureConsistentMetadata(Duration timeout) throws ClusterException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        long offset = kit.controllers().values().stream()
+                .mapToLong(controller -> controller.raftManager().raftLog().endOffset().offset() - 1)
+                .max().orElseThrow();
+        List<BrokerServer> running = kit.brokers().values().stream().filter(broker -> !broker.isShutdown()).toList();
+        try {
+            while (!running.stream().allMatch(broker ->
+                    broker.sharedServer().loader().lastAppliedOffset() >= offset)) {
+                if (System.nanoTime() >= deadline) {
+                    throw new ClusterException(Kind.DEADLINE_EXCEEDED, "The brokers did not apply the metadata"
+                            + " up to offset " + offset + " within " + timeout.toMillis() + " ms");
+                }
+                Thread.sleep(20);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ClusterException(Kind.INTERNAL, "Interrupted while waiting for the brokers", e);
         }
     }
 
