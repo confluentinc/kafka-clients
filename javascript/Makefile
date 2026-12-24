@@ -175,9 +175,11 @@ format:
 format-check:
 	$(NODE) scripts/format.js check
 
-# The rule linter's own tests: no build of the client.
+# The rule linter's own tests: no build of the client. The heap cap makes
+# each worker collect garbage before the mutation test's parallel workers
+# together exhaust the machine's memory.
 test-lint:
-	$(JEST_RUN) lint
+	NODE_OPTIONS="$$NODE_OPTIONS --max-old-space-size=1800" $(JEST_RUN) lint
 
 test-unit: build
 	$(JEST_RUN) unit
