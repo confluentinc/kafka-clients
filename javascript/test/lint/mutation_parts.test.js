@@ -14,7 +14,7 @@
 
 'use strict';
 
-// The mutation smoke test's split over four files (test/lint/_mutations.js):
+// The mutation smoke test's split over PARTS files (test/lint/_mutations.js):
 // each part has its file, and the parts together run every case once, under
 // a name no other case has.
 
@@ -24,7 +24,7 @@ const path = require('node:path');
 
 const { PARTS, MUTATIONS, casesOf, caseName } = require('./_mutations');
 
-test('mutation_1.test.js to mutation_4.test.js each run their own part, and no other test file runs one', () => {
+test(`mutation_1.test.js to mutation_${PARTS}.test.js each run their own part, and no other test file runs one`, () => {
   const parts = Array.from({ length: PARTS }, (_, i) => `mutation_${i + 1}.test.js`);
   const files = fs
     .readdirSync(__dirname)
