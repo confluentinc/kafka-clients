@@ -180,10 +180,22 @@ try {
 } catch {
     # The brokers' warnings and errors, which a test that failed because of them does not show.
     Get-ChildItem (Join-Path $repo 'rust\target\kafka-test-server\*.log') -ErrorAction SilentlyContinue | ForEach-Object {
-        Write-Output "== The first and last lines of $($_.FullName)"
-        Get-Content $_.FullName -TotalCount 200
+        $log = $_.FullName
+        # The whole log becomes an artifact of the job, as on Linux and macOS.
+        if ($_.Length -gt 0) {
+            try {
+                Invoke-Native artifact @('push', 'job', '--expire-in', '2w', $log)
+            } catch {
+                Write-Output "Could not store ${log}: $_"
+            }
+        }
+        Write-Output "== The first and last lines of $log"
+        Get-Content $log -TotalCount 200
+        Write-Output '... the file operations that were retried or failed ...'
+        Select-String -LiteralPath $log -Pattern 'Error while', 'offline', 'of retries', 'FileSystemException' |
+            Select-Object -First 200 | ForEach-Object { $_.Line }
         Write-Output '...'
-        Get-Content $_.FullName -Tail 2000
+        Get-Content $log -Tail 2000
     }
     throw
 } finally {

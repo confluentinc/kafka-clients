@@ -26,7 +26,7 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * Hands out fixed ports for the listeners {@code KafkaClusterTestKit} does not bind itself.
+ * Hands out fixed ports for the listeners of the brokers and controllers.
  *
  * <p>The ports are below the ephemeral range of every OS, so an outgoing connection cannot take
  * the port of a broker that is stopped and about to restart.

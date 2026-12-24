@@ -27,6 +27,7 @@
 #ifdef __linux__
 #include <dirent.h>
 #include <stdio.h>
+#include <time.h>
 #endif
 
 #include "unity.h"
@@ -342,6 +343,17 @@ static int has_thread_named(const char *prefix) {
 
 // The thread count when the process started, before any test ran.
 static int initial_threads;
+
+// Waits, at most 10 s, until the process has no more threads than when it
+// started: destroying a client does not wait for the threads of its runtime
+// to exit.
+static void await_initial_threads(void) {
+    const struct timespec pause = {0, 1000000};
+    for (int i = 0; i < 10000 && thread_count() > initial_threads; i++) {
+        nanosleep(&pause, NULL);
+    }
+    TEST_ASSERT_EQUAL_INT(initial_threads, thread_count());
+}
 #endif
 
 typedef struct {
@@ -364,6 +376,9 @@ static void record_value(void *value, kafka_common_Error_t *error, void *opaque)
 // such get built a process-wide runtime with a worker named
 // kafka-ffi-future, alive for the rest of the process.
 static void test_a_future_without_a_client_starts_no_thread(void) {
+#ifdef __linux__
+    await_initial_threads();
+#endif
     int64_t value = 4;
     doubler_t doubler = {0, 0};
     kafka_common_KafkaFuture_t *source = kafka_common_KafkaFuture_completed_future(&value, NULL);
