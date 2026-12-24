@@ -128,8 +128,9 @@ internal static class NativeMetricRegistry
 
     // The providers run inside a native call, so nothing may throw out of them, and the core takes their reading over
     // without a NULL check ("the returned reading (never null)"), so a reading that cannot be built ends the process.
-    // CKRDA0004 accepts no catch that returns a value, so it cannot see that: each body is a constant, or one try
-    // whose catch-all ends the process.
+    // CKRDA0004 accepts neither a catch that calls another type's method (Environment.FailFast) nor a body that only
+    // returns a constant, so it cannot see that: each body is a constant, or one try whose catch-all ends the
+    // process.
 #pragma warning disable CKRDA0004
     private static IntPtr GaugeValue(IntPtr self, IntPtr config, long now)
     {

@@ -1052,12 +1052,12 @@ each goes when the reason it gives goes:
 - **Undefined enum values.** A number cast to an enum that names no member (`(ResourceType)99`), which a Java
   or Python enum cannot hold, is read as the enum's own Java lookup reads that number: `UNKNOWN` for the four
   ACL enums, `ConfigResourceType`, `ScramMechanism` and `UpgradeType` (`fromCode`, `forId`, `fromType`), and
-  Java's `IllegalArgumentException` with Java's message for `IsolationLevel` (`forId`) and `ElectionType`
-  (`valueOf(byte)`), the whole number in the message, never truncated into a member. Where Java has no lookup
-  that answers (`OpType.forId`'s null, `TransactionState`, `GroupState`, `GroupType`,
-  `GroupMembershipOperation`), the call throws `ArgumentOutOfRangeException`. An instance member reads the
-  value as it is and never throws (`((AclOperation)99).Code()` is `99`). It stays: a C# cast can always make
-  such a value.
+  Java's `IllegalArgumentException` with Java's message for `IsolationLevel` and `Sensor.RecordingLevel`
+  (`forId`) and `ElectionType` (`valueOf(byte)`), the whole number in the message, never truncated into a
+  member. Where Java has no lookup that answers (`OpType.forId`'s null, `TransactionState`, `GroupState`,
+  `GroupType`, `GroupMembershipOperation`), the call throws `ArgumentOutOfRangeException`. An instance member
+  reads the value as it is and never throws (`((AclOperation)99).Code()` is `99`). It stays: a C# cast can
+  always make such a value.
 - **After close.** The producer's `Flush` and `PartitionsFor`, and `MockProducer`'s and
   `AsyncMockProducer`'s `PartitionsFor`,
   `CompleteNext`, `ErrorNext`, `Clear`, `HistoryCount`, `SendException`, `FlushException`,
