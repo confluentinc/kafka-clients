@@ -341,6 +341,14 @@ foreach (var record in consumer.Poll(TimeSpan.FromSeconds(1)))
   `TopicPartitionInfo`, `UserScramCredentialsDescription` and `PartitionProducerState`, and `TopicDescription`'s
   `partitions` take an `IReadOnlyList<T>`: pass a list or an array, as Java takes a `List`. Rebuild an application
   built against an earlier release.
+- `Metrics()` on the producers and consumers returns a live, read-only map, as Java's `metrics()`. It shows the
+  metrics registered or removed after the call, each value is a `KafkaMetric` whose `MetricValue()` measures when
+  it is called, and the map still answers after the client is closed. It returned a copied `Dictionary` whose values
+  kept the number from the moment of the call, and it threw `IllegalStateException` after close. Use the map as an
+  `IReadOnlyDictionary<MetricName, IMetric>`, or copy it with `ToDictionary` where you need a `Dictionary`; read
+  `MetricValue()` once into a variable where a value must stay fixed; and compare metrics by `MetricName`, since two
+  lookups return two `KafkaMetric` objects for one metric. The mock consumers still throw after close, as Java's
+  `MockConsumer`.
 
 ## Examples
 
