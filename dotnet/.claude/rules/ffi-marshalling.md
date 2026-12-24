@@ -267,7 +267,7 @@ The names match Python's (decision 26). The per-client rules are in §A1/§A7
 (producer), §B1/§B7 (consumer) and §C1 (admin). Teardown is in `dotnet/CLAUDE.md` §4 (**Close/Dispose**); the consumer's
 routes are in §B2's path list.
 
-**Why:** Java's single-Selector NIO model on tokio (CLAUDE.md §8) — unlike
+**Why:** Java's single-Selector NIO model on tokio (`rust/CLAUDE.md` §10) — unlike
 librdkafka (a thread per broker + a mandatory `rd_kafka_poll` loop, which
 confluent-kafka-dotnet services with a `LongRunning` `callbackTask`). So our
 native thread count is independent of cluster size, there is no poll loop (a drain thread sleeps until the notify hook signals it), and
@@ -753,7 +753,7 @@ hazard, fixed by pinning.)
 of exactly that span is sufficient; Task-scoped pinning is unnecessary and fragments the heap.
 Mirrors confluent-kafka-dotnet (pin around `produceva` with `MSG_F_COPY`, `Free`
 in `finally`). Any intermediate copy (`AllocHGlobal`+`Copy`, `ToArray()`) is the
-per-message allocation CLAUDE.md §12 exists to prevent.
+per-message allocation `rust/CLAUDE.md` §13 exists to prevent.
 
 **Anti-patterns:**
 

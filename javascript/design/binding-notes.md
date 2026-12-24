@@ -20,7 +20,7 @@ the code follows the conventions' text literally, as the owner chose, except
 where that text, read literally, breaks the client or misdescribes what it
 does: there the code and docs follow Java and the core
 (`javascript/design/current/producer/DECISIONS.md`, entry 4). Either way the
-mark records the conflict for the rules' owner. Root `CLAUDE.md` still applies
+mark records the conflict for the rules' owner. Root `CLAUDE.md` and `rust/CLAUDE.md` still apply
 wherever both are silent. The approved design is
 `javascript/design/current/producer/PLAN.md`.
 
