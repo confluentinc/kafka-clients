@@ -25,7 +25,6 @@ using Confluent.Kafka.Consumer;
 using Confluent.Kafka.Performance.Tests;
 using Confluent.Kafka.Producer;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Confluent.Kafka.IntegrationTests;
 
@@ -44,20 +43,18 @@ public sealed class MetricsBrokerTests
     private static readonly TimeSpan s_poll = TimeSpan.FromSeconds(0.5);
 
     private readonly KafkaBrokerFixture _broker;
-    private readonly ITestOutputHelper _output;
 
-    public MetricsBrokerTests(KafkaBrokerFixture broker, ITestOutputHelper output)
+    public MetricsBrokerTests(KafkaBrokerFixture broker)
     {
         _broker = broker;
-        _output = output;
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Producer_AMapTakenBeforeTheFirstSend_GainsTheTopicsMetrics_AndAKeptCounterReadsTheRecordsSent()
     {
         string topic = await TopicAsync();
         using KafkaProducer<byte[], byte[]> producer = KafkaProducer<byte[], byte[]>.Create(
-            new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.ExternalBootstrap! },
+            new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.BootstrapServers },
             Serdes.ByteArray().Serializer(),
             Serdes.ByteArray().Serializer());
         IReadOnlyDictionary<MetricName, IMetric> metrics = producer.Metrics();
@@ -74,12 +71,12 @@ public sealed class MetricsBrokerTests
         Assert.Equal((double)RecordCount, Find(metrics, "producer-topic-metrics", "record-send-total", topic).MetricValue());
     }
 
-    [SkippableFact]
+    [Fact]
     public async Task Consumer_AMapTakenBeforeTheFirstPoll_GainsTheTopicsMetrics_AndAKeptCounterReadsTheRecordsConsumed()
     {
         string topic = await TopicAsync();
         using (KafkaProducer<byte[], byte[]> producer = KafkaProducer<byte[], byte[]>.Create(
-            new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.ExternalBootstrap! },
+            new Dictionary<string, object?> { ["bootstrap.servers"] = _broker.BootstrapServers },
             Serdes.ByteArray().Serializer(),
             Serdes.ByteArray().Serializer()))
         {
@@ -92,7 +89,7 @@ public sealed class MetricsBrokerTests
         AsyncKafkaConsumer<byte[], byte[]> consumer = await AsyncKafkaConsumer<byte[], byte[]>.Create(
             new Dictionary<string, object?>
             {
-                ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+                ["bootstrap.servers"] = _broker.BootstrapServers,
                 ["group.protocol"] = "consumer",
                 ["group.id"] = "dotnet-metrics-" + Guid.NewGuid().ToString("N").Substring(0, 12),
                 ["enable.auto.commit"] = "false",
@@ -145,7 +142,6 @@ public sealed class MetricsBrokerTests
 
     private async Task<string> TopicAsync()
     {
-        await _broker.EnsureStartedAsync(_output);
         string topic = "dotnet-metrics-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         await _broker.CreateTopicAsync(topic, partitions: 1);
         return topic;

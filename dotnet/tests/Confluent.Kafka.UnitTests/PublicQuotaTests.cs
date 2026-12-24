@@ -86,12 +86,24 @@ public sealed class PublicQuotaTests
     public void Equals_ComparesTheBoundsAsDoubles_AsJavasDoubleEquality()
     {
         Assert.Equal(Quota.UpperBound(0.0), Quota.UpperBound(-0.0));
-        Assert.True(Quota.UpperBound(0.0) == Quota.UpperBound(-0.0));
 
         Quota nan = Quota.UpperBound(double.NaN);
         Assert.True(nan.Equals(nan));
         Assert.False(nan.Equals(Quota.UpperBound(double.NaN)));
-        Assert.True(nan != Quota.UpperBound(double.NaN));
+    }
+
+    [Fact]
+    public void TheEqualityOperators_CompareReferences_AsJavas()
+    {
+        Quota a = Quota.UpperBound(10.5);
+        Quota equal = Quota.UpperBound(10.5);
+        Quota alias = a;
+
+        Assert.True(a.Equals(equal));
+        Assert.False(a == equal);
+        Assert.True(a != equal);
+        Assert.True(a == alias);
+        Assert.False(a != alias);
     }
 
     [Fact]
@@ -102,8 +114,6 @@ public sealed class PublicQuotaTests
         Assert.False(quota.Equals(null));
         Assert.False(quota.Equals((object?)null));
         Assert.False(quota.Equals((object)1.0));
-        Assert.False(quota == null);
-        Assert.True((Quota?)null == null);
     }
 
     [Theory]

@@ -21,7 +21,8 @@ namespace Confluent.Kafka.Common.Metrics;
 /// <summary>
 /// An upper or lower bound for metrics, Java's <c>org.apache.kafka.common.metrics.Quota</c>. Two quotas are equal when
 /// their bounds are equal as doubles (so <c>NaN</c> equals only the same instance) and both are upper or both lower
-/// bounds, as in Java.
+/// bounds: <see cref="Equals(Quota)"/> compares them, as Java's <c>equals</c>; <c>==</c>, as Java's, compares
+/// references.
 /// </summary>
 /// <remarks>
 /// The type shares its name with the namespace <c>Confluent.Kafka.Common.Quota</c>, so code inside another
@@ -66,18 +67,6 @@ public sealed class Quota : IEquatable<Quota>
     /// <paramref name="value"/>.
     /// </returns>
     public bool Acceptable(double value) => (_upper && value <= _bound) || (!_upper && value >= _bound);
-
-    /// <summary>Determines whether two quotas are equal.</summary>
-    /// <param name="left">The first quota.</param>
-    /// <param name="right">The second quota.</param>
-    /// <returns>Whether they are equal, or both <see langword="null"/>.</returns>
-    public static bool operator ==(Quota? left, Quota? right) => left is null ? right is null : left.Equals(right);
-
-    /// <summary>Determines whether two quotas differ.</summary>
-    /// <param name="left">The first quota.</param>
-    /// <param name="right">The second quota.</param>
-    /// <returns>Whether they differ.</returns>
-    public static bool operator !=(Quota? left, Quota? right) => !(left == right);
 
     /// <inheritdoc/>
     public bool Equals(Quota? other)
