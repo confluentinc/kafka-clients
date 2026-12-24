@@ -1386,7 +1386,7 @@ function judge(report, rules) {
 }
 
 /** How many files the cases are spread over: mutation_1.test.js to mutation_<PARTS>.test.js. */
-const PARTS = 7;
+const PARTS = 4;
 
 /**
  * The cases of part `part` (0 to PARTS - 1): those whose index in MUTATIONS
