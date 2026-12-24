@@ -385,7 +385,7 @@ c/
 
 python/
 ├── confluent_kafka/    # the Python client (producer, consumer, admin), generated
-│   │                   # from CLAUDE.md's Python Binding Conventions
+│   │                   # from python/CLAUDE.md's Python Binding Conventions
 │   ├── producer/, consumer/   # base, Kafka*, Mock*, Async* peers, records
 │   ├── admin/                 # Admin, KafkaAdminClient, MockAdminClient, Async*
 │   │                          # peers, Options, Results, value classes

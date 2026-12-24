@@ -1254,7 +1254,7 @@ The first client created from C initializes the default `RUST_LOG` logger
 ### Python client (`python/`)
 
 The `confluent_kafka` package is the Java producer and consumer surface in
-Python. It is generated from CLAUDE.md's `## Python Binding Conventions`, the
+Python. It is generated from `python/CLAUDE.md`'s `## Python Binding Conventions`, the
 Java source and the C header, and [python/README.md](../../python/README.md) is
 its user guide.
 
@@ -1264,7 +1264,7 @@ per Java class. Each family has a non-instantiable base, a `Kafka*` client, a
 `Mock*`, and an `Async*` peer of each.
 
 `MockProducer` and `MockConsumer` (and their async peers) are plain Python
-translated from Java's mocks, as CLAUDE.md's "Implementation over the FFI"
+translated from Java's mocks, as `python/CLAUDE.md`'s "Implementation over the FFI"
 requires (`producer/_mock_core.py`, `consumer/_mock_core.py`); the FFI's `Mock*`
 entry points serve the C binding. The other clients call the FFI through the hand-written CPython extension `_confluentkafka.c`, a
 marshalling layer that links the `confluent_kafka` cdylib
