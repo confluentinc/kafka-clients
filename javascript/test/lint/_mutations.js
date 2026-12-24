@@ -20,9 +20,9 @@
 // copy, makes exactly that rule fail. It catches a rule whose path through
 // the real sources is broken, which a fixture of the rule alone would miss.
 //
-// The cases are listed here once, and run by the four files
-// mutation_1.test.js to mutation_4.test.js, each the cases whose index in
-// MUTATIONS leaves its part when divided by PARTS (`mutationTests`), so
+// The cases are listed here once, and run by the files mutation_1.test.js
+// to mutation_<PARTS>.test.js, each the cases whose index in MUTATIONS
+// leaves its part when divided by PARTS (`mutationTests`), so
 // Jest's workers run them side by side and every case runs once, under its
 // own name (mutation_parts.test.js checks it). In each file the copy is made
 // and baselined once (`beforeAll`); each test lints a file copy of it in a
@@ -1383,7 +1383,7 @@ function judge(report, rules) {
 }
 
 /** How many files the cases are spread over: mutation_1.test.js to mutation_<PARTS>.test.js. */
-const PARTS = 4;
+const PARTS = 7;
 
 /**
  * The cases of part `part` (0 to PARTS - 1): those whose index in MUTATIONS

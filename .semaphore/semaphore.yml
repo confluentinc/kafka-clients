@@ -1057,8 +1057,9 @@ blocks:
     # tests (Jest's lint project) and takes the block's time: most of it goes
     # to the mutation test, which lints a copy of src/ and native/ once per
     # injected violation, so it grows with the rules and with the code they
-    # read. Its cases are spread over four files, which Jest's workers run side
-    # by side: Jest's default is one worker per vCPU but one, 7 on this
+    # read. Its cases are spread over several files (PARTS in
+    # test/lint/_mutations.js), which Jest's workers run side by side: Jest's
+    # default is one worker per vCPU but one, 7 on this
     # pipeline's agent type (8 vCPUs and 16 GB), as on a local run. The job
     # prints the agent's vCPUs and memory first, to confirm it.
     # package-check-javascript (`make package-check-javascript`) builds the
@@ -1110,7 +1111,10 @@ blocks:
             - sem-version node 22
             - node --version && npm --version
             - (cd javascript && npm ci --no-audit --no-fund)
+            # TEMPORARY measurement, removed before review: sample used memory every 2 s.
+            - (while sleep 2; do free -m | awk '/^Mem:/{print $3, $7}'; done > /tmp/mem-samples.txt) & echo $! > /tmp/mem-sampler.pid
             - make test-lint-javascript
+            - kill "$(cat /tmp/mem-sampler.pid)"; free -m; sort -n /tmp/mem-samples.txt | tail -1 | awk '{print "MEASURE peak used MiB:", $1, "available then MiB:", $2}'; awk 'NR==1||$2<m{m=$2} END{print "MEASURE min available MiB:", m}' /tmp/mem-samples.txt
         - name: "package-check-javascript (Linux amd64)"
           execution_time_limit:
             minutes: 30

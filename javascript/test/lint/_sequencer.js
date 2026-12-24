@@ -15,7 +15,7 @@
 'use strict';
 
 // The order Jest starts the test files in (jest.config.cjs `testSequencer`):
-// Jest's own, except that the mutation test's four files
+// Jest's own, except that the mutation test's files
 // (test/lint/mutation_<n>.test.js) start first. Without timings cached from
 // an earlier run, as in CI, Jest starts the largest files first, and these
 // small files, the lint project's longest runs, would start last, after
