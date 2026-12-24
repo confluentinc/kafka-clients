@@ -1385,7 +1385,7 @@ the calling thread; a `_cb` form queues them, and its own completion, for
     `__execute_callbacks`, and a nested drain from inside a callback runs nothing
     (BH:30989-30990, BH:30662-30664 at `3f8a5bc6`; decision 27). This is the
     **core's** wait, inside the ABI, not a managed sync-over-async façade
-    (CLAUDE.md §4).
+    (`rust/CLAUDE.md` §4).
   - **A `MockConsumer` handle** supports `Wakeup`, the sync reads, `CurrentLag` and
     the commits. Its other operations fail with `LOCAL_UNSUPPORTED_OPERATION` (−31) and
     the message "ConsumerHandle async operations are not supported on a MockConsumer

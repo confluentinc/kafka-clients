@@ -8,7 +8,9 @@ paths:
   - "c/tests/*admin*"
   - "rust/src/common/requests/**"
   - "rust/src/common/kafka_future.rs"
-  - "rust/tests/integration/admin_*"
+  - "rust/tests/integration/*admin*"
+  - "dotnet/src/Confluent.Kafka/Admin/**"
+  - "javascript/src/admin/**"
   - "python/_confluentkafka.c"
 ---
 

@@ -8,8 +8,10 @@ idiomatic C# on top of the Rust core's C ABI. It holds the .NET binding's
 
 **How it loads.** Working anywhere under `bindings/dotnet/` stacks three
 rulebooks: root `CLAUDE.md` → `dotnet/.claude/rules/bindings.md` → this file. Heavy deep-dives
-live in `.claude/rules/*.md` and are read **on demand** — this rulebook links
-them explicitly (never rely on nested auto-loading).
+live in `.claude/rules/*.md`. `ffi-marshalling.md` loads when you read an interop
+file it lists; otherwise read them **on demand** — this rulebook links them explicitly.
+In those rule files, a bare `CLAUDE.md §N` means this file when it has §N (§1–§8),
+and `rust/CLAUDE.md` otherwise.
 The shared cross-binding rulebook (moved from `bindings/CLAUDE.md` in M17/P2) is [`dotnet/.claude/rules/bindings.md`](.claude/rules/bindings.md) — read it explicitly.
 
 **The one law:** the binding restores the Java **shape** in C# **idiom** and holds **no Kafka
@@ -791,7 +793,7 @@ ledger 40.)
 ## 5 · Boundary rules → `ffi-marshalling.md`
 
 The correctness contracts you must not break live in
-`.claude/rules/ffi-marshalling.md` (read on demand), organized as a **Shared**
+`.claude/rules/ffi-marshalling.md` (loads for the interop files it lists; read it explicitly otherwise), organized as a **Shared**
 part + a **Producer** part + a **Consumer** part (each client reads end-to-end) +
 an **Admin** part (what the admin client adds).
 Index:

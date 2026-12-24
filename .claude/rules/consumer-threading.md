@@ -11,6 +11,9 @@ paths:
   - "dotnet/src/Confluent.Kafka/Consumer/**"
   - "rust/src/common/record/**"
   - "rust/tests/integration/*consumer*"
+  - "rust/src/common/network/**"
+  - "javascript/src/consumer/**"
+  - "c/grpc_server/server.cc"
   - "python/_confluentkafka.c"
 ---
 

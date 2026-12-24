@@ -10,6 +10,10 @@ paths:
   - "rust/src/common/requests/**"
   - "rust/tests/integration/*producer*"
   - "rust/tests/integration/*transaction*"
+  - "rust/src/common/network/**"
+  - "rust/generator/src/lib.rs"
+  - "dotnet/src/Confluent.Kafka/Producer/**"
+  - "javascript/src/producer/**"
   - "python/_confluentkafka.c"
 ---
 
