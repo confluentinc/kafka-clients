@@ -277,7 +277,8 @@ blocks:
     # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
     # listener of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
-    #     `make -C python verify-except-grpc-arm` /
+    #     `make -C python verify-except-grpc-arm` (as two jobs, `test-no-broker`
+    #     and `test-broker test-performance`) /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
     #     the gRPC arm (ctest; the pytest unit and broker-backed binding tests,
     #     the soak and verifiable-clients tests; the dotnet test unit and
@@ -402,11 +403,18 @@ blocks:
           commands:
             - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-sasl-ssl
+        # python/'s `verify-except-grpc-arm` in two jobs. The perf suite goes
+        # with the broker-backed tests, as it also runs against the test server.
         - name: "verify-python (Linux amd64) — plaintext"
           execution_time_limit:
             minutes: 30
           commands:
-            - make -C python verify-except-grpc-arm
+            - make -C python test-no-broker
+        - name: "verify-python (Linux amd64) — plaintext broker"
+          execution_time_limit:
+            minutes: 30
+          commands:
+            - make -C python test-broker test-performance
         - name: "verify-python (Linux amd64) — plaintext gRPC arm"
           execution_time_limit:
             minutes: 45
