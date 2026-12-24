@@ -8,6 +8,13 @@ paths:
   - "tests/Confluent.Kafka.UnitTests/KafkaException*"
   - "tests/Confluent.Kafka.UnitTests/FromFfiErrorClassTests.cs"
   - "tests/Confluent.Kafka.UnitTests/ErrorPayloadReaderTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/ConsumerCompletionTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicProducerFirstStageTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicAdminCreateTopicsTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicAdminListTopicsTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicAdminListPartitionsRecordsTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/PublicUserHeaderTests.cs"
+  - "tests/Confluent.Kafka.UnitTests/SerializationTests.cs"
 ---
 
 # .NET binding — FFI marshalling & ownership
