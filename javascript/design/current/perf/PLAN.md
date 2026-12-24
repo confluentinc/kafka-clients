@@ -438,7 +438,8 @@ Each group is one commit per phase, tested and reviewed once at the end of the g
   with 1,000 records a transaction (`eos` needs a rate), 16 transactional producers, and 36
   partitions. The 16 KiB batch rows, idempotence at 6 and 1,000 partitions, several producer
   instances and the 1,000-partition producer are not added: no other group runs them.
-- **D6:** Node.js 24.24.0, from nodejs.org, checked against its SHA-256.
+- **D6:** Node.js 22.23.4, from nodejs.org, checked against its SHA-256. It was 24.24.0
+  until the first cloud run (see "What the first cloud run found").
 - **The harnesses' tests** run with Node's own test runner (`make -C javascript test-bench`,
   from the root's `test-javascript-unit`), and the formatter now covers `bench/`.
 
@@ -531,6 +532,27 @@ What the replay showed of the clients themselves, for the report's readers:
   poll path waits rather than works. Worth a look in the client, outside this work.
 - KafkaJS's zstd consumer fell behind the 15k msg/s of 10 KiB load at 325% CPU, the
   per-batch cost of `@kafkajs/zstd` on the load generator's small batches.
+
+## What the first cloud run found
+
+The group's first run of the pipeline (24 December, Node.js 24.24.0 on Linux) stopped
+in the build, at the baselines' `npm install`: `@kafkajs/zstd`'s addon, `cppzst`, pins
+`-std=c++11` on Linux, too old for the V8 headers of Node 22 and later. The replay
+missed it because macOS does not use that pin. The driver now installs the baselines
+with `CXXFLAGS=-std=gnu++20`, which comes after an addon's own flags.
+
+Compiled that way, `cppzst` still cannot compress on Node 24. It miscounts the memory it
+reports to V8, and Node 24's V8 aborts the process when the count goes below zero: three
+of four 20 s runs that compressed 1 MiB batches died, on Linux and on macOS. On Node
+22.23.4 on Linux, 40 s of the same (78,000 batches) and 40 s of decompressing ran clean.
+
+KafkaJS is measured with the zstd package its users install, so the group runs on Node 22,
+for all three clients (D6). Node's own zstd would have worked on Node 24, but nobody runs
+KafkaJS on it.
+
+To find what else the first run would meet, each client also ran a producer, a consumer,
+transactions and EOS against a local SASL_SSL broker, with the driver's environment, and
+passed. The cloud's own certificates are the part left to the cloud run.
 
 ## Not in scope
 

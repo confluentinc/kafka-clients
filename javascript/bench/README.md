@@ -26,10 +26,15 @@ the Python sources.
 The baselines are installed apart from the client under test, whose npm name the 1.x client has:
 
 ```sh
-cd javascript/bench/baseline && npm install --no-package-lock
+cd javascript/bench/baseline && CXXFLAGS=-std=gnu++20 npm install --no-package-lock
 ```
 
 `LIBRDKAFKA_JS_DIR` points at a built confluent-kafka-javascript checkout instead.
+
+Run the harnesses on Node 22, for KafkaJS's zstd codec, `@kafkajs/zstd`. Its addon, `cppzst`, pins C++11 on Linux, too
+old for the headers of Node 22 and later; the flag above overrides it. On Node 24 it also crashes while it compresses:
+it miscounts the memory it reports to V8, and that V8 aborts the process when the count goes below zero
+(`Check failed: static_cast<int64_t>(amount_before) >= -delta`). Node 22's V8 does not check.
 
 ## Run them through `cargo xtask perf-cloud`
 

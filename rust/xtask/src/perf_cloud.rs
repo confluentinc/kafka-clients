@@ -925,6 +925,19 @@ fn javascript_addon(repo: &Path) -> PathBuf {
     repo.join("javascript/native/build/Release/confluent-kafka-javascript.node")
 }
 
+/// The `CXXFLAGS` the baselines' `npm install` compiles with: the job's, then
+/// C++20. KafkaJS's zstd codec, `@kafkajs/zstd`, compiles its addon, `cppzst`,
+/// which pins `-std=c++11` on Linux, too old for the V8 headers of Node 22 and
+/// later. node-gyp's makefile puts `CXXFLAGS` after an addon's own flags, and
+/// the compiler takes the last `-std`.
+fn baseline_cxxflags(job: Option<String>) -> String {
+    let mut flags = job.unwrap_or_default();
+    if !flags.is_empty() {
+        flags.push(' ');
+    }
+    flags + "-std=gnu++20"
+}
+
 /// The `package.json` of a baseline client installed in bench/baseline/.
 fn javascript_baseline(repo: &Path, package: &str) -> PathBuf {
     javascript_bench_dir(repo)
@@ -2282,7 +2295,9 @@ fn build(group: Group) -> anyhow::Result<()> {
             for (tool, var) in [(node(), "NODE"), (npm(), "NPM")] {
                 let found = Command::new(&tool).arg("--version").output();
                 if !found.is_ok_and(|o| o.status.success()) {
-                    bail!("`{tool} --version` failed; install Node.js 22 or later, or point ${var} at it");
+                    // Not a later one: KafkaJS's zstd codec crashes on Node 24
+                    // (javascript/bench/README.md).
+                    bail!("`{tool} --version` failed; install Node.js 22, or point ${var} at it");
                 }
             }
             let javascript = repo.join("javascript");
@@ -2311,6 +2326,7 @@ fn build(group: Group) -> anyhow::Result<()> {
                 "JavaScript baselines: npm install",
                 Command::new(npm())
                     .args(["install", "--no-package-lock", "--no-audit", "--no-fund"])
+                    .env("CXXFLAGS", baseline_cxxflags(std::env::var("CXXFLAGS").ok()))
                     .current_dir(javascript_bench_dir(repo).join("baseline")),
             )?;
         },
@@ -6223,6 +6239,14 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         assert!(release.contains(&format!(">{CDYLIB_PROFILE}</CargoProfileDir>")), "{release}");
         let cargo_toml = fs::read_to_string(repo_root().join("rust/Cargo.toml")).unwrap();
         assert!(cargo_toml.contains(&format!("[profile.{CDYLIB_PROFILE}]")));
+    }
+
+    /// The C++ standard comes after the job's own flags, so it wins.
+    #[test]
+    fn the_baselines_compile_as_cxx20_whatever_the_job_sets() {
+        assert_eq!(baseline_cxxflags(None), "-std=gnu++20");
+        assert_eq!(baseline_cxxflags(Some(String::new())), "-std=gnu++20");
+        assert_eq!(baseline_cxxflags(Some("-O2 -std=c++17".into())), "-O2 -std=c++17 -std=gnu++20");
     }
 
     /// `build` writes the C library where the JavaScript client's build

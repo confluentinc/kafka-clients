@@ -27,7 +27,8 @@ const { createRequire } = require('node:module');
 
 const BASELINE_DIR = path.join(__dirname, 'baseline');
 const baselineRequire = createRequire(path.join(BASELINE_DIR, 'package.json'));
-const INSTALL_HINT = `run \`npm install --no-package-lock\` in ${BASELINE_DIR}`;
+// The flag is for @kafkajs/zstd's addon, cppzst, which pins C++11 on Linux, too old for Node 22's headers.
+const INSTALL_HINT = `run \`CXXFLAGS=-std=gnu++20 npm install --no-package-lock\` in ${BASELINE_DIR}`;
 
 /**
  * The librdkafka-based @confluentinc/kafka-javascript 1.x module.
