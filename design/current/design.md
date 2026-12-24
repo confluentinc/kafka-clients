@@ -976,9 +976,9 @@ Cargo features: `integration-tests`, `multilanguage-tests`, `ffi`.
 - Their Kafka clusters are `KafkaClusterTestKit` instances in one Java process,
   the test server (`tools/kafka-test-server`), which the harness starts once and
   drives over gRPC: it creates and destroys clusters, restarts brokers, issues
-  client certificates, runs Kafka's tools and injects mock classes into the
-  brokers. Kafka is 4.4.0; `-PkafkaVersion` (`KAFKA_VERSION` in make) builds it
-  for another version.
+  client certificates, registers OAuth clients, runs Kafka's tools and injects
+  mock classes into the brokers. Kafka is 4.4.0; `-PkafkaVersion`
+  (`KAFKA_VERSION` in make) builds it for another version.
 - The consumer suites mirror Java's `PlaintextConsumerTest` family (assign,
   callback, commit, fetch, poll, subscription), plus
   `sasl_ssl_consumer_test`.

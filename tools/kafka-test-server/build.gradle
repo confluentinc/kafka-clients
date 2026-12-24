@@ -86,6 +86,8 @@ dependencies {
     // The log classes WindowsLogRename works on.
     implementation "org.apache.kafka:kafka-storage:${kafkaVersion}"
     implementation "org.bouncycastle:bcpkix-jdk18on:${bouncyCastleVersion}"
+    // The tokens of the login server, in the version the Kafka distribution ships.
+    implementation 'org.bitbucket.b_c:jose4j:0.9.6'
 
     implementation 'org.slf4j:slf4j-api:1.7.36'
     runtimeOnly "org.apache.logging.log4j:log4j-slf4j-impl:${log4jVersion}"

@@ -443,6 +443,7 @@ rust/tests/                  # 59 .rs files across 4 cargo test targets
 │   ├── mock_injector.rs        # mock classes injected into the brokers
 │   ├── scram.rs                # SCRAM users of a cluster
 │   ├── client_certificate.rs   # client certificates, in each key store format
+│   ├── oauth.rs                # clients of the test server's OAuth login server
 │   ├── java_client.rs          # a login with Java's client
 │   ├── backend_factory.rs, backend_pool.rs, admin_backend.rs
 │   ├── multilanguage_{producer,consumer,admin}.rs,

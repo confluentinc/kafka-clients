@@ -51,6 +51,9 @@ pub struct ClusterConfig {
     /// Number of log directories of each broker — Java
     /// `@ClusterTest(disksPerBroker = ...)` (default: 1).
     pub disks_per_broker: u16,
+    /// Whether the SASL listeners also accept OAUTHBEARER, with the tokens of the
+    /// test server's login server ([`super::oauth`]).
+    pub oauth: bool,
     /// Whether this test gets its **own** cluster instead of a pooled one.
     ///
     /// Java's `ClusterTestExtensions` starts a fresh cluster per test invocation;
@@ -117,6 +120,7 @@ impl Default for ClusterConfig {
             cluster_type: Type::CoKraft,
             controllers: 1,
             disks_per_broker: 1,
+            oauth: false,
             dedicated: false,
         }
     }
@@ -210,6 +214,12 @@ pub fn txn_single_broker() -> ClusterConfig {
 /// replica move is possible.
 pub fn two_log_dir_cluster() -> ClusterConfig {
     ClusterConfig { disks_per_broker: 2, ..ClusterConfig::default() }
+}
+
+/// A single broker whose SASL listeners also accept OAUTHBEARER
+/// ([`ClusterConfig::oauth`]).
+pub fn oauth_single_broker() -> ClusterConfig {
+    ClusterConfig { oauth: true, ..ClusterConfig::default() }
 }
 
 /// Canonical KIP-848 3-broker cluster config shared across the consumer

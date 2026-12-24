@@ -30,6 +30,7 @@ public final class ClusterManager {
     private final Map<String, TestCluster> clusters = new ConcurrentHashMap<>();
     private final PortAllocator ports = new PortAllocator();
     private final BrokerCertificates certificates;
+    private final Map<String, String> oauthProperties;
     private final Path dataDirectory;
 
     /**
@@ -37,15 +38,17 @@ public final class ClusterManager {
      *
      * @param dataDirectory where the clusters keep their data
      * @param certificates the certificate of every broker
+     * @param oauthProperties the OAUTHBEARER properties of a SASL listener, without its prefix
      */
-    public ClusterManager(Path dataDirectory, BrokerCertificates certificates) {
+    public ClusterManager(Path dataDirectory, BrokerCertificates certificates, Map<String, String> oauthProperties) {
         this.dataDirectory = dataDirectory;
         this.certificates = certificates;
+        this.oauthProperties = oauthProperties;
     }
 
     public TestCluster create(ClusterSpec spec) throws ClusterException {
         spec.validate();
-        TestCluster cluster = new TestCluster(spec, certificates, ports, dataDirectory);
+        TestCluster cluster = new TestCluster(spec, certificates, oauthProperties, ports, dataDirectory);
         // Listed before it starts, so that a halt during startup finds it.
         clusters.put(cluster.id(), cluster);
         try {

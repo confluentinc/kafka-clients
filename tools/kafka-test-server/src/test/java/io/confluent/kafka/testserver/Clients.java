@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import io.confluent.kafka.testserver.proto.Cluster;
+import io.confluent.kafka.testserver.proto.OAuthClient;
 import io.confluent.kafka.testserver.proto.SecurityProtocol;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -71,6 +72,23 @@ final class Clients {
         config.put("sasl.mechanism", mechanism);
         config.put("sasl.jaas.config", "org.apache.kafka.common.security.scram.ScramLoginModule required username=\""
                 + username + "\" password=\"" + password + "\";");
+        return config;
+    }
+
+    /** {@link #config}, logging in with a token that the client gets with its secret instead. */
+    static Map<String, Object> oauthConfig(Cluster cluster, SecurityProtocol protocol, OAuthClient client,
+            String tokenUrl) {
+        Map<String, Object> config = config(cluster, protocol);
+        config.put("sasl.mechanism", "OAUTHBEARER");
+        // The TLS settings of the token URL are options of the login module.
+        config.put("sasl.jaas.config", "org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required"
+                + " ssl.truststore.type=\"PEM\" ssl.truststore.certificates=\""
+                + cluster.getCaCertificatePem().replace("\n", "\\n") + "\";");
+        config.put("sasl.login.callback.handler.class",
+                "org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler");
+        config.put("sasl.oauthbearer.token.endpoint.url", tokenUrl);
+        config.put("sasl.oauthbearer.client.credentials.client.id", client.getId());
+        config.put("sasl.oauthbearer.client.credentials.client.secret", client.getSecret());
         return config;
     }
 

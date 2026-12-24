@@ -75,6 +75,7 @@ impl KafkaCluster {
             combined: config.cluster_type == Type::CoKraft,
             disks_per_broker: config.disks_per_broker.into(),
             server_properties: config.server_properties.clone().into_iter().collect(),
+            oauth: config.oauth,
         };
         let cluster = KafkaTestServer::get()
             .call(|channel| async move { KafkaClusterServiceClient::new(channel).create_cluster(request).await })

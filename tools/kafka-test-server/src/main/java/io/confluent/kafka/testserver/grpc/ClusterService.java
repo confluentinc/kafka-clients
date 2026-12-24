@@ -67,7 +67,7 @@ public final class ClusterService extends KafkaClusterServiceGrpc.KafkaClusterSe
         answer(response, () -> {
             TestCluster cluster = clusters.create(new ClusterSpec(request.getBrokers(), request.getControllers(),
                     request.getCombined(), request.getDisksPerBroker() == 0 ? 1 : request.getDisksPerBroker(),
-                    request.getServerPropertiesMap()));
+                    request.getOauth(), request.getServerPropertiesMap()));
             if (Context.current().isCancelled()) {
                 // Nobody is left to receive the id, so nobody would destroy it.
                 clusters.destroy(cluster.id());

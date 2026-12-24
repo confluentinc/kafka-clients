@@ -39,6 +39,8 @@ pub mod kafka_test_server;
 #[cfg(feature = "integration-tests")]
 pub mod mock_injector;
 #[cfg(feature = "integration-tests")]
+pub mod oauth;
+#[cfg(feature = "integration-tests")]
 pub mod scram;
 #[cfg(feature = "integration-tests")]
 pub mod test_context;

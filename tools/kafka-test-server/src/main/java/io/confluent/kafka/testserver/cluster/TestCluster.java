@@ -83,6 +83,7 @@ public final class TestCluster {
     private final ThreadGroup threads = new ThreadGroup("kafka-cluster-" + id);
     private final ClusterSpec spec;
     private final BrokerCertificates certificates;
+    private final Map<String, String> oauthProperties;
     private final PortAllocator allocator;
     private final Path directory;
     private final Map<Integer, Map<SecurityProtocol, Integer>> extraPorts = new TreeMap<>();
@@ -92,9 +93,11 @@ public final class TestCluster {
     private volatile boolean started;
     private volatile String halt = "";
 
-    TestCluster(ClusterSpec spec, BrokerCertificates certificates, PortAllocator allocator, Path dataDirectory) {
+    TestCluster(ClusterSpec spec, BrokerCertificates certificates, Map<String, String> oauthProperties,
+            PortAllocator allocator, Path dataDirectory) {
         this.spec = spec;
         this.certificates = certificates;
+        this.oauthProperties = spec.oauth() ? oauthProperties : Map.of();
         this.allocator = allocator;
         this.directory = dataDirectory.resolve(id);
     }
@@ -201,6 +204,7 @@ public final class TestCluster {
                 props.put(listener + mechanism.mechanismName().toLowerCase(Locale.ROOT) + ".sasl.jaas.config",
                         "org.apache.kafka.common.security.scram.ScramLoginModule required;");
             }
+            oauthProperties.forEach((name, value) -> props.put(listener + "oauthbearer." + name, value));
         }
 
         props.putAll(spec.serverProperties());
@@ -213,7 +217,8 @@ public final class TestCluster {
         props.put("ssl.keystore.key", certificates.privateKeyPem());
         props.put("ssl.truststore.type", "PEM");
         props.put("ssl.truststore.certificates", certificates.caPem());
-        props.put("sasl.enabled.mechanisms", "PLAIN," + String.join(",", ScramMechanism.mechanismNames()));
+        props.put("sasl.enabled.mechanisms", "PLAIN," + String.join(",", ScramMechanism.mechanismNames())
+                + (spec.oauth() ? ",OAUTHBEARER" : ""));
         return props;
     }
 
