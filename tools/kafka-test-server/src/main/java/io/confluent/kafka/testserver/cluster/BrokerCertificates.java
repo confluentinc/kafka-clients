@@ -16,29 +16,12 @@ package io.confluent.kafka.testserver.cluster;
 
 import java.io.IOException;
 import java.io.StringWriter;
-import java.math.BigInteger;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
-import java.security.KeyPairGenerator;
-import java.security.spec.ECGenParameterSpec;
-import java.time.Duration;
-import java.time.Instant;
-import java.util.Date;
 
 import org.bouncycastle.asn1.x500.X500Name;
-import org.bouncycastle.asn1.x509.BasicConstraints;
-import org.bouncycastle.asn1.x509.ExtendedKeyUsage;
-import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.GeneralName;
-import org.bouncycastle.asn1.x509.GeneralNames;
 import org.bouncycastle.asn1.x509.KeyPurposeId;
-import org.bouncycastle.asn1.x509.KeyUsage;
-import org.bouncycastle.cert.X509CertificateHolder;
-import org.bouncycastle.cert.X509v3CertificateBuilder;
-import org.bouncycastle.cert.jcajce.JcaX509ExtensionUtils;
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
-import org.bouncycastle.operator.OperatorCreationException;
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.util.io.pem.PemObject;
 import org.bouncycastle.util.io.pem.PemWriter;
 
@@ -48,60 +31,39 @@ import org.bouncycastle.util.io.pem.PemWriter;
  * @param caPem the CA certificate
  * @param certificatePem the server certificate followed by the CA certificate
  * @param privateKeyPem the server key, PKCS#8
+ * @param authority the CA, to sign more certificates
  */
-record BrokerCertificates(String caPem, String certificatePem, String privateKeyPem) {
+public record BrokerCertificates(String caPem, String certificatePem, String privateKeyPem,
+        CertificateAuthority authority) {
 
-    private static final Duration VALIDITY = Duration.ofDays(7);
-
-    static BrokerCertificates generate() throws GeneralSecurityException, IOException {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
-        generator.initialize(new ECGenParameterSpec("secp256r1"));
-        KeyPair caKeys = generator.generateKeyPair();
-        KeyPair serverKeys = generator.generateKeyPair();
-        X500Name caName = new X500Name("CN=Kafka test server CA");
-        JcaX509ExtensionUtils extensions = new JcaX509ExtensionUtils();
-        try {
-            X509v3CertificateBuilder ca = builder(caName, 1, caName, caKeys);
-            ca.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
-            ca.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
-            ca.addExtension(Extension.subjectKeyIdentifier, false,
-                    extensions.createSubjectKeyIdentifier(caKeys.getPublic()));
-
-            X509v3CertificateBuilder server = builder(caName, 2, new X500Name("CN=localhost"), serverKeys);
-            server.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
-            server.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
-            server.addExtension(Extension.extendedKeyUsage, false,
-                    new ExtendedKeyUsage(KeyPurposeId.id_kp_serverAuth));
-            server.addExtension(Extension.authorityKeyIdentifier, false,
-                    extensions.createAuthorityKeyIdentifier(caKeys.getPublic()));
-            server.addExtension(Extension.subjectAlternativeName, false, new GeneralNames(new GeneralName[] {
+    /**
+     * Creates the CA and the certificate.
+     *
+     * @return both, with the server key
+     * @throws GeneralSecurityException if a key or a certificate cannot be generated
+     * @throws IOException if one of them cannot be encoded
+     */
+    public static BrokerCertificates generate() throws GeneralSecurityException, IOException {
+        CertificateAuthority authority = new CertificateAuthority();
+        KeyPair keys = CertificateAuthority.newKeyPair();
+        String caPem = pem("CERTIFICATE", authority.certificate().getEncoded());
+        String certificatePem = pem("CERTIFICATE", authority.sign(new X500Name("CN=localhost"), keys.getPublic(),
+                KeyPurposeId.id_kp_serverAuth,
                 new GeneralName(GeneralName.dNSName, "localhost"),
-                new GeneralName(GeneralName.iPAddress, "127.0.0.1")
-            }));
-
-            String caPem = pem("CERTIFICATE", sign(ca, caKeys).getEncoded());
-            return new BrokerCertificates(caPem,
-                    pem("CERTIFICATE", sign(server, caKeys).getEncoded()) + caPem,
-                    pem("PRIVATE KEY", serverKeys.getPrivate().getEncoded()));
-        } catch (OperatorCreationException e) {
-            throw new GeneralSecurityException("Cannot sign the test certificates", e);
-        }
+                new GeneralName(GeneralName.iPAddress, "127.0.0.1")).getEncoded());
+        return new BrokerCertificates(caPem, certificatePem + caPem,
+                pem("PRIVATE KEY", keys.getPrivate().getEncoded()), authority);
     }
 
-    private static X509v3CertificateBuilder builder(X500Name issuer, long serial, X500Name subject, KeyPair keys) {
-        Instant now = Instant.now();
-        return new JcaX509v3CertificateBuilder(issuer, BigInteger.valueOf(serial),
-                // The clock of a CI agent may run behind.
-                Date.from(now.minus(Duration.ofDays(1))), Date.from(now.plus(VALIDITY)),
-                subject, keys.getPublic());
-    }
-
-    private static X509CertificateHolder sign(X509v3CertificateBuilder builder, KeyPair caKeys)
-            throws OperatorCreationException {
-        return builder.build(new JcaContentSignerBuilder("SHA256withECDSA").build(caKeys.getPrivate()));
-    }
-
-    private static String pem(String type, byte[] content) throws IOException {
+    /**
+     * Encodes a key or a certificate as PEM.
+     *
+     * @param type what it is, such as {@code PRIVATE KEY}
+     * @param content its DER encoding
+     * @return the PEM text
+     * @throws IOException if it cannot be encoded
+     */
+    public static String pem(String type, byte[] content) throws IOException {
         StringWriter out = new StringWriter();
         try (PemWriter writer = new PemWriter(out)) {
             writer.writeObject(new PemObject(type, content));

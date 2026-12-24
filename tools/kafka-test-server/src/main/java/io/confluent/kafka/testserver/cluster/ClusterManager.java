@@ -36,12 +36,11 @@ public final class ClusterManager {
      * Creates a manager without clusters.
      *
      * @param dataDirectory where the clusters keep their data
-     * @throws GeneralSecurityException if the brokers' certificate cannot be generated
-     * @throws IOException if the brokers' certificate cannot be encoded
+     * @param certificates the certificate of every broker
      */
-    public ClusterManager(Path dataDirectory) throws GeneralSecurityException, IOException {
+    public ClusterManager(Path dataDirectory, BrokerCertificates certificates) {
         this.dataDirectory = dataDirectory;
-        this.certificates = BrokerCertificates.generate();
+        this.certificates = certificates;
     }
 
     public TestCluster create(ClusterSpec spec) throws ClusterException {
@@ -84,6 +83,27 @@ public final class ClusterManager {
 
     public void ensureConsistentMetadata(String id, Duration timeout) throws ClusterException {
         get(id).ensureConsistentMetadata(timeout);
+    }
+
+    /**
+     * Issues a client certificate.
+     *
+     * @param commonName the name of the client
+     * @param storePassword the password of every store
+     * @param keyPassword the password of the key in them
+     * @param untrusted whether a CA signs it that no broker trusts
+     * @return the certificate, with trust stores for the brokers
+     * @throws ClusterException if it cannot be generated
+     */
+    public ClientCertificate createClientCertificate(String commonName, String storePassword, String keyPassword,
+            boolean untrusted) throws ClusterException {
+        CertificateAuthority trusted = certificates.authority();
+        try {
+            return ClientCertificate.issue(untrusted ? new CertificateAuthority() : trusted, trusted, commonName,
+                    storePassword, keyPassword);
+        } catch (GeneralSecurityException | IOException e) {
+            throw new ClusterException(Kind.INTERNAL, "Cannot issue a client certificate: " + e, e);
+        }
     }
 
     void halted(Thread thread, String reason) {

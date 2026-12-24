@@ -26,6 +26,7 @@ import io.confluent.kafka.mockinjector.compiler.InMemoryJavaCompiler;
 import io.confluent.kafka.mockinjector.grpc.MockInjectorService;
 import io.confluent.kafka.mockinjector.registry.ByteBuddyInterceptorRegistrar;
 import io.confluent.kafka.mockinjector.registry.RegistrationStore;
+import io.confluent.kafka.testserver.cluster.BrokerCertificates;
 import io.confluent.kafka.testserver.cluster.ClusterManager;
 import io.confluent.kafka.testserver.cluster.DataDirectory;
 import io.confluent.kafka.testserver.cluster.ExitGuard;
@@ -105,7 +106,8 @@ public final class TestServer {
 
     private static Server start(int port, Path data, ToolRunner tools)
             throws IOException, GeneralSecurityException {
-        ClusterManager clusters = new ClusterManager(data);
+        BrokerCertificates certificates = BrokerCertificates.generate();
+        ClusterManager clusters = new ClusterManager(data, certificates);
         ExitGuard.install(clusters);
         Instrumentation instrumentation = ByteBuddyAgent.install();
         LoopbackListeners.install(instrumentation);

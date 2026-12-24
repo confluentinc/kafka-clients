@@ -145,6 +145,8 @@ tasks.named('test', Test) {
     useJUnitPlatform()
     dependsOn tasks.named('installDist')
     systemProperty 'testserver.install', layout.buildDirectory.dir("install/${project.name}").get().asFile.path
+    // KeyStoreFilesTest reads them.
+    inputs.dir '../../rust/tests/fixtures/key_stores'
     // Each server test class starts a server of its own.
     maxParallelForks = 2
     maxHeapSize = '1g'

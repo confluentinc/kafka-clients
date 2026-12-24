@@ -57,6 +57,7 @@ reflection is on: `grpcurl -plaintext 127.0.0.1:<port> list`.
 | `ShutdownBroker(id, node_id)`, `StartBroker(id, node_id)` | a clean stop, and a start with the same addresses and data | `NOT_FOUND`; `FAILED_PRECONDITION` if already so, or for any node of a combined cluster |
 | `WaitForReadyBrokers(id, timeout_ms)` | waits until every running broker sees exactly the running ones | `NOT_FOUND`; `DEADLINE_EXCEEDED` |
 | `EnsureConsistentMetadata(id, timeout_ms)` | waits until every running broker knows what was created before the call, such as a SCRAM user | `NOT_FOUND`; `DEADLINE_EXCEEDED` |
+| `CreateClientCertificate(common_name, store_password, key_password, untrusted)` | issues a client certificate; returns it as JKS, PKCS12, PKCS12 with the algorithms of older JDKs, and PEM, with trust stores for the brokers | `INTERNAL` |
 
 - Node ids are the test kit's: brokers from 0, dedicated controllers from 3000. In a combined
   cluster the first `controllers` brokers are controllers too.
@@ -65,6 +66,12 @@ reflection is on: `grpcurl -plaintext 127.0.0.1:<port> list`.
 - The SASL listeners accept PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512, all with the credentials
   `CreateCluster` returns. More SCRAM users are created with an admin client, followed by
   `EnsureConsistentMetadata`: a broker refuses a user it does not know yet.
+- The SSL listener requires a client certificate with the server property
+  `listener.name.ssl.ssl.client.auth=required`. `CreateClientCertificate` issues one that every
+  cluster accepts, for 7 days; its principal is `User:CN=<common_name>`. One created with
+  `untrusted` is refused.
+- With TLS 1.3 a client learns that its certificate is refused, or missing, only after its own
+  handshake: from an alert that arrives instead of its first response.
 - `server_properties` are real Kafka property names, for every node.
 - Kafka stops its process on some failures, such as a failed log directory. Here that is
   refused, and reported in the `failure` field of that cluster; the others keep working.

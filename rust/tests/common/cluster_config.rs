@@ -182,6 +182,15 @@ pub fn authorizer_deny_reachable_single_broker() -> ClusterConfig {
     ClusterConfig::with_properties(props)
 }
 
+/// Single broker that requires a client certificate on its SSL listener
+/// ([`super::client_certificate::ClientCertificate`]).
+pub fn client_certificate_single_broker() -> ClusterConfig {
+    ClusterConfig::with_properties(BTreeMap::from([(
+        "listener.name.ssl.ssl.client.auth".to_string(),
+        "required".to_string(),
+    )]))
+}
+
 /// A single-broker cluster whose transaction-state log is replicated with a
 /// factor of 1, so the transaction coordinator is usable on one node (the
 /// defaults require three replicas).

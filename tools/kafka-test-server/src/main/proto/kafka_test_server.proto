@@ -53,6 +53,11 @@ service KafkaClusterService {
   // have when the call arrives, such as a SCRAM user or an ACL created before
   // it. DEADLINE_EXCEEDED: not reached within `timeout_ms`.
   rpc EnsureConsistentMetadata(EnsureConsistentMetadataRequest) returns (EnsureConsistentMetadataResponse);
+
+  // Issues a client certificate, signed by the CA that every broker trusts.
+  // The SSL listener asks for one when the cluster has the server property
+  // `listener.name.ssl.ssl.client.auth=required`.
+  rpc CreateClientCertificate(CreateClientCertificateRequest) returns (ClientCertificate);
 }
 
 // Runs the command line tools of the Kafka distribution, each in its own JVM.
@@ -248,6 +253,44 @@ message EnsureConsistentMetadataRequest {
 }
 
 message EnsureConsistentMetadataResponse {}
+
+message CreateClientCertificateRequest {
+  // The CN of the certificate: the principal is `User:CN=<common_name>`, with
+  // the escapes of RFC 2253. Empty: `client`.
+  string common_name = 1;
+  // The password of every key store and trust store. Empty: `changeit`.
+  string store_password = 2;
+  // The password of the private key in the key stores, and of the encrypted
+  // PEM key. Empty: the store password.
+  string key_password = 3;
+  // Whether another CA signs it, which no broker trusts. That CA has the name
+  // of the trusted one: Java's clients send only a certificate whose issuer
+  // the broker names.
+  bool untrusted = 4;
+}
+
+// One private key and its certificate, in every format Java's clients read.
+message ClientCertificate {
+  // The key stores hold the key and its chain, under the alias `client`.
+  bytes jks = 1;
+  bytes pkcs12 = 2;
+  // PKCS12 as Java wrote it before 8u301 and 11.0.12: RC2 with a 40-bit key,
+  // triple DES, and a SHA-1 MAC.
+  bytes legacy_pkcs12 = 3;
+  // The certificate, then the certificate of its CA.
+  string certificate_chain_pem = 4;
+  // PKCS#8.
+  string private_key_pem = 5;
+  // PKCS#8, encrypted with AES-256 and the key password.
+  string encrypted_private_key_pem = 6;
+  // The CA of the brokers, also when the certificate is untrusted. As PEM it is
+  // Cluster.ca_certificate_pem.
+  bytes trust_store_jks = 7;
+  bytes trust_store_pkcs12 = 8;
+  // The passwords used.
+  string store_password = 9;
+  string key_password = 10;
+}
 
 message RunToolRequest {
   // Main class, such as org.apache.kafka.tools.ProducerPerformance.
