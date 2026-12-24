@@ -266,13 +266,6 @@ pub(crate) struct CompletedFetch {
     /// .testPositionUpdatedBeforeDrainOnExhaustedFetch`).
     #[cfg(test)]
     pub(crate) on_drain_for_test: Option<Box<dyn FnMut() + Send>>,
-
-    /// DIAGNOSTIC (not in Java): instant this `CompletedFetch` was constructed
-    /// on the background task (when the fetch response was received). Logged
-    /// under the `fetch_diag` target when the app first touches this fetch in
-    /// `FetchCollector::initialize`, to measure the bg-receipt -> app-delivery
-    /// handoff (FetchBuffer drain depth). `None` when `fetch_diag` is disabled.
-    pub(crate) created_at: Option<std::time::Instant>,
 }
 
 /// Cursor through the batches and records inside a [`CompletedFetch`].
@@ -674,8 +667,6 @@ impl CompletedFetch {
             #[cfg(test)]
             on_drain_for_test: None,
             initialized: false,
-            // DIAGNOSTIC: stamp construction time only when fetch_diag is on.
-            created_at: log::log_enabled!(target: "fetch_diag", log::Level::Info).then(std::time::Instant::now),
         }
     }
 
@@ -708,7 +699,6 @@ impl CompletedFetch {
             #[cfg(test)]
             on_drain_for_test: None,
             initialized: false,
-            created_at: None,
         }
     }
 
