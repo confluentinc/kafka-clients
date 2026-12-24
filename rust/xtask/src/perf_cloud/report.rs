@@ -21,10 +21,11 @@
 //! `###` and below, which renderers draw without a rule under them. Each test
 //! has a table with a row per metric, a column per client that ran and, after
 //! the clients, a Δ
-//! column per comparison giving a client's change against its librdkafka
-//! baseline: in the `rust` group Rust and Java each against librdkafka, in
-//! the `python` group each Rust-based client against the librdkafka-based one
-//! of its mode. Never Rust against Java. Every change is colored by the
+//! column per comparison giving a client's change against its baseline: in
+//! the `rust` group Rust and Java each against librdkafka, in the `python` and
+//! `dotnet` groups each Rust-based client against the librdkafka-based one of
+//! its mode, in the `javascript` group the Rust-based client against the
+//! librdkafka-based one and against KafkaJS. Never Rust against Java. Every change is colored by the
 //! metric's direction, with no legend and no tolerance:
 //!
 //! - 🟢 better: higher throughput or transactions/s, lower latency, CPU or
@@ -106,8 +107,8 @@ pub(crate) struct Comparison {
     header: &'static str,
 }
 
-/// The comparisons of a group, in column order. The baseline is always a
-/// librdkafka-based client.
+/// The comparisons of a group, in column order. The baseline is a
+/// librdkafka-based client, or KafkaJS.
 pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
     const fn c(candidate: Arm, baseline: Arm, header: &'static str) -> Comparison {
         Comparison { candidate, baseline, header }
@@ -124,10 +125,15 @@ pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
         c(Arm::DotnetSyncRust, Arm::DotnetSyncLibrdkafka, "Δ sync (Rust vs librdkafka)"),
         c(Arm::DotnetAsyncRust, Arm::DotnetAsyncLibrdkafka, "Δ async (Rust vs librdkafka)"),
     ];
+    const JAVASCRIPT: &[Comparison] = &[
+        c(Arm::JavascriptRust, Arm::JavascriptLibrdkafka, "Δ Rust vs librdkafka"),
+        c(Arm::JavascriptRust, Arm::JavascriptKafkajs, "Δ Rust vs KafkaJS"),
+    ];
     match group {
         Group::Rust => RUST,
         Group::Python => PYTHON,
         Group::Dotnet => DOTNET,
+        Group::Javascript => JAVASCRIPT,
     }
 }
 
@@ -137,6 +143,7 @@ fn title(group: Group) -> &'static str {
         Group::Rust => "Rust client performance results",
         Group::Python => "Python client performance results",
         Group::Dotnet => ".NET client performance results",
+        Group::Javascript => "JavaScript client performance results",
     }
 }
 
@@ -414,24 +421,30 @@ fn parameters(test: &PerfTest) -> Vec<(String, String)> {
 }
 
 /// The label of the buffer allocation strategy, a parameter-table row unless
-/// the clients report it (see [`reported_strategies`]).
+/// the results table shows it per client (see [`strategies_per_client`]).
 const STRATEGY_NAME: &str = "Buffer allocation strategy";
 
-/// Whether a client of `result` reported the `buffer.memory.allocation.strategy`
-/// it ran with: the results table then shows it per client.
-fn reported_strategies(result: &TestResult) -> bool {
-    result.arms.iter().any(|a| {
+/// Whether the results table shows each client's
+/// `buffer.memory.allocation.strategy`: when a client of `result` reported the
+/// one it ran with, or when the test sets one and a client without the
+/// setting (a librdkafka one) ran it, so the test's row would read as that
+/// client's too.
+fn strategies_per_client(result: &TestResult) -> bool {
+    let reported = result.arms.iter().any(|a| {
         a.metrics
             .as_ref()
             .is_some_and(|m| m.buffer_memory_allocation_strategy.is_some())
-    })
+    });
+    reported
+        || (result.test.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY").is_some()
+            && result.arms.iter().any(|a| !a.arm.reads_allocation_strategy()))
 }
 
 /// `result`'s test settings as parameter-table rows, without the buffer
 /// allocation strategy when its results table shows it per client.
 fn result_parameters(result: &TestResult) -> Vec<(String, String)> {
     let mut rows = parameters(&result.test);
-    if reported_strategies(result) {
+    if strategies_per_client(result) {
         rows.retain(|(name, _)| name != STRATEGY_NAME);
     }
     rows
@@ -764,10 +777,11 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
             .collect();
         let _ = writeln!(out, "| {} | {} |", row.label, cells.join(" | "));
     }
-    // The strategy each client ran with, when one reports it: the one it
-    // reports, else the one the test sets (which the Rust and Java harnesses
-    // read).
-    if reported_strategies(result) {
+    // The strategy each client ran with (see `strategies_per_client`): the
+    // one it reports, else the one the test sets if it reads it (the Rust and
+    // Java harnesses read it without reporting it); `–` for the librdkafka
+    // clients, which have none.
+    if strategies_per_client(result) {
         let cells: Vec<String> = columns
             .iter()
             .map(|c| match c {
@@ -775,7 +789,7 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
                     .and_then(|m| m.buffer_memory_allocation_strategy.clone())
                     .or_else(|| {
                         test.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY")
-                            .filter(|_| find(&result.arms, *arm).is_some())
+                            .filter(|_| arm.reads_allocation_strategy() && find(&result.arms, *arm).is_some())
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| "–".to_string()),
@@ -1470,6 +1484,45 @@ mod tests {
         assert_rectangular(&md);
     }
 
+    /// The javascript group compares the Rust-based client with each of the
+    /// other two: one column each, after the clients'.
+    #[test]
+    fn markdown_compares_the_javascript_client_with_librdkafka_and_kafkajs() {
+        let results = vec![TestResult {
+            test: test("t javascript PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=0"),
+            arms: vec![
+                arm(
+                    Arm::JavascriptRust,
+                    Outcome::Passed,
+                    Some(metrics("javascript-rust", 2_000.0, 8.0)),
+                ),
+                arm(
+                    Arm::JavascriptLibrdkafka,
+                    Outcome::Passed,
+                    Some(metrics("javascript-librdkafka", 1_000.0, 16.0)),
+                ),
+                arm(
+                    Arm::JavascriptKafkajs,
+                    Outcome::Passed,
+                    Some(metrics("javascript-kafkajs", 4_000.0, 4.0)),
+                ),
+            ],
+        }];
+        let md = render(Group::Javascript, Group::Javascript.arms(), None, &results);
+        assert!(md.starts_with("# JavaScript client performance results"), "{md}");
+        assert!(
+            md.contains(
+                "| Metric | JavaScript (Rust) | JavaScript (librdkafka) | KafkaJS | Δ Rust vs librdkafka | Δ Rust vs KafkaJS |"
+            ),
+            "{md}"
+        );
+        assert_eq!(
+            line_starting(&md, "| Throughput (msg/s) |"),
+            "| Throughput (msg/s) | 2,000 | 1,000 | 4,000 | 🟢 +100.0% | 🔴 -50.0% |"
+        );
+        assert_rectangular(&md);
+    }
+
     #[test]
     fn markdown_shows_the_allocation_strategy_each_client_reports() {
         let reports = |client: &str, strategy: &str| Metrics {
@@ -1512,9 +1565,10 @@ mod tests {
             ),
             "{md}"
         );
+        // The librdkafka clients have no strategy, whatever the test sets.
         assert_eq!(
             line_starting(&md, "| Buffer allocation strategy |"),
-            "| Buffer allocation strategy | incremental | incremental | full | incremental |  |  |"
+            "| Buffer allocation strategy | incremental | – | full | – |  |  |"
         );
         // Shown per client, not also as a test parameter.
         assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
@@ -1528,6 +1582,24 @@ mod tests {
         let md = render(Group::Rust, &[Arm::Rust], None, &set);
         assert!(!md.contains("| Buffer allocation strategy |"), "{md}");
         assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
+
+        // No client reports it, but a librdkafka client ran it: shown per
+        // client, so the test's setting does not read as librdkafka's too.
+        let mixed = vec![TestResult {
+            test: test("t rust PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=0 BUFFER_MEMORY_ALLOCATION_STRATEGY=incremental"),
+            arms: Group::Rust
+                .arms()
+                .iter()
+                .map(|&a| arm(a, Outcome::Passed, Some(metrics(a.id(), 1_000.0, 9.0))))
+                .collect(),
+        }];
+        let md = render(Group::Rust, Group::Rust.arms(), None, &mixed);
+        assert_eq!(
+            line_starting(&md, "| Buffer allocation strategy |"),
+            "| Buffer allocation strategy | incremental | – | incremental |  |  |"
+        );
+        assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
+        assert_rectangular(&md);
     }
 
     #[test]
