@@ -277,8 +277,7 @@ blocks:
     # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
     # listener of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
-    #     `make -C python verify-except-grpc-arm` (as two jobs, `test-no-broker`
-    #     and `test-broker test-performance`) /
+    #     `make -C python verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
     #     the gRPC arm (ctest; the pytest unit and broker-backed binding tests,
     #     the soak and verifiable-clients tests; the dotnet test unit and
