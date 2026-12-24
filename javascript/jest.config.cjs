@@ -43,7 +43,7 @@ module.exports = {
   testSequencer: '<rootDir>/test/lint/_sequencer.js',
   projects: [
     project('static', ['<rootDir>/test/static/*.test.js']),
-    project('lint', ['<rootDir>/test/lint/*.test.js']),
+    { ...project('lint', ['<rootDir>/test/lint/*.test.js']), globalSetup: '<rootDir>/test/lint/_global_setup.js' },
     project('unit', ['<rootDir>/test/unit/**/*.test.js', '<rootDir>/test/unit/*.test.js']),
     project('typing', ['<rootDir>/test/typing/*.test.js']),
     project('verifiable-clients', ['<rootDir>/verifiable_clients/test/*.test.js']),
