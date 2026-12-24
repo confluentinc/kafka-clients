@@ -277,9 +277,10 @@ blocks:
     # JavaScript jobs build the release all-features library instead, which
     # javascript/Makefile links. Each verify-javascript job's
     # CARGO_PROFILE_RELEASE_* variables replace rust/Cargo.toml's fat LTO and
-    # single codegen unit with Cargo's defaults, which build faster and change
-    # no behavior. package-check-javascript must not set them: it checks the
-    # package built with the release profile as configured. The gRPC
+    # single codegen unit with Cargo's defaults, which build faster and are
+    # meant to change no behavior. package-check-javascript must not set them:
+    # its Linux smoke test is this pipeline's only run of the package built
+    # with the release profile as configured. The gRPC
     # multilanguage arm (__grpc_c / __grpc_python / __grpc_dotnet /
     # __grpc_js) connects to the broker over the listener of the active
     # protocol:
