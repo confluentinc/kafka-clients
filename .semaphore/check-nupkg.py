@@ -264,6 +264,10 @@ def check_elf(rid, name, data, dev):
                         f"{rid}: {name} requires glibc {label[6:]}, newer than the {GLIBC_FLOOR[0]}.{GLIBC_FLOOR[1]} the "
                         "package supports; build it in the manylinux_2_28 image")
             elif library == "libgcc_s.so.1":
+                if rid == "linux-musl-arm64" and label == "GLIBC_2.0":
+                    # GCC's own name, on aarch64, for the version of __register_frame and the like,
+                    # which Alpine's libgcc_s.so.1 defines too: not a dependency on glibc.
+                    continue
                 match = re.fullmatch(r"GCC_(\d+)\.(\d+)(?:\.(\d+))?", label)
                 if not match:
                     problems.append(f"{rid}: {name} requires {label} of {library}, which is not a GCC release")
