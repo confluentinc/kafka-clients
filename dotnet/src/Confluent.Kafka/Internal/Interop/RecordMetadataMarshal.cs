@@ -24,14 +24,20 @@ namespace Confluent.Kafka.Internal.Interop;
 /// </summary>
 internal static class RecordMetadataMarshal
 {
-    internal static RecordMetadata CopyOut(IntPtr metadata)
+    [ThreadStatic]
+    private static string? s_lastTopic;
+
+    [ThreadStatic]
+    private static string? s_lastSentTopic;
+
+    // The topic is the record's own, as it was sent, so it is not read back and decoded for every record: the metadata
+    // always reports the topic the record was sent to.
+    internal static RecordMetadata CopyOut(IntPtr metadata, string topic)
     {
         IntPtr outErr = IntPtr.Zero;
         long offset = NativeMethods.RecordMetadataOffset(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
         int partition = NativeMethods.RecordMetadataPartition(metadata, ref outErr);
-        KafkaException.ThrowIfFfiFailed(ref outErr);
-        IntPtr topic = NativeMethods.RecordMetadataTopic(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
         long timestamp = NativeMethods.RecordMetadataTimestamp(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
@@ -41,11 +47,34 @@ internal static class RecordMetadataMarshal
         KafkaException.ThrowIfFfiFailed(ref outErr);
 
         return new RecordMetadata(
-            Utf8Marshal.PtrToString(topic) ?? string.Empty,
+            SentTopic(topic),
             partition,
             offset,
             timestamp,
             serializedKeySize,
             serializedValueSize);
+    }
+
+    // The send encodes an unpaired surrogate as '?', and the topic the producer reports is that one.
+    private static string SentTopic(string topic)
+    {
+        if (ReferenceEquals(topic, s_lastTopic))
+        {
+            return s_lastSentTopic!;
+        }
+
+        string sent = topic;
+        foreach (char c in topic)
+        {
+            if (char.IsSurrogate(c))
+            {
+                sent = Utf8Marshal.QuestionMarkUtf8.GetString(Utf8Marshal.QuestionMarkUtf8.GetBytes(topic));
+                break;
+            }
+        }
+
+        s_lastTopic = topic;
+        s_lastSentTopic = sent;
+        return sent;
     }
 }

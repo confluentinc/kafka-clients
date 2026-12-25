@@ -312,7 +312,7 @@ internal class DeliveryState
         _failure = FailureOf(error);
         try
         {
-            _delivered = RecordMetadataMarshal.CopyOut(metadata);
+            _delivered = RecordMetadataMarshal.CopyOut(metadata, _topic);
         }
         catch (Exception unreadable)
         {
@@ -435,7 +435,7 @@ internal class DeliveryState
         _failure = FailureOf(error);
         try
         {
-            _delivered = RecordMetadataMarshal.CopyOut(metadata);
+            _delivered = RecordMetadataMarshal.CopyOut(metadata, _topic);
         }
         catch (Exception unreadable)
         {

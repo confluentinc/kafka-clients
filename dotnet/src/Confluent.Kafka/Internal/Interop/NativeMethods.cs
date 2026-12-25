@@ -1136,9 +1136,6 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_producer_RecordMetadata_partition_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int RecordMetadataPartition(IntPtr metadata, ref IntPtr outErr);
 
-    [DllImport(DllName, EntryPoint = "kafka_producer_RecordMetadata_topic_err", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr RecordMetadataTopic(IntPtr metadata, ref IntPtr outErr);
-
     [DllImport(DllName, EntryPoint = "kafka_producer_RecordMetadata_timestamp_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern long RecordMetadataTimestamp(IntPtr metadata, ref IntPtr outErr);
 
