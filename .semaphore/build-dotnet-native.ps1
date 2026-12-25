@@ -19,13 +19,14 @@
 # (Windows ...)" blocks of release.yml. verify-dotnet-windows.ps1 builds the library it tests
 # with it too.
 #
-# It installs what it needs: NASM (aws-lc assembles its Windows sources with it, on both
-# platforms) and Rust, at the version of rust/rust-toolchain.toml. The Visual Studio C++ tools come
-# with the agent. The library links the C runtime statically (rust/.cargo/config.toml), which is
+# It installs what it needs: NASM (aws-lc assembles its x64 and x86 Windows sources with it) and
+# Rust, at the version of rust/rust-toolchain.toml. The Visual Studio C++ tools come with the agent.
+# arm64 is cross-compiled on an x64 agent: it needs Visual Studio's ARM64 C++ tools and clang-cl,
+# which aws-lc compiles its arm64 Windows sources with, and no NASM. The library links the C runtime statically (rust/.cargo/config.toml), which is
 # checked, so an application needs no Visual C++ Redistributable.
 #
 # Usage, from the repository root:
-#   .\.semaphore\build-dotnet-native.ps1 -Platform x64|x86 -OutDir <dir> [-RustProfile release|debug]
+#   .\.semaphore\build-dotnet-native.ps1 -Platform x64|x86|arm64 -OutDir <dir> [-RustProfile release|debug]
 #     [-RustTests]
 # Writes <dir>\<rid>\confluent_kafka.dll and <dir>\<rid>\confluent_kafka_bindings.h, the header of
 # that library's C ABI. <dir> must not exist or be empty. The library also stays in
@@ -43,7 +44,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('x64', 'x86')]
+    [ValidateSet('x64', 'x86', 'arm64')]
     [string] $Platform,
     [Parameter(Mandatory = $true)]
     [string] $OutDir,
@@ -62,6 +63,9 @@ $NasmSha256 = '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
 if ($RustTests -and $RustProfile -ne 'debug') {
     throw '-RustTests needs -RustProfile debug'
 }
+if ($RustTests -and $Platform -eq 'arm64') {
+    throw '-RustTests does not support arm64, which is cross-compiled'
+}
 $triple = $WindowsTriples[$Platform]
 $rid = $WindowsRids[$Platform]
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -70,7 +74,7 @@ if ((Test-Path $OutDir) -and (Get-ChildItem -Force $OutDir | Select-Object -Firs
 }
 
 Write-Output "== Windows $Platform ($triple) on $([Environment]::OSVersion.VersionString), $([Environment]::ProcessorCount) processors, PowerShell $($PSVersionTable.PSVersion)"
-foreach ($tool in 'git', 'bash', 'cmake', 'nasm', 'rustup', 'cargo', 'dotnet', 'python', 'docker') {
+foreach ($tool in 'git', 'bash', 'cmake', 'nasm', 'clang-cl', 'rustup', 'cargo', 'dotnet', 'python', 'docker') {
     $found = Get-Command $tool -ErrorAction SilentlyContinue | Select-Object -First 1
     Write-Output ("  {0,-7} {1}" -f $tool, $(if ($found) { $found.Source } else { '(not found)' }))
 }
@@ -78,18 +82,32 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer
 if (-not (Test-Path $vswhere)) {
     throw "vswhere.exe not found at ${vswhere}: the agent has no Visual Studio installer"
 }
-$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$vcTools = if ($Platform -eq 'arm64') { 'ARM64' } else { 'x86.x64' }
+$vs = & $vswhere -latest -products * -requires "Microsoft.VisualStudio.Component.VC.Tools.$vcTools" -property installationPath
 if (-not $vs) {
-    throw 'No Visual Studio with the C++ x86/x64 tools'
+    throw "No Visual Studio with the C++ $vcTools tools"
 }
 Write-Output "  Visual Studio with the C++ tools: $vs"
 
-Write-Output "== NASM $NasmVersion"
-$nasmZip = Join-Path $ToolsDir "nasm-$NasmVersion-win64.zip"
-Invoke-Retry { Get-VerifiedDownload -Uri "https://www.nasm.us/pub/nasm/releasebuilds/$NasmVersion/win64/nasm-$NasmVersion-win64.zip" -Path $nasmZip -Sha256 $NasmSha256 }
-Expand-Archive -Path $nasmZip -DestinationPath $ToolsDir -Force
-$env:PATH = (Join-Path $ToolsDir "nasm-$NasmVersion") + ";$env:PATH"
-Invoke-Native nasm @('-v')
+if ($Platform -eq 'arm64') {
+    Write-Output '== clang-cl'
+    if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
+        # Visual Studio's own, of its component Microsoft.VisualStudio.Component.VC.Llvm.Clang.
+        $clang = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+        if (-not (Test-Path (Join-Path $clang 'clang-cl.exe'))) {
+            throw "clang-cl.exe is neither on PATH nor in ${clang}: aws-lc needs it for arm64"
+        }
+        $env:PATH = "$clang;$env:PATH"
+    }
+    Invoke-Native clang-cl @('--version')
+} else {
+    Write-Output "== NASM $NasmVersion"
+    $nasmZip = Join-Path $ToolsDir "nasm-$NasmVersion-win64.zip"
+    Invoke-Retry { Get-VerifiedDownload -Uri "https://www.nasm.us/pub/nasm/releasebuilds/$NasmVersion/win64/nasm-$NasmVersion-win64.zip" -Path $nasmZip -Sha256 $NasmSha256 }
+    Expand-Archive -Path $nasmZip -DestinationPath $ToolsDir -Force
+    $env:PATH = (Join-Path $ToolsDir "nasm-$NasmVersion") + ";$env:PATH"
+    Invoke-Native nasm @('-v')
+}
 
 Write-Output '== Rust'
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'

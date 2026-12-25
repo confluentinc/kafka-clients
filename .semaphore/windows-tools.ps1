@@ -25,8 +25,11 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # The package's Windows platforms: the Rust target and the RID of each.
-$WindowsTriples = @{ x64 = 'x86_64-pc-windows-msvc'; x86 = 'i686-pc-windows-msvc' }
-$WindowsRids = @{ x64 = 'win-x64'; x86 = 'win-x86' }
+$WindowsTriples = @{ x64 = 'x86_64-pc-windows-msvc'; x86 = 'i686-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }
+$WindowsRids = @{ x64 = 'win-x64'; x86 = 'win-x86'; arm64 = 'win-arm64' }
+# The RIDs whose libraries the package's .NET Framework build targets copy: .NET Framework is
+# supported in x64 and x86 processes only, which Windows on arm64 emulates.
+$WindowsFrameworkRids = 'win-x64', 'win-x86'
 
 $ToolsDir = Join-Path ([System.IO.Path]::GetTempPath()) 'confluent-kafka-ci'
 New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null

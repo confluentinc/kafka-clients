@@ -84,10 +84,11 @@ NATIVE_FILES = {
     "osx-arm64": "libconfluent_kafka.dylib",
     "win-x64": "confluent_kafka.dll",
     "win-x86": "confluent_kafka.dll",
+    "win-arm64": "confluent_kafka.dll",
 }
 
 # The .NET Framework build targets (dotnet/src/Confluent.Kafka/Packaging/): buildTransitive/ copies
-# both Windows natives into a project's output under runtimes/<rid>/native, for the library to load
+# the x64 and x86 Windows natives into a project's output under runtimes/<rid>/native, for the library to load
 # the one of its process, and build/, which packages.config imports, imports it.
 FRAMEWORK_TARGETS = (f"buildTransitive/net462/{PACKAGE_ID}.targets", f"build/net462/{PACKAGE_ID}.targets")
 
@@ -339,7 +340,8 @@ def check_macho(rid, name, data, dev):
 def check_pe(rid, name, data):
     """Reads the PE headers and import tables as the Windows loader does, from the data
     directories, and checks the architecture, ASLR, DEP and the libraries the DLL loads."""
-    machine, magic = {"win-x64": (0x8664, 0x20B), "win-x86": (0x14C, 0x10B)}[rid]  # AMD64/PE32+, I386/PE32
+    # AMD64/PE32+, I386/PE32, ARM64/PE32+
+    machine, magic = {"win-x64": (0x8664, 0x20B), "win-x86": (0x14C, 0x10B), "win-arm64": (0xAA64, 0x20B)}[rid]
     (pe,) = struct.unpack_from("<I", data, 0x3C)
     if data[pe:pe + 4] != b"PE\0\0":
         return [f"{rid}: {name} has no PE signature"]
@@ -609,7 +611,7 @@ def check_framework_targets(archive):
             problems.append(f"{transitive} does not copy runtimes/{rid}/native/{NATIVE_FILES[rid]} "
                             f"to runtimes\\{rid}\\native in a project's output")
     if len(copied) != 2:
-        problems.append(f"{transitive} copies {len(copied)} files, not the 2 Windows natives")
+        problems.append(f"{transitive} copies {len(copied)} files, not the x64 and x86 Windows natives")
     imports = [element.get("Project") for element in importing.iter("Import")]
     if imports != ["$(MSBuildThisFileDirectory)..\\..\\" + transitive.replace("/", "\\")]:
         problems.append(f"{build} does not import {transitive} only")

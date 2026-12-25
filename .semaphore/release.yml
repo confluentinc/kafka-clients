@@ -810,10 +810,9 @@ blocks:
   #      Python wheels' library is built (.semaphore/build-dotnet-native.sh),
   #      in the manylinux_2_28 image on Linux, so that it needs glibc 2.28 at
   #      most, and for macOS 11.0 on macOS; on Windows with the C runtime
-  #      linked statically (.semaphore/build-dotnet-native.ps1), for win-x64
-  #      and win-x86, the Windows platforms of confluent-kafka-dotnet's
-  #      librdkafka.redist. It records the library and its C ABI header.
-  #   2. "Release (.NET): pack" packs the five libraries with the managed
+  #      linked statically (.semaphore/build-dotnet-native.ps1), for win-x64,
+  #      win-x86 and win-arm64. It records the library and its C ABI header.
+  #   2. "Release (.NET): pack" packs the six libraries with the managed
   #      assembly (.semaphore/pack-nupkg.sh), checks the package
   #      (check-nupkg.py) and records it.
   #   3. "Release (.NET): package verification (<platform>)" tests that
@@ -825,7 +824,8 @@ blocks:
   #      Windows also on .NET Framework, and on Linux also in a container of each supported
   #      distribution; a self-contained publish runs; and the binding's unit
   #      tests run against the package. It records the SHA-256 of the tested
-  #      package.
+  #      package. No block tests win-arm64, for want of an arm64 Windows agent:
+  #      test-nupkg.ps1 -Platform arm64 does on an arm64 machine.
   #   4. "Release (.NET): packaging" depends on the five verification
   #      blocks, so it starts only when all of them have passed; the tag
   #      build's CI need not have passed. It checks the tag, the version, the
@@ -966,6 +966,30 @@ blocks:
             - artifact push workflow "$env:TEMP\native\$env:NUGET_RID\confluent_kafka.dll" --destination "nuget/native/$env:NUGET_RID/confluent_kafka.dll" --force
             - artifact push workflow "$env:TEMP\native\$env:NUGET_RID\confluent_kafka_bindings.h" --destination "nuget/include/$env:NUGET_RID/confluent_kafka_bindings.h" --force
 
+  - name: "Release (.NET): native library (Windows arm64)"
+    dependencies: []
+    run:
+      when: "tag =~ '^dotnet/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-((alpha|beta|rc)\\.(0|[1-9][0-9]*)(\\.dev\\.(0|[1-9][0-9]*))?|dev\\.(0|[1-9][0-9]*)))?$'"
+    execution_time_limit:
+      minutes: 60
+    task:
+      # Cross-compiled on the x64 agent, which needs Visual Studio's ARM64 C++ tools and clang-cl.
+      agent:
+        machine:
+          type: s1-prod-windows
+      env_vars:
+        - name: NUGET_RID
+          value: win-arm64
+      prologue:
+        commands:
+          - .\.semaphore\job-start.ps1
+      jobs:
+        - name: "Build the native library (Windows arm64)"
+          commands:
+            - .\.semaphore\build-dotnet-native.ps1 -Platform arm64 -OutDir "$env:TEMP\native"
+            - artifact push workflow "$env:TEMP\native\$env:NUGET_RID\confluent_kafka.dll" --destination "nuget/native/$env:NUGET_RID/confluent_kafka.dll" --force
+            - artifact push workflow "$env:TEMP\native\$env:NUGET_RID\confluent_kafka_bindings.h" --destination "nuget/include/$env:NUGET_RID/confluent_kafka_bindings.h" --force
+
   - name: "Release (.NET): pack"
     dependencies:
       - "Release (.NET): native library (Linux amd64)"
@@ -973,6 +997,7 @@ blocks:
       - "Release (.NET): native library (macOS arm64)"
       - "Release (.NET): native library (Windows amd64)"
       - "Release (.NET): native library (Windows x86)"
+      - "Release (.NET): native library (Windows arm64)"
     run:
       when: "tag =~ '^dotnet/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-((alpha|beta|rc)\\.(0|[1-9][0-9]*)(\\.dev\\.(0|[1-9][0-9]*))?|dev\\.(0|[1-9][0-9]*)))?$'"
     execution_time_limit:
@@ -989,7 +1014,8 @@ blocks:
             # nothing else.
             - |
               for native in linux-x64/libconfluent_kafka.so linux-arm64/libconfluent_kafka.so \
-                  osx-arm64/libconfluent_kafka.dylib win-x64/confluent_kafka.dll win-x86/confluent_kafka.dll; do
+                  osx-arm64/libconfluent_kafka.dylib win-x64/confluent_kafka.dll win-x86/confluent_kafka.dll \
+                  win-arm64/confluent_kafka.dll; do
                 mkdir -p "/tmp/natives/${native%/*}" \
                   && artifact pull workflow "nuget/native/${native}" --destination "/tmp/natives/${native}" \
                   || exit 1

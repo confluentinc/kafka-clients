@@ -49,8 +49,9 @@ On .NET Framework the project-file form is the `app.config` entry
   [Linux minimum](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md)
 - macOS arm64 (Apple silicon): the native library needs macOS 11 or later, and .NET 10 has its
   own [macOS minimum](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md)
-- Windows x64 and x86, Windows 10 or Windows Server 2016 or later. The native library links the
-  C runtime statically, so it needs no Visual C++ Redistributable.
+- Windows x64 and x86, Windows 10 or Windows Server 2016 or later, and Windows arm64, Windows 11 or
+  later, on .NET 10 only. The native library links the C runtime statically, so it needs no Visual
+  C++ Redistributable.
 
 Other .NET runtimes on these platforms, such as .NET 8, get the package's .NET Standard 2.0
 assembly. An application on them builds and runs, Native AOT included, but they are not supported:
@@ -62,10 +63,9 @@ identifier. An SDK-style application gets one from its platform target, `win-x86
 x86, `win-x64` for x64. Any other project, such as a test project, sets one:
 `<RuntimeIdentifier>win-x64</RuntimeIdentifier>`, or `win-x86` for a 32-bit process.
 
-macOS x64 (Intel), Windows arm64 and musl-based Linux (Alpine) are not supported yet. On them the
-package installs and a project builds, but creating a client, a mock one included, throws
-`DllNotFoundException`: the package has no native library for macOS x64 or Windows arm64, and its
-Linux libraries need glibc.
+macOS x64 (Intel) and musl-based Linux (Alpine) are not supported yet. On them the package installs
+and a project builds, but creating a client, a mock one included, throws `DllNotFoundException`: the
+package has no native library for macOS x64, and its Linux libraries need glibc.
 
 ## Producing
 
