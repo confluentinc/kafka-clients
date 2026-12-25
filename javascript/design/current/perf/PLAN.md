@@ -112,13 +112,13 @@ JavaScript consumer or transaction results yet.
   for null keys, murmur2 for keyed records.
 - **Its idempotent producer sends one request per broker at a time.** That can't be
   equalized, so the report says it.
-- **Its codecs need care.** `kafkajs-lz4` fails to load on Node 22 ("Failed to parse
-  URL from …/_lz4.wasm": its WebAssembly loader picks `fetch` once Node has it), and
-  the local replay found it cannot last a run either (see "What the replay found"), so
-  the harness uses `lz4-napi`'s frames instead. `@kafkajs/zstd` compresses at level 1
-  unless told otherwise, where Java and librdkafka use 3; the harness sets 3.
-  `kafkajs-snappy` compresses on the JavaScript thread, gzip, lz4 and zstd on
-  libuv's pool.
+- **Its codecs need care.** They are the packages KafkaJS's documentation names, since
+  the baseline is what its users install. npm's default `kafkajs-lz4`, 2.0.0-beta.0, fails
+  to load on Node 22 ("Failed to parse URL from …/_lz4.wasm": its WebAssembly loader
+  picks `fetch` once Node has it), so the harness pins 1.2.1, the last stable version.
+  `@kafkajs/zstd` compresses at level 1 unless told otherwise, where Java and librdkafka
+  use 3; the harness sets 3. `kafkajs-snappy` and `kafkajs-lz4` compress on the
+  JavaScript thread, gzip and zstd on libuv's pool.
 - **A November audit added settings that are lost from the branch**: Nagle off on
   KafkaJS's sockets, a retry budget like Java's delivery timeout, and a 10 s connect
   timeout. They can be recovered from that session's transcript (decisions D10 and
@@ -164,7 +164,7 @@ the closest equivalent and says so. Unset settings keep each client's default.
 | max in flight | client default, 5 | librdkafka's default (1,000,000), as the Python librdkafka arms (the list's 1,000 is the C arm's) | 5 (harness) |
 | `acks` all | `acks` | `acks` (the KafkaJS interface refuses `send({ acks })`) | `send({ acks })` |
 | idempotence off | `enable.idempotence` | `enable.idempotence` | `idempotent` |
-| compression none | `compression.type` | `compression.type` | `send({ compression })`, with `kafkajs-snappy`, `@kafkajs/zstd` (level 3) and a codec over `lz4-napi`'s frames for the codecs KafkaJS doesn't ship |
+| compression none | `compression.type` | `compression.type` | `send({ compression })`, with `kafkajs-snappy`, `kafkajs-lz4` and `@kafkajs/zstd` (level 3) for the codecs KafkaJS doesn't ship |
 | partitioner | the core's, CRC-32 (`consistent_random`), sticky null keys | `partitioner=consistent_random`, as the Python and .NET librdkafka arms (D10) | the accumulator: murmur2 for keys, sticky null keys |
 | retries | client default | librdkafka's default (D10) | a budget like Java's delivery timeout (D10) |
 | socket options | client default (no Nagle) | client default (no Nagle: `socket.nagle.disable` defaults to true) | D11 |
@@ -433,7 +433,8 @@ Each group is one commit per phase, tested and reviewed once at the end of the g
   transactions v2 (KIP-890), as Java's does, and sends no `AddPartitionsToTxn`.
 - **D2:** all three consumers held 150k and 300k msg/s of 1 KiB into 36 partitions locally,
   so the javascript group runs the .NET group's consumer rates, and `consumer-max-1kb-200p`
-  shows the ceilings.
+  shows the ceilings. On the cloud's machine the librdkafka client does not hold 300k (see
+  "What the full cloud runs found"), so four tests run at 100k.
 - **D4:** three tests are new, for the javascript group only: the EOS pipeline at 10k msg/s
   with 1,000 records a transaction (`eos` needs a rate), 16 transactional producers, and 36
   partitions. The 16 KiB batch rows, idempotence at 6 and 1,000 partitions, several producer
@@ -502,7 +503,9 @@ pass. The replay found three harness faults, fixed and rerun:
   client's 6.5k; now 6.7k, and the 100 KiB test is back at its pre-review rate.
 - **`kafkajs-lz4` does not last a run.** Its 2.0.0-beta.0 leaks WebAssembly memory on
   every decompression and the KafkaJS consumer of the lz4 load aborted after two
-  minutes; its 1.2.1 reads about 40 MB/s. The codec is now `lz4-napi`'s frames.
+  minutes; its 1.2.1 was taken to read about 40 MB/s, so the codec became `lz4-napi`'s
+  frames. 1.2.1 does hold that load, and the harness uses it since (see "What the full
+  cloud runs found").
 
 The reinstall also brought confluent-kafka-js to its pin, 1.11.1: the replay's
 librdkafka runs used 1.11.0. A 15-minute run of its worst memory case (100 B records,
@@ -553,6 +556,60 @@ KafkaJS on it.
 To find what else the first run would meet, each client also ran a producer, a consumer,
 transactions and EOS against a local SASL_SSL broker, with the driver's environment, and
 passed. The cloud's own certificates are the part left to the cloud run.
+
+## What the full cloud runs found
+
+The four batches ran on 24 December: 8 CKU, 30 minutes measured, 3 of warmup, with the
+KafkaJS client of `javascript-producer-2` in a run of its own. 114 of the 117 client runs
+passed. Five faults were the harness's, each checked against three local brokers:
+
+- **The older clients' producer latency was the harness's.** The sending loop gave the event
+  loop a turn every 1,000 sends, and confluent-kafka-js hands over at most 100 delivery
+  reports a turn, so the reports waited behind the loop until 32 MiB of records were
+  outstanding: 210 ms at 1 KiB and 2.4 s at 100 B, just 32 MiB divided by the throughput.
+  A turn every 100 sends is not enough. It takes away as many reports as it adds, so in a
+  40 s run the latency was 14 ms until the first pause of the loop and 92 ms from there to
+  the end. With a turn every 50 the pile drains: after a pause of 300 ms the latency is back
+  at 8 ms within 2 s, at the same throughput. KafkaJS has no such limit and recovers at 100,
+  where its average falls from 28 to 16 ms at 1 KiB. At 10k msg/s, and with gzip, neither
+  client changes.
+- **KafkaJS's transactions got no turn at all while the harness filled them**, so a full
+  batch waited for the transaction's last record. With a turn every 100 it is 12% faster with
+  10,000 records a transaction, on average over three pairs of runs, and with 16 producers its
+  latency falls from 91 to 55 ms. With 1,000 records or fewer a transaction is one batch, which waits for
+  the commit either way.
+- **KafkaJS's lz4 was not its own.** The harness used `lz4-napi` for it, and the baseline is
+  to be what KafkaJS's users install. `kafkajs-lz4` 1.2.1 holds the lz4 consumer load at the
+  same latency for 87% of a core against 68%, and writes 6 to 7% slower. So the lz4 tests run
+  again, `consumer-fixed-15k-10kb-36p-lz4` among them.
+- **librdkafka's aborts failed the run** (`txn-max-1kb-200p-1000rpt-abort50`). An abort right
+  after the sends met the coordinator still writing the last transaction's markers; librdkafka
+  ends the transaction all the same, and `INVALID_TXN_STATE` is fatal to it. Four runs of four
+  failed that way locally, and three of three passed once the harness flushed before an abort.
+- **KafkaJS's EOS run failed on 6 transactions of 18,000.** It does not retry
+  `AddOffsetsToTxn` on `CONCURRENT_TRANSACTIONS`, and the harness made the call 3 times within
+  milliseconds. It now waits as KafkaJS's own retries do.
+
+The third client run that failed is this client's keyed one, which waits for the fix of
+KAFKA-21470.
+
+Some results show the cluster or the machine, not the clients:
+
+- **100 KiB, lz4, snappy and zstd producers reached the ingress of 8 CKU** (480 MB/s): this
+  client and librdkafka in the first three, librdkafka alone with zstd. The report cannot tell
+  in a compressed test. The group's default is 11 CKU; these four need more, such as 16.
+- **Two runs of a batch are two machines.** The one that ran this client and librdkafka in
+  `javascript-producer-2` was 10 to 20% slower than the others: acks=0 came out below the
+  acks=1 of `javascript-producer-1`. A test's clients belong in one run.
+
+And some are the clients' own: this client's gzip runs on the one JavaScript thread, as Java's
+runs on the sending thread (7k msg/s of 10 KiB, against librdkafka's 47k on its broker
+threads); the librdkafka client's KafkaJS API reads at most 124k to 197k msg/s, so at 300k its
+latency is its backlog's; and its reads wait for a 1 ms gap in the records.
+
+The numbers that do not stand run again as `javascript-rerun-1` to `-7`, with four new
+consumer tests at 100k msg/s: 21 tests in seven batches, so that the runs, started together,
+end soonest.
 
 ## Not in scope
 

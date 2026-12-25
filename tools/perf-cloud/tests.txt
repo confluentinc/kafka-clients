@@ -233,6 +233,15 @@ consumer-fixed-350k-1kb-200p  dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZ
 # JavaScript clients, whose warmup is timed.
 consumer-max-1kb-200p  dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0
 
+# The JavaScript consumers at 100k msg/s, a rate the three clients can hold on
+# m8i.4xlarge: the librdkafka client's KafkaJS API read at most 124k to 197k
+# msg/s there, so at 300k its latency was its backlog's. 1 KiB (~102 MB/s) and
+# 100 B values into 36 and 200 partitions.
+consumer-fixed-100k-1kb-36p    javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=100000
+consumer-fixed-100k-1kb-200p   javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=100000
+consumer-fixed-100k-100b-36p   javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=100 LIMIT_RPS=100000
+consumer-fixed-100k-100b-200p  javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=100 LIMIT_RPS=100000
+
 # The large-message anchor: 500 KiB values (512000 B) at 600 msg/s (~300 MB/s,
 # the byte rate of the 300k msg/s 1 KiB anchors) into 200 partitions, read as
 # they are produced with the client defaults.
