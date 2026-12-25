@@ -55,8 +55,8 @@ LIBRDKAFKA_PYTHON ?= $(LIBRDKAFKA_VENV)/bin/python
 # extension against the Rust library of $(PROFILE), which `build` builds first.
 export CONFLUENT_KAFKA_LIB_DIR = $(RUST_PROJECT_ROOT)/target/$(PROFILE)
 
-.PHONY: venv venv-librdkafka rust-lib init build test test-except-grpc-arm test-no-broker \
-	test-broker test-unit check verify \
+.PHONY: venv venv-librdkafka rust-lib init build test test-except-grpc-arm test-broker \
+	test-unit check verify \
 	verify-except-grpc-arm verify-macos typecheck \
 	check-static docs test-soak test-verifiable-clients test-integration test-integration-ssl \
 	test-integration-sasl-ssl test-performance \
@@ -101,14 +101,11 @@ build: venv rust-lib
 test: test-except-grpc-arm
 	$(MAKE) test-integration
 
-# Everything `test` runs except the gRPC multilanguage arm (`test-integration`):
-# the tests that need no broker, then the broker-backed ones, as a recipe line so
-# that under `make -j` the two never install into the venv at once.
-test-except-grpc-arm: test-no-broker
+# Everything `test` runs except the gRPC multilanguage arm (`test-integration`).
+# The other targets run as recipe lines, not prerequisites, so that under
+# `make -j` they never install into the venv at once.
+test-except-grpc-arm: test-unit
 	$(MAKE) test-broker
-
-# The tests that need no broker: unit, soak and verifiable_clients.
-test-no-broker: test-unit
 	$(MAKE) test-soak
 	$(MAKE) test-verifiable-clients
 
