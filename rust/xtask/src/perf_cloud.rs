@@ -190,12 +190,16 @@ const HARNESS_VARS: &[&str] = &[
     "ABORT_RATE",
     "ACKS",
     "ASYNC",
+    // The .NET consumer harnesses: read a backlog from its start.
+    "AUTO_OFFSET_RESET",
     // The .NET producer harnesses: wait for each record's acceptance.
     "AWAIT_ACCEPTED",
     "BATCH_SIZE",
     "BOOTSTRAP_SERVERS",
     "BUFFER_MEMORY",
     "BUFFER_MEMORY_ALLOCATION_STRATEGY",
+    // The .NET harnesses: client properties merged last.
+    "CLIENT_CONFIG_FILE",
     "CLIENT_VERSION",
     "COMPRESSION_TYPE",
     "CONSUMER_BATCH_SIZE",
