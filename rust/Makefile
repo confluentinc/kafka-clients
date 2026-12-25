@@ -185,8 +185,8 @@ test-all-features-rust: build-tests-all-features test-server
 	$(CARGO_TEST) --all-features -- --skip __grpc
 	$(CARGO_TEST) -p xtask -p generator
 
-# Part of the root `verify` (through `test`) and of `verify` below, and the CI
-# PLAINTEXT Rust job.
+# `verify-macos` runs only `test-all-features-rust` and leaves the test server's
+# own tests to the Linux jobs.
 test-all-features: test-all-features-rust
 	$(MAKE) test-kafka-test-server
 
@@ -384,8 +384,8 @@ test-integration-perf-macos:
 verify: build-tests-all-features format-check check-generated lint test-all-features
 	$(MAKE) test-integration-perf
 
-# The macOS gate: the platform-dependent part of `verify`; the Linux jobs of the
-# same CI pipeline run the rest. Its perf tail uses MACOS_P99_LIMIT_MS.
+# The macOS gate: a subset of `verify`, leaving to the Linux jobs of the same
+# pipeline the checks that don't depend on the OS. Its perf tail uses MACOS_P99_LIMIT_MS.
 verify-macos: LINT_ARGS = --without-default-features-clippy
 verify-macos: build-tests-all-features lint test-all-features-rust
 	$(MAKE) test-integration-perf-macos
@@ -407,9 +407,8 @@ format-check:
 check-generated:
 	cargo xtask check-generated
 
-# LINT_ARGS goes to `cargo xtask lint`: the CI lint job and `verify-macos` pass
-# `--without-default-features-clippy`, and another Linux job runs that pass,
-# through `clippy-default-features`.
+# LINT_ARGS goes to `cargo xtask lint`; `--without-default-features-clippy` is for
+# a caller that runs that pass separately (`clippy-default-features`).
 LINT_ARGS ?=
 lint:
 	cargo xtask lint $(LINT_ARGS)

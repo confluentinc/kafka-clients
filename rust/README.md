@@ -140,7 +140,7 @@ make test-integration     # functional integration suite (needs a JDK)
 make test-integration-perf
 make test-server          # the Kafka test server
 make format-check lint doc-check
-make verify               # what CI runs on Linux; the macOS CI job runs verify-macos, a subset
+make verify               # what CI runs on Linux; verify-macos on macOS
 make clean
 ```
 
