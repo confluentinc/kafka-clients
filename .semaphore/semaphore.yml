@@ -267,23 +267,27 @@ blocks:
     #
     # Each binding runs across the same three protocols. Its jobs build the
     # Rust library themselves, the debug all-features build the Rust tests use
-    # (rust/Makefile's devel-build-all-features), which the Python and .NET
-    # perf stages of the plaintext jobs reuse: like the Rust perf tests, they
-    # are latency smoke runs at 100 records/s with a p99 budget. The JavaScript jobs build the release all-features library instead, which javascript/Makefile links. Sharing one build via a workflow artifact was tried and
-    # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
-    # target/release, and ~48% of it is rustc incremental caches that CI never
-    # reuses), so pushing it once and pulling it twice cost more than the
-    # builds it replaced. The gRPC multilanguage arm (__grpc_c /
-    # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
-    # listener of the active protocol:
+    # (rust/Makefile's devel-build-all-features), which the perf stages of the
+    # .NET plaintext and Python plaintext broker jobs reuse: like the Rust
+    # perf tests, they are latency smoke runs at 100 records/s with a p99
+    # budget. The JavaScript jobs build the release all-features library
+    # instead, which javascript/Makefile links. Sharing one build via a
+    # workflow artifact was tried and reverted -- the tarball came to 8.9 GiB
+    # (target/debug is ~12x target/release, and ~48% of it is rustc
+    # incremental caches that CI never reuses), so pushing it once and pulling
+    # it twice cost more than the builds it replaced. The gRPC multilanguage
+    # arm (__grpc_c / __grpc_python / __grpc_dotnet / __grpc_js) connects to
+    # the broker over the listener of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
-    #     `make -C python verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
-    #     the gRPC arm (ctest; the pytest unit and broker-backed binding tests,
-    #     the soak and verifiable-clients tests; the dotnet test unit and
-    #     integration tests and the soak tests), and the Python and .NET perf
-    #     suites. Each folder's `verify` is that plus the arm (and, for .NET,
-    #     the admin examples). The Python and
+    #     the gRPC arm (ctest; the dotnet test unit and integration tests and
+    #     the soak tests), and the .NET perf suite. Python's
+    #     `verify-except-grpc-arm` runs as two jobs: `make -C python test-unit
+    #     test-soak test-verifiable-clients` and `make -C python test-broker
+    #     test-performance` (the broker-backed binding tests, then the perf
+    #     suite). Each folder's `verify` is its
+    #     `verify-except-grpc-arm` plus the arm (and, for .NET, the admin
+    #     examples). The Python and
     #     .NET checks that are not tests (mypy, the static checks, dotnet
     #     format, the examples' build) run in "Python additional checks" and
     #     ".NET additional checks", in parallel, as Rust's do. For JavaScript,
@@ -305,7 +309,7 @@ blocks:
     #   - SSL / SASL_SSL: only the gRPC arm re-run over the SSL or SASL_SSL
     #     listener. The
     #     unit tests and perf are protocol-independent, so running them once in
-    #     the PLAINTEXT job is enough.
+    #     the PLAINTEXT jobs is enough.
     #   - Admin examples, for .NET only: `make -C dotnet
     #     test-examples-integration-dotnet` — the Rust harness's admin examples
     #     test (rust/tests/integration/admin_examples_test.rs) run against the
@@ -330,7 +334,7 @@ blocks:
     # take about 27 minutes. The JavaScript jobs set 30, but 45 for their three
     # Linux gRPC-arm jobs, which run the same transaction scenarios. verify-dotnet's
     # plaintext job was 26 minutes on 2026-09-30 and 20 on 2026-10-01, against
-    # about 11 for verify-c and verify-python, and reached 30 minutes in
+    # about 11 for verify-c, and reached 30 minutes in
     # November 2026, while it still ran the .NET gRPC arm; that arm now runs in
     # its own job, as C's and Python's do. verify-javascript's plaintext job
     # also passed 30 minutes in November 2026, while it ran the rule linter and
@@ -402,11 +406,19 @@ blocks:
           commands:
             - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-sasl-ssl
+        # These two jobs split python/'s `verify-except-grpc-arm`. The perf
+        # suite goes with the broker-backed tests, as it also uses the test
+        # server.
         - name: "verify-python (Linux amd64) — plaintext"
           execution_time_limit:
             minutes: 30
           commands:
-            - make -C python verify-except-grpc-arm
+            - make -C python test-unit test-soak test-verifiable-clients
+        - name: "verify-python (Linux amd64) — plaintext broker"
+          execution_time_limit:
+            minutes: 30
+          commands:
+            - make -C python test-broker test-performance
         - name: "verify-python (Linux amd64) — plaintext gRPC arm"
           execution_time_limit:
             minutes: 45
