@@ -5,7 +5,7 @@
 # One batch per line: <name> <group> <test-id> ...
 #
 #   name     lowercase letters, digits and `-`, at most 60 characters
-#   group    the client group it runs: rust, python or dotnet
+#   group    the client group it runs: rust, python, dotnet or javascript
 #   test-id  tests of tests.txt for that group, in the order they run
 #
 # `cargo xtask perf-cloud check --group G --batch NAME` validates a batch and
@@ -52,3 +52,32 @@ dotnet-producer-1  dotnet  producer-max-1kb-200p producer-max-100b-200p producer
 dotnet-producer-2  dotnet  producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-acks0 producer-max-1kb-200p-key100b producer-max-1kb-36p-lz4 txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50
 dotnet-consumer-1  dotnet  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-36p-librdkafka-poll consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-100b-36p consumer-max-1kb-200p
 dotnet-consumer-2  dotnet  consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy consumer-fixed-350k-1kb-200p consumer-fixed-600-500kb-200p
+
+# The JavaScript clients: this repository's client on the Rust core,
+# @confluentinc/kafka-javascript 1.x on librdkafka through its KafkaJS API, and
+# KafkaJS. The producer tests of the .NET batches, the keyed one on the
+# incremental allocation strategy, with the test plan's fixed 10k and 100k
+# msg/s, and its transactions: the EOS pipeline, 16 producers at once and 36
+# partitions. The consumer tests at the .NET group's rates (the librdkafka
+# client does not hold 300k msg/s on m8i.4xlarge) and the plan's 5 MB/s
+# and compressed loads. 39 tests: at 15 minutes measured and 3 of warmup the
+# batches take ~10 h, ~13 h 12 min, ~9 h and ~7 h.
+javascript-producer-1  javascript  producer-max-1kb-200p producer-max-100b-200p producer-max-100kb-200p producer-fixed-10k-1kb-200p producer-fixed-100k-1kb-200p producer-max-10kb-36p-gzip producer-max-10kb-36p-lz4 producer-max-10kb-36p-zstd producer-max-10kb-36p-snappy producer-max-1kb-200p-acks1
+javascript-producer-2  javascript  producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-acks0 producer-max-1kb-200p-key100b-incremental producer-max-1kb-36p-lz4 txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50 txn-fixed-10k-1kb-200p-1000rpt-eos txn-max-1kb-200p-1000rpt-16p txn-max-1kb-36p-1000rpt
+javascript-consumer-1  javascript  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-36p-librdkafka-poll consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-100b-36p consumer-max-1kb-200p
+javascript-consumer-2  javascript  consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy
+
+# The JavaScript tests whose numbers from the first full cloud runs do not
+# stand, and the four consumer tests at 100k msg/s, in seven batches to run at
+# the same time: 3 tests each, ~5 h 15 min at 30 minutes measured and 3 of
+# warmup (batch 4 ~5 h 36 min). Every batch is meant for all three clients, so a
+# test's clients share a machine. The 100 KiB and 10 KiB producer tests reach
+# the ingress of 8 CKU (480 MB/s): batches 5 and 6 need more, such as 16. The
+# keyed test waits for the fix of KAFKA-21470.
+javascript-rerun-1  javascript  producer-max-1kb-200p producer-max-1kb-200p-acks1 producer-max-1kb-200p-acks0
+javascript-rerun-2  javascript  producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-36p-lz4
+javascript-rerun-3  javascript  producer-max-100b-200p producer-fixed-100k-1kb-200p txn-max-1kb-200p-1000rpt-abort50
+javascript-rerun-4  javascript  consumer-fixed-100k-1kb-36p consumer-fixed-100k-1kb-200p txn-fixed-10k-1kb-200p-1000rpt-eos
+javascript-rerun-5  javascript  producer-max-100kb-200p producer-max-10kb-36p-zstd consumer-fixed-100k-100b-36p
+javascript-rerun-6  javascript  producer-max-10kb-36p-lz4 producer-max-10kb-36p-snappy consumer-fixed-100k-100b-200p
+javascript-rerun-7  javascript  consumer-fixed-15k-10kb-36p-lz4 txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-16p
