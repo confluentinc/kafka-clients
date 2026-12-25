@@ -185,8 +185,8 @@ test-all-features-rust: build-tests-all-features test-server
 	$(CARGO_TEST) --all-features -- --skip __grpc
 	$(CARGO_TEST) -p xtask -p generator
 
-# `verify-macos` runs only `test-all-features-rust` and leaves the test server's
-# own tests to the Linux jobs.
+# The only caller of `test-kafka-test-server`, so the Linux CI jobs that run this
+# target are where that suite runs; `verify-macos` runs just `test-all-features-rust`.
 test-all-features: test-all-features-rust
 	$(MAKE) test-kafka-test-server
 
