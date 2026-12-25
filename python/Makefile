@@ -120,9 +120,10 @@ test-broker: build
 verify: test
 	$(MAKE) test-performance
 
-# `verify` without the gRPC multilanguage arm. CI runs this target's work, and
-# the arm, in jobs of their own: the "verify-python (Linux amd64) — plaintext"
-# jobs in .semaphore/semaphore.yml.
+# `verify` without the gRPC multilanguage arm. CI splits this target's work
+# across the "verify-python (Linux amd64) — plaintext" and "… — plaintext
+# broker" jobs in .semaphore/semaphore.yml, and runs the arm in "… — plaintext
+# gRPC arm".
 verify-except-grpc-arm: test-except-grpc-arm
 	$(MAKE) test-performance
 

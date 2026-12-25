@@ -309,7 +309,7 @@ blocks:
     #   - SSL / SASL_SSL: only the gRPC arm re-run over the SSL or SASL_SSL
     #     listener. The
     #     unit tests and perf are protocol-independent, so running them once in
-    #     the PLAINTEXT job is enough.
+    #     the PLAINTEXT jobs is enough.
     #   - Admin examples, for .NET only: `make -C dotnet
     #     test-examples-integration-dotnet` — the Rust harness's admin examples
     #     test (rust/tests/integration/admin_examples_test.rs) run against the
@@ -334,7 +334,7 @@ blocks:
     # take about 27 minutes. The JavaScript jobs set 30, but 45 for their three
     # Linux gRPC-arm jobs, which run the same transaction scenarios. verify-dotnet's
     # plaintext job was 26 minutes on 2026-09-30 and 20 on 2026-10-01, against
-    # about 11 for verify-c and verify-python, and reached 30 minutes in
+    # about 11 for verify-c, and reached 30 minutes in
     # November 2026, while it still ran the .NET gRPC arm; that arm now runs in
     # its own job, as C's and Python's do. verify-javascript's plaintext job
     # also passed 30 minutes in November 2026, while it ran the rule linter and
@@ -407,7 +407,8 @@ blocks:
             - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-sasl-ssl
         # These two jobs split python/'s `verify-except-grpc-arm`. The perf
-        # suite goes with the broker-backed tests, as it also uses the test server.
+        # suite goes with the broker-backed tests, as it also uses the test
+        # server.
         - name: "verify-python (Linux amd64) — plaintext"
           execution_time_limit:
             minutes: 30
