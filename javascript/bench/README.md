@@ -69,7 +69,7 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
 | `max.in.flight.requests.per.connection` | its default, 5 | librdkafka's default, as the Python and .NET librdkafka arms | 5 drains per broker, KafkaJS's `maxInFlightRequests` 5 |
 | partitioner | the client's (CRC-32, sticky null keys) | `consistent_random`, librdkafka's default | murmur2 for keys, sticky null keys switched as KIP-794 does |
 | retries | client default | librdkafka's default | 120 retries from 100 ms to 1 s, about Java's two minutes |
-| compression | its own | its own | `kafkajs-snappy`, `@kafkajs/zstd` at level 3, and `lz4-napi`'s frames (gzip is built in) |
+| compression | its own | its own | `kafkajs-snappy`, `kafkajs-lz4` and `@kafkajs/zstd` at level 3 (gzip is built in) |
 | a record's send | `await send({ record, callback })`, which resolves at the hand-over | one `send({ topic, messages: [record] })`, not awaited | appended to the accumulator |
 
 - **The KafkaJS accumulator.** KafkaJS sends what `send()` is given at once and has no `linger.ms`, `batch.size`,
@@ -95,6 +95,18 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   8.7 GB and latency to minutes. The harness bounds the bytes sent and not completed at `buffer.memory`, as
   Java's `send()` blocks on it, and resumes once a batch's worth is free. `results.json` counts the waits
   (`buffer_memory_waits`).
+- **The older clients get turns of the event loop while the harness sends.** Their acknowledgements run there, and so
+  does KafkaJS's network I/O, and the harness's loop sends without waiting. confluent-kafka-js hands over at most 100
+  delivery reports a turn, so it gets a turn every 50 sends. With a turn every 1,000 the reports piled up until
+  `buffer.memory` was full, and the latency was the pile's: 95 ms on average against three local brokers, with 1 KiB
+  records and no rate limit. With a turn every 100, the reports that a pause of the loop left behind never drained:
+  after a pause of 300 ms the latency stayed at 30 ms, where with a turn every 50 it was back at 8 ms within 2 s.
+  KafkaJS has no such limit. It gets a turn every 100 sends, 16 ms on average against 28 ms at 1,000. This client
+  needs no turn from the loop: its `send()` runs the delivery callbacks itself every 64 sends.
+- **Inside a transaction only KafkaJS gets those turns.** Its full batches wait for them, where the other two clients
+  send theirs from their own threads while the loop fills the next: with 10,000 records a transaction it is 12% faster
+  with them. confluent-kafka-js is 10% slower with them when 16 producers share the loop, so its transactions keep the
+  loop until their last record.
 - **confluent-kafka-js's KafkaJS API without a `kafkaJS` block.** With one, the API forces the `murmur2_random`
   partitioner and 5 retries. The harness passes librdkafka's keys at the top of the configuration instead, so the
   client runs on librdkafka's defaults, as the other librdkafka arms do. A record its queue refuses (`Local: Queue
@@ -108,12 +120,12 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   `producer-max-1kb-200p-key100b`, on `full`, stays in the group as the control. Until the core has the fix for
   KAFKA-21470, this client fails the few records whose append has to start over (6 of 21.7 million locally), so its
   run of the test fails and the report shows its numbers without a Δ.
-- **KafkaJS's lz4 codec is `lz4-napi`'s, not `kafkajs-lz4`.** The codec KafkaJS's documentation names does not last
-  a run: its 2.0.0-beta.0 leaks WebAssembly memory on every decompression and aborts the process after about a
-  million batches (two minutes of the lz4 consumer test), and its 1.2.1 reads about 40 MB/s. The harness registers
-  a codec over `lz4-napi`'s asynchronous frame functions, which write and read the frames Kafka uses.
-- **Where each client compresses.** KafkaJS's gzip (Node's `zlib`), lz4 (`lz4-napi`) and zstd (`@kafkajs/zstd`)
-  run on libuv's thread pool, 4 threads, so its batches compress in parallel; its snappy (`snappyjs`) runs on the
+- **KafkaJS's codecs are the ones its users install.** KafkaJS builds in gzip only, and the harness registers the
+  packages its documentation names: `kafkajs-snappy`, `kafkajs-lz4` and `@kafkajs/zstd`. `kafkajs-lz4` is pinned at
+  1.2.1, its last stable version. npm's default, 2.0.0-beta.0, does not load on Node 22, and where it does load it
+  runs out of its WebAssembly memory after about a million batches, two minutes of the lz4 consumer test.
+- **Where each client compresses.** KafkaJS's gzip (Node's `zlib`) and zstd (`@kafkajs/zstd`) run on libuv's thread
+  pool, 4 threads, so its batches compress in parallel; its snappy (`snappyjs`) and lz4 (`lz4`) run on the
   JavaScript thread. librdkafka compresses on the thread of the broker a batch goes to, so against a
   single broker it has one thread for it. Against one local broker, KafkaJS's gzip outran both other clients.
 - **Nagle.** Each client keeps its default: off in this client and librdkafka, on in KafkaJS.
@@ -135,7 +147,8 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
 
 - **confluent-kafka-js** hands `eachBatch` 32 records by default. The harness sets `js.consumer.max.batch.size` to
   the most a Java poll returns. Its fetch settings take librdkafka's names, since the API's `maxBytes` sets the
-  per-partition limit.
+  per-partition limit. Its reads end once 1 ms passes without a record, so under a steady load from many brokers the
+  records wait in the read: that latency is the client's own.
 - **KafkaJS** commits the offsets after every batch, awaited, when `autoCommit` is on. Java's consumer commits in
   the background every 5 s, so the harness turns `autoCommit` off and commits the positions read every 5 s, off
   the read path (`offset_commits` in `results.json`).
@@ -169,9 +182,14 @@ to the clients and show in their numbers:
   drops the batches it has not sent and sends EndTxn.
 - **KafkaJS's next transaction can find the coordinator still writing the last one's markers.** The broker then
   refuses `AddPartitionsToTxn` with `CONCURRENT_TRANSACTIONS`, and KafkaJS logs it and retries after its backoff.
+  KafkaJS does not retry `AddOffsetsToTxn`, so in an `eos` test the harness makes `sendOffsets` again after the same
+  backoff, 100 ms growing to 1 s.
   On a broker with transactions v2 (KIP-890), this client, as Java's, adds the partitions with its produce
   requests and sends no `AddPartitionsToTxn`.
 - **KafkaJS's idempotent producer sends one request per broker at a time.**
+- **confluent-kafka-js flushes before an abort.** An abort right after the sends can come while the coordinator still
+  refuses the transaction's `AddPartitionsToTxn`. librdkafka then ends a transaction the coordinator has not opened,
+  and the `INVALID_TXN_STATE` it answers is fatal. So, like KafkaJS's, its abort costs the produce requests.
 - **In an `eos` test, confluent-kafka-js flushes before each control call**, as the Python librdkafka harness does:
   an abort that purges records already given sequence numbers leaves the next transaction out of sequence.
 

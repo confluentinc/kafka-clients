@@ -8,7 +8,7 @@
     "@confluentinc/kafka-javascript": "1.11.1",
     "@kafkajs/zstd": "0.1.1",
     "kafkajs": "2.2.4",
-    "kafkajs-snappy": "1.1.0",
-    "lz4-napi": "2.9.0"
+    "kafkajs-lz4": "1.2.1",
+    "kafkajs-snappy": "1.1.0"
   }
 }

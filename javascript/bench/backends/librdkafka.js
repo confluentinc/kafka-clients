@@ -28,9 +28,12 @@ const { sleep, yieldTurn } = require('../performance_common');
 /**
  * send() never waits, so the loop yields one event-loop turn every this many
  * sends: the delivery reports, the pacing timers and the metrics collector run
- * on the event loop.
+ * on the event loop. The client hands over at most 100 delivery reports a turn,
+ * so the loop has to send clearly fewer than 100: at 100, the reports a pause
+ * of the loop left behind never drain, and above it they pile up until
+ * buffer.memory is full. Either way a record's latency measures the pile.
  */
-const YIELD_EVERY = 1000;
+const YIELD_EVERY = 50;
 
 /** librdkafka's batch.size ceiling (its configuration range). */
 const LIBRDKAFKA_MAX_BATCH_SIZE = 2147483647;
@@ -447,10 +450,10 @@ function classify(e) {
  * API: connect() initializes the transactions, transaction() begins one, and
  * each record is one send() whose Promise settles at its delivery report. The
  * API gives commit() and abort() 5 s each (librdkafka's call takes a
- * timeout); a retriable failure is retried by the harness. In a TXN_MODE=eos
- * test the queued records are flushed before each control call, as the
- * Python librdkafka harness does: an abort that purges records already given
- * sequence numbers leaves the next transaction out of sequence.
+ * timeout); a retriable failure is retried by the harness. The queued records
+ * are flushed before an abort and, in a TXN_MODE=eos test, before every control
+ * call, as the Python librdkafka harness does: an abort that purges records
+ * already given sequence numbers leaves the next transaction out of sequence.
  */
 class Transactional {
   /**
@@ -601,10 +604,17 @@ class Transactional {
     await this.producer.commit();
   }
 
-  /** Aborts the transaction. */
+  /**
+   * Aborts the transaction, its queued records flushed first. While the
+   * coordinator still writes the last transaction's markers it refuses this
+   * one's AddPartitionsToTxn (CONCURRENT_TRANSACTIONS). An abort in that window
+   * makes librdkafka end a transaction the coordinator has not opened, and the
+   * INVALID_TXN_STATE it answers is fatal. Once the records are delivered the
+   * transaction is open. A flush that fails is left to the abort to report.
+   */
   async abort() {
     await this.#noneRetrying();
-    await this.#flushIfEos();
+    await this.producer.flush({ timeout: 30000 }).catch(() => {});
     await this.producer.abort();
   }
 

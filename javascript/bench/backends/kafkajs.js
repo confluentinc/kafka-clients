@@ -22,11 +22,17 @@
 // 10 s connection timeout instead of 1 s (README.md, "Fairness").
 
 const { requireBaseline, baselineVersion, kafkajsCompression, registerKafkajsCodecs } = require('../baseline');
-const { yieldTurn } = require('../performance_common');
+const { sleep, yieldTurn } = require('../performance_common');
 const { KafkajsAccumulator } = require('./kafkajs_accumulator');
 
-/** The appending loop yields one event-loop turn every this many sends: the sender and the acknowledgements run there. */
-const YIELD_EVERY = 1000;
+/**
+ * The appending loop yields one event-loop turn every this many sends: the
+ * sender, KafkaJS's network I/O and the acknowledgements run there, so with
+ * fewer turns the records wait on the loop. One turn handles everything that
+ * is ready, so what a pause of the loop leaves behind drains, and more turns
+ * only cost throughput.
+ */
+const YIELD_EVERY = 100;
 
 /** The Java producer's defaults, where KafkaJS has no setting and the run sets none. */
 const JAVA_DEFAULTS = {
@@ -696,28 +702,45 @@ class Transactional {
   }
 
   /**
-   * Appends a record: message `i`, or `key` and `value` when `i` is -1.
+   * Appends a record: message `i`, or `key` and `value` when `i` is -1. Every
+   * YIELD_EVERY records of a transaction it yields, as the producer test's
+   * send() does: the other clients send a full batch from their own threads
+   * while the loop fills the next.
    *
    * @param {number} i the message's index, or -1
    * @param {Buffer | null} key the key when `i` is -1
    * @param {Buffer} value the value when `i` is -1
-   * @returns {Promise<void> | undefined} the wait for buffer.memory, if any
+   * @returns {Promise<void> | undefined} the wait for buffer.memory or the yield, if any
    */
   send(i, key, value) {
     const r = this.results.length;
     this.results.push(NOT_COMPLETED);
     const [k, v] = i >= 0 ? this.messages[i] : [key, value];
-    return this.accumulator.append(k, v, r);
+    const wait = this.accumulator.append(k, v, r);
+    if (wait !== undefined) return wait;
+    if (this.results.length % YIELD_EVERY === 0) return yieldTurn();
+    return undefined;
   }
 
   /**
-   * Adds the consumed offsets to the transaction.
+   * Adds the consumed offsets to the transaction. While the coordinator still
+   * writes the last transaction's markers it refuses this one's calls with
+   * CONCURRENT_TRANSACTIONS. KafkaJS retries that by itself for the records but
+   * not for the offsets, so the harness does, on the same schedule (RETRY).
    *
    * @param {any} offsets the EOS consumer's offsets
    * @param {EosConsumer} consumer the EOS consumer
    */
   async sendOffsets(offsets, consumer) {
-    await this.txn.sendOffsets({ consumerGroupId: consumer.groupId, topics: offsets });
+    for (let retry = 0; ; retry++) {
+      try {
+        await this.txn.sendOffsets({ consumerGroupId: consumer.groupId, topics: offsets });
+        return;
+      } catch (e) {
+        if (retry >= RETRY.retries || !(e instanceof Error) || /** @type {any} */ (e).type !== 'CONCURRENT_TRANSACTIONS') throw e;
+        await sleep(Math.min(RETRY.initialRetryTime * 2 ** retry, RETRY.maxRetryTime));
+      }
+    }
   }
 
   /** Flushes the accumulator, then commits; a failed record fails the commit. */

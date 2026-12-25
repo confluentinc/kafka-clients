@@ -195,3 +195,88 @@ test("the KafkaJS lz4 codec writes LZ4 frames Java's reader accepts and reads th
     CompressionCodecs[CompressionTypes.LZ4] = saved;
   }
 });
+
+test('the KafkaJS producer gives the event loop a turn every 100 sends', async () => {
+  const common = require('../performance_common');
+  const { Producer } = require('../backends/kafkajs');
+  const kafkajs = { CompressionTypes: { None: 0 }, CompressionCodecs: {} };
+  const producer = new Producer(common.producerContractFromEnv({ CLIENT_VERSION: 'kafkajs' }), [[null, Buffer.alloc(16)]], kafkajs);
+  producer.accumulator = /** @type {any} */ ({ append: () => undefined });
+  const turns = [];
+  for (let i = 1; i <= 250; i++) {
+    const turn = producer.send(0, 0, () => {});
+    if (turn !== undefined) {
+      turns.push(i);
+      await turn;
+    }
+  }
+  assert.deepEqual(turns, [100, 200]);
+});
+
+test('the KafkaJS transactional producer gives the event loop a turn every 100 records of a transaction', async () => {
+  const { Transactional } = require('../backends/kafkajs');
+  const transactional = Object.create(Transactional.prototype);
+  transactional.messages = [[null, Buffer.alloc(16)]];
+  transactional.producer = { transaction: async () => ({}) };
+  const full = Promise.resolve();
+  // The 150th append waits for buffer.memory, which is a turn already.
+  let appended = 0;
+  transactional.accumulator = { append: () => ((appended += 1) === 150 ? full : undefined) };
+  await transactional.begin();
+  const turns = [];
+  for (let i = 1; i <= 250; i++) {
+    const turn = transactional.send(0, null, null);
+    if (turn !== undefined) {
+      turns.push([i, turn === full]);
+      await turn;
+    }
+  }
+  assert.deepEqual(turns, [
+    [100, false],
+    [150, true],
+    [200, false],
+  ]);
+  // Each transaction counts its own records.
+  await transactional.begin();
+  assert.equal(transactional.send(0, null, null), undefined);
+  assert.equal(transactional.results.length, 1);
+});
+
+test("KafkaJS's sendOffsets is made again while the coordinator still writes the last transaction's markers", async (t) => {
+  const { Transactional } = require('../backends/kafkajs');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const refused = (type) => Object.assign(new Error(type), { type, retriable: true });
+  const answers = [];
+  const sent = [];
+  const transactional = Object.create(Transactional.prototype);
+  transactional.txn = {
+    sendOffsets: async (request) => {
+      sent.push(request);
+      const answer = answers.shift();
+      if (answer !== undefined) throw answer;
+    },
+  };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const offsets = [{ topic: 'source', partitions: [] }];
+
+  // Refused twice: made again after 100 ms, then 200 ms, as KafkaJS's own retries.
+  answers.push(refused('CONCURRENT_TRANSACTIONS'), refused('CONCURRENT_TRANSACTIONS'));
+  const done = transactional.sendOffsets(offsets, { groupId: 'g' });
+  await settle();
+  assert.equal(sent.length, 1);
+  t.mock.timers.tick(99);
+  await settle();
+  assert.equal(sent.length, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(sent.length, 2);
+  t.mock.timers.tick(200);
+  await done;
+  assert.deepEqual(sent, Array(3).fill({ consumerGroupId: 'g', topics: offsets }));
+
+  // Any other error is the caller's, at once.
+  sent.length = 0;
+  answers.push(refused('NOT_COORDINATOR_FOR_GROUP'));
+  await assert.rejects(transactional.sendOffsets(offsets, { groupId: 'g' }), { message: 'NOT_COORDINATOR_FOR_GROUP' });
+  assert.equal(sent.length, 1);
+});

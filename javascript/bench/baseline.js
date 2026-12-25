@@ -81,8 +81,8 @@ function baselineVersion(name) {
 
 /**
  * KafkaJS's compression type for COMPRESSION_TYPE, its codec registered: gzip
- * is built in, snappy and zstd come from the codec packages KafkaJS's
- * documentation names, lz4 from lz4-napi (below). zstd compresses at level 3,
+ * is built in, snappy, lz4 and zstd come from the codec packages KafkaJS's
+ * documentation names, the ones its users install. zstd compresses at level 3,
  * Java's and librdkafka's default (@kafkajs/zstd's own is 1).
  *
  * @param {any} kafkajs the KafkaJS module
@@ -101,20 +101,14 @@ function kafkajsCompression(kafkajs, type) {
       CompressionCodecs[CompressionTypes.Snappy] = requireBaseline('kafkajs-snappy');
       return CompressionTypes.Snappy;
     case 'lz4': {
-      // The codec KafkaJS's documentation names, kafkajs-lz4, does not last a
-      // run: 2.0.0-beta.0 (lz4-asm, WebAssembly) leaks about 32 bytes of its
-      // fixed 32 MiB heap on every decompression and aborts the process after
-      // about a million batches, and 1.2.1 (the lz4 package) reads about
-      // 40 MB/s, its checksums in JavaScript. lz4-napi's frame functions
-      // (lz4_flex) write and read the LZ4 frames Kafka uses, independent
-      // 64 KiB blocks, on libuv's thread pool as Node's zlib and
-      // @kafkajs/zstd do. Its synchronous ones are not used: their buffers
-      // are not counted by V8's collector, and RSS grows without bound.
-      const lz4 = requireBaseline('lz4-napi');
-      CompressionCodecs[CompressionTypes.LZ4] = () => ({
-        compress: (encoder) => lz4.compressFrame(encoder.buffer),
-        decompress: (buffer) => lz4.decompressFrame(buffer),
-      });
+      // kafkajs-lz4 at 1.2.1, its last stable version. npm's default,
+      // 2.0.0-beta.0 (lz4-asm, WebAssembly), does not load on Node 22: it
+      // hands the global fetch a file path. Where it does load, it leaks about
+      // 32 bytes of its fixed 32 MiB heap on every decompression and aborts
+      // the process after about a million batches. 1.2.1 (the lz4 package)
+      // compresses and decompresses on the JavaScript thread.
+      const LZ4Codec = requireBaseline('kafkajs-lz4');
+      CompressionCodecs[CompressionTypes.LZ4] = new LZ4Codec().codec;
       return CompressionTypes.LZ4;
     }
     case 'zstd': {
