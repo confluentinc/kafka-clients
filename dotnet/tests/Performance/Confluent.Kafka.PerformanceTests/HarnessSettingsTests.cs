@@ -14,15 +14,14 @@
 
 using System;
 using System.Collections.Generic;
-using System.IO;
 
 using Xunit;
 
 namespace Confluent.Kafka.Performance.Tests;
 
 /// <summary>
-/// The settings the C and Rust harnesses share with this one: <c>SOCKET_BUFFER_BYTES</c>, the capped message pool,
-/// <c>AUTO_OFFSET_RESET</c> and <c>CLIENT_CONFIG_FILE</c>.
+/// <c>SOCKET_BUFFER_BYTES</c>, the producer's socket buffers: <c>-1</c> or a positive byte count, unset or empty for
+/// the client's defaults.
 /// </summary>
 [Collection(PerfEngineCollection.Name)]
 public sealed class HarnessSettingsTests
@@ -39,7 +38,6 @@ public sealed class HarnessSettingsTests
 
     [Theory]
     [InlineData("-1", -1)]
-    [InlineData("0", 0)]
     [InlineData("131072", 131072)]
     public void SocketBufferBytes_ReadsTheOperatingSystemSizeOrAByteCount(string value, int expected)
     {
@@ -48,6 +46,7 @@ public sealed class HarnessSettingsTests
     }
 
     [Theory]
+    [InlineData("0")]
     [InlineData("-2")]
     [InlineData("abc")]
     [InlineData("4294967296")]
@@ -55,105 +54,7 @@ public sealed class HarnessSettingsTests
     {
         Apply(new Dictionary<string, string>(StringComparer.Ordinal) { ["SOCKET_BUFFER_BYTES"] = value });
         ArgumentException e = Assert.Throws<ArgumentException>(() => PerfEnv.SocketBufferBytes());
-        Assert.Equal($"SOCKET_BUFFER_BYTES must be -1 or a byte count, got '{value}'", e.Message);
-    }
-
-    [Theory]
-    [InlineData(0, 1024, MessageGenerator.DefaultCount)]
-    [InlineData(0, 0, MessageGenerator.DefaultCount)]
-    [InlineData(0, 1_000_000, 67)]
-    [InlineData(100, 999_900, 67)]
-    [InlineData(0, 128 * 1024 * 1024, 1)]
-    public void CountFor_CapsThePoolAt64MiB(int keySize, int valueSize, int expected)
-    {
-        int count = MessageGenerator.CountFor(keySize, valueSize);
-        Assert.Equal(expected, count);
-        Assert.True(count == 1 || (long)count * (keySize + valueSize) <= MessageGenerator.MaxPoolBytes);
-    }
-
-    [Fact]
-    public void AutoOffsetReset_DefaultsToLatest()
-    {
-        Apply(new Dictionary<string, string>(StringComparer.Ordinal));
-        ConsumerBenchmarkConfig config = ConsumerBenchmarkConfig.FromEnv();
-
-        Assert.Equal("latest", config.AutoOffsetReset);
-        Assert.False(config.ReadsBacklog);
-    }
-
-    [Fact]
-    public void AutoOffsetReset_Earliest_ReadsTheBacklog()
-    {
-        Apply(new Dictionary<string, string>(StringComparer.Ordinal) { ["AUTO_OFFSET_RESET"] = "earliest" });
-        ConsumerBenchmarkConfig config = ConsumerBenchmarkConfig.FromEnv();
-
-        Assert.Equal("earliest", config.AutoOffsetReset);
-        Assert.True(config.ReadsBacklog);
-    }
-
-    [Fact]
-    public void AutoOffsetReset_RefusesAnythingElse()
-    {
-        Apply(new Dictionary<string, string>(StringComparer.Ordinal) { ["AUTO_OFFSET_RESET"] = "none" });
-        ArgumentException e = Assert.Throws<ArgumentException>(() => ConsumerBenchmarkConfig.FromEnv());
-        Assert.Equal("AUTO_OFFSET_RESET must be latest or earliest; got 'none'", e.Message);
-    }
-
-    [Fact]
-    public void ClientConfigFromFile_Unset_IsEmpty()
-    {
-        Apply(new Dictionary<string, string>(StringComparer.Ordinal));
-        Assert.Empty(PerfEnv.ClientConfigFromFile());
-    }
-
-    [Fact]
-    public void ClientConfigFromFile_ReadsKeyValueLines_SkippingBlanksAndComments()
-    {
-        string path = Path.GetTempFileName();
-        try
-        {
-            File.WriteAllLines(path, new[]
-            {
-                "# librdkafka settings",
-                "check.crcs=true",
-                string.Empty,
-                "! another comment",
-                "  fetch.queue.backoff.ms = 10  ",
-                "sasl.jaas.config=a=b",
-            });
-            Apply(new Dictionary<string, string>(StringComparer.Ordinal) { ["CLIENT_CONFIG_FILE"] = path });
-
-            Assert.Equal(
-                new[]
-                {
-                    new KeyValuePair<string, string>("check.crcs", "true"),
-                    new KeyValuePair<string, string>("fetch.queue.backoff.ms", "10"),
-                    new KeyValuePair<string, string>("sasl.jaas.config", "a=b"),
-                },
-                PerfEnv.ClientConfigFromFile());
-        }
-        finally
-        {
-            File.Delete(path);
-        }
-    }
-
-    [Fact]
-    public void ClientConfigFromFile_RefusesALineWithoutAKey()
-    {
-        string path = Path.GetTempFileName();
-        try
-        {
-            File.WriteAllLines(path, new[] { "=value" });
-            Apply(new Dictionary<string, string>(StringComparer.Ordinal) { ["CLIENT_CONFIG_FILE"] = path });
-
-            ArgumentException e = Assert.Throws<ArgumentException>(() => PerfEnv.ClientConfigFromFile());
-            Assert.Equal("CLIENT_CONFIG_FILE: expected key=value, got '=value'", e.Message);
-        }
-        finally
-        {
-            File.Delete(path);
-        }
+        Assert.Equal($"SOCKET_BUFFER_BYTES must be -1 or a positive byte count, got '{value}'", e.Message);
     }
 
     private static void Apply(IReadOnlyDictionary<string, string> values) => PerfEngineFixture.Apply(values);

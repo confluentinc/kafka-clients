@@ -40,19 +40,6 @@ public static class MessageGenerator
 
     public const int DefaultCount = 10000;
 
-    /// <summary>The most key and value bytes <see cref="CountFor"/> pre-generates: 64 MiB.</summary>
-    public const long MaxPoolBytes = 64L * 1024 * 1024;
-
-    /// <summary>
-    /// How many messages to pre-generate for records of this size: <see cref="DefaultCount"/>, fewer when that many would
-    /// hold more than <see cref="MaxPoolBytes"/> (ten thousand 1 MB values would take 10 GB), at least one.
-    /// </summary>
-    public static int CountFor(int keySize, int valueSize)
-    {
-        long recordBytes = Math.Max(1L, (long)keySize + valueSize);
-        return (int)Math.Max(1L, Math.Min(DefaultCount, MaxPoolBytes / recordBytes));
-    }
-
     public static PerfMessage[] Generate(int keySize, int valueSize, int count = DefaultCount)
     {
         if (keySize < 0)

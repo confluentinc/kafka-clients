@@ -83,7 +83,6 @@ internal static class V3Config
             conf[AllocationStrategyKey] = AllocationStrategy();
         }
 
-        PutClientConfig(conf);
         return conf;
     }
 
@@ -122,11 +121,9 @@ internal static class V3Config
             ["group.id"] = cfg.GroupId,
             ["group.protocol"] = "consumer",
             ["client.id"] = "rust-consumer-perf",
-            ["auto.offset.reset"] = cfg.AutoOffsetReset,
+            ["auto.offset.reset"] = "latest",
             ["enable.auto.commit"] = "true",
         };
-
-        PutSocketBuffers(conf);
 
         // As Python's _rust_tuning; an unset setting keeps the core's default. No check.crcs override: the core keeps
         // Java's default true, and Python sets false for the librdkafka consumer only.
@@ -159,7 +156,6 @@ internal static class V3Config
             conf[kv.Key] = kv.Value;
         }
 
-        PutClientConfig(conf);
         return conf;
     }
 
@@ -187,21 +183,13 @@ internal static class V3Config
         return configs;
     }
 
-    // Set under USE_DEFAULTS too, as the C harness sets them: the consumer runs at the client's defaults otherwise.
+    // Set under USE_DEFAULTS too, as the C harness sets them. Unset keeps the core's defaults.
     private static void PutSocketBuffers(Dictionary<string, string> conf)
     {
         if (PerfEnv.SocketBufferBytes() is int bytes)
         {
             conf["send.buffer.bytes"] = Str(bytes);
             conf["receive.buffer.bytes"] = Str(bytes);
-        }
-    }
-
-    private static void PutClientConfig(Dictionary<string, string> conf)
-    {
-        foreach (KeyValuePair<string, string> kv in PerfEnv.ClientConfigFromFile())
-        {
-            conf[kv.Key] = kv.Value;
         }
     }
 

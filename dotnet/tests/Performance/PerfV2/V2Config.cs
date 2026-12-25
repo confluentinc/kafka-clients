@@ -87,7 +87,6 @@ internal static class V2Config
             }
         }
 
-        PutClientConfig(conf);
         return conf;
     }
 
@@ -99,11 +98,9 @@ internal static class V2Config
             ["group.id"] = cfg.GroupId,
             ["group.protocol"] = "consumer",
             ["client.id"] = "librdkafka-consumer-perf",
-            ["auto.offset.reset"] = cfg.AutoOffsetReset,
+            ["auto.offset.reset"] = "latest",
             ["enable.auto.commit"] = "true",
         };
-
-        PutSocketBuffers(conf);
 
         // As Python's _librdkafka_tuning, under librdkafka's names; an unset setting keeps librdkafka's default. No
         // max.poll.records: librdkafka has none, and the harness reads ConsumeBatch records per poll instead.
@@ -132,7 +129,6 @@ internal static class V2Config
             conf[kv.Key] = kv.Value;
         }
 
-        PutClientConfig(conf);
         return conf;
     }
 
@@ -165,14 +161,6 @@ internal static class V2Config
             string value = Str(bytes == -1 ? 0 : bytes);
             conf["socket.send.buffer.bytes"] = value;
             conf["socket.receive.buffer.bytes"] = value;
-        }
-    }
-
-    private static void PutClientConfig(Dictionary<string, string> conf)
-    {
-        foreach (KeyValuePair<string, string> kv in PerfEnv.ClientConfigFromFile())
-        {
-            conf[kv.Key] = kv.Value;
         }
     }
 
