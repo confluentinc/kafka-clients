@@ -275,9 +275,9 @@ blocks:
     # workflow artifact was tried and reverted -- the tarball came to 8.9 GiB
     # (target/debug is ~12x target/release, and ~48% of it is rustc
     # incremental caches that CI never reuses), so pushing it once and pulling
-    # it twice cost more than the builds it replaced. The gRPC multilanguage arm (__grpc_c /
-    # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
-    # listener of the active protocol:
+    # it twice cost more than the builds it replaced. The gRPC multilanguage
+    # arm (__grpc_c / __grpc_python / __grpc_dotnet / __grpc_js) connects to
+    # the broker over the listener of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
     #     the gRPC arm (ctest; the dotnet test unit and integration tests and
