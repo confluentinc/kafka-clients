@@ -4,6 +4,13 @@ All notable changes to the `Confluent.Kafka` .NET package are documented in this
 
 Before GA the public API is not stable, and an interface may change even in a minor release.
 
+## [Unreleased]
+
+### Common
+
+- The package has native libraries for Alpine Linux, x64 and arm64
+  (`linux-musl-x64` and `linux-musl-arm64`).
+
 ## [4.4.0-beta.1] - 2026-11-30
 
 First preview release of the 4.4.0 .NET client, built on the Confluent Kafka

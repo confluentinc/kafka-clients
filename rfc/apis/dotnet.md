@@ -17,7 +17,7 @@ Where .NET cannot express what Java does, or following Java would make the clien
 * **Install:** `<PackageReference Include="Confluent.Kafka" Version="4.4.0-*" />` while 4.4.0 is a pre-release
 * **Import:** one namespace per Java package, e.g. `using Confluent.Kafka.Producer;`
 * **.NET:** .NET 10, and .NET Framework 4.6.2 or later on Windows. Other runtimes, such as .NET 8 and 9, get the package's .NET Standard 2.0 assembly, which runs there but is not supported. Native AOT is supported on .NET 10.
-* **Native libraries:** the Rust core is in the package, for Linux (glibc 2.28 or later, x64 and arm64), macOS (arm64) and Windows (x64 and x86). There is no native library for macOS x64, Windows arm64 or musl-based Linux (Alpine) yet.
+* **Native libraries:** the Rust core is in the package, for Linux (glibc 2.28 or later, and musl 1.2 for Alpine, x64 and arm64), macOS (arm64) and Windows (x64 and x86). There is no native library for macOS x64 or Windows arm64 yet.
 
 ## API shape
 
