@@ -123,10 +123,9 @@ test-broker: build
 verify: test
 	$(MAKE) test-performance
 
-# `verify` without the gRPC multilanguage arm, which CI runs as two jobs (see
-# .semaphore/semaphore.yml). CI runs the arm in "verify-python (Linux amd64) —
-# plaintext gRPC arm" (`test-integration`), as it runs the ssl / sasl_ssl arms in
-# jobs of their own.
+# `verify` without the gRPC multilanguage arm. CI runs this target's work, and
+# the arm, in jobs of their own: the "verify-python (Linux amd64) — plaintext"
+# jobs in .semaphore/semaphore.yml.
 verify-except-grpc-arm: test-except-grpc-arm
 	$(MAKE) test-performance
 
