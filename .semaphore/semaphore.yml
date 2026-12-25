@@ -270,11 +270,12 @@ blocks:
     # (rust/Makefile's devel-build-all-features), which the perf stages of the
     # .NET plaintext and Python plaintext broker jobs reuse: like the Rust
     # perf tests, they are latency smoke runs at 100 records/s with a p99
-    # budget. The JavaScript jobs build the release all-features library instead, which javascript/Makefile links. Sharing one build via a workflow artifact was tried and
-    # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
-    # target/release, and ~48% of it is rustc incremental caches that CI never
-    # reuses), so pushing it once and pulling it twice cost more than the
-    # builds it replaced. The gRPC multilanguage arm (__grpc_c /
+    # budget. The JavaScript jobs build the release all-features library
+    # instead, which javascript/Makefile links. Sharing one build via a
+    # workflow artifact was tried and reverted -- the tarball came to 8.9 GiB
+    # (target/debug is ~12x target/release, and ~48% of it is rustc
+    # incremental caches that CI never reuses), so pushing it once and pulling
+    # it twice cost more than the builds it replaced. The gRPC multilanguage arm (__grpc_c /
     # __grpc_python / __grpc_dotnet / __grpc_js) connects to the broker over the
     # listener of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
