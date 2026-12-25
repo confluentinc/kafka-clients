@@ -26,7 +26,8 @@
 #   check-nupkg.py native <rid> <file> [--dev]
 #       Checks that <file> is the native library of <rid>: its file name, its binary format and
 #       architecture, the system libraries it loads, and its platform floor (glibc 2.28 on Linux,
-#       macOS 11.0 on macOS). On Windows there is no floor to read: it checks that the library loads
+#       macOS 11.0 on macOS). musl has no symbol versions, so a musl library has no floor to read.
+#       On Windows there is no floor to read either: it checks that the library loads
 #       no C runtime, which it links statically, and has ASLR and DEP.
 #   check-nupkg.py package <nupkg> --version <v> --rids "<rid> ..." [--commit <sha>] [--dev]
 #       Checks the package: its file name, the exact list of its entries and how they are stored,
@@ -81,6 +82,8 @@ DEPENDENCY_EXCLUDE = "Build,Analyzers"
 NATIVE_FILES = {
     "linux-x64": "libconfluent_kafka.so",
     "linux-arm64": "libconfluent_kafka.so",
+    "linux-musl-x64": "libconfluent_kafka.so",
+    "linux-musl-arm64": "libconfluent_kafka.so",
     "osx-arm64": "libconfluent_kafka.dylib",
     "win-x64": "confluent_kafka.dll",
     "win-x86": "confluent_kafka.dll",
@@ -99,6 +102,8 @@ MACOS_FLOOR = (11, 0, 0)
 GLIBC_LIBRARIES = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                    "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1"}
 LIBGCC_FLOOR = (7, 0, 0)
+# The C library a musl native must load, the only library besides libgcc_s.so.1 it may.
+MUSL_LIBRARY = {"linux-musl-x64": "libc.musl-x86_64.so.1", "linux-musl-arm64": "libc.musl-aarch64.so.1"}
 # The directories of the libraries a macOS native may load: the system's.
 MACOS_SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/")
 # The libraries a Windows native may load, all of them part of every supported Windows, plus its
@@ -236,16 +241,18 @@ def check_elf(rid, name, data, dev):
         needed, versions = elf_dependencies(data)
     except (ValueError, struct.error, IndexError) as error:
         return problems + [f"{rid}: the dependencies of {name} cannot be read: {error}"]
+    musl = MUSL_LIBRARY.get(rid)
+    libraries, libc, libc_name = ({musl}, musl, "musl") if musl else (GLIBC_LIBRARIES, "libc.so.6", "glibc")
     for library in needed:
-        if library not in GLIBC_LIBRARIES and library != "libgcc_s.so.1":
-            problems.append(f"{rid}: {name} loads {library}, which is not part of glibc or GCC's runtime, so not on "
+        if library not in libraries and library != "libgcc_s.so.1":
+            problems.append(f"{rid}: {name} loads {library}, which is not part of {libc_name} or GCC's runtime, so not on "
                             "every supported distribution")
-    if "libc.so.6" not in needed:
-        problems.append(f"{rid}: {name} does not load libc.so.6")
+    if libc not in needed:
+        problems.append(f"{rid}: {name} does not load {libc}")
     glibc = []
     for library, names in versions.items():
         for label in names:
-            if library in GLIBC_LIBRARIES:
+            if library in GLIBC_LIBRARIES and not musl:
                 match = re.fullmatch(r"GLIBC_(\d+)\.(\d+)(?:\.\d+)?", label)
                 if not match:
                     # GLIBC_PRIVATE, GLIBC_ABI_DT_RELR (glibc 2.36), ...: no floor can be read.
@@ -264,7 +271,7 @@ def check_elf(rid, name, data, dev):
                     problems.append(f"{rid}: {name} requires {label} of {library}, newer than the GCC runtime of RHEL 8")
             else:
                 problems.append(f"{rid}: {name} requires {label} of {library}, a library it may not load")
-    if not glibc and not dev:
+    if not glibc and not dev and not musl:
         problems.append(f"{rid}: {name} requires no glibc version of libc.so.6, so its glibc floor cannot be read")
     return problems
 
@@ -412,7 +419,7 @@ def check_native(rid, name, data, dev):
         return [f"{rid}: {name} is only {len(data)} bytes"]
     try:
         if rid.startswith("linux-"):
-            machine = {"linux-x64": 62, "linux-arm64": 183}[rid]  # EM_X86_64, EM_AARCH64
+            machine = 62 if rid.endswith("-x64") else 183  # EM_X86_64, EM_AARCH64
             if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
                 return [f"{rid}: {name} is not a 64-bit little-endian ELF file"]
             e_type, e_machine = struct.unpack_from("<HH", data, 16)
