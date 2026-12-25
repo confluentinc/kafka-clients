@@ -1,205 +1,114 @@
-# M27 Stage 2 — the .NET perf harness takes the C harness's settings
+# M27 Stage 2 — the .NET perf producer takes `SOCKET_BUFFER_BYTES`
 
-Status: agreed 2026-12-25, with option A of §5. Actor and Critic number: N=139 (the highest N in
-`dotnet/design/current/STATUS.md` is 138).
+Status: agreed 2026-12-25, with option A of §5; scope cut on 2026-12-25 after review 139 (§3). Actor and Critic
+number: N=139 (the highest N in `dotnet/design/current/STATUS.md` was 138).
 
 ## 1. What this stage does, in one paragraph
 
 The .NET perf harnesses are two programs: **PerfV3** (the .NET client over the Rust core) and **PerfV2** (the
-.NET client over librdkafka). Today they cannot set the socket buffer size, cannot read a backlog, cannot take extra
-client settings from a file, and always pre-build 10,000 messages. The C, Rust and Java perf harnesses can already do
-the first three. This stage gives the .NET harnesses the same four settings. It changes test tools only: no client
-code, no Rust core, no C header.
+.NET client over librdkafka). Today their producer cannot set the socket buffer size. The C, Rust and Java harnesses
+can, with `SOCKET_BUFFER_BYTES`. This stage gives the .NET producer the same setting, and nothing else: only what the
+100 B and 1 KiB producer tests need. It changes test tools only: no client code, no Rust core, no C header.
 
 ## 2. Where it happens
 
-- New branch `dev_prashah_m27_dotnet_perf`, made from `esabellico/c_preview` at
+- Branch `dev_prashah_m27_dotnet_perf`, made from `esabellico/c_preview` at
   `f5e8d8e97e2f2820b5e4977896d9ef632b32dfeb`.
-- The reference is commit `1c6b9c8db` on `dev_prashah_dotnet_perf_c_preview`. Its parent is exactly
-  `f5e8d8e97`, so it applies with no conflict.
+- The reference commit `1c6b9c8db` (on `dev_prashah_dotnet_perf_c_preview`) was cherry-picked as `fd83c9907`.
+  Its parent is exactly `f5e8d8e97`, so it applied with no conflict. §3 says which parts of it stay.
 
-## 3. The reference commit is not enough on its own (checked)
+## 3. Review 139 cut the scope (decided 2026-12-25)
 
-The cloud driver has a test, `harness_vars_cover_what_the_harnesses_read` (`rust/xtask/src/perf_cloud.rs:5732`). It
-reads the PerfV2, PerfV3 and PerformanceCommon sources (`:5771-5778`), finds every environment variable they read, and
-fails if one is missing from the driver's list `HARNESS_VARS` (`:189`). The driver removes every variable on that list
-before it starts a harness, so a stray value in the job cannot change one client and not the others (`:186-188`).
+The reference commit brought four settings. The Critic confirmed the cherry-pick is identical to the reference, and
+found real problems in three parts this investigation does not need:
 
-The reference commit reads two new variables, `AUTO_OFFSET_RESET` and `CLIENT_CONFIG_FILE`, and does not add them to
-the list. I ran the test on `1c6b9c8db`:
+| Part of `1c6b9c8db` | Finding | Decision |
+|---|---|---|
+| Message pool capped at 64 MiB | 139-1: it shrinks six existing .NET cloud tests (10 KiB, 100 KiB, 500 KB values), while the C, Rust and Python harnesses always build 10,000 messages | removed |
+| `AUTO_OFFSET_RESET` (backlog consumer) | 139-2: with the defaults the topic is recreated and a drained backlog never ends the run; 139-3: the backlog path has no test | removed |
+| `CLIENT_CONFIG_FILE` | 139-4: merged after the consumer's fixed keys and not given to the topic admin or load producer, unlike C | removed |
+| `SOCKET_BUFFER_BYTES` | 139-5: `0` means "operating system's size" to librdkafka but a real `setsockopt(…, 0)` to the Rust core | kept, producer only; `0` is now refused |
 
-```
-test perf_cloud::tests::harness_vars_cover_what_the_harnesses_read ... FAILED
-.../PerformanceCommon/ConsumerBenchmarkConfig.cs reads AUTO_OFFSET_RESET, which is not in HARNESS_VARS
-```
+Because the two removed variables are no longer read, the `HARNESS_VARS` change (`5c9675ea2`, which added them to the
+driver's list) is reverted too. `SOCKET_BUFFER_BYTES` was already on that list (`rust/xtask/src/perf_cloud.rs:252`).
 
-So this stage is: **the reference commit, plus those two names in `HARNESS_VARS`.**
-
-## 4. The four settings, before and after
-
-### 4.1 `SOCKET_BUFFER_BYTES` (producer and consumer)
+## 4. The setting, before and after
 
 ```
 BEFORE (today)
-  PerfV3 ──► config has no socket keys ──► Rust core uses its defaults:
-                                            send.buffer.bytes 131072, receive.buffer.bytes 32768
-                                            (rust/src/producer/producer_config.rs:266-279)
-  PerfV2 ──► config has no socket keys ──► librdkafka uses its default 0 = the operating system's size
-                                            (librdkafka v2.16.0 CONFIGURATION.md:27-28)
+  PerfV3 producer ──► config has no socket keys ──► Rust core uses its defaults:
+                                                     send.buffer.bytes 131072, receive.buffer.bytes 32768
+                                                     (rust/src/producer/producer_config.rs:266-279)
+  PerfV2 producer ──► config has no socket keys ──► librdkafka uses its default 0 = the operating system's size
+                                                     (librdkafka v2.16.0 CONFIGURATION.md:27-28)
 
 AFTER
   SOCKET_BUFFER_BYTES=-1 ──► PerfEnv.SocketBufferBytes() = -1
-        ├─► PerfV3: send.buffer.bytes=-1, receive.buffer.bytes=-1
+        ├─► PerfV3 producer: send.buffer.bytes=-1, receive.buffer.bytes=-1
         │          the core then does not set the socket's buffers at all
         │          (rust/src/common/network/selector.rs:1337-1341: only a value other than -1 is set)
-        └─► PerfV2: socket.send.buffer.bytes=0, socket.receive.buffer.bytes=0
+        └─► PerfV2 producer: socket.send.buffer.bytes=0, socket.receive.buffer.bytes=0
                    (librdkafka's word for "the operating system's size")
 
-  SOCKET_BUFFER_BYTES=131072 ──► both clients get 131072
+  SOCKET_BUFFER_BYTES=131072 ──► both producers get 131072
+  SOCKET_BUFFER_BYTES=0, -2, abc ──► the harness stops at start:
+        "SOCKET_BUFFER_BYTES must be -1 or a positive byte count, got '<value>'"
+  SOCKET_BUFFER_BYTES not set (or empty) ──► nothing added: exactly as today (option A, §5)
 
-  SOCKET_BUFFER_BYTES not set ──► nothing added: exactly as today (but see the decision in §5)
+  The consumers are not changed: they keep no socket setting, as today.
 ```
 
-The C harness does the same: unset keeps each client's default, and -1 becomes librdkafka's 0
-(`c/tests/perf_common.h:223-226`, `c/tests/perf_common.c:575-593`).
+Unset and -1 behave as in the C harness (`c/tests/perf_common.h:223-226`, `c/tests/perf_common.c:575-593`). The C
+harness accepts `0`; the .NET one refuses it, so the two producers can never get different buffers from one value.
 
-The code (from the reference commit):
+## 5. Decision: an unset `SOCKET_BUFFER_BYTES` keeps the client defaults (option A, decided 2026-12-25)
 
-```csharp
-// PerformanceCommon/PerfEnv.cs
-public static int? SocketBufferBytes()
-{
-    string? value = Environment.GetEnvironmentVariable("SOCKET_BUFFER_BYTES");
-    if (string.IsNullOrEmpty(value)) return null;               // keep the client's defaults
-    if (!int.TryParse(value, ..., out int bytes) || bytes < -1)
-        throw new ArgumentException($"SOCKET_BUFFER_BYTES must be -1 or a byte count, got '{value}'");
-    return bytes;
-}
+The cloud driver never sets `SOCKET_BUFFER_BYTES`; it only removes it from each harness's environment
+(`perf_cloud.rs:252`), and no cloud test sets it. With option A, a cloud run on this branch gives the Rust producer the
+core's defaults (128 KiB / 32 KiB) and librdkafka its 0, as the C, Rust and Java harnesses and the Stage 1 master runs
+do. The `-1` setting is one variable away (`SOCKET_BUFFER_BYTES=-1`) for any run that wants it.
 
-// PerfV2/V2Config.cs
-if (PerfEnv.SocketBufferBytes() is int bytes)
-{
-    string value = Str(bytes == -1 ? 0 : bytes);                 // -1 means 0 in librdkafka
-    conf["socket.send.buffer.bytes"] = value;
-    conf["socket.receive.buffer.bytes"] = value;
-}
-```
-
-### 4.2 The message pool is capped at 64 MiB
-
-```
-BEFORE  always 10,000 pre-built messages       (MessageGenerator.cs:41, ProducerMain.cs:40 / :44)
-AFTER   min(10,000, 64 MiB / (key + value)), at least 1
-
-   value 100 B   -> 10,000 messages (1 MB)       unchanged
-   value 1 KiB   -> 10,000 messages (10 MB)      unchanged
-   value 1 MB    ->     67 messages (67 MB)      was 10,000 messages = 10 GB
-```
-
-Nothing changes for our 100 B and 1 KiB tests.
-
-### 4.3 `AUTO_OFFSET_RESET` (consumer only)
-
-```
-BEFORE  auto.offset.reset is always "latest" (V3Config.cs:122, V2Config.cs:99),
-        and the consumer first reads up to the live edge
-AFTER   AUTO_OFFSET_RESET=earliest -> auto.offset.reset=earliest, and the consumer skips the
-        "go to the live edge" step, so it measures a backlog from its start
-        not set, or "latest" -> as today
-        anything else -> error "AUTO_OFFSET_RESET must be latest or earliest; got '<x>'"
-```
-
-### 4.4 `CLIENT_CONFIG_FILE` (producer and consumer)
-
-```
-file:   # comment
-        check.crcs=true
-        fetch.queue.backoff.ms = 10
-
-AFTER   each line key=value is put into the client config LAST, over everything else
-        (blank lines and lines starting with # or ! are skipped; "=value" is an error)
-        not set -> nothing added, as today
-```
-
-### 4.5 The driver fix (the part the reference commit misses)
-
-```rust
-// rust/xtask/src/perf_cloud.rs, HARNESS_VARS, in alphabetical order
-    "ASYNC",
-    // The .NET consumer harnesses: read a backlog from its start.
-    "AUTO_OFFSET_RESET",
-    ...
-    "CLIENT_VERSION",
-    // The .NET harnesses: client properties merged last.
-    "CLIENT_CONFIG_FILE",       // (placed in alphabetical order)
-```
-
-## 5. Decision for you: what an unset `SOCKET_BUFFER_BYTES` means
-
-The cloud driver on this base never sets `SOCKET_BUFFER_BYTES`. It only removes it (`perf_cloud.rs:252`), and no
-cloud test sets it (`tools/perf-cloud/tests.txt` has no `SOCKET`). So in the cloud, what "unset" means decides the
-Rust client's socket buffers.
-
-| | A. Unset keeps the client defaults (the reference commit) | B. Unset means -1 (like the TEMPORARY commit `f3f3842c9`) |
-|---|---|---|
-| Rust client in the cloud | 128 KiB / 32 KiB | operating system's size |
-| librdkafka client in the cloud | 0 (operating system's size) | 0 (same) |
-| Same as the C, Rust and Java harnesses | yes | no |
-| Same as the master cloud runs of Stage 1 | yes | no |
-| Same as the earlier cloud runs on the experiment branch | no | yes |
-
-**Decided: A** (2026-12-25). It is the reference commit as written, it behaves like every other harness, and it keeps this
-stage comparable with Stage 1 (only the base changes). The `-1` setting stays one variable away
-(`SOCKET_BUFFER_BYTES=-1`) for any run that wants it.
-
-## 6. Files that change
+## 6. Files that change (net, against the base)
 
 | File | Change |
 |---|---|
-| `dotnet/tests/Performance/PerformanceCommon/PerfEnv.cs` | `SocketBufferBytes()`, `ClientConfigFromFile()` |
-| `dotnet/tests/Performance/PerformanceCommon/MessageGenerator.cs` | `MaxPoolBytes`, `CountFor()` |
-| `dotnet/tests/Performance/PerformanceCommon/ConsumerBenchmarkConfig.cs` | `AutoOffsetReset`, `ReadsBacklog` |
-| `dotnet/tests/Performance/PerformanceCommon/ConsumerBenchmark.cs` | skip the live-edge drain when reading a backlog |
-| `dotnet/tests/Performance/PerfV3/V3Config.cs`, `PerfV2/V2Config.cs` | socket buffers, offset reset, config file |
-| `dotnet/tests/Performance/PerfV3/ProducerMain.cs`, `PerfV2/ProducerMain.cs` | `CountFor` instead of `DefaultCount` |
-| `dotnet/tests/Performance/Confluent.Kafka.PerformanceTests/HarnessSettingsTests.cs` | new, 18 cases |
-| `dotnet/tests/Performance/Confluent.Kafka.PerformanceTests/PerfEngineCollection.cs` | the 3 new names in the list of variables each test resets |
-| `dotnet/tests/Performance/README.md` | the four settings |
-| `rust/xtask/src/perf_cloud.rs` | the 2 names in `HARNESS_VARS` |
+| `dotnet/tests/Performance/PerformanceCommon/PerfEnv.cs` | `SocketBufferBytes()` |
+| `dotnet/tests/Performance/PerfV3/V3Config.cs` | `PutSocketBuffers`, called from `BuildProducerConfig` only |
+| `dotnet/tests/Performance/PerfV2/V2Config.cs` | `PutSocketBuffers` (-1 → 0), called from `BuildProducerConfig` only |
+| `dotnet/tests/Performance/Confluent.Kafka.PerformanceTests/HarnessSettingsTests.cs` | new: the `SocketBufferBytes` tests only |
+| `dotnet/tests/Performance/Confluent.Kafka.PerformanceTests/PerfEngineCollection.cs` | `SOCKET_BUFFER_BYTES` in the list of variables each test resets |
+| `dotnet/tests/Performance/README.md` | the setting |
 | `dotnet/design/history/M27/P2-perf-harness-settings/PLAN.md` | this plan |
 
-Commits: (1) this plan; (2) the cherry-pick of `1c6b9c8db`, if it applies cleanly and the Critic finds it correct
-here; (3) the `HARNESS_VARS` fix. All with `git -c user.name=prashah -c user.email=prashah@confluent.io`. The Actor is
-the `.NET` Actor; the `HARNESS_VARS` edit is two strings in the driver's list, not Rust core code.
+Back to the base (no net change): `MessageGenerator.cs`, both `ProducerMain.cs`, `ConsumerBenchmark.cs`,
+`ConsumerBenchmarkConfig.cs`, the consumer half of both `V*Config.cs`, `rust/xtask/src/perf_cloud.rs`.
+
+Commits: the plan, the cherry-pick `fd83c9907`, `5c9675ea2`, then fixup commits referencing them (the removal and the
+refusal of `0` as `fixup! .NET perf harness: …`; the `HARNESS_VARS` change reverted). All with
+`git -c user.name=prashah -c user.email=prashah@confluent.io`.
 
 ## 7. Tests that cover it
 
 | What | Test |
 |---|---|
-| `SocketBufferBytes` (unset, empty, -1, 0, 131072, bad values) | `HarnessSettingsTests` (3 tests, 7 cases) |
-| `CountFor` (100 B, 0 B, 1 MB, key+value, 128 MiB) | `HarnessSettingsTests` (5 cases) |
-| `AUTO_OFFSET_RESET` (default, earliest, bad value) | `HarnessSettingsTests` (3 tests) |
-| `ClientConfigFromFile` (unset, parsing, bad line) | `HarnessSettingsTests` (3 tests) |
-| The driver list covers every variable read | `cargo test -p xtask` (`harness_vars_cover_what_the_harnesses_read`) |
-| Everything still compiles | build PerfV2, PerfV3, `Confluent.Kafka.PerformanceTests`, and `Confluent.Kafka.IntegrationTests` (it compiles `PerfEnv.cs` too: `Confluent.Kafka.IntegrationTests.csproj:37`) |
+| unset or empty keeps the defaults | `HarnessSettingsTests.SocketBufferBytes_UnsetOrEmpty_KeepsTheClientDefaults` |
+| `-1` and `131072` are read | `HarnessSettingsTests` theory, 2 cases |
+| `0`, `-2`, `abc`, `4294967296` are refused, with the exact message | `HarnessSettingsTests` theory, 4 cases (`0` moved here from the accepted cases, approved 2026-12-25) |
+| The driver clears every variable the harnesses read | `cargo test -p xtask perf_cloud` (`harness_vars_cover_what_the_harnesses_read`) |
+| Everything still compiles | build PerfV2, PerfV3, `Confluent.Kafka.PerformanceTests`, `Confluent.Kafka.IntegrationTests` (it compiles `PerfEnv.cs`: `Confluent.Kafka.IntegrationTests.csproj:37`) |
 | Format | `dotnet format --verify-no-changes` on the four perf projects |
-| Run all perf unit tests | `make -C dotnet perf-unit-test-dotnet` (`dotnet/Makefile:542-544`) |
+| All perf unit tests | `make -C dotnet perf-unit-test-dotnet` (`dotnet/Makefile:542-544`) |
 
-**Not covered by a unit test:** the V2Config / V3Config mapping (for example -1 → 0 on PerfV2). The test project
-references only PerformanceCommon (`Confluent.Kafka.PerformanceTests.csproj:53`), so it cannot reach those internal
-classes. It is checked instead by a short local run with `SOCKET_BUFFER_BYTES=-1`, reading the
-`Producer configuration:` lines the harness prints.
+**Not covered by a unit test:** the V2Config / V3Config mapping (-1 → 0 on PerfV2). The test project references only
+PerformanceCommon (`Confluent.Kafka.PerformanceTests.csproj:53`). It is checked by a short local run with
+`SOCKET_BUFFER_BYTES=-1`, reading the `Producer configuration:` lines the harness prints.
 
 ## 8. What could break
 
-- A bad `SOCKET_BUFFER_BYTES`, `AUTO_OFFSET_RESET` or `CLIENT_CONFIG_FILE` now stops the harness at start with an
-  error. Before, the first two were ignored.
-- `CLIENT_CONFIG_FILE` overrides everything, `bootstrap.servers` and SASL included. That is on purpose, as in the C
-  harness.
+- A bad `SOCKET_BUFFER_BYTES` (including `0`) now stops the harness at start with the error above. Before, it was
+  ignored.
 - `Confluent.Kafka.IntegrationTests` compiles `PerfEnv.cs`, so a compile error there would break that build too.
-- Without §4.5, `cargo test -p xtask` fails (shown in §3).
-- With option A, nothing changes for a cloud or local run that sets none of the new variables. Our producer tests
-  (100 B, 1 KiB) build the same 10,000 messages as before.
+- With option A, nothing changes for a cloud or local run that does not set `SOCKET_BUFFER_BYTES`.
 
 ## 9. How it is measured
 
@@ -218,5 +127,4 @@ client order alternating. Before the 24 runs, one short run with `SOCKET_BUFFER_
 
 The report puts this stage's table next to Stage 1's: mean msg/s, every run's msg/s, p50 and p99 latency, CPU, and
 Rust compared with librdkafka. Stage 1 ran on master, so the difference between the two tables is the base
-(`c_preview` instead of master), plus anything this stage changes. With option A, this stage changes nothing for these
-tests.
+(`c_preview` instead of master); this stage changes nothing for these runs.
