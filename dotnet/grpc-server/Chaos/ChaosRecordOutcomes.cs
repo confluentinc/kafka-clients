@@ -115,8 +115,8 @@ internal sealed class ChaosRecordOutcomes
     }
 
     /// <summary>
-    /// One record's delivery callback and settlement state. It fires on the producer's completion thread,
-    /// so it only builds the event and queues it.
+    /// One record's delivery callback and settlement state. It can fire on the producer's I/O thread, so it
+    /// only builds the event and queues it.
     /// </summary>
     internal sealed class RecordCallback : ICallback
     {

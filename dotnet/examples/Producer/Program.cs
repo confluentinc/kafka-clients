@@ -59,8 +59,8 @@ finally
 return 0;
 
 /// <summary>
-/// Per-message delivery callback, run on the producer's background completion thread once the message is
-/// delivered or has permanently failed (after retries). It holds its record, since the metadata carries no value.
+/// Per-message delivery callback, run on the producer's I/O thread once the message is delivered or has
+/// permanently failed (after retries). It holds its record, since the metadata carries no value.
 /// </summary>
 internal sealed class DeliveryCallback(ProducerRecord<string, string> record) : ICallback
 {

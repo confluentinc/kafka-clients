@@ -52,8 +52,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         "KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to deadlock.";
 
     private const string CallbackWaitTimeoutMessage =
-        "Timeout expired after {0}ms while awaiting {1} from a send() callback, which blocks the producer's " +
-        "completion thread";
+        "Timeout expired after {0}ms while awaiting {1} from a send() callback, which blocks the producer thread " +
+        "it runs on";
 
     private const string AsyncCallbackWaitTimeoutMessage =
         "Timeout expired after {0}ms while awaiting {1} from an async send() callback, whose own report it waits for";
@@ -1349,8 +1349,9 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     }
 
     // The close(0) from the callback does not join the I/O task, as Java's does not: once it completed, an ordinary
-    // close, submitted outside a drain, joins it, the callbacks of the records it aborts running on this thread
-    // meanwhile (the producer's _destroy runs no callback); the teardown follows its completion.
+    // close, submitted outside a drain, joins it, the callbacks of the records it aborts running meanwhile where
+    // the core completes them, a mock's queued ones on this thread (the producer's _destroy runs no callback); the
+    // teardown follows its completion and the delivery chain.
     private void SubmitCloseFromCallback() =>
         SubmitOwned(
             new Action<IntPtr>(error =>

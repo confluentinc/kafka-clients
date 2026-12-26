@@ -132,7 +132,7 @@ docker run -d --rm --name kafka -p 9092:9092 -p 9094:9094 \
 ## Notes
 
 - **Delivery callback.** The producer calls `ICallback.OnCompletion(metadata, exception)` on its
-  background completion thread, `exception` being `null` on success. `AsyncKafkaProducer` also takes
+  I/O thread (inside `Send` for a record it refuses there), `exception` being `null` on success. `AsyncKafkaProducer` also takes
   an `IAsyncCallback`, whose `Task` the producer waits for before it handles its next completion.
   `RecordMetadata` carries no key or value, so the producers give each record its own callback object,
   which prints the value.

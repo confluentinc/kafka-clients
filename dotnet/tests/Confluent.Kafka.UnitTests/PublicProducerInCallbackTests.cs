@@ -185,7 +185,7 @@ public sealed class PublicProducerInCallbackTests
             flavor == SyncFlavor
                 ? MetadataTimeout(topic, MaxBlockMs)
                 : $"Timeout expired after {MaxBlockMs}ms while awaiting the metadata of topic {topic} from a send() " +
-                    "callback, which blocks the producer's completion thread",
+                    "callback, which blocks the producer thread it runs on",
             error.Message);
         Assert.InRange(elapsedMs, MaxBlockMs - 50, (long)Deadline.TotalMilliseconds);
     }

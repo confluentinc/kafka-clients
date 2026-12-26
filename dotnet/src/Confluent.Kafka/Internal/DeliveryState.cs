@@ -59,8 +59,8 @@ internal class DeliveryState
 
     // The states this thread is sending through the synchronous callback, the innermost last: a record the core
     // refuses inside that send runs its callback here, which is not a callback of the producer's, as Java's doSend runs
-    // it on the caller. A send nests in another through a callback; the stack is per thread, so a send allocates
-    // nothing for it.
+    // it on the caller, unless the send was itself made from a callback of the producer, whose marker stays. A send
+    // nests in another through a callback; the stack is per thread, so a send allocates nothing for it.
     [ThreadStatic]
     private static DeliveryState?[]? s_sending;
 
@@ -354,8 +354,8 @@ internal class DeliveryState
         }
     }
 
-    // Called by the core where the record completes (its I/O task, its submission task, or inside the send that
-    // refused the record).
+    // Called by the core where the record completes (its I/O task, a task of its own for a record the async send
+    // queued, or inside the send that refused the record).
     private static void OnSyncCompletion(IntPtr self, IntPtr metadata, IntPtr error, ref IntPtr outErr)
     {
         try

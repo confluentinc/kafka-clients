@@ -151,9 +151,13 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// refused.
     /// </para>
     /// <para>
-    /// Called from inside a delivery callback's synchronous part, it waits at most <c>max.block.ms</c>, then throws
-    /// a <see cref="Common.Errors.TimeoutException"/>, because its completion is queued behind the callback that
-    /// waits; the operation may still take effect. The same holds for the other four transaction methods. On an
+    /// Called from inside a delivery callback's synchronous part that runs on the producer's own thread (its I/O
+    /// thread, the task on which it refuses a record a <c>Send</c> queued, or the pump), it waits at most
+    /// <c>max.block.ms</c>, then throws a <see cref="Common.Errors.TimeoutException"/>, because what it waits for
+    /// needs the thread the callback blocks; the operation may still take effect. The same holds for the other four
+    /// transaction methods. From a callback run inside <c>Send</c>, for a record refused there, it is an ordinary
+    /// call, as in Java, unless that <c>Send</c> was itself called from a delivery callback of this producer (see
+    /// <see cref="ICallback"/>). On an
     /// <see cref="AsyncMockProducer{TKey, TValue}"/>, called from a delivery callback, each of the five completes,
     /// as Java's mock does, with one exception: <see cref="CommitTransaction"/> and
     /// <see cref="AbortTransaction"/> wait for the calling callback's own report, so from a callback that ran
@@ -251,9 +255,11 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// </para>
     /// <para>
     /// The token ends only the wait, as for <see cref="InitTransactions"/>, whose remarks also give the outcomes of
-    /// a call made again after a cancel. Called from inside a delivery callback, after an <c>await</c> too, it waits
-    /// at most <c>max.block.ms</c> and then throws a <see cref="Common.Errors.TimeoutException"/>, because it waits
-    /// for that callback's own report. On an <see cref="AsyncMockProducer{TKey, TValue}"/> it completes from a sync
+    /// a call made again after a cancel. Called from inside a delivery callback on the producer's own thread, or
+    /// from an <see cref="IAsyncCallback"/> after an <c>await</c>, it waits at most <c>max.block.ms</c> and then
+    /// throws a <see cref="Common.Errors.TimeoutException"/>, because it waits for that callback to end; from one
+    /// run inside a <c>Send</c> not called from a callback of this producer, for a record refused there, it is an
+    /// ordinary call. On an <see cref="AsyncMockProducer{TKey, TValue}"/> it completes from a sync
     /// callback, or an async callback's synchronous part, that did not run queued behind an async callback (see
     /// <see cref="InitTransactions"/>).
     /// </para>
@@ -278,9 +284,10 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// </summary>
     /// <remarks>
     /// The token ends only the wait, as for <see cref="InitTransactions"/>, whose remarks also give the outcomes of
-    /// a call made again after a cancel. Called from inside a delivery callback, after an <c>await</c> too, it waits
-    /// at most <c>max.block.ms</c> and then throws a <see cref="Common.Errors.TimeoutException"/>, and completes on
-    /// an <see cref="AsyncMockProducer{TKey, TValue}"/>, as <see cref="CommitTransaction"/> does.
+    /// a call made again after a cancel. From inside a delivery callback it behaves as <see cref="CommitTransaction"/>
+    /// does: it waits at most <c>max.block.ms</c> and then throws a <see cref="Common.Errors.TimeoutException"/>,
+    /// except from one run inside a <c>Send</c> not called from a callback of this producer, and it completes on an
+    /// <see cref="AsyncMockProducer{TKey, TValue}"/>.
     /// </remarks>
     /// <param name="cancellationToken">Ends the wait, never the operation.</param>
     /// <returns>A task that completes when the transaction is aborted.</returns>
@@ -327,8 +334,8 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Java's <c>send(record, callback)</c>: <see cref="Send(ProducerRecord{TKey, TValue}, CancellationToken)"/>,
-    /// and <paramref name="callback"/> runs on the producer's completion thread when the send completes,
-    /// before the record's future completes.
+    /// and <paramref name="callback"/> runs on a thread of the producer's when the send completes (inside
+    /// <c>Send</c> for a record refused there), before the record's future completes.
     /// </summary>
     /// <remarks>
     /// Don't change or reuse the key and value buffers until <c>Send</c> throws or the
@@ -439,8 +446,11 @@ public interface IAsyncProducer<TKey, TValue> : IAsyncDisposable, IDisposable
     /// runs to completion.
     /// </param>
     /// <remarks>
-    /// Called from inside a delivery callback it does not block: it closes as for
-    /// <see cref="TimeSpan.Zero"/>, and the producer is torn down after the callback returns.
+    /// Called from inside a delivery callback on the producer's own thread, or from an <see cref="IAsyncCallback"/>
+    /// after an <c>await</c>, it does not block: it closes as for <see cref="TimeSpan.Zero"/>, and the producer is
+    /// torn down after the callback returns. From one run inside <c>Send</c>, for a record refused there, it closes
+    /// with its own timeout, as Java's does there, and the producer is torn down once that <c>Send</c> returns,
+    /// unless that <c>Send</c> was itself called from a delivery callback of this producer.
     /// A <c>Send</c> whose record is still waiting for metadata or buffer memory when the producer
     /// closes fails with the <see cref="KafkaException"/> "Producer closed while send in progress" or,
     /// for buffer memory, "Producer closed while allocating memory", or with

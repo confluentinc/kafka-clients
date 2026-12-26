@@ -17,8 +17,8 @@ Four parts, so each client reads as one complete, self-contained story:
     AOT (§0.2), and the shared thread-topology framing (§0.3).
   - **Part A · Producer** — the producer end to end: thread model (§A1),
     handles (§A2), strings (§A3), zero-copy **send** (§A4), error model (§A5),
-    callbacks — the `_cb` completions and the per-record `Callback_t` delivery
-    callback (§A6), async completion (§A7).
+    callbacks — the `_cb` completions and the delivery `Callback_t` (§A6), async
+    completion (§A7).
   - **Part B · Consumer** — the consumer end to end: thread model (§B1),
     handles (§B2), strings (§B3), zero-copy **receive** (§B4), error model
     (§B5), completion callbacks (§B6), async completion (§B7).
@@ -223,12 +223,15 @@ The whole-system picture every section assumes. The C ABI runs all Kafka I/O on 
 owned by the Rust core. Since M19/P1 (the `0035d9ff` ABI, re-anchored at `851c8d95` by ledger 65)
 every client has one completion model: each blocking operation has a blocking form and a `_cb`
 twin. The `_cb` completions and the user callbacks (delivery, rebalance listener, offset commit)
-are queued for the client's `__execute_callbacks`, with one exception: the producer's `send_cb`
+are queued for the client's `__execute_callbacks`, with two exceptions: the producer's `send_cb`
 and `send_with_callback_cb` fire their completion `cb` inside the call, on the calling thread,
 when the producer takes or refuses the record at once (§A1; `rust/src/ffi/producer/mod.rs:131-155`
-at `851c8d95`). No callback fires on a native thread of its own; the binding chooses the thread
-that drains. The one exception is the group metadata getters of §A6, which return only values the
-binding copied at the call. When the queue goes from empty to non-empty, the core calls the hook set with
+at `851c8d95`); and a real producer's delivery callback crosses as the synchronous `Callback_t`,
+which the core calls where it completes the record: on its I/O task, inside the send that
+refused the record, or on a task of the producer's for a record the async send queued (§A6;
+BH:4222-4227, BH:57398-57416). Apart from that delivery callback and the group metadata
+getters of §A6, which return only values the binding copied at the call, no callback fires on a
+native thread of its own; the binding chooses the thread that drains. When the queue goes from empty to non-empty, the core calls the hook set with
 `__set_callbacks_notify`. The hook only signals. The core calls it after releasing its
 registration lock, so it can run on any thread that queues work, including a sending thread
 inside `send_with_callback_cb`, and two calls can overlap. `__set_callbacks_notify` does not wait
@@ -304,10 +307,11 @@ per-send thread and no poll loop (M19/P1, decisions 4 and 9).
              handover cb                       │       │
    CompletionThread (1 per producer):          │       │  callback queue
      wait for the signal ◄─────────────────────│◄──────│    notify hook (empty → non-empty)
-     Producer__execute_callbacks ──────────────│──────►│    runs a queued handover cb / on_completion here
-       user callback → the record's future     │       │
-       Producer__set_callback_result ──────────│──────►│
-   Close/Dispose: refuse calls → close → join the thread → wait for uses → destroy
+     Producer__execute_callbacks ──────────────│──────►│    runs a queued _cb completion here
+     the chain behind an IAsyncCallback        │       │
+   on_completion (the producer's Callback_t) ◄─│◄──────│  I/O task, where the record completes
+     user callback → the record's future       │       │    (or inside the send that refused it)
+   Close/Dispose: refuse calls → close → wait for the chain → join the thread → wait for uses → destroy
 ```
 
 **Rule:**
@@ -316,16 +320,25 @@ per-send thread and no poll loop (M19/P1, decisions 4 and 9).
     task doing all I/O over a **single async Selector** (all brokers multiplexed, NOT
     thread-per-broker), created in `KafkaProducer_new`, torn down by the producer's destroy.
   - .NET side: the caller threads plus the one `CompletionThread`. That thread runs every queued
-    `_cb` completion and every `on_completion` inside `__execute_callbacks`, so every user
-    delivery callback, and on `AsyncKafkaProducer` the chain's steps after an async callback's
-    `Task` ends, outside it (ledger 54, B9; §A6). It is .NET's analogue of Java's background I/O
-    thread (`Callback.java:20-21`). Two other threads run producer callbacks: the caller's, for
-    the handover `cb` of an async `Send` whose record the producer takes or refuses at once
-    (BH:38240-38249), and the thread that destroys the producer, for the callbacks still
-    pending then (`rust/src/ffi/producer/mod.rs:166-178` at `851c8d95`): the closing thread, or
-    the `CompletionThread` after its drain when `Close` is called from a callback (decision 7).
-    A slow delivery callback delays every other completion on that producer; the public
-    interface says so.
+    `_cb` completion inside `__execute_callbacks`, the mocks' delivery callbacks, and on
+    `AsyncKafkaProducer` the chain: an async callback, and every completion that waits behind it,
+    outside `__execute_callbacks` (ledger 54, B9; §A6). A real producer's delivery callback runs
+    where the core completes the record (§A6): on the core's I/O task, a native thread of its
+    runtime (`kafka-producer-ffi`, `rust/src/ffi/producer/mod.rs:1166`), as Java's runs on its
+    I/O thread (`Callback.java:20-21`); inside `Send`, on the caller's thread, for a record the core
+    refuses there; or on a task of the producer's for an async `Send`'s queued record that the core
+    then refuses (BH:4222-4227, BH:57399-57418). Two other threads run producer callbacks: the
+    caller's, for the handover `cb` of an async `Send` whose record the producer takes or refuses at
+    once (BH:38240-38249), and, on the mocks, the thread that destroys the producer, for the
+    callbacks still pending then (`rust/src/ffi/producer/mod.rs:166-178` at `851c8d95`): the
+    closing thread, or the `CompletionThread` after its drain when `Close` is called from a
+    callback (decision 7). A slow delivery callback on the I/O task delays the producer's sending
+    and every other completion, as in Java (BH:4227-4228); one in the chain delays the completions
+    behind it; one inside `Send` delays only that `Send`; one on a queued record's own task, only that
+    record; one on the submission task, every record queued after it and the drain of a `Flush`,
+    `Close` or transaction call, which pushes a barrier onto that queue (`submission_loop`,
+    `rust/src/ffi/producer/mod.rs:969`; `drain_submitted_sends`, `:801-828`; BH:57398-57402). The
+    public interface says so.
   - **The notify hook only signals** (decision 4c): it sets the thread's event. It is
     thread-safe and cheap, takes no lock that `Send` may hold, never runs callbacks and never
     calls into the producer, because it can run on any thread that queues work, a sending thread
@@ -384,9 +397,10 @@ per-send thread and no poll loop (M19/P1, decisions 4 and 9).
     threads.
 
 **Why:** Java's single-Selector NIO model on tokio (§0.3): a fixed native thread count and no
-poll loop. Every callback runs on a thread the binding chooses (the `CompletionThread`, the thread
-calling `Send`, or the thread that destroys the producer), never on a native thread of the
-core's, so no foreign-thread rule is left (§A6). One thread per producer is what Python has
+poll loop. Every callback but a real producer's delivery callback runs on a thread the binding
+chooses (the `CompletionThread`, the thread calling `Send`, or the thread that destroys the
+producer); the delivery callback runs where the core completes the record, as Java's does, so its
+trampoline runs on a native thread of the core's (§A6). One thread per producer is what Python has
 (decision 26). No cap, because Python has none and the first stage already bounds a caller that
 awaits it (decision 9).
 
@@ -457,16 +471,21 @@ awaits it (decision 9).
    The class pointer (`KafkaProducer_t *` / `MockProducer_t *`) is kept in a field. The
    configuration is the caller's: `ProducerConfig_new` leaves the map the caller's and delivers
    an owned config (BH:39481-39493), and `KafkaProducer_new` leaves the config the caller's
-   (BH:38588-38603). The binding frees both right after `KafkaProducer_new`.
+   (BH:38588-38603). The binding frees both right after `KafkaProducer_new`. A real producer's
+   synchronous `Callback_t` is kept in a field too: made once, before the `CompletionThread`
+   starts (`kafka_producer_Callback_new_err`), and destroyed after the producer's destroy
+   (`kafka_producer_Callback_destroy_err`); records still in flight keep its function and their
+   opaque (BH:57905-57913).
 2. **Flat transient** → read and freed in the call or callback that got it, never wrapped (a
    finalizable object per record is hot-path waste): the owned `KafkaFuture_t *` a send
    delivers, freed at once and never read (§A7; BH:3807-3811, BH:38166-38170;
    `KafkaFuture_destroy_err`, BH:37992-38005); the per-send `ProducerRecord_t`, freed right after
    the send call (`ProducerRecord_destroy_err`, BH:39731); the per-send
    `ProducerRecordOptionsBuilder_t`, `ProducerRecordOptions_t` and, for a record with headers,
-   `RecordHeaders_t` that build it, each freed in a `finally` once the record is built; the per-send `Callback_t`, which the
-   send consumes on every path, its error and a closed producer included, so the binding never
-   destroys it (`rust/src/ffi/producer/callback.rs:185-202` at `3f8a5bc6`; §A6); an owned error,
+   `RecordHeaders_t` that build it, each freed in a `finally` once the record is built; a mock's per-send
+   `Callback_t` (the asynchronous form), which the send consumes on every path, its error and a closed
+   producer included, so the binding never destroys it (`rust/src/ffi/producer/callback.rs:185-202` at
+   `3f8a5bc6`; §A6); an owned error,
    freed once the error table has read it (`Error_destroy_err`, BH:17957; §A5).
    `on_completion`'s `metadata` and `error` are borrowed and never destroyed (§A6).
 3. **Owned result (borrow-root)** → copy every value out into managed types, then free the root
@@ -488,7 +507,8 @@ awaits it (decision 9).
 | `ProducerRecordOptionsBuilder_t` | 2 | the binding, per send (`ProducerRecordOptionsBuilder_new_err`, BH:52764) | the binding, after `build` (`ProducerRecordOptionsBuilder_destroy_err`, BH:52912) |
 | `RecordHeaders_t`, for a record with headers | 2 | the binding, per send (`RecordHeaders_new_err`, BH:27699) | the binding, after `set_headers_err` copied it (`RecordHeaders_destroy_err`, BH:27840) |
 | `ProducerRecordOptions_t` | 2 | `ProducerRecordOptionsBuilder_build` (BH:52899) | the binding, after `ProducerRecord_with_options` copied it (`ProducerRecordOptions_destroy_err`, BH:52925) |
-| `Callback_t` | 2 | the binding, per send, after the record is built | the send, which consumes it on every path |
+| the producer's synchronous `Callback_t` | 1, in a field | the binding, once per real producer, before its `CompletionThread` (`Callback_new_err`, BH:57919) | the binding, after the producer's destroy (`Callback_destroy_err`); records in flight keep its function (BH:57905-57913) |
+| a mock's per-send `Callback_t` (asynchronous form) | 2 | the binding, per send, after the record is built | the send, which consumes it on every path |
 | `KafkaFuture_t` from a send | 2 | the blocking send's return; the handover `cb` | the binding, at once, unread |
 | an owned `kafka_common_Error_t` | 2 | an `out_err` slot; a `_cb` completion | the error-table read, then `Error_destroy_err` |
 | `kafka_common_metrics_MetricsView_t` and its `kafka_Iterator_t` (metrics), `kafka_List_t` (partitions) | 3 | `Metrics`; `PartitionsFor`'s `_cb` completion | the reader, after copying out, in a `finally` |
@@ -511,7 +531,7 @@ one `PartitionsFor` delivers is the reader's). Read the signature, not the prefi
     a handle released any other way (the finalizer) is leaked with one `Trace.TraceWarning`
     (decision 7), because the destroy blocks and runs user callbacks.
   - **Teardown order** (decision 7; `dotnet/CLAUDE.md` §4 **Close/Dispose**): refuse new calls
-    (the closed client's `IllegalStateException`, §A5), close, stop and join the `CompletionThread`, wait for the
+    (the closed client's `IllegalStateException`, §A5), close, wait for the delivery chain (§A6), stop and join the `CompletionThread`, wait for the
     in-flight uses (P/Invokes in progress) to reach 0, then release, so the destroy runs on the
     closing thread and never inside `__execute_callbacks`. The serializers the producer was
     given are then disposed on the same thread, or, while async callbacks of serializer failures
@@ -521,10 +541,12 @@ one `PartitionsFor` delivers is the reader's). Read the signature, not the prefi
     close starts is not waited for: its serializers, its sync callback, and its async callback's part
     before the send returns.
     A `Close` called from a callback
-    leaves the teardown to the `CompletionThread` after its drain. The destroy invalidates every
-    view (BH:38787-38791), runs the callbacks still pending on its thread, and completes the
-    unreported ones as success (`rust/src/ffi/producer/mod.rs:166-178` at `851c8d95`), so no
-    report is made after it began.
+    leaves the teardown to the `CompletionThread` after its drain, once the delivery chain has
+    finished; one called from a callback inside the caller's own `Send` does too, after its close
+    (§A7). The destroy invalidates every view (BH:38787-38791), runs the queued callbacks still
+    pending on its thread (only a mock's: a real producer's synchronous callback is never called
+    once it is destroyed, BH:4238-4239), and completes the unreported ones as success
+    (`rust/src/ffi/producer/mod.rs:166-178` at `851c8d95`), so no report is made after it began.
   - **References are call-scoped** (ledger 79 4b). Every `DangerousAddRef` is paired with a
     `DangerousRelease` on the calling thread after the P/Invoke returns. The calls are inside the
     use-count bracket, with the three exceptions Python makes. The drain (`__execute_callbacks`)
@@ -567,8 +589,8 @@ released on the drain thread, which could then run the destroy inside `__execute
     across a `_cb` completion, or released in a callback or a trampoline.
   - A `SafeHandle` around a per-send handle; reading the `KafkaFuture_t` a send delivers
     (`KafkaFuture_get` runs the queued callbacks on the caller, §A6); keeping a
-    `ProducerRecord_t` past the send call; destroying a `Callback_t` once the send was reached
-    (the send consumed it: a double free).
+    `ProducerRecord_t` past the send call; destroying a mock's per-send `Callback_t` once the send
+    was reached (the send consumed it: a double free).
   - Destroying `on_completion`'s `metadata` or `error`, or an element of an owned `kafka_List_t`
     / `kafka_Map_t` (a double free); leaking an owned root, or freeing it outside a `finally`.
   - Keeping the config `kafka_Map_t` or `ProducerConfig_t` past `KafkaProducer_new` (a leak).
@@ -873,17 +895,20 @@ class, so one condition never has two types.
 
 ---
 
-## A6 Callback & delegate marshalling (the `_cb` completions; the per-record `Callback_t`)
+## A6 Callback & delegate marshalling (the `_cb` completions; the delivery `Callback_t`)
 
-**Decision:** Since M19/P1 two producer callback forms cross the ABI. The core calls both inside
+**Decision:** The core calls the `_cb` completions and a mock's delivery callbacks inside
 `Producer__execute_callbacks`, on the `CompletionThread` (§A1), with two exceptions: the async
 `Send`'s handover `cb` fires inside the call, on the caller's thread, when the producer takes or
-refuses the record at once (BH:38240-38249); and the producer's destroy runs the callbacks still
-pending on the thread that destroys it (`rust/src/ffi/producer/mod.rs:166-178` at `851c8d95`),
-which decision 7 makes the closing thread, or the `CompletionThread` after its drain. On
-`AsyncKafkaProducer` a completion queued behind a running async callback is handled later, on the
-pump, outside `__execute_callbacks` (ledger 54, B9; the async delivery callback paragraph at the
-end of this section).
+refuses the record at once (BH:38240-38249); and the producer's destroy runs the queued callbacks
+still pending on the thread that destroys it (`rust/src/ffi/producer/mod.rs:166-178` at
+`851c8d95`), which decision 7 makes the closing thread, or the `CompletionThread` after its drain.
+Since M27/P3 the delivery callback of `KafkaProducer` / `AsyncKafkaProducer` is the synchronous
+`Callback_t`, which the core calls where it completes the record, complete when it returns: on its
+I/O task, inside the send that refused the record, or on a task of the producer's for an async
+send's queued record (BH:4205-4239). On `AsyncKafkaProducer` a completion that finds an async
+callback running, or completions waiting behind one, is handed to the chain and handled later, on
+the pump (ledger 54, B9; the async delivery callback paragraph at the end of this section).
 
 One producer callback runs on none of these threads and crosses no ABI: when a serializer throws an
 `ApiException` on `KafkaProducer` / `AsyncKafkaProducer`, the record never reaches the core, and the
@@ -895,12 +920,18 @@ it returns the failed future (CLAUDE.md §3, as Java's `doSend`). The mocks reth
   - **The `_cb` completions:** the async `Send`'s handover `cb`, `flush_cb`, `close_cb` /
     `close_with_timeout_cb`, the transaction `_cb`s, `partitions_for_cb`. Each fires once with the
     `opaque` the binding passed. No registration handle.
-  - **The per-record `Callback_t`** (decision 10): `Callback_new_err(self_, on_completion)` for
-    every sent record, once its `ProducerRecord_t` is built, passed to `send_with_callback` /
-    `send_with_callback_cb`, which consume it. `on_completion(self_, metadata, error,
-    callback_id)` fires once, later, and the binding reports its end through
-    `Producer__set_callback_result`. A plain `Send(record)` passes one too: it is what completes
-    the record's future; only the user callback is absent.
+  - **The producer's synchronous `Callback_t`** (M27/P3): `Callback_new_err(NULL, on_completion)`
+    once per real producer, passed to every `send_with_callback` / `send_with_callback_cb`, which
+    do not consume it. Each record carries its state's `GCHandle` as its opaque
+    (`ProducerRecord__set_opaque_err`), read back from the metadata with
+    `RecordMetadata__opaque_err` (BH:57905-57913). `on_completion(self_, metadata, error,
+    out_err)` is called once per record, with no `callback_id` and no report (BH:4205-4239). A
+    plain `Send(record)` uses it too: it is what completes the record's future; only the user
+    callback is absent.
+  - **A mock's per-record `Callback_t`** (decision 10): `Callback_new_async_err(self_,
+    on_completion)` for every record a mock sends, once its `ProducerRecord_t` is built, consumed by
+    the send. `on_completion(self_, metadata, error, callback_id)` fires once, later, in the
+    drain, and the binding reports its end through `Producer__set_callback_result`.
   - **The group metadata getters**, for a user's own `IConsumerGroupMetadata` passed to
     `SendOffsetsToTransaction` (a consumer's passes the core's handle and needs none):
     `ConsumerGroupMetadata_new_err(self_, group_id, generation_id, member_id, group_instance_id)`.
@@ -925,8 +956,8 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     the thunk (netstandard2.0 has no `UnmanagedCallersOnly`).
   - The body is a **no-throw boundary**: `try/catch` all of it. A managed exception unwinding into
     Rust is UB.
-  - The `opaque` / `self_` is a `GCHandle` over the per-call state (`ToIntPtr`, recovered with
-    `FromIntPtr`).
+  - The `opaque` / `self_` / the record's opaque is a `GCHandle` over the per-call state
+    (`ToIntPtr`, recovered with `FromIntPtr`).
 
 **Rule (`_cb` completion):**
 
@@ -939,16 +970,55 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     first stage from it and ignores the token. Otherwise it completes the pending stage: Canceled
     with the caller's token if that token has fired, else with the outcome (§A1).
 
-**Rule (`Callback_t`, the delivery callback):**
+**Rule (the synchronous `Callback_t`, a real producer's delivery callback):**
+
+  - **One handle per producer**, made before the `CompletionThread` starts, so a failure leaves no
+    thread running, and destroyed after the producer's destroy. Sharing it across records is the
+    design: the record's opaque is the per-record identity (BH:57905-57913). Build the
+    `ProducerRecord_t`, set its opaque, then send; if `set_opaque` fails, nothing is sent.
+  - **The opaque's lifetime:** a `GCHandle` over the record's state (the user callback, if any,
+    and the record's future), freed once the state is done: in the call, after the callback and
+    the future, or, for a completion handed to the chain, when the chain has finished it. After a
+    send error keep it as the mocks' rule below says, unless its callback already ran inside that
+    send.
+  - **`metadata` and `error` are borrowed for the call** (BH:4209-4210): copy the outcome first,
+    also for a completion handed to the chain, which runs after the call returned.
+  - **Where it runs.** In the call, unless the chain takes it: on `AsyncKafkaProducer`, an
+    `IAsyncCallback` record, or any record while an async callback runs or completions wait
+    behind one (`DeliveryReporter.RunNowOrHand`). Until the producer's first `IAsyncCallback` send,
+    which sets a volatile flag before the record can complete, no completion takes a lock. The
+    core calls it one at a time on its I/O task (BH:4222-4225), so acknowledged records' callbacks
+    never overlap.
+  - **In a callback** (§A7): the thread is marked as in a callback of this producer around the
+    user callback and the future's completion, so a `KafkaFuture` action counts too, except for a
+    record refused inside this thread's own send, which is not a callback, as Java's `doSend` runs
+    it on the caller, unless that `Send` was itself called from a callback of this producer: then the
+    thread's existing marker is kept, and restored after (§A7).
+  - **Order** (decision 36): the user callback, then the record's future (`Complete` /
+    `CompleteWithError`, which releases every `Get` and runs the `WhenComplete` actions). Nothing
+    is reported.
+  - **A throwing user callback** (decision 20): catch it, write one `Trace.TraceError`, and, after
+    the future completed, store a `local_callback` error carrying it in `*out_err`. On the I/O task
+    the core logs it and the record keeps its outcome; inside a send, the send fails with it (the
+    blocking `Send` throws it, the async `Send`'s first stage faults with it), as Java's `doSend`
+    lets it propagate (BH:4211-4220). One that ran in the chain, after the call returned, is only
+    traced.
+  - **Once per record**, as below; the core never calls it once the producer is destroyed
+    (BH:4238-4239), and its `flush`, `commit_transaction`, `abort_transaction` and `close` return
+    only after it returned for every record they cover (BH:4230-4232). What the chain still runs
+    is invisible to the core, so `Flush`, commit and abort wait for it after they succeed, and
+    `Close` before the teardown (`DeliveryReporter.WhenHandedFinished`, §A7).
+
+**Rule (a mock's per-record `Callback_t`):**
 
   - **One `Callback_t` per record, created after the record is built, and never destroyed by the
     binding.** The send consumes it on every path, success, error or a closed producer
     (`take_callback`, `rust/src/ffi/producer/callback.rs:185-194`, called first by
     `delivery_callback`, `rust/src/ffi/producer/mod.rs:1800-1816`, both at `3f8a5bc6`). Build the
-    `ProducerRecord_t` first, then `Callback_new_err`, then send, as Python does
+    `ProducerRecord_t` first, then `Callback_new_async_err`, then send, as Python does
     (`python/_confluentkafka.c:1680-1702`, `:1780-1830` at `3f8a5bc6`), so no path holds a
     `Callback_t` that no send consumed. If the record cannot be built, no `Callback_t` exists and
-    the record's state was never registered: release it at once. If `Callback_new_err` fails, no
+    the record's state was never registered: release it at once. If `Callback_new_async_err` fails, no
     handle exists: release the state and destroy the record. Never share one across records:
     `self_` is the only per-record identity, and `callback_id` appears only when the callback
     fires.
@@ -987,12 +1057,14 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     no captured public record (DoD §10).
 
 **Why:** the floor (netstandard2.0/net462) has no function pointers or `UnmanagedCallersOnly`, so a
-rooted Cdecl delegate is the only portable mechanism, as in confluent-kafka-dotnet. `self_` is
-the only per-record identity, so the binding needs one `Callback_t` per record (decision 10). The
-order is Java's (`ProducerBatch`: value set, callbacks, then `done()`) and Python's (`_complete`:
-the callback, then `complete_record`) (decision 36). Every callback now runs on a thread the
-binding chooses (the Decision above), never on a native thread of the core's, so the
-foreign-thread rules are gone; the no-throw rule stays because the frame below is still Rust.
+rooted Cdecl delegate is the only portable mechanism, as in confluent-kafka-dotnet. The
+synchronous handle is Java's `onCompletion` called where the producer completes the record: no
+queue push, notify, drain, thread hop or report per record, and the record's opaque carries its
+identity (M27/P3). A mock's asynchronous form has only `self_` for that, so it needs one
+`Callback_t` per record (decision 10). The order is Java's (`ProducerBatch`: value set, callbacks,
+then `done()`) and Python's (`_complete`: the callback, then `complete_record`) (decision 36). A
+real producer's delivery callback runs on the core's thread, as Java's on its I/O thread; the
+no-throw rule matters most there, since the frame below is Rust.
 
 **Anti-patterns:**
 
@@ -1002,8 +1074,10 @@ foreign-thread rules are gone; the no-throw rule stays because the frame below i
     double free.
   - Freeing `self_` when the send call returned an error (the callback may still fire: a
     use-after-free), or never freeing it after destroy (a leak).
-  - Destroying a `Callback_t` after the send was reached (a double free: the send consumed it),
-    creating it before the record is built, or one `Callback_t` for several records.
+  - On a mock, destroying a per-record `Callback_t` after the send was reached (a double free: the
+    send consumed it), creating it before the record is built, or one asynchronous `Callback_t` for
+    several records. On a real producer, a `Callback_t` per record, or reading `metadata` or
+    `error` after the trampoline returned (a completion handed to the chain copies them first).
   - Completing the future before the user callback runs (decision 36), or skipping the callback
     because no awaiter is left.
   - Reporting a throwing callback only to `Trace`, or only through `local_callback`
@@ -1023,24 +1097,29 @@ foreign-thread rules are gone; the no-throw rule stays because the frame below i
     later (a record appended before `maybeAddPartition` fails, BH:38221-38225), it fires once.
   - `ErrorNext(e)`: the same instance reaches the callback, and `Get` throws an
     `ExecutionException` whose `InnerException` is that instance (decision 15).
-  - A throwing user callback: reported through `local_callback` (the future keeps the record's
-    outcome), one `Trace.TraceError` seen by a `TraceListener`, and the other records unaffected.
+  - A throwing user callback: reported through `local_callback` on a mock, stored in `out_err` on
+    a real producer (the future keeps the record's outcome), one `Trace.TraceError` seen by a
+    `TraceListener`, and the other records unaffected.
   - Aggressive GC while sends are in flight does not collect a delegate.
   - `GCHandle` balance: after a burst and `Dispose`, every per-record state is collectable (no
     leak), and none is freed early (no crash under GC stress).
   - Allocation budget (DoD §10): the plain `Send` and the callback `Send`, each budget set from a
     measurement, its sensitivity checked by injecting a second per-send allocation.
 
-**The async delivery callback (M19/P1, ledger 47).** `IAsyncCallback` uses the sync
-callback's per-record `Callback_t` and `self` `GCHandle`; nothing else crosses the boundary.
-The trampoline copies the borrowed metadata and error before it returns, calls the callback on
-the pump, and does not wait for its `Task`. Each step after the `Task` ends runs on the pump:
-report through `kafka_producer_Producer__set_callback_result` (`NULL`, or a `local_callback`
-error whose opaque is the exception's `GCHandle`); complete the record's future; handle the
-next queued completion, whatever its callback. A completion queued behind a running async
-callback is copied by the trampoline and reported when its turn comes. Exactly one report per
-callback, on every path. A report after teardown is skipped: destroy has already completed it
-as success.
+**The async delivery callback (M19/P1, ledger 47; M27/P3).** On `AsyncKafkaProducer`
+`IAsyncCallback` uses the producer's synchronous `Callback_t` and the record's opaque, as every
+send does; nothing else crosses the boundary. The trampoline copies the borrowed metadata and
+error, hands the record to the chain and returns: the chain is marked running and the callback
+posted to the pump, which calls it and does not wait for its `Task`. While the `Task` runs, every
+later completion that reaches the trampoline is copied and queued behind it, whatever its
+callback, in completion order. Each step after the `Task` ends runs on the pump: trace a fault or a
+cancel once; complete the record's future; handle the next queued completion, its user callback
+then its future. Nothing is reported: the core counted each record done when the trampoline
+returned, so `Flush`, commit, abort and `Close` wait for the chain themselves (§A7).
+`AsyncMockProducer` keeps the per-record `Callback_t`; there the first step reports through
+`kafka_producer_Producer__set_callback_result` (`NULL`, or a `local_callback` error whose opaque
+is the exception's `GCHandle`), exactly once per callback, on every path, and a report after
+teardown is skipped: destroy has already completed it as success.
 
 ---
 
@@ -1071,12 +1150,20 @@ dispatcher (the old Option B) are both gone with the pre-`0035d9ff` ABI.
     wakes on its own thread.
   - **In-callback rules** (Python's, plan §3.1 fact 3), on `KafkaProducer` and
     `AsyncKafkaProducer` (the mocks: below), for a wait called from inside a delivery callback: on
-    the `CompletionThread`, or, from an `IAsyncCallback`, after an `await` too, through an
+    the `CompletionThread`; on the core's thread running a synchronous delivery callback of this
+    producer, through a `[ThreadStatic]` marker holding the producer's `DeliveryReporter`,
+    compared by reference (so a call to producer B inside producer A's callback is not in one of
+    B's), set around the user callback and the future's completion and restored after, so a
+    `KafkaFuture` action counts too; or, from an `IAsyncCallback`, after an `await` too, through an
     `AsyncLocal<bool>` flag set around `OnCompletion` and restored to its previous value when it
     returns, never to a constant: a synchronous method's `AsyncLocal` write changes its caller's
     context, so a nested call that reset it would clear the outer callback's flag (Python's
     `_in_async_callback`, `python/confluent_kafka/producer/async_producer.py:138-139`, `:597-601`
-    at `851c8d95`; ledger 80, pick 4):
+    at `851c8d95`; ledger 80, pick 4). The core's thread includes the task of the producer's on
+    which the core refuses a record the async `Send` queued (BH:57398-57416): the marker is set
+    there, so these rules apply, where Java runs that callback inside `send` (a recorded deviation,
+    `dotnet/CLAUDE.md` §4 delivery callback, **Which outcomes fire it**; the exception below is only
+    for a callback inside this thread's own `Send`):
       - `Flush` throws at once a `KafkaException` with Java's message "KafkaProducer.flush()
         invocation inside a callback is not permitted because it may lead to deadlock."
         (`KafkaProducer.java:1299-1300`), after writing that message once to `Trace.TraceError`, as
@@ -1109,36 +1196,59 @@ dispatcher (the old Option B) are both gone with the pre-`0035d9ff` ABI.
         callback's own report without a bound. That is a recorded deviation from Java's and
         Python's mocks, which only a `_cb` form that skips the report wait would remove.
       - A queued wait waits at most `max.block.ms` (read from the config dictionary, default
-        60000): from a sync callback `PartitionsFor` and the five transaction operations, whose
-        completion is queued behind the callback that waits; from an async callback after an
+        60000): from a sync callback (on the `CompletionThread` or the core's thread)
+        `PartitionsFor` and the five transaction operations, whose answer can need the thread the
+        callback blocks (the drain, or the I/O task, BH:4234-4237); from an async callback after an
         `await`, a commit or an abort, which waits for the callback's own report
         (`with_txn_control_cb` passes `in_callback = false`, `rust/src/ffi/producer/mod.rs:992`
         at `851c8d95`). It then throws Kafka's `TimeoutException`
         (`Confluent.Kafka.Common.Errors`, id 7; ledger 79 5d; Python's `KafkaTimeoutError`,
         `python/confluent_kafka/producer/_base.py:470-472`), not the
-        `Confluent.Kafka.TimeoutException` of the core's -5. The message is
-        Python's: from a sync callback
-        "Timeout expired after {ms}ms while awaiting {operation} from a send() callback, which
-        blocks the producer's completion thread" (`_base.py:130-134`); from an async callback
-        "Timeout expired after {ms}ms while awaiting {operation} from an async send() callback,
-        whose own report it waits for" (`async_producer.py:150-152`). The operation may still
-        take effect after the timeout.
+        `Confluent.Kafka.TimeoutException` of the core's -5. From a sync callback the message
+        is "Timeout expired after {ms}ms while awaiting {operation} from a send() callback, which
+        blocks the producer thread it runs on" (Python's `_base.py:130-134` ends "…which blocks the
+        producer's completion thread", the one thread its callbacks run on); from an async callback
+        it is Python's "Timeout expired after {ms}ms while awaiting {operation} from an async send()
+        callback, whose own report it waits for" (`async_producer.py:150-152`). The operation may
+        still take effect after the timeout.
       - `Close` from a callback overrides a non-zero timeout to 0, with Java's warning
         ("Overriding close timeout … to 0 ms in order to prevent useless blocking due to
         self-join …"), queues `close_with_timeout_cb(0)`, and leaves the teardown to the
-        `CompletionThread` after its drain (`dotnet/CLAUDE.md` §4 **Close/Dispose**).
+        `CompletionThread` after its drain, once the delivery chain has finished
+        (`dotnet/CLAUDE.md` §4 **Close/Dispose**).
+  - **Not in a callback: a callback run inside this thread's own `Send`** (a record the core refuses
+    there, the blocking `Send` or the async `Send`'s inline try), as Java's `doSend` runs it on the
+    caller and the core does not count it (`rust/src/ffi/producer/callback.rs:377-389`). The send
+    pushes its state on a per-thread stack around the native call, and the marker is not set for
+    that state (`DeliveryState.cs` `IsBeingSentHere`), unless the thread was already in a callback of
+    this producer (a `Send` called from a callback on its thread, or from an `IAsyncCallback` after an
+    `await`): the marker, and the `AsyncLocal` flag, are kept (`DeliveryState.cs` `ArriveSync` restores
+    the outer one), as the core keeps its own (`callback.rs:390-395`) and as Java's nested `doSend`
+    runs on its I/O thread, so the three rules above still apply there. Otherwise none of them applies: `Flush`
+    flushes, the waits have no `max.block.ms` bound, and `Close` / `Dispose` closes the core producer
+    with its own timeout and no warning, then leaves the teardown to the `CompletionThread`, whose
+    last loop runs it once no call is in flight, so after the outer `Send` returned (that teardown
+    waits for the calls in flight, the outer `Send` among them).
   - **Which waits wait for the delivery reports** (`ReportWait`,
     `rust/src/ffi/producer/mod.rs:482-509` at `851c8d95`): `Close`, timed or not, always,
     without a bound; `Flush`, `CommitTransaction` and `AbortTransaction` when they succeed;
-    `InitTransactions`, `BeginTransaction` and `SendOffsetsToTransaction` never.
-  - **No own-thread guard** (decision 39). A `Get()` on the `CompletionThread` for a future that
-    only that thread can complete waits, as in Java and Python; `Get(TimeSpan)` and
+    `InitTransactions`, `BeginTransaction` and `SendOffsetsToTransaction` never. On a real
+    producer, whose delivery callback reports nothing, the same calls wait instead for the
+    delivery chain (the completions handed to it behind an `IAsyncCallback`,
+    `DeliveryReporter.WhenHandedFinished`), up to the count read once the core's operation
+    completed, so new completions cannot keep the wait going: `Close` before its teardown, without
+    a bound; `Flush`, commit and abort after the core's operation succeeded, bounded as their own
+    wait (`max.block.ms` inside a callback).
+  - **No own-thread guard** (decision 39). A `Get()` on the `CompletionThread`, or inside a
+    delivery callback on the core's I/O task, for a future that only that thread can complete
+    waits, as in Java and Python; `Get(TimeSpan)` and
     `Get(CancellationToken)` end as usual.
   - Cancellation is best-effort: a token never cancels the operation. `Get(token)` ends only the
     caller's wait; the `Send` token ends the first stage only at the hand-over (§A1, ledgers 19
     and 71).
   - `Close` / `Dispose` order: `dotnet/CLAUDE.md` §4 **Close/Dispose** (refuse new calls, close,
-    join the `CompletionThread`, wait for in-flight uses, destroy on the closing thread).
+    wait for the delivery chain, join the `CompletionThread`, wait for in-flight uses, destroy on
+    the closing thread).
 
 **Why:** Java completes a record's future on its I/O thread and never runs callbacks on the
 thread that calls `flush()`; the `_cb` forms plus a managed wait give exactly that, and Python
@@ -1155,8 +1265,9 @@ from stalling every later completion.
     calling callback's own report. It completes the pending sends and returns (above).
   - A TCS without `RunContinuationsAsynchronously`; awaiting user code on the
     `CompletionThread`; letting a user exception escape into the drain loop.
-  - A sync wait from a callback with no `max.block.ms` deadline: it can never complete, because its
-    `cb` is queued behind the callback that waits.
+  - A sync wait from a callback with no `max.block.ms` deadline: it may never complete, because what
+    it waits for can need the thread the callback blocks (its `cb` queued behind the callback on
+    the `CompletionThread`, or the I/O task the callback runs on).
   - Destroying the producer inside `__execute_callbacks`, or before the `CompletionThread` is
     joined; holding a managed lock across a P/Invoke the `cb` needs.
   - An own-thread `Get()` guard (decision 39 removed D9).
@@ -1168,9 +1279,11 @@ from stalling every later completion.
     on both flavors, and run no delivery callback on the caller's thread.
   - The in-callback rules, on `KafkaProducer` and `AsyncKafkaProducer`, from a sync callback
     and from an async one after an `await`: `Flush` throws Java's message; a queued wait ends
-    after `max.block.ms` with Kafka's `TimeoutException` and the matching Python
-    message (a short `max.block.ms` in the test); `Close` returns at once and the teardown runs
-    after the drain. On the mocks, the mock rules in the `Flush` bullet above. A mock's `Flush`
+    after `max.block.ms` with Kafka's `TimeoutException` and the message above (a short
+    `max.block.ms` in the test); `Close` returns at once and the teardown runs after the drain. A
+    sync `KafkaProducer` reaches a callback on the core's thread only with a broker
+    (`ProducerInCallbackBrokerTests`); without one, its refused record's callback runs inside
+    `Send`, where the calls are ordinary and `Close` tears down once `Send` returned. On the mocks, the mock rules in the `Flush` bullet above. A mock's `Flush`
     from a callback the core cannot see completes every pending send and returns at once, with no
     `max.block.ms` wait and no `TimeoutException`; the completed sends' delivery callbacks run after
     the calling callback returns.

@@ -78,9 +78,12 @@ public interface IProducer<TKey, TValue> : IDisposable
     /// has been successfully initialized, this method should no longer be used.
     /// </para>
     /// <para>
-    /// Called from inside a delivery callback, it waits at most <c>max.block.ms</c>, then throws a
-    /// <see cref="Common.Errors.TimeoutException"/>, because its completion is queued behind the callback that
-    /// waits; the operation may still take effect. The same holds for the other four transaction methods. On a
+    /// Called from inside a delivery callback that runs on the producer's own thread (its I/O thread), it waits at
+    /// most <c>max.block.ms</c>, then throws a
+    /// <see cref="Common.Errors.TimeoutException"/>, because what it waits for needs the thread the callback
+    /// blocks; the operation may still take effect. The same holds for the other four transaction methods. From a
+    /// callback run inside <c>Send</c>, for a record refused there, it is an ordinary call, as in Java, unless that
+    /// <c>Send</c> was itself called from a delivery callback of this producer (see <see cref="ICallback"/>). On a
     /// <see cref="MockProducer{TKey, TValue}"/>, called from a delivery callback, each of the five completes, as
     /// Java's mock does.
     /// </para>
@@ -105,8 +108,9 @@ public interface IProducer<TKey, TValue> : IDisposable
     /// </summary>
     /// <remarks>
     /// The core first hands over the records already sent, so this call can wait, where Java's returns at once;
-    /// called from inside a delivery callback it times out after <c>max.block.ms</c>, except on a
-    /// <see cref="MockProducer{TKey, TValue}"/> (see <see cref="InitTransactions"/>).
+    /// called from inside a delivery callback on the producer's own thread it times out after
+    /// <c>max.block.ms</c>, except on a <see cref="MockProducer{TKey, TValue}"/> (see
+    /// <see cref="InitTransactions"/>).
     /// </remarks>
     /// <exception cref="IllegalStateException">No <c>transactional.id</c> has been configured,
     /// <see cref="InitTransactions"/> has not yet been invoked, or the producer is closed.</exception>
@@ -295,8 +299,9 @@ public interface IProducer<TKey, TValue> : IDisposable
 
     /// <summary>
     /// Java's <c>send(record, callback)</c>: <see cref="Send(ProducerRecord{TKey, TValue})"/>, and
-    /// <paramref name="callback"/> runs on the producer's completion thread when the send completes, before
-    /// the returned future's <see cref="KafkaFuture{T}.Get()"/> returns or throws.
+    /// <paramref name="callback"/> runs on a thread of the producer's when the send completes (inside <c>Send</c>
+    /// for a record refused there), before the returned future's <see cref="KafkaFuture{T}.Get()"/> returns or
+    /// throws.
     /// </summary>
     /// <remarks>
     /// A <see langword="null"/> <paramref name="callback"/> means no callback: the record is sent as
@@ -379,8 +384,11 @@ public interface IProducer<TKey, TValue> : IDisposable
     /// <see cref="TimeSpan.Zero"/> means do not wait for pending send requests to complete.
     /// </param>
     /// <remarks>
-    /// Called from inside a delivery callback it does not block: it closes as for
-    /// <see cref="TimeSpan.Zero"/>, and the producer is torn down after the callback returns.
+    /// Called from inside a delivery callback on the producer's own thread it does not block: it closes as for
+    /// <see cref="TimeSpan.Zero"/>, and the producer is torn down after the callback returns. From one run inside
+    /// <c>Send</c>, for a record refused there, it closes with its own timeout, as Java's does there, and the
+    /// producer is torn down once that <c>Send</c> returns, unless that <c>Send</c> was itself called from a
+    /// delivery callback of this producer.
     /// A <c>Send</c> whose record is still waiting for metadata or buffer memory when the producer
     /// closes fails with the <see cref="KafkaException"/> "Producer closed while send in progress" or,
     /// for buffer memory, "Producer closed while allocating memory". Its delivery callback does not run.

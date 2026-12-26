@@ -595,7 +595,7 @@ public sealed class PublicProducerTransactionTests
         Assert.Equal(7, error.Code);
         Assert.Equal(
             $"Timeout expired after {MaxBlockMs}ms while awaiting {operationName} from a send() callback, which " +
-            "blocks the producer's completion thread",
+            "blocks the producer thread it runs on",
             error.Message);
         Assert.InRange(elapsedMs, MaxBlockMs - 50, (long)Deadline.TotalMilliseconds);
     }
@@ -843,7 +843,7 @@ public sealed class PublicProducerTransactionTests
                 Assert.Equal(7, error.Code);
                 Assert.Equal(
                     $"Timeout expired after {MaxBlockMs}ms while awaiting {timedOutOperation} from a send() callback, " +
-                    "which blocks the producer's completion thread",
+                    "which blocks the producer thread it runs on",
                     error.Message);
                 Assert.InRange(elapsedMs, MaxBlockMs - 50, (long)Deadline.TotalMilliseconds);
             }

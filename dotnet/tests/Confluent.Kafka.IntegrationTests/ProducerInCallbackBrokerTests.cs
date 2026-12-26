@@ -132,7 +132,7 @@ public sealed class ProducerInCallbackBrokerTests
         KafkaTimeoutException error = Assert.IsType<KafkaTimeoutException>(timedOut);
         Assert.Equal(
             $"Timeout expired after {MaxBlockMs}ms while awaiting EndTxn(true) from a send() callback, which blocks " +
-            "the producer's completion thread",
+            "the producer thread it runs on",
             error.Message);
         Assert.InRange(elapsedMs, MaxBlockMs - 50, (long)s_deadline.TotalMilliseconds);
     }
