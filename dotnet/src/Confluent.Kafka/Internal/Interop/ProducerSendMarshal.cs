@@ -86,7 +86,7 @@ internal static unsafe class ProducerSendMarshal
                     }
 
                     sent = true;
-                    DeliveryState? previous = DeliveryState.Sending(state);
+                    DeliveryState.Sending(state);
                     try
                     {
                         return NativeMethods.ProducerSendWithCallback(
@@ -94,7 +94,7 @@ internal static unsafe class ProducerSendMarshal
                     }
                     finally
                     {
-                        DeliveryState.Unsending(previous);
+                        DeliveryState.Unsending();
                     }
                 }
                 finally
@@ -150,14 +150,14 @@ internal static unsafe class ProducerSendMarshal
                 return false;
             }
 
-            DeliveryState? previous = DeliveryState.Sending(state);
+            DeliveryState.Sending(state);
             try
             {
                 NativeMethods.ProducerSendWithCallbackCb(producer, nativeRecord, syncCallback, IntPtr.Zero, handOver, opaque);
             }
             finally
             {
-                DeliveryState.Unsending(previous);
+                DeliveryState.Unsending();
             }
         }
         finally

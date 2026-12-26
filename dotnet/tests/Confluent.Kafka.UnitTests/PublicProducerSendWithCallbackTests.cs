@@ -255,11 +255,11 @@ public sealed class PublicProducerSendWithCallbackTests
             try
             {
                 KafkaFuture<RecordMetadata> future = null!;
-                string? sendThread = null;
+                int sendThread = -1;
                 TestTimeout.Run(
                     () =>
                     {
-                        sendThread = Thread.CurrentThread.Name;
+                        sendThread = Environment.CurrentManagedThreadId;
                         future = producer.Send(Record(topic), callback);
                     },
                     s_deadline);
@@ -267,7 +267,7 @@ public sealed class PublicProducerSendWithCallbackTests
                 await callback.WaitForFirst(s_deadline);
 
                 // Refused inside Send, on the caller's thread.
-                Assert.Equal(sendThread, callback.LastThreadName);
+                Assert.Equal(sendThread, callback.LastThreadId);
             }
             finally
             {
@@ -320,11 +320,11 @@ public sealed class PublicProducerSendWithCallbackTests
         try
         {
             KafkaFuture<RecordMetadata> future = null!;
-            string? sendThread = null;
+            int sendThread = -1;
             TestTimeout.Run(
                 () =>
                 {
-                    sendThread = Thread.CurrentThread.Name;
+                    sendThread = Environment.CurrentManagedThreadId;
                     future = first.Send(Record(prefix + "1"), outer);
                 },
                 s_deadline);
@@ -345,8 +345,8 @@ public sealed class PublicProducerSendWithCallbackTests
             }
 
             // Each refused inside its Send, nested on the caller's thread.
-            Assert.Equal(sendThread, outer.ThreadName);
-            Assert.Equal(sendThread, middle.ThreadName);
+            Assert.Equal(sendThread, outer.ThreadId);
+            Assert.Equal(sendThread, middle.ThreadId);
             (RecordMetadata metadata, Exception? delivered) = Assert.Single(last.Calls());
             Assert.Equal(prefix + "3", metadata.Topic());
             Assert.Same(FutureAssert.Unwrapped(thirdOutcome), delivered);
@@ -488,14 +488,14 @@ public sealed class PublicProducerSendWithCallbackTests
             _callback = callback;
         }
 
-        internal string? ThreadName { get; private set; }
+        internal int ThreadId { get; private set; } = -1;
 
         internal KafkaFuture<RecordMetadata> Nested(TimeSpan deadline) =>
             _nested.Task.Wait(deadline) ? _nested.Task.Result : throw new XunitException("the nested send never ran");
 
         public void OnCompletion(RecordMetadata metadata, Exception? exception)
         {
-            ThreadName = Thread.CurrentThread.Name;
+            ThreadId = Environment.CurrentManagedThreadId;
             try
             {
                 _nested.TrySetResult(_producer.Send(_record, _callback));

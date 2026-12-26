@@ -173,11 +173,11 @@ public sealed class PublicSyncProducerKafkaFutureTests
         try
         {
             KafkaFuture<RecordMetadata> future = null!;
-            string? sendThread = null;
+            int sendThread = -1;
             TestTimeout.Run(
                 () =>
                 {
-                    sendThread = Thread.CurrentThread.Name;
+                    sendThread = Environment.CurrentManagedThreadId;
                     future = producer.Send(
                         new ProducerRecord<byte[], byte[]>(ApiTopic, value: Encoding.UTF8.GetBytes("v")), callback);
                 },
@@ -198,7 +198,7 @@ public sealed class PublicSyncProducerKafkaFutureTests
             // metadata.
             Assert.Equal(1, callback.Count);
             Assert.Same(failure, callback.Exception);
-            Assert.Equal(sendThread, callback.ThreadName);
+            Assert.Equal(sendThread, callback.ThreadId);
             RecordMetadata placeholder = callback.Metadata ?? throw new XunitException("the callback saw null metadata");
             Assert.Equal(ApiTopic, placeholder.Topic());
             Assert.Equal(-1, placeholder.Partition());

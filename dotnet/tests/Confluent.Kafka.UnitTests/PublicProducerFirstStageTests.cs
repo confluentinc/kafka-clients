@@ -354,12 +354,15 @@ public sealed class PublicProducerFirstStageTests
 
         internal string? LastThreadName { get; private set; }
 
+        internal int LastThreadId { get; private set; } = -1;
+
         public void OnCompletion(RecordMetadata metadata, Exception? exception)
         {
             lock (_calls)
             {
                 _calls.Add((metadata, exception));
                 LastThreadName = Thread.CurrentThread.Name;
+                LastThreadId = Environment.CurrentManagedThreadId;
             }
 
             _first.TrySetResult(true);

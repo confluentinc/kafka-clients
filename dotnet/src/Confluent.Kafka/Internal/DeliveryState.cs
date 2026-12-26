@@ -57,10 +57,15 @@ internal class DeliveryState
     [ThreadStatic]
     private static DeliveryReporter? s_inSyncCallbackOf;
 
-    // The state this thread is sending through the synchronous callback: a record the core refuses inside that send
-    // runs its callback here, which is not a callback of the producer's, as Java's doSend runs it on the caller.
+    // The states this thread is sending through the synchronous callback, the innermost last: a record the core
+    // refuses inside that send runs its callback here, which is not a callback of the producer's, as Java's doSend runs
+    // it on the caller. A send nests in another through a callback; the stack is per thread, so a send allocates
+    // nothing for it.
     [ThreadStatic]
-    private static DeliveryState? s_sending;
+    private static DeliveryState?[]? s_sending;
+
+    [ThreadStatic]
+    private static int s_sendingDepth;
 
     private static readonly Action<Task, object?> s_onAsyncCallbackEnded = OnAsyncCallbackEnded;
 
@@ -135,19 +140,41 @@ internal class DeliveryState
         FreeError(outErr);
     }
 
-    // Marks `state` as the one this thread sends until Unsending, which restores what it returns.
-    internal static DeliveryState? Sending(DeliveryState state)
+    // Marks `state` as the one this thread sends until Unsending, nested in the sends it was already in.
+    internal static void Sending(DeliveryState state)
     {
-        DeliveryState? previous = s_sending;
-        s_sending = state;
-        return previous;
+        DeliveryState?[] stack = s_sending ??= new DeliveryState?[4];
+        if (s_sendingDepth == stack.Length)
+        {
+            Array.Resize(ref stack, stack.Length * 2);
+            s_sending = stack;
+        }
+
+        stack[s_sendingDepth++] = state;
     }
 
-    internal static void Unsending(DeliveryState? previous) => s_sending = previous;
+    internal static void Unsending()
+    {
+        s_sending![--s_sendingDepth] = null;
+    }
 
-    // Whether this thread is inside a send of the producer whose chain is `reporter`.
-    internal static bool SendingFor(DeliveryReporter reporter) =>
-        s_sending is { } sending && ReferenceEquals(sending._reporter, reporter);
+    // Whether this thread is inside a send of the producer whose chain is `reporter`, at any depth.
+    internal static bool SendingFor(DeliveryReporter reporter)
+    {
+        DeliveryState?[]? stack = s_sending;
+        for (int i = s_sendingDepth - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(stack![i]!._reporter, reporter))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Whether this thread's innermost send is this state's: a refusal inside it.
+    private bool IsBeingSentHere() => s_sendingDepth > 0 && ReferenceEquals(s_sending![s_sendingDepth - 1], this);
 
     internal static void DestroyFuture(IntPtr future)
     {
@@ -425,8 +452,8 @@ internal class DeliveryState
     }
 
     // The callback runs here, then the future completes, as Java's ProducerBatch fires its thunks before done(), unless
-    // the chain takes it. A throw is stored in `outErr`: the core logs it, or the send that refused the record fails
-    // with it.
+    // the chain takes it; the future's actions run here too, so they are in a callback as well. A throw is stored in
+    // `outErr`: the core logs it, or the send that refused the record fails with it.
     private void ArriveSync(IntPtr metadata, IntPtr error, ref IntPtr outErr)
     {
         // Borrowed for the call, so copied whoever runs the callback.
@@ -438,7 +465,7 @@ internal class DeliveryState
 
         IntPtr report = IntPtr.Zero;
         DeliveryReporter? outer = s_inSyncCallbackOf;
-        if (!ReferenceEquals(s_sending, this))
+        if (!IsBeingSentHere())
         {
             s_inSyncCallbackOf = _reporter;
         }
@@ -456,18 +483,12 @@ internal class DeliveryState
                     report = ReportOf(thrown, CallbackThrew);
                 }
             }
-        }
-        finally
-        {
-            s_inSyncCallbackOf = outer;
-        }
 
-        try
-        {
             CompleteFuture();
         }
         finally
         {
+            s_inSyncCallbackOf = outer;
             outErr = report;
             Release();
         }
