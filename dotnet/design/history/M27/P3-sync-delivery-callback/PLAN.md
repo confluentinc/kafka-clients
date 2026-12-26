@@ -2,7 +2,8 @@
 
 Status: agreed 2026-12-26 (production change). Actor and Critic number: N=140. Decisions: option B of §4; the test
 edits of §8, option A; the rule and public-doc texts of §7 drafted by the Actor in the last stage, after the local
-performance runs, and committed once you approve their wording.
+performance runs, and committed once you approve their wording. Amended 2026-12-26, after the Actor's first run: defect 6
+(§6) and the handling of the sync tests that can no longer reach a callback on the core's thread without a broker (§8).
 
 Branch `dev_prashah_m27_dotnet_perf`, on top of Stage 2 (`108dd0291`). References: `e9fba170d` (sync
 `KafkaProducer`) and `fb2ec7ab4` (`AsyncKafkaProducer`) on `dev_prashah_dotnet_sync_callback_experiment`. They apply to
@@ -419,7 +420,9 @@ t2 B's Task ends → its end runs on the pump → finished → teardown runs →
   The core's own log line ("Error executing user-provided callback …", cb.rs:479-505) is not written: its call already
   returned.
 - **Close.** §4.7. One contract change: a `Close` whose token fires while a refused record's callback runs on the core's
-  submission task no longer waits for that callback (found by `PublicSerializerDisposalTests`, §8).
+  submission task no longer waits for that callback (found by `PublicSerializerDisposalTests`, §8). A `Close` from a
+  callback that runs inside this thread's own `Send` (a refused record) closes as Java's `close()` does there and leaves
+  the teardown until that `Send` returns (§6 defect 6).
 - **Calls from inside a callback** ("in a callback" = in a synchronous callback of this producer on the I/O task, on the
   pump, or in an `IAsyncCallback`):
   - `Flush` throws Java's "KafkaProducer.flush() invocation inside a callback is not permitted because it may lead to
@@ -453,6 +456,27 @@ Found by running the unit tests with the two commits applied (§8) and by readin
    NP:389-394), where nothing removes it. Fix: `KeepAfterFailure` does nothing for a released state.
 5. **Constructor order.** The handle is made after the completion thread started (NP:99-101 + `e9fba170d`); a failing
    `Callback_new_err` would leave the thread running. Fix: make the handle first.
+6. **`Close` from a callback inside this thread's own `Send` deadlocks** (found by the Actor's first run, 2026-12-26). A
+   record the core refuses inside a blocking `Send` (or the async `Send`'s inline try) runs its callback inside that call,
+   on the caller's thread, and that is not "in a callback" (cb.rs:377-385; defect 3). A `Close` (or `Dispose`) there takes
+   the ordinary path, whose `TearDown` waits until no call is in flight (`WaitForTheCompletions`, `_uses.WaitForNone`,
+   NP:1313-1321). The outer `Send` is one, and it waits for the callback, which waits for `Close`: a circle. Today it
+   cannot happen, because that callback is queued and runs after `Send` returned. Java's `close()` there works.
+
+   ```
+   Send(record)                (calls running = 1)
+     └─ callback (inside Send)
+          └─ Close(): close ✓ → stop the completion thread ✓ → wait for calls running = 0 ✗ (Send is one)
+   ```
+
+   Fix: such a `Close` refuses new calls and closes the core producer as Java's `close()` does there (its own timeout; no
+   zero-timeout override and no warning, as this is not the I/O thread), then hands the teardown to the completion thread
+   with `RequestTeardown(TearDown)` and returns. That thread's last loop already waits until no call is in flight
+   (CT:268-290), so the teardown (free the native producer, dispose the serializers) runs right after the outer `Send`
+   returns. This is the path a `Close` from a callback already takes (NP:1220-1256); the core refuses a destroy inside a
+   call anyway. Visible difference: that `Close` returns before the teardown has finished; from then on every call throws
+   the closed producer's `IllegalStateException`, as usual. The "inside this thread's own `Send`" test reuses defect 3's
+   thread-static (the state being sent).
 
 ## 7. Rules and public docs this change departs from
 
@@ -496,9 +520,9 @@ applied, 45 more fail:
 |---|---|---|---|
 | ABI | `NativeAbiConformanceTests.EveryDllImport_MatchesTheGeneratedHeader` (1) | §6 defect 1 | fix the code; test unchanged |
 | P/Invoke count | `NativeMethodsPrelinkTests.TheSweepFindsEveryDllImport` (1) | expects 1027 `DllImport`s, now 1031 | update the expected count |
-| In-callback waits | `PublicProducerInCallbackTests.PartitionsFor_FromADeliveryCallback_…` (6), `PublicProducerTransactionTests.TransactionCall_FromASyncDeliveryCallback_EndsAfterMaxBlockMs` (10) | §6 defect 2 (hang), then the callback-thread name | fix the code; update the thread-name assertions |
-| Callback thread name | `PublicProducerInCallbackTests` Close/Flush (8), `PublicProducerSendWithCallbackTests` `Send_WaitingForMetadata_…` (2) and `SyncSend_FromADeliveryCallback_…` (2), `PublicProducerFirstStageTests` (1), `PublicSyncProducerKafkaFutureTests` (1) | assert `confluent-kafka-producer-completion` / `-pump`; now `null` (I/O task) or the caller's thread | update to the new thread |
-| Held completion thread | `PublicProducerUnfinishedSendTests` (5) | hold the completion thread to keep a send unfinished; it no longer gates completion | hold the send unfinished another way, e.g. block inside the user callback |
+| In-callback waits | `PublicProducerInCallbackTests.PartitionsFor_FromADeliveryCallback_…` (6), `PublicProducerTransactionTests.TransactionCall_FromASyncDeliveryCallback_EndsAfterMaxBlockMs` (10) | §6 defect 2 (hang), then the callback-thread name | **async** cases: fix the code; update the thread-name assertions. **sync** cases: see the next paragraph |
+| Callback thread name | `PublicProducerInCallbackTests` Close/Flush (8), `PublicProducerSendWithCallbackTests` `Send_WaitingForMetadata_…` (2) and `SyncSend_FromADeliveryCallback_…` (2), `PublicProducerFirstStageTests` (1), `PublicSyncProducerKafkaFutureTests` (1) | assert `confluent-kafka-producer-completion` / `-pump`; now `null` (I/O task) or the caller's thread | update to the new thread (the sync in-callback cases: next paragraph) |
+| Held completion thread | `PublicProducerUnfinishedSendTests` (5) | hold the completion thread to keep a send unfinished; it no longer gates completion | see the next paragraph |
 | Refusal runs inside `Send` | `PublicProducerSendWithCallbackTests.Callback_RunsBeforeTheFutureCompletes` (1), `AThrowingCallback_IsTracedOnce_…` (2) | the callback now runs inside `Send`; a throw now leaves `Send` | update to Java's contract |
 | Close and a callback on the submission task | `PublicSerializerDisposalTests.…ATokenThatFiresDuringClose` (1) | the contract change in §5 | update to the new contract |
 
@@ -508,6 +532,27 @@ callback chain (R1–R3) are expected to pass unchanged.
 
 **Decided (2026-12-26): option A.** The edits in the table are approved, each test checking what it checks today against
 the new contract. A test that fails for a reason not in the table is reported, not edited.
+
+**Amended 2026-12-26 (approved): the sync tests that cannot reach a callback on the core's thread without a broker.** A unit
+test has no broker, so the only way it makes a sync `KafkaProducer` fire a callback is a record refused inside `Send` (an
+unreachable broker), whose callback now runs inside `Send` and is not "in a callback" (defect 3). So:
+
+- `PublicProducerInCallbackTests` (Flush, Close, PartitionsFor) and
+  `PublicProducerTransactionTests.TransactionCall_FromASyncDeliveryCallback_EndsAfterMaxBlockMs`, **sync** cases: changed
+  to check Java's contract for a callback run inside `Send`: `Flush` flushes normally, `PartitionsFor` and the transaction
+  calls behave as ordinary calls, `Close` closes and the teardown runs after `Send` returns (defect 6). Their **async**
+  cases keep checking the in-callback rules: the async producer's refused record runs its callback on the core's
+  submission task, which counts as a callback.
+- The sync `KafkaProducer`'s in-callback rules from a callback on the core's thread (`Flush` throws Java's message,
+  `PartitionsFor` and the transaction calls end after `max.block.ms` with Kafka's `TimeoutException`, `Close` closes as for
+  a zero timeout): new broker-backed tests in `Confluent.Kafka.IntegrationTests` (they skip without Docker).
+- `PublicProducerUnfinishedSendTests`, the 5 sync tests: the four that test the future itself (`Cancel`, `Get` with a zero
+  timeout, `Get` with a token, the callback before the future) use `MockProducer(autoComplete: false)`, whose send stays
+  unfinished until `CompleteNext` (the mock keeps the queued path; the async versions of these tests already use the mock).
+  `ThenApply_OnASend_CompletesOnTheCompletionThread` changes to the new contract: on a real producer a refused send's
+  `ThenApply` runs inside `Send`, on the caller's thread. The mock's own completion-thread test stays.
+- `PublicSerializerDisposalTests`' sync close-from-a-callback case, if it uses the same vehicle: the same treatment as the
+  sync in-callback cases (Java's contract inside `Send`, defect 6).
 
 **New tests:**
 
@@ -521,7 +566,9 @@ the new contract. A test that fails for a reason not in the table is reported, n
   (example c);
 - §6: a call from a synchronous callback ends after `max.block.ms` (defect 2); producer B is not in a callback inside
   producer A's, and an inline refusal is not either (defect 3); a throwing callback during an inline refusal leaves no
-  kept state (defect 4).
+  kept state (defect 4); a `Close` from a callback inside `Send` returns, the producer is closed, and the teardown runs once
+  `Send` returned, on the sync and the async producer (defect 6);
+- the broker-backed tests above.
 
 **Other checks.** `dotnet format --verify-no-changes`; the net462 build (CL §7); `make -C dotnet perf-unit-test-dotnet`.
 
