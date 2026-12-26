@@ -37,7 +37,7 @@ namespace Confluent.Kafka.IntegrationTests;
 /// The producer's send against a broker: a record taken on the calling thread once its topic's metadata is
 /// cached, a record taken at once while another waits for a partition the topic does not have yet, the
 /// serialized sizes and timestamp a delivery reports, the record headers the broker receives, header classes of the
-/// user's own included, and the bytes a
+/// user's own included, with and without a timestamp, and the bytes a
 /// serializer's memory gives: an array slice, native memory freed once the record is taken, and an empty key or value
 /// kept apart from a null one.
 /// </summary>
@@ -230,6 +230,37 @@ public sealed class KafkaProducerBrokerTests
     }
 
     [SkippableFact]
+    public async Task Send_DeliversTheHeadersAndTheTimestamp_OfARecordWithBoth()
+    {
+        string topic = await TopicAsync();
+        using (KafkaProducer<byte[], byte[]> producer =
+            KafkaProducer<byte[], byte[]>.Create(Configs(), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer()))
+        {
+            RecordMetadata metadata = producer.Send(TimestampedHeadersRecord(topic)).Get(s_get);
+            Assert.Equal(0L, metadata.Offset());
+            Assert.Equal(s_timestamp, metadata.Timestamp());
+        }
+
+        AssertHeaders(s_headers, ConsumedHeaders(topic));
+    }
+
+    [SkippableFact]
+    public async Task AsyncSend_DeliversTheHeadersAndTheTimestamp_OfARecordWithBoth()
+    {
+        string topic = await TopicAsync();
+        await using (AsyncKafkaProducer<byte[], byte[]> producer =
+            await AsyncKafkaProducer<byte[], byte[]>.Create(Configs(), new AsyncByteArraySerializer(), new AsyncByteArraySerializer()))
+        {
+            AsyncKafkaFuture<RecordMetadata> future = await producer.Send(TimestampedHeadersRecord(topic));
+            RecordMetadata metadata = await future.Get(s_get);
+            Assert.Equal(0L, metadata.Offset());
+            Assert.Equal(s_timestamp, metadata.Timestamp());
+        }
+
+        AssertHeaders(s_headers, ConsumedHeaders(topic));
+    }
+
+    [SkippableFact]
     public async Task Send_DeliversUserHeadersGivenAddedAndAddedByTheSerializer()
     {
         string topic = await TopicAsync();
@@ -402,6 +433,15 @@ public sealed class KafkaProducerBrokerTests
     private static ProducerRecord<byte[], byte[]> HeadersRecord(string topic, IHeader[] headers) =>
         new ProducerRecord<byte[], byte[]>(
             topic, value: Encoding.UTF8.GetBytes("v"), key: Encoding.UTF8.GetBytes("k"), partition: 0, headers: headers);
+
+    private static ProducerRecord<byte[], byte[]> TimestampedHeadersRecord(string topic) =>
+        new ProducerRecord<byte[], byte[]>(
+            topic,
+            value: Encoding.UTF8.GetBytes("v"),
+            key: Encoding.UTF8.GetBytes("k"),
+            partition: 0,
+            timestamp: s_timestamp,
+            headers: HeadersOf(s_headers));
 
     private static ProducerRecord<byte[], byte[]> UserHeadersRecord(string topic)
     {
