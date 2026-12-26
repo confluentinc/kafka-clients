@@ -1256,6 +1256,16 @@ impl PerfTest {
                 None => {},
             }
         }
+        // EXPERIMENT (M27, not for merging): the .NET arms' producers use the
+        // operating system's socket buffer sizes (SOCKET_BUFFER_BYTES=-1; PerfV2
+        // maps it to librdkafka's 0, its own default), to see whether the Rust
+        // client's 128 KiB / 32 KiB defaults limit the cloud runs.
+        if matches!(
+            arm,
+            Arm::DotnetSyncRust | Arm::DotnetSyncLibrdkafka | Arm::DotnetAsyncRust | Arm::DotnetAsyncLibrdkafka
+        ) {
+            env.push(("SOCKET_BUFFER_BYTES".to_string(), "-1".to_string()));
+        }
         env
     }
 }
