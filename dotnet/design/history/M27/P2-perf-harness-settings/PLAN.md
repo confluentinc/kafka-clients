@@ -58,7 +58,7 @@ AFTER
   The consumers are not changed: they keep no socket setting, as today.
 ```
 
-Unset and -1 behave as in the C harness (`c/tests/perf_common.h:223-226`, `c/tests/perf_common.c:575-593`). The C
+Unset and -1 behave as in the C harness (`c/tests/perf_common.h:223-226`, `c/tests/perf_common.c:574-598`). The C
 harness accepts `0`; the .NET one refuses it, so the two producers can never get different buffers from one value.
 
 ## 5. Decision: an unset `SOCKET_BUFFER_BYTES` keeps the client defaults (option A, decided 2026-12-25)
@@ -105,8 +105,9 @@ PerformanceCommon (`Confluent.Kafka.PerformanceTests.csproj:53`). It is checked 
 
 ## 8. What could break
 
-- A bad `SOCKET_BUFFER_BYTES` (including `0`) now stops the harness at start with the error above. Before, it was
-  ignored.
+- A bad `SOCKET_BUFFER_BYTES` (including `0`) now stops the harness with the error above when it builds the
+  producer's config: in `MODE=producer` with `CREATE_TOPIC=True`, after the topic was deleted and recreated; in
+  `MODE=transactional`, before any topic work. Before, it was ignored.
 - `Confluent.Kafka.IntegrationTests` compiles `PerfEnv.cs`, so a compile error there would break that build too.
 - With option A, nothing changes for a cloud or local run that does not set `SOCKET_BUFFER_BYTES`.
 

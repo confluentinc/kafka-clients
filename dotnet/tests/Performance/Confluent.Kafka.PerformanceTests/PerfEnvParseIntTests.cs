@@ -24,8 +24,8 @@ namespace Confluent.Kafka.Performance.Tests;
 /// <summary>
 /// Guards <c>PerfEnv.Has</c> and <c>PerfEnv.ParseInt</c>, Python's <c>'NAME' in os.environ</c> and
 /// <c>int(os.environ['NAME'])</c>: a set value parses, an unset one throws where <c>GetInt</c> falls back, and an
-/// empty one counts as set and fails to parse. .NET deletes a variable set to an empty value in-process, so the empty
-/// case runs PerfV3 as a child process with an empty <c>BATCH_SIZE</c>.
+/// empty one counts as set and fails to parse. The empty case runs PerfV3 as a child process with an empty
+/// <c>BATCH_SIZE</c> in that process's environment.
 /// </summary>
 [Collection(PerfEngineCollection.Name)]
 public sealed class PerfEnvParseIntTests

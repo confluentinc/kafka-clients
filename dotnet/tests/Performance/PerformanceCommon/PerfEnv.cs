@@ -72,7 +72,8 @@ public static class PerfEnv
 
     /// <summary>
     /// <c>SOCKET_BUFFER_BYTES</c>: the producer's two socket buffers in bytes, <c>-1</c> for the operating system's size;
-    /// <c>null</c> when unset or empty, which keeps the client's defaults.
+    /// <c>null</c> when unset or empty, which keeps the client's defaults. PerfV2's librdkafka accepts at most
+    /// 100,000,000.
     /// </summary>
     public static int? SocketBufferBytes()
     {

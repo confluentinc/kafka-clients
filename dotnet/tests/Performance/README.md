@@ -60,8 +60,10 @@ settings apply to no arm. The tests and batches are in `tools/perf-cloud/`.
   `USE_DEFAULTS=True`. Run outside the driver, without `USE_DEFAULTS`, the harnesses tune the fetch settings
   (4 MiB) and read in batches of `CONSUMER_BATCH_SIZE` records (2500 by default; PerfV3 as `max.poll.records`).
   `MAX_POLL_RECORDS` overrides it, and PerfV2 also reads `POLL_SINGLE` (one record per `Consume` call).
-- **`SOCKET_BUFFER_BYTES`**: the producer's two socket buffers, in bytes; `-1` for the operating system's sizes
-  (librdkafka's `0` on PerfV2). `0` is refused. Unset, the clients keep their defaults.
+- **`SOCKET_BUFFER_BYTES`**: the producer's two socket buffers, in bytes, the `MODE=transactional` producers'
+  too (the C and Rust transactional harnesses do not read it); `-1` for the operating system's sizes (librdkafka's
+  `0` on PerfV2). `0` is refused. librdkafka accepts at most 100,000,000, so a larger value stops PerfV2 when it
+  creates the producer. Unset, the clients keep their defaults.
 - **`DO_VERIFY`** (default `True`) also applies to the consumer: both harnesses read every byte of each polled
   key and value, counting the bits set, and check that the record's partition is not negative. PerfV3 reads the
   bytes in place in the fetched batch, PerfV2 in the `byte[]` copies its client hands out. The summary and
