@@ -397,11 +397,13 @@ test-integration-ssl: build security-certs test-server-secure
 # the consumer's broker tests again, over the SASL_SSL listener as admin
 # (KAFKA_TEST_LISTENER, test/integration/_security.js), the exactly-once
 # transaction round trip over the same listener, the admin client's ACL,
-# authorization and delegation-token tests, and the admin examples, whose
+# authorization and delegation-token tests, the admin examples, whose
 # token examples run against this broker's token secret (the others skip
-# without KAFKA_BOOTSTRAP_SERVERS).
+# without KAFKA_BOOTSTRAP_SERVERS), and the consumer's wrong-password and
+# missing-permission use cases.
 SASL_TESTS = test/integration/sasl.test.js test/integration/consumer.test.js test/integration/kafka_consumer_broker.test.js \
-  test/integration/transactions.test.js test/integration/admin_sasl.test.js test/integration/admin_examples.test.js
+  test/integration/transactions.test.js test/integration/admin_sasl.test.js test/integration/admin_examples.test.js \
+  test/integration/consumer_fail_auth.test.js
 
 test-integration-sasl: build security-certs test-server-secure
 	KAFKA_SECURITY_DIR='$(SECURITY_DIR)' $(WITH_BROKER) sasl \

@@ -37,7 +37,7 @@ const EXIT_TIMEOUT_MS = 60_000;
 
 /**
  * @typedef {{ protocol: string, host: string, port: number }} Listener
- * @typedef {{ id: string, brokers: { node_id: number, listeners: Listener[] }[] }} Cluster
+ * @typedef {{ id: string, brokers: { node_id: number, listeners: Listener[] }[], ca_certificate_pem: string }} Cluster
  * @typedef {{ exit_code: number, stdout: Buffer, stderr: Buffer }} ToolResult
  */
 
@@ -56,15 +56,17 @@ class TestServer {
   }
 
   /**
-   * A new cluster with one broker, node 0, and one controller of its own, so
-   * that the broker can be restarted.
+   * A new cluster with `brokers` brokers, nodes 0 and up, one by default, and
+   * one controller of its own, so that a broker can be restarted. It returns
+   * once every broker is ready.
    *
    * @param {Record<string, string>} [serverProperties]
+   * @param {number} [brokers]
    * @returns {Promise<Cluster>}
    */
-  createCluster(serverProperties = {}) {
+  createCluster(serverProperties = {}, brokers = 1) {
     return call(this.#clusters, 'CreateCluster', {
-      brokers: 1,
+      brokers,
       controllers: 1,
       combined: false,
       disks_per_broker: 1,
@@ -85,21 +87,35 @@ class TestServer {
   }
 
   /**
-   * Stops the cluster's broker cleanly.
+   * Stops a broker of the cluster cleanly: node `nodeId`, the first by default.
    *
    * @param {string} id
+   * @param {number} [nodeId]
    */
-  async stopBroker(id) {
-    await call(this.#clusters, 'ShutdownBroker', { id, node_id: 0 });
+  async stopBroker(id, nodeId = 0) {
+    await call(this.#clusters, 'ShutdownBroker', { id, node_id: nodeId });
   }
 
   /**
-   * Starts the cluster's stopped broker again, on the same port.
+   * Starts a stopped broker of the cluster again, on the same ports: node
+   * `nodeId`, the first by default.
    *
    * @param {string} id
+   * @param {number} [nodeId]
    */
-  async startBroker(id) {
-    await call(this.#clusters, 'StartBroker', { id, node_id: 0 });
+  async startBroker(id, nodeId = 0) {
+    await call(this.#clusters, 'StartBroker', { id, node_id: nodeId });
+  }
+
+  /**
+   * Waits until every running broker of the cluster sees exactly the running
+   * brokers as alive.
+   *
+   * @param {string} id
+   * @param {number} [timeoutMs]
+   */
+  async waitForReadyBrokers(id, timeoutMs = 60_000) {
+    await call(this.#clusters, 'WaitForReadyBrokers', { id, timeout_ms: timeoutMs });
   }
 
   /**

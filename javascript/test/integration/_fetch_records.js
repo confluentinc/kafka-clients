@@ -264,6 +264,7 @@ function parseRecords(buf) {
 }
 
 /** @typedef {Record<string, (...args: unknown[]) => void>} Listeners */
+/** @typedef {{ partition: number, errorCode: number, leader: number, replicas: number[], isr: number[] }} PartitionMetadata */
 
 // A Promise over `socket`: `start(listeners, done)` adds its own listeners to
 // the socket and to `listeners` and calls `done(value)` to resolve; 'error'
@@ -491,26 +492,29 @@ async function request(bootstrap, apiKey, apiVersion, body) {
 
 /**
  * The partitions of `topic` from a Metadata (v4) request that does not create
- * it: `{errorCode, partitions: [{partition, errorCode, leader}]}`.
+ * it: `{errorCode, partitions: [{partition, errorCode, leader, replicas, isr}]}`,
+ * `replicas` and `isr` the node ids of its replicas and of those in sync.
  *
  * @param {string} bootstrap
  * @param {string} topic
- * @returns {Promise<{ errorCode: number, partitions: { partition: number, errorCode: number, leader: number }[] }>}
+ * @returns {Promise<{ errorCode: number, partitions: PartitionMetadata[], brokers: Map<number, string> }>}
  */
 async function topicMetadata(bootstrap, topic) {
   const r = await request(bootstrap, 3, 4, Buffer.concat([array([topic], writeString), Buffer.from([0])]));
   r.i32(); // throttle time
-  const brokers = r.i32();
-  for (let i = 0; i < brokers; i++) {
-    r.i32();
-    r.string();
-    r.i32();
-    r.nullableString();
+  const count = r.i32();
+  /** @type {Map<number, string>} each broker's `host:port`, by node id */
+  const brokers = new Map();
+  for (let i = 0; i < count; i++) {
+    const node = r.i32();
+    const host = r.string();
+    brokers.set(node, `${host}:${r.i32()}`);
+    r.nullableString(); // rack
   }
   r.nullableString(); // cluster id
   r.i32(); // controller id
   const topics = r.i32();
-  let result = { errorCode: 3, partitions: /** @type {{ partition: number, errorCode: number, leader: number }[]} */ ([]) };
+  let result = { errorCode: 3, partitions: /** @type {PartitionMetadata[]} */ ([]), brokers };
   for (let t = 0; t < topics; t++) {
     const errorCode = r.i16();
     const name = r.string();
@@ -521,14 +525,11 @@ async function topicMetadata(bootstrap, topic) {
       const partitionError = r.i16();
       const partition = r.i32();
       const leader = r.i32();
-      for (let list = 0; list < 2; list++) {
-        // the replica nodes, then the in-sync replica nodes
-        const n = r.i32();
-        for (let i = 0; i < n; i++) r.i32();
-      }
-      partitions.push({ partition, errorCode: partitionError, leader });
+      // the replica nodes, then the in-sync replica nodes
+      const [replicas = [], isr = []] = [0, 1].map(() => Array.from({ length: r.i32() }, () => r.i32()));
+      partitions.push({ partition, errorCode: partitionError, leader, replicas, isr });
     }
-    if (name === topic) result = { errorCode, partitions };
+    if (name === topic) result = { errorCode, partitions, brokers };
   }
   return result;
 }
@@ -556,7 +557,11 @@ async function waitForPartitions(bootstrap, topic, partitions, timeoutMs = 30000
   for (let partition = 0; partition < partitions; partition++) {
     for (;;) {
       try {
-        await fetchBatches(bootstrap, topic, partition);
+        // The partition's leader answers the fetch: in a cluster of more than
+        // one broker, not always the bootstrap broker.
+        const md = await topicMetadata(bootstrap, topic);
+        const leader = md.partitions.find((each) => each.partition === partition)?.leader;
+        await fetchBatches((leader !== undefined && md.brokers.get(leader)) || bootstrap, topic, partition);
         break;
       } catch (error) {
         if (Date.now() > deadline)
@@ -619,21 +624,21 @@ function checkError(what, errorCode, message, allowed = []) {
 }
 
 /**
- * Creates `topic` (CreateTopics v4) with `partitions` partitions, replication
- * factor 1 and `configs`, and waits until every partition has a leader that
- * serves it.
+ * Creates `topic` (CreateTopics v4) with `partitions` partitions,
+ * `replicationFactor` replicas of each (1 by default) and `configs`, and waits
+ * until every partition has a leader that serves it.
  *
  * @param {string} bootstrap
  * @param {string} topic
- * @param {{ partitions?: number, configs?: Record<string, string> }} [options]
+ * @param {{ partitions?: number, configs?: Record<string, string>, replicationFactor?: number }} [options]
  */
-async function createTopic(bootstrap, topic, { partitions = 1, configs = {} } = {}) {
+async function createTopic(bootstrap, topic, { partitions = 1, configs = {}, replicationFactor = 1 } = {}) {
   const body = Buffer.concat([
     array([topic], (name) =>
       Buffer.concat([
         writeString(name),
         int32(partitions),
-        int16(1), // replication factor
+        int16(replicationFactor),
         int32(0), // no assignments
         array(Object.entries(configs), ([key, value]) => Buffer.concat([writeString(key), writeNullableString(value)])),
       ]),
