@@ -239,7 +239,7 @@ public sealed class PublicSerializerDisposalTests
         using ManualResetEventSlim entered = new ManualResetEventSlim();
         key.OnDispose = () => key.TeardownsSeen = teardowns.Teardowns().Count;
 
-        // The refused record's callback runs on the core's submission task, where the core completes the record; the
+        // The refused record's callback runs on a task of the core's, where the core completes the record; the
         // close no longer waits for it, the core having counted the record done.
         ProbeCallback callback = new ProbeCallback((_, _) =>
         {

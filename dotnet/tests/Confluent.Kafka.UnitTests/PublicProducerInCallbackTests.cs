@@ -34,12 +34,12 @@ namespace Confluent.Kafka.UnitTests;
 /// <summary>
 /// The waits called from inside a delivery callback, on <see cref="KafkaProducer{TKey, TValue}"/> and
 /// <see cref="AsyncKafkaProducer{TKey, TValue}"/>. The callback is a record's failure on an unreachable broker. On the
-/// async producer it runs on the core's submission task, a callback of the producer's: <c>Flush</c> is refused, a
+/// async producer it runs on a task of the core's, a callback of the producer's: <c>Flush</c> is refused, a
 /// queued wait ends after <c>max.block.ms</c>, and <c>Close</c> closes with a 0 ms timeout and tears down after the
 /// callback. On the sync producer it runs inside <c>Send</c>, on the caller's thread, as Java's <c>doSend</c> runs it,
 /// which is not a callback of the producer's: the calls behave as ordinary calls, and <c>Close</c> closes and tears down
 /// once <c>Send</c> returned. The sync producer's in-callback rules are checked against a broker
-/// (<c>ProducerInCallbackIntegrationTests</c>).
+/// (<c>ProducerInCallbackBrokerTests</c>).
 /// </summary>
 public sealed class PublicProducerInCallbackTests
 {
@@ -70,7 +70,7 @@ public sealed class PublicProducerInCallbackTests
     [Theory]
     [InlineData(SyncFlavor)]
     [InlineData(AsyncFlavor)]
-    public async Task Flush_FromADeliveryCallback_ThrowsJavasDeadlockMessage(string flavor)
+    public async Task Flush_FromADeliveryCallback_ThrowsJavasDeadlockMessageOnTheProducersThread_AndFlushesInsideSend(string flavor)
     {
         Exception? refused = null;
         bool faultedInCall = false;
@@ -114,7 +114,7 @@ public sealed class PublicProducerInCallbackTests
     [Theory]
     [InlineData(SyncFlavor)]
     [InlineData(AsyncFlavor)]
-    public async Task Flush_FromADeliveryCallback_TracesJavasDeadlockMessageAsAnError(string flavor)
+    public async Task Flush_FromADeliveryCallback_TracesJavasDeadlockMessageOnTheProducersThread_AndNothingInsideSend(string flavor)
     {
         using TraceCapture trace = new TraceCapture(FlushMessage);
         int flushThread = -1;
@@ -152,7 +152,7 @@ public sealed class PublicProducerInCallbackTests
     [InlineData(AsyncFlavor, "string")]
     [InlineData(AsyncFlavor, "int")]
     [InlineData(AsyncFlavor, "long")]
-    public async Task PartitionsFor_FromADeliveryCallback_EndsAfterMaxBlockMs_WithTheCallbackTimeout(
+    public async Task PartitionsFor_FromADeliveryCallback_EndsAfterMaxBlockMsOnTheProducersThread_AndIsOrdinaryInsideSend(
         string flavor,
         string maxBlockMsType)
     {
@@ -199,7 +199,7 @@ public sealed class PublicProducerInCallbackTests
     [InlineData(AsyncFlavor, CloseWithTimeout)]
     [InlineData(AsyncFlavor, CloseWithZeroTimeout)]
     [InlineData(AsyncFlavor, Dispose)]
-    public async Task Close_FromADeliveryCallback_ClosesWithAZeroTimeout_AndTearsDownAfterTheCallback(
+    public async Task Close_FromADeliveryCallback_ReturnsAtOnce_AndTearsDownAfterTheCallback(
         string flavor,
         string how)
     {
@@ -349,7 +349,7 @@ public sealed class PublicProducerInCallbackTests
             }
             else
             {
-                // The core's submission task, a native thread.
+                // A task of the core's (the record's own, once it waited for metadata), a native thread.
                 Assert.Null(callback.ThreadName);
             }
         }

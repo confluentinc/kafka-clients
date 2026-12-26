@@ -146,7 +146,7 @@ public sealed class PublicProducerSendWithCallbackTests
     // A record refused inside Send runs its callback there, on the caller's thread, before the future completes and
     // before Send returns, as Java's doSend does.
     [Fact]
-    public void Callback_RunsBeforeTheFutureCompletes()
+    public void ARefusedRecordsCallback_RunsInsideSendOnTheCallersThread_AndSendReturnsADoneFuture()
     {
         KafkaProducer<byte[], byte[]> producer = SyncUnreachable(MaxBlockMs);
         OrderProbe probe = new OrderProbe();
@@ -284,7 +284,7 @@ public sealed class PublicProducerSendWithCallbackTests
                 failure = await Assert.ThrowsAnyAsync<Exception>(() => TestTimeout.Run(() => future.Get(), s_deadline));
                 await callback.WaitForFirst(s_deadline);
 
-                // Refused on the core's submission task, a native thread.
+                // Refused on a task of the core's (the record's own, once it waited for metadata), a native thread.
                 Assert.Null(callback.LastThreadName);
             }
             finally
@@ -309,7 +309,7 @@ public sealed class PublicProducerSendWithCallbackTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void SyncSend_FromADeliveryCallback_WaitsOnThePumpAndDoesNotDeadlock(bool betweenTwoProducers)
+    public void SyncSend_FromADeliveryCallback_NestsInsideTheOuterSendOnTheCallersThread_AndDoesNotDeadlock(bool betweenTwoProducers)
     {
         string prefix = "send-from-callback-" + Guid.NewGuid().ToString("N") + "-";
         KafkaProducer<byte[], byte[]> first = SyncUnreachable(MaxBlockMs);

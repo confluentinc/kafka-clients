@@ -33,8 +33,10 @@ namespace Confluent.Kafka.UnitTests;
 
 /// <summary>
 /// The sync <see cref="KafkaFuture{T}"/> that <see cref="IProducer{TKey, TValue}.Send(ProducerRecord{TKey, TValue})"/>
-/// returns: Send returns before delivery, the delivery callback runs on the completion thread before Get returns
-/// and is never entered concurrently by one producer, a failure after acceptance surfaces from Get as the same
+/// returns: Send returns before delivery, the delivery callback runs before Get returns (on a
+/// <see cref="MockProducer{TKey, TValue}"/>, on its completion thread; on a <see cref="KafkaProducer{TKey, TValue}"/>,
+/// for a record refused inside Send, inside Send on the caller's thread) and is never entered concurrently by one
+/// producer, a failure after acceptance surfaces from Get as the same
 /// instance, and a discarded future still fires its callback. Every wait is bounded.
 /// </summary>
 public sealed class PublicSyncProducerKafkaFutureTests

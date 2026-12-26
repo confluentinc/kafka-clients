@@ -195,7 +195,7 @@ public sealed class PublicProducerFirstStageTests
             (RecordMetadata _, Exception? delivered) = Assert.Single(callback.Calls());
             Assert.Same(failure, delivered);
 
-            // Refused on the core's submission task, a native thread.
+            // Refused on a task of the core's (the record's own, once it waited for metadata), a native thread.
             Assert.Null(callback.LastThreadName);
         }
         finally

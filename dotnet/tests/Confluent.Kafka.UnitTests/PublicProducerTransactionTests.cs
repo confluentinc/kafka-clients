@@ -525,7 +525,7 @@ public sealed class PublicProducerTransactionTests
     [InlineData(AsyncFlavor, SendOffsets, "AddOffsetsToTxn")]
     [InlineData(AsyncFlavor, Commit, "EndTxn(true)")]
     [InlineData(AsyncFlavor, Abort, "EndTxn(false)")]
-    public async Task TransactionCall_FromASyncDeliveryCallback_EndsAfterMaxBlockMs(
+    public async Task TransactionCall_FromASyncDeliveryCallback_EndsAfterMaxBlockMsOnTheProducersThread_AndIsOrdinaryInsideSend(
         string flavor,
         string operation,
         string operationName)

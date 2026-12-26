@@ -35,7 +35,7 @@ namespace Confluent.Kafka.UnitTests;
 /// The real producers' one synchronous delivery callback: each record finds its state again through its opaque, the
 /// callback runs where the core completes the record, and a completion that finds an async callback in progress waits
 /// behind it on the pump, in completion order; flush and close wait for that chain. The records fail on an unreachable
-/// broker: the sync producer's inside <c>Send</c>, the async producer's on the core's submission task. A refusal
+/// broker: the sync producer's inside <c>Send</c>, the async producer's on a task of the core's. A refusal
 /// inside the async <c>Send</c> needs a broker (<c>ProducerInCallbackBrokerTests</c>).
 /// </summary>
 public sealed class ProducerSyncDeliveryCallbackTests
