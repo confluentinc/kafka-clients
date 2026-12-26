@@ -23,9 +23,10 @@ namespace Confluent.Kafka.Internal.Interop;
 
 /// <summary>
 /// Builds a send's <c>kafka_producer_ProducerRecord_t</c> through the record OptionsBuilder, over the record's own key
-/// and value bytes and with copies of its headers, then its <c>kafka_producer_Callback_t</c>, which the send consumes,
-/// and hands both to the producer: the blocking send borrows the key and value for the call, the async send until its
-/// hand-over.
+/// and value bytes and with copies of its headers, and hands it to the producer with a callback: a mock's send its own
+/// <c>kafka_producer_Callback_t</c>, which the send consumes, a producer's send the producer's one synchronous callback,
+/// the record carrying the state as its opaque. The blocking send borrows the key and value for the call, the async
+/// send until its hand-over.
 /// </summary>
 internal static unsafe class ProducerSendMarshal
 {
@@ -39,6 +40,7 @@ internal static unsafe class ProducerSendMarshal
         SafeProducerHandle producer,
         in SerializedProducerRecord record,
         DeliveryState state,
+        IntPtr syncCallback,
         ref IntPtr outErr,
         out bool sent)
     {
@@ -71,9 +73,29 @@ internal static unsafe class ProducerSendMarshal
 
                 try
                 {
-                    IntPtr callback = state.Register();
+                    if (syncCallback == IntPtr.Zero)
+                    {
+                        IntPtr callback = state.Register();
+                        sent = true;
+                        return NativeMethods.ProducerSendWithCallback(producer, nativeRecord, callback, IntPtr.Zero, ref outErr);
+                    }
+
+                    if (!SetTicket(nativeRecord, state, ref outErr))
+                    {
+                        return IntPtr.Zero;
+                    }
+
                     sent = true;
-                    return NativeMethods.ProducerSendWithCallback(producer, nativeRecord, callback, IntPtr.Zero, ref outErr);
+                    DeliveryState? previous = DeliveryState.Sending(state);
+                    try
+                    {
+                        return NativeMethods.ProducerSendWithCallback(
+                            producer, nativeRecord, syncCallback, IntPtr.Zero, ref outErr);
+                    }
+                    finally
+                    {
+                        DeliveryState.Unsending(previous);
+                    }
                 }
                 finally
                 {
@@ -101,6 +123,7 @@ internal static unsafe class ProducerSendMarshal
         in SerializedProducerRecord record,
         ref SendPins pins,
         DeliveryState state,
+        IntPtr syncCallback,
         NativeMethods.ProducerSendCallback handOver,
         IntPtr opaque,
         ref IntPtr outErr)
@@ -115,8 +138,27 @@ internal static unsafe class ProducerSendMarshal
 
         try
         {
-            IntPtr callback = state.Register();
-            NativeMethods.ProducerSendWithCallbackCb(producer, nativeRecord, callback, IntPtr.Zero, handOver, opaque);
+            if (syncCallback == IntPtr.Zero)
+            {
+                IntPtr callback = state.Register();
+                NativeMethods.ProducerSendWithCallbackCb(producer, nativeRecord, callback, IntPtr.Zero, handOver, opaque);
+                return true;
+            }
+
+            if (!SetTicket(nativeRecord, state, ref outErr))
+            {
+                return false;
+            }
+
+            DeliveryState? previous = DeliveryState.Sending(state);
+            try
+            {
+                NativeMethods.ProducerSendWithCallbackCb(producer, nativeRecord, syncCallback, IntPtr.Zero, handOver, opaque);
+            }
+            finally
+            {
+                DeliveryState.Unsending(previous);
+            }
         }
         finally
         {
@@ -124,6 +166,13 @@ internal static unsafe class ProducerSendMarshal
         }
 
         return true;
+    }
+
+    // The producer's synchronous callback finds the state again through the record's opaque.
+    private static bool SetTicket(IntPtr nativeRecord, DeliveryState state, ref IntPtr outErr)
+    {
+        NativeMethods.ProducerRecordSetOpaque(nativeRecord, state.Ticket(), ref outErr);
+        return outErr == IntPtr.Zero;
     }
 
     // Java sends a NUL in a topic or a header key whole, with no error; the C ABI would cut the string at the NUL, so

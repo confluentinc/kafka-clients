@@ -134,24 +134,31 @@ internal sealed partial class NativeProducer
         throw deferred;
     }
 
-    // Commit and abort flush, so they also wait for the async callbacks of serializer failures, as Flush does.
+    // Commit and abort flush, so they also wait for the completions the chain still runs and the async callbacks of
+    // serializer failures, as Flush does.
     internal Task CommitTransactionWithCallback(CancellationToken cancellationToken = default) =>
         _failureCallbacks.After(
-            TransactionWithCallback(
+            ThenTheChain(
+                TransactionWithCallback(
+                    CommitTransactionOperation,
+                    waitsForReports: true,
+                    opaque => NativeMethods.ProducerCommitTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+                    (ref IntPtr outErr) => NativeMethods.ProducerCommitTransaction(_handle, IntPtr.Zero, ref outErr),
+                    cancellationToken),
                 CommitTransactionOperation,
-                waitsForReports: true,
-                opaque => NativeMethods.ProducerCommitTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
-                (ref IntPtr outErr) => NativeMethods.ProducerCommitTransaction(_handle, IntPtr.Zero, ref outErr),
                 cancellationToken),
             cancellationToken);
 
     internal Task AbortTransactionWithCallback(CancellationToken cancellationToken = default) =>
         _failureCallbacks.After(
-            TransactionWithCallback(
+            ThenTheChain(
+                TransactionWithCallback(
+                    AbortTransactionOperation,
+                    waitsForReports: true,
+                    opaque => NativeMethods.ProducerAbortTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
+                    (ref IntPtr outErr) => NativeMethods.ProducerAbortTransaction(_handle, IntPtr.Zero, ref outErr),
+                    cancellationToken),
                 AbortTransactionOperation,
-                waitsForReports: true,
-                opaque => NativeMethods.ProducerAbortTransactionCb(_handle, IntPtr.Zero, s_voidCompletion, opaque),
-                (ref IntPtr outErr) => NativeMethods.ProducerAbortTransaction(_handle, IntPtr.Zero, ref outErr),
                 cancellationToken),
             cancellationToken);
 
@@ -182,10 +189,16 @@ internal sealed partial class NativeProducer
             return;
         }
 
+        TimeSpan timeout = ReportWaitTimeout;
+        string format = CallbackWaitFormat;
         Completion<IntPtr> done = new Completion<IntPtr>(FreeError);
         IntPtr error = WaitQueued(
             done, Completing(done.Complete, keepUntilDone), submit, operation, waitsForReports);
         KafkaException.ThrowIfFfiFailed(ref error);
+        if (waitsForReports)
+        {
+            WaitForTheChain(timeout, format, operation);
+        }
     }
 
     // Not async, so the closed check and an already cancelled token throw at the call.

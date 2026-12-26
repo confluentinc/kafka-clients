@@ -33,9 +33,13 @@ namespace Confluent.Kafka.UnitTests;
 
 /// <summary>
 /// The waits called from inside a delivery callback, on <see cref="KafkaProducer{TKey, TValue}"/> and
-/// <see cref="AsyncKafkaProducer{TKey, TValue}"/>: <c>Flush</c> is refused, a queued wait ends after
-/// <c>max.block.ms</c>, and <c>Close</c> closes with a 0 ms timeout and tears down after the callback. The callback
-/// is a record's failure on an unreachable broker.
+/// <see cref="AsyncKafkaProducer{TKey, TValue}"/>. The callback is a record's failure on an unreachable broker. On the
+/// async producer it runs on the core's submission task, a callback of the producer's: <c>Flush</c> is refused, a
+/// queued wait ends after <c>max.block.ms</c>, and <c>Close</c> closes with a 0 ms timeout and tears down after the
+/// callback. On the sync producer it runs inside <c>Send</c>, on the caller's thread, as Java's <c>doSend</c> runs it,
+/// which is not a callback of the producer's: the calls behave as ordinary calls, and <c>Close</c> closes and tears down
+/// once <c>Send</c> returned. The sync producer's in-callback rules are checked against a broker
+/// (<c>ProducerInCallbackIntegrationTests</c>).
 /// </summary>
 public sealed class PublicProducerInCallbackTests
 {
@@ -91,6 +95,13 @@ public sealed class PublicProducerInCallbackTests
             },
             maxBlockMs: AtOnceMaxBlockMs);
 
+        if (flavor == SyncFlavor)
+        {
+            // Inside Send: an ordinary flush, nothing buffered.
+            Assert.Null(refused);
+            return;
+        }
+
         KafkaException error = Assert.IsType<KafkaException>(refused);
         Assert.Equal(FlushMessage, error.Message);
         Assert.Equal(-1, error.Code);
@@ -123,6 +134,12 @@ public sealed class PublicProducerInCallbackTests
                 }
             },
             maxBlockMs: AtOnceMaxBlockMs);
+
+        if (flavor == SyncFlavor)
+        {
+            Assert.Empty(trace.LinesFrom(flushThread));
+            return;
+        }
 
         Assert.Equal(FlushMessage, Assert.Single(trace.LinesFrom(flushThread)));
         Assert.Contains((TraceEventType.Error, FlushMessage), trace.Events());
@@ -165,8 +182,10 @@ public sealed class PublicProducerInCallbackTests
         Assert.Equal(7, error.Code);
         Assert.IsAssignableFrom<Common.Errors.RetriableException>(error);
         Assert.Equal(
-            $"Timeout expired after {MaxBlockMs}ms while awaiting the metadata of topic {topic} from a send() " +
-            "callback, which blocks the producer's completion thread",
+            flavor == SyncFlavor
+                ? MetadataTimeout(topic, MaxBlockMs)
+                : $"Timeout expired after {MaxBlockMs}ms while awaiting the metadata of topic {topic} from a send() " +
+                    "callback, which blocks the producer's completion thread",
             error.Message);
         Assert.InRange(elapsedMs, MaxBlockMs - 50, (long)Deadline.TotalMilliseconds);
     }
@@ -243,7 +262,7 @@ public sealed class PublicProducerInCallbackTests
 
         Assert.True(closeTaskDone, "Close from the callback did not return a completed close");
         Assert.InRange(closeMs, 0, AtOnceMs);
-        if (how == CloseWithZeroTimeout)
+        if (how == CloseWithZeroTimeout || flavor == SyncFlavor)
         {
             Assert.Empty(trace.LinesFrom(closingThread));
         }
@@ -299,7 +318,12 @@ public sealed class PublicProducerInCallbackTests
     {
         object maxBlock = maxBlockMs ?? MaxBlockMs.ToString(CultureInfo.InvariantCulture);
         object producer = flavor == SyncFlavor ? Sync(maxBlock) : await Async(maxBlock);
-        ProbeCallback callback = new ProbeCallback((_, _) => inCallback(producer));
+        int callbackThread = -1;
+        ProbeCallback callback = new ProbeCallback((_, _) =>
+        {
+            callbackThread = Environment.CurrentManagedThreadId;
+            inCallback(producer);
+        });
         try
         {
             beforeSend?.Invoke(producer);
@@ -318,9 +342,16 @@ public sealed class PublicProducerInCallbackTests
             Assert.True(callback.WaitDone(Deadline), "the delivery callback never ran");
             Assert.Null(callback.BodyFailure);
             Assert.Equal(1, callback.Calls);
-            Assert.Equal(
-                flavor == SyncFlavor ? NativeProducer.CompletionThreadName : NativeProducer.PumpThreadName,
-                callback.ThreadName);
+            if (flavor == SyncFlavor)
+            {
+                // Inside Send, on the caller's thread.
+                Assert.Equal(Environment.CurrentManagedThreadId, callbackThread);
+            }
+            else
+            {
+                // The core's submission task, a native thread.
+                Assert.Null(callback.ThreadName);
+            }
         }
         finally
         {

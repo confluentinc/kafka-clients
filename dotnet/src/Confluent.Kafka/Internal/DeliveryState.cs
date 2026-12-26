@@ -24,11 +24,14 @@ using Confluent.Kafka.Producer;
 namespace Confluent.Kafka.Internal;
 
 /// <summary>
-/// One send's state, the <c>self</c> of its <c>kafka_producer_Callback_t</c>: the user's delivery callback, sync or
-/// async, if any, and the record's future. <c>on_completion</c> copies the outcome and hands the state to the
-/// producer's delivery chain, which runs the callback, completes the future and reports to the producer. Until then
-/// it holds the producer's handle, from the root its <see cref="GCHandle"/> is, so that a producer nothing else
-/// refers to is not destroyed, which would drop the callback, before it fired.
+/// One send's state: the user's delivery callback, sync or async, if any, and the record's future. A mock's send
+/// makes it the <c>self</c> of its own queued <c>kafka_producer_Callback_t</c>, whose <c>on_completion</c> copies the
+/// outcome and hands the state to the producer's delivery chain, which runs the callback, completes the future and
+/// reports to the producer. A producer's send passes the producer's one synchronous callback instead, the record
+/// carrying the state as its opaque (<see cref="Ticket"/>): the core calls it where the record completes, and the
+/// callback runs there, or in the chain when an async callback is in progress. Until then the state holds the
+/// producer's handle, from the root its <see cref="GCHandle"/> is, so that a producer nothing else refers to is not
+/// destroyed, which would drop the callback, before it fired.
 /// </summary>
 internal class DeliveryState
 {
@@ -47,6 +50,18 @@ internal class DeliveryState
 
     private static readonly NativeMethods.CallbackOnCompletion s_onCompletion = OnCompletion;
 
+    private static readonly NativeMethods.CallbackOnCompletionSync s_onSyncCompletion = OnSyncCompletion;
+
+    // The chain of the producer whose synchronous callback this thread runs, compared by reference: a call from it is
+    // one from a callback of that producer only.
+    [ThreadStatic]
+    private static DeliveryReporter? s_inSyncCallbackOf;
+
+    // The state this thread is sending through the synchronous callback: a record the core refuses inside that send
+    // runs its callback here, which is not a callback of the producer's, as Java's doSend runs it on the caller.
+    [ThreadStatic]
+    private static DeliveryState? s_sending;
+
     private static readonly Action<Task, object?> s_onAsyncCallbackEnded = OnAsyncCallbackEnded;
 
     private readonly DeliveryReporter _reporter;
@@ -60,6 +75,7 @@ internal class DeliveryState
     private RecordMetadata? _delivered;
     private Exception? _failure;
     private long _callbackId;
+    private bool _viaSyncHandle;
 
     // The producer's handle, held until the callback fired, or, for a failed send whose callback is owed, until the
     // close completed: none for a state kept until the destroy, which must not keep the producer from it.
@@ -88,6 +104,50 @@ internal class DeliveryState
     }
 
     internal IKafkaFutureImpl<RecordMetadata> Future { get; }
+
+    internal bool HasAsyncCallback => _asyncCallback is not null;
+
+    // Sent through the producer's synchronous callback: nothing to report to, and the chain counts it.
+    internal bool ViaSyncHandle => _viaSyncHandle;
+
+    // Whether this thread runs a synchronous callback of the producer whose chain is `reporter`.
+    internal static bool InSyncCallbackOf(DeliveryReporter reporter) => ReferenceEquals(s_inSyncCallbackOf, reporter);
+
+    // The producer's one synchronous callback handle, which every record sent with it shares.
+    internal static IntPtr NewSyncCallback()
+    {
+        IntPtr outErr = IntPtr.Zero;
+        IntPtr callback = NativeMethods.CallbackNewSync(IntPtr.Zero, s_onSyncCompletion, ref outErr);
+        KafkaException.ThrowIfFfiFailed(ref outErr);
+        return callback;
+    }
+
+    // Records still in flight keep the function and their own opaque, so the handle may go before they complete.
+    internal static void DestroySyncCallback(IntPtr callback)
+    {
+        if (callback == IntPtr.Zero)
+        {
+            return;
+        }
+
+        IntPtr outErr = IntPtr.Zero;
+        NativeMethods.CallbackDestroy(callback, ref outErr);
+        FreeError(outErr);
+    }
+
+    // Marks `state` as the one this thread sends until Unsending, which restores what it returns.
+    internal static DeliveryState? Sending(DeliveryState state)
+    {
+        DeliveryState? previous = s_sending;
+        s_sending = state;
+        return previous;
+    }
+
+    internal static void Unsending(DeliveryState? previous) => s_sending = previous;
+
+    // Whether this thread is inside a send of the producer whose chain is `reporter`.
+    internal static bool SendingFor(DeliveryReporter reporter) =>
+        s_sending is { } sending && ReferenceEquals(sending._reporter, reporter);
 
     internal static void DestroyFuture(IntPtr future)
     {
@@ -125,6 +185,14 @@ internal class DeliveryState
         return callback;
     }
 
+    // The record's opaque for the synchronous callback: the handle that finds this state again, freed by Release.
+    internal IntPtr Ticket()
+    {
+        _viaSyncHandle = true;
+        _self = GCHandle.Alloc(this);
+        return GCHandle.ToIntPtr(_self);
+    }
+
     internal void HoldProducer(SafeProducerHandle producer) => _producer = producer;
 
     // A state the core may still call until the producer's destroy has returned (a mock's send, a failed send whose
@@ -140,16 +208,29 @@ internal class DeliveryState
     // A send that failed with `failure`: while the core still owes its callback (CallbackOwed) the state keeps holding
     // the producer, until the callback fired or the producer's close completed (DeliveryReporter.LetGoOfProducers),
     // as Java's I/O thread holds a producer nobody closed; otherwise it lets go of it at once.
+    // A state already released (its callback ran inside the send that failed) has nothing left to keep.
     internal void KeepAfterFailure(Exception failure)
     {
+        if (Volatile.Read(ref _released) != 0)
+        {
+            return;
+        }
+
         if (Volatile.Read(ref _producer) is not null && CallbackOwed(failure))
         {
             _kept = true;
             _reporter.Keep(this);
-            return;
+        }
+        else
+        {
+            KeepUntilDestroy();
         }
 
-        KeepUntilDestroy();
+        // Released meanwhile, by a callback on another thread: Release may have missed the mark.
+        if (Volatile.Read(ref _released) != 0)
+        {
+            _reporter.Forget(this);
+        }
     }
 
     // The close completed: no callback can fire any more, so a kept state lets go of the producer.
@@ -246,6 +327,26 @@ internal class DeliveryState
         }
     }
 
+    // Called by the core where the record completes (its I/O task, its submission task, or inside the send that
+    // refused the record).
+    private static void OnSyncCompletion(IntPtr self, IntPtr metadata, IntPtr error, ref IntPtr outErr)
+    {
+        try
+        {
+            IntPtr readErr = IntPtr.Zero;
+            IntPtr ticket = NativeMethods.RecordMetadataOpaque(metadata, ref readErr);
+            FreeError(readErr);
+            if (ticket != IntPtr.Zero)
+            {
+                ((DeliveryState)GCHandle.FromIntPtr(ticket).Target!).ArriveSync(metadata, error, ref outErr);
+            }
+        }
+        catch (Exception)
+        {
+            // Never unwind into native.
+        }
+    }
+
     private static void FreeError(IntPtr error)
     {
         if (error != IntPtr.Zero)
@@ -311,6 +412,7 @@ internal class DeliveryState
         delivery._reporter.Post(() =>
         {
             delivery.EndAsyncCallback(FailureOfTask(task));
+            delivery._reporter.ItemFinished(delivery);
             delivery._reporter.Resume();
         });
     }
@@ -318,6 +420,61 @@ internal class DeliveryState
     private void Arrive(IntPtr metadata, IntPtr error, long callbackId)
     {
         _callbackId = callbackId;
+        CopyOutcome(metadata, error);
+        _reporter.Deliver(this);
+    }
+
+    // The callback runs here, then the future completes, as Java's ProducerBatch fires its thunks before done(), unless
+    // the chain takes it. A throw is stored in `outErr`: the core logs it, or the send that refused the record fails
+    // with it.
+    private void ArriveSync(IntPtr metadata, IntPtr error, ref IntPtr outErr)
+    {
+        // Borrowed for the call, so copied whoever runs the callback.
+        CopyOutcome(metadata, error);
+        if (!_reporter.RunNowOrHand(this))
+        {
+            return;
+        }
+
+        IntPtr report = IntPtr.Zero;
+        DeliveryReporter? outer = s_inSyncCallbackOf;
+        if (!ReferenceEquals(s_sending, this))
+        {
+            s_inSyncCallbackOf = _reporter;
+        }
+
+        try
+        {
+            if (_callback is not null)
+            {
+                try
+                {
+                    _callback.OnCompletion(_delivered!, _failure);
+                }
+                catch (Exception thrown)
+                {
+                    report = ReportOf(thrown, CallbackThrew);
+                }
+            }
+        }
+        finally
+        {
+            s_inSyncCallbackOf = outer;
+        }
+
+        try
+        {
+            CompleteFuture();
+        }
+        finally
+        {
+            outErr = report;
+            Release();
+        }
+    }
+
+    private void CopyOutcome(IntPtr metadata, IntPtr error)
+    {
         _failure = FailureOf(error);
         try
         {
@@ -329,8 +486,6 @@ internal class DeliveryState
             _delivered = new RecordMetadata(_topic, _partition, -1L, -1L, -1, -1);
             _failure ??= unreadable;
         }
-
-        _reporter.Deliver(this);
     }
 
     private bool RunAsyncCallback()
@@ -385,9 +540,19 @@ internal class DeliveryState
         }
     }
 
+    // A record that came through the synchronous callback has no callback_id and nothing to report to: its throw was
+    // traced once already.
     private void Finish(IntPtr report)
     {
-        _reporter.Report(_callbackId, report);
+        if (_viaSyncHandle)
+        {
+            FreeError(report);
+        }
+        else
+        {
+            _reporter.Report(_callbackId, report);
+        }
+
         Release();
     }
 }

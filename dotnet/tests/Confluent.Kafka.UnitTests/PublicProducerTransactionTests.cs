@@ -532,26 +532,35 @@ public sealed class PublicProducerTransactionTests
     {
         IConsumerGroupMetadata metadata = GroupMetadata();
         Exception? timedOut = null;
+        Exception? ordinary = null;
         long elapsedMs = 0;
         object producer = flavor == SyncFlavor ? Sync(MaxBlockMs) : await Async(MaxBlockMs);
+        void CallTheOperation()
+        {
+            if (operation == SendOffsets)
+            {
+                SendOffsetsTo(producer, s_noOffsets, metadata).GetAwaiter().GetResult();
+            }
+            else
+            {
+                Call(producer, operation, CancellationToken.None).GetAwaiter().GetResult();
+            }
+        }
+
         ProbeCallback callback = new ProbeCallback((_, _) =>
         {
             Stopwatch elapsed = Stopwatch.StartNew();
-            timedOut = Catch(() =>
-            {
-                if (operation == SendOffsets)
-                {
-                    SendOffsetsTo(producer, s_noOffsets, metadata).GetAwaiter().GetResult();
-                }
-                else
-                {
-                    Call(producer, operation, CancellationToken.None).GetAwaiter().GetResult();
-                }
-            });
+            timedOut = Catch(CallTheOperation);
             elapsedMs = elapsed.ElapsedMilliseconds;
         });
         try
         {
+            if (flavor == SyncFlavor)
+            {
+                // The same call outside any callback, which the one inside Send must match.
+                ordinary = Catch(CallTheOperation);
+            }
+
             ProducerRecord<byte[], byte[]> record = UnreachableProducers.Record(Topic("in-callback-" + operation));
             if (producer is KafkaProducer<byte[], byte[]> sync)
             {
@@ -570,6 +579,16 @@ public sealed class PublicProducerTransactionTests
         finally
         {
             await Teardown(producer);
+        }
+
+        if (flavor == SyncFlavor)
+        {
+            // The sync producer runs the refused record's callback inside Send, on the caller's thread, as Java's
+            // doSend does: not a callback of the producer's, so the call is an ordinary one.
+            Assert.Equal(ordinary?.GetType(), timedOut?.GetType());
+            Assert.Equal(ordinary?.Message, timedOut?.Message);
+            Assert.InRange(elapsedMs, 0, MaxBlockMs - 50);
+            return;
         }
 
         KafkaTimeoutException error = Assert.IsType<KafkaTimeoutException>(timedOut);

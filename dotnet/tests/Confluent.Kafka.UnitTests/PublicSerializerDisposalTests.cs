@@ -237,16 +237,12 @@ public sealed class PublicSerializerDisposalTests
         TeardownLog teardowns = WatchTeardown(producer);
         using ManualResetEventSlim release = new ManualResetEventSlim();
         using ManualResetEventSlim entered = new ManualResetEventSlim();
-        Thread? pump = null;
-        bool pumpAliveAtDisposal = true;
-        key.OnDispose = () =>
-        {
-            key.TeardownsSeen = teardowns.Teardowns().Count;
-            pumpAliveAtDisposal = pump!.IsAlive;
-        };
+        key.OnDispose = () => key.TeardownsSeen = teardowns.Teardowns().Count;
+
+        // The refused record's callback runs on the core's submission task, where the core completes the record; the
+        // close no longer waits for it, the core having counted the record done.
         ProbeCallback callback = new ProbeCallback((_, _) =>
         {
-            pump = Thread.CurrentThread;
             entered.Set();
             _ = release.Wait(Deadline);
         });
@@ -259,18 +255,14 @@ public sealed class PublicSerializerDisposalTests
 
             Task close = producer.Close(token.Token);
             token.Cancel();
-            _ = await Task.WhenAny(close, Task.Delay(Settle));
-
-            Assert.False(close.IsCompleted, "Close returned while the delivery callback it waits for still ran");
-            Assert.Equal(0, key.Disposals);
-            Assert.Equal(0, value.Disposals);
-            release.Set();
             await TestTimeout.Run(() => close, Deadline);
+
             Assert.Equal(1, key.Disposals);
             Assert.Equal(1, value.Disposals);
             Assert.Equal(1, key.TeardownsSeen);
-            Assert.False(pumpAliveAtDisposal, "a serializer was disposed before the pump thread was joined");
-            Assert.True(send.IsCompleted, "the teardown did not settle the send's first stage");
+            release.Set();
+            _ = await Task.WhenAny(send, Task.Delay(Deadline));
+            Assert.True(send.IsCompleted, "the send's first stage never settled");
         }
         finally
         {

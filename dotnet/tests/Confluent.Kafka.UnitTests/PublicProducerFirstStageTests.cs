@@ -194,7 +194,9 @@ public sealed class PublicProducerFirstStageTests
             await Task.Delay(s_settle);
             (RecordMetadata _, Exception? delivered) = Assert.Single(callback.Calls());
             Assert.Same(failure, delivered);
-            Assert.Equal(NativeProducer.PumpThreadName, callback.LastThreadName);
+
+            // Refused on the core's submission task, a native thread.
+            Assert.Null(callback.LastThreadName);
         }
         finally
         {

@@ -173,9 +173,14 @@ public sealed class PublicSyncProducerKafkaFutureTests
         try
         {
             KafkaFuture<RecordMetadata> future = null!;
+            string? sendThread = null;
             TestTimeout.Run(
-                () => future = producer.Send(
-                    new ProducerRecord<byte[], byte[]>(ApiTopic, value: Encoding.UTF8.GetBytes("v")), callback),
+                () =>
+                {
+                    sendThread = Thread.CurrentThread.Name;
+                    future = producer.Send(
+                        new ProducerRecord<byte[], byte[]>(ApiTopic, value: Encoding.UTF8.GetBytes("v")), callback);
+                },
                 s_deadline);
 
             Exception first = null!;
@@ -189,10 +194,11 @@ public sealed class PublicSyncProducerKafkaFutureTests
             Assert.Equal($"Topic {ApiTopic} not present in metadata after 200 ms.", failure.Message);
             Assert.Equal(7, failure.Code);
 
-            // The callback fired once, on the completion thread, before Get returned, with Java's placeholder metadata.
+            // The callback fired once, inside Send on the caller's thread, before Get returned, with Java's placeholder
+            // metadata.
             Assert.Equal(1, callback.Count);
             Assert.Same(failure, callback.Exception);
-            Assert.Equal(CompletionThreadName, callback.ThreadName);
+            Assert.Equal(sendThread, callback.ThreadName);
             RecordMetadata placeholder = callback.Metadata ?? throw new XunitException("the callback saw null metadata");
             Assert.Equal(ApiTopic, placeholder.Topic());
             Assert.Equal(-1, placeholder.Partition());

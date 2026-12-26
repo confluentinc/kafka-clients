@@ -31,9 +31,8 @@ using KafkaTimeoutException = Confluent.Kafka.Common.Errors.TimeoutException;
 namespace Confluent.Kafka.UnitTests;
 
 /// <summary>
-/// The future of a sync <see cref="KafkaProducer{TKey, TValue}"/> send that has returned but not completed: its
-/// delivery waits behind an earlier record's callback, which holds the completion thread. The record's outcome on an
-/// unreachable broker is the metadata timeout.
+/// The future of a send that has returned but not completed: a manual mock's, until <c>CompleteNext</c>. A real
+/// producer's refused send completes inside <c>Send</c>, as Java's <c>doSend</c> completes it.
 /// </summary>
 public sealed class PublicProducerUnfinishedSendTests
 {
@@ -49,11 +48,10 @@ public sealed class PublicProducerUnfinishedSendTests
             Assert.False(future.IsDone());
 
             release();
-            KafkaTimeoutException failure = FutureAssert.Throws<KafkaTimeoutException>(() => future.Get(Deadline));
-            Assert.Equal(7, failure.Code);
+            Assert.Equal(0L, future.Get(Deadline).Offset());
             Assert.False(future.IsCancelled());
             Assert.True(callback.WaitDone(Deadline), "the delivery callback never ran");
-            Assert.Same(failure, callback.Delivered);
+            Assert.Null(callback.Delivered);
         });
     }
 
@@ -68,33 +66,28 @@ public sealed class PublicProducerUnfinishedSendTests
             Assert.False(future.IsDone());
 
             release();
-            KafkaTimeoutException failure = FutureAssert.Throws<KafkaTimeoutException>(() => future.Get(Deadline));
-            Assert.Equal(7, failure.Code);
+            Assert.Equal(0L, future.Get(Deadline).Offset());
             Assert.True(callback.WaitDone(Deadline), "the delivery callback never ran");
             Assert.Equal(1, callback.Calls);
         });
     }
 
     [Fact]
-    public void ThenApply_OnASend_CompletesOnTheCompletionThread()
+    public void ThenApply_OnARefusedSend_RunsInsideSend_OnTheCallersThread()
     {
-        WithUnfinishedSend((future, callback, release) =>
-        {
-            string? appliedOn = null;
-            using ManualResetEventSlim applied = new ManualResetEventSlim();
-            KafkaFuture<long> offset = future.ThenApply(metadata => metadata.Offset());
-            _ = offset.WhenComplete((_, _) =>
-            {
-                appliedOn = Thread.CurrentThread.Name;
-                applied.Set();
-            });
-            Assert.False(applied.IsSet);
+        KafkaProducer<byte[], byte[]> producer = Sync(MaxBlockMs);
+        using IDisposable producerDisposal = TestTimeout.Disposal(producer);
+        int appliedOn = -1;
+        int sendThread = Environment.CurrentManagedThreadId;
+        KafkaFuture<RecordMetadata> future = producer.Send(UnreachableProducers.Record(Topic("refused-send-then-apply")));
 
-            release();
-            Assert.True(applied.Wait(Deadline), "the derived future never completed");
-            Assert.Equal(NativeProducer.CompletionThreadName, appliedOn);
-            Assert.Equal(7, FutureAssert.Throws<KafkaTimeoutException>(() => offset.Get(Deadline)).Code);
-        });
+        // Refused on metadata inside Send, which completed the future before it returned.
+        Assert.True(future.IsDone(), "the refused send's future did not complete inside Send");
+        KafkaFuture<long> offset = future.ThenApply(metadata => metadata.Offset());
+        _ = offset.WhenComplete((_, _) => appliedOn = Environment.CurrentManagedThreadId);
+
+        Assert.Equal(sendThread, appliedOn);
+        Assert.Equal(7, FutureAssert.Throws<KafkaTimeoutException>(() => offset.Get(Deadline)).Code);
     }
 
     [Fact]
@@ -119,7 +112,7 @@ public sealed class PublicProducerUnfinishedSendTests
             Assert.False(future.IsCancelled());
 
             release();
-            Assert.Equal(7, FutureAssert.Throws<KafkaTimeoutException>(() => future.Get(Deadline)).Code);
+            Assert.Equal(0L, future.Get(Deadline).Offset());
             Assert.True(callback.WaitDone(Deadline), "the delivery callback never ran");
             Assert.Equal(1, callback.Calls);
         });
@@ -293,23 +286,13 @@ public sealed class PublicProducerUnfinishedSendTests
         Action<KafkaFuture<RecordMetadata>, ProbeCallback, Action> test,
         Action? inCallback = null)
     {
-        KafkaProducer<byte[], byte[]> producer = Sync(MaxBlockMs);
+        MockProducer<byte[], byte[]> producer =
+            new MockProducer<byte[], byte[]>(autoComplete: false, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
         using IDisposable producerDisposal = TestTimeout.Disposal(producer);
-        HoldingCallback hold = new HoldingCallback();
         ProbeCallback callback = new ProbeCallback((_, _) => inCallback?.Invoke());
-        try
-        {
-            _ = producer.Send(UnreachableProducers.Record(Topic("unfinished-send-hold")), hold);
-            Assert.True(hold.WaitEntered(Deadline), "the holding callback never ran");
-
-            KafkaFuture<RecordMetadata> future = producer.Send(UnreachableProducers.Record(Topic("unfinished-send")), callback);
-            Assert.False(future.IsDone(), "the send's future completed while the completion thread was held");
-            test(future, callback, hold.Release);
-            Assert.Null(callback.BodyFailure);
-        }
-        finally
-        {
-            hold.Release();
-        }
+        KafkaFuture<RecordMetadata> future = producer.Send(UnreachableProducers.Record(Topic("unfinished-send")), callback);
+        Assert.False(future.IsDone(), "the manual mock completed the send before CompleteNext");
+        test(future, callback, () => Assert.True(producer.CompleteNext()));
+        Assert.Null(callback.BodyFailure);
     }
 }

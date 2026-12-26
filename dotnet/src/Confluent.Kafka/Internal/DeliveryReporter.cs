@@ -27,6 +27,12 @@ namespace Confluent.Kafka.Internal;
 /// while an async callback's task runs; the report of each callback's end to the producer until the producer's
 /// destroy begins; and the state of every send that failed, kept until that destroy has returned. It holds the
 /// producer weakly, so that the kept states never keep a producer from its finalizer.
+/// <para>
+/// A completion that comes through the producer's synchronous callback runs where the core completes the record,
+/// unless the chain is busy with an async callback or it has one itself: then it is handed to the chain, which runs
+/// it on the completion thread. The core cannot see what the chain still runs, so the producer's flush, commit, abort
+/// and close wait for it here (<see cref="WhenHandedFinished"/>).
+/// </para>
 /// </summary>
 internal sealed class DeliveryReporter
 {
@@ -36,8 +42,19 @@ internal sealed class DeliveryReporter
     private readonly object _chainGate = new object();
     private readonly Queue<DeliveryState> _waiting = new Queue<DeliveryState>();
     private readonly AsyncLocal<bool> _inAsyncCallback = new AsyncLocal<bool>();
+    private readonly List<(long Target, TaskCompletionSource<bool> Done)> _finishWaiters =
+        new List<(long Target, TaskCompletionSource<bool> Done)>();
     private bool _running;
     private volatile bool _destroying;
+
+    // Set before the first send with an IAsyncCallback, never reset. That send happens before its record can
+    // complete, so while it is false no completion can find the chain busy, and the core's thread takes no lock.
+    private volatile bool _asyncCallbackSent;
+
+    // The completions handed to the chain, and of those the ones whose callback ended and future completed; both
+    // under _chainGate.
+    private long _handed;
+    private long _finished;
 
     internal DeliveryReporter(SafeProducerHandle producer, CompletionThread completion)
     {
@@ -61,6 +78,90 @@ internal sealed class DeliveryReporter
         }
 
         RunChain(state, queued: false);
+    }
+
+    internal void AsyncCallbackSent() => _asyncCallbackSent = true;
+
+    // On the thread the core completes the record on. True: the caller runs it now. False: it was handed to the chain,
+    // behind what runs or waits there, and the completion thread runs it.
+    internal bool RunNowOrHand(DeliveryState state)
+    {
+        if (!state.HasAsyncCallback && !_asyncCallbackSent)
+        {
+            return true;
+        }
+
+        lock (_chainGate)
+        {
+            if (!state.HasAsyncCallback && !_running)
+            {
+                return true;
+            }
+
+            _handed++;
+            if (_running)
+            {
+                _waiting.Enqueue(state);
+                return false;
+            }
+
+            _running = true;
+        }
+
+        _completion.Post(() => RunChain(state, queued: true));
+        return false;
+    }
+
+    // An item of the chain handed by RunNowOrHand, once its callback ended and its future completed.
+    internal void ItemFinished(DeliveryState state)
+    {
+        if (!state.ViaSyncHandle)
+        {
+            return;
+        }
+
+        List<TaskCompletionSource<bool>>? ready = null;
+        lock (_chainGate)
+        {
+            _finished++;
+            for (int i = _finishWaiters.Count - 1; i >= 0; i--)
+            {
+                if (_finishWaiters[i].Target <= _finished)
+                {
+                    (ready ??= new List<TaskCompletionSource<bool>>()).Add(_finishWaiters[i].Done);
+                    _finishWaiters.RemoveAt(i);
+                }
+            }
+        }
+
+        if (ready is not null)
+        {
+            foreach (TaskCompletionSource<bool> done in ready)
+            {
+                done.TrySetResult(true);
+            }
+        }
+    }
+
+    // Ends once every completion handed to the chain so far has finished. Read after the core completed a flush, a
+    // commit, an abort or a close: every record those cover had its synchronous callback return before that, so it
+    // either ran or was handed by then. The target is fixed here, so a steady stream of new completions cannot keep it
+    // from ending.
+    internal Task WhenHandedFinished()
+    {
+        lock (_chainGate)
+        {
+            long target = _handed;
+            if (_finished >= target)
+            {
+                return Task.CompletedTask;
+            }
+
+            TaskCompletionSource<bool> done =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _finishWaiters.Add((target, done));
+            return done.Task;
+        }
     }
 
     internal void Resume()
@@ -169,6 +270,7 @@ internal sealed class DeliveryReporter
                 return;
             }
 
+            ItemFinished(next);
             next = Next();
             queued = true;
         }

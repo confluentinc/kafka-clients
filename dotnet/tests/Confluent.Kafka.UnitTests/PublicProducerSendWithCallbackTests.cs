@@ -143,6 +143,8 @@ public sealed class PublicProducerSendWithCallbackTests
         return callback;
     }
 
+    // A record refused inside Send runs its callback there, on the caller's thread, before the future completes and
+    // before Send returns, as Java's doSend does.
     [Fact]
     public void Callback_RunsBeforeTheFutureCompletes()
     {
@@ -150,29 +152,22 @@ public sealed class PublicProducerSendWithCallbackTests
         OrderProbe probe = new OrderProbe();
         try
         {
+            KafkaFuture<RecordMetadata> future = null!;
+            int sendThread = -1;
+            bool ranBeforeSendReturned = false;
             TestTimeout.Run(
                 () =>
                 {
-                    KafkaFuture<RecordMetadata> future = producer.Send(Record("order-" + Guid.NewGuid().ToString("N")), probe);
-
-                    Thread getter = new Thread(() =>
-                    {
-                        _ = Capture(() => future.Get());
-                        Volatile.Write(ref probe.GetReturned, true);
-                    });
-                    getter.IsBackground = true;
-                    getter.Start();
-                    SpinWait.SpinUntil(() => (getter.ThreadState & ThreadState.WaitSleepJoin) != 0, s_deadline);
-
-                    probe.Publish(future);
-                    Assert.True(getter.Join(s_deadline), "Get did not return after the callback");
+                    sendThread = Environment.CurrentManagedThreadId;
+                    future = producer.Send(Record("order-" + Guid.NewGuid().ToString("N")), probe);
+                    ranBeforeSendReturned = probe.Calls == 1;
                 },
                 s_deadline);
 
-            Assert.Null(probe.Failure);
-            Assert.False(probe.DoneInsideTheCallback, "the future completed before the callback ran");
-            Assert.False(probe.GetReturnedInsideTheCallback, "a blocked Get returned before the callback ran");
-            Assert.True(Volatile.Read(ref probe.GetReturned));
+            Assert.True(ranBeforeSendReturned, "the callback had not run when Send returned");
+            Assert.Equal(sendThread, probe.Thread);
+            Assert.True(future.IsDone(), "the future was not complete when Send returned");
+            Assert.Equal(7, FutureAssert.CauseAny<KafkaException>(Capture(() => future.Get())).Code);
         }
         finally
         {
@@ -192,6 +187,7 @@ public sealed class PublicProducerSendWithCallbackTests
         RecordingCallback next = new RecordingCallback();
         using TraceCapture trace = TraceCapture.Start();
 
+        // The callback's throw: a refused record runs its callback inside the send, which the throw leaves.
         Exception outcome;
         Exception otherOutcome;
         if (flavour == Sync)
@@ -199,16 +195,17 @@ public sealed class PublicProducerSendWithCallbackTests
             KafkaProducer<byte[], byte[]> producer = SyncUnreachable(MaxBlockMs);
             try
             {
-                KafkaFuture<RecordMetadata> future = null!;
                 KafkaFuture<RecordMetadata> otherFuture = null!;
+                Exception? thrown = null;
                 TestTimeout.Run(
                     () =>
                     {
-                        future = producer.Send(Record(topic), throwing);
+                        // Refused inside Send: the callback's throw leaves Send, as Java's doSend lets it propagate.
+                        thrown = Capture(() => producer.Send(Record(topic), throwing));
                         otherFuture = producer.Send(Record(other), next);
                     },
                     s_deadline);
-                outcome = Capture(() => future.Get());
+                outcome = thrown!;
                 otherOutcome = Capture(() => otherFuture.Get());
             }
             finally
@@ -223,9 +220,8 @@ public sealed class PublicProducerSendWithCallbackTests
             {
                 ValueTask<AsyncKafkaFuture<RecordMetadata>> stage = producer.Send(Record(topic), throwing);
                 ValueTask<AsyncKafkaFuture<RecordMetadata>> otherStage = producer.Send(Record(other), next);
-                AsyncKafkaFuture<RecordMetadata> future = await TestTimeout.Run(() => stage.AsTask(), s_deadline);
+                outcome = await Assert.ThrowsAnyAsync<Exception>(() => TestTimeout.Run(() => stage.AsTask(), s_deadline));
                 AsyncKafkaFuture<RecordMetadata> otherFuture = await TestTimeout.Run(() => otherStage.AsTask(), s_deadline);
-                outcome = await Assert.ThrowsAnyAsync<Exception>(() => TestTimeout.Run(() => future.Get(), s_deadline));
                 otherOutcome = await Assert.ThrowsAnyAsync<Exception>(
                     () => TestTimeout.Run(() => otherFuture.Get(), s_deadline));
             }
@@ -235,9 +231,7 @@ public sealed class PublicProducerSendWithCallbackTests
             }
         }
 
-        KafkaException timeout = FutureAssert.CauseAny<KafkaException>(outcome);
-        Assert.Equal(7, timeout.Code);
-        Assert.Equal($"Topic {topic} not present in metadata after {MaxBlockMs} ms.", timeout.Message);
+        Assert.Equal(marker, Assert.IsType<InvalidOperationException>(outcome).Message);
         Assert.Equal(1, throwing.Count);
 
         (RecordMetadata otherMetadata, Exception? otherDelivered) = Assert.Single(next.Calls());
@@ -261,10 +255,19 @@ public sealed class PublicProducerSendWithCallbackTests
             try
             {
                 KafkaFuture<RecordMetadata> future = null!;
-                TestTimeout.Run(() => future = producer.Send(Record(topic), callback), s_deadline);
+                string? sendThread = null;
+                TestTimeout.Run(
+                    () =>
+                    {
+                        sendThread = Thread.CurrentThread.Name;
+                        future = producer.Send(Record(topic), callback);
+                    },
+                    s_deadline);
                 failure = Capture(() => future.Get());
                 await callback.WaitForFirst(s_deadline);
-                Assert.Equal(NativeProducer.CompletionThreadName, callback.LastThreadName);
+
+                // Refused inside Send, on the caller's thread.
+                Assert.Equal(sendThread, callback.LastThreadName);
             }
             finally
             {
@@ -280,7 +283,9 @@ public sealed class PublicProducerSendWithCallbackTests
                     await TestTimeout.Run(() => producer.Send(Record(topic), callback).AsTask(), s_deadline);
                 failure = await Assert.ThrowsAnyAsync<Exception>(() => TestTimeout.Run(() => future.Get(), s_deadline));
                 await callback.WaitForFirst(s_deadline);
-                Assert.Equal(NativeProducer.PumpThreadName, callback.LastThreadName);
+
+                // Refused on the core's submission task, a native thread.
+                Assert.Null(callback.LastThreadName);
             }
             finally
             {
@@ -315,7 +320,14 @@ public sealed class PublicProducerSendWithCallbackTests
         try
         {
             KafkaFuture<RecordMetadata> future = null!;
-            TestTimeout.Run(() => future = first.Send(Record(prefix + "1"), outer), s_deadline);
+            string? sendThread = null;
+            TestTimeout.Run(
+                () =>
+                {
+                    sendThread = Thread.CurrentThread.Name;
+                    future = first.Send(Record(prefix + "1"), outer);
+                },
+                s_deadline);
 
             Exception firstOutcome = Capture(() => future.Get());
             KafkaFuture<RecordMetadata> secondFuture = outer.Nested(s_deadline);
@@ -332,8 +344,9 @@ public sealed class PublicProducerSendWithCallbackTests
                 index++;
             }
 
-            Assert.Equal(NativeProducer.CompletionThreadName, outer.ThreadName);
-            Assert.Equal(NativeProducer.CompletionThreadName, middle.ThreadName);
+            // Each refused inside its Send, nested on the caller's thread.
+            Assert.Equal(sendThread, outer.ThreadName);
+            Assert.Equal(sendThread, middle.ThreadName);
             (RecordMetadata metadata, Exception? delivered) = Assert.Single(last.Calls());
             Assert.Equal(prefix + "3", metadata.Topic());
             Assert.Same(FutureAssert.Unwrapped(thirdOutcome), delivered);
@@ -423,36 +436,19 @@ public sealed class PublicProducerSendWithCallbackTests
         Assert.False(reference.IsAlive, message);
     }
 
-    /// <summary>Waits for the test to publish the record's future, then reads it from inside the callback.</summary>
+    /// <summary>Records how often, and on which thread, it ran.</summary>
     private sealed class OrderProbe : ICallback
     {
-        private readonly ManualResetEventSlim _published = new ManualResetEventSlim();
-        private KafkaFuture<RecordMetadata> _future = null!;
+        private int _calls;
 
-        internal bool GetReturned;
+        internal int Calls => Volatile.Read(ref _calls);
 
-        internal bool DoneInsideTheCallback { get; private set; }
-
-        internal bool GetReturnedInsideTheCallback { get; private set; }
-
-        internal string? Failure { get; private set; }
-
-        internal void Publish(KafkaFuture<RecordMetadata> future)
-        {
-            _future = future;
-            _published.Set();
-        }
+        internal int Thread { get; private set; } = -1;
 
         public void OnCompletion(RecordMetadata metadata, Exception? exception)
         {
-            if (!_published.Wait(s_deadline))
-            {
-                Failure = "the test never published the future";
-                return;
-            }
-
-            DoneInsideTheCallback = _future.IsDone();
-            GetReturnedInsideTheCallback = Volatile.Read(ref GetReturned);
+            Thread = Environment.CurrentManagedThreadId;
+            Interlocked.Increment(ref _calls);
         }
     }
 

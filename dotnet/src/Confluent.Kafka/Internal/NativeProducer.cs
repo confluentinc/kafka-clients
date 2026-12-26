@@ -75,6 +75,10 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     private static readonly NativeMethods.ProducerListCallback s_listCompletion = OnListCompletion;
 
     private readonly SafeProducerHandle _handle;
+
+    // The one synchronous delivery callback every send of a producer shares; zero for a mock, whose sends keep their
+    // own queued callback.
+    private readonly IntPtr _syncCallback;
     private readonly CompletionThread _completion;
     private readonly DeliveryReporter _reporter;
     private readonly long _maxBlockMs;
@@ -96,8 +100,20 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _handle = handle;
         _maxBlockMs = maxBlockMs;
         _serdes = serdes;
-        _completion = new CompletionThread(
-            completionThreadName, DrainOf(handle, _uses), CompletionThread.CallsInFlightOf(_uses), KeepAliveOf(handle));
+
+        // Before the completion thread, which a failure here would leave running.
+        _syncCallback = handle is SafeMockProducerHandle ? IntPtr.Zero : DeliveryState.NewSyncCallback();
+        try
+        {
+            _completion = new CompletionThread(
+                completionThreadName, DrainOf(handle, _uses), CompletionThread.CallsInFlightOf(_uses), KeepAliveOf(handle));
+        }
+        catch
+        {
+            DeliveryState.DestroySyncCallback(_syncCallback);
+            throw;
+        }
+
         _reporter = new DeliveryReporter(handle, _completion);
         handle.ReleaseAfterDestroy(AfterDestroy);
     }
@@ -265,7 +281,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     internal FutureFailure.PendingCallbacks FailureCallbacks => _failureCallbacks;
 
     internal Task FlushWithCallback(CancellationToken cancellationToken = default) =>
-        _failureCallbacks.After(FlushNativeWithCallback(cancellationToken), cancellationToken);
+        _failureCallbacks.After(
+            ThenTheChain(FlushNativeWithCallback(cancellationToken), "flush", cancellationToken), cancellationToken);
 
     private Task FlushNativeWithCallback(CancellationToken cancellationToken)
     {
@@ -342,8 +359,14 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             AsyncDeliveryState state = new AsyncDeliveryState(
                 _reporter, callback, asyncCallback, record.Topic, record.Partition ?? -1, cancellationToken);
             HoldOrKeep(state);
+            if (asyncCallback is not null)
+            {
+                // Before the send, so before its record can complete.
+                _reporter.AsyncCallbackSent();
+            }
+
             IntPtr outErr = IntPtr.Zero;
-            if (!state.Send(_handle, in record, ref outErr))
+            if (!state.Send(_handle, in record, _syncCallback, ref outErr))
             {
                 KafkaException.ThrowIfFfiFailed(ref outErr);
                 throw new InvalidOperationException(RecordNotBuilt);
@@ -370,7 +393,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             bool sent;
             try
             {
-                future = ProducerSendMarshal.Send(_handle, in record, state, ref outErr, out sent);
+                future = ProducerSendMarshal.Send(_handle, in record, state, _syncCallback, ref outErr, out sent);
             }
             catch
             {
@@ -439,6 +462,8 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             throw FlushInCallback();
         }
 
+        TimeSpan timeout = ReportWaitTimeout;
+        string format = CallbackWaitFormat;
         Completion<IntPtr> done = new Completion<IntPtr>(FreeError);
         IntPtr error = WaitQueued(
             done,
@@ -447,6 +472,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             "flush",
             waitsForReports: true);
         KafkaException.ThrowIfFfiFailed(ref error);
+        WaitForTheChain(timeout, format, "flush");
     }
 
     internal IReadOnlyList<PartitionInfo> PartitionsFor(string topic)
@@ -593,6 +619,20 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             return;
         }
 
+        if (InsideOwnSend)
+        {
+            try
+            {
+                CloseInsideOwnSend(null);
+            }
+            catch (Exception)
+            {
+                // Dispose does not throw; Close reports the same error.
+            }
+
+            return;
+        }
+
         try
         {
             CloseAndTearDown(null);
@@ -617,6 +657,20 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         if (InCallback)
         {
             CloseFromCallback(null);
+            return;
+        }
+
+        if (InsideOwnSend)
+        {
+            try
+            {
+                await CloseInsideOwnSendAsync(null).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // DisposeAsync does not throw; Close reports the same error.
+            }
+
             return;
         }
 
@@ -950,18 +1004,23 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
 
     private bool IsMock => _handle is SafeMockProducerHandle;
 
-    private bool InCallback => _completion.IsCurrentThread || _reporter.InAsyncCallback;
+    // On a thread that a callback of this producer blocks while it runs: the completion thread, or the core's thread
+    // running a synchronous callback.
+    private bool OnCallbackThread => _completion.IsCurrentThread || DeliveryState.InSyncCallbackOf(_reporter);
 
-    private TimeSpan WaitTimeout => _completion.IsCurrentThread ? MaxBlock : Timeout.InfiniteTimeSpan;
+    private bool InCallback => OnCallbackThread || _reporter.InAsyncCallback;
+
+    private bool InsideOwnSend => DeliveryState.SendingFor(_reporter);
+
+    private TimeSpan WaitTimeout => OnCallbackThread ? MaxBlock : Timeout.InfiniteTimeSpan;
 
     // A wait that also waits for the reports cannot end inside an async callback, which reports only once it ends.
     private TimeSpan ReportWaitTimeout =>
-        _completion.IsCurrentThread || _reporter.InAsyncCallback ? MaxBlock : Timeout.InfiniteTimeSpan;
+        OnCallbackThread || _reporter.InAsyncCallback ? MaxBlock : Timeout.InfiniteTimeSpan;
 
     private TimeSpan MaxBlock => TimeSpan.FromMilliseconds(Math.Min(_maxBlockMs, int.MaxValue));
 
-    private string CallbackWaitFormat =>
-        _completion.IsCurrentThread ? CallbackWaitTimeoutMessage : AsyncCallbackWaitTimeoutMessage;
+    private string CallbackWaitFormat => OnCallbackThread ? CallbackWaitTimeoutMessage : AsyncCallbackWaitTimeoutMessage;
 
     private Exception CallbackWaitTimeout(string format, string operation)
     {
@@ -1018,6 +1077,50 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         }
 
         return done.Payload;
+    }
+
+    // The completions the chain still runs (behind an async callback) belong to the records a flush, a commit or an
+    // abort covers, which the core counts as done once their synchronous callback returned: the operation waits for
+    // them after it succeeded, bounded as its own wait is.
+    private void WaitForTheChain(TimeSpan timeout, string format, string operation)
+    {
+        Task chain = _reporter.WhenHandedFinished();
+        if (!chain.IsCompleted && !chain.Wait(timeout))
+        {
+            throw CallbackWaitTimeout(format, operation);
+        }
+    }
+
+    private Task ThenTheChain(Task coreOperation, string operation, CancellationToken cancellationToken) =>
+        ThenTheChain(coreOperation, ReportWaitTimeout, CallbackWaitFormat, operation, cancellationToken);
+
+    private async Task ThenTheChain(
+        Task coreOperation,
+        TimeSpan timeout,
+        string format,
+        string operation,
+        CancellationToken cancellationToken)
+    {
+        await coreOperation.ConfigureAwait(false);
+        Task chain = _reporter.WhenHandedFinished();
+        if (chain.IsCompleted)
+        {
+            return;
+        }
+
+        if (timeout != Timeout.InfiniteTimeSpan || cancellationToken.CanBeCanceled)
+        {
+            using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task first = await Task.WhenAny(chain, Task.Delay(timeout, stop.Token)).ConfigureAwait(false);
+            stop.Cancel();
+            if (first != chain)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw CallbackWaitTimeout(format, operation);
+            }
+        }
+
+        await chain.ConfigureAwait(false);
     }
 
     private async Task AwaitVoid(
@@ -1170,6 +1273,11 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             return Task.CompletedTask;
         }
 
+        if (InsideOwnSend)
+        {
+            return CloseInsideOwnSendAsync(timeoutMs);
+        }
+
         return ThenTheSerializersAsync(_failureCallbacks.After(CloseAndTearDownAsync(timeoutMs), CancellationToken.None));
     }
 
@@ -1188,6 +1296,12 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         if (InCallback)
         {
             CloseFromCallback(timeoutMs);
+            return;
+        }
+
+        if (InsideOwnSend)
+        {
+            CloseInsideOwnSend(timeoutMs);
             return;
         }
 
@@ -1251,9 +1365,56 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
             new Action<IntPtr>(error =>
             {
                 FreeError(error);
-                _completion.RequestTeardown(TearDown);
+                TearDownAfterTheChain();
             }),
             opaque => NativeMethods.ProducerCloseCb(_handle, IntPtr.Zero, s_voidCompletion, opaque));
+
+    // The teardown stops the completion thread, where the chain runs: requested once the chain finished, never by
+    // blocking that thread, since a close from an async callback is in the chain itself.
+    private void TearDownAfterTheChain() =>
+        _reporter.WhenHandedFinished().ContinueWith(
+            _ => _completion.RequestTeardown(TearDown),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+    // From a callback that runs inside this thread's own send (a record refused there), which is not one on the
+    // producer's thread: the core closes as Java's close() does there, but the teardown, which waits until no call is
+    // in flight, is left to the completion thread, whose last loop runs it once that send returned.
+    private void CloseInsideOwnSend(long? timeoutMs)
+    {
+        Completion<IntPtr> closed = new Completion<IntPtr>(FreeError);
+        IntPtr error = IntPtr.Zero;
+        try
+        {
+            SubmitClose(timeoutMs, closed.Complete);
+            _ = closed.Wait(Timeout.InfiniteTimeSpan, out error);
+        }
+        finally
+        {
+            TearDownAfterTheChain();
+        }
+
+        KafkaException.ThrowIfFfiFailed(ref error);
+    }
+
+    private async Task CloseInsideOwnSendAsync(long? timeoutMs)
+    {
+        TaskCompletionSource<IntPtr> closed =
+            new TaskCompletionSource<IntPtr>(TaskCreationOptions.RunContinuationsAsynchronously);
+        IntPtr error = IntPtr.Zero;
+        try
+        {
+            SubmitClose(timeoutMs, e => closed.SetResult(e));
+            error = await closed.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            TearDownAfterTheChain();
+        }
+
+        KafkaException.ThrowIfFfiFailed(ref error);
+    }
 
     private void CloseAndTearDown(long? timeoutMs)
     {
@@ -1263,6 +1424,9 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         {
             SubmitClose(timeoutMs, closed.Complete);
             _ = closed.Wait(Timeout.InfiniteTimeSpan, out error);
+
+            // The chain runs on the completion thread, which the teardown stops.
+            _reporter.WhenHandedFinished().Wait();
         }
         finally
         {
@@ -1281,6 +1445,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         {
             SubmitClose(timeoutMs, e => closed.SetResult(e));
             error = await closed.Task.ConfigureAwait(false);
+            await _reporter.WhenHandedFinished().ConfigureAwait(false);
         }
         finally
         {
@@ -1339,6 +1504,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _completion.ReleaseNotifyOpaque();
         _reporter.BeginDestroy();
         _reporter.ReleaseKept();
+        DeliveryState.DestroySyncCallback(_syncCallback);
     }
 
     // The serializers the producer was given are disposed once the producer is closed, on the thread that closed,

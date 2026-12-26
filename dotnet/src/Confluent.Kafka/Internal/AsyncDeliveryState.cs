@@ -55,14 +55,19 @@ internal sealed class AsyncDeliveryState : DeliveryState
         _cancellationToken = cancellationToken;
     }
 
-    internal bool Send(SafeProducerHandle producer, in SerializedProducerRecord record, ref IntPtr outErr)
+    // A mock's send, which registers its own queued callback.
+    internal bool Send(SafeProducerHandle producer, in SerializedProducerRecord record, ref IntPtr outErr) =>
+        Send(producer, in record, IntPtr.Zero, ref outErr);
+
+    // `syncCallback`: the producer's synchronous callback, or zero for a mock, whose send registers its own.
+    internal bool Send(SafeProducerHandle producer, in SerializedProducerRecord record, IntPtr syncCallback, ref IntPtr outErr)
     {
         _handOver = GCHandle.Alloc(this);
         bool sent;
         try
         {
             sent = ProducerSendMarshal.SendWithHandOver(
-                producer, in record, ref _pins, this, s_handOver, GCHandle.ToIntPtr(_handOver), ref outErr);
+                producer, in record, ref _pins, this, syncCallback, s_handOver, GCHandle.ToIntPtr(_handOver), ref outErr);
         }
         catch
         {
