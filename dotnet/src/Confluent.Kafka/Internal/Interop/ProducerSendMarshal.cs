@@ -22,8 +22,9 @@ using Confluent.Kafka.Common.Header;
 namespace Confluent.Kafka.Internal.Interop;
 
 /// <summary>
-/// Builds a send's <c>kafka_producer_ProducerRecord_t</c> through the record OptionsBuilder, over the record's own key
-/// and value bytes and with copies of its headers, and hands it to the producer with a callback: a mock's send its own
+/// Builds a send's <c>kafka_producer_ProducerRecord_t</c> over the record's own key and value bytes and with copies of
+/// its headers, by one constructor call, or through the record OptionsBuilder for a record with headers and a
+/// timestamp, and hands it to the producer with a callback: a mock's send its own
 /// <c>kafka_producer_Callback_t</c>, which the send consumes, a producer's send the producer's one synchronous callback,
 /// the record carrying the state as its opaque. The blocking send borrows the key and value for the call, the async
 /// send until its hand-over.
@@ -208,7 +209,75 @@ internal static unsafe class ProducerSendMarshal
         return key;
     }
 
+    // The record's shape picks the call: a record without headers, or with headers and no timestamp, is built by one
+    // constructor; one with both goes through the OptionsBuilder, as the C ABI has no constructor that takes both.
     internal static IntPtr BuildRecord(in SerializedProducerRecord record, IntPtr key, IntPtr value, ref IntPtr outErr)
+    {
+        List<IHeader>? entries = record.Headers?.Entries;
+        if (entries is null || entries.Count == 0)
+        {
+            return Construct(
+                withHeaders: false,
+                record.Topic,
+                record.Partition ?? -1,
+                record.Timestamp ?? -1,
+                key,
+                value,
+                IntPtr.Zero,
+                ref outErr);
+        }
+
+        if (record.Timestamp is not null)
+        {
+            return BuildRecordWithOptions(in record, key, value, ref outErr);
+        }
+
+        IntPtr headers = IntPtr.Zero;
+        try
+        {
+            return BuildHeaders(entries, ref headers, ref outErr)
+                ? Construct(withHeaders: true, record.Topic, record.Partition ?? -1, -1, key, value, headers, ref outErr)
+                : IntPtr.Zero;
+        }
+        finally
+        {
+            if (headers != IntPtr.Zero)
+            {
+                DestroyHeaders(headers);
+            }
+        }
+    }
+
+    // Both constructors copy the topic and the headers during the call and keep the key and value pointers.
+    private static IntPtr Construct(
+        bool withHeaders,
+        string topic,
+        int partition,
+        long timestamp,
+        IntPtr key,
+        IntPtr value,
+        IntPtr headers,
+        ref IntPtr outErr)
+    {
+        int stackBytes = StackBytes(topic);
+        byte* stack = stackalloc byte[stackBytes];
+        Utf8Marshal.PinnedUtf8String? pinned = null;
+        try
+        {
+            IntPtr topicPointer = Utf8ForCall(topic, stack, stackBytes, out pinned);
+            return withHeaders
+                ? NativeMethods.ProducerRecordWithPartitionKeyHeaders(topicPointer, partition, key, value, headers, ref outErr)
+                : NativeMethods.ProducerRecordWithPartitionTimestampKey(
+                    topicPointer, partition, timestamp, key, value, ref outErr);
+        }
+        finally
+        {
+            pinned?.Dispose();
+        }
+    }
+
+    internal static IntPtr BuildRecordWithOptions(
+        in SerializedProducerRecord record, IntPtr key, IntPtr value, ref IntPtr outErr)
     {
         IntPtr builder = NativeMethods.ProducerRecordOptionsBuilderNew(ref outErr);
         if (builder == IntPtr.Zero)
@@ -294,6 +363,18 @@ internal static unsafe class ProducerSendMarshal
             return true;
         }
 
+        if (!BuildHeaders(entries, ref headers, ref outErr))
+        {
+            return false;
+        }
+
+        NativeMethods.ProducerRecordOptionsBuilderSetHeaders(builder, headers, ref outErr);
+        return outErr == IntPtr.Zero;
+    }
+
+    // A copy of the headers in a new RecordHeaders_t, which the caller destroys, on failure too once it was made.
+    private static bool BuildHeaders(List<IHeader> entries, ref IntPtr headers, ref IntPtr outErr)
+    {
         headers = NativeMethods.RecordHeadersNew(ref outErr);
         if (headers == IntPtr.Zero)
         {
@@ -306,28 +387,23 @@ internal static unsafe class ProducerSendMarshal
             AddHeader(view, entries[i], ref outErr);
         }
 
-        if (outErr != IntPtr.Zero)
-        {
-            return false;
-        }
-
-        NativeMethods.ProducerRecordOptionsBuilderSetHeaders(builder, headers, ref outErr);
         return outErr == IntPtr.Zero;
     }
 
     private static void SetTopic(IntPtr builder, string topic, ref IntPtr outErr)
     {
-        int capacity = Utf8Marshal.QuestionMarkUtf8.GetMaxByteCount(topic.Length) + 1;
-        if (capacity <= MaxStackStringBytes)
+        int stackBytes = StackBytes(topic);
+        byte* stack = stackalloc byte[stackBytes];
+        Utf8Marshal.PinnedUtf8String? pinned = null;
+        try
         {
-            byte* buffer = stackalloc byte[capacity];
-            WriteUtf8(topic, buffer, capacity);
-            NativeMethods.ProducerRecordOptionsBuilderSetTopic(builder, (IntPtr)buffer, ref outErr);
-            return;
+            NativeMethods.ProducerRecordOptionsBuilderSetTopic(
+                builder, Utf8ForCall(topic, stack, stackBytes, out pinned), ref outErr);
         }
-
-        using Utf8Marshal.PinnedUtf8String pinned = Utf8Marshal.Pin(topic);
-        NativeMethods.ProducerRecordOptionsBuilderSetTopic(builder, pinned.Pointer, ref outErr);
+        finally
+        {
+            pinned?.Dispose();
+        }
     }
 
     // Headers_add_with_key_value copies the key and the value, so both are pinned for the call only. An empty value
@@ -342,18 +418,43 @@ internal static unsafe class ProducerSendMarshal
             KafkaBytes valueBytes = value is null
                 ? default
                 : new KafkaBytes(value.Length == 0 ? (IntPtr)(&empty) : (IntPtr)valueData, value.Length);
-            int capacity = Utf8Marshal.QuestionMarkUtf8.GetMaxByteCount(key.Length) + 1;
-            if (capacity <= MaxStackStringBytes)
+            int stackBytes = StackBytes(key);
+            byte* stack = stackalloc byte[stackBytes];
+            Utf8Marshal.PinnedUtf8String? pinned = null;
+            try
             {
-                byte* buffer = stackalloc byte[capacity];
-                WriteUtf8(key, buffer, capacity);
-                NativeMethods.HeadersAddWithKeyValue(view, (IntPtr)buffer, valueBytes, ref outErr);
-                return;
+                NativeMethods.HeadersAddWithKeyValue(
+                    view, Utf8ForCall(key, stack, stackBytes, out pinned), valueBytes, ref outErr);
             }
-
-            using Utf8Marshal.PinnedUtf8String pinned = Utf8Marshal.Pin(key);
-            NativeMethods.HeadersAddWithKeyValue(view, pinned.Pointer, valueBytes, ref outErr);
+            finally
+            {
+                pinned?.Dispose();
+            }
         }
+    }
+
+    // The stack buffer Utf8ForCall needs for a string: its UTF-8 bound and the NUL, or 0 when that exceeds
+    // MaxStackStringBytes and the string is pinned instead.
+    private static int StackBytes(string value)
+    {
+        int capacity = Utf8Marshal.QuestionMarkUtf8.GetMaxByteCount(value.Length) + 1;
+        return capacity <= MaxStackStringBytes ? capacity : 0;
+    }
+
+    // A string as NUL-terminated UTF-8 for one native call: written into the caller's stack buffer of StackBytes
+    // bytes, or, when that is 0, a pinned copy that the caller disposes after the call.
+    private static IntPtr Utf8ForCall(
+        string value, byte* stack, int stackBytes, out Utf8Marshal.PinnedUtf8String? pinned)
+    {
+        if (stackBytes != 0)
+        {
+            WriteUtf8(value, stack, stackBytes);
+            pinned = null;
+            return (IntPtr)stack;
+        }
+
+        pinned = Utf8Marshal.Pin(value);
+        return pinned.Pointer;
     }
 
     private static void WriteUtf8(string value, byte* buffer, int capacity)

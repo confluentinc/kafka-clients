@@ -1078,6 +1078,14 @@ internal static partial class NativeMethods
     [DllImport(DllName, EntryPoint = "kafka_producer_ProducerRecord_with_options", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr ProducerRecordWithOptions(IntPtr options, ref IntPtr outErr);
 
+    [DllImport(DllName, EntryPoint = "kafka_producer_ProducerRecord_with_partition_timestamp_key", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr ProducerRecordWithPartitionTimestampKey(
+        IntPtr topic, int partition, long timestamp, IntPtr key, IntPtr value, ref IntPtr outErr);
+
+    [DllImport(DllName, EntryPoint = "kafka_producer_ProducerRecord_with_partition_key_headers", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr ProducerRecordWithPartitionKeyHeaders(
+        IntPtr topic, int partition, IntPtr key, IntPtr value, IntPtr headers, ref IntPtr outErr);
+
     [DllImport(DllName, EntryPoint = "kafka_producer_ProducerRecordOptions_destroy_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ProducerRecordOptionsDestroy(IntPtr self, ref IntPtr outErr);
 

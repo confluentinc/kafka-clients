@@ -28,9 +28,10 @@ using Xunit;
 namespace Confluent.Kafka.UnitTests.Interop;
 
 /// <summary>
-/// The native record the send builds through the record OptionsBuilder, read back: its topic, partition, timestamp,
-/// key, value and headers, a header's null value as <see langword="null"/>, an empty one as an empty array, and a
-/// non-ASCII or long key decoded unchanged; a record without headers has none.
+/// The native record the send builds, by a constructor or through the record OptionsBuilder for a record with headers
+/// and a timestamp, read back: its topic, partition, timestamp, key, value and headers, a header's null value as
+/// <see langword="null"/>, an empty one as an empty array, and a non-ASCII or long key decoded unchanged; a record
+/// without headers has none.
 /// </summary>
 public sealed class ProducerRecordBuildTests
 {
@@ -40,6 +41,16 @@ public sealed class ProducerRecordBuildTests
     private static readonly string s_longKey = new string('k', 400) + "-é";
 
     private static readonly byte[] s_valueWithNul = { 0x01, 0x00, 0xFF };
+
+    // 402 characters: a UTF-8 bound of 1210 bytes with the NUL, over the 1024-byte stack buffer.
+    private static readonly string s_longTopic = new string('t', 400) + "-é";
+
+    public enum Shape
+    {
+        NoHeaders,
+        HeadersWithoutTimestamp,
+        HeadersAndTimestamp,
+    }
 
     [Fact]
     public void BuildRecord_WithHeaders_ReadsBackEveryFieldAndEachHeaderInOrder()
@@ -124,6 +135,230 @@ public sealed class ProducerRecordBuildTests
         {
             Destroy(native);
         }
+    }
+
+    [Fact]
+    public void BuildRecord_WithoutHeaders_ReadsBackEveryField()
+    {
+        byte[] key = Bytes("key");
+        byte[] value = Bytes("value");
+        using NativeBytes keyBytes = new NativeBytes(key);
+        using NativeBytes valueBytes = new NativeBytes(value);
+        SerializedProducerRecord record = new SerializedProducerRecord(NonAsciiTopic, 3, 42L, key, value);
+
+        IntPtr native = Build(record, keyBytes.Pointer, valueBytes.Pointer);
+        try
+        {
+            Assert.Equal(NonAsciiTopic, Topic(native));
+            Assert.Equal(3, Read(native, RecordNative.Partition));
+            Assert.Equal(42L, Read(native, RecordNative.Timestamp));
+            Assert.Equal(keyBytes.Pointer, Read(native, RecordNative.Key));
+            Assert.Equal(valueBytes.Pointer, Read(native, RecordNative.Value));
+            Assert.Empty(HeadersOf(native));
+        }
+        finally
+        {
+            Destroy(native);
+        }
+    }
+
+    [Fact]
+    public void BuildRecord_WithHeadersAndNoTimestamp_ReadsBackEveryFieldAndEachHeaderInOrder()
+    {
+        RecordHeaders headers = new RecordHeaders();
+        headers
+            .Add("null-value", null)
+            .Add("empty-value", Array.Empty<byte>())
+            .Add(NonAsciiKey, s_valueWithNul)
+            .Add("dup", Bytes("a"))
+            .Add("dup", Bytes("b"))
+            .Add(s_longKey, Bytes("long"));
+        byte[] key = Bytes("key");
+        byte[] value = Bytes("value");
+        using NativeBytes keyBytes = new NativeBytes(key);
+        using NativeBytes valueBytes = new NativeBytes(value);
+        SerializedProducerRecord record = new SerializedProducerRecord(NonAsciiTopic, 3, null, key, value, headers);
+
+        IntPtr native = Build(record, keyBytes.Pointer, valueBytes.Pointer);
+        try
+        {
+            Assert.Equal(NonAsciiTopic, Topic(native));
+            Assert.Equal(3, Read(native, RecordNative.Partition));
+            Assert.Equal(-1L, Read(native, RecordNative.Timestamp));
+            Assert.Equal(keyBytes.Pointer, Read(native, RecordNative.Key));
+            Assert.Equal(valueBytes.Pointer, Read(native, RecordNative.Value));
+
+            Assert.Collection(
+                HeadersOf(native),
+                header => AssertHeader("null-value", null, header),
+                header => AssertHeader("empty-value", Array.Empty<byte>(), header),
+                header => AssertHeader(NonAsciiKey, s_valueWithNul, header),
+                header => AssertHeader("dup", Bytes("a"), header),
+                header => AssertHeader("dup", Bytes("b"), header),
+                header => AssertHeader(s_longKey, Bytes("long"), header));
+        }
+        finally
+        {
+            Destroy(native);
+        }
+    }
+
+    [Fact]
+    public void BuildRecord_WithHeadersAndNoTimestamp_HasJavasNullsForTheUnsetFields()
+    {
+        RecordHeaders headers = new RecordHeaders();
+        headers.Add("h", Bytes("1"));
+        SerializedProducerRecord record = new SerializedProducerRecord(
+            "plain", partition: null, timestamp: null, key: null, value: null, headers);
+
+        IntPtr native = Build(record, IntPtr.Zero, IntPtr.Zero);
+        try
+        {
+            Assert.Equal("plain", Topic(native));
+            Assert.Equal(-1, Read(native, RecordNative.Partition));
+            Assert.Equal(-1L, Read(native, RecordNative.Timestamp));
+            Assert.Equal(IntPtr.Zero, Read(native, RecordNative.Key));
+            Assert.Equal(IntPtr.Zero, Read(native, RecordNative.Value));
+            Assert.Collection(HeadersOf(native), header => AssertHeader("h", Bytes("1"), header));
+        }
+        finally
+        {
+            Destroy(native);
+        }
+    }
+
+    [Theory]
+    [InlineData(Shape.NoHeaders)]
+    [InlineData(Shape.HeadersWithoutTimestamp)]
+    [InlineData(Shape.HeadersAndTimestamp)]
+    public void BuildRecord_ATopicLongerThanTheStackBuffer_ReadsBackUnchanged(Shape shape)
+    {
+        byte[] value = Bytes("v");
+        using NativeBytes valueBytes = new NativeBytes(value);
+        SerializedProducerRecord record = RecordOf(shape, s_longTopic, 1, value);
+
+        IntPtr native = Build(record, IntPtr.Zero, valueBytes.Pointer);
+        try
+        {
+            Assert.Equal(s_longTopic, Topic(native));
+            Assert.Equal(valueBytes.Pointer, Read(native, RecordNative.Value));
+            Assert.Equal(shape == Shape.NoHeaders ? 0 : 1, HeadersOf(native).Count);
+        }
+        finally
+        {
+            Destroy(native);
+        }
+    }
+
+    // The public constructor refuses a negative partition or timestamp; the internal record can still carry one, and
+    // each shape reads it as Java's null alike.
+    [Theory]
+    [InlineData(Shape.NoHeaders)]
+    [InlineData(Shape.HeadersWithoutTimestamp)]
+    [InlineData(Shape.HeadersAndTimestamp)]
+    public void BuildRecord_ANegativePartitionOrTimestamp_ReadsBackAsJavasNull(Shape shape)
+    {
+        RecordHeaders? headers = shape == Shape.NoHeaders ? null : HeadersWithOne();
+        long? timestamp = shape == Shape.HeadersWithoutTimestamp ? null : -7L;
+        SerializedProducerRecord record = new SerializedProducerRecord("t", -5, timestamp, null, null, headers);
+
+        IntPtr native = Build(record, IntPtr.Zero, IntPtr.Zero);
+        try
+        {
+            Assert.Equal(-1, Read(native, RecordNative.Partition));
+            Assert.Equal(-1L, Read(native, RecordNative.Timestamp));
+        }
+        finally
+        {
+            Destroy(native);
+        }
+    }
+
+    [Theory]
+    [InlineData(Shape.NoHeaders)]
+    [InlineData(Shape.HeadersWithoutTimestamp)]
+    [InlineData(Shape.HeadersAndTimestamp)]
+    public void BuildRecord_ANullKeyAndValue_ReadBackAsAbsent(Shape shape)
+    {
+        SerializedProducerRecord record = RecordOf(shape, "t", 0, null);
+
+        IntPtr native = Build(record, IntPtr.Zero, IntPtr.Zero);
+        try
+        {
+            Assert.Equal(IntPtr.Zero, Read(native, RecordNative.Key));
+            Assert.Equal(IntPtr.Zero, Read(native, RecordNative.Value));
+        }
+        finally
+        {
+            Destroy(native);
+        }
+    }
+
+    [Theory]
+    [InlineData(Shape.NoHeaders, true)]
+    [InlineData(Shape.NoHeaders, false)]
+    [InlineData(Shape.HeadersWithoutTimestamp, true)]
+    [InlineData(Shape.HeadersWithoutTimestamp, false)]
+    public void BuildRecord_EachConstructorShape_ReadsBackAsTheOptionsBuilderBuildsIt(Shape shape, bool allFieldsSet)
+    {
+        byte[] key = Bytes("key");
+        byte[] value = Bytes("value");
+        using NativeBytes keyBytes = new NativeBytes(key);
+        using NativeBytes valueBytes = new NativeBytes(value);
+        RecordHeaders? headers = null;
+        if (shape == Shape.HeadersWithoutTimestamp)
+        {
+            headers = new RecordHeaders();
+            headers.Add("null-value", null).Add("empty-value", Array.Empty<byte>()).Add(NonAsciiKey, s_valueWithNul);
+        }
+
+        long? timestamp = shape == Shape.NoHeaders && allFieldsSet ? 42L : null;
+        SerializedProducerRecord record = allFieldsSet
+            ? new SerializedProducerRecord(NonAsciiTopic, 3, timestamp, key, value, headers)
+            : new SerializedProducerRecord(NonAsciiTopic, null, null, null, null, headers);
+        IntPtr keyPointer = allFieldsSet ? keyBytes.Pointer : IntPtr.Zero;
+        IntPtr valuePointer = allFieldsSet ? valueBytes.Pointer : IntPtr.Zero;
+
+        IntPtr constructed = Build(record, keyPointer, valuePointer);
+        try
+        {
+            IntPtr outErr = IntPtr.Zero;
+            IntPtr built = ProducerSendMarshal.BuildRecordWithOptions(in record, keyPointer, valuePointer, ref outErr);
+            KafkaException.ThrowIfFfiFailed(ref outErr);
+            Assert.NotEqual(IntPtr.Zero, built);
+            try
+            {
+                Assert.Equal(Topic(built), Topic(constructed));
+                Assert.Equal(Read(built, RecordNative.Partition), Read(constructed, RecordNative.Partition));
+                Assert.Equal(Read(built, RecordNative.Timestamp), Read(constructed, RecordNative.Timestamp));
+                Assert.Equal(Read(built, RecordNative.Key), Read(constructed, RecordNative.Key));
+                Assert.Equal(Read(built, RecordNative.Value), Read(constructed, RecordNative.Value));
+                Assert.Equal(HeadersOf(built), HeadersOf(constructed), HeaderComparer.Instance);
+            }
+            finally
+            {
+                Destroy(built);
+            }
+        }
+        finally
+        {
+            Destroy(constructed);
+        }
+    }
+
+    private static SerializedProducerRecord RecordOf(Shape shape, string topic, int partition, byte[]? value) =>
+        shape switch
+        {
+            Shape.NoHeaders => new SerializedProducerRecord(topic, partition, 42L, null, value),
+            Shape.HeadersWithoutTimestamp => new SerializedProducerRecord(topic, partition, null, null, value, HeadersWithOne()),
+            _ => new SerializedProducerRecord(topic, partition, 42L, null, value, HeadersWithOne()),
+        };
+
+    private static RecordHeaders HeadersWithOne()
+    {
+        RecordHeaders headers = new RecordHeaders();
+        headers.Add("h", Bytes("1"));
+        return headers;
     }
 
     internal static IntPtr Build(in SerializedProducerRecord record, IntPtr key, IntPtr value)
@@ -224,6 +459,18 @@ public sealed class ProducerRecordBuildTests
     private static byte[] Bytes(string value) => Encoding.UTF8.GetBytes(value);
 
     internal delegate T Getter<T>(IntPtr self, ref IntPtr outErr);
+
+    /// <summary>Compares two read-back headers by key and by value bytes, a null value apart from an empty one.</summary>
+    private sealed class HeaderComparer : IEqualityComparer<(string? Key, byte[]? Value)>
+    {
+        internal static readonly HeaderComparer Instance = new HeaderComparer();
+
+        public bool Equals((string? Key, byte[]? Value) x, (string? Key, byte[]? Value) y) =>
+            x.Key == y.Key
+            && (x.Value is null ? y.Value is null : y.Value is not null && x.Value.AsSpan().SequenceEqual(y.Value));
+
+        public int GetHashCode((string? Key, byte[]? Value) obj) => obj.Key?.GetHashCode() ?? 0;
+    }
 
     /// <summary>A <c>kafka_Bytes_t</c> and a copy of its bytes in native memory, as the send passes a key or value.</summary>
     private sealed class NativeBytes : IDisposable
