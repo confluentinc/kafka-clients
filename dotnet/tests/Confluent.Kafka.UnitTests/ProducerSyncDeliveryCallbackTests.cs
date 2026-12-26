@@ -327,6 +327,41 @@ public sealed class ProducerSyncDeliveryCallbackTests
         }
     }
 
+    [Fact]
+    public void Close_FromAnotherProducersCallbackNestedInsideThisProducersSend_Closes_AndTearsDownOnceSendReturned()
+    {
+        // A's record is refused inside A.Send; its callback sends on B, whose record is refused inside B.Send; B's
+        // callback closes A, so A's own Send is further down this thread's stack.
+        KafkaProducer<byte[], byte[]> a = Sync(MaxBlockMs);
+        KafkaProducer<byte[], byte[]> b = Sync(MaxBlockMs);
+        TeardownLog teardowns = WatchTeardown(a);
+        int teardownsInsideSend = -1;
+        Exception? closeFailure = new InvalidOperationException("not run");
+        RecordingProbe bCallback = new RecordingProbe(() =>
+        {
+            closeFailure = Catch(a.Close);
+            Thread.Sleep(Settle);
+            teardownsInsideSend = teardowns.Teardowns().Count;
+        });
+        RecordingProbe aCallback = new RecordingProbe(() => _ = b.Send(Record(Topic("nested-b")), bCallback));
+        try
+        {
+            TestTimeout.Run(() => a.Send(Record(Topic("nested-a")), aCallback), Deadline);
+
+            Assert.True(bCallback.WaitDone(Deadline), "the nested callback never ran");
+            Assert.Null(closeFailure);
+            Assert.Equal(0, teardownsInsideSend);
+            Assert.True(teardowns.WaitForATeardown(Deadline), "the teardown never ran after Send returned");
+            Assert.Equal(NativeProducer.CompletionThreadName, Assert.Single(teardowns.Teardowns()).ThreadName);
+            Assert.IsType<IllegalStateException>(Catch(() => a.Send(Record(Topic("after-close")))));
+        }
+        finally
+        {
+            TestTimeout.Dispose(a);
+            TestTimeout.Dispose(b);
+        }
+    }
+
     private static ProducerRecord<byte[], byte[]> Record(string topic) => UnreachableProducers.Record(topic);
 
     private static bool Done(DeliveryState state) => ((KafkaFutureImpl<RecordMetadata>)state.Future).IsDone();

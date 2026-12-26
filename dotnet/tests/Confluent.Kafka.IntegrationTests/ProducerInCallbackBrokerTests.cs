@@ -231,13 +231,70 @@ public sealed class ProducerInCallbackBrokerTests
     }
 
     [SkippableFact]
+    public async Task FlushAndClose_FromARecordFuturesActionOnTheProducersThread_FollowTheInCallbackRules()
+    {
+        string topic = await TopicAsync();
+        Dictionary<string, object?> configs = Configs();
+        configs["linger.ms"] = "200";
+        DisposingSerializer value = new DisposingSerializer();
+        KafkaProducer<byte[], byte[]> producer =
+            KafkaProducer<byte[], byte[]>.Create(configs, Serdes.ByteArray().Serializer(), value);
+        try
+        {
+            _ = producer.Send(Record(topic)).Get(s_deadline);
+            using CloseTraceListener trace = new CloseTraceListener();
+            string? actionThread = "unset";
+            Exception? flushRefused = null;
+            long closeMs = -1;
+            int disposalsInsideTheAction = -1;
+            using ManualResetEventSlim done = new ManualResetEventSlim();
+
+            // linger.ms keeps the record pending while the action is added, so the action runs where the core completes it.
+            KafkaFuture<RecordMetadata> future = producer.Send(Record(topic));
+            _ = future.WhenComplete((_, _) =>
+            {
+                try
+                {
+                    actionThread = Thread.CurrentThread.Name;
+                    trace.Thread = Environment.CurrentManagedThreadId;
+                    flushRefused = Catch(producer.Flush);
+                    Stopwatch elapsed = Stopwatch.StartNew();
+                    producer.Close();
+                    closeMs = elapsed.ElapsedMilliseconds;
+                    disposalsInsideTheAction = value.Disposals;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            });
+
+            Assert.True(done.Wait(s_deadline), "the future's action never ran, or Close from it never returned");
+            Assert.Null(actionThread);
+            KafkaException refused = Assert.IsType<KafkaException>(flushRefused);
+            Assert.Equal(FlushMessage, refused.Message);
+            Assert.InRange(closeMs, 0, MaxBlockMs);
+            Assert.Equal(CloseOverride, Assert.Single(trace.Lines()));
+            Assert.Equal(0, disposalsInsideTheAction);
+            Assert.True(SpinWait.SpinUntil(() => value.Disposals > 0, s_deadline), "the teardown never ran");
+            Assert.Equal(1, value.Disposals);
+            Assert.IsType<IllegalStateException>(Catch(() => producer.Send(Record(topic))));
+        }
+        finally
+        {
+            producer.Dispose();
+        }
+    }
+
+    [SkippableFact]
     public async Task Close_FromACallbackInsideAsyncSend_ClosesTheProducer()
     {
         string topic = await TopicAsync();
         Dictionary<string, object?> configs = Configs();
         configs["max.request.size"] = "1024";
+        DisposalCountingSerializer value = new DisposalCountingSerializer();
         AsyncKafkaProducer<byte[], byte[]> producer = await AsyncKafkaProducer<byte[], byte[]>.Create(
-            configs, new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
+            configs, new AsyncByteArraySerializer(), value);
         try
         {
             // The topic's metadata cached, a record too large is refused inside the send, on the caller's thread.
@@ -246,10 +303,13 @@ public sealed class ProducerInCallbackBrokerTests
             int callbackThread = -1;
             Exception? refusal = null;
             bool closeCompleted = false;
+            int disposalsInsideSend = -1;
             ProbeCallback callback = new ProbeCallback(() =>
             {
                 callbackThread = Environment.CurrentManagedThreadId;
                 closeCompleted = producer.Close().Wait(s_deadline);
+                Thread.Sleep(s_settle);
+                disposalsInsideSend = value.Disposals;
             });
             ProducerRecord<byte[], byte[]> large =
                 new ProducerRecord<byte[], byte[]>(topic, value: new byte[4096], key: null, partition: 0);
@@ -270,6 +330,12 @@ public sealed class ProducerInCallbackBrokerTests
             Assert.Equal(sendThread, callbackThread);
             Assert.True(closeCompleted, "Close inside Send did not complete");
             Assert.NotNull(refusal);
+
+            // The teardown, which disposes the serializers, runs once the Send returned.
+            Assert.Equal(0, disposalsInsideSend);
+            Assert.True(SpinWait.SpinUntil(() => value.Disposals > 0, s_deadline), "the teardown never ran");
+            Thread.Sleep(s_settle);
+            Assert.Equal(1, value.Disposals);
             IllegalStateException closed =
                 Assert.IsType<IllegalStateException>(Catch(() => _ = producer.Send(Record(topic))));
             Assert.Equal("Cannot perform operation after producer has been closed", closed.Message);
@@ -333,6 +399,36 @@ public sealed class ProducerInCallbackBrokerTests
         Dictionary<string, object?> configs = Configs();
         configs["transactional.id"] = "dotnet-in-callback-txn-" + Unique();
         return configs;
+    }
+
+    /// <summary>A byte-array serializer that counts its disposals, which the producer's teardown makes.</summary>
+    private sealed class DisposingSerializer : ISerializer<byte[]>, IDisposable
+    {
+        private int _disposals;
+
+        internal int Disposals => Volatile.Read(ref _disposals);
+
+        public ReadOnlyMemory<byte>? Serialize(string topic, byte[]? data) => data;
+
+        public void Dispose() => Interlocked.Increment(ref _disposals);
+    }
+
+    /// <summary>An async byte-array serializer that counts its disposals, which the producer's teardown makes.</summary>
+    private sealed class DisposalCountingSerializer : IAsyncSerializer<byte[]>, IAsyncDisposable
+    {
+        private int _disposals;
+
+        internal int Disposals => Volatile.Read(ref _disposals);
+
+        public ValueTask<ReadOnlyMemory<byte>?> Serialize(
+            string topic, byte[]? data, CancellationToken cancellationToken = default) =>
+            new ValueTask<ReadOnlyMemory<byte>?>(data);
+
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref _disposals);
+            return default;
+        }
     }
 
     /// <summary>Runs its body once, on whatever thread delivers the record, and records a throw.</summary>
