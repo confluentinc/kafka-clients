@@ -14,22 +14,23 @@
 
 'use strict';
 
-// What the consumer use-case tests (consumer_use_*.test.js and
-// consumer_fail_*.test.js) share: the broker, fresh names, string records
-// written as an application writes them, the configuration an application's
-// consumer starts from, polling to a condition, and closing what a test left
-// open.
+// What the use-case tests (consumer_use_*.test.js, consumer_fail_*.test.js,
+// producer_use_*.test.js and producer_fail_*.test.js) share: the broker,
+// fresh names, string records written as an application writes them, the
+// configuration an application's consumer starts from, polling to a
+// condition, reading a partition back as the broker holds it, and closing
+// what a test left open.
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 
 const { TopicPartition } = require('@confluentinc/kafka-javascript/common');
-const { StringDeserializer } = require('@confluentinc/kafka-javascript/common/serialization');
+const { StringDeserializer, StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { CloseOptions, KafkaConsumer } = require('@confluentinc/kafka-javascript/consumer');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
 const { HAS_TEST_SERVER, withTestServer } = require('../_test_server');
-const { createTopic, waitForBroker } = require('./_fetch_records');
+const { createTopic, fetchRecords, topicMetadata, waitForBroker } = require('./_fetch_records');
 const { testBroker } = require('./_security');
 
 /** @typedef {import('@confluentinc/kafka-javascript/consumer').ConsumerConfigs} ConsumerConfigs */
@@ -87,13 +88,15 @@ const TIMEOUT = 180000;
 
 /** @type {Set<KafkaConsumer<any, any>>} */
 const open = new Set();
+/** @type {Set<KafkaProducer<any, any>>} */
+const openProducers = new Set();
 /** @type {Set<import('node:child_process').ChildProcess>} */
 const children = new Set();
 
 /**
  * Registers what every use-case file needs: a broker that listens before the
- * first test, and every consumer and child process a test left open closed
- * after it. Prints, once, why the file skips.
+ * first test, and every consumer, producer and child process a test left
+ * open closed after it. Prints, once, why the file skips.
  *
  * @param {string} what the use case, for the skip message
  * @returns {jest.It} `test`, or `test.skip` without a broker
@@ -108,6 +111,8 @@ function useCaseTests(what) {
     children.clear();
     for (const consumer of open) await consumer.close({ option: CloseOptions.timeout({ timeout: 0 }) }).catch(() => {});
     open.clear();
+    for (const producer of openProducers) await producer.close({ timeout: 0 }).catch(() => {});
+    openProducers.clear();
   });
   return SKIP ? test.skip : test;
 }
@@ -237,6 +242,54 @@ function track(consumer) {
 }
 
 /**
+ * A producer of string keys and values, as an application makes one, closed
+ * at once after the test if the test does not close it.
+ *
+ * @param {ProducerConfigs} configs
+ * @returns {KafkaProducer<string, string>}
+ */
+function stringProducer(configs) {
+  /** @type {KafkaProducer<string, string>} */
+  const producer = new KafkaProducer({ configs, keySerializer: new StringSerializer(), valueSerializer: new StringSerializer() });
+  openProducers.add(producer);
+  return producer;
+}
+
+/**
+ * A record as the broker holds it: its key, value and header values as UTF-8
+ * strings, or null.
+ *
+ * @typedef {{ offset: number, key: string | null, value: string | null, headers: [string, string | null][] }} StoredRecord
+ */
+
+/**
+ * Every data record of `topic`'s partition `partition`, from its start to
+ * its high watermark, read from the partition's leader on the cluster
+ * `bootstrap` names, the run's by default: what a reader that reads
+ * uncommitted records sees, the records of aborted transactions included.
+ *
+ * @param {string} topic
+ * @param {number} [partition]
+ * @param {string} [bootstrap]
+ * @returns {Promise<StoredRecord[]>}
+ */
+async function readPartition(topic, partition = 0, bootstrap = BOOTSTRAP) {
+  const { partitions, brokers } = await topicMetadata(bootstrap, topic);
+  const leader = partitions.find((each) => each.partition === partition)?.leader;
+  const address = leader === undefined ? undefined : brokers.get(leader);
+  assert.ok(address, `${topic}-${partition} has no leader`);
+  const { records } = await fetchRecords(address, topic, partition);
+  /** @param {Buffer | null} data */
+  const text = (data) => (data === null ? null : data.toString());
+  return records.map((record) => ({
+    offset: record.offset,
+    key: text(record.key),
+    value: text(record.value),
+    headers: record.headers.map(({ key, value }) => /** @type {[string, string | null]} */ ([key, text(value)])),
+  }));
+}
+
+/**
  * Polls `consumer` until `done()` holds, handing each record to `handle`
  * in order; fails when the deadline passes first.
  *
@@ -295,16 +348,17 @@ function sleep(ms) {
 }
 
 /**
- * The value of the consumer's client-wide metric `name` of `group`, the one
- * tagged with the client id alone, or null when it has none.
+ * The value of the client's client-wide metric `name` of `group`, the one
+ * tagged with the client id alone, or null when it has none: a consumer's
+ * fetch manager metric by default, `producer-metrics` for a producer's.
  *
- * @param {KafkaConsumer<any, any>} consumer
+ * @param {KafkaConsumer<any, any> | KafkaProducer<any, any>} client
  * @param {string} name
  * @param {string} [group]
  * @returns {number | null}
  */
-function metricValue(consumer, name, group = 'consumer-fetch-manager-metrics') {
-  const found = [...consumer.metrics()].find(([metric]) => metric.name() === name && metric.group() === group && metric.tags().size === 1);
+function metricValue(client, name, group = 'consumer-fetch-manager-metrics') {
+  const found = [...client.metrics()].find(([metric]) => metric.name() === name && metric.group() === group && metric.tags().size === 1);
   return found ? Number(found[1].metricValue()) : null;
 }
 
@@ -365,6 +419,44 @@ function withCluster({ brokers = 1, serverProperties = {} }, body) {
  * @returns {Promise<T>}
  */
 function withFailingRequests({ handler, clientId, count, error }, body) {
+  return withRequestInterceptor('FailRequests', { handler, clientId, count }, `throw Errors.${error}.exception();`, body);
+}
+
+/**
+ * Runs `body` while the brokers hold each of the next `count` requests that
+ * KafkaApis's `handler`, such as handleProduceRequest, gets from the client
+ * `clientId` for `delayMs` before handling it, as a broker that stalls does:
+ * a client whose request timeout is shorter gives the request up and sends
+ * it again, while the broker still handles the first one after the delay.
+ * Like `withFailingRequests`, it acts on `clientId` alone, on the brokers of
+ * every cluster, and is removed after `body`.
+ *
+ * @template T
+ * @param {{ handler: string, clientId: string, count: number, delayMs: number }} delay
+ * @param {() => Promise<T>} body
+ * @returns {Promise<T>}
+ */
+function withSlowRequests({ handler, clientId, count, delayMs }, body) {
+  const wait = `long end = System.nanoTime() + ${delayMs}L * 1_000_000L;
+                for (long left = end - System.nanoTime(); left > 0; left = end - System.nanoTime()) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(left);
+                }`;
+  return withRequestInterceptor('DelayRequests', { handler, clientId, count }, wait, body);
+}
+
+/**
+ * Runs `body` with a mock interceptor of the class `name` on the brokers of
+ * every cluster that runs the Java statements `action` on entering
+ * KafkaApis's `handler`, for the next `count` requests from `clientId`.
+ *
+ * @template T
+ * @param {string} name
+ * @param {{ handler: string, clientId: string, count: number }} requests
+ * @param {string} action
+ * @param {() => Promise<T>} body
+ * @returns {Promise<T>}
+ */
+function withRequestInterceptor(name, { handler, clientId, count }, action, body) {
   const source = `
 package mockinterceptors;
 
@@ -380,7 +472,7 @@ import net.bytebuddy.asm.Advice;
 import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.network.Request;
 
-public class FailRequests implements MockInterceptor, Predicate<String> {
+public class ${name} implements MockInterceptor, Predicate<String> {
     private final AtomicInteger remaining = new AtomicInteger(${count});
 
     @Override
@@ -398,9 +490,9 @@ public class FailRequests implements MockInterceptor, Predicate<String> {
         @Advice.OnMethodEnter
         @SuppressWarnings("unchecked")
         static void enter(@RegistrationId String id, @Advice.Argument(0) Request request) {
-            Predicate<String> fails = (Predicate<String>) Interceptors.get(id);
-            if (fails != null && fails.test(request.context().clientId())) {
-                throw Errors.${error}.exception();
+            Predicate<String> matches = (Predicate<String>) Interceptors.get(id);
+            if (matches != null && matches.test(request.context().clientId())) {
+                ${action}
             }
         }
     }
@@ -427,9 +519,22 @@ public class FailRequests implements MockInterceptor, Predicate<String> {
  * @param {number} [maxRecords] how many records it handles before it stops by itself; all when absent
  */
 function startApp(configs, topic, maxRecords) {
-  const args = [path.join(__dirname, '_use_case_app.js'), JSON.stringify(configs), topic];
+  const args = [JSON.stringify(configs), topic];
   if (maxRecords !== undefined) args.push(String(maxRecords));
-  const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  return startProcess('_use_case_app.js', args);
+}
+
+/**
+ * The script `script` of test/integration run with `args` as a process of
+ * its own, killed after the test if still running. `events` fills with what
+ * it writes on stdout, one JSON object a line; `exited` settles with its exit
+ * code.
+ *
+ * @param {string} script
+ * @param {string[]} args
+ */
+function startProcess(script, args) {
+  const child = spawn(process.execPath, [path.join(__dirname, script), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child);
   /** @type {Record<string, unknown>[]} */
   const events = [];
@@ -485,13 +590,17 @@ module.exports = {
   nextBatch,
   pollUntil,
   produce,
+  readPartition,
   sleep,
   startApp,
+  startProcess,
   stringConsumer,
+  stringProducer,
   tp,
   track,
   useCaseTests,
   values,
   withCluster,
   withFailingRequests,
+  withSlowRequests,
 };
