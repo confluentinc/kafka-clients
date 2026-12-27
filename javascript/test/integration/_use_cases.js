@@ -351,6 +351,72 @@ function withCluster({ brokers = 1, serverProperties = {} }, body) {
 }
 
 /**
+ * Runs `body` while the brokers answer the next `count` requests that
+ * KafkaApis's `handler`, such as handleOffsetCommitRequest, gets from the
+ * client `clientId` with the error `error`, the name of an
+ * org.apache.kafka.common.protocol.Errors constant, such as
+ * COORDINATOR_LOAD_IN_PROGRESS. The test server's mock injector installs the
+ * interceptor on the brokers of every cluster; it acts on `clientId` alone,
+ * and is removed after `body`.
+ *
+ * @template T
+ * @param {{ handler: string, clientId: string, count: number, error: string }} failure
+ * @param {() => Promise<T>} body
+ * @returns {Promise<T>}
+ */
+function withFailingRequests({ handler, clientId, count, error }, body) {
+  const source = `
+package mockinterceptors;
+
+import static net.bytebuddy.matcher.ElementMatchers.named;
+
+import io.confluent.kafka.mockinjector.api.Interceptors;
+import io.confluent.kafka.mockinjector.api.MockInterceptor;
+import io.confluent.kafka.mockinjector.api.RegistrationId;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+import net.bytebuddy.agent.builder.AgentBuilder;
+import net.bytebuddy.asm.Advice;
+import org.apache.kafka.common.protocol.Errors;
+import org.apache.kafka.network.Request;
+
+public class FailRequests implements MockInterceptor, Predicate<String> {
+    private final AtomicInteger remaining = new AtomicInteger(${count});
+
+    @Override
+    public AgentBuilder configure(AgentBuilder builder, String registrationId) {
+        return builder.type(named("kafka.server.KafkaApis"))
+                .transform(Interceptors.advice(registrationId).advice(named(${JSON.stringify(handler)}), Enter.class.getName()));
+    }
+
+    @Override
+    public boolean test(String requestClientId) {
+        return ${JSON.stringify(clientId)}.equals(requestClientId) && remaining.getAndDecrement() > 0;
+    }
+
+    public static class Enter {
+        @Advice.OnMethodEnter
+        @SuppressWarnings("unchecked")
+        static void enter(@RegistrationId String id, @Advice.Argument(0) Request request) {
+            Predicate<String> fails = (Predicate<String>) Interceptors.get(id);
+            if (fails != null && fails.test(request.context().clientId())) {
+                throw Errors.${error}.exception();
+            }
+        }
+    }
+}
+`;
+  return withTestServer(async (server) => {
+    const id = await server.uploadInterceptor(source);
+    try {
+      return await body();
+    } finally {
+      await server.deleteInterceptor(id);
+    }
+  });
+}
+
+/**
  * An application of its own process, test/integration/_use_case_app.js, that
  * consumes `topic` with `configs`, killed after the test if still running.
  * `events` fills with what it reports, one object a line; `exited` settles
@@ -427,4 +493,5 @@ module.exports = {
   useCaseTests,
   values,
   withCluster,
+  withFailingRequests,
 };

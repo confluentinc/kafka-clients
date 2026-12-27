@@ -45,6 +45,7 @@ const EXIT_TIMEOUT_MS = 60_000;
 class TestServer {
   #clusters;
   #tools;
+  #injector;
 
   /** @param {string} address */
   constructor(address) {
@@ -53,6 +54,7 @@ class TestServer {
     const credentials = grpc.credentials.createInsecure();
     this.#clusters = new services.KafkaClusterService(address, credentials);
     this.#tools = new services.KafkaToolService(address, credentials);
+    this.#injector = new services.MockInjectorService(address, credentials);
   }
 
   /**
@@ -119,14 +121,16 @@ class TestServer {
   }
 
   /**
-   * Runs the Kafka tool `mainClass` in a JVM of its own, to its end.
+   * Runs the Kafka tool `mainClass` in a JVM of its own, to its end, with
+   * `stdin`, when given, as its standard input.
    *
    * @param {string} mainClass
    * @param {string[]} args
+   * @param {{ stdin?: Uint8Array }} [options]
    * @returns {Promise<ToolResult>}
    */
-  runTool(mainClass, args) {
-    return call(this.#tools, 'RunTool', { main_class: mainClass, args, timeout_ms: 120_000 });
+  runTool(mainClass, args, { stdin } = {}) {
+    return call(this.#tools, 'RunTool', { main_class: mainClass, args, timeout_ms: 120_000, ...(stdin === undefined ? {} : { stdin }) });
   }
 
   /**
@@ -150,10 +154,33 @@ class TestServer {
     return call(this.#tools, 'StopTool', { id });
   }
 
+  /**
+   * Compiles `source`, the Java source of a mock interceptor
+   * (io.confluent.kafka.mockinjector.api.MockInterceptor), in the server and
+   * installs it on the brokers of every cluster: it changes how they answer
+   * until `deleteInterceptor` removes it.
+   *
+   * @param {string} source
+   * @returns {Promise<string>} the registration's id
+   */
+  async uploadInterceptor(source) {
+    return (await call(this.#injector, 'Upload', { source })).id;
+  }
+
+  /**
+   * Removes an interceptor `uploadInterceptor` installed.
+   *
+   * @param {string} id
+   */
+  async deleteInterceptor(id) {
+    await call(this.#injector, 'Delete', { id });
+  }
+
   /** Disconnects. The server keeps running. */
   close() {
     this.#clusters.close();
     this.#tools.close();
+    this.#injector.close();
   }
 }
 
