@@ -278,6 +278,93 @@ function stringProducer(configs) {
 }
 
 /**
+ * A transactional producer of string keys and values, as an application
+ * makes one, with a transactional.id of its own unless `configs` names one,
+ * closed at once after the test if the test does not close it. `configs` adds
+ * or replaces keys, such as another cluster's `bootstrap.servers`.
+ *
+ * @param {ProducerConfigs} [configs]
+ * @returns {KafkaProducer<string, string>}
+ */
+function transactionalProducer(configs = {}) {
+  return stringProducer({ ...clientConfigs(), 'transactional.id': freshName('txn'), ...configs });
+}
+
+/**
+ * Every record of `topic` that a new consumer reading at `isolation` gets
+ * from the start, in each partition's order, once it has read `expected` of
+ * them and nothing more comes for two seconds. `configs` makes the reader's
+ * configuration from its group and extra keys: the module's `appConfigs` by
+ * default, a cluster's own `appConfigs` for that cluster.
+ *
+ * @param {string} topic
+ * @param {'read_committed' | 'read_uncommitted'} isolation
+ * @param {number} expected
+ * @param {(group: string, extra?: ConsumerConfigs) => ConsumerConfigs} [configs]
+ * @returns {Promise<import('@confluentinc/kafka-javascript/consumer').ConsumerRecord<string, string>[]>}
+ */
+async function readTopic(topic, isolation, expected, configs = appConfigs) {
+  const reader = stringConsumer(configs(freshName('reader'), { 'isolation.level': isolation }));
+  try {
+    await reader.subscribe([topic]);
+    /** @type {import('@confluentinc/kafka-javascript/consumer').ConsumerRecord<string, string>[]} */
+    const read = [];
+    await pollUntil(
+      reader,
+      () => read.length >= expected,
+      (record) => void read.push(record),
+      `${expected} records of ${topic} at ${isolation}`,
+    );
+    const quiet = Date.now() + 2000;
+    while (Date.now() < quiet) for (const record of await reader.poll(200)) read.push(record);
+    return read;
+  } finally {
+    await reader.close();
+  }
+}
+
+/**
+ * The end of `topic`'s partition `partition` for a reader at `isolation`: at
+ * read_uncommitted the offset after its last record or marker, at
+ * read_committed its last stable offset, which stops at the first record of
+ * a transaction still open. `extra` adds or replaces the reader's keys, such
+ * as another cluster's `bootstrap.servers`.
+ *
+ * @param {string} topic
+ * @param {'read_committed' | 'read_uncommitted'} isolation
+ * @param {number} [partition]
+ * @param {ConsumerConfigs} [extra]
+ * @returns {Promise<bigint>}
+ */
+async function endOffset(topic, isolation, partition = 0, extra = {}) {
+  const reader = new KafkaConsumer({
+    configs: { ...clientConfigs(), 'group.protocol': 'consumer', 'isolation.level': isolation, ...extra },
+  });
+  try {
+    const end = (await reader.endOffsets([tp(topic, partition)])).get(tp(topic, partition));
+    assert.ok(end !== null, `no end offset for ${topic}-${partition}`);
+    return end;
+  } finally {
+    await reader.close();
+  }
+}
+
+/**
+ * Waits until `done()` holds, checking every 50 ms; fails when the deadline
+ * passes first.
+ *
+ * @param {() => boolean} done
+ * @param {string} what what `done()` waits for, for the failure's message
+ */
+async function waitUntil(done, what) {
+  const deadline = Date.now() + DEADLINE_MS;
+  while (!done()) {
+    assert.ok(Date.now() < deadline, `${what}: not within ${DEADLINE_MS / 1000} s`);
+    await sleep(50);
+  }
+}
+
+/**
  * A record as the broker holds it: its key, value and header values as UTF-8
  * strings, or null.
  *
@@ -616,6 +703,7 @@ module.exports = {
   appConfigs,
   clientConfigs,
   committedOffset,
+  endOffset,
   freshName,
   knownIssue,
   metricValue,
@@ -624,6 +712,7 @@ module.exports = {
   pollUntil,
   produce,
   readPartition,
+  readTopic,
   sleep,
   startApp,
   startProcess,
@@ -631,8 +720,10 @@ module.exports = {
   stringProducer,
   tp,
   track,
+  transactionalProducer,
   useCaseTests,
   values,
+  waitUntil,
   withCluster,
   withFailingRequests,
   withSlowRequests,
