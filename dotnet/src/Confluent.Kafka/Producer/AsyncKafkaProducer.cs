@@ -257,9 +257,6 @@ public sealed class AsyncKafkaProducer<TKey, TValue> : IAsyncProducer<TKey, TVal
                 _native.FailureCallbacks);
         }
 
-        // As Java's doSend, the headers turn read-only once the serializers ran; the mocks leave them writable.
-        record.OwnHeaders.SetReadOnly();
-
         return _native.SendViaPump(serialized, callback, cancellationToken, asyncCallback);
     }
 
@@ -283,8 +280,6 @@ public sealed class AsyncKafkaProducer<TKey, TValue> : IAsyncProducer<TKey, TVal
                     _native.FailureCallbacks)
                 .ConfigureAwait(false);
         }
-
-        record.OwnHeaders.SetReadOnly();
 
         return await _native.SendViaPump(serialized, callback, cancellationToken, asyncCallback).ConfigureAwait(false);
     }

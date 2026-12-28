@@ -88,7 +88,7 @@ public sealed class PublicSyncProducerSendAllocationBudgetTests
     // The absolute per-send caller-thread budget of a plain Send(record) on an auto-completing mock, over SendCount
     // sends with a 64 B value, best of AbsoluteMeasurementAttempts, each attempt's futures waited on outside the
     // measured window.
-    private const long AbsolutePerSendBudgetBytes = 288;
+    private const long AbsolutePerSendBudgetBytes = 256;
 
     // Best of N: an absolute figure has no matched pair to cancel an occasional growth allocation, so it needs a
     // growth-free run among the attempts.

@@ -44,10 +44,10 @@ public sealed class PublicSyncProducerRefusedSendAllocationBudgetTests
     // raises every attempt, the minimum included.
     private const int MeasurementAttempts = 8;
 
-    // The measured 696 B (net10.0, both library builds; the record and its RecordHeaders, the delivery state, the
-    // record's future, the RecordMetadata and the timeout error the core refused the record with) plus 16 B, less than
-    // one more object (24 B).
-    private const long PerSendBudgetBytes = 712;
+    // The measured 664 B (net10.0, both library builds; the record, which makes no RecordHeaders when it has no
+    // headers, the delivery state, the record's future, the RecordMetadata and the timeout error the core refused the
+    // record with) plus 16 B, less than one more object (24 B).
+    private const long PerSendBudgetBytes = 680;
 
     private static readonly byte[] s_value = Encoding.UTF8.GetBytes("v");
 

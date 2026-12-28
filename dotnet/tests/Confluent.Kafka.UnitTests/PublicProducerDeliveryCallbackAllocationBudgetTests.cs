@@ -53,11 +53,11 @@ public sealed class PublicProducerDeliveryCallbackAllocationBudgetTests
     // real per-send regression raises every attempt.
     private const int MeasurementAttempts = 4;
 
-    // The absolute per-send budget of the callback overload: the measured 472 B (net8.0, net10.0; the delivery
-    // state, which holds the callback, the record's future, an AsyncKafkaFutureImpl with the field that caches the
-    // Get() task, the delivery task, the record and the record's RecordHeaders) plus 8 B, less than one more object
-    // (24 B).
-    private const long CallbackFastPathPerSendBudgetBytes = 480;
+    // The absolute per-send budget of the callback overload: the measured 448 B (net10.0; the delivery state, which
+    // holds the callback, the record's future, an AsyncKafkaFutureImpl with the field that caches the Get() task, the
+    // delivery task and the record, which makes no RecordHeaders when it has no headers) plus 8 B, less than one more
+    // object (24 B).
+    private const long CallbackFastPathPerSendBudgetBytes = 456;
 
     // More attempts than the paired tests, as an absolute figure has no matched pair to cancel a one-off allocation.
     private const int AbsoluteMeasurementAttempts = 8;

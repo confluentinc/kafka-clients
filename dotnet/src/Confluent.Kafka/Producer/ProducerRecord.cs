@@ -15,6 +15,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 
 using Confluent.Kafka.Common.Header;
 using Confluent.Kafka.Common.Header.Internals;
@@ -40,7 +41,9 @@ public sealed class ProducerRecord<TKey, TValue>
     private readonly long? _timestamp;
     private readonly TKey? _key;
     private readonly TValue? _value;
-    private readonly RecordHeaders _headers;
+    // Null until the record needs a headers object, so a record built without headers allocates none; the marker
+    // RecordHeaders.SentWithNone once a KafkaProducer sent it without one, so one made later is read-only.
+    private RecordHeaders? _headers;
 
     /// <summary>
     /// Creates a record with a specified timestamp to be sent to a specified topic and partition.
@@ -101,7 +104,7 @@ public sealed class ProducerRecord<TKey, TValue>
         _timestamp = timestamp;
         _key = key;
         _value = value;
-        _headers = new RecordHeaders(headers);
+        _headers = headers is null ? null : new RecordHeaders(headers);
     }
 
     /// <summary>
@@ -216,9 +219,68 @@ public sealed class ProducerRecord<TKey, TValue>
     /// </summary>
     /// <returns>The record's own headers, a writable copy of the constructor's <c>headers</c>, empty when there
     /// were none.</returns>
-    public IHeaders Headers() => _headers;
+    public IHeaders Headers() => OwnHeaders;
 
-    internal RecordHeaders OwnHeaders => _headers;
+    // The record's own headers, made on first use, read-only from the start once a KafkaProducer sent the record. Each
+    // move of the field is one compare-and-swap, so every caller gets the one instance that won.
+    internal RecordHeaders OwnHeaders
+    {
+        get
+        {
+            while (true)
+            {
+                RecordHeaders? current = Volatile.Read(ref _headers);
+                if (current is not null && !ReferenceEquals(current, RecordHeaders.SentWithNone))
+                {
+                    return current;
+                }
+
+                RecordHeaders made = new RecordHeaders();
+                if (current is not null)
+                {
+                    made.SetReadOnly();
+                }
+
+                if (ReferenceEquals(Interlocked.CompareExchange(ref _headers, made, current), current))
+                {
+                    return made;
+                }
+            }
+        }
+    }
+
+    // The headers a KafkaProducer sends, made read-only first, as Java's doSend does; null when the record has no
+    // headers object, which sends no headers and leaves the marker, so one made later is read-only.
+    internal RecordHeaders? SealHeaders()
+    {
+        while (true)
+        {
+            RecordHeaders? current = Volatile.Read(ref _headers);
+            if (current is null)
+            {
+                if (Interlocked.CompareExchange(ref _headers, RecordHeaders.SentWithNone, null) is null)
+                {
+                    return null;
+                }
+
+                continue;
+            }
+
+            if (ReferenceEquals(current, RecordHeaders.SentWithNone))
+            {
+                return null;
+            }
+
+            current.SetReadOnly();
+            return current;
+        }
+    }
+
+    // The record's headers object without making one, as the mocks send it: null when there is none.
+    internal RecordHeaders? ExistingHeaders =>
+        Volatile.Read(ref _headers) is { } headers && !ReferenceEquals(headers, RecordHeaders.SentWithNone)
+            ? headers
+            : null;
 
     /// <summary>
     /// Whether <paramref name="obj"/> is a record with an equal topic, partition, headers, key, value and timestamp. A
@@ -253,7 +315,7 @@ public sealed class ProducerRecord<TKey, TValue>
     {
         int result = StringComparer.Ordinal.GetHashCode(_topic);
         result = unchecked((31 * result) + (_partition ?? 0));
-        result = unchecked((31 * result) + _headers.GetHashCode());
+        result = unchecked((31 * result) + OwnHeaders.GetHashCode());
         result = unchecked((31 * result) + FieldHashCode(_key));
         result = unchecked((31 * result) + FieldHashCode(_value));
         return unchecked((31 * result) + (_timestamp is { } t ? t.GetHashCode() : 0));

@@ -58,9 +58,10 @@ internal readonly struct SerializedProducerRecord
     internal RecordHeaders? Headers { get; }
 
     // mock is false for KafkaProducer and AsyncKafkaProducer, as Java's doSend: a serializer's headers form gets the
-    // record's own headers, and a ClassCastException is wrapped in a SerializationException. It is true for the mocks,
-    // as Java's MockProducer on its empty cluster: each headers form gets a new, empty RecordHeaders that is then dropped,
-    // and every throw leaves send unchanged, since the serializers are called with no try.
+    // record's own headers, a ClassCastException is wrapped in a SerializationException, and once the serializers ran
+    // the headers turn read-only and are read for the send. It is true for the mocks, as Java's MockProducer on its
+    // empty cluster: each headers form gets a new, empty RecordHeaders that is then dropped, every throw leaves send
+    // unchanged, since the serializers are called with no try, and the record's headers stay writable.
     internal static SerializedProducerRecord Serialize<TKey, TValue>(
         ProducerRecord<TKey, TValue> record,
         ISerializer<TKey> keySerializer,
@@ -69,7 +70,10 @@ internal readonly struct SerializedProducerRecord
         ISerializerWithHeaders<TValue>? valueWithHeaders,
         bool mock)
     {
-        RecordHeaders headers = record.OwnHeaders;
+        // Only a headers form reads the record's headers, so only then is a headers object made for a record without.
+        IHeaders? headers = !mock && (keyWithHeaders is not null || valueWithHeaders is not null)
+            ? record.OwnHeaders
+            : null;
         ReadOnlyMemory<byte>? keyBytes = mock
             ? SerializeOnMock(keySerializer, keyWithHeaders, record.Topic(), record.Key())
             : SerializeField(keySerializer, keyWithHeaders, record.Topic(), headers, record.Key(), isKey: true);
@@ -83,7 +87,7 @@ internal readonly struct SerializedProducerRecord
             record.Timestamp(),
             keyBytes,
             valueBytes,
-            headers);
+            mock ? record.ExistingHeaders : record.SealHeaders());
     }
 
     // The asynchronous producers' form when a serializer is awaited: the key, then the value. A built-in side is
@@ -96,7 +100,7 @@ internal readonly struct SerializedProducerRecord
         bool mock,
         CancellationToken cancellationToken)
     {
-        RecordHeaders headers = record.OwnHeaders;
+        IHeaders? headers = !mock && (HasHeadersForm(key) || HasHeadersForm(value)) ? record.OwnHeaders : null;
         ReadOnlyMemory<byte>? keyBytes =
             await SerializeFieldAsync(key, record.Topic(), headers, record.Key(), isKey: true, mock, cancellationToken)
                 .ConfigureAwait(false);
@@ -110,13 +114,16 @@ internal readonly struct SerializedProducerRecord
             record.Timestamp(),
             keyBytes,
             valueBytes,
-            headers);
+            mock ? record.ExistingHeaders : record.SealHeaders());
     }
+
+    private static bool HasHeadersForm<T>(AsyncSerializerCall<T> call) =>
+        call.InnerWithHeaders is not null || call.WithHeaders is not null;
 
     private static ValueTask<ReadOnlyMemory<byte>?> SerializeFieldAsync<T>(
         AsyncSerializerCall<T> call,
         string topic,
-        IHeaders headers,
+        IHeaders? headers,
         T? data,
         bool isKey,
         bool mock,
@@ -142,7 +149,7 @@ internal readonly struct SerializedProducerRecord
     private static async ValueTask<ReadOnlyMemory<byte>?> AwaitField<T>(
         AsyncSerializerCall<T> call,
         string topic,
-        IHeaders headers,
+        IHeaders? headers,
         T? data,
         bool isKey,
         CancellationToken cancellationToken)
@@ -151,7 +158,7 @@ internal readonly struct SerializedProducerRecord
         {
             return await (call.WithHeaders is null
                     ? call.Serializer.Serialize(topic, data, cancellationToken)
-                    : call.WithHeaders.Serialize(topic, headers, data, cancellationToken))
+                    : call.WithHeaders.Serialize(topic, headers!, data, cancellationToken))
                 .ConfigureAwait(false);
         }
         catch (InvalidCastException exception)
@@ -168,11 +175,11 @@ internal readonly struct SerializedProducerRecord
             : withHeaders.Serialize(topic, new RecordHeaders(), data);
 
     private static ReadOnlyMemory<byte>? SerializeField<T>(
-        ISerializer<T> serializer, ISerializerWithHeaders<T>? withHeaders, string topic, IHeaders headers, T? data, bool isKey)
+        ISerializer<T> serializer, ISerializerWithHeaders<T>? withHeaders, string topic, IHeaders? headers, T? data, bool isKey)
     {
         try
         {
-            return withHeaders is null ? serializer.Serialize(topic, data) : withHeaders.Serialize(topic, headers, data);
+            return withHeaders is null ? serializer.Serialize(topic, data) : withHeaders.Serialize(topic, headers!, data);
         }
         catch (InvalidCastException exception)
         {

@@ -28,7 +28,11 @@ namespace Confluent.Kafka.Common.Header.Internals;
 /// </summary>
 internal sealed class RecordHeaders : IHeaders
 {
-    // Allocated on the first Add, or when built from non-empty input, so a record without headers costs one object.
+    // What a producer record holds once a KafkaProducer sent it with no headers object: read-only, never handed out.
+    internal static readonly RecordHeaders SentWithNone = ReadOnlyEmpty();
+
+    // Allocated on the first Add, or when built from non-empty input, so a producer record without headers costs none
+    // until its Headers() is read, and then one object.
     private List<IHeader>? _headers;
     private volatile bool _isReadOnly;
 
@@ -261,6 +265,13 @@ internal sealed class RecordHeaders : IHeaders
     }
 
     internal static RecordHeaders Wrap(List<IHeader> headers) => new RecordHeaders(headers);
+
+    private static RecordHeaders ReadOnlyEmpty()
+    {
+        RecordHeaders headers = new RecordHeaders();
+        headers.SetReadOnly();
+        return headers;
+    }
 
     private static void CheckKey(string key)
     {
