@@ -21,10 +21,11 @@
 //! `###` and below, which renderers draw without a rule under them. Each test
 //! has a table with a row per metric, a column per client that ran and, after
 //! the clients, a Δ
-//! column per comparison giving a client's change against its librdkafka
-//! baseline: in the `rust` group Rust and Java each against librdkafka, in
-//! the `python` group each Rust-based client against the librdkafka-based one
-//! of its mode. Never Rust against Java. Every change is colored by the
+//! column per comparison giving a client's change against its baseline: in
+//! the `rust` group Rust and Java each against librdkafka, in the `python` and
+//! `dotnet` groups each Rust-based client against the librdkafka-based one of
+//! its mode, in the `javascript` group the Rust-based client against the
+//! librdkafka-based one and against KafkaJS. Never Rust against Java. Every change is colored by the
 //! metric's direction, with no legend and no tolerance:
 //!
 //! - 🟢 better: higher throughput or transactions/s, lower latency, CPU or
@@ -39,7 +40,8 @@
 //! `cluster-bound` when either client's ingress came near the cluster's
 //! limit, which then capped it rather than the client; never in a compressed
 //! test, whose ingress is unknown (the harnesses report uncompressed bytes,
-//! the cluster meters compressed ones). The table's first row, Status, says
+//! the cluster meters compressed ones), nor in a prefilled one, whose clients
+//! read while nothing is produced. The table's first row, Status, says
 //! how each client ended: passed, failed, or not run, and whether it missed a
 //! fixed rate (`below rate`), or missed it after its consumer load did
 //! (`load short`). A client below its rate still passed: its Δ are colored
@@ -48,6 +50,8 @@
 //! ending in `(retried)`; its JUnit case gives the first failure. A
 //! latency percentile in the harnesses' top histogram bucket, which holds
 //! every longer latency too, is shown as at least that bucket (`≥ 10,001.00`).
+//! A test whose records were on the topic beforehand (`PREFILLED_RECORDS`) has
+//! no latency rows: they would give the records' age.
 //!
 //! The report has one note, under its title, when the librdkafka client ran
 //! a producer or transactional (`produce`) test: its harness produces without
@@ -106,8 +110,8 @@ pub(crate) struct Comparison {
     header: &'static str,
 }
 
-/// The comparisons of a group, in column order. The baseline is always a
-/// librdkafka-based client.
+/// The comparisons of a group, in column order. The baseline is a
+/// librdkafka-based client, or KafkaJS.
 pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
     const fn c(candidate: Arm, baseline: Arm, header: &'static str) -> Comparison {
         Comparison { candidate, baseline, header }
@@ -124,10 +128,15 @@ pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
         c(Arm::DotnetSyncRust, Arm::DotnetSyncLibrdkafka, "Δ sync (Rust vs librdkafka)"),
         c(Arm::DotnetAsyncRust, Arm::DotnetAsyncLibrdkafka, "Δ async (Rust vs librdkafka)"),
     ];
+    const JAVASCRIPT: &[Comparison] = &[
+        c(Arm::JavascriptRust, Arm::JavascriptLibrdkafka, "Δ Rust vs librdkafka"),
+        c(Arm::JavascriptRust, Arm::JavascriptKafkajs, "Δ Rust vs KafkaJS"),
+    ];
     match group {
         Group::Rust => RUST,
         Group::Python => PYTHON,
         Group::Dotnet => DOTNET,
+        Group::Javascript => JAVASCRIPT,
     }
 }
 
@@ -137,6 +146,7 @@ fn title(group: Group) -> &'static str {
         Group::Rust => "Rust client performance results",
         Group::Python => "Python client performance results",
         Group::Dotnet => ".NET client performance results",
+        Group::Javascript => "JavaScript client performance results",
     }
 }
 
@@ -158,6 +168,8 @@ struct Row {
     transactional: bool,
     /// A rate the cluster's ingress limit can cap.
     throughput: bool,
+    /// A record's latency, which a prefilled test has none of.
+    latency: bool,
     /// A latency percentile, read from the harnesses' histograms.
     percentile: bool,
     /// How to read it from a running client's numbers so far; `None` for the
@@ -169,6 +181,11 @@ impl Row {
     /// The row, shown for a running client too.
     const fn so_far(self, value: fn(&SoFar) -> Option<f64>) -> Row {
         Row { so_far: Some(value), ..self }
+    }
+
+    /// The row, one of a record's latency.
+    const fn latency(self) -> Row {
+        Row { latency: true, ..self }
     }
 
     /// The row, a latency percentile.
@@ -191,6 +208,7 @@ const fn row(
         better,
         transactional,
         throughput: false,
+        latency: false,
         percentile: false,
         so_far: None,
     }
@@ -209,6 +227,7 @@ const fn rate_row(
         better: Some(Better::Higher),
         transactional,
         throughput: true,
+        latency: false,
         percentile: false,
         so_far: None,
     }
@@ -247,13 +266,69 @@ const ROWS: &[Row] = &[
     rate_row("Throughput (msg/s)", |m| Some(m.msg_s), 0, false).so_far(SoFar::msg_s),
     rate_row("Throughput (MiB/s)", |m| Some(m.mib_s), 2, false).so_far(SoFar::mib_s),
     rate_row("Transactions/s", |m| m.txn.as_ref().map(|t| t.per_s), 2, true),
-    row("Latency avg (ms)", |m| Some(m.avg), 2, Some(Better::Lower), false).so_far(|s| s.latency_avg),
-    row("Latency p50 (ms)", |m| Some(m.p50), 2, Some(Better::Lower), false).percentile(),
-    row("Latency p90 (ms)", |m| Some(m.p90), 2, Some(Better::Lower), false).percentile(),
-    row("Latency p95 (ms)", |m| Some(m.p95), 2, Some(Better::Lower), false).percentile(),
-    row("Latency p99 (ms)", |m| Some(m.p99), 2, Some(Better::Lower), false).percentile(),
-    row("Latency p99.9 (ms)", |m| Some(m.p999), 2, Some(Better::Lower), false).percentile(),
-    row("Latency max (ms)", |m| Some(m.max), 2, Some(Better::Lower), false).so_far(|s| s.latency_max),
+    row(
+        "Latency avg (ms)",
+        |m| m.latency.as_ref().map(|l| l.avg),
+        2,
+        Some(Better::Lower),
+        false,
+    )
+    .latency()
+    .so_far(|s| s.latency_avg),
+    row(
+        "Latency p50 (ms)",
+        |m| m.latency.as_ref().map(|l| l.p50),
+        2,
+        Some(Better::Lower),
+        false,
+    )
+    .latency()
+    .percentile(),
+    row(
+        "Latency p90 (ms)",
+        |m| m.latency.as_ref().map(|l| l.p90),
+        2,
+        Some(Better::Lower),
+        false,
+    )
+    .latency()
+    .percentile(),
+    row(
+        "Latency p95 (ms)",
+        |m| m.latency.as_ref().map(|l| l.p95),
+        2,
+        Some(Better::Lower),
+        false,
+    )
+    .latency()
+    .percentile(),
+    row(
+        "Latency p99 (ms)",
+        |m| m.latency.as_ref().map(|l| l.p99),
+        2,
+        Some(Better::Lower),
+        false,
+    )
+    .latency()
+    .percentile(),
+    row(
+        "Latency p99.9 (ms)",
+        |m| m.latency.as_ref().map(|l| l.p999),
+        2,
+        Some(Better::Lower),
+        false,
+    )
+    .latency()
+    .percentile(),
+    row(
+        "Latency max (ms)",
+        |m| m.latency.as_ref().map(|l| l.max),
+        2,
+        Some(Better::Lower),
+        false,
+    )
+    .latency()
+    .so_far(|s| s.latency_max),
     row(
         "Commit latency p50 (ms)",
         |m| m.txn.as_ref().map(|t| t.commit_p50),
@@ -332,6 +407,7 @@ const SETTING_NAMES: &[(&str, &str, &str, &str)] = &[
     ),
     ("MAX_POLL_RECORDS", "max.poll.records", "max.poll.records", ""),
     ("LIBRDKAFKA_BATCH", "librdkafka", "librdkafka reads", ""),
+    ("PREFILLED_RECORDS", "records on the topic", "Records on the topic", ""),
 ];
 
 /// A setting's value as a scenario or a parameter table shows it, `number`
@@ -414,24 +490,30 @@ fn parameters(test: &PerfTest) -> Vec<(String, String)> {
 }
 
 /// The label of the buffer allocation strategy, a parameter-table row unless
-/// the clients report it (see [`reported_strategies`]).
+/// the results table shows it per client (see [`strategies_per_client`]).
 const STRATEGY_NAME: &str = "Buffer allocation strategy";
 
-/// Whether a client of `result` reported the `buffer.memory.allocation.strategy`
-/// it ran with: the results table then shows it per client.
-fn reported_strategies(result: &TestResult) -> bool {
-    result.arms.iter().any(|a| {
+/// Whether the results table shows each client's
+/// `buffer.memory.allocation.strategy`: when a client of `result` reported the
+/// one it ran with, or when the test sets one and a client without the
+/// setting (a librdkafka one) ran it, so the test's row would read as that
+/// client's too.
+fn strategies_per_client(result: &TestResult) -> bool {
+    let reported = result.arms.iter().any(|a| {
         a.metrics
             .as_ref()
             .is_some_and(|m| m.buffer_memory_allocation_strategy.is_some())
-    })
+    });
+    reported
+        || (result.test.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY").is_some()
+            && result.arms.iter().any(|a| !a.arm.reads_allocation_strategy()))
 }
 
 /// `result`'s test settings as parameter-table rows, without the buffer
 /// allocation strategy when its results table shows it per client.
 fn result_parameters(result: &TestResult) -> Vec<(String, String)> {
     let mut rows = parameters(&result.test);
-    if reported_strategies(result) {
+    if strategies_per_client(result) {
         rows.retain(|(name, _)| name != STRATEGY_NAME);
     }
     rows
@@ -708,12 +790,20 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
     let abort_rate: f64 = test.setting("ABORT_RATE").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     // The cluster meters compressed bytes, which no harness reports.
     let compressed = test.setting("COMPRESSION_TYPE").is_some_and(|c| c != "none");
+    // Nothing is produced while its clients read, and the records' age is no
+    // latency of theirs.
+    let prefilled = test.prefilled_records().is_some();
     // Whether `arm`'s ingress came near the cluster's limit.
     let near_ingress = |arm: Arm| match (metrics_of(&result.arms, arm), info.ingress_mb_s) {
-        (Some(m), Some(limit)) if !compressed => ingress_mb_s(m, abort_rate) >= NEAR_INGRESS_SHARE * limit,
+        (Some(m), Some(limit)) if !compressed && !prefilled => {
+            ingress_mb_s(m, abort_rate) >= NEAR_INGRESS_SHARE * limit
+        },
         _ => false,
     };
-    for row in ROWS.iter().filter(|r| transactional || !r.transactional) {
+    let rows = ROWS
+        .iter()
+        .filter(|r| (transactional || !r.transactional) && !(prefilled && r.latency));
+    for row in rows {
         let cells: Vec<String> = columns
             .iter()
             .map(|c| match c {
@@ -764,10 +854,11 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
             .collect();
         let _ = writeln!(out, "| {} | {} |", row.label, cells.join(" | "));
     }
-    // The strategy each client ran with, when one reports it: the one it
-    // reports, else the one the test sets (which the Rust and Java harnesses
-    // read).
-    if reported_strategies(result) {
+    // The strategy each client ran with (see `strategies_per_client`): the
+    // one it reports, else the one the test sets if it reads it (the Rust and
+    // Java harnesses read it without reporting it); `–` for the librdkafka
+    // clients, which have none.
+    if strategies_per_client(result) {
         let cells: Vec<String> = columns
             .iter()
             .map(|c| match c {
@@ -775,7 +866,7 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
                     .and_then(|m| m.buffer_memory_allocation_strategy.clone())
                     .or_else(|| {
                         test.setting("BUFFER_MEMORY_ALLOCATION_STRATEGY")
-                            .filter(|_| find(&result.arms, *arm).is_some())
+                            .filter(|_| arm.reads_allocation_strategy() && find(&result.arms, *arm).is_some())
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| "–".to_string()),
@@ -840,19 +931,20 @@ pub(crate) fn junit(results: &[TestResult]) -> String {
             let percentile = |v: f64| format!("{}{v:.2}", at_least(v, t.test.workload, "≥"));
             let mut summary = a.metrics.as_ref().map(|m| {
                 let mut s = format!(
-                    "client={} messages={:.0} msg/s={:.0} MiB/s={:.2} p50={}ms p99={}ms p99.9={}ms max={:.2}ms \
-                     cpu={:.1}% rss={:.1}MiB",
-                    m.client,
-                    m.messages,
-                    m.msg_s,
-                    m.mib_s,
-                    percentile(m.p50),
-                    percentile(m.p99),
-                    percentile(m.p999),
-                    m.max,
-                    m.cpu_pct,
-                    m.rss_mib
+                    "client={} messages={:.0} msg/s={:.0} MiB/s={:.2}",
+                    m.client, m.messages, m.msg_s, m.mib_s
                 );
+                if let Some(l) = &m.latency {
+                    let _ = write!(
+                        s,
+                        " p50={}ms p99={}ms p99.9={}ms max={:.2}ms",
+                        percentile(l.p50),
+                        percentile(l.p99),
+                        percentile(l.p999),
+                        l.max
+                    );
+                }
+                let _ = write!(s, " cpu={:.1}% rss={:.1}MiB", m.cpu_pct, m.rss_mib);
                 if let Some(txn) = &m.txn {
                     let _ = write!(
                         s,
@@ -897,7 +989,7 @@ pub(crate) fn junit(results: &[TestResult]) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::super::{parse_tests, TxnMetrics, SETTINGS};
+    use super::super::{parse_tests, Latency, TxnMetrics, SETTINGS};
     use super::*;
 
     #[test]
@@ -942,18 +1034,16 @@ mod tests {
         );
     }
 
+    fn latency(p99: f64) -> Latency {
+        Latency { p50: 2.0, p90: 3.0, p95: 4.0, p99, p999: 10.0, max: 20.0, avg: 2.5 }
+    }
+
     fn metrics(client: &str, msg_s: f64, p99: f64) -> Metrics {
         Metrics {
             client: client.to_string(),
             msg_s,
             mib_s: msg_s * 1024.0 / MIB,
-            p50: 2.0,
-            p90: 3.0,
-            p95: 4.0,
-            p99,
-            p999: 10.0,
-            max: 20.0,
-            avg: 2.5,
+            latency: Some(latency(p99)),
             cpu_pct: 50.0,
             rss_mib: 100.0,
             messages: msg_s * 60.0,
@@ -1470,6 +1560,45 @@ mod tests {
         assert_rectangular(&md);
     }
 
+    /// The javascript group compares the Rust-based client with each of the
+    /// other two: one column each, after the clients'.
+    #[test]
+    fn markdown_compares_the_javascript_client_with_librdkafka_and_kafkajs() {
+        let results = vec![TestResult {
+            test: test("t javascript PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=0"),
+            arms: vec![
+                arm(
+                    Arm::JavascriptRust,
+                    Outcome::Passed,
+                    Some(metrics("javascript-rust", 2_000.0, 8.0)),
+                ),
+                arm(
+                    Arm::JavascriptLibrdkafka,
+                    Outcome::Passed,
+                    Some(metrics("javascript-librdkafka", 1_000.0, 16.0)),
+                ),
+                arm(
+                    Arm::JavascriptKafkajs,
+                    Outcome::Passed,
+                    Some(metrics("javascript-kafkajs", 4_000.0, 4.0)),
+                ),
+            ],
+        }];
+        let md = render(Group::Javascript, Group::Javascript.arms(), None, &results);
+        assert!(md.starts_with("# JavaScript client performance results"), "{md}");
+        assert!(
+            md.contains(
+                "| Metric | JavaScript (Rust) | JavaScript (librdkafka) | KafkaJS | Δ Rust vs librdkafka | Δ Rust vs KafkaJS |"
+            ),
+            "{md}"
+        );
+        assert_eq!(
+            line_starting(&md, "| Throughput (msg/s) |"),
+            "| Throughput (msg/s) | 2,000 | 1,000 | 4,000 | 🟢 +100.0% | 🔴 -50.0% |"
+        );
+        assert_rectangular(&md);
+    }
+
     #[test]
     fn markdown_shows_the_allocation_strategy_each_client_reports() {
         let reports = |client: &str, strategy: &str| Metrics {
@@ -1512,9 +1641,10 @@ mod tests {
             ),
             "{md}"
         );
+        // The librdkafka clients have no strategy, whatever the test sets.
         assert_eq!(
             line_starting(&md, "| Buffer allocation strategy |"),
-            "| Buffer allocation strategy | incremental | incremental | full | incremental |  |  |"
+            "| Buffer allocation strategy | incremental | – | full | – |  |  |"
         );
         // Shown per client, not also as a test parameter.
         assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
@@ -1528,6 +1658,24 @@ mod tests {
         let md = render(Group::Rust, &[Arm::Rust], None, &set);
         assert!(!md.contains("| Buffer allocation strategy |"), "{md}");
         assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
+
+        // No client reports it, but a librdkafka client ran it: shown per
+        // client, so the test's setting does not read as librdkafka's too.
+        let mixed = vec![TestResult {
+            test: test("t rust PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=0 BUFFER_MEMORY_ALLOCATION_STRATEGY=incremental"),
+            arms: Group::Rust
+                .arms()
+                .iter()
+                .map(|&a| arm(a, Outcome::Passed, Some(metrics(a.id(), 1_000.0, 9.0))))
+                .collect(),
+        }];
+        let md = render(Group::Rust, Group::Rust.arms(), None, &mixed);
+        assert_eq!(
+            line_starting(&md, "| Buffer allocation strategy |"),
+            "| Buffer allocation strategy | incremental | – | incremental |  |  |"
+        );
+        assert_eq!(md.matches("Buffer allocation strategy").count(), 1, "{md}");
+        assert_rectangular(&md);
     }
 
     #[test]
@@ -1564,12 +1712,18 @@ mod tests {
                 arm(
                     Arm::Rust,
                     Outcome::Passed,
-                    Some(Metrics { p999: 10_001.0, max: 25_000.0, ..txn_metrics("rust-txn", 1_000.0, 10_001.0) }),
+                    Some(Metrics {
+                        latency: Some(Latency { p999: 10_001.0, max: 25_000.0, ..latency(30.0) }),
+                        ..txn_metrics("rust-txn", 1_000.0, 10_001.0)
+                    }),
                 ),
                 arm(
                     Arm::Librdkafka,
                     Outcome::Passed,
-                    Some(Metrics { p999: 10_000.0, ..txn_metrics("librdkafka-txn", 1_000.0, 50.0) }),
+                    Some(Metrics {
+                        latency: Some(Latency { p999: 10_000.0, ..latency(30.0) }),
+                        ..txn_metrics("librdkafka-txn", 1_000.0, 50.0)
+                    }),
                 ),
             ],
         }];
@@ -1608,6 +1762,47 @@ mod tests {
         };
         assert_eq!(p99(10_001.0), "| Latency p99 (ms) | 10,001.00 |");
         assert_eq!(p99(600_000.0), "| Latency p99 (ms) | ≥ 600,000.00 |");
+    }
+
+    #[test]
+    fn a_prefilled_test_has_no_latency() {
+        let of = |client: &str, msg_s: f64| Metrics { latency: None, ..metrics(client, msg_s, 0.0) };
+        let arms = [Arm::JavascriptRust, Arm::JavascriptKafkajs];
+        let results = vec![TestResult {
+            test: test(
+                "c javascript WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=60000000",
+            ),
+            arms: vec![
+                arm(arms[0], Outcome::Passed, Some(of("javascript-rust-consumer", 3_000.0))),
+                arm(arms[1], Outcome::Passed, Some(of("javascript-kafkajs-consumer", 2_000.0))),
+            ],
+        }];
+        // They read near a cluster's ingress limit, which does not hold them:
+        // a live load at that rate would make the change `cluster-bound`.
+        let md = render(Group::Javascript, &arms, Some(3.2), &results);
+        assert_rectangular(&md);
+        assert!(!md.contains("Latency"), "{md}");
+        assert_eq!(
+            line_starting(&md, "| Throughput (msg/s) |"),
+            "| Throughput (msg/s) | 3,000 | 2,000 | 🟢 +50.0% |"
+        );
+        assert_eq!(line_starting(&md, "| CPU (%) |"), "| CPU (%) | 50.0 | 50.0 | 0.0% |");
+        assert!(md.contains("Records on the topic") && md.contains("60,000,000"), "{md}");
+        let xml = junit(&results);
+        assert!(
+            xml.contains(
+                "client=javascript-rust-consumer messages=180000 msg/s=3000 MiB/s=2.93 cpu=50.0% rss=100.0MiB"
+            ),
+            "{xml}"
+        );
+        // A client still running shows none either.
+        let running = [TestResult { test: results[0].test.clone(), arms: vec![] }];
+        let live = Live {
+            updated: "2026-10-21T10:05:00Z".to_string(),
+            running: Some(Running { arm: arms[0], so_far: Some(so_far(2_500.0, 1.0)) }),
+        };
+        let live = render_live(Group::Javascript, &arms, None, &running, Some(&live));
+        assert!(!live.contains("| Latency"), "{live}");
     }
 
     #[test]
