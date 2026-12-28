@@ -17,9 +17,12 @@
     "A javascript/bench/performance_common.js",
     "A javascript/bench/producer_performance_test.js",
     "A javascript/bench/test/batch_queue.test.js",
+    "A javascript/bench/test/consumer_prefilled.test.js",
     "A javascript/bench/test/kafkajs_accumulator.test.js",
     "A javascript/bench/test/kafkajs_backend.test.js",
+    "A javascript/bench/test/librdkafka_backend.test.js",
     "A javascript/bench/test/performance_common.test.js",
+    "A javascript/bench/test/producer.test.js",
     "A javascript/bench/test/python_source.js",
     "A javascript/bench/test/results.test.js",
     "A javascript/bench/test/transactional.test.js",
@@ -32,15 +35,17 @@
     "M tools/perf-cloud/batches.txt",
     "M tools/perf-cloud/tests.txt"
   ],
-  "created": 1798031546,
-  "head": "187809f6836cdd64a1e32b99cb59653ded57060d",
+  "created": 1798482231,
+  "head": "0a4befc451ac9d81df23996cb5f619ec61d0eea7",
   "merge_base": "b1302aea8263088e33197d03c2cec79e100e4a82",
   "reasons": {
-    "rust.xtask": "rust/xtask/src/perf_cloud.rs and report.rs add a javascript client group and change how a test's allocation strategy is checked and passed, and tools/perf-cloud/tests.txt and batches.txt, which xtask parses, changed."
+    "rust.xtask": "The change edits rust/xtask/src/perf_cloud.rs and perf_cloud/report.rs, and the tools/perf-cloud/tests.txt, batches.txt and javascript/Makefile files that the perf_cloud module or its unit tests read; no other xtask module uses them."
   },
   "rust": {
-    "xtask": []
+    "xtask": [
+      "perf_cloud::"
+    ]
   },
-  "tree": "f5128c47d0f6718eed4eeb78619980fe1a7b7cd7",
+  "tree": "a27a7197b43b16c9a3f04259327ae80ae1f906bf",
   "version": 2
 }
