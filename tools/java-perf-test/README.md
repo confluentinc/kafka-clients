@@ -149,7 +149,7 @@ This test is aligned with `c/tests/producer_perf_test.c` and
   reports a fraction of *total* machine capacity — a different scale.)
 - **RSS** is read from `/proc/self/status` VmRSS (Linux), same as C/Rust.
 - **Config defaults** match: `batch.size` 1 MiB, `max.request.size` batch×64
-  capped at 8 MiB, `linger.ms` 5, `WARMUP_SECONDS` 120, `acks=all` (`ACKS`).
+  capped at 8 MiB, `send.buffer.bytes` -1 (the OS default), `linger.ms` 5, `WARMUP_SECONDS` 120, `acks=all` (`ACKS`).
 - **Metrics lifecycle** matches: the collector runs from before warmup, so the
   JSONL captures warmup windows (`measurement_start_ms = -inf`); the measured
   interval is marked by `measurement_start_ms`/`measurement_end_ms`; a post-test

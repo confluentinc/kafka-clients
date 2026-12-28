@@ -501,6 +501,8 @@ def configuration_from_env(common_default_configuration, v2=False):
 
         if not v2:
             conf['max.request.size'] = max_request_size
+            # The OS default (autotuned) rather than the client's 128 KiB, as librdkafka uses.
+            conf['send.buffer.bytes'] = -1
         else:
             conf['message.max.bytes'] = max_request_size
 

@@ -1399,6 +1399,8 @@ static void run_test() {
             kafka_Map_put(properties, (void*)"batch.size", batch_size_str);
             snprintf(max_request_size_str, sizeof(max_request_size_str), "%" PRId64, max_request_size_bytes);
             kafka_Map_put(properties, (void*)"max.request.size", max_request_size_str);
+            // The OS default (autotuned) rather than the client's 128 KiB, as librdkafka uses.
+            kafka_Map_put(properties, (void*)"send.buffer.bytes", (void*)"-1");
             kafka_Map_put(properties, (void*)"compression.type", (void*)COMPRESSION_TYPE);
             kafka_Map_put(properties, (void*)"linger.ms", (void*)LINGER_MS);
             kafka_Map_put(properties, (void*)"acks", (void*)ACKS);

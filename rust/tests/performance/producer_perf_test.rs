@@ -249,6 +249,8 @@ impl PerfTestConfig {
         if !self.use_defaults {
             props.insert("batch.size".to_string(), self.batch_size.to_string());
             props.insert("max.request.size".to_string(), self.max_request_size.to_string());
+            // The OS default (autotuned) rather than the client's 128 KiB, as librdkafka uses.
+            props.insert("send.buffer.bytes".to_string(), "-1".to_string());
             props.insert("compression.type".to_string(), self.compression_type.clone());
             props.insert("enable.idempotence".to_string(), self.enable_idempotence.clone());
             // Unset, `acks` is the client default (all / -1), which the other
@@ -740,6 +742,7 @@ async fn producer_perf_test() {
     } else {
         println!("batch.size: {} B", config.batch_size);
         println!("max.request.size: {} B", config.max_request_size);
+        println!("send.buffer.bytes: -1 (OS default)");
         if let Some(v) = config.buffer_memory {
             println!("buffer.memory: {v} B");
         }

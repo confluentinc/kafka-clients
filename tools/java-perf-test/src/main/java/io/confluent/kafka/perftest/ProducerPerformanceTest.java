@@ -542,6 +542,8 @@ public class ProducerPerformanceTest {
             }
             // linger.ms: default 5 (matches the C and Rust perf tests).
             conf.put(ProducerConfig.LINGER_MS_CONFIG, envOr("LINGER_MS", "5"));
+            // The OS default (autotuned) rather than the client's 128 KiB, as librdkafka uses.
+            conf.put(ProducerConfig.SEND_BUFFER_CONFIG, "-1");
         } else {
             System.out.println("USE_DEFAULTS: true (client defaults; tuning knobs omitted)");
         }

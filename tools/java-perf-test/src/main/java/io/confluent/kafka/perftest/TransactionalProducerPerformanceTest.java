@@ -1210,6 +1210,8 @@ public class TransactionalProducerPerformanceTest {
                     Long.toString(envLong("BUFFER_MEMORY", 32) * 1024L * 1024L));
             }
             conf.put(ProducerConfig.LINGER_MS_CONFIG, envOr("LINGER_MS", "5"));
+            // The OS default (autotuned) rather than the client's 128 KiB, as librdkafka uses.
+            conf.put(ProducerConfig.SEND_BUFFER_CONFIG, "-1");
         } else {
             System.out.println("USE_DEFAULTS: true (client defaults; tuning knobs omitted)");
         }

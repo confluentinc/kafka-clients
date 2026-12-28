@@ -502,6 +502,8 @@ def producer_config(bootstrap_servers, txn_id):
         else:
             conf["batch.size"] = batch_size
             conf["max.request.size"] = max_request_size
+            # The OS default (autotuned) rather than the client's 128 KiB, as librdkafka uses.
+            conf["send.buffer.bytes"] = -1
             if "MAX_IN_FLIGHT" in os.environ:
                 conf["max.in.flight.requests.per.connection"] = os.environ["MAX_IN_FLIGHT"]
         # BUFFER_MEMORY is in MiB, applied as the base harness does.

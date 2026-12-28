@@ -63,6 +63,9 @@ internal static class V3Config
                 : (long)batchSize * 64;
             conf["max.request.size"] = Str((int)Math.Min(maxRequestSize, MaxRequestSizeCap));
 
+            // The OS default (autotuned) rather than the client's 128 KiB, as librdkafka uses.
+            conf["send.buffer.bytes"] = "-1";
+
             conf["compression.type"] = PerfEnv.GetString("COMPRESSION_TYPE", "none");
             conf["enable.idempotence"] = PerfEnv.GetString("ENABLE_IDEMPOTENCE", "false");
 
