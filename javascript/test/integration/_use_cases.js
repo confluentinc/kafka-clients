@@ -409,17 +409,19 @@ function withCluster({ brokers = 1, serverProperties = {} }, body) {
  * KafkaApis's `handler`, such as handleOffsetCommitRequest, gets from the
  * client `clientId` with the error `error`, the name of an
  * org.apache.kafka.common.protocol.Errors constant, such as
- * COORDINATOR_LOAD_IN_PROGRESS. The test server's mock injector installs the
- * interceptor on the brokers of every cluster; it acts on `clientId` alone,
- * and is removed after `body`.
+ * COORDINATOR_LOAD_IN_PROGRESS, after holding each for `delayMs`, when given,
+ * so that the client's later requests go out before the failure comes back.
+ * The test server's mock injector installs the interceptor on the brokers of
+ * every cluster; it acts on `clientId` alone, and is removed after `body`.
  *
  * @template T
- * @param {{ handler: string, clientId: string, count: number, error: string }} failure
+ * @param {{ handler: string, clientId: string, count: number, error: string, delayMs?: number }} failure
  * @param {() => Promise<T>} body
  * @returns {Promise<T>}
  */
-function withFailingRequests({ handler, clientId, count, error }, body) {
-  return withRequestInterceptor('FailRequests', { handler, clientId, count }, `throw Errors.${error}.exception();`, body);
+function withFailingRequests({ handler, clientId, count, error, delayMs = 0 }, body) {
+  const fail = `throw Errors.${error}.exception();`;
+  return withRequestInterceptor('FailRequests', { handler, clientId, count }, delayMs > 0 ? `${hold(delayMs)}\n${fail}` : fail, body);
 }
 
 /**
@@ -437,11 +439,19 @@ function withFailingRequests({ handler, clientId, count, error }, body) {
  * @returns {Promise<T>}
  */
 function withSlowRequests({ handler, clientId, count, delayMs }, body) {
-  const wait = `long end = System.nanoTime() + ${delayMs}L * 1_000_000L;
+  return withRequestInterceptor('DelayRequests', { handler, clientId, count }, hold(delayMs), body);
+}
+
+/**
+ * Java statements that hold the broker's request handler for `delayMs`.
+ *
+ * @param {number} delayMs
+ */
+function hold(delayMs) {
+  return `long end = System.nanoTime() + ${delayMs}L * 1_000_000L;
                 for (long left = end - System.nanoTime(); left > 0; left = end - System.nanoTime()) {
                     java.util.concurrent.locks.LockSupport.parkNanos(left);
                 }`;
-  return withRequestInterceptor('DelayRequests', { handler, clientId, count }, wait, body);
 }
 
 /**
