@@ -23,9 +23,10 @@ import java.util.Map;
  * @param controllers number of controllers
  * @param combined whether the controllers run inside the first brokers
  * @param disksPerBroker log directories per broker
+ * @param oauth whether the SASL listeners accept OAUTHBEARER too
  * @param serverProperties server properties of every node
  */
-public record ClusterSpec(int brokers, int controllers, boolean combined, int disksPerBroker,
+public record ClusterSpec(int brokers, int controllers, boolean combined, int disksPerBroker, boolean oauth,
         Map<String, String> serverProperties) {
 
     public ClusterSpec {

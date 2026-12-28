@@ -37,6 +37,8 @@ import io.confluent.kafka.testserver.proto.KafkaToolServiceGrpc.KafkaToolService
 import io.confluent.kafka.testserver.proto.ListClustersRequest;
 import io.confluent.kafka.testserver.proto.MockInjectorServiceGrpc;
 import io.confluent.kafka.testserver.proto.MockInjectorServiceGrpc.MockInjectorServiceBlockingStub;
+import io.confluent.kafka.testserver.proto.OAuthServiceGrpc;
+import io.confluent.kafka.testserver.proto.OAuthServiceGrpc.OAuthServiceBlockingStub;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -49,6 +51,7 @@ final class ServerProcess implements AutoCloseable {
     final KafkaClusterServiceBlockingStub clusters;
     final KafkaToolServiceBlockingStub tools;
     final MockInjectorServiceBlockingStub injector;
+    final OAuthServiceBlockingStub oauth;
     private final ManagedChannel channel;
 
     ServerProcess(Path dataDirectory) throws IOException {
@@ -72,6 +75,7 @@ final class ServerProcess implements AutoCloseable {
         clusters = KafkaClusterServiceGrpc.newBlockingStub(channel);
         tools = KafkaToolServiceGrpc.newBlockingStub(channel);
         injector = MockInjectorServiceGrpc.newBlockingStub(channel);
+        oauth = OAuthServiceGrpc.newBlockingStub(channel);
     }
 
     List<Cluster> list() {

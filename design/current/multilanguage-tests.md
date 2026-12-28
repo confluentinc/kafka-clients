@@ -55,7 +55,7 @@ on the host: no container is involved.
 | Factory | Creates the arm's producer, consumer or admin client. | `RustNativeFactory`, `PythonGrpcFactory`, `PythonAsyncGrpcFactory`, `CGrpcFactory`, `DotnetGrpcFactory`, `DotnetAsyncGrpcFactory` |
 | Stand-in clients | Implement the real `Producer`, `Consumer` and admin traits. Each method sends one request to the arm's test server. | `MultilanguageProducer`, `MultilanguageConsumer`, `MultilanguageAdmin` |
 | `TestContext` | One per arm. Gives unique topic and group names, since tests share a cluster, and the bootstrap and security settings for the run's protocol. | `ctx.topic("t")`, `ctx.group_id("g")`, `ctx.configure(&mut cfg)` |
-| Kafka test server | One Java process holding every cluster (`KafkaClusterTestKit`). Its gRPC API creates and destroys clusters, restarts brokers, runs Kafka's tools and injects mock classes into the brokers. The harness starts it with the first cluster. | `tools/kafka-test-server`, `kafka_test_server.rs` |
+| Kafka test server | One Java process holding every cluster (`KafkaClusterTestKit`). Its gRPC API creates and destroys clusters, restarts brokers, issues client certificates, registers OAuth clients, runs Kafka's tools and injects mock classes into the brokers. The harness starts it with the first cluster. | `tools/kafka-test-server`, `kafka_test_server.rs` |
 | Cluster pool | Starts one Kafka cluster per `ClusterConfig` (broker count, server properties, KRaft layout) and shares it. It aims to keep five alive: to start another, it first removes the least recently used idle one. | `cluster_pool.rs`, `cluster_config.rs` |
 | Backend pool | Starts each test server once per test process, as a child process, and stops them all when the process exits. | `backend_pool.rs` |
 | Test servers | One program per binding. Each turns requests into binding calls and the answers back into replies. They add no Kafka logic. | `c/grpc_server/`, `python/grpc_server*.py`, `dotnet/grpc-server/` |
@@ -229,9 +229,10 @@ its `ClusterConfig` asks for a dedicated cluster, which it alone uses and which 
 removed when the test ends.
 
 Every broker has four listeners on `127.0.0.1`: PLAINTEXT, SSL, SASL_PLAINTEXT and
-SASL_SSL (both SASL/PLAIN). The test server picks free ports and returns the
-addresses, with the CA certificate and those of the controllers (for
-`bootstrap.controllers`). A restarted broker keeps its ports.
+SASL_SSL (both with PLAIN and SCRAM, and OAUTHBEARER where the `ClusterConfig` asks for
+it). The test server picks free ports and returns the addresses, with the CA certificate
+and those of the controllers (for `bootstrap.controllers`). A restarted broker keeps its
+ports.
 
 One run uses one protocol, chosen by `INTEGRATION_TEST_PROTOCOL` (`plaintext`,
 `ssl` or `sasl_ssl`), and one Kafka version, the one the test server was built
@@ -280,6 +281,13 @@ CI runs each binding's arms under all three protocols, one job each.
     clusters and how they are shared.
   - `kafka_test_server.rs`, `mock_injector.rs`: the Java test server that runs the
     clusters, and the mock classes injected into the brokers.
+  - `scram.rs`: SCRAM users, and the settings to log in as one.
+  - `client_certificate.rs`: client certificates, and the settings to log in with one in
+    each key store format.
+  - `oauth.rs`: clients of the test server's OAuth login server, and the settings to log
+    in as one.
+  - `java_client.rs`: a login with Java's client, which tells a wrong cluster or user from a
+    fault of this client.
   - `backend_pool.rs`: starts each test server once and shares it.
   - `callback_log.rs`: the callback log and listener scripts.
   - `consumer_scenario.rs`: helpers for consumer scenarios.
