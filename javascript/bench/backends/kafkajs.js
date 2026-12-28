@@ -94,21 +94,25 @@ const KEEP_ALIVE_DELAY_MS = 60000;
 
 /**
  * Whether a socket has written to the kernel all it was given: at once, or
- * once Node's buffer empties.
+ * once Node's buffer empties. When the connection closes first, what Node
+ * still held is lost (a destroyed socket's writableLength no longer tells):
+ * the wait fails, and with it the drain's records, which KafkaJS has already
+ * reported as sent.
  *
  * @param {import('node:net').Socket} socket the socket
  * @returns {Promise<void> | undefined} the wait, if any
  */
 function socketFlushed(socket) {
-  if (socket.destroyed || socket.writableLength === 0) return undefined;
-  return new Promise((resolve) => {
+  if (!socket.destroyed && socket.writableLength === 0) return undefined;
+  return new Promise((resolve, reject) => {
     let timer = null;
     const check = () => {
       if (socket.destroyed || socket.writableLength === 0) {
         socket.off('drain', check);
         socket.off('close', check);
         if (timer !== null) clearTimeout(timer);
-        resolve();
+        if (socket.destroyed) reject(new Error('the connection closed before Node had written its records'));
+        else resolve();
       } else if (!socket.writableNeedDrain && timer === null) {
         // Below the high-water mark Node emits no 'drain': look again.
         timer = setTimeout(() => {
@@ -453,7 +457,10 @@ const AUTO_COMMIT_INTERVAL_MS = 5000;
  * time, without holding the batches back. KafkaJS speaks the classic group
  * protocol only (no KIP-848). Its consumer gets the client's retry budget
  * (`consumer()` defaults to 5 retries), and a crash it does not restart
- * from fails the run; results.json counts the restarts.
+ * from fails the run. After one it restarts from, or a session it lost, it
+ * joins its group again and reads on from the last commit: the records read
+ * since are read again, and measured once. results.json counts the restarts,
+ * the joins after the first, and those records.
  */
 class Consumer {
   /**
@@ -481,8 +488,11 @@ class Consumer {
     if (cfg.maxPartitionFetchBytes !== null) this.consumerOptions.maxBytesPerPartition = cfg.maxPartitionFetchBytes;
     this.consumer = null;
     this.assigned = false;
+    this.joins = 0;
     this.restarts = 0;
-    // Per partition: the next offset to commit, and the last one committed.
+    this.recordsReadAgain = 0;
+    // Per partition: the first offset not read yet, which the next commit
+    // sends, and the last one committed.
     this.positions = new Map();
     this.committedPositions = new Map();
     this.commitTimer = null;
@@ -518,6 +528,7 @@ class Consumer {
     this.consumer = kafka.consumer(this.consumerOptions);
     const { GROUP_JOIN, CRASH } = this.consumer.events;
     this.consumer.on(GROUP_JOIN, (e) => {
+      this.joins += 1;
       const assignment = e.payload.memberAssignment || {};
       this.assigned = Object.values(assignment).some((partitions) => partitions.length > 0);
     });
@@ -532,18 +543,18 @@ class Consumer {
       ? {
           eachMessage: async ({ partition, message }) => {
             sink.batch(Date.now());
-            sink.record(Number(message.timestamp), size(message));
-            this.positions.set(partition, BigInt(message.offset) + 1n);
-            this.#rewind(partition, message);
+            if (this.#readAgain(partition, [message]) === 0) sink.record(Number(message.timestamp), size(message));
+            this.#read(partition, message);
           },
         }
       : {
           eachBatch: async ({ batch }) => {
             sink.batch(Date.now());
-            const messages = batch.messages;
-            for (const m of messages) sink.record(Number(m.timestamp), size(m));
-            if (messages.length > 0) this.positions.set(batch.partition, BigInt(messages[messages.length - 1].offset) + 1n);
-            this.#rewind(batch.partition, messages.at(-1));
+            const { partition, messages } = batch;
+            for (let i = this.#readAgain(partition, messages); i < messages.length; i++) {
+              sink.record(Number(messages[i].timestamp), size(messages[i]));
+            }
+            this.#read(partition, messages.at(-1));
           },
         };
     this.commitTimer = setInterval(() => this.#commit(), AUTO_COMMIT_INTERVAL_MS);
@@ -551,15 +562,36 @@ class Consumer {
   }
 
   /**
-   * Sends a prefilled topic's partition back to its first record once it was
-   * read to its end.
+   * How many of a batch's first records were read before, and so measured.
+   *
+   * @param {number} partition the partition
+   * @param {any[]} messages its records, in offset order
+   * @returns {number} their count: 0 unless the consumer joined its group again
+   */
+  #readAgain(partition, messages) {
+    const position = this.positions.get(partition) ?? 0n;
+    let n = 0;
+    while (n < messages.length && BigInt(messages[n].offset) < position) n += 1;
+    this.recordsReadAgain += n;
+    return n;
+  }
+
+  /**
+   * Keeps how far a partition was read; a prefilled topic's goes back to its
+   * first record once it was read to its end.
    *
    * @param {number} partition the partition
    * @param {any} last the last record read from it, undefined for none
    */
-  #rewind(partition, last) {
-    if (last === undefined || !endsPartition(this.ends, partition, last.offset)) return;
-    this.consumer.seek({ topic: this.topic, partition, offset: '0' });
+  #read(partition, last) {
+    if (last === undefined) return;
+    if (endsPartition(this.ends, partition, last.offset)) {
+      this.consumer.seek({ topic: this.topic, partition, offset: '0' });
+      this.positions.set(partition, 0n);
+      return;
+    }
+    const next = BigInt(last.offset) + 1n;
+    if (next > (this.positions.get(partition) ?? 0n)) this.positions.set(partition, next);
   }
 
   /** Commits the positions read since the last commit, unless one is still running. */
@@ -613,7 +645,13 @@ class Consumer {
    * @returns {object} the keys
    */
   extraResults() {
-    return { offset_commits: this.commits, offset_commit_errors: this.commitErrors, consumer_restarts: this.restarts };
+    return {
+      offset_commits: this.commits,
+      offset_commit_errors: this.commitErrors,
+      consumer_restarts: this.restarts,
+      consumer_rejoins: Math.max(0, this.joins - 1),
+      records_read_again: this.recordsReadAgain,
+    };
   }
 }
 
@@ -725,7 +763,7 @@ class Transactional {
    *
    * @param {number} i the message's index, or -1
    * @param {Buffer | null} key the key when `i` is -1
-   * @param {Buffer} value the value when `i` is -1
+   * @param {Buffer | null} value the value when `i` is -1
    * @returns {Promise<void> | undefined} the wait for buffer.memory or the yield, if any
    */
   send(i, key, value) {

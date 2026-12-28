@@ -16,10 +16,12 @@
 
 // Each harness's results.json against its Python twin's: the same keys, in
 // the same order, first (`cargo xtask perf-cloud` reads them), then the
-// JavaScript harness's own. No broker, no client.
+// JavaScript harness's own; and what happens when it cannot be written. No
+// broker, no client.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -126,6 +128,60 @@ test("the consumer test writes no results.json when nothing was measured, as Pyt
   }
   assert.equal(fs.existsSync(file), false);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('a consumer run fails when it cannot write its results.json', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perf-results-'));
+  // A client that reads 10 records every 5 ms.
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '0.0.0', main: 'index.js' }));
+  fs.writeFileSync(
+    path.join(dir, 'index.js'),
+    `class Consumer {
+  async connect() {}
+  async subscribe() {}
+  assignment() { return [{ topic: 't', partition: 0 }]; }
+  async run({ eachBatch }) {
+    const messages = Array.from({ length: 10 }, (_, i) => ({ offset: String(i), timestamp: '1', key: null, value: Buffer.alloc(1) }));
+    this.timer = setInterval(() => eachBatch({ batch: { topic: 't', partition: 0, messages } }), 5);
+  }
+  async disconnect() { clearInterval(this.timer); }
+}
+module.exports = { KafkaJS: { Kafka: class { consumer() { return new Consumer(); } } }, librdkafkaVersion: '0.0.0' };
+`,
+  );
+  const run = (resultsFile) =>
+    new Promise((resolve, reject) => {
+      let output = '';
+      const child = spawn(process.execPath, [require.resolve('../consumer_performance_test')], {
+        env: {
+          ...process.env,
+          CLIENT_VERSION: '2',
+          LIBRDKAFKA_JS_DIR: dir,
+          TOPIC_NAME: 't',
+          CREATE_TOPIC: 'False',
+          USE_DEFAULTS: 'True',
+          PREFILLED_END_OFFSETS: '1000',
+          WARMUP_SECONDS: '0',
+          TEST_DURATION_SECONDS: '1',
+          RESULTS_FILE: resultsFile,
+          METRICS_FILE: os.devNull,
+        },
+      });
+      for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk));
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, output }));
+    });
+  try {
+    const file = path.join(dir, 'results.json');
+    const missing = path.join(dir, 'missing', 'results.json');
+    const [wrote, failed] = await Promise.all([run(file), run(missing)]);
+    assert.equal(wrote.code, 0, wrote.output);
+    assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).messages_measured > 0);
+    assert.equal(failed.code, 1, failed.output);
+    assert.ok(failed.output.includes(`Failed to write ${missing}: ENOENT`), failed.output);
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
 });
 
 test("the transactional test's results.json starts with the Python harness's keys", () => {

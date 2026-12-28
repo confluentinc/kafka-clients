@@ -47,7 +47,11 @@
 //! (`load short`). A client below its rate still passed: its Δ are colored
 //! like any other, and its Status tells the reader it missed its rate. A
 //! client whose first attempt failed shows its second's results, its Status
-//! ending in `(retried)`; its JUnit case gives the first failure. A
+//! ending in `(retried)`; its JUnit case gives the first failure. A KafkaJS
+//! consumer that joined its group again during the run, after a failure or a
+//! session it lost, ends in `(1 rejoin)`: the time it was away is in its
+//! numbers, the records it read a second time are not, and its JUnit case
+//! counts them. A
 //! latency percentile in the harnesses' top histogram bucket, which holds
 //! every longer latency too, is shown as at least that bucket (`≥ 10,001.00`).
 //! A test whose records were on the topic beforehand (`PREFILLED_RECORDS`) has
@@ -773,13 +777,24 @@ fn results_table(out: &mut String, info: &RunInfo, columns: &[Column], result: &
         .collect();
     let _ = writeln!(out, "| Metric | {} |", headers.join(" | "));
     let _ = writeln!(out, "|---|{}", "---:|".repeat(columns.len()));
-    // A client that ran a second time after a failure says so.
+    // A client that ran a second time after a failure says so, and so does one
+    // whose consumer joined its group again.
     let statuses: Vec<String> = columns
         .iter()
         .map(|c| match c {
-            Column::Client(arm) => match find(&result.arms, *arm).filter(|a| a.first_failure.is_some()) {
-                Some(_) => format!("{} (retried)", status(*arm, result, live)),
-                None => status(*arm, result, live).to_string(),
+            Column::Client(arm) => {
+                let mut status = status(*arm, result, live).to_string();
+                if find(&result.arms, *arm).is_some_and(|a| a.first_failure.is_some()) {
+                    status.push_str(" (retried)");
+                }
+                match metrics_of(&result.arms, *arm).map_or(0, |m| m.consumer_rejoins) {
+                    0 => {},
+                    1 => status.push_str(" (1 rejoin)"),
+                    n => {
+                        let _ = write!(status, " ({n} rejoins)");
+                    },
+                }
+                status
             },
             Column::Delta(_) => String::new(),
         })
@@ -945,6 +960,9 @@ pub(crate) fn junit(results: &[TestResult]) -> String {
                     );
                 }
                 let _ = write!(s, " cpu={:.1}% rss={:.1}MiB", m.cpu_pct, m.rss_mib);
+                if m.consumer_rejoins > 0 {
+                    let _ = write!(s, " rejoins={} read_again={}", m.consumer_rejoins, m.records_read_again);
+                }
                 if let Some(txn) = &m.txn {
                     let _ = write!(
                         s,
@@ -1049,6 +1067,8 @@ mod tests {
             messages: msg_s * 60.0,
             txn: None,
             buffer_memory_allocation_strategy: None,
+            consumer_rejoins: 0,
+            records_read_again: 0,
         }
     }
 
@@ -2147,6 +2167,41 @@ mod tests {
             junit(&[]).lines().nth(1),
             Some("<testsuites name=\"perf-cloud\" tests=\"0\" failures=\"0\" errors=\"0\" time=\"0.0\">")
         );
+    }
+
+    #[test]
+    fn a_consumer_that_joined_its_group_again_says_so() {
+        let of = |client: &str, rejoins: u64, again: u64| {
+            Some(Metrics {
+                consumer_rejoins: rejoins,
+                records_read_again: again,
+                ..metrics(client, 1_000.0, 9.0)
+            })
+        };
+        let arms = [Arm::JavascriptRust, Arm::JavascriptLibrdkafka, Arm::JavascriptKafkajs];
+        let kafkajs = |rejoins: u64| {
+            let mut last = arm(arms[2], Outcome::Passed, of("javascript-kafkajs-consumer", rejoins, 412_345));
+            // Its first attempt failed too.
+            last.first_failure = (rejoins > 1).then(|| "harness exited with 1".to_string());
+            let results = vec![TestResult {
+                test: test("c javascript WORKLOAD=consumer PARTITIONS=1 VALUE_SIZE=1024 LIMIT_RPS=1000"),
+                arms: vec![
+                    arm(arms[0], Outcome::Passed, of("javascript-rust-consumer", 0, 0)),
+                    arm(arms[1], Outcome::Passed, of("javascript-librdkafka-consumer", 0, 0)),
+                    last,
+                ],
+            }];
+            let md = render(Group::Javascript, &arms, None, &results);
+            assert_rectangular(&md);
+            (line_starting(&md, "| Status |").to_string(), junit(&results))
+        };
+        let (status, xml) = kafkajs(1);
+        assert_eq!(status, "| Status | passed | passed | passed (1 rejoin) |  |  |");
+        // The other clients' cases do not mention it.
+        assert_eq!(xml.matches("rejoins=").count(), 1, "{xml}");
+        assert!(xml.contains("rss=100.0MiB rejoins=1 read_again=412345<"), "{xml}");
+        let (status, _) = kafkajs(3);
+        assert_eq!(status, "| Status | passed | passed | passed (retried) (3 rejoins) |  |  |");
     }
 
     #[test]

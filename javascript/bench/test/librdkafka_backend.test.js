@@ -29,7 +29,8 @@ const txn = require('../transactional_producer_performance_test');
 /**
  * Runs `body` with a stand-in client whose producer records its calls.
  *
- * @param {{flushFails?: boolean}} behaviour what the producer does
+ * @param {{flushFails?: boolean, refusals?: number}} behaviour what the producer does: with `refusals`, its full queue
+ *   refuses that many sends, then takes the rest, and they are recorded too
  * @param {(backends: any, calls: string[]) => Promise<void>} body the test
  */
 async function withStandIn(behaviour, body) {
@@ -43,8 +44,19 @@ async function withStandIn(behaviour, body) {
   const producer = {
     connect: call('connect'),
     transaction: call('transaction'),
-    // A record stays undelivered: only the loop's own turns return a Promise.
-    send: () => new Promise(() => {}),
+    send: async () => {
+      // A record stays undelivered: only the loop's own turns return a Promise.
+      if (behaviour.refusals === undefined) return new Promise(() => {});
+      calls.push('send');
+      behaviour.refusals -= 1;
+      const report =
+        behaviour.refusals < 0
+          ? Promise.resolve({ topicName: 't', partition: 0, baseOffset: '0' })
+          : Promise.reject(Object.assign(new Error('Local: Queue full'), { code: -184 }));
+      // As confluent-kafka-js: a refusal comes out of send() a few microtasks later.
+      return Promise.all([report]);
+    },
+    sendOffsets: call('sendOffsets'),
     flush: async () => {
       calls.push('flush');
       if (behaviour.flushFails) throw new Error('flush timed out');
@@ -91,8 +103,8 @@ test('the librdkafka producer gives the event loop a turn every 50 sends, fewer 
  * The calls of one transaction that `end` ends.
  *
  * @param {'produce' | 'eos'} mode TXN_MODE
- * @param {'commit' | 'abort'} end how it ends
- * @param {{flushFails?: boolean}} [behaviour] what the producer does
+ * @param {'commit' | 'abort' | 'sendOffsets'} end how it ends
+ * @param {{flushFails?: boolean, refusals?: number}} [behaviour] what the producer does
  * @returns {Promise<string[]>} the calls after transaction()
  */
 async function endedBy(mode, end, behaviour = {}) {
@@ -103,7 +115,7 @@ async function endedBy(mode, end, behaviour = {}) {
     await t.init();
     await t.begin();
     t.send(0, null, null);
-    await t[end]();
+    await (end === 'sendOffsets' ? t.sendOffsets([], { consumer: null }) : t[end]());
     seen = calls.slice(calls.indexOf('transaction') + 1);
   });
   return seen;
@@ -119,4 +131,12 @@ test('the librdkafka abort flushes first in both modes: librdkafka cannot end a 
 test('the librdkafka commit flushes first only in an eos test: librdkafka flushes by itself', async () => {
   assert.deepEqual(await endedBy('produce', 'commit'), ['commit']);
   assert.deepEqual(await endedBy('eos', 'commit'), ['flush', 'commit']);
+});
+
+test('a librdkafka control call right after a send() that a full queue refuses waits until the record is in', async () => {
+  // Refused when it is sent and when it is sent again, then taken.
+  const sent = ['send', 'send', 'send'];
+  assert.deepEqual(await endedBy('produce', 'commit', { refusals: 2 }), [...sent, 'commit']);
+  assert.deepEqual(await endedBy('produce', 'abort', { refusals: 2 }), [...sent, 'flush', 'abort']);
+  assert.deepEqual(await endedBy('eos', 'sendOffsets', { refusals: 2 }), [...sent, 'flush', 'sendOffsets']);
 });

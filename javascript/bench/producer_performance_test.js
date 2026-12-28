@@ -257,8 +257,11 @@ async function run(c, signals, outcome) {
 
 /**
  * Fails the run, unless a signal ended it, when a completed record did not
- * verify, or (with a message target) not every sent record completed, or
- * none did. A counted run the time cap stopped is held to what it sent.
+ * verify, not every sent record completed, or none did. A counted run the time
+ * cap stopped is held to what it sent. A timed run is held to it as well, where
+ * the Rust, Python and C harnesses only check a counted one: the flush and the
+ * drain are over, so a record without a report is lost, and the rates leave it
+ * out.
  *
  * @param {object} c the settings
  * @param {{terminating: boolean}} signals the termination flag
@@ -271,15 +274,13 @@ function checkCompletion(c, signals, r, outcome) {
     console.log(`Verified messages ${r.verified} does not match completed messages ${r.completed}`);
     outcome.failed = true;
   }
-  if (c.numMessages > 0) {
-    if (r.completed !== r.sent) {
-      console.log(`Completed messages ${r.completed} does not match produced messages ${r.sent}`);
-      outcome.failed = true;
-    }
-    if (r.completed === 0) {
-      console.log(r.capped ? 'No messages completed before the time cap' : 'No messages completed');
-      outcome.failed = true;
-    }
+  if (r.completed !== r.sent) {
+    console.log(`Completed messages ${r.completed} does not match produced messages ${r.sent}`);
+    outcome.failed = true;
+  }
+  if (r.completed === 0) {
+    console.log(r.capped ? 'No messages completed before the time cap' : 'No messages completed');
+    outcome.failed = true;
   }
 }
 

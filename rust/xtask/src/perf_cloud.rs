@@ -2667,6 +2667,13 @@ pub(crate) struct Metrics {
     /// reports one (the Rust, Python and .NET producer harnesses on the Rust
     /// core, which pick it themselves unless the test sets it).
     pub(crate) buffer_memory_allocation_strategy: Option<String>,
+    /// How often the client's consumer joined its group again, after a failure
+    /// or a session it lost. Only the KafkaJS harness counts it; 0 for the
+    /// others.
+    pub(crate) consumer_rejoins: u64,
+    /// The records it then read a second time, from its last commit on, which
+    /// the harness leaves out of the numbers above.
+    pub(crate) records_read_again: u64,
 }
 
 /// A client's latency, in ms.
@@ -2726,6 +2733,7 @@ impl Metrics {
             .get("client")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("no `client`"))?;
+        let count = |key: &str| v.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
         let txn = match v.get("transactions_per_s") {
             None => None,
             Some(per_s) => {
@@ -2762,6 +2770,8 @@ impl Metrics {
                 .get("buffer_memory_allocation_strategy")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
+            consumer_rejoins: count("consumer_rejoins"),
+            records_read_again: count("records_read_again"),
         })
     }
 }
@@ -6721,6 +6731,14 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         assert_eq!(m.msg_s, 2000.14);
         assert_eq!(m.latency.map(|l| l.p99), Some(8.0));
         assert_eq!(m.txn, None);
+        assert_eq!((m.consumer_rejoins, m.records_read_again), (0, 0));
+        // KafkaJS's adds what joining the group again did.
+        let kafkajs = consumer.replace(
+            "\"cpu_avg_pct\"",
+            "\"consumer_rejoins\": 1, \"records_read_again\": 412345, \"cpu_avg_pct\"",
+        );
+        let m = Metrics::from_results(&kafkajs, false).unwrap();
+        assert_eq!((m.consumer_rejoins, m.records_read_again), (1, 412_345));
 
         // As the JavaScript consumer harness writes a prefilled test's: only
         // there is a missing latency not an error.

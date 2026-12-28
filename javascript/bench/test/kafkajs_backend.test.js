@@ -98,11 +98,22 @@ test("socketFlushed: nothing to wait for on an empty socket; else 'drain', or a 
     small.writableLength = 0;
   }, 3);
   await waitSmall;
-  const closed = fakeSocket(100, true);
-  const waitClosed = socketFlushed(closed);
-  closed.destroyed = true;
-  closed.emit('close');
-  await waitClosed;
+});
+
+const LOST = { message: 'the connection closed before Node had written its records' };
+
+test('socketFlushed: a connection that closes first lost what Node held', async () => {
+  const { socketFlushed } = require('../backends/kafkajs');
+  for (const needDrain of [true, false]) {
+    const closed = fakeSocket(100, needDrain);
+    const wait = socketFlushed(closed);
+    // Node empties a destroyed socket's buffer, so its length says nothing.
+    Object.assign(closed, { destroyed: true, writableLength: 0 });
+    closed.emit('close');
+    await assert.rejects(wait, LOST);
+    assert.equal(closed.listenerCount('drain') + closed.listenerCount('close'), 0);
+  }
+  await assert.rejects(socketFlushed(Object.assign(fakeSocket(0, false), { destroyed: true })), LOST);
 });
 
 test("SocketFlushes: an acks=0 drain waits for its own broker's sockets only", async () => {
@@ -139,7 +150,14 @@ test("SocketFlushes: an acks=0 drain waits for its own broker's sockets only", a
   await waitAll;
 });
 
-test('SocketFlushes: a real socket that the peer does not read waits, and completes once the peer reads', async () => {
+/**
+ * Runs `body` with a connection of SocketFlushes that holds more than the
+ * kernel's buffers take, as its peer reads nothing yet.
+ *
+ * @param {(parts: {socket: net.Socket, peer: net.Socket, wait: Promise<unknown>}) => Promise<void>} body the test,
+ *   given both ends and the wait for the flush
+ */
+async function withUnreadBytes(body) {
   const { SocketFlushes } = require('../backends/kafkajs');
   let peer = null;
   const server = net.createServer({ pauseOnConnect: true }, (s) => {
@@ -153,23 +171,148 @@ test('SocketFlushes: a real socket that the peer does not read waits, and comple
   });
   flushes.addresses.set(7, `127.0.0.1:${port}`);
   try {
-    // More than the kernel's buffers take while the peer reads nothing.
-    socket.write(Buffer.alloc(64 * 1024 * 1024));
-    let done = false;
-    const wait = flushes.flushed(7).then(() => {
-      done = true;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(done, false, 'Node still holds bytes the kernel could not take');
     while (peer === null) await new Promise((resolve) => setImmediate(resolve));
-    peer.on('data', () => {});
-    peer.resume();
-    await wait;
-    assert.equal(socket.writableLength, 0);
+    socket.on('error', () => {});
+    socket.write(Buffer.alloc(64 * 1024 * 1024));
+    await body({ socket, peer, wait: flushes.flushed(7) });
   } finally {
     socket.destroy();
     if (peer !== null) peer.destroy();
     await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test('SocketFlushes: a real socket that the peer does not read waits, and completes once the peer reads', async () => {
+  await withUnreadBytes(async ({ socket, peer, wait }) => {
+    let done = false;
+    wait.then(() => {
+      done = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(done, false, 'Node still holds bytes the kernel could not take');
+    peer.on('data', () => {});
+    peer.resume();
+    await wait;
+    assert.equal(socket.writableLength, 0);
+  });
+});
+
+test('SocketFlushes: a real connection the peer closes with bytes still in Node fails the wait', async () => {
+  await withUnreadBytes(async ({ peer, wait }) => {
+    peer.destroy();
+    await assert.rejects(wait, LOST);
+  });
+});
+
+test('an acks=0 record whose connection closed before Node had written it fails', async () => {
+  const common = require('../performance_common');
+  const { Producer } = require('../backends/kafkajs');
+  const admin = {
+    connect: async () => {},
+    disconnect: async () => {},
+    fetchTopicMetadata: async () => ({ topics: [{ partitions: [{ partitionId: 0, leader: 1 }] }] }),
+    describeCluster: async () => ({ brokers: [{ nodeId: 1, host: 'a', port: 9092 }] }),
+  };
+  const kafkajs = {
+    CompressionTypes: { None: 0 },
+    CompressionCodecs: {},
+    Partitioners: {},
+    logLevel: { WARN: 2 },
+    Kafka: class {
+      admin() {
+        return admin;
+      }
+      producer() {
+        return { connect: async () => {}, disconnect: async () => {}, send: async () => [{ partition: 0, baseOffset: '-1' }] };
+      }
+    },
+  };
+  const c = common.producerContractFromEnv({ CLIENT_VERSION: 'kafkajs', ACKS: '0', LINGER_MS: '0' });
+  const producer = new Producer(c, [[null, Buffer.alloc(16)]], kafkajs);
+  await producer.connect();
+  const socket = fakeSocket(100, true);
+  producer.flushes.byAddress.set('a:9092', new Set([socket]));
+  try {
+    // KafkaJS has resolved its send() by then.
+    const sent = producer.sendAndWait(0);
+    while (socket.listenerCount('close') === 0) await new Promise((resolve) => setImmediate(resolve));
+    socket.destroyed = true;
+    socket.emit('close');
+    await assert.rejects(sent, LOST);
+  } finally {
+    await producer.close();
+  }
+});
+
+test('a KafkaJS consumer that joins its group again measures once what it reads again from its last commit', { skip }, async () => {
+  const { Consumer } = require('../backends/kafkajs');
+  for (const env of [{}, { POLL_SINGLE: 'True' }]) {
+    const events = new EventEmitter();
+    let handler = null;
+    const stand = {
+      events: { GROUP_JOIN: 'join', CRASH: 'crash' },
+      on: (name, listener) => events.on(name, listener),
+      connect: async () => {},
+      disconnect: async () => {},
+      subscribe: async () => {},
+      commitOffsets: async () => {},
+      run: async (h) => {
+        handler = h;
+      },
+    };
+    const backend = new Consumer(consumer.configFromEnv({ CLIENT_VERSION: 'kafkajs', ...env }));
+    backend.kafkajs = {
+      logLevel: { WARN: 2 },
+      Kafka: class {
+        consumer() {
+          return stand;
+        }
+      },
+    };
+    const measured = [];
+    const sink = {
+      batch: () => {},
+      record: (timestamp) => measured.push(timestamp),
+      failed: (e) => {
+        throw e;
+      },
+    };
+    // Offsets `from` to `to` (excluded) of a partition; a record's timestamp names it.
+    const read = async (partition, from, to) => {
+      const messages = [];
+      for (let o = from; o < to; o++) messages.push({ offset: String(o), timestamp: String(partition * 100 + o), key: null, value: null });
+      if (handler.eachBatch !== undefined) await handler.eachBatch({ batch: { partition, messages } });
+      else for (const message of messages) await handler.eachMessage({ partition, message });
+    };
+    const joined = () => events.emit('join', { payload: { memberAssignment: { t: [0, 1] } } });
+    const counts = () => {
+      const r = backend.extraResults();
+      return [r.consumer_restarts, r.consumer_rejoins, r.records_read_again];
+    };
+    await backend.start(sink);
+    assert.deepEqual(counts(), [0, 0, 0]);
+    try {
+      joined();
+      await read(0, 0, 5);
+      await read(1, 0, 3);
+      assert.deepEqual(counts(), [0, 0, 0]);
+      events.emit('crash', { payload: { restart: true, error: new Error('timed out') } });
+      joined();
+      // Partition 0 was committed at 2, partition 1 not yet.
+      await read(0, 2, 4);
+      await read(0, 4, 7);
+      await read(1, 0, 3);
+      await read(1, 3, 4);
+      assert.deepEqual(measured, [0, 1, 2, 3, 4, 100, 101, 102, 5, 6, 103]);
+      assert.deepEqual(counts(), [1, 1, 6]);
+      // A lost session takes it back too, without a crash.
+      joined();
+      await read(0, 6, 8);
+      assert.deepEqual([measured.at(-1), measured.length], [7, 12]);
+      assert.deepEqual(counts(), [1, 2, 7]);
+    } finally {
+      await backend.close();
+    }
   }
 });
 

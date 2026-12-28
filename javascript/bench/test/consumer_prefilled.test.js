@@ -80,14 +80,24 @@ function kafkajsConsumer() {
 }
 
 /**
+ * What eachBatch gets for some records of a partition.
+ *
+ * @param {number} partition the partition
+ * @param {number[]} offsets the records
+ * @returns {{batch: any}} the argument
+ */
+function batch(partition, offsets) {
+  const message = (offset) => ({ offset: String(offset), timestamp: '1', key: null, value: Buffer.alloc(1) });
+  return { batch: { topic: 't', partition, messages: offsets.map(message) } };
+}
+
+/**
  * Hands `consumer` a batch of partition 0 that stops before its end, one of
  * partition 1 that reaches it, and partition 0's last record alone.
  *
  * @param {any} consumer the stand-in
  */
 async function readToTheEnds(consumer) {
-  const message = (offset) => ({ offset: String(offset), timestamp: '1', key: null, value: Buffer.alloc(1) });
-  const batch = (partition, offsets) => ({ batch: { topic: 't', partition, messages: offsets.map(message) } });
   await consumer.handler.eachBatch(batch(0, [7, 8]));
   assert.deepEqual(consumer.seeks, []);
   await consumer.handler.eachBatch(batch(1, [18, 19]));
@@ -150,7 +160,7 @@ test('a prefilled run measures at once, with no live edge to settle to, and repo
     const cfg = prefilled('3', env);
     console.log = () => {};
     const { run, waitedMs } = await measure(cfg);
-    const stats = summarize(cfg, run, {});
+    const { stats } = summarize(cfg, run, {});
     console.log = log;
     assert.equal(run.outcome, 'done');
     assert.ok(waitedMs >= 0 && waitedMs < 1000, `measured after ${waitedMs} ms`);
@@ -216,7 +226,16 @@ test('the KafkaJS consumer starts at the first record and starts a partition ove
     await backend.start(sink());
     try {
       assert.deepEqual(consumer.subscribed, { topics: ['t'], fromBeginning });
-      if (fromBeginning) await readToTheEnds(consumer);
+      if (fromBeginning) {
+        await readToTheEnds(consumer);
+        // A partition that was started over is measured again, unlike what a
+        // restart reads a second time.
+        const again = () => backend.extraResults().records_read_again;
+        await consumer.handler.eachBatch(batch(0, [0, 1, 2]));
+        assert.equal(again(), 0);
+        await consumer.handler.eachBatch(batch(0, [1, 2, 3]));
+        assert.equal(again(), 2);
+      }
     } finally {
       await backend.close();
     }

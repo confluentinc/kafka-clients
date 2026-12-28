@@ -574,8 +574,14 @@ class Transactional {
     }
   }
 
-  /** Waits until every record librdkafka refused has gone in (or failed). */
-  async #noneRetrying() {
+  /**
+   * Waits until librdkafka has taken every record sent so far (or it failed).
+   * send() reports a full queue a few microtasks after it returns, so right
+   * after the last one its refusal may not show yet: a turn of the event loop
+   * brings it.
+   */
+  async #allTaken() {
+    await yieldTurn();
     while (this.retrying > 0) {
       await new Promise((resolve) => {
         this.retryWaiters.push(resolve);
@@ -608,14 +614,14 @@ class Transactional {
    * @param {any} consumer the EOS consumer
    */
   async sendOffsets(offsets, consumer) {
-    await this.#noneRetrying();
+    await this.#allTaken();
     await this.#flushIfEos();
     await this.producer.sendOffsets({ consumer: consumer.consumer, topics: offsets });
   }
 
   /** Commits the transaction (librdkafka flushes first). */
   async commit() {
-    await this.#noneRetrying();
+    await this.#allTaken();
     await this.#flushIfEos();
     await this.producer.commit();
   }
@@ -629,7 +635,7 @@ class Transactional {
    * transaction is open. A flush that fails is left to the abort to report.
    */
   async abort() {
-    await this.#noneRetrying();
+    await this.#allTaken();
     await this.producer.flush({ timeout: 30000 }).catch(() => {});
     await this.producer.abort();
   }

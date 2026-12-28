@@ -264,13 +264,13 @@ class KafkajsAccumulator {
    * memory it needs is free, else a Promise resolving once it is appended.
    *
    * @param {Buffer | null} key the key
-   * @param {Buffer} value the value
+   * @param {Buffer | null} value the value, null for a tombstone
    * @param {any} start what onComplete gets for it
    * @returns {Promise<void> | undefined} the wait, if any
    */
   append(key, value, start) {
     if (this.closed) throw new Error('the accumulator is closed');
-    const size = (key === null ? 0 : key.length) + value.length + RECORD_OVERHEAD;
+    const size = (key === null ? 0 : key.length) + (value === null ? 0 : value.length) + RECORD_OVERHEAD;
     const partition = this.partitionFor(key, size);
     const place = this.placementIn(partition, size);
     if (place.need > this.bufferMemory) {

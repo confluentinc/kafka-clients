@@ -593,6 +593,22 @@ passed. Five faults were the harness's, each checked against three local brokers
 The third client run that failed is this client's keyed one, which waits for the fix of
 KAFKA-21470.
 
+The review of the harness then found faults that no failed run had shown:
+
+- **KafkaJS's consumer could count records twice.** When it joins its group again, after a lost
+  session or a restart, it reads on from its last commit, up to 5 s back. It seems to have
+  happened once in the cloud, in `consumer-fixed-300k-1kb-200p`: KafkaJS read 301,035 msg/s of
+  a load of 300,000, with a p99.9 of 4.3 s. Frozen past its session on three local brokers, it
+  read 51,924 msg/s of a load of 50,000. The harness now leaves out what is read again, which
+  gives 50,001, and the report's Status says `(1 rejoin)`.
+- **A librdkafka transaction could lose its last record**, when that one alone met a full queue:
+  the commit went ahead before its refusal was known. With a queue that takes 99 of a
+  transaction's 100 records, all 40 transactions lost one, and now none does. The cloud tests'
+  transactions are well under the queue's 32 MiB, so their numbers stand.
+- **Records could go missing without failing the run**: in a timed producer test whose
+  completions did not all come, and with KafkaJS at acks=0 when a connection closed before Node
+  had written them. Both now fail it.
+
 Some results show the cluster or the machine, not the clients:
 
 - **100 KiB, lz4, snappy and zstd producers reached the ingress of 8 CKU** (480 MB/s): this

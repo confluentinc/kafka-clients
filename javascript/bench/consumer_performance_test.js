@@ -396,7 +396,7 @@ class Run {
  * @param {object} cfg the settings
  * @param {Run} run the finished run
  * @param {object} conf the configuration shown
- * @returns {object} the summary
+ * @returns {{stats: object, written: boolean}} the summary, and whether results.json has it
  */
 function summarize(cfg, run, conf) {
   const d = run.measuredDurationS;
@@ -424,7 +424,8 @@ function summarize(cfg, run, conf) {
   }
   stats.cpu_avg_pct = common.round2(agg.totalExternalMetrics > 0 ? agg.averageCpu : 0);
   stats.rss_avg_kib = common.round2(rssAvgMb * 1024);
-  Object.assign(stats, run.backend.extraResults(), { config: common.redacted(conf) });
+  const extra = run.backend.extraResults();
+  Object.assign(stats, extra, { config: common.redacted(conf) });
   const bar = '='.repeat(72);
   console.log(`\n${bar}`);
   console.log(`SUMMARY - CLIENT_VERSION=${cfg.clientVersion} (warmup excluded)`);
@@ -444,9 +445,12 @@ function summarize(cfg, run, conf) {
     console.log(`CPU (% one core):  avg=${agg.averageCpu.toFixed(1)}`);
     console.log(`RSS (MB):          avg=${rssAvgMb.toFixed(1)}`);
   }
+  if (extra.consumer_rejoins > 0) {
+    console.log(`Group rejoins:     ${extra.consumer_rejoins} (${extra.records_read_again} records read again, not counted)`);
+  }
   console.log(bar);
-  if (run.measured > 0) common.writeResults(cfg.resultsFile, stats);
-  return stats;
+  const written = run.measured > 0 && common.writeResults(cfg.resultsFile, stats);
+  return { stats, written };
 }
 
 /**
@@ -488,13 +492,15 @@ async function main() {
     } else if (run.outcome === 'failed') {
       code = 1;
     } else {
-      const stats = summarize(cfg, run, conf);
+      const { stats, written } = summarize(cfg, run, conf);
       if (cfg.p99LimitMs > 0 && stats.latency_ms !== undefined && stats.latency_ms.p99 > cfg.p99LimitMs) {
         console.error(`FAIL: p99 latency ${stats.latency_ms.p99} ms exceeds budget ${cfg.p99LimitMs} ms`);
         code = 1;
       }
       if (stats.messages_measured <= 0) {
         console.error('FAIL: no messages measured');
+        code = 1;
+      } else if (!written) {
         code = 1;
       }
     }

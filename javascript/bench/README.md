@@ -84,7 +84,8 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   buffer as sent, and RSS grew by 700 MiB in 40 s. Java completes an `acks=0` send once its bytes are written to
   the socket. So the harness completes a KafkaJS `acks=0` drain once its broker's sockets have written it (it
   builds them through KafkaJS's `socketFactory` option, as KafkaJS's default does), and `buffer.memory` bounds it
-  as it bounds Java's.
+  as it bounds Java's. If the connection closes first, the bytes Node still held are lost, though KafkaJS reported
+  them as sent: the drain's records then fail, and so does the run.
 - **KafkaJS groups a `send()`'s messages per partition** by copying the partition's array for each message, so
   its cost per record grows with the records one `send()` carries for a partition: about 0.5 µs at 1,000 (a 1 MiB
   batch of 1 KiB records) against 0.2 µs at 100, on an Apple M-series laptop. The batches are the ones Java's
@@ -128,6 +129,9 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   pool, 4 threads, so its batches compress in parallel; its snappy (`snappyjs`) and lz4 (`lz4`) run on the
   JavaScript thread. librdkafka compresses on the thread of the broker a batch goes to, so against a
   single broker it has one thread for it. Against one local broker, KafkaJS's gzip outran both other clients.
+- **Every record sent must complete.** When a record's completion never comes, the Rust, Python and C harnesses fail
+  a run with a message target, but let a timed one pass, such as the unbounded tests, with a rate that leaves the
+  record out. This one fails both.
 - **Nagle.** Each client keeps its default: off in this client and librdkafka, on in KafkaJS.
 - **The new client's callback** is a block that returns nothing: the client awaits a returned value as a Promise,
   which costs throughput.
@@ -154,8 +158,12 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   the background every 5 s, so the harness turns `autoCommit` off and commits the positions read every 5 s, off
   the read path (`offset_commits` in `results.json`).
 - **KafkaJS reports a failure after `run()` only through its `CRASH` event.** The harness fails the run when
-  KafkaJS does not restart the consumer, and counts the restarts (`consumer_restarts` in `results.json`): a
-  restarted consumer reads again from the last commit, so the records since then count twice.
+  KafkaJS does not restart the consumer.
+- **A KafkaJS consumer that joins its group again**, after a restart or a session it lost, reads on from its last
+  commit, up to 5 s back. The harness measures each record once, the first time it is read, so what is read again
+  adds nothing to the throughput or the latency; the time the consumer was away stays in both. `results.json` counts
+  the joins after the first (`consumer_rejoins`), the restarts among them (`consumer_restarts`) and those records
+  (`records_read_again`), and the report's Status reads `passed (1 rejoin)`.
 - **KafkaJS decompresses only gzip by itself.** Both KafkaJS consumers register the snappy, lz4 and zstd codecs,
   since the load's compression is the test's.
 - **The latency clock** is read once per poll for this client, as in Python, and once per `eachBatch` for the

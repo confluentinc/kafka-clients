@@ -23,7 +23,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const common = require('../performance_common');
-const { KafkajsAccumulator, murmur2, toPositive } = require('../backends/kafkajs_accumulator');
+const { KafkajsAccumulator, murmur2, toPositive, BATCH_OVERHEAD, RECORD_OVERHEAD } = require('../backends/kafkajs_accumulator');
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -222,6 +222,18 @@ test("a record larger than buffer.memory is refused with Java's message", () => 
       'buffer.memory configuration.',
   });
   acc.close();
+});
+
+test('a tombstone goes out with its null value, which takes no bytes', async () => {
+  const { acc, sends, done } = accumulator({ lingerMs: 0 });
+  const key = Buffer.from('k');
+  acc.append(key, null, 0);
+  assert.equal(acc.deques[0][0].bytes, BATCH_OVERHEAD + key.length + RECORD_OVERHEAD);
+  while (sends.length === 0) await tick();
+  assert.deepEqual(sends[0].messages, [{ partition: 0, key, value: null }]);
+  ack(sends[0]);
+  await tick();
+  assert.equal(done[0].error, null);
 });
 
 test('flush makes every batch ready and resolves once all are acknowledged; a failure completes with the error', async () => {
