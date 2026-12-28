@@ -441,3 +441,15 @@ timestamp mode to PerfV3 first: a harness change with its own review. **Recommen
 - Where the ledger itself lives is not found; row 300 is cited from the M21/P2 plan, and the next free row (653) from
   STATUS.md:16, which may be out of date.
 - The set-aside rules are as given for this stage; Stage 3's plan only says "Same set-aside rules" (P3 PLAN:614).
+
+## 15. Ledger rows
+
+For `DOTNET-PORT-DECISIONS.md`, the ledger outside this repository (STATUS.md:328: "the repo-root ledger"). Its last
+row is 652, so this phase's row is 653 (also STATUS.md:16; M27 Stages 1–3 took none). The owner adds row 653 and sets
+row 300's Status in that file, together with this commit. In the ledger's columns:
+
+| # | ID in the evaluation doc | Decision | My pick | Status | Ruling and notes | Date |
+|---|---|---|---|---|---|---|
+| 653 | new (PM, M27/P4 PLAN D1, D2); supersedes 300 | The record build | (a) one constructor call where one fits | Agreed | Pranav: "Agreed, keep it" (2026-12-28), on the measurement report, after D1 (a) and D2 (a) (2026-12-26, this plan's Status). A record without headers is built by `kafka_producer_ProducerRecord_with_partition_timestamp_key`; one with headers and no timestamp by the header block, then `kafka_producer_ProducerRecord_with_partition_key_headers`; only one with headers and a timestamp goes through the OptionsBuilder, as no C constructor takes both. The record's shape picks the call. Per record the build goes from 10 native calls to 1 without headers and from 14 + n to 4 + n with n headers and no timestamp; the core builds no builder or options object and reuses the thread's last topic name instead of copying it (§2.3, §4). Measured against Stage 3, no headers: 100 B laptop +4.6% sync / +5.2% async, cloud +5.3% / +5.1%. 1 KiB: laptop, same session, sync −3.4% (419,410 vs 434,144 msg/s; every Stage 4 run below every Stage 3 run) and async +0.9% (391,059 vs 387,381); cloud, one run per client, sync −2.0% (454,035 vs 463,476) and async +2.7% (436,341 vs 424,748). Later laptop sessions running the Stage 4 send path measured 1 KiB sync at 430,995–434,442 msg/s (four sessions), so the 1 KiB sync effect is not settled. Python still builds every record through the OptionsBuilder (`python/_confluentkafka.c:2487-2542`); a note goes to its owners. In M27/P4, `bdb445166`. Supersedes 300. | 2026-12-28 |
+
+Row 300: its Status becomes "Superseded by 653", as rows 597 and 598 were for 608 and row 139 for 140.

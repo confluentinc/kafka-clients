@@ -33,7 +33,7 @@ layer.
 
 ```
 producer.Send(record)  ──►  ValueTask<AsyncKafkaFuture<RecordMetadata>>   (await → handed over · await future.Get() → delivered)
-   validate args · serialize · seal headers · pin key/value · build the record (OptionsBuilder) · set its opaque (the record's state)
+   validate args · serialize · seal headers · pin key/value · build the record (a constructor, or the OptionsBuilder) · set its opaque (the record's state)
         │  P/Invoke: kafka_producer_Producer_send_with_callback_cb(view, record, callback, cb, opaque)
         │    (callback = the producer's one synchronous Callback_t)
         │  the handover cb unpins; the first stage completes in Send when the producer takes or refuses
@@ -406,9 +406,9 @@ cannot give back `TKey` / `TValue`. Python's mock is pure Python and keeps the t
 **The typed serialize path (M11/P5).** `Send` serializes `TKey`/`TValue` → bytes in
 the binding, **above** the bytes-based native producer and **before** the P/Invoke
 (no serializer callback through the ABI, `CLAUDE.md §11`; the producer's `Callback_t` is the
-delivery callback, not a serde, ffi §A6); the serialized bytes and the record's sealed headers flow into the record that
-`ProducerRecord_with_options` builds through the OptionsBuilder, for every record, as Python's
-binding builds it (ledger 300; an internal `SerializedProducerRecord` carrier). Three decisions:
+delivery callback, not a serde, ffi §A6); the serialized bytes and the record's sealed headers flow into the native
+record, built by one constructor call where one fits and through the OptionsBuilder only for a record with headers
+and a timestamp (ffi §A4; ledger 653; an internal `SerializedProducerRecord` carrier). Three decisions:
 
   - **Invoke-on-null (Java-faithful).** The serializer is **always invoked**, even for
     a `null` `TKey`/`TValue` (Java `KafkaProducer.doSend` calls `serialize(topic, …,

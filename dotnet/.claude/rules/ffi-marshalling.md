@@ -480,9 +480,10 @@ awaits it (decision 9).
    finalizable object per record is hot-path waste): the owned `KafkaFuture_t *` a send
    delivers, freed at once and never read (§A7; BH:3807-3811, BH:38166-38170;
    `KafkaFuture_destroy_err`, BH:37992-38005); the per-send `ProducerRecord_t`, freed right after
-   the send call (`ProducerRecord_destroy_err`, BH:39731); the per-send
-   `ProducerRecordOptionsBuilder_t`, `ProducerRecordOptions_t` and, for a record with headers,
-   `RecordHeaders_t` that build it, each freed in a `finally` once the record is built; a mock's per-send
+   the send call (`ProducerRecord_destroy_err`, BH:60442); for a record with headers the per-send
+   `RecordHeaders_t`, and for one with headers and a timestamp the `ProducerRecordOptionsBuilder_t` and
+   `ProducerRecordOptions_t` that build it (§A4), each freed in a `finally` once the call that copies it has returned
+   (the table below); a mock's per-send
    `Callback_t` (the asynchronous form), which the send consumes on every path, its error and a closed
    producer included, so the binding never destroys it (`rust/src/ffi/producer/callback.rs:185-202` at
    `3f8a5bc6`; §A6); an owned error,
@@ -503,10 +504,10 @@ awaits it (decision 9).
 |---|---|---|---|
 | `KafkaProducer_t` / `MockProducer_t`, held as its `Producer` view | 1 | `KafkaProducer_new`; the `MockProducer_with_*_err` constructors (BH:38809-38840) | `ReleaseHandle` → `KafkaProducer_destroy_err` (BH:38787-38800) / `MockProducer_destroy_err` (BH:38855-38867), only after `CloseExplicitly` |
 | the config `kafka_Map_t`, `ProducerConfig_t` | 1, short-lived | the binding | the binding, after `KafkaProducer_new` |
-| `ProducerRecord_t` | 2 | the binding, per send | the binding, right after the send call |
-| `ProducerRecordOptionsBuilder_t` | 2 | the binding, per send (`ProducerRecordOptionsBuilder_new_err`, BH:52764) | the binding, after `build` (`ProducerRecordOptionsBuilder_destroy_err`, BH:52912) |
-| `RecordHeaders_t`, for a record with headers | 2 | the binding, per send (`RecordHeaders_new_err`, BH:27699) | the binding, after `set_headers_err` copied it (`RecordHeaders_destroy_err`, BH:27840) |
-| `ProducerRecordOptions_t` | 2 | `ProducerRecordOptionsBuilder_build` (BH:52899) | the binding, after `ProducerRecord_with_options` copied it (`ProducerRecordOptions_destroy_err`, BH:52925) |
+| `ProducerRecord_t` | 2 | the binding, per send: `ProducerRecord_with_partition_timestamp_key` (BH:60257), `ProducerRecord_with_partition_key_headers` (BH:60211) or `ProducerRecord_with_options` (BH:60286), §A4 | the binding, right after the send call |
+| `ProducerRecordOptionsBuilder_t`, for a record with headers and a timestamp | 2 | the binding, per send (`ProducerRecordOptionsBuilder_new_err`, BH:60461) | the binding, after `build` (`ProducerRecordOptionsBuilder_destroy_err`, BH:60627) |
+| `RecordHeaders_t`, for a record with headers | 2 | the binding, per send (`RecordHeaders_new_err`, BH:31996) | the binding, after the constructor or `set_headers_err` copied it (`RecordHeaders_destroy_err`, BH:32173) |
+| `ProducerRecordOptions_t`, for a record with headers and a timestamp | 2 | `ProducerRecordOptionsBuilder_build` (BH:60610) | the binding, after `ProducerRecord_with_options` copied it (`ProducerRecordOptions_destroy_err`, BH:60644) |
 | the producer's synchronous `Callback_t` | 1, in a field | the binding, once per real producer, before its `CompletionThread` (`Callback_new_err`, BH:57919) | the binding, after the producer's destroy (`Callback_destroy_err`); records in flight keep its function (BH:57905-57913) |
 | a mock's per-send `Callback_t` (asynchronous form) | 2 | the binding, per send, after the record is built | the send, which consumes it on every path |
 | `KafkaFuture_t` from a send | 2 | the blocking send's return; the handover `cb` | the binding, at once, unread |
@@ -729,15 +730,22 @@ hazard, fixed by pinning.)
     address for a record's key and value, and across separate calls at different stack
     depths — because that is exactly what a stack sentinel cannot satisfy and an
     "it sent successfully" assertion cannot detect.
-  - **The topic is read when the record is built.** `ProducerRecordOptionsBuilder_set_topic_err`
-    copies its NUL-terminated `topic` (`rust/src/ffi/producer/producer_record.rs:626-628` at `916ffb4e`), so the topic needs only a call-scoped buffer (on the
-    stack up to a bound, else `Utf8Marshal.Pin`) around that call, on both paths. No interned topic cache.
-  - **Every record is built through the OptionsBuilder** (ledger 300), as Python's binding builds it:
-    `ProducerRecordOptionsBuilder_new_err`, `set_topic` / `set_partition` / `set_timestamp` (-1 is Java's
-    `null`) / `set_key` / `set_value` (`NULL` is absent), then, only when the record's sealed headers are
-    non-empty, `RecordHeaders_new_err`, `__as_Headers_err`, `Headers_add_with_key_value` per header and
-    `set_headers_err`; then `build` and `ProducerRecord_with_options`. The builder and the record hold
-    the key's and value's `kafka_Bytes_t *`, never their bytes, so the pins above are unchanged.
+  - **The topic is read when the record is built.** The record's constructor, or
+    `ProducerRecordOptionsBuilder_set_topic_err`, reads its NUL-terminated `topic` during the call and keeps no pointer to it
+    (`rust/src/ffi/producer/producer_record.rs:85-117`, `:790-799` at `aaecc8b73`), so the topic needs only a
+    call-scoped buffer (on the stack up to a bound, else `Utf8Marshal.Pin`) around that call, on both paths. The
+    binding keeps no topic cache; the core keeps the last topic a constructor built on the calling thread and reuses
+    it for the next record of the same topic.
+  - **A record is built with one constructor call where one fits** (ledger 653). The
+    record's shape picks the call, never a handle's value: a record without headers is built by
+    `ProducerRecord_with_partition_timestamp_key`; one with headers and no timestamp by `RecordHeaders_new_err`,
+    `__as_Headers_err`, `Headers_add_with_key_value` per header, then `ProducerRecord_with_partition_key_headers`;
+    only one with headers and a timestamp goes through the OptionsBuilder (`ProducerRecordOptionsBuilder_new_err`,
+    `set_topic` / `set_partition` / `set_timestamp` / `set_key` / `set_value`, the same header block and
+    `set_headers_err`, then `build` and `ProducerRecord_with_options`), as no C constructor takes both. On every
+    path -1 is Java's `null` for the partition and the timestamp, and `NULL` is an absent key or value. Every path
+    holds the key's and value's `kafka_Bytes_t *`, never their bytes, so the pins above are unchanged. Python's
+    binding builds every record through the OptionsBuilder.
   - **Header bytes are copied during the build.** `Headers_add_with_key_value` copies the key and the
     value (BH:27497), so each needs only a call-scoped pin (`fixed`; the key's UTF-8 on the stack up to
     a bound), on both sends: nothing of a header outlives the record build, and the managed send
@@ -765,6 +773,8 @@ per-message allocation CLAUDE.md §12 exists to prevent.
   - Conflating empty (`0`) with absent (`-1`); mutating/resizing a pinned array.
   - A header value passed through `fixed` over an empty array (a `NULL` pointer, read as a `null`
     value); a header pin, or a managed copy of a header (`ToArray()` per send), kept past the record build.
+  - A build call chosen from a handle's value instead of the record's shape; the OptionsBuilder for a record a
+    constructor can build.
 
 **Tests required:**
 
@@ -784,6 +794,8 @@ per-message allocation CLAUDE.md §12 exists to prevent.
     it becomes collectable.
   - A record with headers sends them: a `null` value, an empty value and a non-ASCII key read back
     from the native record; a send with headers adds no managed allocation per header.
+  - Each build shape reads back every field, a topic longer than the stack buffer included, and each constructor's
+    record matches the one the OptionsBuilder builds from the same record.
   - A user header whose key turns invalid after the async send's pin is rejected with the pins
     balanced: each pin released once, its `Value()` never read
     (`AsyncMockSend_AUserHeaderWhoseKeyIsNullOnlyAtALaterRead_UnpinsTheKeyAndValueOnce`).
