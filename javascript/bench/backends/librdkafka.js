@@ -23,7 +23,7 @@
 // librdkafka arm runs librdkafka's own defaults (README.md, "Fairness").
 
 const { requireLibrdkafkaClient, baselineVersion } = require('../baseline');
-const { sleep, yieldTurn } = require('../performance_common');
+const { endsPartition, sleep, yieldTurn } = require('../performance_common');
 
 /**
  * send() never waits, so the loop yields one event-loop turn every this many
@@ -342,6 +342,8 @@ class Consumer {
     this.label = client.label;
     this.topic = cfg.topic;
     this.pollSingle = cfg.pollSingle;
+    // A prefilled topic's end offsets, or null with a live load.
+    this.ends = cfg.prefilledEnds;
     const tuning = {};
     if (cfg.fetchMinBytes !== null) tuning['fetch.min.bytes'] = cfg.fetchMinBytes;
     if (cfg.maxPartitionFetchBytes !== null) tuning['fetch.message.max.bytes'] = cfg.maxPartitionFetchBytes;
@@ -353,7 +355,7 @@ class Consumer {
       'group.id': cfg.groupId,
       'group.protocol': 'consumer',
       'client.id': 'javascript-librdkafka-consumer-perf',
-      'auto.offset.reset': 'latest',
+      'auto.offset.reset': this.ends === null ? 'latest' : 'earliest',
       'enable.auto.commit': true,
       'js.consumer.max.batch.size': this.batchSize,
       ...tuning,
@@ -385,18 +387,32 @@ class Consumer {
     const size = (m) => (m.value ? m.value.length : 0) + (m.key ? m.key.length : 0);
     const handler = this.pollSingle
       ? {
-          eachMessage: async ({ message }) => {
+          eachMessage: async ({ partition, message }) => {
             sink.batch(Date.now());
             sink.record(Number(message.timestamp), size(message));
+            this.#rewind(partition, message);
           },
         }
       : {
           eachBatch: async ({ batch }) => {
             sink.batch(Date.now());
             for (const m of batch.messages) sink.record(Number(m.timestamp), size(m));
+            this.#rewind(batch.partition, batch.messages.at(-1));
           },
         };
     this.consumer.run(handler).catch((e) => sink.failed(e));
+  }
+
+  /**
+   * Sends a prefilled topic's partition back to its first record once it was
+   * read to its end.
+   *
+   * @param {number} partition the partition
+   * @param {any} last the last record read from it, undefined for none
+   */
+  #rewind(partition, last) {
+    if (last === undefined || !endsPartition(this.ends, partition, last.offset)) return;
+    this.consumer.seek({ topic: this.topic, partition, offset: '0' });
   }
 
   /**

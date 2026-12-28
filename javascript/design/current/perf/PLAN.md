@@ -579,9 +579,9 @@ passed. Five faults were the harness's, each checked against three local brokers
   latency falls from 91 to 55 ms. With 1,000 records or fewer a transaction is one batch, which waits for
   the commit either way.
 - **KafkaJS's lz4 was not its own.** The harness used `lz4-napi` for it, and the baseline is
-  to be what KafkaJS's users install. `kafkajs-lz4` 1.2.1 holds the lz4 consumer load at the
-  same latency for 87% of a core against 68%, and writes 6 to 7% slower. So the lz4 tests run
-  again, `consumer-fixed-15k-10kb-36p-lz4` among them.
+  to be what KafkaJS's users install. With `kafkajs-lz4` 1.2.1 KafkaJS writes 4 to 5% slower in
+  the cloud, and reads the lz4 consumer load at the same latency for 83% of a core against
+  103%. So the lz4 tests ran again, `consumer-fixed-15k-10kb-36p-lz4` among them.
 - **librdkafka's aborts failed the run** (`txn-max-1kb-200p-1000rpt-abort50`). An abort right
   after the sends met the coordinator still writing the last transaction's markers; librdkafka
   ends the transaction all the same, and `INVALID_TXN_STATE` is fatal to it. Four runs of four
@@ -610,6 +610,21 @@ latency is its backlog's; and its reads wait for a 1 ms gap in the records.
 The numbers that do not stand run again as `javascript-rerun-1` to `-7`, with four new
 consumer tests at 100k msg/s: 21 tests in seven batches, so that the runs, started together,
 end soonest.
+
+## Records that are already there
+
+A teammate's local benchmark had this client's consumer next to KafkaJS's in CPU per record,
+where the cloud runs have it well above. Both hold. His reads a stored topic at full speed, so
+a fetch brings about 11,000 records; the cloud tests read records as they are produced, from
+24 brokers, where a fetch brings about 30 (measured on 24 local ones at 100k msg/s). Each
+fetch costs this client about 0.25 ms of CPU whatever it brings.
+
+So the group gets the case it lacked: `consumer-prefilled-1kb-200p`, `consumer-max-1kb-200p` on
+a topic the driver fills before each client starts. It is a batch of its own,
+`consume-prefilled-records`, to run alone. `bench/README.md` ("A prefilled topic") says how it
+stays comparable with the live test, and why the topic holds 60M records. The other groups can
+have it once their harnesses read `PREFILLED_END_OFFSETS`; until then the driver refuses it for
+them.
 
 ## Not in scope
 

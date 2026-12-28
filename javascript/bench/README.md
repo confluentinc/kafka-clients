@@ -3,7 +3,7 @@
 | File | Measures |
 |---|---|
 | `producer_performance_test.js` | The producer: throughput, the latency from a send to its acknowledgement, CPU and RSS |
-| `consumer_performance_test.js` | The consumer: throughput and end-to-end latency of a load Kafka's `kafka-producer-perf-test.sh` produces |
+| `consumer_performance_test.js` | The consumer: throughput and end-to-end latency of a load Kafka's `kafka-producer-perf-test.sh` produces, or throughput on a topic filled beforehand |
 | `transactional_producer_performance_test.js` | Transactions: `TXN_MODE=produce`, or `eos` (consume, produce, send the offsets, commit) |
 | `performance_common.js` | What the three share: the settings, the message shape, the histograms, `metrics.jsonl` and `results.json` |
 | `backends/` | One module per client: `rust.js`, `librdkafka.js`, `kafkajs.js`, and the accumulator KafkaJS gets (`kafkajs_accumulator.js`) |
@@ -144,6 +144,7 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
 | offset commits | auto-commit every 5 s | auto-commit every 5 s | the harness commits every 5 s |
 | retries | client default | librdkafka's default | 120, as the producer's (KafkaJS's consumer default is 5) |
 | start | `latest` | `latest` | `fromBeginning: false` |
+| start on a prefilled topic | `earliest` | `earliest` | `fromBeginning: true` |
 
 - **confluent-kafka-js** hands `eachBatch` 32 records by default. The harness sets `js.consumer.max.batch.size` to
   the most a Java poll returns. Its fetch settings take librdkafka's names, since the API's `maxBytes` sets the
@@ -161,6 +162,24 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
   other two (per record with `eachMessage`). A batch is one partition's share of a fetch, so a later share's
   latency includes the harness's counting of the earlier ones, a few microseconds.
 - CRC checks and isolation keep each client's default, as in the other groups.
+
+#### A prefilled topic
+
+A live load gives a fetch only the records produced since the last one. `consumer-prefilled-1kb-200p` (the batch
+`consume-prefilled-records`) measures the other case, a client catching up on records that are already there. It is
+`consumer-max-1kb-200p` on a topic filled before the client starts, and nothing else differs: the settings above, the
+warmup and the measured time, the harness's own work per record, and the producer the records come from, so they lie
+in the same batches.
+
+- **The driver fills each client's topic** with `PREFILLED_RECORDS` records and passes the end offset of every
+  partition in `PREFILLED_END_OFFSETS`. The harness then measures at once: there is no live edge to settle to.
+- **A client that reaches a partition's end starts it over**, with its own `seek()`, so a topic lasts for any measured
+  time. On a topic so small that a round took 3 to 4 seconds, that cost this client and KafkaJS about 5%. The
+  librdkafka client also commits on a `seek()`, but its rate varies by a quarter from run to run on any topic, as it
+  pauses for a second whenever its queue is full, and no cost showed. The test's 60M records take over 100 s a round
+  at the 5 Gbit/s an m8i.4xlarge gets, so there the restarts cost well under 1%. Keep a round that long in a new test.
+- **There is no latency.** It would be the records' age, so `results.json` has `prefilled_records` in its place, and
+  the report leaves those rows out.
 
 ### Transactions
 
@@ -204,6 +223,14 @@ CLIENT_VERSION=kafkajs KAFKA_BIN=~/kafka/bin TOPIC_NAME=perf-c PARTITIONS=36 THR
   node bench/consumer_performance_test.js
 CLIENT_VERSION=2 TXN_MODE=eos SOURCE_TOPIC=perf-src KAFKA_BIN=~/kafka/bin TOPIC_NAME=perf-t LIMIT_RPS=10000 \
   RECORDS_PER_TRANSACTION=1000 node bench/transactional_producer_performance_test.js
+```
+
+To read a topic you filled yourself, give the end offset of each partition in partition order, as
+`kafka-get-offsets.sh` prints them:
+
+```sh
+CLIENT_VERSION=3 TOPIC_NAME=perf-full PARTITIONS=3 CREATE_TOPIC=False USE_DEFAULTS=True VALUE_SIZE=1024 \
+  PREFILLED_END_OFFSETS=1000123,998711,1001166 node bench/consumer_performance_test.js
 ```
 
 `CREATE_TOPIC` (default `True`) deletes and re-creates the topic first, with the librdkafka client's admin. A

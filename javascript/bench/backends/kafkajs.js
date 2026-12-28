@@ -22,7 +22,7 @@
 // 10 s connection timeout instead of 1 s (README.md, "Fairness").
 
 const { requireBaseline, baselineVersion, kafkajsCompression, registerKafkajsCodecs } = require('../baseline');
-const { sleep, yieldTurn } = require('../performance_common');
+const { endsPartition, sleep, yieldTurn } = require('../performance_common');
 const { KafkajsAccumulator } = require('./kafkajs_accumulator');
 
 /**
@@ -466,6 +466,8 @@ class Consumer {
     this.c = cfg;
     this.topic = cfg.topic;
     this.pollSingle = cfg.pollSingle;
+    // A prefilled topic's end offsets, or null with a live load.
+    this.ends = cfg.prefilledEnds;
     // The load's codec is the test's: register the ones KafkaJS lacks.
     registerKafkajsCodecs(this.kafkajs);
     this.consumerOptions = {
@@ -524,7 +526,7 @@ class Consumer {
       else sink.failed(e.payload.error);
     });
     await this.consumer.connect();
-    await this.consumer.subscribe({ topics: [this.topic], fromBeginning: false });
+    await this.consumer.subscribe({ topics: [this.topic], fromBeginning: this.ends !== null });
     const size = (m) => (m.value ? m.value.length : 0) + (m.key ? m.key.length : 0);
     const handler = this.pollSingle
       ? {
@@ -532,6 +534,7 @@ class Consumer {
             sink.batch(Date.now());
             sink.record(Number(message.timestamp), size(message));
             this.positions.set(partition, BigInt(message.offset) + 1n);
+            this.#rewind(partition, message);
           },
         }
       : {
@@ -540,10 +543,23 @@ class Consumer {
             const messages = batch.messages;
             for (const m of messages) sink.record(Number(m.timestamp), size(m));
             if (messages.length > 0) this.positions.set(batch.partition, BigInt(messages[messages.length - 1].offset) + 1n);
+            this.#rewind(batch.partition, messages.at(-1));
           },
         };
     this.commitTimer = setInterval(() => this.#commit(), AUTO_COMMIT_INTERVAL_MS);
     this.consumer.run({ autoCommit: false, ...handler }).catch((e) => sink.failed(e));
+  }
+
+  /**
+   * Sends a prefilled topic's partition back to its first record once it was
+   * read to its end.
+   *
+   * @param {number} partition the partition
+   * @param {any} last the last record read from it, undefined for none
+   */
+  #rewind(partition, last) {
+    if (last === undefined || !endsPartition(this.ends, partition, last.offset)) return;
+    this.consumer.seek({ topic: this.topic, partition, offset: '0' });
   }
 
   /** Commits the positions read since the last commit, unless one is still running. */

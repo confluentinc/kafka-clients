@@ -81,3 +81,8 @@ javascript-rerun-4  javascript  consumer-fixed-100k-1kb-36p consumer-fixed-100k-
 javascript-rerun-5  javascript  producer-max-100kb-200p producer-max-10kb-36p-zstd consumer-fixed-100k-100b-36p
 javascript-rerun-6  javascript  producer-max-10kb-36p-lz4 producer-max-10kb-36p-snappy consumer-fixed-100k-100b-200p
 javascript-rerun-7  javascript  consumer-fixed-15k-10kb-36p-lz4 txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-16p
+
+# The JavaScript consumers on records that are on the topic before they start, a
+# batch of its own so that it can run alone. 1 test: ~2 h 3 min at 30 minutes
+# measured and 3 of warmup, the filling of each client's topic included.
+consume-prefilled-records  javascript  consumer-prefilled-1kb-200p

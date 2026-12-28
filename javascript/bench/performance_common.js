@@ -707,6 +707,19 @@ class LatencyStats {
 }
 
 /**
+ * Whether a prefilled topic's partition ends with the record at `offset`, so
+ * that the consumer has to go back to its first record to read on.
+ *
+ * @param {number[] | null} ends each partition's end offset, or null with a live load
+ * @param {number} partition the partition
+ * @param {string | number | bigint} offset the record's offset
+ * @returns {boolean} whether it does
+ */
+function endsPartition(ends, partition, offset) {
+  return ends !== null && Number(offset) >= ends[partition] - 1;
+}
+
+/**
  * Writes results.json, pretty-printed as the Python harnesses write it.
  *
  * @param {string} file the path
@@ -817,6 +830,7 @@ module.exports = {
   Metrics,
   nextTick,
   LatencyStats,
+  endsPartition,
   writeResults,
   errorText,
   sleep,

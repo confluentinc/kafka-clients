@@ -21,7 +21,7 @@
 
 const { ExecutionError } = require('@confluentinc/kafka-javascript');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
-const { jaasConfig } = require('../performance_common');
+const { endsPartition, jaasConfig } = require('../performance_common');
 
 const LABEL = '@confluentinc/kafka-javascript (this repository, on the Rust core)';
 
@@ -200,6 +200,8 @@ class Consumer {
     this.label = LABEL;
     this.topic = cfg.topic;
     this.pollTimeoutMs = cfg.pollTimeoutMs;
+    // A prefilled topic's end offsets, or null with a live load.
+    this.ends = cfg.prefilledEnds;
     const tuning = {};
     if (cfg.fetchMinBytes !== null) tuning['fetch.min.bytes'] = String(cfg.fetchMinBytes);
     if (cfg.maxPartitionFetchBytes !== null) tuning['max.partition.fetch.bytes'] = String(cfg.maxPartitionFetchBytes);
@@ -210,7 +212,7 @@ class Consumer {
       'group.id': cfg.groupId,
       'group.protocol': 'consumer',
       'client.id': 'javascript-rust-consumer-perf',
-      'auto.offset.reset': 'latest',
+      'auto.offset.reset': this.ends === null ? 'latest' : 'earliest',
       'enable.auto.commit': 'true',
       ...tuning,
       ...saslConfig(cfg.sasl),
@@ -256,11 +258,23 @@ class Consumer {
             const key = r.key;
             sink.record(Number(r.timestamp), (value === null ? 0 : value.length) + (key === null ? 0 : key.length));
           }
+          if (this.ends !== null) await this.#rewind(records);
         }
       } catch (e) {
         if (!(e instanceof WakeupError) || this.running) sink.failed(e);
       }
     })();
+  }
+
+  /**
+   * Sends each partition that a poll read to its end back to its first record.
+   *
+   * @param {any} records the poll's records
+   */
+  async #rewind(records) {
+    for (const [partition, next] of records.nextOffsets()) {
+      if (endsPartition(this.ends, partition.partition, next.offset - 1n)) await this.consumer.seek({ partition, offset: 0n });
+    }
   }
 
   /**

@@ -33,6 +33,14 @@
 // - results.json has the producer harnesses' keys; it is written before the
 //   consumer is closed.
 //
+// With PREFILLED_END_OFFSETS, each partition's end offset in partition order,
+// the topic was filled before the run, which then measures how fast a client
+// reads records that are already there: the consumer starts at the earliest
+// offset, with no live edge to settle to, and goes back to a partition's first
+// record when it reaches its end, so the topic lasts for any TEST_DURATION_SECONDS.
+// Everything else is as with a live load. results.json has no latency_ms: it
+// would be the records' age.
+//
 // USE_DEFAULTS=True (the cloud runs) keeps each client's defaults, except the
 // settings FETCH_MIN_BYTES, FETCH_MAX_WAIT_MS, MAX_PARTITION_FETCH_BYTES and
 // MAX_POLL_RECORDS set, and the two KafkaJS defaults set to Java's (README.md,
@@ -62,6 +70,23 @@ const TICK_MS = 100;
 
 /** A run with no record within this long of its measurement's start stops. */
 const NO_DATA_TIMEOUT_MS = 120000;
+
+/**
+ * PREFILLED_END_OFFSETS: the end offset of each partition of a topic filled
+ * before the run.
+ *
+ * @param {string | null} value the variable, the offsets in partition order
+ * @returns {number[] | null} the offsets, or null for a live load
+ */
+function prefilledEnds(value) {
+  if (value === null) return null;
+  return value.split(',').map((v, partition) => {
+    const end = /^\d+$/.test(v.trim()) ? Number.parseInt(v, 10) : 0;
+    // A consumer would never be sent back to the start of an empty partition.
+    if (end < 1) throw new Error(`PREFILLED_END_OFFSETS: partition ${partition} ends at '${v}', and each one needs records`);
+    return end;
+  });
+}
 
 /**
  * The run's settings from the environment, as the Python consumer harness
@@ -98,6 +123,7 @@ function configFromEnv(env = process.env) {
     joinTimeoutS: envInt(env, 'JOIN_TIMEOUT_SECONDS', 120),
     settleTimeoutS: envInt(env, 'SETTLE_TIMEOUT_SECONDS', 15),
     kafkaBin: envString(env, 'KAFKA_BIN', null),
+    prefilledEnds: prefilledEnds(envString(env, 'PREFILLED_END_OFFSETS', null)),
     compressionType,
     useDefaults,
     fetchMinBytes: envInt(env, 'FETCH_MIN_BYTES', tunedFetch),
@@ -257,6 +283,8 @@ class Run {
     this.metrics.bytes.addMeasurement(nbytes);
     this.metrics.messages.addMeasurement(1);
     this.measured += 1;
+    // Taken from a prefilled topic's records too, though it is not reported:
+    // a record then costs the harness the same in every consumer test.
     if (tsMs > 0) {
       const latency = this.pollNowMs - tsMs;
       this.latency.add(latency);
@@ -275,7 +303,8 @@ class Run {
       case 'join':
         if (this.backend.isAssigned()) {
           console.log(`>>> assigned after ${((now - this.phaseStart) / 1000).toFixed(1)}s`);
-          this.phase = 'settle';
+          // A prefilled topic has no live edge, and no load to start.
+          this.phase = this.cfg.prefilledEnds === null ? 'settle' : 'ready';
           this.phaseStart = now;
         } else if (now - this.phaseStart >= this.cfg.joinTimeoutS * 1000) {
           console.error('ERROR: timed out waiting for assignment');
@@ -373,7 +402,8 @@ function summarize(cfg, run, conf) {
   const d = run.measuredDurationS;
   const thrMsg = d > 0 ? run.measured / d : 0;
   const thrMib = d > 0 ? (run.measured * cfg.messageSize) / (1024 * 1024) / d : 0;
-  const latency = run.latency.summary();
+  // The age of a prefilled topic's records says nothing about the client.
+  const latency = cfg.prefilledEnds === null ? run.latency.summary() : null;
   const agg = run.metrics.aggregations();
   const stats = {
     test: 'consumer',
@@ -384,8 +414,9 @@ function summarize(cfg, run, conf) {
     duration_s: common.round2(d),
     throughput_msg_s: common.round2(thrMsg),
     throughput_mib_s: common.round2(thrMib),
-    latency_ms: latency,
   };
+  if (latency !== null) stats.latency_ms = latency;
+  else stats.prefilled_records = cfg.prefilledEnds.reduce((a, b) => a + b, 0);
   let rssAvgMb = 0;
   if (agg.totalExternalMetrics > 0) {
     rssAvgMb = agg.averageRss / (1024 * 1024);
@@ -401,10 +432,14 @@ function summarize(cfg, run, conf) {
   console.log(`Measured messages: ${run.measured}`);
   console.log(`Duration:          ${d.toFixed(2)} s`);
   console.log(`Throughput:        ${thrMsg.toFixed(0)} msg/s  (${thrMib.toFixed(2)} MiB/s)`);
-  console.log(
-    `E2E latency (ms):  min=${latency.min} avg=${latency.avg} p50=${latency.p50} p90=${latency.p90} ` +
-      `p95=${latency.p95} p99=${latency.p99} p99.9=${latency.p999} max=${latency.max}`,
-  );
+  if (latency !== null) {
+    console.log(
+      `E2E latency (ms):  min=${latency.min} avg=${latency.avg} p50=${latency.p50} p90=${latency.p90} ` +
+        `p95=${latency.p95} p99=${latency.p99} p99.9=${latency.p999} max=${latency.max}`,
+    );
+  } else {
+    console.log(`Prefilled records: ${stats.prefilled_records}, read in a loop; no latency`);
+  }
   if (agg.totalExternalMetrics > 0) {
     console.log(`CPU (% one core):  avg=${agg.averageCpu.toFixed(1)}`);
     console.log(`RSS (MB):          avg=${rssAvgMb.toFixed(1)}`);
@@ -454,7 +489,7 @@ async function main() {
       code = 1;
     } else {
       const stats = summarize(cfg, run, conf);
-      if (cfg.p99LimitMs > 0 && stats.latency_ms.p99 > cfg.p99LimitMs) {
+      if (cfg.p99LimitMs > 0 && stats.latency_ms !== undefined && stats.latency_ms.p99 > cfg.p99LimitMs) {
         console.error(`FAIL: p99 latency ${stats.latency_ms.p99} ms exceeds budget ${cfg.p99LimitMs} ms`);
         code = 1;
       }

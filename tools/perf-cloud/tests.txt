@@ -36,6 +36,11 @@
 #                              one record at a time (poll()), N consumes
 #                              batches of N (consume_batch); unset, batches of
 #                              MAX_POLL_RECORDS (500 by default)
+#             PREFILLED_RECORDS  the records are on the topic before each client
+#                              starts, put there by the same producer, and
+#                              there is no live load: needs LIMIT_RPS=0. A
+#                              client starts a partition over at its end. For
+#                              the javascript group only so far
 #           Unset settings take each harness's own default (these differ, e.g.
 #           MAX_IN_FLIGHT), except BUFFER_MEMORY: every producing client gets
 #           32 MiB unless the test sets it (the Rust and Java default;
@@ -232,6 +237,14 @@ consumer-fixed-350k-1kb-200p  dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZ
 # consumers' peak read throughput, not latency. Only the Python, .NET and
 # JavaScript clients, whose warmup is timed.
 consumer-max-1kb-200p  dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0
+
+# consumer-max-1kb-200p on a topic filled before each client starts: how fast a
+# client catches up on stored records, where the test above has it read them as
+# they are produced. Nothing else differs, so the two compare. The 60M records
+# (61 GB) last over 100 s even at the 5 Gbit/s an m8i.4xlarge gets from the
+# cluster; a client then starts each partition over, which at that pace costs
+# it nothing measurable.
+consumer-prefilled-1kb-200p  javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=60000000
 
 # The JavaScript consumers at 100k msg/s, a rate the three clients can hold on
 # m8i.4xlarge: the librdkafka client's KafkaJS API read at most 124k to 197k

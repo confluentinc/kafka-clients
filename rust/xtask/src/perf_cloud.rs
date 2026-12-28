@@ -77,7 +77,10 @@
 //! (`CREATE_TOPIC=False`): the Rust harnesses cannot create topics, and one
 //! creation path gives every arm the same topic. An `eos` test also gets a
 //! source topic, which its harness fills with Kafka's
-//! `kafka-producer-perf-test.sh` from `--kafka-bin` before measuring.
+//! `kafka-producer-perf-test.sh` from `--kafka-bin` before measuring. A
+//! consumer test with `PREFILLED_RECORDS` has no live load: this driver fills
+//! the topic with the same generator before the client starts (see
+//! [`fill_topic`]), and the client reads what is there as fast as it can.
 //!
 //! The SASL credentials come from `PERF_API_KEY` / `PERF_API_SECRET`, never
 //! from the command line, and both are masked in everything this driver
@@ -153,6 +156,13 @@ const BROKERS_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// cluster accepts it.
 const TOPIC_CREATE_ATTEMPTS: u32 = 8;
 const TOPIC_CREATE_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// The times a prefilled topic's end offsets are read at most, and the wait
+/// between two: a record shows in them once it is replicated, which the
+/// generator's `acks=1` does not wait for.
+const END_OFFSETS_ATTEMPTS: u32 = 12;
+const END_OFFSETS_RETRY_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
 /// The times an arm runs at most: a failed one runs once more, as a failure
 /// is more often a passing fault (the network, the cluster, the instance)
 /// than the client's.
@@ -166,6 +176,16 @@ const FETCH_RETRY_DELAY: Duration = Duration::from_secs(if cfg!(test) { 0 } else
 /// topic (Kafka's `kafka-producer-perf-test.sh`, one Java producer), in MB/s:
 /// the time estimate and the arm's timeout allow for it.
 const SEED_MB_S: f64 = 50.0;
+
+/// The rate at which a prefilled test's topic is assumed to fill, in MB/s, for
+/// the time estimate and the filling's timeout: under half of what the same
+/// generator reached in the cloud as an unbounded live load.
+const PREFILL_MB_S: f64 = 200.0;
+
+/// The fewest records per partition a prefilled test puts on its topic. A
+/// client that reaches a partition's end starts it over, and with fewer it
+/// would do that all the time.
+const MIN_PREFILLED_PER_PARTITION: u64 = 10_000;
 
 /// The most requests in flight an idempotent (or transactional) producer
 /// allows.
@@ -228,6 +248,8 @@ const HARNESS_VARS: &[&str] = &[
     "PERF_SETUP_ATTEMPTS",
     "POLL_SINGLE",
     "POLL_TIMEOUT_MS",
+    "PREFILLED_END_OFFSETS",
+    "PREFILLED_RECORDS",
     "READINESS_MIN_RECORDS",
     "READINESS_TIMEOUT_SECONDS",
     "RECORDS_PER_TRANSACTION",
@@ -754,6 +776,13 @@ impl Arm {
         )
     }
 
+    /// Whether its consumer harness reads a topic filled before it starts
+    /// (`PREFILLED_END_OFFSETS`). The others settle to the live edge first and
+    /// then wait for a load.
+    fn reads_prefilled_topic(self) -> bool {
+        matches!(self, Arm::JavascriptRust | Arm::JavascriptLibrdkafka | Arm::JavascriptKafkajs)
+    }
+
     /// `ENABLE_IDEMPOTENCE` as this harness reads it: the C harness turns it
     /// on only for exactly `True`; the others pass the value to the client
     /// configuration, which takes `true` / `false`.
@@ -1084,6 +1113,9 @@ const SETTINGS: &[Setting] = &[
     number_setting("MAX_POLL_RECORDS", Kind::Positive, 1_000_000, &[Workload::Consumer]),
     // Records; 0 polls one at a time. The same array as MAX_POLL_RECORDS.
     number_setting("LIBRDKAFKA_BATCH", Kind::Count, 1_000_000, &[Workload::Consumer]),
+    // Records put on the topic before the client starts, in place of a live
+    // load. Read by the driver (see `fill_topic`).
+    number_setting("PREFILLED_RECORDS", Kind::Positive, 1_000_000_000, &[Workload::Consumer]),
 ];
 
 /// How the librdkafka clients (C, and Python and .NET on librdkafka) read in a
@@ -1180,6 +1212,12 @@ impl PerfTest {
         self.workload == Workload::Transactional && self.setting("TXN_MODE") == Some("eos")
     }
 
+    /// The records a consumer test finds on its topic (`PREFILLED_RECORDS`),
+    /// `None` when it reads a live load.
+    pub(crate) fn prefilled_records(&self) -> Option<u64> {
+        lookup_number(&self.settings, "PREFILLED_RECORDS")
+    }
+
     /// The target ingress in MB/s (payload only), `None` when unbounded.
     fn rate_mb_s(&self) -> Option<f64> {
         let rps = self.number("LIMIT_RPS");
@@ -1189,16 +1227,18 @@ impl PerfTest {
         Some(rps as f64 * record_bytes(&self.settings) as f64 / 1e6)
     }
 
-    /// The minutes an `eos` arm's harness takes to fill its source topic with
-    /// the records it then consumes (`LIMIT_RPS` × the measured seconds), at
-    /// [`SEED_MB_S`]; 0 for other tests.
+    /// The minutes an arm's topic takes to fill before anything is measured: an
+    /// `eos` arm's source topic with the records it then consumes (`LIMIT_RPS` ×
+    /// the measured seconds), at [`SEED_MB_S`]; a prefilled test's topic with its
+    /// `PREFILLED_RECORDS`, at [`PREFILL_MB_S`]; 0 for other tests.
     fn seed_minutes(&self, duration_min: u64) -> u64 {
-        if !self.is_eos() {
-            return 0;
-        }
-        let size = record_bytes(&self.settings);
-        let bytes = self.number("LIMIT_RPS") as f64 * (duration_min * 60) as f64 * size as f64;
-        (bytes / (SEED_MB_S * 1e6) / 60.0).ceil() as u64
+        let (records, mb_s) = match self.prefilled_records() {
+            Some(records) => (records as f64, PREFILL_MB_S),
+            None if self.is_eos() => (self.number("LIMIT_RPS") as f64 * (duration_min * 60) as f64, SEED_MB_S),
+            None => return 0,
+        };
+        let bytes = records * record_bytes(&self.settings) as f64;
+        (bytes / (mb_s * 1e6) / 60.0).ceil() as u64
     }
 
     fn applies_to(&self, group: Group) -> bool {
@@ -1214,6 +1254,16 @@ impl PerfTest {
                  client (its harness runs librdkafka with 1 MiB batches below it); leave that client out",
                 self.id
             );
+        }
+        if self.prefilled_records().is_some() {
+            if let Some(arm) = arms.iter().find(|a| !a.reads_prefilled_topic()) {
+                bail!(
+                    "test `{}`: only the JavaScript clients run a test with PREFILLED_RECORDS so far; the {} client's \
+                     harness waits for a live load",
+                    self.id,
+                    arm.id()
+                );
+            }
         }
         // Their harnesses count the warmup in records, LIMIT_RPS × the warmup
         // seconds (`consumer_args`), which an unbounded load does not give.
@@ -1236,8 +1286,8 @@ impl PerfTest {
         let mut env: Vec<(String, String)> = self
             .settings
             .iter()
-            // Read by the driver, below and in `consumer_args`.
-            .filter(|(k, _)| k != "LIBRDKAFKA_BATCH")
+            // Read by the driver: below and in `consumer_args`, and in `fill_topic`.
+            .filter(|(k, _)| k != "LIBRDKAFKA_BATCH" && k != "PREFILLED_RECORDS")
             // A librdkafka client runs as it runs without it.
             .filter(|(k, _)| k != "BUFFER_MEMORY_ALLOCATION_STRATEGY" || arm.reads_allocation_strategy())
             .map(|(k, v)| {
@@ -1455,6 +1505,21 @@ fn parse_settings<'a>(
              × the measured seconds records"
         );
     }
+    if let Some(records) = number("PREFILLED_RECORDS") {
+        if number("LIMIT_RPS") != Some(0) {
+            bail!(
+                "{what}: PREFILLED_RECORDS needs LIMIT_RPS=0: the records are on the topic before the client starts, \
+                 which reads them as fast as it can"
+            );
+        }
+        let fewest = number("PARTITIONS").unwrap_or(0) * MIN_PREFILLED_PER_PARTITION;
+        if records < fewest {
+            bail!(
+                "{what}: PREFILLED_RECORDS={records} is under {MIN_PREFILLED_PER_PARTITION} per partition ({fewest}): a \
+                 client starts a partition over at its end, which it would then do all the time"
+            );
+        }
+    }
     Ok((workload, settings))
 }
 
@@ -1488,7 +1553,8 @@ fn check_allocation_strategy(what: &str, settings: &[(String, String)]) -> anyho
 /// then each other setting that differs from the harnesses' default, in a
 /// fixed order (`producer-fixed-10k-1kb-200p`,
 /// `txn-max-1kb-36p-1000-per-txn-abort50-16-producers`,
-/// `consumer-fixed-10k-1kb-200p-fetchmin4mb-maxpoll4000`). A name over
+/// `consumer-fixed-10k-1kb-200p-fetchmin4mb-maxpoll4000`,
+/// `consumer-prefilled-60m-1kb-200p`). A name over
 /// [`MAX_TEST_ID_LEN`] is cut short and ends with a hash of the whole name.
 fn scenario_id(workload: Workload, settings: &[(String, String)]) -> String {
     let get = |key: &str| lookup(settings, key);
@@ -1503,10 +1569,12 @@ fn scenario_id(workload: Workload, settings: &[(String, String)]) -> String {
         }
         .to_string(),
     );
-    parts.push(match number("LIMIT_RPS").unwrap_or(0) {
-        0 => "max".to_string(),
-        rps if rps % 1000 == 0 => format!("fixed-{}k", rps / 1000),
-        rps => format!("fixed-{rps}"),
+    parts.push(match (number("PREFILLED_RECORDS"), number("LIMIT_RPS").unwrap_or(0)) {
+        (Some(n), _) if n % 1_000_000 == 0 => format!("prefilled-{}m", n / 1_000_000),
+        (Some(n), _) => format!("prefilled-{n}"),
+        (None, 0) => "max".to_string(),
+        (None, rps) if rps % 1000 == 0 => format!("fixed-{}k", rps / 1000),
+        (None, rps) => format!("fixed-{rps}"),
     });
     parts.push(size_label(number("VALUE_SIZE").unwrap_or(0)));
     parts.push(format!("{}p", number("PARTITIONS").unwrap_or(0)));
@@ -1997,7 +2065,7 @@ fn check(options: &RunOptions) -> anyhow::Result<()> {
         println!("Cluster ingress limit: ~{ingress:.0} MB/s");
     }
     match &options.batch {
-        Some(batch) => println!("Batch {batch}: {} tests, in order:", options.tests.len()),
+        Some(batch) => println!("Batch {batch} ({}), in order:", options.tests.len()),
         None => println!("Tests ({}), in order:", options.tests.len()),
     }
     let mut warnings = Vec::new();
@@ -2026,13 +2094,14 @@ fn check(options: &RunOptions) -> anyhow::Result<()> {
                 }
                 format!("~{mb_s:.1} MB/s")
             },
+            None if t.prefilled_records().is_some() => "as fast as each client reads".to_string(),
             None => "unbounded (may reach the cluster's ingress limit)".to_string(),
         };
         println!("  {}. {}", i + 1, t.id);
         println!("     {}  [{load}]", report::scenario(t));
         let seed = t.seed_minutes(options.duration_min);
         let seeding = if seed > 0 {
-            format!(" + ~{seed} min filling the source topic")
+            format!(" + ~{seed} min filling the {}topic", if t.is_eos() { "source " } else { "" })
         } else {
             String::new()
         };
@@ -2587,13 +2656,8 @@ pub(crate) struct Metrics {
     pub(crate) client: String,
     pub(crate) msg_s: f64,
     pub(crate) mib_s: f64,
-    pub(crate) p50: f64,
-    pub(crate) p90: f64,
-    pub(crate) p95: f64,
-    pub(crate) p99: f64,
-    pub(crate) p999: f64,
-    pub(crate) max: f64,
-    pub(crate) avg: f64,
+    /// `None` in a prefilled test, where it would be the records' age.
+    pub(crate) latency: Option<Latency>,
     pub(crate) cpu_pct: f64,
     pub(crate) rss_mib: f64,
     pub(crate) messages: f64,
@@ -2603,6 +2667,18 @@ pub(crate) struct Metrics {
     /// reports one (the Rust, Python and .NET producer harnesses on the Rust
     /// core, which pick it themselves unless the test sets it).
     pub(crate) buffer_memory_allocation_strategy: Option<String>,
+}
+
+/// A client's latency, in ms.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Latency {
+    pub(crate) p50: f64,
+    pub(crate) p90: f64,
+    pub(crate) p95: f64,
+    pub(crate) p99: f64,
+    pub(crate) p999: f64,
+    pub(crate) max: f64,
+    pub(crate) avg: f64,
 }
 
 /// The transaction numbers of a transactional harness's `results.json`.
@@ -2617,19 +2693,34 @@ pub(crate) struct TxnMetrics {
 }
 
 impl Metrics {
-    fn from_results(text: &str) -> anyhow::Result<Metrics> {
+    /// `prefilled`: a prefilled test's results, which need no latency.
+    fn from_results(text: &str, prefilled: bool) -> anyhow::Result<Metrics> {
         let v: serde_json::Value = serde_json::from_str(text)?;
         let top = |key: &str| {
             v.get(key)
                 .and_then(serde_json::Value::as_f64)
                 .ok_or_else(|| anyhow::anyhow!("no `{key}`"))
         };
-        let latency = v.get("latency_ms").ok_or_else(|| anyhow::anyhow!("no `latency_ms`"))?;
-        let lat = |key: &str| {
-            latency
-                .get(key)
-                .and_then(serde_json::Value::as_f64)
-                .ok_or_else(|| anyhow::anyhow!("no `latency_ms.{key}`"))
+        let latency = match v.get("latency_ms") {
+            None if prefilled => None,
+            None => bail!("no `latency_ms`"),
+            Some(latency) => {
+                let lat = |key: &str| {
+                    latency
+                        .get(key)
+                        .and_then(serde_json::Value::as_f64)
+                        .ok_or_else(|| anyhow::anyhow!("no `latency_ms.{key}`"))
+                };
+                Some(Latency {
+                    p50: lat("p50")?,
+                    p90: lat("p90")?,
+                    p95: lat("p95")?,
+                    p99: lat("p99")?,
+                    p999: lat("p999")?,
+                    max: lat("max")?,
+                    avg: lat("avg")?,
+                })
+            },
         };
         let client = v
             .get("client")
@@ -2662,13 +2753,7 @@ impl Metrics {
             client: client.to_string(),
             msg_s: top("throughput_msg_s")?,
             mib_s: top("throughput_mib_s")?,
-            p50: lat("p50")?,
-            p90: lat("p90")?,
-            p95: lat("p95")?,
-            p99: lat("p99")?,
-            p999: lat("p999")?,
-            max: lat("max")?,
-            avg: lat("avg")?,
+            latency,
             cpu_pct: top("cpu_avg_pct")?,
             rss_mib: top("rss_avg_kib")? / 1024.0,
             messages: top("messages_measured")?,
@@ -3359,10 +3444,11 @@ struct ArmContext<'a> {
     signals_baseline: u32,
 }
 
-/// Create the arm's topics, run the arm, read its results, delete the
-/// topics. An error is returned only for local I/O failures of the results
-/// directory; everything about the arm itself, a harness that cannot be
-/// started included, ends up in its [`Outcome`], so the run goes on.
+/// Create the arm's topics (and fill a prefilled test's), run the arm, read
+/// its results, delete the topics. An error is returned only for local I/O
+/// failures of the results directory; everything about the arm itself, a
+/// harness that cannot be started included, ends up in its [`Outcome`], so the
+/// run goes on.
 fn run_arm(ctx: &ArmContext<'_>) -> anyhow::Result<ArmResult> {
     let started = Instant::now();
     fs::create_dir_all(&ctx.dir).with_context(|| format!("creating {}", ctx.dir.display()))?;
@@ -3398,9 +3484,16 @@ fn run_arm(ctx: &ArmContext<'_>) -> anyhow::Result<ArmResult> {
             },
         }
     }
+    let mut ends: Option<Vec<u64>> = None;
+    if let (None, Some(records)) = (&failure, ctx.test.prefilled_records()) {
+        match fill_topic(ctx, records, &log).unwrap_or_else(|e| Err(format!("{e:#}"))) {
+            Ok(offsets) => ends = Some(offsets),
+            Err(reason) => failure = Some(reason),
+        }
+    }
     let (outcome, load_msg_s) = match failure {
         Some(reason) => (Outcome::Failed(reason), None),
-        None => run_harness(ctx, &log).unwrap_or_else(|e| (Outcome::Failed(format!("{e:#}")), None)),
+        None => run_harness(ctx, ends.as_deref(), &log).unwrap_or_else(|e| (Outcome::Failed(format!("{e:#}")), None)),
     };
     if log.interrupted() {
         // Stopping promptly matters more; the cluster deletion removes the
@@ -3419,9 +3512,10 @@ fn run_arm(ctx: &ArmContext<'_>) -> anyhow::Result<ArmResult> {
         }
     }
     let expected = ctx.arm.expected_client(ctx.test.workload);
+    let prefilled = ctx.test.prefilled_records().is_some();
     let (outcome, metrics) = match outcome {
         Outcome::Passed => match fs::read_to_string(ctx.dir.join("results.json")) {
-            Ok(text) => match Metrics::from_results(&text) {
+            Ok(text) => match Metrics::from_results(&text, prefilled) {
                 Ok(m) if m.client != expected => (
                     Outcome::Failed(format!("results.json is from client `{}`, expected `{expected}`", m.client)),
                     None,
@@ -3437,7 +3531,7 @@ fn run_arm(ctx: &ArmContext<'_>) -> anyhow::Result<ArmResult> {
             // they are the arm's own client's; the report never compares them.
             let metrics = fs::read_to_string(ctx.dir.join("results.json"))
                 .ok()
-                .and_then(|text| Metrics::from_results(&text).ok())
+                .and_then(|text| Metrics::from_results(&text, prefilled).ok())
                 .filter(|m| m.client == expected);
             (failed, metrics)
         },
@@ -3520,14 +3614,25 @@ fn harness_command(ctx: &ArmContext<'_>) -> Command {
 }
 
 /// Run the arm's harness: its outcome, and for a consumer test the rate its
-/// load reached.
-fn run_harness(ctx: &ArmContext<'_>, log: &ArmLog) -> anyhow::Result<(Outcome, Option<f64>)> {
+/// load reached. `ends`: the end offsets of a prefilled topic ([`fill_topic`]),
+/// which its harness reads in place of a load.
+fn run_harness(ctx: &ArmContext<'_>, ends: Option<&[u64]>, log: &ArmLog) -> anyhow::Result<(Outcome, Option<f64>)> {
     let options = ctx.options;
     let consumer = ctx.test.workload == Workload::Consumer;
     let mut command = harness_command(ctx);
-    let minutes = options.warmup_min + options.duration_min + ctx.test.seed_minutes(options.duration_min);
+    if let Some(ends) = ends {
+        let ends: Vec<String> = ends.iter().map(u64::to_string).collect();
+        command.env("PREFILLED_END_OFFSETS", ends.join(","));
+    }
+    // An eos harness fills its source topic itself; a prefilled one is full.
+    let filling = if ctx.test.is_eos() {
+        ctx.test.seed_minutes(options.duration_min)
+    } else {
+        0
+    };
+    let minutes = options.warmup_min + options.duration_min + filling;
     let timeout = Duration::from_secs(minutes * 60) + ARM_TIMEOUT_SLACK;
-    let mut load = if consumer {
+    let mut load = if consumer && ends.is_none() {
         if log.interrupted() {
             return Ok((Outcome::Failed(INTERRUPTED.to_string()), None));
         }
@@ -3762,6 +3867,104 @@ fn load_records_and_throughput(rate: u64, seconds: u64) -> (String, String) {
     }
 }
 
+/// Kafka's `kafka-producer-perf-test.sh` producing `records` records into the
+/// arm's topic at `throughput` msg/s (`-1` for no limit), with the test's
+/// `VALUE_SIZE` and `COMPRESSION_TYPE`: a consumer test's live load
+/// ([`LoadGenerator`]) and a prefilled topic's records ([`fill_topic`]) come
+/// from the same producer.
+fn load_command(ctx: &ArmContext<'_>, records: &str, throughput: &str) -> Command {
+    let mut command = Command::new(ctx.kafka_bin.join("kafka-producer-perf-test.sh"));
+    command
+        .args(["--topic", &ctx.topic, "--num-records", records])
+        .args(["--record-size", &ctx.test.number("VALUE_SIZE").to_string()])
+        .args(["--throughput", throughput, "--producer.config"])
+        .arg(ctx.client_properties)
+        // As the EC2 runs. A consumer sees a record once it is
+        // replicated, whatever the producer's acks.
+        .args(["--producer-props", "acks=1"]);
+    if let Some(codec) = ctx.test.setting("COMPRESSION_TYPE") {
+        command.arg(format!("compression.type={codec}"));
+    }
+    command
+}
+
+/// Fill a prefilled test's topic with `records` records before its client
+/// starts, in the batches a live load would have left there, and give each
+/// partition's end offset, in partition order. `Ok(Err(reason))` when the
+/// topic does not hold what the test needs.
+fn fill_topic(ctx: &ArmContext<'_>, records: u64, log: &ArmLog) -> anyhow::Result<Result<Vec<u64>, String>> {
+    log.line(&format!(
+        "==> filling topic {} with {records} records, output in load.log",
+        ctx.topic
+    ));
+    let load_log = ArmLog::create(&ctx.dir.join("load.log"), Arc::clone(&ctx.redactions), ctx.signals_baseline)?;
+    let mut fill = load_command(ctx, &records.to_string(), "-1");
+    load_log.line(&format!("==> {}", describe(&fill)));
+    // `PREFILLED_RECORDS` alone decides how long it takes.
+    let timeout = Duration::from_secs(ctx.test.seed_minutes(0) * 60) + ARM_TIMEOUT_SLACK;
+    match run_logged(&mut fill, &load_log, timeout)? {
+        Exit::Status(status) if status.success() => {},
+        Exit::Status(status) => {
+            return Ok(Err(format!(
+                "filling the topic failed: kafka-producer-perf-test.sh exited with {status}; see load.log"
+            )))
+        },
+        Exit::TimedOut => {
+            return Ok(Err(format!(
+                "filling the topic took over {} min; stopped",
+                timeout.as_secs() / 60
+            )))
+        },
+        Exit::Interrupted | Exit::Stopped => return Ok(Err(INTERRUPTED.to_string())),
+    }
+    let mut reason = String::new();
+    for attempt in 1..=END_OFFSETS_ATTEMPTS {
+        let mut offsets = Command::new(ctx.kafka_bin.join("kafka-get-offsets.sh"));
+        offsets
+            .args(["--bootstrap-server", &ctx.options.bootstrap, "--command-config"])
+            .arg(ctx.client_properties)
+            .args(["--topic", &topic_regex(&ctx.topic)]);
+        reason = match output_logged(&mut offsets, log, TOPIC_COMMAND_TIMEOUT)? {
+            Some(output) => match end_offsets(&output, &ctx.topic, ctx.test.partitions(), records) {
+                Ok(ends) => return Ok(Ok(ends)),
+                Err(reason) => reason,
+            },
+            None => "kafka-get-offsets.sh failed".to_string(),
+        };
+        if log.interrupted() || (attempt < END_OFFSETS_ATTEMPTS && sleep_unless_signalled(END_OFFSETS_RETRY_DELAY, log))
+        {
+            return Ok(Err(INTERRUPTED.to_string()));
+        }
+    }
+    Ok(Err(format!("the filled topic is not as the test needs it: {reason}")))
+}
+
+/// The end offset of each partition of `topic`, in partition order, from
+/// `kafka-get-offsets.sh`'s `<topic>:<partition>:<offset>` lines; or why a
+/// client cannot be measured on it: a partition without records, or fewer
+/// than the `records` it was filled with.
+fn end_offsets(output: &str, topic: &str, partitions: u64, records: u64) -> Result<Vec<u64>, String> {
+    let mut ends: BTreeMap<u64, u64> = BTreeMap::new();
+    for line in output.lines() {
+        let mut fields = line.trim().rsplitn(3, ':');
+        let offset = fields.next().and_then(|v| v.parse().ok());
+        let partition = fields.next().and_then(|v| v.parse().ok());
+        if let (Some(partition), Some(offset), Some(name)) = (partition, offset, fields.next()) {
+            if name == topic {
+                ends.insert(partition, offset);
+            }
+        }
+    }
+    if let Some(empty) = (0..partitions).find(|p| ends.get(p).is_none_or(|end| *end == 0)) {
+        return Err(format!("partition {empty} has no records"));
+    }
+    let held: u64 = ends.values().sum();
+    if held < records {
+        return Err(format!("it holds {held} of {records} records"));
+    }
+    Ok(ends.into_values().collect())
+}
+
 /// Kafka's `kafka-producer-perf-test.sh` producing a consumer test's load
 /// into the arm's topic at `LIMIT_RPS`, or as fast as it can for
 /// `LIMIT_RPS=0`, with the test's `VALUE_SIZE` and `COMPRESSION_TYPE`. It starts before the harness and stops after it, so
@@ -3779,26 +3982,8 @@ impl LoadGenerator {
     /// Start it with `seconds` of records: the harness is stopped before it
     /// could read them all, so a generator that ends first has failed.
     fn start(ctx: &ArmContext<'_>, seconds: u64, log: &ArmLog, log_path: PathBuf) -> anyhow::Result<LoadGenerator> {
-        let test = ctx.test;
-        let (records, throughput) = load_records_and_throughput(test.number("LIMIT_RPS"), seconds);
-        let mut command = Command::new(ctx.kafka_bin.join("kafka-producer-perf-test.sh"));
-        command
-            .arg("--topic")
-            .arg(&ctx.topic)
-            .arg("--num-records")
-            .arg(records)
-            .arg("--record-size")
-            .arg(test.number("VALUE_SIZE").to_string())
-            .arg("--throughput")
-            .arg(throughput)
-            .arg("--producer.config")
-            .arg(ctx.client_properties)
-            // As the EC2 runs. A consumer sees a record once it is
-            // replicated, whatever the producer's acks.
-            .args(["--producer-props", "acks=1"]);
-        if let Some(codec) = test.setting("COMPRESSION_TYPE") {
-            command.arg(format!("compression.type={codec}"));
-        }
+        let (records, throughput) = load_records_and_throughput(ctx.test.number("LIMIT_RPS"), seconds);
+        let mut command = load_command(ctx, &records, &throughput);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         log.line(&format!("==> {}", describe(&command)));
         let mut group = ChildGroup::spawn(&mut command).with_context(|| format!("starting {}", describe(&command)))?;
@@ -4372,6 +4557,24 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         }
     }
 
+    /// The prefilled test and the live one it is compared with differ in
+    /// nothing but where the records come from.
+    #[test]
+    fn the_prefilled_test_is_the_live_one_on_a_filled_topic() {
+        let tests = load_tests().unwrap();
+        let find = |id: &str| tests.iter().find(|t| t.id == id).unwrap().clone();
+        let (live, prefilled) = (find("consumer-max-1kb-200p"), find("consumer-prefilled-1kb-200p"));
+        assert_eq!(prefilled.workload, live.workload);
+        let mut settings = live.settings;
+        settings.push(("PREFILLED_RECORDS".to_string(), "60000000".to_string()));
+        assert_eq!(prefilled.settings, settings);
+        // By itself in its batch, for the clients that can run it.
+        let batches = load_batches(&tests).unwrap();
+        let batch = select_batch(&tests, &batches, "consume-prefilled-records", Group::Javascript).unwrap();
+        assert_eq!(batch, std::slice::from_ref(&prefilled));
+        prefilled.check_arms(Group::Javascript.arms()).unwrap();
+    }
+
     #[test]
     fn selects_a_batch() {
         let all = parse_tests(SAMPLE).unwrap();
@@ -4923,6 +5126,73 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
     }
 
     #[test]
+    fn only_the_javascript_clients_read_a_prefilled_topic() {
+        let scenario = "WORKLOAD=consumer PARTITIONS=2 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=20000";
+        let test = parse_scenario(scenario, Group::Javascript).unwrap();
+        assert_eq!(test.id, "consumer-prefilled-20000-1kb-2p");
+        assert_eq!(test.prefilled_records(), Some(20_000));
+        test.check_arms(Group::Javascript.arms()).unwrap();
+        for group in [Group::Rust, Group::Python, Group::Dotnet] {
+            for &arm in group.arms() {
+                let err = test.check_arms(&[arm]).unwrap_err().to_string();
+                assert_eq!(
+                    err,
+                    format!(
+                        "test `consumer-prefilled-20000-1kb-2p`: only the JavaScript clients run a test with \
+                         PREFILLED_RECORDS so far; the {} client's harness waits for a live load",
+                        arm.id()
+                    )
+                );
+            }
+        }
+        // The driver's own setting: a client is given the end offsets instead.
+        for &arm in Group::Javascript.arms() {
+            assert!(test.env_for(arm).iter().all(|(k, _)| k != "PREFILLED_RECORDS"), "{arm:?}");
+        }
+        let id = |text: &str| parse_scenario(text, Group::Javascript).unwrap().id;
+        assert_eq!(
+            id("WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=60000000"),
+            "consumer-prefilled-60m-1kb-200p"
+        );
+        let refused = |text: &str| parse_scenario(text, Group::Javascript).unwrap_err().to_string();
+        assert_eq!(
+            refused("WORKLOAD=consumer PARTITIONS=2 VALUE_SIZE=1024 LIMIT_RPS=1000 PREFILLED_RECORDS=20000"),
+            "--scenario: PREFILLED_RECORDS needs LIMIT_RPS=0: the records are on the topic before the client starts, \
+             which reads them as fast as it can"
+        );
+        assert_eq!(
+            refused("WORKLOAD=consumer PARTITIONS=2 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=19999"),
+            "--scenario: PREFILLED_RECORDS=19999 is under 10000 per partition (20000): a client starts a partition \
+             over at its end, which it would then do all the time"
+        );
+        assert_eq!(
+            refused("PARTITIONS=2 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=20000"),
+            "--scenario: PREFILLED_RECORDS applies to consumer tests only (WORKLOAD=consumer)"
+        );
+    }
+
+    #[test]
+    fn reads_a_filled_topics_end_offsets() {
+        // Partitions in the tool's order, another topic's, and a warning.
+        let output = "perf-t:2:7\nperf-t:0:5\nWARN: x\nperf-t-source:1:9\nperf-t:1:6\n";
+        assert_eq!(end_offsets(output, "perf-t", 3, 18), Ok(vec![5, 6, 7]));
+        // More than asked for: a batch the producer sent twice.
+        assert_eq!(end_offsets(output, "perf-t", 3, 10), Ok(vec![5, 6, 7]));
+        assert_eq!(
+            end_offsets(output, "perf-t", 3, 19),
+            Err("it holds 18 of 19 records".to_string())
+        );
+        assert_eq!(
+            end_offsets(output, "perf-t", 4, 18),
+            Err("partition 3 has no records".to_string())
+        );
+        assert_eq!(
+            end_offsets("perf-t:0:5\nperf-t:1:0\n", "perf-t", 2, 5),
+            Err("partition 1 has no records".to_string())
+        );
+    }
+
+    #[test]
     fn sizes_the_load_generator() {
         assert_eq!(load_records_and_throughput(300, 60), ("18000".to_string(), "300".to_string()));
         assert_eq!(load_records_and_throughput(0, 60), ("600000000".to_string(), "-1".to_string()));
@@ -5006,6 +5276,14 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         let mut options = options(Group::Rust, 0, 30);
         options.tests = vec![eos];
         assert_eq!(options.estimate_minutes(), 3 * (5 + 30 + 2 + 7));
+        // A prefilled topic's 61.4 GB take ~5.1 min at 200 MB/s, however long
+        // the measurement; a live load fills nothing beforehand.
+        let prefilled = test("WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=60000000");
+        assert_eq!((prefilled.seed_minutes(0), prefilled.seed_minutes(30)), (6, 6));
+        assert_eq!(
+            test("WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0").seed_minutes(30),
+            0
+        );
     }
 
     #[test]
@@ -5682,6 +5960,86 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
     }
 
     #[test]
+    fn fills_a_prefilled_topic_before_its_client_starts() {
+        // A signal another test raises would read as an interrupt here.
+        let _signals = crate::signals::test_lock();
+        let dir = std::env::temp_dir().join(format!("perf-cloud-prefill-{}", std::process::id()));
+        let kafka_bin = dir.join("bin");
+        fs::create_dir_all(&kafka_bin).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = kafka_bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        let mut options = options(Group::Javascript, 0, 30);
+        options.bootstrap = "broker:9092".to_string();
+        let credentials = Credentials { key: "KEY".to_string(), secret: "hunter2".to_string() };
+        let scenario = "WORKLOAD=consumer PARTITIONS=2 VALUE_SIZE=1024 LIMIT_RPS=0 COMPRESSION_TYPE=lz4 \
+                        PREFILLED_RECORDS=20000";
+        let test = parse_scenario(scenario, Group::Javascript).unwrap();
+        let ctx = ArmContext {
+            repo: Path::new("/repo"),
+            options: &options,
+            test: &test,
+            arm: Arm::JavascriptRust,
+            dir: dir.clone(),
+            topic: "perf.t".to_string(),
+            source_topic: None,
+            topics_cli: Path::new("/kafka/bin/kafka-topics.sh"),
+            kafka_bin: &kafka_bin,
+            client_properties: Path::new("/private/client.properties"),
+            credentials: &credentials,
+            redactions: Arc::new(vec!["hunter2".to_string()]),
+            signals_baseline: crate::signals::count(),
+        };
+        let fill = || {
+            let log = ArmLog::create(&dir.join("run.log"), Arc::clone(&ctx.redactions), ctx.signals_baseline).unwrap();
+            fill_topic(&ctx, 20_000, &log).unwrap()
+        };
+
+        // The same producer as a live load's, without a rate; then the offsets,
+        // read again until every record is replicated.
+        script("kafka-producer-perf-test.sh", "echo \"args: $*\"; echo hunter2");
+        script(
+            "kafka-get-offsets.sh",
+            &format!(
+                "echo \"args: $*\" >&2; if [ -e {0} ]; then echo perf.t:1:12000; else echo perf.t:1:11999; fi; \
+                 echo perf.t:0:8000; touch {0}",
+                dir.join("asked").display()
+            ),
+        );
+        assert_eq!(fill(), Ok(vec![8_000, 12_000]));
+        let load = fs::read_to_string(dir.join("load.log")).unwrap();
+        assert!(
+            load.contains(
+                "args: --topic perf.t --num-records 20000 --record-size 1024 --throughput -1 \
+                 --producer.config /private/client.properties --producer-props acks=1 compression.type=lz4"
+            ),
+            "{load}"
+        );
+        assert!(!load.contains("hunter2"), "{load}");
+        let run = fs::read_to_string(dir.join("run.log")).unwrap();
+        let asked = "args: --bootstrap-server broker:9092 --command-config /private/client.properties --topic perf\\.t";
+        assert_eq!(run.matches(asked).count(), 2, "{run}");
+
+        // Records that never show up, and a producer that fails.
+        script("kafka-get-offsets.sh", "echo perf.t:0:8000; echo perf.t:1:11999");
+        assert_eq!(
+            fill(),
+            Err("the filled topic is not as the test needs it: it holds 19999 of 20000 records".to_string())
+        );
+        script("kafka-producer-perf-test.sh", "exit 3");
+        let reason = fill().unwrap_err();
+        assert!(
+            reason.starts_with("filling the topic failed: kafka-producer-perf-test.sh exited with ")
+                && reason.contains('3')
+                && reason.ends_with("; see load.log"),
+            "{reason}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn reads_the_rate_of_the_load() {
         let window = |n: u64, rate: f64| {
             format!(
@@ -6285,11 +6643,12 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 "throughput_msg_s": 10000.00, "throughput_mib_s": 9.77,
                 "latency_ms": {"min": 1, "avg": 3.25, "p50": 3, "p90": 4, "p95": 5, "p99": 8, "p999": 12, "max": 40},
                 "cpu_avg_pct": 21.50, "rss_avg_kib": 51200.00}"#,
+            false,
         )
         .unwrap();
         assert_eq!(m.client, "rust");
         assert_eq!(m.msg_s, 10000.0);
-        assert_eq!(m.p99, 8.0);
+        assert_eq!(m.latency.map(|l| l.p99), Some(8.0));
         assert_eq!(m.rss_mib, 50.0);
         assert_eq!(m.txn, None);
         assert_eq!(m.buffer_memory_allocation_strategy, None);
@@ -6300,11 +6659,12 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 "latency_ms": {"min": 0.4, "avg": 3.25, "p50": 3.0, "p90": 4.0, "p95": 5.0, "p99": 8.5,
                                "p999": 12.0, "max": 40.0},
                 "cpu_avg_pct": 21.5, "rss_avg_kib": 51200.0, "buffer_memory_allocation_strategy": "incremental"}"#,
+            false,
         )
         .unwrap();
-        assert_eq!(dotnet.p99, 8.5);
+        assert_eq!(dotnet.latency.map(|l| l.p99), Some(8.5));
         assert_eq!(dotnet.buffer_memory_allocation_strategy.as_deref(), Some("incremental"));
-        let err = Metrics::from_results(r#"{"client": "rust", "throughput_msg_s": 1}"#)
+        let err = Metrics::from_results(r#"{"client": "rust", "throughput_msg_s": 1}"#, false)
             .unwrap_err()
             .to_string();
         assert_eq!(err, "no `latency_ms`");
@@ -6317,7 +6677,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             "commit_latency_ms": {"min": 1, "avg": 12.5, "p50": 11, "p90": 14, "p95": 15, "p99": 21, "p999": 30,
                                   "max": 40},
             "cpu_avg_pct": 21.50, "rss_avg_kib": 51200.00}"#;
-        let m = Metrics::from_results(txn).unwrap();
+        let m = Metrics::from_results(txn, false).unwrap();
         assert_eq!(
             m.txn,
             Some(TxnMetrics {
@@ -6328,7 +6688,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 commit_p99: 21.0
             })
         );
-        let err = Metrics::from_results(&txn.replace("\"commit_latency_ms\"", "\"x\""))
+        let err = Metrics::from_results(&txn.replace("\"commit_latency_ms\"", "\"x\""), false)
             .unwrap_err()
             .to_string();
         assert_eq!(err, "no `commit_latency_ms`");
@@ -6346,11 +6706,21 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
   "cpu_avg_pct": 1.45,
   "rss_avg_kib": 16442.67
 }"#;
-        let m = Metrics::from_results(consumer).unwrap();
+        let m = Metrics::from_results(consumer, false).unwrap();
         assert_eq!(m.client, "librdkafka-consumer");
         assert_eq!(m.msg_s, 2000.14);
-        assert_eq!(m.p99, 8.0);
+        assert_eq!(m.latency.map(|l| l.p99), Some(8.0));
         assert_eq!(m.txn, None);
+
+        // As the JavaScript consumer harness writes a prefilled test's: only
+        // there is a missing latency not an error.
+        let prefilled = r#"{"test": "consumer", "client": "javascript-rust-consumer", "messages_measured": 600000,
+            "duration_s": 60.0, "throughput_msg_s": 10000.0, "throughput_mib_s": 9.77,
+            "prefilled_records": 2000000, "cpu_avg_pct": 21.5, "rss_avg_kib": 51200.0}"#;
+        let m = Metrics::from_results(prefilled, true).unwrap();
+        assert_eq!((m.latency, m.msg_s), (None, 10_000.0));
+        let err = Metrics::from_results(prefilled, false).unwrap_err().to_string();
+        assert_eq!(err, "no `latency_ms`");
     }
 
     #[test]
