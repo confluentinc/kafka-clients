@@ -8,6 +8,8 @@ tests run on, and offers over gRPC:
 
 - **clusters**: create one, get its object id and addresses, stop and start its brokers,
   destroy it;
+- **login server**: register an OAuth client, get its id, secret and token URL, change how its
+  token requests are answered;
 - **tools**: run a command line tool of the Kafka distribution in a JVM of its own;
 - **mock injector**: compile, install and remove a class that changes how the brokers answer,
   while they run.
@@ -56,11 +58,24 @@ reflection is on: `grpcurl -plaintext 127.0.0.1:<port> list`.
 | `ListClusters()` | every live cluster | — |
 | `ShutdownBroker(id, node_id)`, `StartBroker(id, node_id)` | a clean stop, and a start with the same addresses and data | `NOT_FOUND`; `FAILED_PRECONDITION` if already so, or for any node of a combined cluster |
 | `WaitForReadyBrokers(id, timeout_ms)` | waits until every running broker sees exactly the running ones | `NOT_FOUND`; `DEADLINE_EXCEEDED` |
+| `EnsureConsistentMetadata(id, timeout_ms)` | waits until every running broker knows what was created before the call, such as a SCRAM user | `NOT_FOUND`; `DEADLINE_EXCEEDED` |
+| `CreateClientCertificate(common_name, store_password, key_password, untrusted)` | issues a client certificate; returns it as JKS, PKCS12, PKCS12 with the algorithms of older JDKs, and PEM, with trust stores for the brokers | `INTERNAL` |
 
 - Node ids are the test kit's: brokers from 0, dedicated controllers from 3000. In a combined
   cluster the first `controllers` brokers are controllers too.
 - Every broker has a PLAINTEXT, an SSL, a SASL_PLAINTEXT and a SASL_SSL listener on
-  `127.0.0.1`, named after their protocol (`listener.name.ssl.…`). SASL is PLAIN.
+  `127.0.0.1`, named after their protocol (`listener.name.ssl.…`).
+- The SASL listeners accept PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512, all with the credentials
+  `CreateCluster` returns. More SCRAM users are created with an admin client, followed by
+  `EnsureConsistentMetadata`: a broker refuses a user it does not know yet.
+- With `oauth` set, the SASL listeners also accept OAUTHBEARER, with the tokens of the login
+  server below.
+- The SSL listener requires a client certificate with the server property
+  `listener.name.ssl.ssl.client.auth=required`. `CreateClientCertificate` issues one that every
+  cluster accepts, for 7 days; its principal is `User:CN=<common_name>`. One created with
+  `untrusted` is refused.
+- With TLS 1.3 a client learns that its certificate is refused, or missing, only after its own
+  handshake: from an alert that arrives instead of its first response.
 - `server_properties` are real Kafka property names, for every node.
 - Kafka stops its process on some failures, such as a failed log directory. Here that is
   refused, and reported in the `failure` field of that cluster; the others keep working.
@@ -72,6 +87,34 @@ reflection is on: `grpcurl -plaintext 127.0.0.1:<port> list`.
   `WindowsFileRetry` tries again, for 5 s, to replace a state file or to delete a topic's file
   that another process, such as a virus scanner, has open. It logs a warning with the first
   error and the outcome.
+
+### OAuthService
+
+An OAuth login server on `127.0.0.1`, whose tokens every cluster created with `oauth` accepts.
+All tests share it, so each creates a client of its own; its settings touch no other client.
+
+| RPC | Behaviour | Errors |
+|---|---|---|
+| `CreateOAuthClient(id?, secret?, assertion_algorithm?, settings)` | registers a client; returns its id, secret, private key and the token URLs | `ALREADY_EXISTS`; `INVALID_ARGUMENT` |
+| `SetTokenSettings(id, settings)` | replaces its settings, from its next token request on: lifetime and audience of the tokens, a damaged signature, a delay, failing requests | `NOT_FOUND`; `INVALID_ARGUMENT` |
+| `DescribeOAuthClient(id)` | how many tokens it asked for, and got | `NOT_FOUND` |
+| `RotateSigningKey(id)` | signs its next tokens with a new key | `NOT_FOUND` |
+| `SignAssertion(id, lifetime_ms, audience?)` | a JWT signed with its private key, for `sasl.oauthbearer.assertion.file` | `NOT_FOUND`; `FAILED_PRECONDITION` without a key pair |
+
+- The token URL takes `client_credentials`, with the secret (HTTP Basic, raw or URL-encoded) or
+  a signed assertion, and the `jwt-bearer` grant. The certificate of the HTTPS one is the
+  brokers', signed by the `ca_certificate_pem` of any cluster.
+- An assertion names the client in `iss` and `sub`, and one of the token URLs in `aud`.
+- The client id is the principal: `User:<id>`.
+- A wrong secret is refused by the login server, a wrong audience, an expired token and a
+  damaged signature by the broker. A broker allows 30 s of clock difference: a token that must be
+  expired needs a lifetime of −60 000 ms or less.
+- A broker may refuse the first token signed with a new key, and fetches the keys because of it.
+  Try again after a moment.
+- Java's clients refuse a token URL that the JVM property
+  `org.apache.kafka.sasl.oauthbearer.allowed.urls` does not list, and an assertion or key file that
+  `org.apache.kafka.sasl.oauthbearer.allowed.files` does not. The server sets the first for its
+  brokers, and both for the tools it runs, which may read the `files` sent with them.
 
 ### KafkaToolService
 
@@ -185,8 +228,9 @@ src/main/proto                                       the gRPC API
 src/main/dist/server.args                            the JVM options
 src/main/java/io/confluent/kafka/testserver          main class
   cluster/                                           clusters, their ports, certificates and data
+  oauth/                                             the OAuth login server
   tool/                                              tool processes
-  grpc/                                              the cluster and tool services
+  grpc/                                              the cluster, OAuth and tool services
 src/main/java/io/confluent/kafka/mockinjector/api    what an interceptor source imports
   compiler/                                          in-memory compiler, one class loader per upload
   registry/                                          installs and removes interceptors
