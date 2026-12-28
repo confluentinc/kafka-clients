@@ -620,11 +620,22 @@ a fetch brings about 11,000 records; the cloud tests read records as they are pr
 fetch costs this client about 0.25 ms of CPU whatever it brings.
 
 So the group gets the case it lacked: `consumer-prefilled-1kb-200p`, `consumer-max-1kb-200p` on
-a topic the driver fills before each client starts. It is a batch of its own,
+a topic the driver fills before each client starts. It has a batch of its own,
 `consume-prefilled-records`, to run alone. `bench/README.md` ("A prefilled topic") says how it
-stays comparable with the live test, and why the topic holds 60M records. The other groups can
+stays comparable with the live test, and why the topic holds 61 GB. The other groups can
 have it once their harnesses read `PREFILLED_END_OFFSETS`; until then the driver refuses it for
 them.
+
+In the cloud (28 December, 8 CKU) this client read 376k msg/s, librdkafka 184k and KafkaJS 434k,
+as they do from the live load: those are the clients' own limits on that machine. His KafkaJS
+number, 1.35M msg/s, is still three times as high, and about half of that is the size of the
+records. His have 256 bytes. In his setup KafkaJS reads 1.33M of those a second but only 585k of
+1 KiB, as its one JavaScript thread also reads and copies every byte. The rest is mostly the
+machine, whose cores are half as fast as his laptop's. This client reads the network on a thread
+of its own, and on 24 local brokers its rate hardly moved with the size (about 890k and 820k).
+
+So the batch now runs `consumer-prefilled-256b-200p`: the same test with 256-byte values, for a
+number to set beside his.
 
 ## Not in scope
 

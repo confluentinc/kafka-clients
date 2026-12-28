@@ -246,6 +246,10 @@ consumer-max-1kb-200p  dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE
 # it nothing measurable.
 consumer-prefilled-1kb-200p  javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 PREFILLED_RECORDS=60000000
 
+# The same with 256-byte values: how much a client's rate depends on the size of
+# its records. 240M of them, so the topic holds as many bytes and lasts as long.
+consumer-prefilled-256b-200p  javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=256 LIMIT_RPS=0 PREFILLED_RECORDS=240000000
+
 # The JavaScript consumers at 100k msg/s, a rate the three clients can hold on
 # m8i.4xlarge: the librdkafka client's KafkaJS API read at most 124k to 197k
 # msg/s there, so at 300k its latency was its backlog's. 1 KiB (~102 MB/s) and

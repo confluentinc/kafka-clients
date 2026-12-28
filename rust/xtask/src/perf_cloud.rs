@@ -4557,22 +4557,32 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         }
     }
 
-    /// The prefilled test and the live one it is compared with differ in
-    /// nothing but where the records come from.
+    /// The prefilled tests and the live one they are compared with differ in
+    /// nothing but where the records come from and, for one, their size.
     #[test]
-    fn the_prefilled_test_is_the_live_one_on_a_filled_topic() {
+    fn the_prefilled_tests_are_the_live_one_on_a_filled_topic() {
         let tests = load_tests().unwrap();
         let find = |id: &str| tests.iter().find(|t| t.id == id).unwrap().clone();
-        let (live, prefilled) = (find("consumer-max-1kb-200p"), find("consumer-prefilled-1kb-200p"));
-        assert_eq!(prefilled.workload, live.workload);
-        let mut settings = live.settings;
-        settings.push(("PREFILLED_RECORDS".to_string(), "60000000".to_string()));
-        assert_eq!(prefilled.settings, settings);
-        // By itself in its batch, for the clients that can run it.
+        let live = find("consumer-max-1kb-200p");
+        for (id, size, records) in [
+            ("consumer-prefilled-1kb-200p", "1024", "60000000"),
+            ("consumer-prefilled-256b-200p", "256", "240000000"),
+        ] {
+            let prefilled = find(id);
+            assert_eq!(prefilled.workload, live.workload, "{id}");
+            let mut settings = live.settings.clone();
+            settings.iter_mut().find(|(k, _)| k == "VALUE_SIZE").unwrap().1 = size.to_string();
+            settings.push(("PREFILLED_RECORDS".to_string(), records.to_string()));
+            assert_eq!(prefilled.settings, settings, "{id}");
+            // As many bytes on the topic, whatever the size of the records.
+            let bytes = prefilled.number("VALUE_SIZE") * prefilled.prefilled_records().unwrap();
+            assert_eq!(bytes, 61_440_000_000, "{id}");
+            prefilled.check_arms(Group::Javascript.arms()).unwrap();
+        }
+        // The 256-byte one by itself in its batch, so that it runs alone.
         let batches = load_batches(&tests).unwrap();
         let batch = select_batch(&tests, &batches, "consume-prefilled-records", Group::Javascript).unwrap();
-        assert_eq!(batch, std::slice::from_ref(&prefilled));
-        prefilled.check_arms(Group::Javascript.arms()).unwrap();
+        assert_eq!(batch, [find("consumer-prefilled-256b-200p")]);
     }
 
     #[test]

@@ -165,19 +165,20 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
 
 #### A prefilled topic
 
-A live load gives a fetch only the records produced since the last one. `consumer-prefilled-1kb-200p` (the batch
-`consume-prefilled-records`) measures the other case, a client catching up on records that are already there. It is
-`consumer-max-1kb-200p` on a topic filled before the client starts, and nothing else differs: the settings above, the
-warmup and the measured time, the harness's own work per record, and the producer the records come from, so they lie
-in the same batches.
+A live load gives a fetch only the records produced since the last one. `consumer-prefilled-1kb-200p` measures the
+other case, a client catching up on records that are already there. It is `consumer-max-1kb-200p` on a topic filled
+before the client starts, and nothing else differs: the settings above, the warmup and the measured time, the
+harness's own work per record, and the producer the records come from, so they lie in the same batches.
+`consumer-prefilled-256b-200p`, the one the batch `consume-prefilled-records` runs, is the same with 256-byte values
+and four times the records, so the topic holds as many bytes.
 
 - **The driver fills each client's topic** with `PREFILLED_RECORDS` records and passes the end offset of every
   partition in `PREFILLED_END_OFFSETS`. The harness then measures at once: there is no live edge to settle to.
 - **A client that reaches a partition's end starts it over**, with its own `seek()`, so a topic lasts for any measured
   time. On a topic so small that a round took 3 to 4 seconds, that cost this client and KafkaJS about 5%. The
   librdkafka client also commits on a `seek()`, but its rate varies by a quarter from run to run on any topic, as it
-  pauses for a second whenever its queue is full, and no cost showed. The test's 60M records take over 100 s a round
-  at the 5 Gbit/s an m8i.4xlarge gets, so there the restarts cost well under 1%. Keep a round that long in a new test.
+  pauses for a second whenever its queue is full, and no cost showed. The tests' 61 GB take over 100 s a round at the
+  5 Gbit/s an m8i.4xlarge gets, so there the restarts cost well under 1%. Keep a round that long in a new test.
 - **There is no latency.** It would be the records' age, so `results.json` has `prefilled_records` in its place, and
   the report leaves those rows out.
 
