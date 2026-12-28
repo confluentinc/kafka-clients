@@ -1304,6 +1304,8 @@ value: `default(KafkaFuture<T>)` is `null`. Equality is identity (ledger 633). A
 or to a Result's `All()` throws `ArgumentNullException` "futures must not contain null" (ledger 634). The
 engine synchronizes on the future object itself, so a user's `lock (future)` can delay its completion and every
 later one of the same client, and a `Get()` inside it can wait forever: do not lock on a future (ledger 631).
+A completion pulses the future object only if a blocking `Get` has slept on it, so user code doing its own
+`Monitor.Wait` on a future may not be woken by the completion (M27/P5).
 Deviations, each recorded:
 - `Get(CancellationToken)` is added (no Java twin). It ends only that wait, never the future.
 - The non-generic futures are Java's `KafkaFuture<Void>`: their `ThenApply` takes a `Func<R>` and

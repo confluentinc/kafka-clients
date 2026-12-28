@@ -62,7 +62,7 @@ internal struct FutureState<T>
 
     private bool _propagated;
 
-    // Set under the lock by a Get right before it sleeps, so a completion pulses only a future a thread waits on. A
+    // Set under the lock by a Get right before it sleeps, so a completion pulses only a future a thread has slept on. A
     // future completes once, and one PulseAll wakes every sleeper, so a flag is enough.
     private bool _waitedOn;
 

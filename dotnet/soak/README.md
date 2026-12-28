@@ -334,8 +334,8 @@ the high-water-mark accounting — a bad payload is not a gap.
   `IAsyncSerializer<T>` / `IAsyncDeserializer<T>` and complete at once. A serde
   that is not a built-in puts both clients on the **awaited path**: `Send` awaits
   the value serializer before the record enters the producer (the unit tests
-  bound that path at 544 B per send on the mock producer with two such
-  serializers, against 480 B with two built-ins), and `Poll` awaits the value
+  bound that path at 520 B per send on the mock producer with two such
+  serializers, against 456 B with two built-ins), and `Poll` awaits the value
   deserializer for each record, lending it the value's bytes through one 40-byte
   memory manager that is revoked when the call completes.
 * Delivery accounting awaits each send's acceptance stage, then a continuation on its

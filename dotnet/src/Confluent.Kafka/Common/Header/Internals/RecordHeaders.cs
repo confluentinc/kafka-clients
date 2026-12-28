@@ -31,8 +31,9 @@ internal sealed class RecordHeaders : IHeaders
     // What a producer record holds once a KafkaProducer sent it with no headers object: read-only, never handed out.
     internal static readonly RecordHeaders SentWithNone = ReadOnlyEmpty();
 
-    // Allocated on the first Add, or when built from non-empty input, so a producer record without headers costs none
-    // until its Headers() is read, and then one object.
+    // Allocated on the first Add, or when built from non-empty input, so a RecordHeaders costs one object until it
+    // first holds a header; a ProducerRecord built without headers makes none until it needs one (see
+    // ProducerRecord._headers).
     private List<IHeader>? _headers;
     private volatile bool _isReadOnly;
 

@@ -56,8 +56,8 @@ internal sealed class DeliveryReporter
     private long _handed;
     private long _finished;
 
-    // The last topic found to hold no surrogate, compared by reference, so the records of one topic string are scanned
-    // once. It only ever holds a topic already checked, so a race between completing threads costs a rescan, never a
+    // The last topic found to hold no surrogate, compared by reference, so a run of records on one topic string scans
+    // it once. It only ever holds a topic already checked, so a race between completing threads costs a rescan, never a
     // wrong answer.
     private string? _topicWithoutSurrogate;
 

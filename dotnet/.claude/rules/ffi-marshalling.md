@@ -621,11 +621,21 @@ released on the drain thread, which could then run the destroy inside `__execute
 | Direction | Sites | Helper |
 |---|---|---|
 | In | topic, config key/value, `error_next` message | `Utf8Marshal.Pin` |
-| Out — NUL-terminated, valid until the value's own `_destroy` | `KafkaError_message`, `RecordMetadata_topic`, other getters | `Utf8Marshal.PtrToString(ptr)` — NUL-scan |
+| Out — NUL-terminated, valid until the value's own `_destroy` | `KafkaError_message`, `RecordMetadata_topic` (only for a topic with a surrogate, below), other getters | `Utf8Marshal.PtrToString(ptr)` — NUL-scan |
 
 **All output pointers are borrowed** — .NET copies (`GetString`) before the owning
 handle is freed (or, for the callback, before it returns); it never owns the raw
 pointer.
+
+**A delivered record's metadata topic is the record's own string** (M27/P5). The core builds every
+`RecordMetadata`, the placeholder of a failed record included, from the record's topic
+(`rust/src/producer/kafka_producer.rs:2705-2724`; `internals/record_accumulator.rs:1400`, then
+`future_record_metadata.rs:310-327` and, for a failed batch's placeholder,
+`producer_batch.rs:554-556`; `mock_producer.rs:419`, `:1387` at `50c497618`), so for a topic without
+a surrogate `RecordMetadataMarshal.CopyOut` reads no `RecordMetadata_topic` and decodes nothing.
+Only a topic holding a surrogate reads the core's copy: an unpaired one crossed as `?`, which the
+result shows (`dotnet/CLAUDE.md` §3, **Strings**). Each producer keeps the last topic found to hold
+none, compared by reference, so a run of records on one topic string scans it once.
 
 **Rule:**
 
@@ -659,7 +669,9 @@ strings living in the handle's cached `CString`.
 **Tests required:**
 
   - A non-ASCII value round-trips through topic (in → out), a config value, and an
-    error message.
+    error message. A topic's out leg reads the core's copy only when the topic holds a
+    surrogate: a pair reads back equal, an unpaired one as `?`; any other topic's metadata is
+    the record's own string instance.
   - `Utf8Marshal.PtrToString(IntPtr.Zero)` → `null`; a multi-byte char at the
     buffer boundary marshals correctly.
 
@@ -1119,19 +1131,19 @@ no-throw rule matters most there, since the frame below is Rust.
     measurement, its sensitivity checked by injecting a second per-send allocation.
 
 **The async delivery callback (M19/P1, ledger 47; M27/P3).** On `AsyncKafkaProducer`
-`IAsyncCallback` uses the producer's synchronous `Callback_t` and the record's opaque, as every
-send does; nothing else crosses the boundary. The trampoline copies the borrowed metadata and
-error, hands the record to the chain and returns: the chain is marked running and the callback
-posted to the pump, which calls it and does not wait for its `Task`. While the `Task` runs, every
-later completion that reaches the trampoline is copied and queued behind it, whatever its
-callback, in completion order. Each step after the `Task` ends runs on the pump: trace a fault or a
-cancel once; complete the record's future; handle the next queued completion, its user callback
-then its future. Nothing is reported: the core counted each record done when the trampoline
-returned, so `Flush`, commit, abort and `Close` wait for the chain themselves (§A7).
-`AsyncMockProducer` keeps the per-record `Callback_t`; there the first step reports through
-`kafka_producer_Producer__set_callback_result` (`NULL`, or a `local_callback` error whose opaque
-is the exception's `GCHandle`), exactly once per callback, on every path, and a report after
-teardown is skipped: destroy has already completed it as success.
+`IAsyncCallback` uses the producer's synchronous `Callback_t` and the record's opaque, as every send
+does; nothing else crosses the boundary. The trampoline copies the borrowed metadata (its topic is
+the record's own unless the topic holds a surrogate, §A3) and error, hands the record to the chain
+and returns: the chain is marked running and the callback posted to the pump, which calls it and
+does not wait for its `Task`. While the `Task` runs, every later completion that reaches the
+trampoline is copied and queued behind it, whatever its callback, in completion order. Each step
+after the `Task` ends runs on the pump: trace a fault or a cancel once; complete the record's
+future; handle the next queued completion, its user callback then its future. Nothing is reported:
+the core counted each record done when the trampoline returned, so `Flush`, commit, abort and
+`Close` wait for the chain themselves (§A7). `AsyncMockProducer` keeps the per-record `Callback_t`;
+there the first step reports through `kafka_producer_Producer__set_callback_result` (`NULL`, or a
+`local_callback` error whose opaque is the exception's `GCHandle`), exactly once per callback, on
+every path, and a report after teardown is skipped: destroy has already completed it as success.
 
 ---
 
