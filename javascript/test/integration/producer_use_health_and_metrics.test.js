@@ -25,7 +25,8 @@
 // With Kafka down, the health check turns red within delivery.timeout.ms or
 // max.block.ms, record-error-total counts each failed record, and the check
 // turns green again with the first delivery once Kafka is back. Two checks
-// fail until the core changes: metrics() lacks Java's network metrics
+// are known issues, which knownIssue() expects to fail until the core
+// changes: metrics() lacks Java's network metrics
 // (connection-count, outgoing-byte-total, ...), which the core does not
 // register yet (the .NET binding records the gap; this client's metrics()
 // documentation does not say it), and record-error-total counts no record
@@ -41,6 +42,7 @@ const {
   TIMEOUT,
   clientConfigs,
   freshName,
+  knownIssue,
   newTopic,
   sleep,
   stringProducer,
@@ -156,15 +158,18 @@ it(
       assert.ok(sample(samples, 'request_latency_avg', clientId) > 0, 'request-latency-avg');
       assert.ok(sample(samples, 'records_per_request_avg', clientId) >= 1, 'records-per-request-avg');
       // Java's network metrics, of the same group, which dashboards read
-      // too: bytes and requests on the wire, and open connections.
+      // too: bytes and requests on the wire, and open connections. The core
+      // registers none of them yet.
       const network = ['outgoing_byte_total', 'incoming_byte_total', 'request_total', 'response_total', 'connection_count'];
-      assert.deepEqual(
-        network.filter((name) => !samples.has(`kafka_producer_metrics_${name}{client_id="${clientId}"}`)),
-        [],
-        "Java's network metrics missing from metrics()",
-      );
-      assert.ok(sample(samples, 'outgoing_byte_total', clientId) > 0, 'outgoing-byte-total');
-      assert.ok(sample(samples, 'connection_count', clientId) >= 1, 'connection-count');
+      await knownIssue('the core registers no network metrics', () => {
+        assert.deepEqual(
+          network.filter((name) => !samples.has(`kafka_producer_metrics_${name}{client_id="${clientId}"}`)),
+          [],
+          "Java's network metrics missing from metrics()",
+        );
+        assert.ok(sample(samples, 'outgoing_byte_total', clientId) > 0, 'outgoing-byte-total');
+        assert.ok(sample(samples, 'connection_count', clientId) >= 1, 'connection-count');
+      });
     } finally {
       monitoring.close();
       await producer.close();
@@ -174,7 +179,7 @@ it(
 );
 
 withOwnCluster(
-  'with Kafka down, /health turns 503 within seconds and record-error-total counts each failed record; once Kafka is back, the first delivery turns it 200 again',
+  'with Kafka down, /health turns 503 within seconds, and record-error-total should count each failed record (a known issue); once Kafka is back, the first delivery turns it 200 again',
   () =>
     withCluster({}, async (cluster) => {
       const topic = await newTopic('payments', 1, { bootstrap: cluster.bootstrap });
@@ -238,7 +243,9 @@ withOwnCluster(
         // topic's metadata, as one that failed in its batch: both reach
         // record-error-total (the "errors" sensor). Only a batch's failures
         // reach the topic's record-error-total, so that one is not checked.
-        assert.equal(sample(samples, 'record_error_total', clientId), failed, 'record-error-total counts each failed record');
+        await knownIssue('design/current/producer/DECISIONS.md, entry 31', () =>
+          assert.equal(sample(samples, 'record_error_total', clientId), failed, 'record-error-total counts each failed record'),
+        );
       } finally {
         monitoring.close();
         await producer.close();

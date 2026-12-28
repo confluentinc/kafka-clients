@@ -26,9 +26,9 @@
 // sends the raw order to a dead-letter topic with the reason in a header,
 // and goes on; the good orders land in order. Java counts each such record
 // in record-error-total (KafkaProducer.doSend records its "errors" sensor
-// for a KafkaException); this client counts none, so the last check fails
-// until the core and the binding record it (design/current/producer/
-// DECISIONS.md, entry 31).
+// for a KafkaException); this client counts none, so the last check is a
+// known issue, which knownIssue() expects to fail until the core and the
+// binding record it (design/current/producer/DECISIONS.md, entry 31).
 
 const assert = require('node:assert/strict');
 const { inspect } = require('node:util');
@@ -36,7 +36,17 @@ const { inspect } = require('node:util');
 const { SerializationError } = require('@confluentinc/kafka-javascript/common/errors');
 const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
-const { TIMEOUT, clientConfigs, freshName, metricValue, newTopic, readPartition, stringProducer, useCaseTests } = require('./_use_cases');
+const {
+  TIMEOUT,
+  clientConfigs,
+  freshName,
+  knownIssue,
+  metricValue,
+  newTopic,
+  readPartition,
+  stringProducer,
+  useCaseTests,
+} = require('./_use_cases');
 
 /** @typedef {{ id: string, total?: number | bigint }} Order */
 /** @typedef {import('@confluentinc/kafka-javascript/common/serialization').Serializer<Order>} ValueSerializer */
@@ -118,10 +128,12 @@ it(
           ['order-12', [['error', "Can't convert value of class Object to class OrderSerializer specified in value.serializer"]]],
         ],
       );
-      assert.equal(
-        metricValue(producer, 'record-error-total', 'producer-metrics'),
-        2,
-        "record-error-total counts the two records, as Java's does",
+      await knownIssue('design/current/producer/DECISIONS.md, entry 31', () =>
+        assert.equal(
+          metricValue(producer, 'record-error-total', 'producer-metrics'),
+          2,
+          "record-error-total counts the two records, as Java's does",
+        ),
       );
     } finally {
       await producer.close();

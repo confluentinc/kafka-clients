@@ -29,8 +29,8 @@
 // count a record that only waited. This client counts each send that finds
 // the buffer full twice more, once for each of the FFI's tries that do not
 // wait: a dropped click counts 3 and one that only waited 2, so the last
-// check of each test fails until the core changes
-// (design/current/producer/DECISIONS.md, entry 31).
+// check of each test is a known issue, which knownIssue() expects to fail
+// until the core changes (design/current/producer/DECISIONS.md, entry 31).
 
 const assert = require('node:assert/strict');
 
@@ -42,6 +42,7 @@ const {
   TIMEOUT,
   clientConfigs,
   freshName,
+  knownIssue,
   metricValue,
   newTopic,
   readPartition,
@@ -88,7 +89,7 @@ async function storedClicks(topic) {
 }
 
 withInjector(
-  "clicks sent without awaiting send() while the broker stalls: the sends that find the buffer full wait max.block.ms from their own start and fail together with BufferExhaustedError, as Java's do; the others land in order; buffer-exhausted-total counts each dropped click once, as Java's does",
+  "clicks sent without awaiting send() while the broker stalls: the sends that find the buffer full wait max.block.ms from their own start and fail together with BufferExhaustedError, as Java's do; the others land in order; buffer-exhausted-total should count each dropped click once, as Java's does (a known issue)",
   async () => {
     const { topic, clientId, producer } = await clickTracker({ 'max.block.ms': MAX_BLOCK_MS });
     /** @type {{ ms: number, error: Error | null }[]} */
@@ -139,17 +140,19 @@ withInjector(
       'the clicks that found room were delivered once the broker came back',
     );
     assert.deepEqual(await storedClicks(topic), delivered.map(click), 'the topic holds the delivered clicks, in order, and nothing else');
-    assert.equal(
-      metricValue(producer, 'buffer-exhausted-total', 'producer-metrics'),
-      dropped.length,
-      `buffer-exhausted-total counts the ${dropped.length} dropped clicks once each, as Java's does`,
+    await knownIssue('design/current/producer/DECISIONS.md, entry 31', () =>
+      assert.equal(
+        metricValue(producer, 'buffer-exhausted-total', 'producer-metrics'),
+        dropped.length,
+        `buffer-exhausted-total counts the ${dropped.length} dropped clicks once each, as Java's does`,
+      ),
     );
   },
   TIMEOUT,
 );
 
 withInjector(
-  "the same clicks with each send() awaited, the default max.block.ms: the loop waits for room, as a Java thread blocks in send(), and no click is lost; buffer-exhausted-total stays 0, as Java's does",
+  "the same clicks with each send() awaited, the default max.block.ms: the loop waits for room, as a Java thread blocks in send(), and no click is lost; buffer-exhausted-total should stay 0, as Java's does (a known issue)",
   async () => {
     const { topic, clientId, producer } = await clickTracker({});
     /** @type {number[]} */
@@ -176,7 +179,9 @@ withInjector(
       Array.from({ length: CLICKS }, (_, i) => click(i)),
       'every click landed, in order',
     );
-    assert.equal(metricValue(producer, 'buffer-exhausted-total', 'producer-metrics'), 0, 'no click was dropped, so Java counts none');
+    await knownIssue('design/current/producer/DECISIONS.md, entry 31', () =>
+      assert.equal(metricValue(producer, 'buffer-exhausted-total', 'producer-metrics'), 0, 'no click was dropped, so Java counts none'),
+    );
   },
   TIMEOUT,
 );

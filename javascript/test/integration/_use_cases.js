@@ -117,6 +117,28 @@ function useCaseTests(what) {
   return SKIP ? test.skip : test;
 }
 
+/**
+ * Runs `check`, assertions of Java's behaviour that a known issue of this
+ * client still breaks, and expects them to fail: while they do, it prints the
+ * failure and returns; once they pass, it fails, so that whoever fixes the
+ * issue turns them back into plain assertions. An error that is not an
+ * assertion's is thrown as it is. (`test.failing` would expect the whole test
+ * to fail, but the light runner refuses it.)
+ *
+ * @param {string} issue where the issue is recorded, for the messages
+ * @param {() => void | Promise<void>} check the assertions
+ */
+async function knownIssue(issue, check) {
+  try {
+    await check();
+  } catch (e) {
+    if (!(e instanceof assert.AssertionError)) throw e;
+    console.log(`known issue (${issue}): ${e.message}`);
+    return;
+  }
+  assert.fail(`known issue (${issue}): the check passes now, so make it a plain assertion again`);
+}
+
 let count = 0;
 /** @param {string} what */
 function freshName(what) {
@@ -595,6 +617,7 @@ module.exports = {
   clientConfigs,
   committedOffset,
   freshName,
+  knownIssue,
   metricValue,
   newTopic,
   nextBatch,

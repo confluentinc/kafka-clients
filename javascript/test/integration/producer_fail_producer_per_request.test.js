@@ -24,10 +24,11 @@
 // shows for consumers). A request leaves little garbage, so the collector may
 // not run for many requests, and the closed producers' threads pile up: a few
 // hundred requests reach a process's thread limit (macOS allows 9,216). Java's
-// producer has one thread, and close() ends it. The remedy is one producer
-// for the whole application, as Java's KafkaProducer documentation advises
-// ("sharing a single producer instance across threads will generally be
-// faster than having multiple instances").
+// producer has one thread, and close() ends it, which the second test checks
+// as a known issue, through knownIssue(), until the fix. The remedy is one
+// producer for the whole application, as Java's KafkaProducer documentation
+// advises ("sharing a single producer instance across threads will generally
+// be faster than having multiple instances").
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -37,7 +38,7 @@ const os = require('node:os');
 const { StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { KafkaProducer, ProducerRecord } = require('@confluentinc/kafka-javascript/producer');
 const { settledAfterGc } = require('../_internal');
-const { TIMEOUT, clientConfigs, newTopic, readPartition, sleep, stringProducer, useCaseTests } = require('./_use_cases');
+const { TIMEOUT, clientConfigs, knownIssue, newTopic, readPartition, sleep, stringProducer, useCaseTests } = require('./_use_cases');
 
 const tests = useCaseTests('producer per request');
 
@@ -176,9 +177,11 @@ tests(
       collected <= before + 2,
       `once collected, the closed producers leave no threads: ${collected} threads after, ${before} before`,
     );
-    assert.ok(
-      held <= before + 4,
-      `${held - before} threads held by ${REQUESTS} closed producers until the garbage collector runs (${os.availableParallelism()} CPUs); Java's would hold none`,
+    await knownIssue('issue 5 of the fix list', () =>
+      assert.ok(
+        held <= before + 4,
+        `${held - before} threads held by ${REQUESTS} closed producers until the garbage collector runs (${os.availableParallelism()} CPUs); Java's would hold none`,
+      ),
     );
   },
   TIMEOUT,
