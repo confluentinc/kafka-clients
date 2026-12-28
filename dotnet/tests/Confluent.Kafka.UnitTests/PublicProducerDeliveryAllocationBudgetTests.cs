@@ -49,10 +49,9 @@ public sealed class PublicProducerDeliveryAllocationBudgetTests
 
     private const int WarmupAttempts = 3;
 
-    // The completion thread's per-record budget: the measured 136 B (net8.0, net10.0, both producers; the
-    // RecordMetadata, 56 B, and its topic string, 80 B for this 27-character topic) plus 16 B, less than one more
-    // object (24 B).
-    private const long PerRecordBudgetBytes = 152;
+    // The completion thread's per-record budget: the measured 56 B (net10.0, both producers; the RecordMetadata, whose
+    // topic is the record's own string) plus 16 B, less than one more object (24 B).
+    private const long PerRecordBudgetBytes = 72;
 
     private readonly ITestOutputHelper _output;
 

@@ -108,9 +108,13 @@ internal sealed class DeliveryReporter
             _running = true;
         }
 
-        _completion.Post(() => RunChain(state, queued: true));
+        HandToChain(state);
         return false;
     }
+
+    // Its own method, as a lambda that captures a parameter makes its closure where its method starts: so the closure
+    // is made only for a completion handed to the chain, never for one the caller runs.
+    private void HandToChain(DeliveryState state) => _completion.Post(() => RunChain(state, queued: true));
 
     // An item of the chain handed by RunNowOrHand, once its callback ended and its future completed.
     internal void ItemFinished(DeliveryState state)

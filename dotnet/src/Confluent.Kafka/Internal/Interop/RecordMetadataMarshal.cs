@@ -24,15 +24,17 @@ namespace Confluent.Kafka.Internal.Interop;
 /// </summary>
 internal static class RecordMetadataMarshal
 {
-    internal static RecordMetadata CopyOut(IntPtr metadata)
+    // The core reports the topic of the record the metadata describes unchanged, so that record's own string is the
+    // metadata's topic, with no read and no decode. A topic holding a surrogate is read from the core: an unpaired one
+    // crossed as '?', which the result shows.
+    internal static RecordMetadata CopyOut(IntPtr metadata, string recordTopic)
     {
         IntPtr outErr = IntPtr.Zero;
         long offset = NativeMethods.RecordMetadataOffset(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
         int partition = NativeMethods.RecordMetadataPartition(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
-        IntPtr topic = NativeMethods.RecordMetadataTopic(metadata, ref outErr);
-        KafkaException.ThrowIfFfiFailed(ref outErr);
+        string topic = HasSurrogate(recordTopic) ? ReadTopic(metadata) : recordTopic;
         long timestamp = NativeMethods.RecordMetadataTimestamp(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
         int serializedKeySize = NativeMethods.RecordMetadataSerializedKeySize(metadata, ref outErr);
@@ -40,12 +42,27 @@ internal static class RecordMetadataMarshal
         int serializedValueSize = NativeMethods.RecordMetadataSerializedValueSize(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
 
-        return new RecordMetadata(
-            Utf8Marshal.PtrToString(topic) ?? string.Empty,
-            partition,
-            offset,
-            timestamp,
-            serializedKeySize,
-            serializedValueSize);
+        return new RecordMetadata(topic, partition, offset, timestamp, serializedKeySize, serializedValueSize);
+    }
+
+    private static string ReadTopic(IntPtr metadata)
+    {
+        IntPtr outErr = IntPtr.Zero;
+        IntPtr topic = NativeMethods.RecordMetadataTopic(metadata, ref outErr);
+        KafkaException.ThrowIfFfiFailed(ref outErr);
+        return Utf8Marshal.PtrToString(topic) ?? string.Empty;
+    }
+
+    private static bool HasSurrogate(string value)
+    {
+        foreach (char c in value)
+        {
+            if (char.IsSurrogate(c))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

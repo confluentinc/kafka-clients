@@ -32,7 +32,7 @@ namespace Confluent.Kafka.UnitTests;
 /// </summary>
 public sealed class KafkaFutureEngineSizeTests
 {
-    // The measured size of one engine in a 64-bit process (8 B pointers; net8.0, net10.0): its ten fields, 56 B, and
+    // The measured size of one engine in a 64-bit process (8 B pointers; net8.0, net10.0): its eleven fields, 56 B, and
     // the object header, 16 B. One more reference field makes it 80 B. A 32-bit process (CI's Windows x86 job) has
     // smaller objects, and its size is not pinned: the test prints it there and asserts nothing.
     private const long EngineBytes = 72;

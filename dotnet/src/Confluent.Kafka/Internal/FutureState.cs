@@ -62,6 +62,10 @@ internal struct FutureState<T>
 
     private bool _propagated;
 
+    // Set under the lock by a Get right before it sleeps, so a completion pulses only a future a thread waits on. A
+    // future completes once, and one PulseAll wakes every sleeper, so a flag is enough.
+    private bool _waitedOn;
+
     private T _value = default!;
 
     private ExceptionDispatchInfo? _failure;
@@ -117,7 +121,10 @@ internal struct FutureState<T>
             wrapped = _wrapped as TaskCompletionSource<T>;
             listeners = _listeners;
             _listeners = null;
-            Monitor.PulseAll(owner);
+            if (_waitedOn)
+            {
+                Monitor.PulseAll(owner);
+            }
         }
 
         Settled(owner, task, wrapped, listeners);
@@ -426,7 +433,10 @@ internal struct FutureState<T>
             wrapped = _wrapped as TaskCompletionSource<T>;
             listeners = _listeners;
             _listeners = null;
-            Monitor.PulseAll(owner);
+            if (_waitedOn)
+            {
+                Monitor.PulseAll(owner);
+            }
         }
 
         Settled(owner, task, wrapped, listeners);
@@ -557,6 +567,7 @@ internal struct FutureState<T>
                     }
                 }
 
+                _waitedOn = true;
                 Monitor.Wait(owner, wait);
             }
         }
