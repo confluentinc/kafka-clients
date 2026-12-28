@@ -17,6 +17,7 @@ package io.confluent.kafka.testserver.oauth;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import io.confluent.kafka.testserver.proto.OAuthClientDescription;
 import io.confluent.kafka.testserver.proto.TokenFailure;
 import io.confluent.kafka.testserver.proto.TokenSettings;
 import org.jose4j.jwa.AlgorithmConstraints.ConstraintType;
@@ -79,12 +80,9 @@ public final class RegisteredClient {
         return assertionKey;
     }
 
-    public synchronized int requests() {
-        return requests;
-    }
-
-    public synchronized int issued() {
-        return issued;
+    /** What the client has done so far. Both counts are from the same moment. */
+    public synchronized OAuthClientDescription describe() {
+        return OAuthClientDescription.newBuilder().setTokenRequests(requests).setTokensIssued(issued).build();
     }
 
     /** Replaces the settings, from the next request on. */

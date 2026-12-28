@@ -32,6 +32,7 @@ import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -179,8 +180,12 @@ class SaslOAuthTest {
         return "Basic " + Base64.getEncoder().encodeToString((id + ":" + secret).getBytes(StandardCharsets.UTF_8));
     }
 
+    private static HttpRequest.Builder tokenRequest(OAuthClient client) {
+        return HttpRequest.newBuilder(URI.create(client.getTokenUrl())).timeout(Duration.ofSeconds(30));
+    }
+
     private static HttpRequest post(OAuthClient client, String authorization, String form) {
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(client.getTokenUrl()))
+        HttpRequest.Builder request = tokenRequest(client)
                 .header("Content-Type", "application/x-www-form-urlencoded").POST(BodyPublishers.ofString(form));
         if (authorization != null) {
             request.header("Authorization", authorization);
@@ -270,6 +275,27 @@ class SaslOAuthTest {
     }
 
     @Test
+    void theIdAndTheSecretAreReadTheSameWay() throws Exception {
+        CreateOAuthClientRequest.Builder create = CreateOAuthClientRequest.newBuilder();
+        OAuthClient client = server.oauth.createOAuthClient(create.setId("a b").setSecret("one+two").build());
+        // Its id is the encoded id of the first.
+        OAuthClient other = server.oauth.createOAuthClient(create.setId("a+b").setSecret("three+four").build());
+        String grant = form("grant_type", CLIENT_CREDENTIALS);
+        for (String login : List.of(
+                basic("a b", "one+two"), basic("a+b", "one%2Btwo"), basic("a+b", "three+four"))) {
+            assertEquals(200, HTTP.send(post(client, login, grant), BodyHandlers.ofString()).statusCode(), login);
+        }
+        assertCounts(2, 2, client);
+        assertCounts(1, 1, other);
+        // Only the id encoded, and only the secret.
+        server.oauth.createOAuthClient(create.setId("100%").setSecret("five+six").build());
+        for (String login : List.of(basic("a+b", "one+two"), basic("a b", "one%2Btwo"),
+                basic("a+b", "three%2Bfour"), basic("100%", "five%2Bsix"))) {
+            assertAnswer(401, "invalid_client", post(client, login, grant));
+        }
+    }
+
+    @Test
     void aWrongSecretIsRefusedByTheLoginServer() {
         OAuthClient client = createClient();
         Map<String, Object> config = config(client);
@@ -336,7 +362,9 @@ class SaslOAuthTest {
         CompletableFuture<HttpResponse<String>> answer = HTTP.sendAsync(
                 post(slow, basic(slow.getId(), slow.getSecret()), form("grant_type", CLIENT_CREDENTIALS)),
                 BodyHandlers.ofString());
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (server.oauth.describeOAuthClient(request(slow)).getTokenRequests() == 0) {
+            assertTrue(System.nanoTime() < deadline, "the request does not arrive");
             assertFalse(answer.isDone());
             Thread.sleep(10);
         }
@@ -470,15 +498,18 @@ class SaslOAuthTest {
         assertEquals("read write", claims.get("scope"));
         assertEquals(3600L, (long) claims.get("exp") - (long) claims.get("iat"));
 
-        assertAnswer(405, "invalid_request",
-                HttpRequest.newBuilder(URI.create(client.getTokenUrl())).header("Authorization", login).build());
+        // The name of the scheme has no case.
+        assertEquals(200, HTTP.send(post(client, login.replace("Basic", "basic"), grant), BodyHandlers.ofString())
+                .statusCode());
+
+        assertAnswer(405, "invalid_request", tokenRequest(client).header("Authorization", login).build());
         assertAnswer(400, "invalid_request", post(client, login, "scope=kafka"));
         assertAnswer(400, "invalid_request", post(client, login, form("grant_type", JWT_BEARER)));
         assertAnswer(400, "unsupported_grant_type", post(client, login, form("grant_type", "password")));
         assertAnswer(401, "invalid_client", post(client, null, grant));
         assertAnswer(401, "invalid_client", post(client, "Basic not-base64", grant));
         assertAnswer(401, "invalid_client", post(client, "Bearer " + token, grant));
-        assertAnswer(400, "invalid_request", HttpRequest.newBuilder(URI.create(client.getTokenUrl()))
+        assertAnswer(400, "invalid_request", tokenRequest(client)
                 .header("Authorization", login).POST(BodyPublishers.ofString(grant)).build());
         set(client, failing(0, 1));
         assertThrows(IOException.class, () -> HTTP.send(post(client, login, grant), BodyHandlers.ofString()));

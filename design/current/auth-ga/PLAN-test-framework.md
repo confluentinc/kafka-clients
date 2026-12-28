@@ -234,6 +234,7 @@ Rust only, with the files in `rust/tests/fixtures/key_stores/`:
 |---|---|---|
 | A client id and secret, then send and read | `ClientOAuthIntegrationTest#testBasicClientCredentials` | the cluster `oauth_single_broker()`; `create_oauth_client(TokenSettings::default())` and `oauth_client_config(ctx, &client)` |
 | A wrong secret | none: Java's mock server accepts any | another `client.secret` |
+| An id and a secret with special characters, sent raw and URL-encoded | `ClientSecretRequestFormatterTest#testFormatAuthorizationHeaderEncoding`, without a login | `sasl.oauthbearer.header.urlencode` at `false` and `true`. The login server refuses a client that encodes only one of the two |
 | A token for another audience; an expired token | none with a real broker | `audience`; `lifetime_ms: -60_000`, because a broker allows 30 s of clock difference |
 | Tokens of a few seconds, renewed without a failed call | `ClientAssertionKeycloakIntegrationTest#testTokenRefreshWithClientAssertion` | `lifetime_ms: 5_000`, with `sasl.login.refresh.min.period.seconds` and `sasl.login.refresh.buffer.seconds` at 0. The broker ends a session with its token, so it needs no setting |
 | A signed assertion, from a file and from a private key, with each grant | `ClientOAuthIntegrationTest#testBasicJwtBearer`, `#testBasicJwtBearer2`, `#testClientAssertionProduceConsume`, `#testClientAssertionFileBasedProduceConsume`, `#testClientAssertionAdminOperations` | `SignAssertion` for the file. The key and the grant: see below |
@@ -283,8 +284,8 @@ Rust only:
 - `SaslOAuthBearerSslEndToEndAuthorizationTest` ([below](#javas-authorization-suite)).
 
 The Rust helpers for `SetTokenSettings`, `DescribeOAuthClient`, `RotateSigningKey` and
-`SignAssertion`, and the id and the assertion algorithm of `create_oauth_client`, come with the
-first test that uses them, because the lint refuses unused code.
+`SignAssertion`, and the id, the secret and the assertion algorithm of `create_oauth_client`, come
+with the first test that uses them, because the lint refuses unused code.
 
 ### Java's authorization suite
 

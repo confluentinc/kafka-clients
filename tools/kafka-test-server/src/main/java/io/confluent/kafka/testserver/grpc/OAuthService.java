@@ -78,11 +78,7 @@ public final class OAuthService extends OAuthServiceGrpc.OAuthServiceImplBase {
 
     @Override
     public void describeOAuthClient(OAuthClientRequest request, StreamObserver<OAuthClientDescription> response) {
-        answer(response, () -> {
-            RegisteredClient client = client(request.getId());
-            return OAuthClientDescription.newBuilder()
-                    .setTokenRequests(client.requests()).setTokensIssued(client.issued()).build();
-        });
+        answer(response, () -> client(request.getId()).describe());
     }
 
     @Override

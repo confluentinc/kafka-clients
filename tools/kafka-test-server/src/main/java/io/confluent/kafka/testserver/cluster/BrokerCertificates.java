@@ -60,7 +60,7 @@ public record BrokerCertificates(String caPem, String certificatePem, String pri
      *
      * @param type what it is, such as {@code PRIVATE KEY}
      * @param content its DER encoding
-     * @return the PEM text
+     * @return the PEM text, with {@code \n} at the end of each line on every platform
      * @throws IOException if it cannot be encoded
      */
     public static String pem(String type, byte[] content) throws IOException {
@@ -68,6 +68,7 @@ public record BrokerCertificates(String caPem, String certificatePem, String pri
         try (PemWriter writer = new PemWriter(out)) {
             writer.writeObject(new PemObject(type, content));
         }
-        return out.toString();
+        // PemWriter ends the lines as the platform does. A carriage return would end a quoted JAAS value.
+        return out.toString().replace("\r\n", "\n");
     }
 }

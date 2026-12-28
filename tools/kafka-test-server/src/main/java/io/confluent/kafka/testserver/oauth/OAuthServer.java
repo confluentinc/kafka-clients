@@ -29,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import javax.net.ssl.SSLContext;
 
@@ -61,6 +63,9 @@ public final class OAuthServer {
     static final String AUDIENCE = "kafka";
 
     private static final Logger LOG = LoggerFactory.getLogger(OAuthServer.class);
+    private static final String BASIC = "Basic ";
+    // What a URL-encoded text consists of.
+    private static final Pattern ENCODED = Pattern.compile("([\\w.*~+-]|%\\p{XDigit}{2})*");
     private static final String CLIENT_CREDENTIALS = "client_credentials";
     private static final String JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer";
     private static final String CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -293,23 +298,32 @@ public final class OAuthServer {
         }
     }
 
-    // RFC 6749 wants the id and the secret URL-encoded, but Kafka's clients send them raw by default.
+    // RFC 6749 wants the id and the secret URL-encoded, but Kafka's clients send them raw by default. Both are read
+    // as sent, or both decoded: a client that encodes only one of them is refused.
     private Login basicLogin(String authorization) {
-        String[] raw = {};
-        if (authorization != null && authorization.startsWith("Basic ")) {
+        String[] sent = {};
+        if (authorization != null && authorization.regionMatches(true, 0, BASIC, 0, BASIC.length())) {
             try {
-                byte[] credentials = Base64.getDecoder().decode(authorization.substring("Basic ".length()));
-                raw = new String(credentials, StandardCharsets.UTF_8).split(":", 2);
+                byte[] credentials = Base64.getDecoder().decode(authorization.substring(BASIC.length()));
+                sent = new String(credentials, StandardCharsets.UTF_8).split(":", 2);
             } catch (IllegalArgumentException e) {
                 // Not Base64: no credentials.
             }
         }
-        if (raw.length != 2) {
+        if (sent.length != 2) {
             return new Login(null, false);
         }
-        RegisteredClient client = clients.getOrDefault(raw[0], clients.get(decode(raw[0])));
-        return new Login(client, client != null
-                && (client.secret().equals(raw[1]) || client.secret().equals(decode(raw[1]))));
+        Login raw = secretLogin(sent[0], sent[1]);
+        if (raw.proven() || !Stream.of(sent).allMatch(ENCODED.asMatchPredicate())) {
+            return raw;
+        }
+        Login decoded = secretLogin(decode(sent[0]), decode(sent[1]));
+        return decoded.proven() || raw.client() == null ? decoded : raw;
+    }
+
+    private Login secretLogin(String id, String secret) {
+        RegisteredClient client = clients.get(id);
+        return new Login(client, client != null && client.secret().equals(secret));
     }
 
     private static Map<String, String> parseForm(String body) {
@@ -327,7 +341,7 @@ public final class OAuthServer {
         try {
             return URLDecoder.decode(value, StandardCharsets.UTF_8);
         } catch (IllegalArgumentException e) {
-            // Not encoded: a raw secret with a percent sign.
+            // Not encoded: a raw scope with a percent sign.
             return value;
         }
     }
