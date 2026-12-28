@@ -25,16 +25,16 @@ namespace Confluent.Kafka.Internal.Interop;
 internal static class RecordMetadataMarshal
 {
     // The core reports the topic of the record the metadata describes unchanged, so that record's own string is the
-    // metadata's topic, with no read and no decode. A topic holding a surrogate is read from the core: an unpaired one
-    // crossed as '?', which the result shows.
-    internal static RecordMetadata CopyOut(IntPtr metadata, string recordTopic)
+    // metadata's topic, with no read and no decode. A topic holding a surrogate (`readCoreTopic`, HasSurrogate) is read
+    // from the core: an unpaired one crossed as '?', which the result shows.
+    internal static RecordMetadata CopyOut(IntPtr metadata, string recordTopic, bool readCoreTopic)
     {
         IntPtr outErr = IntPtr.Zero;
         long offset = NativeMethods.RecordMetadataOffset(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
         int partition = NativeMethods.RecordMetadataPartition(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
-        string topic = HasSurrogate(recordTopic) ? ReadTopic(metadata) : recordTopic;
+        string topic = readCoreTopic ? ReadTopic(metadata) : recordTopic;
         long timestamp = NativeMethods.RecordMetadataTimestamp(metadata, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
         int serializedKeySize = NativeMethods.RecordMetadataSerializedKeySize(metadata, ref outErr);
@@ -53,7 +53,7 @@ internal static class RecordMetadataMarshal
         return Utf8Marshal.PtrToString(topic) ?? string.Empty;
     }
 
-    private static bool HasSurrogate(string value)
+    internal static bool HasSurrogate(string value)
     {
         foreach (char c in value)
         {

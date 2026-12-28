@@ -13,12 +13,14 @@
 // limitations under the License.
 
 using System;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 using Confluent.Kafka.Common;
 using Confluent.Kafka.Common.Serialization;
+using Confluent.Kafka.Internal;
 using Confluent.Kafka.Producer;
 
 using Xunit;
@@ -121,6 +123,61 @@ public sealed class ProducerMetadataTopicTests
         Assert.NotNull(callback.Exception);
         Assert.Same(topic, callback.Metadata!.Topic());
     }
+
+    [Fact]
+    public void MockProducer_ATopicWithALoneSurrogate_ReadsTheCoresCopy_AfterACleanTopicWasMemoized()
+    {
+        MockProducer<byte[], byte[]> producer =
+            new MockProducer<byte[], byte[]>(Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+        using IDisposable teardown = TestTimeout.Disposal(producer);
+        string clean = Copy("clean-topic");
+        RecordMetadata first = null!;
+        RecordMetadata second = null!;
+        RecordMetadata third = null!;
+
+        TestTimeout.Run(() => first = producer.Send(Record(clean)).Get(), Deadline);
+        TestTimeout.Run(() => second = producer.Send(Record("t\uD800u")).Get(), Deadline);
+        TestTimeout.Run(() => third = producer.Send(Record(clean)).Get(), Deadline);
+
+        Assert.Same(clean, first.Topic());
+        Assert.Equal("t?u", second.Topic());
+        Assert.Same(clean, third.Topic());
+    }
+
+    [Fact]
+    public void TheCleanTopicMemo_IsPerProducer_AndNeverHoldsASurrogateTopic()
+    {
+        NativeProducer one = NativeProducer.CreateMock(autoComplete: true);
+        using IDisposable oneTeardown = TestTimeout.Disposal(one);
+        NativeProducer two = NativeProducer.CreateMock(autoComplete: true);
+        using IDisposable twoTeardown = TestTimeout.Disposal(two);
+        DeliveryReporter first = ReporterOf(one);
+        DeliveryReporter second = ReporterOf(two);
+        string clean = Copy("clean-topic");
+
+        Assert.False(first.TopicHasSurrogate(clean));
+        Assert.Same(clean, MemoOf(first));
+        Assert.Null(MemoOf(second));
+
+        Assert.True(first.TopicHasSurrogate("t\uD800u"));
+        Assert.True(first.TopicHasSurrogate("t\uD83D\uDE00u"));
+        Assert.Same(clean, MemoOf(first));
+
+        string other = Copy("other-topic");
+        Assert.False(second.TopicHasSurrogate(other));
+        Assert.Same(other, MemoOf(second));
+        Assert.Same(clean, MemoOf(first));
+    }
+
+    private static DeliveryReporter ReporterOf(NativeProducer producer) =>
+        (DeliveryReporter)typeof(NativeProducer)
+            .GetField("_reporter", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(producer)!;
+
+    private static string? MemoOf(DeliveryReporter reporter) =>
+        (string?)typeof(DeliveryReporter)
+            .GetField("_topicWithoutSurrogate", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(reporter);
 
     // A string of its own, so a reference check cannot pass through string interning.
     private static string Copy(string value) => new string(value.ToCharArray());

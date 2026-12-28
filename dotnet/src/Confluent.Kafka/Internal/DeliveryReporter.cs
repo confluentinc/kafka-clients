@@ -56,6 +56,11 @@ internal sealed class DeliveryReporter
     private long _handed;
     private long _finished;
 
+    // The last topic found to hold no surrogate, compared by reference, so the records of one topic string are scanned
+    // once. It only ever holds a topic already checked, so a race between completing threads costs a rescan, never a
+    // wrong answer.
+    private string? _topicWithoutSurrogate;
+
     internal DeliveryReporter(SafeProducerHandle producer, CompletionThread completion)
     {
         _producer = new WeakReference<SafeProducerHandle>(producer);
@@ -81,6 +86,23 @@ internal sealed class DeliveryReporter
     }
 
     internal void AsyncCallbackSent() => _asyncCallbackSent = true;
+
+    // Whether a record's topic holds a surrogate, so its metadata's topic must be read from the core.
+    internal bool TopicHasSurrogate(string topic)
+    {
+        if (ReferenceEquals(Volatile.Read(ref _topicWithoutSurrogate), topic))
+        {
+            return false;
+        }
+
+        if (RecordMetadataMarshal.HasSurrogate(topic))
+        {
+            return true;
+        }
+
+        Volatile.Write(ref _topicWithoutSurrogate, topic);
+        return false;
+    }
 
     // On the thread the core completes the record on. True: the caller runs it now. False: it was handed to the chain,
     // behind what runs or waits there, and the completion thread runs it.

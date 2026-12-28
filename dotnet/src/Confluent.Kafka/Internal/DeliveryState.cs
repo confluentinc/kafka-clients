@@ -499,7 +499,7 @@ internal class DeliveryState
         _failure = FailureOf(error);
         try
         {
-            _delivered = RecordMetadataMarshal.CopyOut(metadata, _topic);
+            _delivered = RecordMetadataMarshal.CopyOut(metadata, _topic, _reporter.TopicHasSurrogate(_topic));
         }
         catch (Exception unreadable)
         {
