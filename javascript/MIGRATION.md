@@ -214,7 +214,7 @@ key, which the core lists in one log line and otherwise ignores.
 | `security.protocol` | `ssl: true`, `sasl: { ... }` | `security.protocol` (`SSL`, `SASL_SSL`, ...) |
 | `ssl.ca.location` | `ssl: { ca }` | `ssl.truststore.location` (a PEM file) or `ssl.truststore.certificates` (PEM text) |
 | `ssl.certificate.location`, `ssl.key.location` | `ssl: { cert, key }` | `ssl.keystore.location` (one PEM file with the chain and the key), or `ssl.keystore.certificate.chain` and `ssl.keystore.key` |
-| `sasl.mechanisms`, `sasl.username`, `sasl.password` | `sasl: { mechanism, username, password }` | `sasl.mechanism` and `sasl.jaas.config` (`org.apache.kafka.common.security.plain.PlainLoginModule required username="..." password="...";`); the preview supports `PLAIN` only |
+| `sasl.mechanisms`, `sasl.username`, `sasl.password` | `sasl: { mechanism, username, password }` | unchanged (`sasl.mechanism`, Java's name, is read too), or Java's `sasl.jaas.config` in place of the two credential keys (`org.apache.kafka.common.security.plain.PlainLoginModule required username="..." password="...";`); the preview supports `PLAIN` only |
 | `partitioner` | `createPartitioner` | `partitioner.type` (Read this first, above) |
 | `transactional.id`, `transaction.timeout.ms` | `transactionalId`, `transactionTimeout` | `transactional.id`, `transaction.timeout.ms` |
 | `group.id` | `groupId` | `group.id`, with `group.protocol: 'consumer'` |

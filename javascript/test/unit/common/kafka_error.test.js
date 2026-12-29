@@ -65,10 +65,16 @@ test('the cause chain follows Error_source', () => {
       assert.equal(e.name, 'KafkaError');
       assert.equal(errorFfiId(e), -1);
       assert.equal(e.message, 'Failed to construct kafka producer');
-      assert.ok(e.cause instanceof ConfigError);
-      assert.equal(e.cause.name, 'ConfigError');
+      // Java's ClientUtils#createNetworkClient wraps the channel builder's failure.
+      const networkClient = e.cause;
+      assert.ok(networkClient instanceof KafkaError);
+      assert.equal(networkClient.constructor, KafkaError);
+      assert.equal(networkClient.message, 'Failed to create new NetworkClient');
+      const cause = networkClient.cause;
+      assert.ok(cause instanceof ConfigError);
+      assert.equal(cause.name, 'ConfigError');
       assert.equal(
-        e.cause.message,
+        cause.message,
         "Failed to create channel builder: Failed to open truststore file '/nonexistent/truststore.jks': " +
           'No such file or directory (os error 2)',
       );

@@ -17,28 +17,29 @@
 //!
 //! Translated from `org.apache.kafka.common.network.ReauthenticationContext`.
 
+use super::Authenticator;
 use super::NetworkReceive;
 
-/// The context in which an [`Authenticator`](super::Authenticator) is to
-/// operate when re-authenticating a channel.
+/// The context in which an [`Authenticator`] is to operate when
+/// re-authenticating a channel.
 ///
 /// Translated from `org.apache.kafka.common.network.ReauthenticationContext`.
 ///
-/// Java's context also carries the `previousAuthenticator`, because Java's
-/// `KafkaChannel` re-authenticates with a new authenticator built by its
-/// `authenticatorCreator`, which reads the original `ApiVersionsResponse` out of
-/// the previous one and closes it. This client's `KafkaChannel` holds one
-/// authenticator for the life of the channel and re-authenticates with that
-/// same instance, which already holds what Java reads from the previous one, so
-/// there is no previous authenticator to pass.
+/// The channel re-authenticates with a new authenticator, built by its
+/// authenticator creator; the context hands it the previous one, which the new
+/// one reads the original authentication's results out of and closes.
 #[doc(alias = "org.apache.kafka.common.network.ReauthenticationContext")]
 pub struct ReauthenticationContext {
+    previous_authenticator: Box<dyn Authenticator>,
     network_receive: Option<NetworkReceive>,
     reauthentication_begin_nanos: i64,
 }
 
 impl ReauthenticationContext {
     /// Creates a context.
+    ///
+    /// `previous_authenticator` is the authenticator that was previously used
+    /// to authenticate the channel.
     ///
     /// `network_receive` is the applicable [`NetworkReceive`] instance, if any.
     /// For the client side this may be a response that has been partially read,
@@ -53,8 +54,19 @@ impl ReauthenticationContext {
     /// value; its absolute value is meaningless. It defines the moment when
     /// re-authentication begins.
     #[doc(alias = "org.apache.kafka.common.network.ReauthenticationContext#ReauthenticationContext")]
-    pub fn new(network_receive: Option<NetworkReceive>, now_nanos: i64) -> Self {
-        Self { network_receive, reauthentication_begin_nanos: now_nanos }
+    pub fn new(
+        previous_authenticator: Box<dyn Authenticator>,
+        network_receive: Option<NetworkReceive>,
+        now_nanos: i64,
+    ) -> Self {
+        Self { previous_authenticator, network_receive, reauthentication_begin_nanos: now_nanos }
+    }
+
+    /// Returns the authenticator that was previously used to authenticate the
+    /// channel.
+    #[doc(alias = "org.apache.kafka.common.network.ReauthenticationContext#previousAuthenticator")]
+    pub fn previous_authenticator(&mut self) -> &mut dyn Authenticator {
+        &mut *self.previous_authenticator
     }
 
     /// Returns the applicable [`NetworkReceive`] instance, if any, taking it out
@@ -80,6 +92,6 @@ impl std::fmt::Debug for ReauthenticationContext {
                 &self.network_receive.as_ref().map(NetworkReceive::bytes_read),
             )
             .field("reauthentication_begin_nanos", &self.reauthentication_begin_nanos)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
