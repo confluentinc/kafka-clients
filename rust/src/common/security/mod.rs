@@ -21,3 +21,17 @@ pub mod scram;
 #[cfg(feature = "rustls")]
 pub(crate) mod ssl;
 pub mod token;
+
+// The JAAS login configuration. Java's classes are not
+// `@InterfaceAudience.Public`, so they are crate-private.
+pub(crate) mod jaas_config;
+pub(crate) mod jaas_context;
+mod jaas_utils;
+// Stand-ins for the JDK classes the login code calls.
+pub(crate) mod jdk;
+// SASL/PLAIN's login module.
+pub(crate) mod plain;
+
+pub(crate) use jaas_config::JaasConfig;
+pub(crate) use jaas_context::JaasContext;
+pub(crate) use jaas_utils::JaasUtils;

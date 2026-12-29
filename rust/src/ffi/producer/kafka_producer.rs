@@ -250,6 +250,8 @@ unsafe fn producer_view(self_: *const kafka_producer_KafkaProducer_t) -> *const 
 /// serializers closes them, as Java's does, without waiting for a C serializer's
 /// `close` to report.
 ///
+/// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
+///
 /// # Safety
 ///
 /// `config` must be a live handle, each serializer null or a live handle (an

@@ -448,7 +448,7 @@ keys go to all of them, and an unprefixed key that only one client knows (e.g.
 
 Five traps, all encoded in the code rather than left to be rediscovered:
 
-1. **`sasl.username` / `sasl.password` do not exist in this client.** The only
+1. **The soak does not take `sasl.username` / `sasl.password`.** Its only
    credential path is `sasl.jaas.config`, in Java JAAS form:
 
    ```

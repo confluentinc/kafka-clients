@@ -92,8 +92,8 @@ function kafkaErrorToProto(err) {
  * OffsetOutOfRangeError included, sorted, so the encoding is the same on
  * every run);
  * `bare_kafka_error`, true for a bare KafkaError (Java's KafkaException),
- * which shares -1 with UnknownServerError, an ApiError; and the cause, one
- * level deep (Java's getCause()), when it is a client error.
+ * which shares -1 with UnknownServerError, an ApiError; and the cause
+ * (Java's getCause()) with its own causes, while each is a client error.
  *
  * @param {number} code the error's FFI id
  * @param {Error} err a client error
@@ -122,15 +122,27 @@ function errorDetails(code, err) {
     }
   }
   if (isBareKafkaError(code, err)) out.bare_kafka_error = true;
-  const causeCode = errorFfiId(err.cause);
-  if (causeCode !== undefined) {
-    const cause = /** @type {Error} */ (err.cause);
-    /** @type {{code: number, message: string, bare_kafka_error?: boolean}} */
-    const proto = { code: causeCode, message: cause.message || '' };
-    if (isBareKafkaError(causeCode, cause)) proto.bare_kafka_error = true;
-    out.cause = proto;
-  }
+  const cause = causeToProto(err.cause);
+  if (cause !== undefined) out.cause = cause;
   return out;
+}
+
+/**
+ * The proto form of an error's cause and of the cause's own causes, down the
+ * chain (Java's getCause()); undefined when the cause is not a client error.
+ * @param {unknown} cause
+ * @returns {Record<string, unknown> | undefined} the proto KafkaErrorCause
+ */
+function causeToProto(cause) {
+  const code = errorFfiId(cause);
+  if (code === undefined) return undefined;
+  const error = /** @type {Error} */ (cause);
+  /** @type {Record<string, unknown>} */
+  const proto = { code, message: error.message || '' };
+  if (isBareKafkaError(code, error)) proto.bare_kafka_error = true;
+  const inner = causeToProto(error.cause);
+  if (inner !== undefined) proto.cause = inner;
+  return proto;
 }
 
 /**

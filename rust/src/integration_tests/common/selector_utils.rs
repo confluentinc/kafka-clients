@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 
 use crate::admin::AdminClientConfig;
 use crate::common::network::selectable::USE_DEFAULT_BUFFER_SIZE;
-use crate::common::network::{PlaintextChannelBuilder, SaslChannelBuilder, Selectable, Selector, SslChannelBuilder};
+use crate::common::network::{ChannelBuilders, PlaintextChannelBuilder, Selectable, Selector, SslChannelBuilder};
 use crate::common::security::auth::SecurityProtocol;
 use crate::common::security::ssl::SslFactory;
 use crate::common::utils::internals::LogContext;
@@ -65,16 +65,17 @@ pub(crate) fn protocol_selector(ctx: &TestContext) -> Selector {
             Box::new(SslChannelBuilder::new(ssl_factory(), None)),
         ),
         TestProtocol::SaslSsl => {
-            let channel_builder = SaslChannelBuilder::new(
+            let sasl_config = config.sasl_config();
+            let channel_builder = ChannelBuilders::client_channel_builder(
                 SecurityProtocol::SaslSsl,
-                config.sasl_config(),
-                Some(ssl_factory()),
+                Some(config.ssl_config()),
+                Some(sasl_config),
                 None,
                 "integration-test",
                 LogContext::empty(),
             )
             .expect("valid test SASL config");
-            Selector::with_defaults(Selector::NO_IDLE_TIMEOUT_MS, Box::new(channel_builder))
+            Selector::with_defaults(Selector::NO_IDLE_TIMEOUT_MS, channel_builder)
         },
     }
 }
