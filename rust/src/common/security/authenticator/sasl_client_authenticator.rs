@@ -874,12 +874,18 @@ impl SaslClientAuthenticator {
                 self.set_sasl_state(SaslState::Intermediate);
             },
             SaslState::Intermediate => {
-                let server_token = self.receive_token(transport).await?;
-                let no_responses_pending = match server_token {
-                    Some(server_token) => !self.send_sasl_client_token(&server_token, false, transport).await?,
-                    // I/O incomplete: return and try again.
-                    None => false,
+                // Java's selector runs this case only for a selected key, so
+                // normally once the server's token has arrived. This selector
+                // calls `prepare` on every poll pass: a pass that read no whole
+                // token returns here and tries again. Going on to the check
+                // below would complete a login without the SASL_AUTHENTICATE
+                // header before the server has answered it (PLAIN's client is
+                // complete once its token is sent), and the server's token
+                // would then be read as a Kafka response.
+                let Some(server_token) = self.receive_token(transport).await? else {
+                    return Ok(());
                 };
+                let no_responses_pending = !self.send_sasl_client_token(&server_token, false, transport).await?;
                 // For versions without SASL_AUTHENTICATE header, SASL exchange
                 // may be complete after a token is sent to server. For versions
                 // with SASL_AUTHENTICATE header, server always sends a response
@@ -1709,6 +1715,11 @@ mod tests {
         auth.authenticate_impl(&mut transport).await.unwrap();
         assert_eq!(auth.sasl_state(), SaslState::Intermediate);
 
+        // A poll pass before the server has answered changes nothing.
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        assert_eq!(auth.sasl_state(), SaslState::Intermediate);
+        assert!(!auth.complete());
+
         // Step 4: Receive SaslAuthenticateResponse
         // For PLAIN, the server sends a single success response after the token.
         // The client goes directly to Complete (no CLIENT_COMPLETE intermediate
@@ -1934,6 +1945,14 @@ mod tests {
 
         auth.authenticate_impl(&mut transport).await.unwrap();
         assert_eq!(auth.sasl_state(), SaslState::Intermediate);
+
+        // A poll pass before the server has answered. PLAIN's client is
+        // complete once its token is sent, but the login is not until the
+        // server's empty token is read: completing here would leave that token
+        // to be read as a Kafka response that no request waits for.
+        auth.authenticate_impl(&mut transport).await.unwrap();
+        assert_eq!(auth.sasl_state(), SaslState::Intermediate);
+        assert!(!auth.complete());
 
         // In legacy mode, the token was sent as raw size-prefixed bytes.
         // Now provide a raw size-prefixed empty response (server "OK").

@@ -153,6 +153,14 @@ missing static file and the allow-list check), so a later task finds them in the
 - **Re-authentication.** The new authenticator reads the previous one's original
   `ApiVersionsResponse`, as Java's `reauthenticate` does. `Box<dyn Authenticator>` can't be
   downcast today, so the trait gets a crate-private accessor for it.
+- **A poll pass without a token.** Java's selector calls `authenticate` only for a selected key,
+  so its `INTERMEDIATE` case normally runs once the server's token has arrived. This selector
+  calls `prepare` on every poll pass. So in `Intermediate` a pass that read no whole token
+  returns and tries again, and the login completes only in the pass that read the server's
+  token. Java's lines alone would complete a PLAIN login without the SASL_AUTHENTICATE header
+  (brokers before 1.0) on the next pass, because PLAIN's client is complete once its token is
+  sent. The server's empty token would then be read as a Kafka response that no request waits
+  for.
 
 ## Work, in order
 
@@ -247,7 +255,7 @@ missing static file and the allow-list check), so a later task finds them in the
 - `SaslClientAuthenticator` takes the configs, the callback handler, the subject, the service
   name and the host, as Java's constructor does. It creates its SASL client through the stand-in
   factory, passing it the callback handler and the subject, and runs `Intermediate` and
-  `ClientComplete` as Java does:
+  `ClientComplete` as Java does, except on a poll pass without a token (Design points):
   - `is_complete`, `has_initial_response` and `evaluate_challenge`;
   - `send_sasl_client_token` returning whether it sent a token;
   - the null-token `IllegalSaslStateException`;
@@ -323,6 +331,8 @@ Java. Proposed home: one crate-private module, `common::security::jdk`.
 - **New unit tests:**
   - the PLAIN client against RFC 4616's token;
   - a challenge-response run through `ClientComplete` with a test SASL client;
+  - a poll pass before the server's answer leaves the login incomplete, with and without the
+    SASL_AUTHENTICATE header;
   - re-authentication builds a new authenticator that reads the shared subject;
   - the subject, the callbacks, the SASL client, the login manager and the JAAS errors never
     print a secret, in `Debug`, `Display` or an error message.
