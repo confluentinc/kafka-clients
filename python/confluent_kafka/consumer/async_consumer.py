@@ -468,7 +468,8 @@ class AsyncConsumer(Generic[K, V], _ConsumerState):
         if self._in_callback():
             position: int = self._reentrant_use("position", partition, timeout_ms)
             return position
-        return await self._run_async(*self._position_spec(partition, timeout_ms))
+        result: int = await self._run_async(*self._position_spec(partition, timeout_ms))
+        return result
 
     async def _a_current_lag(self, topic_partition: TopicPartition) -> int | None:
         if self._in_callback():
@@ -493,7 +494,9 @@ class AsyncConsumer(Generic[K, V], _ConsumerState):
             committed: dict[TopicPartition, OffsetAndMetadata | None] = self._reentrant_use(
                 "committed", partition_list, timeout_ms)
             return committed
-        return await self._run_async(*self._committed_spec(partition_list, timeout_ms))
+        result: dict[TopicPartition, OffsetAndMetadata | None] = await self._run_async(
+            *self._committed_spec(partition_list, timeout_ms))
+        return result
 
     async def _a_partitions_for(self, topic: str, timeout: Duration = MISSING
                                 ) -> list[PartitionInfo]:
@@ -502,7 +505,9 @@ class AsyncConsumer(Generic[K, V], _ConsumerState):
         if self._in_callback():
             infos: list[PartitionInfo] = self._reentrant_use("partitions_for", topic, timeout_ms)
             return infos
-        return await self._run_async(*self._partitions_for_spec(topic, timeout_ms))
+        result: list[PartitionInfo] = await self._run_async(
+            *self._partitions_for_spec(topic, timeout_ms))
+        return result
 
     async def _a_list_topics(self, timeout: Duration = MISSING
                              ) -> dict[str, list[PartitionInfo]]:
@@ -510,7 +515,9 @@ class AsyncConsumer(Generic[K, V], _ConsumerState):
         if self._in_callback():
             topics: dict[str, list[PartitionInfo]] = self._reentrant_use("list_topics", timeout_ms)
             return topics
-        return await self._run_async(*self._list_topics_spec(timeout_ms))
+        result: dict[str, list[PartitionInfo]] = await self._run_async(
+            *self._list_topics_spec(timeout_ms))
+        return result
 
     async def _a_pause(self, partitions: Iterable[TopicPartition]) -> None:
         await self._tp_op("pause", _lib.Consumer_pause_cb, partitions)
@@ -527,7 +534,9 @@ class AsyncConsumer(Generic[K, V], _ConsumerState):
             found: dict[TopicPartition, OffsetAndTimestamp | None] = self._reentrant_use(
                 "offsets_for_times", timestamps, timeout_ms)
             return found
-        return await self._run_async(*self._offsets_for_times_spec(timestamps, timeout_ms))
+        result: dict[TopicPartition, OffsetAndTimestamp | None] = await self._run_async(
+            *self._offsets_for_times_spec(timestamps, timeout_ms))
+        return result
 
     async def _long_offsets(self, op: str, fn: Any, partitions: Iterable[TopicPartition],
                             timeout: Duration) -> dict[TopicPartition, int]:
@@ -537,7 +546,9 @@ class AsyncConsumer(Generic[K, V], _ConsumerState):
             offsets: dict[TopicPartition, int] = self._reentrant_use(op, partition_list,
                                                                       timeout_ms)
             return offsets
-        return await self._run_async(*self._long_offsets_spec(fn, partition_list, timeout_ms))
+        result: dict[TopicPartition, int] = await self._run_async(
+            *self._long_offsets_spec(fn, partition_list, timeout_ms))
+        return result
 
     async def _a_beginning_offsets(self, partitions: Iterable[TopicPartition],
                                    timeout: Duration = MISSING
