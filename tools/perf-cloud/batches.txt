@@ -53,6 +53,11 @@ dotnet-producer-2  dotnet  producer-max-1kb-36p-idempotent producer-max-1kb-200p
 dotnet-consumer-1  dotnet  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-36p-librdkafka-poll consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-100b-36p consumer-max-1kb-200p
 dotnet-consumer-2  dotnet  consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy consumer-fixed-350k-1kb-200p consumer-fixed-600-500kb-200p
 
+# EXPERIMENT (M27, not for merging): the .NET keyed producer test with the default
+# 32 MiB buffer.memory and with 256 MiB, one after another on the same cluster, to see
+# whether the sync Rust-core arm's latency tail at the unbounded rate goes with more memory.
+dotnet-key100b-bufmem  dotnet  producer-max-1kb-200p-key100b producer-max-1kb-200p-key100b-bufmem256
+
 # The C harnesses on the Rust client's C bindings and on librdkafka (the c
 # group), on Rust GA tests: the producer at a high fixed rate, at peak, with
 # lz4 and with keyed records, 4 tests; the consumer at 300k msg/s on 36 and
