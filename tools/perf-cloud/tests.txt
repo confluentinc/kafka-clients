@@ -150,9 +150,9 @@ producer-max-1kb-200p-acks1  rust,python,dotnet,javascript  PARTITIONS=200 VALUE
 # Producer, transactions: one transactional producer, unbounded 1 KiB values,
 # 100, 1,000 and 10,000 records per transaction, and 1,000 with half the
 # transactions aborted. The plan gives no rate, so they run unbounded.
-txn-max-1kb-200p-100rpt            python,dotnet,javascript       WORKLOAD=transactional PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 RECORDS_PER_TRANSACTION=100 NUM_TRANSACTIONAL_PRODUCERS=1
+txn-max-1kb-200p-100rpt            rust,python,dotnet,javascript  WORKLOAD=transactional PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 RECORDS_PER_TRANSACTION=100 NUM_TRANSACTIONAL_PRODUCERS=1
 txn-max-1kb-200p-1000rpt           rust,python,dotnet,javascript  WORKLOAD=transactional PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 RECORDS_PER_TRANSACTION=1000 NUM_TRANSACTIONAL_PRODUCERS=1
-txn-max-1kb-200p-10000rpt          python,dotnet,javascript       WORKLOAD=transactional PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 RECORDS_PER_TRANSACTION=10000 NUM_TRANSACTIONAL_PRODUCERS=1
+txn-max-1kb-200p-10000rpt          rust,python,dotnet,javascript  WORKLOAD=transactional PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 RECORDS_PER_TRANSACTION=10000 NUM_TRANSACTIONAL_PRODUCERS=1
 txn-max-1kb-200p-1000rpt-abort50   rust,python,dotnet,javascript  WORKLOAD=transactional PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0 BATCH_SIZE=1024 RECORDS_PER_TRANSACTION=1000 NUM_TRANSACTIONAL_PRODUCERS=1 ABORT_RATE=0.5
 
 # The JavaScript group's transactions beyond the other groups' (the test plan's
@@ -171,17 +171,17 @@ producer-max-100kb-200p  rust,python,dotnet,javascript  PARTITIONS=200 VALUE_SIZ
 
 # The large-message producer test: unbounded 500 KiB values (512000 B), the
 # producer side of consumer-fixed-600-500kb-200p.
-producer-max-500kb-200p  dotnet  PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=0 BATCH_SIZE=1024
+producer-max-500kb-200p  rust,python,dotnet  PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=0 BATCH_SIZE=1024
 
 # Rust GA consumer, read as produced with the client defaults: 300 MB/s and
 # 5 MB/s of 1 KiB values into 36 and 200 partitions, 100 KiB values at 250
 # msg/s (~25 MB/s), and 300 MB/s of 10 KiB values per codec. The 5 MB/s
-# tests are the Python Preview's too.
+# tests are the Python Preview's too, and the 100 KiB one every group's.
 consumer-fixed-300k-1kb-36p         rust,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=300000
 consumer-fixed-300k-1kb-200p        rust,dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=300000
 consumer-fixed-5k-1kb-36p           rust,python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=5000
 consumer-fixed-5k-1kb-200p          rust,python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=5000
-consumer-fixed-250-100kb-36p        rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=102400 LIMIT_RPS=250
+consumer-fixed-250-100kb-36p        rust,python,dotnet  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=102400 LIMIT_RPS=250
 consumer-fixed-30k-10kb-36p-gzip    rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=gzip
 consumer-fixed-30k-10kb-36p-lz4     rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=lz4
 consumer-fixed-30k-10kb-36p-zstd    rust  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=30000 COMPRESSION_TYPE=zstd
@@ -197,8 +197,8 @@ consumer-fixed-30k-10kb-36p-snappy  rust  WORKLOAD=consumer PARTITIONS=36 VALUE_
 # ~7 times the ~212k msg/s Python sync (Rust) consumed on m8i.4xlarge.
 consumer-fixed-150k-1kb-36p         python         WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=150000
 consumer-fixed-150k-1kb-200p        python         WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=150000
-consumer-fixed-500-10kb-36p         python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=500
-consumer-fixed-500-10kb-200p        python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=10240 LIMIT_RPS=500
+consumer-fixed-500-10kb-36p         rust,python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=500
+consumer-fixed-500-10kb-200p        rust,python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=10240 LIMIT_RPS=500
 consumer-fixed-150k-100b-36p        python         WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=100 LIMIT_RPS=150000
 consumer-fixed-150k-100b-200p       python         WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=100 LIMIT_RPS=150000
 consumer-fixed-15k-10kb-36p-gzip    python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=10240 LIMIT_RPS=15000 COMPRESSION_TYPE=gzip
@@ -215,28 +215,34 @@ consumer-fixed-150k-1kb-36p-librdkafka-poll  python         WORKLOAD=consumer PA
 consumer-fixed-150k-1kb-36p-fetch-tuned   python         WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=150000 FETCH_MIN_BYTES=4194304 MAX_PARTITION_FETCH_BYTES=4194304 MAX_POLL_RECORDS=4500 LIBRDKAFKA_BATCH=4000
 consumer-fixed-150k-1kb-200p-fetch-tuned  python         WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=150000 FETCH_MIN_BYTES=4194304 MAX_PARTITION_FETCH_BYTES=4194304 MAX_POLL_RECORDS=4500 LIBRDKAFKA_BATCH=4000
 
-# The .NET consumer, read as produced at 300k msg/s, twice the Python Preview's
-# 150k (the Python clients cannot read much more; the .NET clients keep up at
-# 300k and 350k with a p99 under 35 ms, the stock load generator tops out near
-# 444k msg/s). Same shapes as the Python Preview tests above: 100 B values
+# The .NET consumer, and the Rust group's, read as produced at 300k msg/s,
+# twice the Python Preview's 150k (the Python clients cannot read much more;
+# the .NET clients keep up at 300k and 350k with a p99 under 35 ms, the stock
+# load generator tops out near 444k msg/s). Same shapes as the Python Preview tests above: 100 B values
 # (30 MB/s) into 36 and 200 partitions, the librdkafka clients polling one
 # record at a time into 36 partitions, and the fetch-tuned pair.
-consumer-fixed-300k-100b-36p                 dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=100 LIMIT_RPS=300000
-consumer-fixed-300k-100b-200p                dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=100 LIMIT_RPS=300000
-consumer-fixed-300k-1kb-36p-librdkafka-poll  dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=300000 LIBRDKAFKA_BATCH=0
-consumer-fixed-300k-1kb-36p-fetch-tuned      dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=300000 FETCH_MIN_BYTES=4194304 MAX_PARTITION_FETCH_BYTES=4194304 MAX_POLL_RECORDS=4500 LIBRDKAFKA_BATCH=4000
-consumer-fixed-300k-1kb-200p-fetch-tuned     dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=300000 FETCH_MIN_BYTES=4194304 MAX_PARTITION_FETCH_BYTES=4194304 MAX_POLL_RECORDS=4500 LIBRDKAFKA_BATCH=4000
+consumer-fixed-300k-100b-36p                 rust,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=100 LIMIT_RPS=300000
+consumer-fixed-300k-100b-200p                rust,dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=100 LIMIT_RPS=300000
+consumer-fixed-300k-1kb-36p-librdkafka-poll  rust,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=300000 LIBRDKAFKA_BATCH=0
+consumer-fixed-300k-1kb-36p-fetch-tuned      rust,dotnet,javascript  WORKLOAD=consumer PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=300000 FETCH_MIN_BYTES=4194304 MAX_PARTITION_FETCH_BYTES=4194304 MAX_POLL_RECORDS=4500 LIBRDKAFKA_BATCH=4000
+consumer-fixed-300k-1kb-200p-fetch-tuned     rust,dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=300000 FETCH_MIN_BYTES=4194304 MAX_PARTITION_FETCH_BYTES=4194304 MAX_POLL_RECORDS=4500 LIBRDKAFKA_BATCH=4000
 
 # The single 350k msg/s test (~342 MB/s of 1 KiB values, 200 partitions), the
-# highest rate the .NET clients are run at.
-consumer-fixed-350k-1kb-200p  dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=350000
+# highest fixed rate the .NET clients are run at. The Rust group runs it too.
+consumer-fixed-350k-1kb-200p  rust,dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=350000
 
 # The unbounded consumer test: the load generator produces as fast as it can
 # (~444k msg/s with the stock tool) and the consumers read as fast as they can,
 # so they may fall behind and the end-to-end latency grows. It measures the
 # consumers' peak read throughput, not latency. Only the Python, .NET and
 # JavaScript clients, whose warmup is timed.
-consumer-max-1kb-200p  dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0
+consumer-max-1kb-200p  python,dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=0
+
+# The Rust group's form of it. Its harnesses count the warmup in records at the
+# test's rate, so they need one: 450k msg/s is just above what the load
+# generator reaches, so it produces as fast as it can here too, and the report
+# may say that the load fell short of its rate.
+consumer-fixed-450k-1kb-200p  rust  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=1024 LIMIT_RPS=450000
 
 # consumer-max-1kb-200p on a topic filled before each client starts: how fast a
 # client catches up on stored records, where the test above has it read them as
@@ -262,4 +268,4 @@ consumer-fixed-100k-100b-200p  javascript  WORKLOAD=consumer PARTITIONS=200 VALU
 # The large-message anchor: 500 KiB values (512000 B) at 600 msg/s (~300 MB/s,
 # the byte rate of the 300k msg/s 1 KiB anchors) into 200 partitions, read as
 # they are produced with the client defaults.
-consumer-fixed-600-500kb-200p  dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=600
+consumer-fixed-600-500kb-200p  rust,python,dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=600
