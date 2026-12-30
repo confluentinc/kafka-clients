@@ -151,7 +151,7 @@ build-dotnet: rust-lib
 #
 # DOTNET_TEST_FILTER, empty by default, is a `dotnet test --filter` expression for
 # the test line. test-dotnet-macos below sets it to leave the
-# integration tests out, as the macOS bindings job runs only Python's unit tests. The
+# integration tests out, as Python's macOS job runs only its unit tests. The
 # test selection's `dotnet.solution` narrows it further. The build always runs.
 DOTNET_TEST_FILTER ?=
 

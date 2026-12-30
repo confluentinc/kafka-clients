@@ -113,7 +113,7 @@ make test                 # test-unit, then test-integration
 make test-unit            # ctest only
 make test-integration     # gRPC server + the __grpc_c arm (needs gRPC C++ and a JDK)
 make test-integration-ssl # the same over SSL (also -sasl-ssl)
-make verify               # what CI runs on Linux
+make verify               # what CI runs on Linux; verify-macos on macOS
 make producer-perf-test   # env-driven benchmark on the release library (needs a broker)
 make grpc-native          # the gRPC server
 make clean
