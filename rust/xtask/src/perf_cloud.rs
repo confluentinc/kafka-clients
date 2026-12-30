@@ -1235,18 +1235,7 @@ impl PerfTest {
         // Every producing client queues at most the plan's buffer.memory unless
         // the test says otherwise; the harnesses leave it unset by default.
         if PRODUCING.contains(&self.workload) && self.setting("BUFFER_MEMORY").is_none() {
-            // EXPERIMENT (M27, not for merging): the .NET arms get 256 MiB, room for a
-            // full 1 MiB batch on each of 200 partitions, to see whether the sync
-            // Rust-core arm's latency tail at the unbounded rate goes with more memory.
-            let mib = if matches!(
-                arm,
-                Arm::DotnetSyncRust | Arm::DotnetSyncLibrdkafka | Arm::DotnetAsyncRust | Arm::DotnetAsyncLibrdkafka
-            ) {
-                256
-            } else {
-                PLAN_BUFFER_MEMORY_MIB
-            };
-            env.push(("BUFFER_MEMORY".to_string(), mib.to_string()));
+            env.push(("BUFFER_MEMORY".to_string(), PLAN_BUFFER_MEMORY_MIB.to_string()));
         }
         // The Python and .NET harnesses' librdkafka backends read
         // MAX_POLL_RECORDS as their batch only (librdkafka has no
