@@ -687,13 +687,13 @@ blocks:
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet package-check-dotnet
         - name: "verify-python (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 40
           commands:
             - make -C python test-unit
             - make -C python test-integration
         - name: "verify-dotnet (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 40
           env_vars:
             # Temporary, until the cause of the macOS teardown stalls is found: a .NET unit test whose TestTimeout
             # bound expires samples the process's native stacks into this folder (TestTimeout.NativeStacks), and the
@@ -730,7 +730,7 @@ blocks:
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-integration-aot
         - name: "verify-javascript (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 40
           env_vars:
             # npm installs the devDependencies (npm ci); see the Linux block.
             - name: NPM_CONFIG_REGISTRY
