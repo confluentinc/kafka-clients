@@ -22,7 +22,7 @@ namespace Confluent.Kafka.Performance.Tests;
 
 /// <summary>
 /// The rate limiter (<c>LIMIT_RPS</c>, zero or less meaning max rate), as Python's <c>pacing_wait_s</c>: every
-/// <c>max(floor(LIMIT_RPS / 10), 1)</c> sends the sender sleeps until the cumulative deadline
+/// <c>max(floor(LIMIT_RPS / 1000), 1)</c> sends the sender sleeps until the cumulative deadline
 /// <c>first send + sends / LIMIT_RPS</c>, and after the last send it waits for what the run still owes, off the
 /// checkpoint.
 /// </summary>
@@ -30,13 +30,13 @@ namespace Confluent.Kafka.Performance.Tests;
 public sealed class PacingTests
 {
     [Theory]
-    [InlineData(500000, 50000)]
-    [InlineData(333333, 33333)]
-    [InlineData(20, 2)]
-    [InlineData(19, 1)]
+    [InlineData(500000, 500)]
+    [InlineData(333333, 333)]
+    [InlineData(2000, 2)]
+    [InlineData(1999, 1)]
     [InlineData(5, 1)]
     [InlineData(1, 1)]
-    public void Checkpoint_IsATenthOfTheRate_ButNeverBelowOne(int limitRps, long expected)
+    public void Checkpoint_IsAThousandthOfTheRate_ButNeverBelowOne(int limitRps, long expected)
     {
         Apply(limitRps: limitRps.ToString(CultureInfo.InvariantCulture));
 
@@ -82,38 +82,38 @@ public sealed class PacingTests
     [Fact]
     public void Wait_IsOnlyAtACheckpoint_UntilTheCumulativeDeadline()
     {
-        Apply(limitRps: "1000");
+        Apply(limitRps: "100000");
         ProducerBenchmarkConfig config = ProducerBenchmarkConfig.FromEnv();
 
         Assert.Equal(0.0, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 99, elapsedSeconds: 0.0));
 
-        Assert.Equal(0.05, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 100, elapsedSeconds: 0.05), 9);
+        Assert.Equal(0.0005, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 100, elapsedSeconds: 0.0005), 9);
 
-        Assert.True(ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 200, elapsedSeconds: 0.25) <= 0.0);
+        Assert.True(ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 200, elapsedSeconds: 0.0025) <= 0.0);
 
-        Assert.Equal(0.05, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 300, elapsedSeconds: 0.25), 9);
+        Assert.Equal(0.0005, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 300, elapsedSeconds: 0.0025), 9);
     }
 
     [Fact]
-    public void Wait_HonoursARateThatIsNotAMultipleOfTen()
+    public void Wait_HonoursARateThatIsNotAMultipleOfAThousand()
     {
         Apply(limitRps: "333333");
         ProducerBenchmarkConfig config = ProducerBenchmarkConfig.FromEnv();
 
-        Assert.Equal(33_333.0 / 333_333.0, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 33_333, elapsedSeconds: 0.0), 12);
+        Assert.Equal(333.0 / 333_333.0, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 333, elapsedSeconds: 0.0), 12);
     }
 
     [Fact]
     public void FinalWait_IsOffTheCheckpoint_ForWhatTheRunStillOwes()
     {
-        Apply(limitRps: "1000");
+        Apply(limitRps: "100000");
         ProducerBenchmarkConfig config = ProducerBenchmarkConfig.FromEnv();
 
-        Assert.Equal(0.0, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 150, elapsedSeconds: 0.1));
+        Assert.Equal(0.0, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 150, elapsedSeconds: 0.001));
 
-        Assert.Equal(0.05, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 150, elapsedSeconds: 0.1, final: true), 9);
+        Assert.Equal(0.0005, ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 150, elapsedSeconds: 0.001, final: true), 9);
 
-        Assert.True(ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 150, elapsedSeconds: 0.2, final: true) <= 0.0);
+        Assert.True(ProducerBenchmark.PacingWaitSeconds(config, messagesSent: 150, elapsedSeconds: 0.002, final: true) <= 0.0);
     }
 
     [Fact]

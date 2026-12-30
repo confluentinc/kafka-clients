@@ -52,7 +52,7 @@ public sealed class ProducerBenchmarkConfig
 
     public int? LimitRps { get; private set; }
 
-    public long PacingCheckpoint => LimitRps is int rps ? Math.Max(rps / 10, 1) : 0;
+    public long PacingCheckpoint => LimitRps is int rps ? Math.Max(rps / 1000, 1) : 0;
 
     public string ResultsFile { get; private set; } = "results.json";
 

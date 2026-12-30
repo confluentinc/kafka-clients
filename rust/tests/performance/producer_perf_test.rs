@@ -906,15 +906,15 @@ async fn producer_perf_test() {
 
     // -- send loop --
     // Rate limiting: pace against the exact rate `r = LIMIT_RPS`. Every
-    // `max(floor(r / 10), 1)` messages (~100 ms worth, matching the C harness's
-    // checkpoint_interval = LIMIT_RPS / 10), sleep until `start + sent / r`.
+    // `max(floor(r / 1000), 1)` messages (~1 ms worth, matching the C harness's
+    // checkpoint_interval), sleep until `start + sent / r`.
     // The deadline is derived from the cumulative count rather than advanced by
-    // a fixed 100 ms per checkpoint, so rates that are not a multiple of 10 are
+    // a fixed 1 ms per checkpoint, so rates that are not a multiple of 1000 are
     // honoured exactly. Whole-second pacing would burst a full second's quota
     // into the accumulator (overrunning buffer.memory at high rates) and measure
     // burst queueing rather than steady-state latency.
     let rate = config.limit_rps as f64;
-    let rate_checkpoint = ((rate / 10.0).floor() as u64).max(1);
+    let rate_checkpoint = ((rate / 1000.0).floor() as u64).max(1);
 
     // Completion runs in each record's delivery callback, fired at ack time by
     // `complete_future_and_fire_callbacks` on the producer's own task, as the C

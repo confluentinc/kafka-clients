@@ -248,16 +248,16 @@ public class ProducerPerformanceTest {
 
             long beforeMs = System.currentTimeMillis();
             long firstMessageNs = System.nanoTime();
-            // Pace in ~100 ms windows: every max(floor(LIMIT_RPS / 10), 1)
+            // Pace in ~1 ms windows: every max(floor(LIMIT_RPS / 1000), 1)
             // messages, sleep until the deadline derived from the cumulative
             // count (start + messagesSent / LIMIT_RPS), matching the C, Rust and
             // Python harnesses. Deriving the deadline from the count (rather
-            // than adding a fixed 100 ms per checkpoint) keeps the rate exact
-            // for rates that are not a multiple of 10. Whole-second pacing would
+            // than adding a fixed 1 ms per checkpoint) keeps the rate exact
+            // for rates that are not a multiple of 1000. Whole-second pacing would
             // burst a full second's quota into the accumulator and measure burst
             // queueing rather than steady-state latency.
             double rateRps = (double) LIMIT_RPS;
-            long rateCheckpoint = Math.max((long) Math.floor(rateRps / 10.0), 1L);
+            long rateCheckpoint = Math.max((long) Math.floor(rateRps / 1000.0), 1L);
             metrics.measurementStartMs = beforeMs;
 
             System.out.println("Starting measured interval at " + beforeMs + " ms: " + Instant.now());

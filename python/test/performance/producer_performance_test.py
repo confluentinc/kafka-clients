@@ -715,16 +715,16 @@ def print_measurement_summary(completed_messages, total_latency_ns,
 def pacing_wait_s(messages_sent, first_message_time, final=False):
     """Seconds to sleep after ``messages_sent`` measured messages (<= 0 = none).
 
-    Every ``max(floor(limit_rps / 10), 1)`` messages (~100 ms of traffic) the
+    Every ``max(floor(limit_rps / 1000), 1)`` messages (~1 ms of traffic) the
     sender sleeps until ``first_message_time + messages_sent / limit_rps``. The
     deadline is derived from the cumulative count rather than stepped by a fixed
-    100 ms per checkpoint, so rates that are not a multiple of 10 are honoured
+    1 ms per checkpoint, so rates that are not a multiple of 1000 are honoured
     exactly. ``final`` (after the last send) waits off the checkpoint too, as
     the C harness does: without it a fast client ends a counted run early and
     overstates throughput. Unlimited (``limit_rps`` unset) never waits."""
     if not limit_rps:
         return 0.0
-    checkpoint = max(limit_rps // 10, 1)
+    checkpoint = max(limit_rps // 1000, 1)
     if not final and messages_sent % checkpoint != 0:
         return 0.0
     deadline_ns = first_message_time + messages_sent * 1e9 / limit_rps
@@ -891,7 +891,7 @@ def main(v2=False):
 
             before_ms = int(time.time() * 1000)
             first_message_time = time.perf_counter_ns()
-            # Pace in ~100 ms windows: every max(floor(limit_rps / 10), 1)
+            # Pace in ~1 ms windows: every max(floor(limit_rps / 1000), 1)
             # messages, sleep until first_message_time + messages_sent /
             # limit_rps (see pacing_wait_s), matching the C, Rust and Java
             # harnesses. Whole-second pacing would burst a full second's quota
@@ -1089,7 +1089,7 @@ async def async_main():
 
             before_ms = int(time.time() * 1000)
             first_message_time = time.perf_counter_ns()
-            # Pace in ~100 ms windows: every max(floor(limit_rps / 10), 1)
+            # Pace in ~1 ms windows: every max(floor(limit_rps / 1000), 1)
             # messages, sleep until first_message_time + messages_sent /
             # limit_rps (see pacing_wait_s), matching the C, Rust and Java
             # harnesses. Whole-second pacing would burst a full second's quota

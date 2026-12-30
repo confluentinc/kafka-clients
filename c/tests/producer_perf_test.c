@@ -898,7 +898,9 @@ static void run_test() {
     bool warmup_succeeded = true;
 
     if (LIMIT_RPS > 0) {
-        checkpoint_interval = LIMIT_RPS / 10;
+        // ~1 ms windows, so a capped run measures steady-state latency, not the
+        // queueing of a 100 ms burst.
+        checkpoint_interval = LIMIT_RPS / 1000 > 0 ? LIMIT_RPS / 1000 : 1;
         limit_rpns = LIMIT_RPS / 1e9;
         next_checkpoint = checkpoint_interval;
     }
