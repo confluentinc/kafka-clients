@@ -1,0 +1,20 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M javascript/bench/README.md",
+    "M javascript/bench/transactional_producer_performance_test.js"
+  ],
+  "created": 1798662197,
+  "head": "bfef54218b9529e2ffa3e9fd1861d6459b643f04",
+  "merge_base": "40d05f89ff3e9a6e1d31bc3fd69ab6e8475667db",
+  "reasons": {
+    "rust.xtask": "Unit tests in rust/xtask/src/perf_cloud.rs read javascript/bench/transactional_producer_performance_test.js, checking the environment variables it reads against HARNESS_VARS and the client name it reports."
+  },
+  "rust": {
+    "xtask": [
+      "perf_cloud::tests::"
+    ]
+  },
+  "tree": "78e5f9b0033e4401390354f3f99d46d95750dcaa",
+  "version": 2
+}
