@@ -151,7 +151,8 @@ build-dotnet: rust-lib
 #
 # DOTNET_TEST_FILTER, empty by default, is a `dotnet test --filter` expression for
 # the test line. test-dotnet-macos below sets it to leave the
-# integration tests out. The test selection's `dotnet.solution` narrows it further. The build always runs.
+# integration tests out. The test selection's `dotnet.solution` narrows it
+# further. The build always runs.
 DOTNET_TEST_FILTER ?=
 
 # The Kafka test server is for the integration tests, so it is built only when no
@@ -162,8 +163,7 @@ test-dotnet: build-dotnet
 	$(MAKE) test-soak-dotnet
 
 # test-dotnet without the integration tests (the unit and soak tests still run),
-# for macOS, where Python's job also runs only its unit tests: this binding's
-# own broker-backed tests run on Linux and Windows.
+# for macOS: this binding's own broker-backed tests run on Linux and Windows.
 test-dotnet-macos:
 	$(MAKE) DOTNET_TEST_FILTER='FullyQualifiedName!~Confluent.Kafka.IntegrationTests' test-dotnet
 
@@ -320,8 +320,8 @@ test-verifiable-clients-dotnet: build-dotnet
 # on net10.0 and as a .NET 8 application (net8.0, run on .NET 10, which loads the
 # package's netstandard2.0 assembly) (.semaphore/test-nupkg.sh --smoke): what the release's
 # package verification runs, less the unit tests against the package, the Linux
-# distribution containers and the self-contained publish. CI runs it in the
-# macOS verify-dotnet job. The version is <Version> in Directory.Build.props;
+# distribution containers and the self-contained publish. CI runs it on macOS
+# (`grep -n package-check-dotnet .semaphore/semaphore.yml`). The version is <Version> in Directory.Build.props;
 # `dotnet pack` without the scripts fails, as the package needs its natives.
 # ---------------------------------------------------------------------------
 PACKAGE_DIR := $(REPO_ROOT)/dotnet/artifacts/package

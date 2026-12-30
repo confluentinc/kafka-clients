@@ -1971,8 +1971,8 @@ multilanguage arms with the .NET gRPC server as a native process, the admin exam
 broker, and the perf stage. CI runs it on Linux as three jobs, `make -C dotnet verify-except-grpc-arm` the plaintext gRPC arm `make -C dotnet test-integration`
 and the admin examples `make -C dotnet test-examples-integration-dotnet`, and runs the arms again over
 SSL, over SASL_SSL and against the Native AOT server (`test-integration-aot`). On macOS, CI runs
-`make -C dotnet test-dotnet-macos` (the unit and soak tests, without the integration tests) and the plaintext gRPC arm in one job, and
-the Native AOT arm in another, with no perf stage. On
+`make -C dotnet test-dotnet-macos` (the unit and soak tests, without the integration tests) and the
+plaintext gRPC arm in one job, and the Native AOT check and arm in another, with no perf stage. On
 Windows, `.semaphore/verify-dotnet-windows.ps1` runs one suite per job: on x64 the unit tests of each
 library build, the Native AOT check, the integration tests and the plaintext gRPC arm, and on x86 the
 unit tests only. The arms skip no test. The gRPC server's own unit tests are a local

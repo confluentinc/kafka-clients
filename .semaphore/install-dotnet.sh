@@ -53,10 +53,10 @@ retry "${INSTALL_SCRIPT}" --channel 10.0 --install-dir "${DOTNET_ROOT}"
 # Semaphore runs a job's prologue + job `commands:` in ONE persistent shell
 # session, but this script executes in a child subshell, so any `export` here
 # would die on return and never reach the job's later `make -C dotnet ...`
-# commands. The SDK env is therefore set by
-# top-level `export` commands in each such job's own `commands:`
-# (`.semaphore/semaphore.yml`, right after this script runs), which mutate
-# that shared session directly. This matches the
+# commands. Whatever runs next sets the SDK env itself: top-level `export`
+# commands in the job's own `commands:` (`.semaphore/semaphore.yml`, right
+# after this script runs), which mutate that shared session directly, or the
+# script the job calls next. This matches the
 # confluent-kafka-dotnet precedent, whose .semaphore/semaphore.yml sets
 # DOTNET_ROOT/PATH/DOTNET_MULTILEVEL_LOOKUP as top-level job commands and writes
 # no profile file. Keep the install dir here (${DOTNET_ROOT}) identical to the

@@ -38,15 +38,9 @@ name: build-test-release
 #      Docker. So are those of the Node.js client's own broker-backed tests
 #      (javascript/test/with_test_server.js).
 #   2. "Verify Rust and language bindings (macOS arm64)" -- native Rust unit +
-#      integration + perf on s1-macos-15-arm64-8, and one job per binding,
-#      each running the binding's unit tests, then the gRPC multilanguage arm,
-#      which tests the macOS build of the binding: verify-c (ctest, plus the
-#      .NET package check), verify-python (pytest test/unit), verify-dotnet
-#      (dotnet test, net10.0, against the library's net10.0 and netstandard2.0
-#      builds) and verify-javascript (Jest's unit and memory projects). A
-#      second .NET job runs the Native AOT check and the .NET arms against a
-#      Native AOT build of the server. Grpc.Tools has no macOS arm64 protoc and
-#      runs its macosx_x64 one under Rosetta 2.
+#      integration + perf, and for each binding its unit tests, then the gRPC
+#      multilanguage arm, which tests the macOS build of the binding. The .NET
+#      package check and Native AOT check run here too; see the block's comment.
 #   3. "Rust additional checks (Linux amd64)" -- one job each: the rustdoc of
 #      every workspace crate with warnings denied, plus clippy and the
 #      trust-store tests over the default features (doc-check); format-check, check-generated, the custom lint
@@ -616,15 +610,11 @@ blocks:
 
   - name: "Verify Rust and language bindings (macOS arm64)"
     # verify-rust runs the native Rust unit, integration and perf tests
-    # (`make -C rust verify-macos`). Each binding has one job, which runs its
-    # unit tests, then its plaintext gRPC multilanguage arm, and is named after
-    # the arm: C's ctest suite and __grpc_c (`make -C c verify-macos`), then the
-    # .NET package check, which packs the NuGet package with this machine's
-    # native library and installs it into a fresh project and needs no broker;
-    # pytest test/unit and __grpc_python; the .NET unit and soak tests and
-    # __grpc_dotnet; and Jest's unit and memory projects and __grpc_js. The .NET
-    # gRPC-arm jobs set MACOS_ENSURE_ROSETTA, because building the native .NET
-    # server runs Grpc.Tools' macosx_x64 protoc under Rosetta 2.
+    # (`make -C rust verify-macos`). Each binding's job runs its unit tests, then
+    # its plaintext gRPC multilanguage arm, and is named after the arm. The C job
+    # also runs the .NET package check. The .NET gRPC-arm jobs set
+    # MACOS_ENSURE_ROSETTA, because building the native .NET server runs
+    # Grpc.Tools' macosx_x64 protoc under Rosetta 2.
     # "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm" runs the
     # Native AOT check (make -C dotnet test-aot-dotnet), then the .NET arms
     # against a Native AOT build of the server and binding (make -C dotnet
@@ -748,9 +738,6 @@ blocks:
           commands:
             - sem-version node 22
             - node --version && npm --version
-            # The build's devDependencies (typescript and @types/node, which compile
-            # src/**/*.ts -> dist/) and the arm's @grpc/grpc-js and @grpc/proto-loader,
-            # from package-lock.json.
             - (cd javascript && npm ci --no-audit --no-fund)
             - make test-javascript-macos
             - make test-integration-javascript
