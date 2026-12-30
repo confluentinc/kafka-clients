@@ -145,6 +145,7 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
 | records a read | `max.poll.records` (500) | `js.consumer.max.batch.size`, `MAX_POLL_RECORDS` (500), or `LIBRDKAFKA_BATCH` | one partition's fetch |
 | `fetch.max.wait.ms` | its default, 500 | librdkafka's, 500 | `maxWaitTimeInMs` 500 (KafkaJS's default is 5,000) |
 | `fetch.max.bytes` | its default, 50 MiB | librdkafka's, 50 MiB | `maxBytes` 50 MiB (KafkaJS's default is 10 MiB) |
+| `receive.buffer.bytes` | -1, the system's choice (its default is 64 KiB) | librdkafka's default, the system's choice | Node's, the system's choice |
 | offset commits | auto-commit every 5 s | auto-commit every 5 s | the harness commits every 5 s |
 | retries | client default | librdkafka's default | 120, as the producer's (KafkaJS's consumer default is 5) |
 | start | `latest` | `latest` | `fromBeginning: false` |
