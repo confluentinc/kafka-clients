@@ -55,6 +55,10 @@ function producerConfig(c, transactional) {
     // incremental append has to start over (KAFKA-21470), so `incremental`
     // is a test of its own.
     conf['buffer.memory.allocation.strategy'] = c.bufferMemoryAllocationStrategy || 'full';
+    // The system sizes the socket's send buffer, as it does for the other two
+    // clients. At the default, Java's 128 KiB, a 1 MiB batch takes several
+    // network round trips.
+    conf['send.buffer.bytes'] = '-1';
   }
   conf['batch.size'] = String(c.batchSize);
   conf['max.request.size'] = String(c.maxRequestSize);

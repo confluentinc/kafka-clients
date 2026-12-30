@@ -68,6 +68,7 @@ gets the closest equivalent, listed here. Unset settings keep each client's defa
 | `buffer.memory.allocation.strategy` (`full`; the keyed test `incremental`) | its own | none: librdkafka reserves no batch | the accumulator's |
 | `max.in.flight.requests.per.connection` | its default, 5 | librdkafka's default, as the Python and .NET librdkafka arms | 5 drains per broker, KafkaJS's `maxInFlightRequests` 5 |
 | partitioner | the client's (CRC-32, sticky null keys) | `consistent_random`, librdkafka's default | murmur2 for keys, sticky null keys switched as KIP-794 does |
+| `send.buffer.bytes` | -1, the system's choice (its default is 128 KiB); not in the transactional test | librdkafka's default, the system's choice | Node's, the system's choice |
 | retries | client default | librdkafka's default | 120 retries from 100 ms to 1 s, about Java's two minutes |
 | compression | its own | its own | `kafkajs-snappy`, `kafkajs-lz4` and `@kafkajs/zstd` at level 3 (gzip is built in) |
 | a record's send | `await send({ record, callback })`, which resolves at the hand-over | one `send({ topic, messages: [record] })`, not awaited | appended to the accumulator |
