@@ -1232,6 +1232,18 @@ impl PerfTest {
         {
             env.push(("MAX_IN_FLIGHT".to_string(), PLAN_LIBRDKAFKA_MAX_IN_FLIGHT.to_string()));
         }
+        // EXPERIMENT (M27, not for merging): the Java-design producers (Rust, Java and
+        // the .NET arms on the Rust core) get 50 requests in flight per connection
+        // instead of their default 5, to see whether the per-partition drain limit
+        // causes the latency tail of a keyed producer at the unbounded rate. Only a
+        // non-idempotent producer test: an idempotent one allows at most 5.
+        if matches!(arm, Arm::Rust | Arm::Java | Arm::DotnetSyncRust | Arm::DotnetAsyncRust)
+            && self.workload == Workload::Producer
+            && self.setting("MAX_IN_FLIGHT").is_none()
+            && self.setting("ENABLE_IDEMPOTENCE") != Some("true")
+        {
+            env.push(("MAX_IN_FLIGHT".to_string(), "50".to_string()));
+        }
         // Every producing client queues at most the plan's buffer.memory unless
         // the test says otherwise; the harnesses leave it unset by default.
         if PRODUCING.contains(&self.workload) && self.setting("BUFFER_MEMORY").is_none() {
