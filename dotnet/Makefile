@@ -151,8 +151,7 @@ build-dotnet: rust-lib
 #
 # DOTNET_TEST_FILTER, empty by default, is a `dotnet test --filter` expression for
 # the test line. test-dotnet-macos below sets it to leave the
-# integration tests out, as Python's macOS job runs only its unit tests. The
-# test selection's `dotnet.solution` narrows it further. The build always runs.
+# integration tests out. The test selection's `dotnet.solution` narrows it further. The build always runs.
 DOTNET_TEST_FILTER ?=
 
 # The Kafka test server is for the integration tests, so it is built only when no
