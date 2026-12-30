@@ -67,7 +67,7 @@ verify: test
 # their own.
 verify-except-grpc-arm: test-unit
 
-# The macOS gate, the same one.
+# The local macOS gate, the same one.
 verify-macos: test
 
 test-unit: build
