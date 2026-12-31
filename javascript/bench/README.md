@@ -266,11 +266,17 @@ stores the offsets itself, allows 10 minutes between polls instead of 5, and has
   past its limit, so the driver can repeat it.
 - **A commit that takes over 5 s** ends with a timeout the callback API marks as retriable, so the harness makes it
   again. The KafkaJS API's timeout does not carry that mark: there the harness aborts, and the run fails.
-- **At a fixed rate its producer can have the higher latency.** The harness sends a fixed rate in bursts of 100 ms. The
-  callback API takes a burst in about half the time the KafkaJS API needs, and librdkafka gives what comes within 10 ms
-  (`sticky.partitioning.linger.ms`, twice `linger.ms`) to one partition. The burst then lands on fewer brokers and
-  waits longer on each connection. On a laptop at 100,000 records a second the p50 was 89 ms, against 50 ms through the
-  KafkaJS API, and 25 ms with that setting at 2. The arm keeps librdkafka's default, as every librdkafka arm does.
+- **A burst of records can take it longer.** The harness sends a fixed rate in bursts of 100 ms, and a transaction's
+  records in one go. The callback API takes a burst in about half the time the KafkaJS API needs, and librdkafka gives
+  what comes within 10 ms (`sticky.partitioning.linger.ms`, twice `linger.ms`) to one partition. The burst then lands on
+  fewer brokers and waits longer on each connection. The arm keeps librdkafka's default, as every librdkafka arm does.
+  On a laptop, with 24 local brokers:
+
+  | | Callback API | KafkaJS API | Callback API, that setting at 2 |
+  |---|---|---|---|
+  | 100,000 records/s, p50 | 89 ms | 50 ms | 25 ms |
+  | transactions of 10,000 records, one producer | 2.9/s | 4.5/s | 7.0/s |
+
 - **Closing a flowing consumer** pauses it first and waits until its queue is empty. A `disconnect()` with records in
   the queue never answers: the package drops them without freeing them, and librdkafka waits for them.
 
