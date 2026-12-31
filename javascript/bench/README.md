@@ -202,8 +202,9 @@ and four times the records, so the topic holds as many bytes.
 | EOS consumer | KIP-848, `read_committed` | KIP-848, `read_committed` | classic, `readUncommitted: false` |
 
 A commit, abort or send-offsets call that fails with a retriable error is made again, up to 3 times, as the Rust, C
-and .NET harnesses do ([what the librdkafka client's two APIs call retriable differs](#the-callback-api)). An abort an error forces, rather than `ABORT_RATE`, fails the run. Some differences belong
-to the clients and show in their numbers:
+and .NET harnesses do. The librdkafka client's two APIs differ in
+[what they call retriable](#the-callback-api). An abort an error forces, rather than `ABORT_RATE`, fails the run. Some
+differences belong to the clients and show in their numbers:
 
 - **A commit's clock runs until the outcome of every record is known.** This client's `commitTransaction()` returns
   with all of them, as Java's does, and KafkaJS has them from its responses. confluent-kafka-js hands its delivery
@@ -260,6 +261,9 @@ stores the offsets itself, allows 10 minutes between polls instead of 5, and has
   logged and made again, as the KafkaJS API does both itself. In flowing mode the package does not report an error of a
   read: its thread ends, and no record comes any more. The harness fails a consumer run, of any client, whose records
   stop for two minutes. librdkafka's own log lines go to the run's log.
+- **A call without an answer.** When a connection breaks at the wrong moment, librdkafka's `sendOffsetsToTransaction()`
+  can stay in its call for good, whatever its time limit, through either API. The arm fails the run once a call is 30 s
+  past its limit, so the driver can repeat it.
 - **A commit that takes over 5 s** ends with a timeout the callback API marks as retriable, so the harness makes it
   again. The KafkaJS API's timeout does not carry that mark: there the harness aborts, and the run fails.
 - **At a fixed rate its producer can have the higher latency.** The harness sends a fixed rate in bursts of 100 ms. The
@@ -267,8 +271,8 @@ stores the offsets itself, allows 10 minutes between polls instead of 5, and has
   (`sticky.partitioning.linger.ms`, twice `linger.ms`) to one partition. The burst then lands on fewer brokers and
   waits longer on each connection. On a laptop at 100,000 records a second the p50 was 89 ms, against 50 ms through the
   KafkaJS API, and 25 ms with that setting at 2. The arm keeps librdkafka's default, as every librdkafka arm does.
-- **Closing a flowing consumer** pauses it first and waits until its queue is empty. A `disconnect()` with records in the
-  queue never answers: the package drops them without freeing them, and librdkafka waits for them.
+- **Closing a flowing consumer** pauses it first and waits until its queue is empty. A `disconnect()` with records in
+  the queue never answers: the package drops them without freeing them, and librdkafka waits for them.
 
 ## Run them by hand
 

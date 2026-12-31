@@ -21,6 +21,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -261,4 +262,20 @@ test("clientName: the driver's names, by CLIENT_VERSION and workload", () => {
   assert.equal(common.clientName('2-callback'), 'javascript-librdkafka-callback');
   assert.equal(common.clientName('2-callback', '-consumer'), 'javascript-librdkafka-callback-consumer');
   assert.equal(common.clientName('kafkajs', '-txn'), 'javascript-kafkajs-txn');
+});
+
+test('a run ends with its exit code while a native call is stuck', { skip: process.execve === undefined }, () => {
+  // Opening a FIFO nobody writes to stays in the thread pool for good, as a
+  // librdkafka call without an answer does.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perf-exit-'));
+  const fifo = path.join(dir, 'fifo');
+  execFileSync('mkfifo', [fifo]);
+  const script = `
+    require('node:fs').open(${JSON.stringify(fifo)}, 'r', () => {});
+    console.log('the last line');
+    require(${JSON.stringify(require.resolve('../performance_common'))}).exitSoon(3, 100);
+  `;
+  const run = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 20000, killSignal: 'SIGKILL' });
+  fs.rmSync(dir, { recursive: true });
+  assert.deepEqual([run.status, run.signal, run.stdout], [3, null, 'the last line\n']);
 });

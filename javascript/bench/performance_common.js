@@ -789,13 +789,20 @@ function installSignalHandlers() {
 
 /**
  * Exits with `code` once stdout has drained: a closed client can hold a
- * handle open for a while, and a run must not wait for it.
+ * handle open for a while, and a run must not wait for it. process.exit()
+ * waits for the thread pool, so it never returns while a native client's call
+ * is stuck there; process.execve() (Node 22.15) leaves with the code all the
+ * same.
  *
  * @param {number} code the exit code
+ * @param {number} [afterMs] how long it waits for the process to end by itself
  */
-function exitSoon(code) {
+function exitSoon(code, afterMs = 5000) {
   process.exitCode = code;
-  setTimeout(() => process.exit(code), 5000).unref();
+  setTimeout(() => {
+    if (process.execve !== undefined) process.execve('/bin/sh', ['sh', '-c', `exit ${Number(code)}`], {});
+    process.exit(code);
+  }, afterMs).unref();
 }
 
 module.exports = {

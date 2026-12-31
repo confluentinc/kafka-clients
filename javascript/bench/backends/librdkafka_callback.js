@@ -35,8 +35,8 @@ const {
 /** The API's name in the harness's output. */
 const API = 'callback API';
 
-/** What a client reports outside its calls is logged for the first this many lines, then dropped. */
-const CLIENT_LOG_LIMIT = 50;
+/** What a client reports outside its calls is logged for the first this many lines, then dropped. A lost cluster is two a broker. */
+const CLIENT_LOG_LIMIT = 500;
 
 /**
  * A connect that fails is tried again on a fresh client, up to this many times
@@ -46,11 +46,15 @@ const CLIENT_LOG_LIMIT = 50;
 const CONNECT_ATTEMPTS = 6;
 const CONNECT_RETRY_MS = 300;
 
+/** The time limit the API gives a transactional call by default, and the one the harness gives a flush. */
+const TXN_TIMEOUT_MS = 5000;
+const FLUSH_TIMEOUT_MS = 30000;
+
 /** A failed read or seek is made again after this long. */
 const CONSUMER_RETRY_MS = 100;
 
-/** The longest a client may take to disconnect: a run whose results are written does not wait for more. */
-const DISCONNECT_TIMEOUT_MS = 30000;
+/** The longest a call may stay unanswered, on top of the time limit it was given. */
+const ANSWER_TIMEOUT_MS = 30000;
 
 /** The most memory (RSS) a consumer in flowing mode may take, and how often it is checked, in records. */
 const FLOWING_MAX_RSS_BYTES = 8 * 1024 ** 3;
@@ -91,21 +95,40 @@ function logEvents(client) {
 }
 
 /**
- * Disconnects a client, for DISCONNECT_TIMEOUT_MS at most.
+ * call(), for a method that may never answer: it rejects once ANSWER_TIMEOUT_MS
+ * and the method's own time limit have passed. A disconnect() waits for records
+ * no one frees, and after a lost connection librdkafka's
+ * sendOffsetsToTransaction() can stay in its call for good, whatever its limit
+ * (through the KafkaJS API too). The run then ends at once, not at the driver's
+ * time limit.
  *
  * @param {any} client the client
- * @param {...any} args the method's arguments before its callback
+ * @param {string} method the method
+ * @param {number} limitMs the time limit the method has
+ * @param {...any} args its arguments before the callback
+ * @returns {Promise<any>} what it calls back with; rejects with its error, or without an answer
  */
-async function disconnect(client, ...args) {
+async function answered(client, method, limitMs, ...args) {
   let timer = null;
   const tooLong = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`no answer to disconnect() in ${DISCONNECT_TIMEOUT_MS / 1000} s`)), DISCONNECT_TIMEOUT_MS);
+    const ms = limitMs + ANSWER_TIMEOUT_MS;
+    timer = setTimeout(() => reject(new Error(`no answer to ${method}() in ${ms / 1000} s`)), ms);
   });
   try {
-    await Promise.race([call(client, 'disconnect', ...args), tooLong]);
+    return await Promise.race([call(client, method, ...args), tooLong]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Disconnects a client. A producer first flushes, for 5 s at most.
+ *
+ * @param {any} client the client
+ * @returns {Promise<void>} once it is disconnected
+ */
+function disconnect(client) {
+  return answered(client, 'disconnect', 0);
 }
 
 /**
@@ -147,7 +170,7 @@ function connectProducer(config, delivered) {
     async (producer) => {
       await call(producer, 'connect', {});
       producer.setPollInBackground(true);
-      if (config['transactional.id'] !== undefined) await call(producer, 'initTransactions');
+      if (config['transactional.id'] !== undefined) await answered(producer, 'initTransactions', TXN_TIMEOUT_MS);
     },
   );
 }
@@ -248,7 +271,7 @@ class Producer extends KafkaJSApiProducer {
   async close() {
     const producer = this.producer;
     this.producer = null;
-    if (producer !== null) await disconnect(producer, 5000);
+    if (producer !== null) await disconnect(producer);
   }
 }
 
@@ -409,7 +432,7 @@ class Consumer extends KafkaJSApiConsumer {
    * @param {any} consumer the consumer
    */
   async #endFlow(consumer) {
-    const deadline = performance.now() + DISCONNECT_TIMEOUT_MS;
+    const deadline = performance.now() + ANSWER_TIMEOUT_MS;
     consumer.pause(consumer.assignments());
     let before;
     do {
@@ -445,7 +468,8 @@ function classify(e) {
 
 /**
  * One transactional producer of the transactional test. Its control calls keep
- * the API's own time limit, 5 s, which is also what the KafkaJS API gives them.
+ * the API's own time limit, 5 s (TXN_TIMEOUT_MS), which is also what the KafkaJS
+ * API gives them.
  * The queued records are flushed before an abort and, in a TXN_MODE=eos test,
  * before every control call, for the reasons librdkafka.js gives.
  */
@@ -563,7 +587,7 @@ class Transactional {
   /** Before a control call: librdkafka has every record and, in a TXN_MODE=eos test, has delivered them. */
   async #allTaken() {
     if (this.handingOver !== null) await this.handingOver;
-    if (this.eos) await call(this.producer, 'flush', 30000);
+    if (this.eos) await answered(this.producer, 'flush', FLUSH_TIMEOUT_MS, FLUSH_TIMEOUT_MS);
   }
 
   /**
@@ -574,20 +598,20 @@ class Transactional {
    */
   async sendOffsets(offsets, consumer) {
     await this.#allTaken();
-    await call(this.producer, 'sendOffsetsToTransaction', offsets, consumer.consumer);
+    await answered(this.producer, 'sendOffsetsToTransaction', TXN_TIMEOUT_MS, offsets, consumer.consumer);
   }
 
   /** Commits the transaction (librdkafka flushes first). */
   async commit() {
     await this.#allTaken();
-    await call(this.producer, 'commitTransaction');
+    await answered(this.producer, 'commitTransaction', TXN_TIMEOUT_MS);
   }
 
   /** Aborts the transaction, its queued records flushed first. A flush that fails is left to the abort to report. */
   async abort() {
     if (this.handingOver !== null) await this.handingOver;
-    await call(this.producer, 'flush', 30000).catch(() => {});
-    await call(this.producer, 'abortTransaction');
+    await answered(this.producer, 'flush', FLUSH_TIMEOUT_MS, FLUSH_TIMEOUT_MS).catch(() => {});
+    await answered(this.producer, 'abortTransaction', TXN_TIMEOUT_MS);
   }
 
   /**
@@ -629,7 +653,7 @@ class Transactional {
   async close() {
     const producer = this.producer;
     this.producer = null;
-    if (producer !== null) await disconnect(producer, 5000);
+    if (producer !== null) await disconnect(producer);
   }
 }
 
@@ -677,7 +701,8 @@ class EosConsumer {
     this.consumer.setDefaultConsumeTimeout(timeoutMs);
     let messages = [];
     try {
-      messages = await call(this.consumer, 'consume', this.maxRecords);
+      // The limit holds for each record it waits for.
+      messages = await answered(this.consumer, 'consume', timeoutMs, this.maxRecords);
     } catch (e) {
       if (e.isFatal === true) throw e;
       console.error(`librdkafka: a read failed, reading on: ${e.message}`);

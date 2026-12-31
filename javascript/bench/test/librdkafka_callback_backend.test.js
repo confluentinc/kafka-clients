@@ -39,7 +39,7 @@ const queueFull = () => Object.assign(new Error('Local: Queue full'), { code: -1
  * @property {boolean} [undelivered] the delivery reports are kept back
  * @property {boolean} [flushFails] a flush fails
  * @property {Record<string, number>} [failures] the calls that fail the first time or times, and how often
- * @property {boolean} [neverDisconnects] a disconnect() never answers
+ * @property {string[]} [unanswered] the calls that never answer
  */
 
 /**
@@ -57,7 +57,7 @@ function standIn(behaviour) {
     function (...args) {
       calls.push(name);
       const callback = args.pop();
-      if (name === 'disconnect' && behaviour.neverDisconnects === true) return this;
+      if (behaviour.unanswered?.includes(name)) return this;
       const fails = failures[name] > 0;
       if (fails) failures[name] -= 1;
       setImmediate(() => callback(fails ? new Error(`${name} failed`) : error));
@@ -322,12 +322,12 @@ test("what a client reports outside its calls is logged, librdkafka's own lines 
       'librdkafka: SESSTMOUT: Consumer group session timed out',
       'librdkafka: warning: Broker: Unknown topic or partition',
     ]);
-    assert.equal(lines.length, 50);
+    assert.equal(lines.length, 103);
   });
 });
 
 test('a disconnect() that never answers does not hold the run', async (t) => {
-  await withStandIn({ neverDisconnects: true }, async ({ Producer, Consumer, EosConsumer }) => {
+  await withStandIn({ unanswered: ['disconnect'] }, async ({ Producer, Consumer, EosConsumer }) => {
     const producer = new Producer(common.producerContractFromEnv({}), [[null, Buffer.alloc(1)]]);
     await producer.connect();
     const consumer = new Consumer(consumerTest.configFromEnv({ TOPIC_NAME: 't', USE_DEFAULTS: 'True' }));
@@ -339,6 +339,23 @@ test('a disconnect() that never answers does not hold the run', async (t) => {
       const closed = client.close();
       setImmediate(() => t.mock.timers.tick(30000));
       await assert.rejects(closed, /^Error: no answer to disconnect\(\) in 30 s$/);
+    }
+  });
+});
+
+test('a transactional call librdkafka never answers fails: 30 s after its own limit', async (t) => {
+  await withStandIn({ unanswered: ['sendOffsetsToTransaction', 'commitTransaction'] }, async ({ Transactional }) => {
+    const producer = new Transactional(txn.configFromEnv({ TOPIC_NAME: 't' }), [[null, Buffer.alloc(1)]], 'id');
+    await producer.init();
+    await producer.begin();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const [method, send] of [
+      ['sendOffsetsToTransaction', () => producer.sendOffsets([], { consumer: null })],
+      ['commitTransaction', () => producer.commit()],
+    ]) {
+      const sent = send();
+      setImmediate(() => t.mock.timers.tick(35000));
+      await assert.rejects(sent, new RegExp(`^Error: no answer to ${method}\\(\\) in 35 s$`));
     }
   });
 });
