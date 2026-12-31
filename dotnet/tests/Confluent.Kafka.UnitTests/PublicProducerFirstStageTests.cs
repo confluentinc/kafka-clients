@@ -75,18 +75,21 @@ public sealed class PublicProducerFirstStageTests
             (ValueTask<AsyncKafkaFuture<RecordMetadata>> stage, WeakReference value) =
                 SendUnreferenced(producer, topic, callback, cts.Token);
             Assert.False(stage.IsCompleted, "the record was not queued");
+            // The held thread would hide a token that ends the stage through it, so a record on an unheld producer is checked too.
             ValueTask<AsyncKafkaFuture<RecordMetadata>> queued = outcome == WaitTimesOut
                 ? SendUnreferenced(longWait, topic, new RecordingCallback(), cts.Token).Stage
                 : stage;
-            Assert.False(queued.IsCompleted, "the record for the Flush check was not queued");
+            Assert.False(queued.IsCompleted, "the unheld record was not queued");
 
             cts.Cancel();
             await Task.Delay(s_settle);
             Assert.False(stage.IsCompleted, "the token ended the first stage before the hand-over");
-            Assert.False(queued.IsCompleted, "the token ended the first stage before the hand-over");
+            Assert.False(queued.IsCompleted, "the token ended the unheld record's first stage before the hand-over");
             hold.Release();
 
-            await TestTimeout.Run(() => longWait.Flush(), s_deadline);
+            Task flush = longWait.Flush();
+            Assert.True(await Task.WhenAny(flush, Task.Delay(s_deadline)) == flush, "Flush waited for the queued record");
+            await flush;
             Assert.False(queued.IsCompleted, "Flush waited for the queued record");
 
             if (outcome == CloseFailsIt)
