@@ -38,16 +38,9 @@ name: build-test-release
 #      Docker. So are those of the Node.js client's own broker-backed tests
 #      (javascript/test/with_test_server.js).
 #   2. "Verify Rust and language bindings (macOS arm64)" -- native Rust unit +
-#      integration + perf on s1-macos-15-arm64-8, and verify-c (ctest),
-#      verify-python (pytest test/unit), verify-dotnet (dotnet test, net10.0,
-#      against the library's net10.0 and netstandard2.0 builds, and the package
-#      check) and verify-javascript (Jest's unit and memory projects), the C
-#      job followed by the gRPC multilanguage arm, which tests the macOS build
-#      of each binding; the Python, .NET and JavaScript arms run in jobs of
-#      their own, and a third .NET job
-#      runs the Native AOT check and the .NET arms against a Native AOT build of
-#      the server. Grpc.Tools has no macOS arm64 protoc and runs its macosx_x64
-#      one under Rosetta 2.
+#      integration + perf, and for each binding its unit tests, then the gRPC
+#      multilanguage arm, which tests the macOS build of the binding. The .NET
+#      package check and Native AOT check run here too; see the block's comment.
 #   3. "Rust additional checks (Linux amd64)" -- one job each: the rustdoc of
 #      every workspace crate with warnings denied, plus clippy and the
 #      trust-store tests over the default features (doc-check); format-check, check-generated, the custom lint
@@ -629,28 +622,16 @@ blocks:
 
   - name: "Verify Rust and language bindings (macOS arm64)"
     # verify-rust runs the native Rust unit, integration and perf tests
-    # (`make -C rust verify-macos`). verify-c runs the C ctest suite, then the
-    # C gRPC multilanguage arm (__grpc_c), and is named after the arm.
-    # "verify-python (macOS arm64)" runs pytest test/unit, and "verify-python
-    # (macOS arm64) — plaintext gRPC arm" the Python arm (__grpc_python).
-    # "verify-dotnet (macOS arm64)" runs the .NET unit tests, then packs
-    # the NuGet package with this machine's native library and installs it
-    # into a fresh project (make package-check-dotnet); neither needs a broker.
-    # "verify-dotnet (macOS arm64) — plaintext gRPC arm"
-    # runs the .NET arm (__grpc_dotnet, make -C dotnet test-integration). The
-    # .NET gRPC-arm jobs set MACOS_ENSURE_ROSETTA, because building the native
-    # .NET server runs Grpc.Tools' macosx_x64 protoc under Rosetta 2.
+    # (`make -C rust verify-macos`). Each binding's job runs its unit tests, then
+    # its plaintext gRPC multilanguage arm, and is named after the arm. The C job
+    # also runs the .NET package check. The .NET gRPC-arm jobs set
+    # MACOS_ENSURE_ROSETTA, because building the native .NET server runs
+    # Grpc.Tools' macosx_x64 protoc under Rosetta 2.
     # "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm" runs the
     # Native AOT check (make -C dotnet test-aot-dotnet), then the .NET arms
     # against a Native AOT build of the server and binding (make -C dotnet
-    # test-integration-aot). It is a job of its own because the .NET
-    # job had no room for a second pass of the arms: on 2026-11-19 it took 25
-    # of its 30 minutes, 14 of them for the 724 arms.
-    # "verify-javascript (macOS arm64)" runs Jest's unit and memory projects,
-    # and "verify-javascript (macOS arm64) — plaintext gRPC arm" the JavaScript
-    # arm (__grpc_js): in one job they took 25 of its 30 minutes. The npm
-    # packages are checked on Linux ("JavaScript additional checks"), and on
-    # macOS by release.yml.
+    # test-integration-aot). The npm packages are checked on Linux
+    # ("JavaScript additional checks"), and on macOS by release.yml.
     #
     # The binding jobs use PLAINTEXT only. The SSL and SASL_SSL variants of
     # their arm run on Linux. The TLS and SASL code paths are in the Rust
@@ -660,9 +641,7 @@ blocks:
     # The block's limit is high enough to absorb a wait for a macOS machine, so
     # every job must set its own. The Native AOT job's is longer than the other
     # binding jobs', as on Linux: it builds the library, AotSmoke and the AOT
-    # server before its arms. The .NET unit tests and the .NET arm took 10
-    # minutes together on 2026-10-01, before the package check, which takes
-    # about a minute.
+    # server before its arms.
     dependencies: []
     execution_time_limit:
       minutes: 120
@@ -704,7 +683,7 @@ blocks:
             # Kafka tags pinned in xtask and fails without them.
             - (cd rust && cargo xtask fetch-java-refs)
             - make -C rust verify-macos
-        - name: "verify-c (macOS arm64) — plaintext gRPC arm"
+        - name: "verify-c and package-check-dotnet (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
             minutes: 30
           env_vars:
@@ -713,47 +692,36 @@ blocks:
               value: "true"
           commands:
             - make -C c verify-macos
-        # The two halves of `make -C python verify-macos`.
-        - name: "verify-python (macOS arm64)"
-          execution_time_limit:
-            minutes: 30
-          commands:
-            - make -C python test-unit
+            - ./.semaphore/install-dotnet.sh
+            # The release blocks test the release package; this checks, on every build, that the
+            # package can be packed and installed. The .NET 10 environment is set on the make's own
+            # command line, for the reason given in "verify-dotnet (macOS arm64) — plaintext gRPC arm".
+            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet package-check-dotnet
         - name: "verify-python (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 40
           commands:
+            - make -C python test-unit
             - make -C python test-integration
-        - name: "verify-dotnet (macOS arm64)"
+        - name: "verify-dotnet (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 40
           env_vars:
             # Temporary, until the cause of the macOS teardown stalls is found: a .NET unit test whose TestTimeout
             # bound expires samples the process's native stacks into this folder (TestTimeout.NativeStacks), and the
             # block's epilogue uploads it as a job artifact.
             - name: CONFLUENT_KAFKA_DOTNET_HANG_DIR
               value: /tmp/confluent-kafka-dotnet-hangs
+            # Installs Rosetta 2 if it is missing, for Grpc.Tools' macosx_x64 protoc.
+            - name: MACOS_ENSURE_ROSETTA
+              value: "true"
           commands:
             - ./.semaphore/install-dotnet.sh
             # The agent's mise shell hook can reset DOTNET_ROOT and PATH to mise's .NET 9 between
             # commands, so the .NET 10 environment is set on each make's own command line.
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && dotnet --list-runtimes
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-dotnet-macos
-            # The release blocks test the release package; this checks, on every build, that the
-            # package can be packed and installed.
-            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet package-check-dotnet
-        - name: "verify-dotnet (macOS arm64) — plaintext gRPC arm"
-          execution_time_limit:
-            minutes: 30
-          env_vars:
-            # Installs Rosetta 2 if it is missing, for Grpc.Tools' macosx_x64 protoc.
-            - name: MACOS_ENSURE_ROSETTA
-              value: "true"
-          commands:
-            - ./.semaphore/install-dotnet.sh
-            # The .NET 10 environment is set on the make's own command line, for the reason given in
-            # "verify-dotnet (macOS arm64)".
-            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-integration
+            - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-integration
         - name: "verify-dotnet (macOS arm64) — plaintext Native AOT gRPC arm"
           execution_time_limit:
             minutes: 45
@@ -765,17 +733,16 @@ blocks:
           commands:
             - ./.semaphore/install-dotnet.sh
             # The .NET 10 environment is set on each make's own command line, for the reason given in
-            # "verify-dotnet (macOS arm64)". The Native AOT check: publishes a Native AOT executable against
-            # the library's net10.0 build and one against its netstandard2.0 build, each with the whole
-            # library rooted, so a trim or AOT warning fails the job, then runs them.
+            # "verify-dotnet (macOS arm64) — plaintext gRPC arm". The Native AOT check: publishes a
+            # Native AOT executable against the library's net10.0 build and one against its netstandard2.0
+            # build, each with the whole library rooted, so a trim or AOT warning fails the job, then runs them.
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && which dotnet && make -C dotnet test-aot-dotnet
             # The .NET arms against a Native AOT build of the gRPC server and binding, linked with
             # Xcode's clang.
             - export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" DOTNET_MULTILEVEL_LOOKUP=0 && make -C dotnet test-integration-aot
-        # The two halves of `make verify-javascript-macos`.
-        - name: "verify-javascript (macOS arm64)"
+        - name: "verify-javascript (macOS arm64) — plaintext gRPC arm"
           execution_time_limit:
-            minutes: 30
+            minutes: 40
           env_vars:
             # npm installs the devDependencies (npm ci); see the Linux block.
             - name: NPM_CONFIG_REGISTRY
@@ -783,22 +750,8 @@ blocks:
           commands:
             - sem-version node 22
             - node --version && npm --version
-            # typescript and @types/node, from package-lock.json: the build
-            # compiles the library (src/**/*.ts -> dist/) with them.
             - (cd javascript && npm ci --no-audit --no-fund)
             - make test-javascript-macos
-        - name: "verify-javascript (macOS arm64) — plaintext gRPC arm"
-          execution_time_limit:
-            minutes: 30
-          env_vars:
-            - name: NPM_CONFIG_REGISTRY
-              value: https://registry.npmjs.org/
-          commands:
-            - sem-version node 22
-            - node --version && npm --version
-            # The build's devDependencies, as above, and the arm's
-            # @grpc/grpc-js and @grpc/proto-loader.
-            - (cd javascript && npm ci --no-audit --no-fund)
             - make test-integration-javascript
 
   - name: "Verify language bindings (Windows amd64)"

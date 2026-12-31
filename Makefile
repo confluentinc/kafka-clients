@@ -163,8 +163,7 @@ test-javascript-broker: build-javascript
 test-javascript-unit: build-javascript
 	$(MAKE) -C javascript test-static test-unit test-bench test-memory test-typing check-api typecheck-tests typecheck-examples
 
-# macOS variant of test-javascript: the unit and memory tests only, as
-# python/'s `verify-macos` runs pytest test/unit only.
+# macOS variant of test-javascript: the unit and memory tests only.
 test-javascript-macos: build-javascript
 	$(MAKE) -C javascript test-unit test-memory
 
@@ -204,7 +203,7 @@ test-lint-javascript:
 verify-javascript: test-javascript lint-javascript test-lint-javascript
 
 # macOS verify-javascript: the unit tests, then the gRPC multilanguage arm, as
-# python/'s `verify-macos` does. CI runs the two in jobs of their own.
+# python/'s `verify-macos` does.
 verify-javascript-macos: test-javascript-macos
 	$(MAKE) test-integration-javascript
 
