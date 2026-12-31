@@ -14,10 +14,9 @@
 # limitations under the License.
 #
 #
-# The helpers of the Windows scripts of semaphore.yml (build-dotnet-native.ps1,
-# verify-dotnet-windows.ps1, test-nupkg.ps1), dot-sourced by each: running native commands,
-# verified downloads, retries, and the .NET, JDK and Rust installs. Windows PowerShell 5.1, the shell
-# of the Windows agents.
+# The helpers that the Windows scripts of semaphore.yml and release.yml dot-source: running native
+# commands, verified downloads, retries, and the .NET, JDK and Rust installs. For Windows
+# PowerShell 5.1, the shell of the Windows agents.
 
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell's progress bar makes Invoke-WebRequest many times slower.
@@ -48,26 +47,29 @@ function Invoke-Native {
     }
 }
 
-# Runs a script block up to $Attempts times, $DelaySeconds apart, for steps that can fail for a moment:
-# a download, or a file Windows still holds. Any failure is retried, a lasting one too.
+# Runs a script block, and retries it if it fails, for steps that can fail for a moment: a download,
+# or a file Windows still holds. Any failure is retried, a lasting one too.
 function Invoke-Retry {
-    param([scriptblock] $Action, [int] $Attempts = 3, [int] $DelaySeconds = 30)
+    param([scriptblock] $Action)
+    $attempts = 3
+    $delaySeconds = 30
     for ($attempt = 1; ; $attempt++) {
         try {
             & $Action
             return
         } catch {
-            if ($attempt -ge $Attempts) {
+            if ($attempt -ge $attempts) {
                 throw
             }
-            Write-Output "$_; retrying in $DelaySeconds seconds (attempt $attempt of $Attempts)"
-            Start-Sleep -Seconds $DelaySeconds
+            Write-Output "$_; retrying in $delaySeconds seconds (attempt $attempt of $attempts)"
+            Start-Sleep -Seconds $delaySeconds
         }
     }
 }
 
 function Get-VerifiedDownload {
     param([string] $Uri, [string] $Path, [string] $Sha256)
+    Write-Output "Downloading $Uri"
     Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing
     $actual = (Get-FileHash -Algorithm SHA256 -Path $Path).Hash
     if ($actual -ne $Sha256.ToUpperInvariant()) {
@@ -124,11 +126,16 @@ function Install-Rust {
     $root = Join-Path $ToolsDir "rust-$Version"
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     # The checksums come from the same server as the archives; they guard against a corrupt download.
+    $manifestUri = "https://static.rust-lang.org/dist/channel-rust-$Version.toml"
     $manifestPath = Join-Path $ToolsDir "channel-rust-$Version.toml"
-    Invoke-Retry { Invoke-WebRequest -Uri "https://static.rust-lang.org/dist/channel-rust-$Version.toml" -OutFile $manifestPath -UseBasicParsing }
+    Invoke-Retry {
+        Invoke-WebRequest -Uri "$manifestUri.sha256" -OutFile "$manifestPath.sha256" -UseBasicParsing
+        $manifestSha256 = ((Get-Content "$manifestPath.sha256" -Raw).Trim() -split '\s+')[0]
+        Get-VerifiedDownload -Uri $manifestUri -Path $manifestPath -Sha256 $manifestSha256
+    }
     $manifest = Get-Content $manifestPath -Raw
-    # Build scripts, proc macros and xtask's test-selection run on the agent, so its own standard
-    # library is needed too.
+    # Build scripts, proc macros and builds without --target are compiled for the agent, so the
+    # agent's standard library is needed too.
     $agentTriple = $WindowsTriples['x64']
     $packages = @("rustc.target.$agentTriple", "cargo.target.$agentTriple", "rust-std.target.$agentTriple")
     if ($Triple -ne $agentTriple) {
@@ -142,9 +149,10 @@ function Install-Rust {
         $uri, $sha256 = $Matches[1], $Matches[2]
         $archive = Join-Path $ToolsDir ($uri -split '/')[-1]
         Invoke-Retry { Get-VerifiedDownload -Uri $uri -Path $archive -Sha256 $sha256 }
-        # Windows' own tar: Git's, which may come first on PATH, reads C: as a host name. Every
-        # archive has a manifest.in, which nothing reads; without it, no file is written twice.
-        Invoke-Native (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf', $archive, '-C', $root, '--strip-components=2', '--exclude=manifest.in')
+        # Windows' own tar: Git's, which may come first on PATH, reads C: as a host name. The archives
+        # share only manifest.in, the installer's file list; without it, none overwrites another's
+        # file, which can fail while another process has it open.
+        Invoke-Retry { Invoke-Native (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf', $archive, '-C', $root, '--strip-components=2', '--exclude=manifest.in') }
     }
     $env:PATH = (Join-Path $root 'bin') + ";$env:PATH"
     Invoke-Native rustc @('-vV') | Tee-Object -Variable rustcVersion
