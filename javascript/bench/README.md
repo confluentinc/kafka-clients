@@ -202,7 +202,7 @@ and four times the records, so the topic holds as many bytes.
 | EOS consumer | KIP-848, `read_committed` | KIP-848, `read_committed` | classic, `readUncommitted: false` |
 
 A commit, abort or send-offsets call that fails with a retriable error is made again, up to 3 times, as the Rust, C
-and .NET harnesses do. An abort an error forces, rather than `ABORT_RATE`, fails the run. Some differences belong
+and .NET harnesses do ([what the librdkafka client's two APIs call retriable differs](#the-callback-api)). An abort an error forces, rather than `ABORT_RATE`, fails the run. Some differences belong
 to the clients and show in their numbers:
 
 - **A commit's clock runs until the outcome of every record is known.** This client's `commitTransaction()` returns
@@ -234,7 +234,8 @@ to the clients and show in their numbers:
 KafkaJS's, and the `javascript-librdkafka` arm measures that. The other is the callback-based API node-rdkafka has, for
 those who come from there. The first is a layer on top of the second, so the `javascript-librdkafka-callback` arm shows
 what librdkafka does in Node.js without that layer. Both arms run on the same librdkafka settings and the same bound on
-the records in flight.
+the records in flight. The KafkaJS API adds four settings of its own to a consumer, none of which changes its speed: it
+stores the offsets itself, allows 10 minutes between polls instead of 5, and has a rebalance and a commit callback.
 
 | | How the arm calls it |
 |---|---|
@@ -254,6 +255,13 @@ the records in flight.
   flowing mode. The driver picks the mode by the test's rate. A test's `LIBRDKAFKA_BATCH` (0 flows, N reads batches
   of N) or `MAX_POLL_RECORDS` overrides it, and by hand `POLL_SINGLE=True` flows.
 - **A flowing run fails at 8 GiB of memory** (RSS), before the machine it shares with the driver and the load runs out.
+  The error says how many records a second the event loop took until then.
+- **Errors.** A connect that fails is tried again on a fresh client, up to six times in all, and a read that fails is
+  logged and made again, as the KafkaJS API does both itself. In flowing mode the package does not report an error of a
+  read: its thread ends, and no record comes any more. The harness fails a consumer run, of any client, whose records
+  stop for two minutes. librdkafka's own log lines go to the run's log.
+- **A commit that takes over 5 s** ends with a timeout the callback API marks as retriable, so the harness makes it
+  again. The KafkaJS API's timeout does not carry that mark: there the harness aborts, and the run fails.
 - **At a fixed rate its producer can have the higher latency.** The harness sends a fixed rate in bursts of 100 ms. The
   callback API takes a burst in about half the time the KafkaJS API needs, and librdkafka gives what comes within 10 ms
   (`sticky.partitioning.linger.ms`, twice `linger.ms`) to one partition. The burst then lands on fewer brokers and

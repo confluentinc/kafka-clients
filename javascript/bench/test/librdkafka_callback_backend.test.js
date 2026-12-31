@@ -32,21 +32,35 @@ const txn = require('../transactional_producer_performance_test');
 const queueFull = () => Object.assign(new Error('Local: Queue full'), { code: -184 });
 
 /**
+ * What a stand-in client does other than work.
+ *
+ * @typedef {object} Behaviour
+ * @property {number} [refusals] a producer's full queue refuses its first records, this many
+ * @property {boolean} [undelivered] the delivery reports are kept back
+ * @property {boolean} [flushFails] a flush fails
+ * @property {Record<string, number>} [failures] the calls that fail the first time or times, and how often
+ * @property {boolean} [neverDisconnects] a disconnect() never answers
+ */
+
+/**
  * A stand-in for the package's callback API. Its clients keep their calls in
  * `calls`, and call back on a later turn, as the package's do.
  *
- * @param {{refusals?: number, undelivered?: boolean, flushFails?: boolean}} behaviour what the producer does: its full
- *   queue refuses the first `refusals` records; `undelivered` keeps the delivery reports back; a flush fails
+ * @param {Behaviour} behaviour what its clients do
  * @returns {any} the package, with `calls`, and the clients made in `producers` and `consumers`
  */
 function standIn(behaviour) {
   const calls = [];
   const kafka = { calls, producers: [], consumers: [], KafkaJS: {}, librdkafkaVersion: '0.0.0' };
+  const failures = { ...behaviour.failures };
   const called = (name, error = null) =>
     function (...args) {
       calls.push(name);
       const callback = args.pop();
-      setImmediate(() => callback(error));
+      if (name === 'disconnect' && behaviour.neverDisconnects === true) return this;
+      const fails = failures[name] > 0;
+      if (fails) failures[name] -= 1;
+      setImmediate(() => callback(fails ? new Error(`${name} failed`) : error));
       return this;
     };
   kafka.Producer = class extends EventEmitter {
@@ -124,7 +138,9 @@ function standIn(behaviour) {
 
     seek(topicPartition, timeoutMs, callback) {
       this.seeks.push(topicPartition);
-      setImmediate(callback);
+      const fails = failures.seek > 0;
+      if (fails) failures.seek -= 1;
+      setImmediate(() => callback(fails ? new Error('Local: Timed out') : undefined));
     }
   };
   Object.assign(kafka.KafkaConsumer.prototype, { connect: called('connect'), disconnect: called('disconnect') });
@@ -134,7 +150,7 @@ function standIn(behaviour) {
 /**
  * Runs `body` with a stand-in client.
  *
- * @param {{refusals?: number, undelivered?: boolean, flushFails?: boolean}} behaviour what its producer does
+ * @param {Behaviour} behaviour what its clients do
  * @param {(backends: any, kafka: any) => Promise<void>} body the test
  */
 async function withStandIn(behaviour, body) {
@@ -157,6 +173,24 @@ async function withStandIn(behaviour, body) {
 
 /** A few turns of the event loop: what the stand-in had put off has run. */
 const settle = () => common.sleep(10);
+
+/**
+ * What `body` writes to the error log.
+ *
+ * @param {() => Promise<void>} body the code
+ * @returns {Promise<string[]>} its lines
+ */
+async function logged(body) {
+  const lines = [];
+  const { error } = console;
+  console.error = (line) => lines.push(line);
+  try {
+    await body();
+  } finally {
+    console.error = error;
+  }
+  return lines;
+}
 
 /**
  * A record as the callback API hands it over.
@@ -227,6 +261,85 @@ test('the callback producer has its delivery reports polled in the background, a
       }
     }
     assert.deepEqual(turns, [50, 100]);
+  });
+});
+
+test('a connect that fails is tried again on a fresh client, up to six times', async () => {
+  for (const [failures, clients] of [
+    [{ connect: 2 }, 3],
+    [{ connect: 1, initTransactions: 1 }, 3],
+  ]) {
+    await withStandIn({ failures }, async ({ Transactional }, kafka) => {
+      const t = new Transactional(txn.configFromEnv({ TOPIC_NAME: 't' }), [[null, Buffer.alloc(1)]], 'id');
+      const lines = await logged(() => t.init());
+      assert.equal(kafka.producers.length, clients);
+      assert.match(lines[0], /^librdkafka: connecting failed \(attempt 1 of 6\): connect failed$/);
+      assert.equal(lines.length, clients - 1);
+      // The one that connected is the one in use.
+      await t.begin();
+      t.send(0, null, null);
+      assert.deepEqual(
+        kafka.producers.map((p) => p.sent.length),
+        [...Array(clients - 1).fill(0), 1],
+      );
+    });
+  }
+  await withStandIn({ failures: { connect: 1 } }, async ({ Consumer }, kafka) => {
+    const backend = new Consumer(consumerTest.configFromEnv({ TOPIC_NAME: 't', USE_DEFAULTS: 'True' }));
+    await logged(() => backend.start(keeping()));
+    assert.equal(kafka.consumers.length, 2);
+    assert.deepEqual(kafka.consumers[1].subscribed, ['t']);
+  });
+});
+
+test('a connect that keeps failing fails with its error', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withStandIn({ failures: { connect: 9 } }, async ({ Producer }, kafka) => {
+    const producer = new Producer(common.producerContractFromEnv({}), [[null, Buffer.alloc(1)]]);
+    await logged(async () => {
+      const connected = producer.connect();
+      const waits = setInterval(() => t.mock.timers.tick(10000), 1);
+      await assert.rejects(connected, /^Error: connect failed$/);
+      clearInterval(waits);
+    });
+    assert.equal(kafka.producers.length, 6);
+  });
+});
+
+test("what a client reports outside its calls is logged, librdkafka's own lines included", async () => {
+  await withStandIn({}, async ({ Consumer }, kafka) => {
+    const backend = new Consumer(consumerTest.configFromEnv({ TOPIC_NAME: 't', USE_DEFAULTS: 'True' }));
+    await backend.start(keeping());
+    const [client] = kafka.consumers;
+    const lines = await logged(async () => {
+      client.emit('event.error', new Error('broker transport failure'));
+      client.emit('event.log', { severity: 4, fac: 'SESSTMOUT', message: 'Consumer group session timed out' });
+      client.emit('warning', new Error('Broker: Unknown topic or partition'));
+      for (let i = 0; i < 100; i++) client.emit('event.error', new Error('again'));
+    });
+    assert.deepEqual(lines.slice(0, 3), [
+      'librdkafka: error: broker transport failure',
+      'librdkafka: SESSTMOUT: Consumer group session timed out',
+      'librdkafka: warning: Broker: Unknown topic or partition',
+    ]);
+    assert.equal(lines.length, 50);
+  });
+});
+
+test('a disconnect() that never answers does not hold the run', async (t) => {
+  await withStandIn({ neverDisconnects: true }, async ({ Producer, Consumer, EosConsumer }) => {
+    const producer = new Producer(common.producerContractFromEnv({}), [[null, Buffer.alloc(1)]]);
+    await producer.connect();
+    const consumer = new Consumer(consumerTest.configFromEnv({ TOPIC_NAME: 't', USE_DEFAULTS: 'True' }));
+    await consumer.start(keeping());
+    const eos = new EosConsumer(txn.configFromEnv({ TXN_MODE: 'eos', LIMIT_RPS: '100' }));
+    await eos.start();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const client of [producer, consumer, eos]) {
+      const closed = client.close();
+      setImmediate(() => t.mock.timers.tick(30000));
+      await assert.rejects(closed, /^Error: no answer to disconnect\(\) in 30 s$/);
+    }
   });
 });
 
@@ -320,12 +433,37 @@ test('the callback consumer reads batches, the next one once a batch is handled'
       [1006, 8],
     ]);
     assert.equal(sink.batches, 1);
-    const failure = new Error('Broker: Group authorization failed');
-    client.reads[2][1](failure);
-    assert.deepEqual(sink.failures, [failure]);
-    assert.equal(client.reads.length, 3);
+    // A read that fails is logged and made again, as the KafkaJS API does.
+    const lines = await logged(async () => {
+      client.reads[2][1](new Error('Broker: Request timed out'));
+      assert.equal(client.reads.length, 3);
+      await common.sleep(150);
+    });
+    assert.deepEqual(lines, ['librdkafka: a read failed, reading on: Broker: Request timed out']);
+    assert.equal(client.reads.length, 4);
+    client.reads[3][1](null, [message(1, 7)]);
+    assert.equal(sink.records.length, 3);
+    // A fatal error ends the run.
+    const fatal = Object.assign(new Error('Local: Fatal error'), { isFatal: true });
+    client.reads[4][1](fatal);
+    assert.deepEqual(sink.failures, [fatal]);
+    assert.equal(client.reads.length, 5);
     await backend.close();
     assert.equal(backend.isAssigned(), false);
+  });
+});
+
+test('a read is not made again after a close', async () => {
+  await withStandIn({}, async ({ Consumer }, kafka) => {
+    const backend = new Consumer(consumerTest.configFromEnv({ TOPIC_NAME: 't', USE_DEFAULTS: 'True' }));
+    await backend.start(keeping());
+    const [client] = kafka.consumers;
+    await logged(async () => {
+      client.reads[0][1](new Error('Broker: Request timed out'));
+      await backend.close();
+      await common.sleep(150);
+    });
+    assert.equal(client.reads.length, 1);
   });
 });
 
@@ -391,8 +529,23 @@ test('flowing mode fails the run before its queue fills the machine', async () =
     }
     assert.equal(sink.failures.length, 1);
     assert.match(sink.failures[0].message, /^flowing mode queues records faster than the event loop takes them: 8\.0 GiB/);
+    // The message says how fast the event loop was: the result of a run that could not keep up.
+    assert.match(sink.failures[0].message, /GiB of memory after \d+ s, in which the event loop took \d+ records a second$/);
     // What was queued behind the failure is dropped.
     assert.equal(sink.records.length, 2 * FLOWING_RSS_CHECK_EVERY);
+  });
+});
+
+test('the error that ended a flow comes only with the disconnect, and changes nothing then', async () => {
+  await withStandIn({}, async ({ Consumer }, kafka) => {
+    const backend = new Consumer(consumerTest.configFromEnv({ TOPIC_NAME: 't', USE_DEFAULTS: 'True', POLL_SINGLE: 'True' }));
+    const sink = keeping();
+    await backend.start(sink);
+    const [flow] = kafka.consumers[0].reads[0];
+    flow(null, message(0, 1));
+    flow(new Error('Broker: Unknown server error'));
+    assert.deepEqual([sink.records.length, sink.failures], [1, []]);
+    await backend.close();
   });
 });
 
@@ -410,12 +563,50 @@ test('the callback consumer starts a prefilled partition over at its end', async
   });
 });
 
+test('a seek that fails is made again: the partition would give nothing more', async () => {
+  await withStandIn({ failures: { seek: 1 } }, async ({ Consumer }, kafka) => {
+    const backend = new Consumer(consumerTest.configFromEnv({ TOPIC_NAME: 't', USE_DEFAULTS: 'True', PREFILLED_END_OFFSETS: '10' }));
+    const sink = keeping();
+    await backend.start(sink);
+    const [client] = kafka.consumers;
+    const lines = await logged(async () => {
+      client.reads[0][1](null, [message(0, 9)]);
+      await common.sleep(150);
+    });
+    assert.deepEqual(client.seeks, Array(2).fill({ topic: 't', partition: 0, offset: 0 }));
+    assert.deepEqual(lines, ['librdkafka: the seek of partition 0 to its start failed, seeking again: Local: Timed out']);
+    assert.deepEqual(sink.failures, []);
+  });
+});
+
+test('a consumer run whose records stop fails: its throughput would count the time without any', async () => {
+  const cfg = consumerTest.configFromEnv({ USE_DEFAULTS: 'True', METRICS_FILE: os.devNull, TEST_DURATION_SECONDS: '600' });
+  for (const [quietMs, warmupComplete, outcome] of [
+    [119000, true, null],
+    [121000, true, 'failed'],
+    // During the warmup too, which would never end.
+    [121000, false, 'failed'],
+  ]) {
+    const run = new consumerTest.Run(cfg, { isAssigned: () => true }, { terminating: false });
+    Object.assign(run, { phase: 'measure', warmupComplete, measureStart: warmupComplete ? performance.now() : null });
+    run.consumeStart = performance.now() - 130000;
+    run.lastRecordAt = performance.now() - quietMs;
+    const lines = await logged(async () => {
+      run.startClock();
+      await common.sleep(150);
+    });
+    assert.equal(run.outcome, outcome, `${quietMs} ms, warmup complete: ${warmupComplete}`);
+    assert.deepEqual(lines, outcome === null ? [] : ['ERROR: the records stopped: none for 120s']);
+    clearInterval(run.timer);
+  }
+});
+
 /**
  * The calls of one transaction that `end` ends.
  *
  * @param {'produce' | 'eos'} mode TXN_MODE
  * @param {'commit' | 'abort' | 'sendOffsets'} end how it ends
- * @param {{flushFails?: boolean, refusals?: number}} [behaviour] what the producer does
+ * @param {Behaviour} [behaviour] what the producer does
  * @returns {Promise<string[]>} the calls after beginTransaction()
  */
 async function endedBy(mode, end, behaviour = {}) {
@@ -528,6 +719,16 @@ test("the callback API's eos consumer polls a transaction's records with one con
     poll = eos.poll(500);
     answer([]);
     assert.deepEqual(await poll, { records: [], offsets: null });
+    // A failed read is a poll without records; a fatal error ends the run.
+    const lines = await logged(async () => {
+      poll = eos.poll(500);
+      client.reads.at(-1)[1](new Error('Broker: Request timed out'));
+      assert.deepEqual(await poll, { records: [], offsets: null });
+    });
+    assert.deepEqual(lines, ['librdkafka: a read failed, reading on: Broker: Request timed out']);
+    poll = eos.poll(500);
+    client.reads.at(-1)[1](Object.assign(new Error('Local: Fatal error'), { isFatal: true }));
+    await assert.rejects(poll, /Fatal error/);
     await eos.close();
     assert.equal(kafka.calls.at(-1), 'disconnect');
   });

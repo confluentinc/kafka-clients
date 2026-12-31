@@ -70,7 +70,11 @@ const SETUP_NOT_READY_RC = 2;
 /** The harness's clock: phase changes and time limits are checked this often. */
 const TICK_MS = 100;
 
-/** A run with no record within this long of its measurement's start stops. */
+/**
+ * A run with no record within this long of its measurement's start stops, and
+ * so does one whose records stop for this long: its throughput would count the
+ * time in which it read nothing.
+ */
 const NO_DATA_TIMEOUT_MS = 120000;
 
 /**
@@ -342,6 +346,9 @@ class Run {
         } else if (!this.warmupComplete && this.consumeStart === null && now - this.phaseStart >= NO_DATA_TIMEOUT_MS) {
           console.error('ERROR: no records within 120s (is something producing?)');
           this.#finish('done');
+        } else if (this.consumeStart !== null && now - this.lastRecordAt >= NO_DATA_TIMEOUT_MS) {
+          console.error('ERROR: the records stopped: none for 120s');
+          this.#finish('failed');
         }
         return;
       default:

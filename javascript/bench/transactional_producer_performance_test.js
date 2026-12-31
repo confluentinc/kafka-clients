@@ -685,6 +685,7 @@ function summarize(c, stats, metrics, measuredS, conf) {
     txn_mode: c.txnMode,
     records_per_transaction: c.recordsPerTransaction,
     transactional_producers: c.numProducers,
+    report_wait_avg_ms: common.round2(stats.reportWaitMs / Math.max(1, stats.committed)),
     config: common.redacted(conf),
   };
   if (!common.writeResults(c.resultsFile, results)) stats.fail(`Failed to write ${c.resultsFile}`);

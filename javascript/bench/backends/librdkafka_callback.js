@@ -35,8 +35,22 @@ const {
 /** The API's name in the harness's output. */
 const API = 'callback API';
 
-/** Client errors are logged for the first this many, then dropped. */
-const ERROR_LOG_LIMIT = 20;
+/** What a client reports outside its calls is logged for the first this many lines, then dropped. */
+const CLIENT_LOG_LIMIT = 50;
+
+/**
+ * A connect that fails is tried again on a fresh client, up to this many times
+ * in all and first after this long, then twice as long each time: what the
+ * package's KafkaJS API does inside its connect().
+ */
+const CONNECT_ATTEMPTS = 6;
+const CONNECT_RETRY_MS = 300;
+
+/** A failed read or seek is made again after this long. */
+const CONSUMER_RETRY_MS = 100;
+
+/** The longest a client may take to disconnect: a run whose results are written does not wait for more. */
+const DISCONNECT_TIMEOUT_MS = 30000;
 
 /** The most memory (RSS) a consumer in flowing mode may take, and how often it is checked, in records. */
 const FLOWING_MAX_RSS_BYTES = 8 * 1024 ** 3;
@@ -60,16 +74,61 @@ function call(client, method, ...args) {
 }
 
 /**
- * Logs what a client reports outside a call, such as a lost connection.
+ * Logs what a client reports outside its calls: errors such as a lost
+ * connection, librdkafka's own log lines, and a consumer's warnings.
  *
  * @param {any} client the client
  */
-function logErrors(client) {
+function logEvents(client) {
   let logged = 0;
-  client.on('event.error', (e) => {
+  const log = (text) => {
     logged += 1;
-    if (logged <= ERROR_LOG_LIMIT) console.error(`librdkafka: ${e.message}`);
+    if (logged <= CLIENT_LOG_LIMIT) console.error(`librdkafka: ${text}`);
+  };
+  client.on('event.error', (e) => log(`error: ${e.message}`));
+  client.on('event.log', (l) => log(`${l.fac}: ${l.message}`));
+  client.on('warning', (e) => log(`warning: ${e.message}`));
+}
+
+/**
+ * Disconnects a client, for DISCONNECT_TIMEOUT_MS at most.
+ *
+ * @param {any} client the client
+ * @param {...any} args the method's arguments before its callback
+ */
+async function disconnect(client, ...args) {
+  let timer = null;
+  const tooLong = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer to disconnect() in ${DISCONNECT_TIMEOUT_MS / 1000} s`)), DISCONNECT_TIMEOUT_MS);
   });
+  try {
+    await Promise.race([call(client, 'disconnect', ...args), tooLong]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Connects a client, on a fresh one each time it fails (CONNECT_ATTEMPTS).
+ *
+ * @param {() => any} make creates the client
+ * @param {(client: any) => Promise<void>} open connects it and does what has to follow
+ * @returns {Promise<any>} the client
+ */
+async function connected(make, open) {
+  for (let attempt = 1; ; attempt++) {
+    const client = make();
+    logEvents(client);
+    try {
+      await open(client);
+      return client;
+    } catch (e) {
+      await disconnect(client).catch(() => {});
+      if (attempt === CONNECT_ATTEMPTS) throw e;
+      console.error(`librdkafka: connecting failed (attempt ${attempt} of ${CONNECT_ATTEMPTS}): ${e instanceof Error ? e.message : e}`);
+      await sleep(CONNECT_RETRY_MS * 2 ** (attempt - 1));
+    }
+  }
 }
 
 /**
@@ -79,16 +138,18 @@ function logErrors(client) {
  *
  * @param {object} config librdkafka's settings
  * @param {(error: any, report: any) => void} delivered what runs for each delivery report
- * @returns {Promise<any>} the producer
+ * @returns {Promise<any>} the producer; with a transactional.id, its transactions are initialized
  */
-async function connectProducer(config, delivered) {
+function connectProducer(config, delivered) {
   const { Kafka } = loadClient(API);
-  const producer = new Kafka.Producer({ ...config, dr_cb: true });
-  producer.on('delivery-report', delivered);
-  logErrors(producer);
-  await call(producer, 'connect', {});
-  producer.setPollInBackground(true);
-  return producer;
+  return connected(
+    () => new Kafka.Producer({ ...config, dr_cb: true }).on('delivery-report', delivered),
+    async (producer) => {
+      await call(producer, 'connect', {});
+      producer.setPollInBackground(true);
+      if (config['transactional.id'] !== undefined) await call(producer, 'initTransactions');
+    },
+  );
 }
 
 /**
@@ -100,13 +161,15 @@ async function connectProducer(config, delivered) {
  * @param {string} topic the topic
  * @returns {Promise<any>} the consumer
  */
-async function connectConsumer(config, topic) {
+function connectConsumer(config, topic) {
   const { Kafka } = loadClient(API);
-  const consumer = new Kafka.KafkaConsumer(config);
-  logErrors(consumer);
-  await call(consumer, 'connect', {});
-  consumer.subscribe([topic]);
-  return consumer;
+  return connected(
+    () => new Kafka.KafkaConsumer(config),
+    async (consumer) => {
+      await call(consumer, 'connect', {});
+      consumer.subscribe([topic]);
+    },
+  );
 }
 
 /**
@@ -185,7 +248,7 @@ class Producer extends KafkaJSApiProducer {
   async close() {
     const producer = this.producer;
     this.producer = null;
-    if (producer !== null) await call(producer, 'disconnect', 5000);
+    if (producer !== null) await disconnect(producer, 5000);
   }
 }
 
@@ -198,7 +261,11 @@ class Producer extends KafkaJSApiProducer {
  * Flowing mode has no back-pressure: the thread queues every record librdkafka
  * has for the event loop, however far behind the event loop is. So the run
  * fails once the process holds FLOWING_MAX_RSS_BYTES, before the machine it
- * shares with the driver and the load runs out of memory.
+ * shares with the driver and the load runs out of memory. The thread also ends
+ * on an error of a read, and tells no one until the disconnect: a flow that
+ * stops is for the harness to notice (consumer_performance_test.js,
+ * NO_DATA_TIMEOUT_MS). An error of a batch's read is logged and the next read
+ * goes on, as in the KafkaJS API, unless it is fatal.
  */
 class Consumer extends KafkaJSApiConsumer {
   /**
@@ -240,27 +307,28 @@ class Consumer extends KafkaJSApiConsumer {
   #flow(sink) {
     let untilCheck = FLOWING_RSS_CHECK_EVERY;
     let failed = false;
-    const fail = (e) => {
-      failed = true;
-      sink.failed(e);
-    };
+    let start = 0;
     this.consumer.consume((error, message) => {
       this.flowed += 1;
-      // What the thread had queued still comes after a close or a failure.
-      if (this.consumer === null || failed) return;
-      if (error) {
-        fail(error);
-        return;
-      }
+      // What the thread had queued still comes after a close or a failure, and
+      // so does the error that ended the thread.
+      if (this.consumer === null || failed || error) return;
+      if (start === 0) start = performance.now();
       sink.batch(Date.now());
       this.#record(sink, message);
       untilCheck -= 1;
       if (untilCheck > 0) return;
       untilCheck = FLOWING_RSS_CHECK_EVERY;
       const rss = process.memoryUsage.rss();
-      if (rss > FLOWING_MAX_RSS_BYTES) {
-        fail(new Error(`flowing mode queues records faster than the event loop takes them: ${(rss / 1024 ** 3).toFixed(1)} GiB of memory`));
-      }
+      if (rss <= FLOWING_MAX_RSS_BYTES) return;
+      failed = true;
+      const s = (performance.now() - start) / 1000;
+      sink.failed(
+        new Error(
+          `flowing mode queues records faster than the event loop takes them: ${(rss / 1024 ** 3).toFixed(1)} GiB of memory ` +
+            `after ${s.toFixed(0)} s, in which the event loop took ${Math.round(this.flowed / s)} records a second`,
+        ),
+      );
     });
   }
 
@@ -271,10 +339,17 @@ class Consumer extends KafkaJSApiConsumer {
    */
   #readBatches(sink) {
     const read = () => {
+      // A close during the wait for a retry has taken the consumer.
+      if (this.consumer === null) return;
       this.consumer.consume(this.batchSize, (error, messages) => {
         if (this.consumer === null) return;
         if (error) {
-          sink.failed(error);
+          if (error.isFatal === true) {
+            sink.failed(error);
+            return;
+          }
+          console.error(`librdkafka: a read failed, reading on: ${error.message}`);
+          setTimeout(read, CONSUMER_RETRY_MS);
           return;
         }
         if (messages.length > 0) sink.batch(Date.now());
@@ -294,9 +369,22 @@ class Consumer extends KafkaJSApiConsumer {
    */
   #record(sink, m) {
     sink.record(m.timestamp, (m.value ? m.value.length : 0) + (m.key ? m.key.length : 0));
-    if (!endsPartition(this.ends, m.partition, m.offset)) return;
-    this.consumer.seek({ topic: this.topic, partition: m.partition, offset: 0 }, 1000, (e) => {
-      if (e) sink.failed(e);
+    if (endsPartition(this.ends, m.partition, m.offset)) this.#rewind(m.partition);
+  }
+
+  /**
+   * Sends a prefilled topic's partition back to its first record; a seek that
+   * fails is made again.
+   *
+   * @param {number} partition the partition
+   */
+  #rewind(partition) {
+    // A close during the wait for a retry has taken the consumer.
+    if (this.consumer === null) return;
+    this.consumer.seek({ topic: this.topic, partition, offset: 0 }, 1000, (e) => {
+      if (!e || this.consumer === null) return;
+      console.error(`librdkafka: the seek of partition ${partition} to its start failed, seeking again: ${e.message}`);
+      setTimeout(() => this.#rewind(partition), CONSUMER_RETRY_MS);
     });
   }
 
@@ -321,12 +409,13 @@ class Consumer extends KafkaJSApiConsumer {
    * @param {any} consumer the consumer
    */
   async #endFlow(consumer) {
+    const deadline = performance.now() + DISCONNECT_TIMEOUT_MS;
     consumer.pause(consumer.assignments());
     let before;
     do {
       before = this.flowed;
       await sleep(FLOWING_QUIET_MS);
-    } while (this.flowed !== before);
+    } while (this.flowed !== before && performance.now() < deadline);
   }
 
   /** Stops reading and disconnects. */
@@ -335,7 +424,7 @@ class Consumer extends KafkaJSApiConsumer {
     this.consumer = null;
     if (consumer === null) return;
     if (this.pollSingle) await this.#endFlow(consumer);
-    await call(consumer, 'disconnect');
+    await disconnect(consumer);
   }
 }
 
@@ -393,16 +482,9 @@ class Transactional {
   /** Creates and connects the producer and initializes the transactions (a fresh producer each attempt). */
   async init() {
     await this.close().catch(() => {});
-    const producer = await connectProducer(this.config, (error, report) => {
+    this.producer = await connectProducer(this.config, (error, report) => {
       this.#settle(report.opaque, error ? null : report, error || null);
     });
-    try {
-      await call(producer, 'initTransactions');
-    } catch (e) {
-      await call(producer, 'disconnect', 5000).catch(() => {});
-      throw e;
-    }
-    this.producer = producer;
   }
 
   /** Begins a transaction. */
@@ -547,7 +629,7 @@ class Transactional {
   async close() {
     const producer = this.producer;
     this.producer = null;
-    if (producer !== null) await call(producer, 'disconnect', 5000);
+    if (producer !== null) await disconnect(producer, 5000);
   }
 }
 
@@ -585,14 +667,22 @@ class EosConsumer {
   }
 
   /**
-   * One poll: the records' keys and values, and the offsets to commit.
+   * One poll: the records' keys and values, and the offsets to commit. One
+   * whose read fails is logged and brings nothing, unless the error is fatal.
    *
    * @param {number} timeoutMs how long to wait for a record
    * @returns {Promise<{records: Array<[Buffer | null, Buffer | null]>, offsets: any}>} the poll
    */
   async poll(timeoutMs) {
     this.consumer.setDefaultConsumeTimeout(timeoutMs);
-    const messages = await call(this.consumer, 'consume', this.maxRecords);
+    let messages = [];
+    try {
+      messages = await call(this.consumer, 'consume', this.maxRecords);
+    } catch (e) {
+      if (e.isFatal === true) throw e;
+      console.error(`librdkafka: a read failed, reading on: ${e.message}`);
+      await sleep(CONSUMER_RETRY_MS);
+    }
     return { records: messages.map((m) => [m.key, m.value]), offsets: messages.length > 0 ? nextOffsets(messages) : null };
   }
 
@@ -600,7 +690,7 @@ class EosConsumer {
   async close() {
     const consumer = this.consumer;
     this.consumer = null;
-    if (consumer !== null) await call(consumer, 'disconnect');
+    if (consumer !== null) await disconnect(consumer);
   }
 }
 
