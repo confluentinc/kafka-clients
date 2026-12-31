@@ -16,6 +16,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -39,12 +40,17 @@ namespace Confluent.Kafka.IntegrationTests;
 /// serialized sizes and timestamp a delivery reports, the record headers the broker receives, header classes of the
 /// user's own included, with and without a timestamp, and the bytes a
 /// serializer's memory gives: an array slice, native memory freed once the record is taken, and an empty key or value
-/// kept apart from a null one.
+/// kept apart from a null one; and, for many records sent from several threads at once, each record's callback run once,
+/// with its own record's metadata, in send order per partition, every record consumed once, and no record's state left
+/// behind once the producer is closed.
 /// </summary>
 [Collection(BrokerCollection.Name)]
 public sealed class KafkaProducerBrokerTests
 {
     private const int NativeValueLength = 1024;
+    private const int SendingThreads = 4;
+    private const int RecordsPerThread = 25_000;
+    private const int ManyPartitions = 12;
 
     private static readonly TimeSpan s_get = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_partitionWait = TimeSpan.FromSeconds(60);
@@ -156,6 +162,87 @@ public sealed class KafkaProducerBrokerTests
         await _broker.AddPartitionsAsync(topic, 2);
         AsyncKafkaFuture<RecordMetadata> first = await firstStage.AsTask().WaitAsync(s_partitionWait);
         Assert.Equal(1, (await first.Get(s_partitionWait)).Partition());
+    }
+
+    // Four threads send 25,000 records each over twelve partitions, a callback on every record, the value naming the
+    // thread and the record's place in its sends. Each callback must run once with its own record's partition and
+    // offset, the callbacks of one thread's records to one partition in send order, at rising offsets; a consumer
+    // must then find every record once, at the offset its callback was given; and once the producer is closed no state
+    // of its records may be left on the delivery shelf.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EveryRecord_ReachesItsCallbackOnce_InSendOrderPerPartition_AndIsConsumedOnce(bool asynchronous)
+    {
+        await _broker.EnsureStartedAsync(_output);
+        string topic = "dotnet-producer-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+        await _broker.CreateTopicAsync(topic, partitions: ManyPartitions);
+        int statesBefore = DeliveryShelfCount();
+        DeliveryLog log = new DeliveryLog();
+
+        if (asynchronous)
+        {
+            await using AsyncKafkaProducer<byte[], byte[]> producer =
+                await AsyncKafkaProducer<byte[], byte[]>.Create(Configs(), new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
+            Task[] senders = new Task[SendingThreads];
+            for (int t = 0; t < SendingThreads; t++)
+            {
+                int thread = t;
+                senders[t] = Task.Run(async () =>
+                {
+                    AsyncKafkaFuture<RecordMetadata>[] futures = new AsyncKafkaFuture<RecordMetadata>[RecordsPerThread];
+                    for (int seq = 0; seq < RecordsPerThread; seq++)
+                    {
+                        // Each first stage is awaited before the next send, so the thread's records keep its order.
+                        futures[seq] = await producer.Send(ManyRecord(topic, thread, seq), new LoggedCallback(log, thread, seq));
+                    }
+
+                    foreach (AsyncKafkaFuture<RecordMetadata> future in futures)
+                    {
+                        await future.Get(s_partitionWait);
+                    }
+                });
+            }
+
+            await Task.WhenAll(senders);
+            await producer.Flush();
+        }
+        else
+        {
+            using KafkaProducer<byte[], byte[]> producer =
+                KafkaProducer<byte[], byte[]>.Create(Configs(), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+            Task[] senders = new Task[SendingThreads];
+            for (int t = 0; t < SendingThreads; t++)
+            {
+                int thread = t;
+                senders[t] = Task.Factory.StartNew(
+                    () =>
+                    {
+                        KafkaFuture<RecordMetadata>[] futures = new KafkaFuture<RecordMetadata>[RecordsPerThread];
+                        for (int seq = 0; seq < RecordsPerThread; seq++)
+                        {
+                            futures[seq] = producer.Send(ManyRecord(topic, thread, seq), new LoggedCallback(log, thread, seq));
+                        }
+
+                        foreach (KafkaFuture<RecordMetadata> future in futures)
+                        {
+                            future.Get(s_partitionWait);
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+            }
+
+            await Task.WhenAll(senders);
+            producer.Flush();
+        }
+
+        log.AssertEachCallbackRanOnceInSendOrder();
+        log.AssertConsumedOnceWhereTheCallbacksSaid(ConsumeAll(topic, SendingThreads * RecordsPerThread));
+        Assert.True(
+            DeliveryShelfCount() <= statesBefore,
+            "the closed producer left states of its records on the delivery shelf");
     }
 
     [SkippableFact]
@@ -502,6 +589,22 @@ public sealed class KafkaProducerBrokerTests
         return new WeakReference(producer);
     }
 
+    // The states of the records in flight through the producers' synchronous callback; read through reflection, as the
+    // shelf is internal to the library.
+    private static int DeliveryShelfCount()
+    {
+        Type shelf = typeof(KafkaProducer<,>).Assembly.GetType("Confluent.Kafka.Internal.DeliveryShelf", throwOnError: true)!;
+        object shared = shelf.GetField("Shared", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+        return (int)shelf.GetMethod("CountInUse", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(shared, null)!;
+    }
+
+    private static ProducerRecord<byte[], byte[]> ManyRecord(string topic, int thread, int seq) =>
+        new ProducerRecord<byte[], byte[]>(
+            topic,
+            seq % ManyPartitions,
+            key: null,
+            value: Encoding.UTF8.GetBytes(thread.ToString(CultureInfo.InvariantCulture) + ":" + seq.ToString(CultureInfo.InvariantCulture)));
+
     private static ProducerRecord<byte[], byte[]> Record(string topic, int partition, string value) =>
         new ProducerRecord<byte[], byte[]>(topic, value: Encoding.UTF8.GetBytes(value), key: null, partition: partition);
 
@@ -574,6 +677,49 @@ public sealed class KafkaProducerBrokerTests
         return records;
     }
 
+    // Every record of the topic's partitions, read from the start until `count` were read or the wait ran out.
+    private List<(int Partition, long Offset, string Value)> ConsumeAll(string topic, int count)
+    {
+        Dictionary<string, object?> configs = new Dictionary<string, object?>
+        {
+            ["bootstrap.servers"] = _broker.ExternalBootstrap!,
+            ["group.protocol"] = "consumer",
+            ["group.id"] = "dotnet-read-back-" + Guid.NewGuid().ToString("N").Substring(0, 12),
+            ["enable.auto.commit"] = "false",
+        };
+        using KafkaConsumer<byte[], byte[]> consumer =
+            KafkaConsumer<byte[], byte[]>.Create(configs, Serdes.ByteArray().Deserializer(), Serdes.ByteArray().Deserializer());
+        TopicPartition[] partitions = new TopicPartition[ManyPartitions];
+        for (int p = 0; p < ManyPartitions; p++)
+        {
+            partitions[p] = new TopicPartition(topic, p);
+        }
+
+        consumer.Assign(partitions);
+        consumer.SeekToBeginning(partitions);
+        List<(int Partition, long Offset, string Value)> records = new List<(int Partition, long Offset, string Value)>(count);
+        Stopwatch elapsed = Stopwatch.StartNew();
+        while (records.Count < count && elapsed.Elapsed < s_partitionWait)
+        {
+            foreach (ConsumerRecord<byte[], byte[]> record in consumer.Poll(s_readBackPoll))
+            {
+                records.Add((record.Partition(), record.Offset(), Encoding.UTF8.GetString(record.Value()!)));
+            }
+        }
+
+        // A short extra read, so a record read twice past the count is seen too.
+        Stopwatch extra = Stopwatch.StartNew();
+        while (extra.Elapsed < s_readBackWindow)
+        {
+            foreach (ConsumerRecord<byte[], byte[]> record in consumer.Poll(s_readBackPoll))
+            {
+                records.Add((record.Partition(), record.Offset(), Encoding.UTF8.GetString(record.Value()!)));
+            }
+        }
+
+        return records;
+    }
+
     private KafkaConsumer<byte[], byte[]> ReadBackConsumer(string topic, int partition, long fromOffset)
     {
         Dictionary<string, object?> configs = new Dictionary<string, object?>
@@ -598,6 +744,124 @@ public sealed class KafkaProducerBrokerTests
             consumer.Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// What the callbacks of many records were given: how often each ran, its record's partition and offset, its
+    /// failure, and, per thread and partition, whether the callbacks came in send order.
+    /// </summary>
+    private sealed class DeliveryLog
+    {
+        private readonly int[] _calls = new int[SendingThreads * RecordsPerThread];
+        private readonly int[] _partitions = new int[SendingThreads * RecordsPerThread];
+        private readonly long[] _offsets = new long[SendingThreads * RecordsPerThread];
+        private readonly int[] _lastSeq = new int[SendingThreads * ManyPartitions];
+        private readonly object _gate = new object();
+        private int _outOfOrder;
+        private Exception? _firstFailure;
+
+        internal DeliveryLog()
+        {
+            for (int i = 0; i < _lastSeq.Length; i++)
+            {
+                _lastSeq[i] = -1;
+            }
+        }
+
+        internal void Record(int thread, int seq, RecordMetadata metadata, Exception? exception)
+        {
+            int index = (thread * RecordsPerThread) + seq;
+            Interlocked.Increment(ref _calls[index]);
+            lock (_gate)
+            {
+                _partitions[index] = metadata.Partition();
+                _offsets[index] = metadata.Offset();
+                _firstFailure ??= exception;
+                int order = (thread * ManyPartitions) + (seq % ManyPartitions);
+                if (seq <= _lastSeq[order])
+                {
+                    _outOfOrder++;
+                }
+
+                _lastSeq[order] = seq;
+            }
+        }
+
+        internal void AssertEachCallbackRanOnceInSendOrder()
+        {
+            lock (_gate)
+            {
+                Assert.Null(_firstFailure);
+                Assert.Equal(0, _outOfOrder);
+                for (int thread = 0; thread < SendingThreads; thread++)
+                {
+                    long[] lastOffset = new long[ManyPartitions];
+                    for (int p = 0; p < ManyPartitions; p++)
+                    {
+                        lastOffset[p] = -1;
+                    }
+
+                    for (int seq = 0; seq < RecordsPerThread; seq++)
+                    {
+                        int index = (thread * RecordsPerThread) + seq;
+                        Assert.True(Volatile.Read(ref _calls[index]) == 1, $"record {thread}:{seq}'s callback ran {_calls[index]} times");
+                        int partition = seq % ManyPartitions;
+                        Assert.Equal(partition, _partitions[index]);
+                        Assert.True(
+                            _offsets[index] > lastOffset[partition],
+                            $"record {thread}:{seq} was given offset {_offsets[index]} after {lastOffset[partition]}");
+                        lastOffset[partition] = _offsets[index];
+                    }
+                }
+            }
+        }
+
+        internal void AssertConsumedOnceWhereTheCallbacksSaid(List<(int Partition, long Offset, string Value)> consumed)
+        {
+            int[] seen = new int[SendingThreads * RecordsPerThread];
+            int[] lastSeq = new int[SendingThreads * ManyPartitions];
+            for (int i = 0; i < lastSeq.Length; i++)
+            {
+                lastSeq[i] = -1;
+            }
+
+            consumed.Sort((a, b) => a.Partition != b.Partition ? a.Partition.CompareTo(b.Partition) : a.Offset.CompareTo(b.Offset));
+            foreach ((int partition, long offset, string value) in consumed)
+            {
+                int colon = value.IndexOf(':');
+                int thread = int.Parse(value.Substring(0, colon), CultureInfo.InvariantCulture);
+                int seq = int.Parse(value.Substring(colon + 1), CultureInfo.InvariantCulture);
+                int index = (thread * RecordsPerThread) + seq;
+                seen[index]++;
+                Assert.Equal(_partitions[index], partition);
+                Assert.Equal(_offsets[index], offset);
+                int order = (thread * ManyPartitions) + partition;
+                Assert.True(seq > lastSeq[order], $"record {thread}:{seq} was consumed after {thread}:{lastSeq[order]} in partition {partition}");
+                lastSeq[order] = seq;
+            }
+
+            for (int index = 0; index < seen.Length; index++)
+            {
+                Assert.True(seen[index] == 1, $"record {index / RecordsPerThread}:{index % RecordsPerThread} was consumed {seen[index]} times");
+            }
+        }
+    }
+
+    /// <summary>Logs its own record's callback.</summary>
+    private sealed class LoggedCallback : ICallback
+    {
+        private readonly DeliveryLog _log;
+        private readonly int _thread;
+        private readonly int _seq;
+
+        internal LoggedCallback(DeliveryLog log, int thread, int seq)
+        {
+            _log = log;
+            _thread = thread;
+            _seq = seq;
+        }
+
+        public void OnCompletion(RecordMetadata metadata, Exception? exception) => _log.Record(_thread, _seq, metadata, exception);
     }
 
     /// <summary>A header of the user's own.</summary>
