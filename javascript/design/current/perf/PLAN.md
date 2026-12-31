@@ -33,6 +33,9 @@ JavaScript clients and compare them, as it already does for the `rust`, `python`
 | `javascript-librdkafka` | JavaScript (librdkafka) | `@confluentinc/kafka-javascript` 1.11.1 (librdkafka 2.16.0) | its KafkaJS-compatible API (`require('@confluentinc/kafka-javascript').KafkaJS`) |
 | `javascript-kafkajs` | KafkaJS | `kafkajs` 2.2.4 | KafkaJS |
 
+A fourth arm, `javascript-librdkafka-callback`, came later: see "The librdkafka client's
+other API".
+
 The report compares the new client with each of the other two: "Δ Rust vs librdkafka"
 and "Δ Rust vs KafkaJS". librdkafka 2.16.0 is the version the Python and .NET groups'
 librdkafka arms run, so the librdkafka baseline is the same in every group.
@@ -652,6 +655,21 @@ of its own, and on 24 local brokers its rate hardly moved with the size (about 8
 
 So the batch now runs `consumer-prefilled-256b-200p`: the same test with 256-byte values, for a
 number to set beside his.
+
+## The librdkafka client's other API
+
+The librdkafka arm drives the KafkaJS API of `@confluentinc/kafka-javascript`, the one its README
+gives new users. The package's callback-based API, node-rdkafka's, is the layer below it, and it is
+much the faster of the two. On a laptop, against 24 local brokers with TLS and 200 partitions, the
+producer sent 448k msg/s of 1 KiB through it and 272k through the KafkaJS API, and the consumer,
+at 100k msg/s, had each record 2 ms after it was produced (p50) against 10 ms. A baseline of the
+KafkaJS API alone therefore shows that layer's cost, not what librdkafka does in Node.js.
+
+So the group has a fourth arm, `javascript-librdkafka-callback` (`CLIENT_VERSION=2-callback`), on
+the settings of the third. `bench/README.md` ("The callback API") says how it calls the API and why
+it reads in two ways. The batches `javascript-callback-1` to `-5` are every test the other three
+were compared on, the 100 KiB and 500 KiB ones that had only run from their settings included. They
+are for this arm alone; a run beside `javascript-rust` takes twice as long and shares its machine.
 
 ## Not in scope
 

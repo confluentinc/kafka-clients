@@ -21,6 +21,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -221,7 +222,8 @@ test('producerContractFromEnv: the shared names, defaults and units', () => {
   assert.equal(common.producerContractFromEnv({ MAX_REQUEST_SIZE: '100000' }).maxRequestSize, 8 * 1024 * 1024);
   assert.equal(common.producerContractFromEnv({ LIMIT_RPS: '-5' }).limitRps, 0);
   assert.throws(() => common.producerContractFromEnv({ ACKS: '2' }), /ACKS=2/);
-  assert.throws(() => common.producerContractFromEnv({ CLIENT_VERSION: '1' }), /CLIENT_VERSION=1/);
+  assert.equal(common.producerContractFromEnv({ CLIENT_VERSION: '2-callback' }).clientVersion, '2-callback');
+  assert.throws(() => common.producerContractFromEnv({ CLIENT_VERSION: '1' }), /CLIENT_VERSION=1: expected 3, 2, 2-callback or kafkajs/);
   assert.throws(() => common.producerContractFromEnv({ COMPRESSION_TYPE: 'brotli' }), /COMPRESSION_TYPE=brotli/);
   assert.throws(() => common.producerContractFromEnv({ LINGER_MS: '5ms' }), /LINGER_MS=5ms is not an integer/);
 });
@@ -257,5 +259,23 @@ test('redacted hides every secret, nested ones too', () => {
 test("clientName: the driver's names, by CLIENT_VERSION and workload", () => {
   assert.equal(common.clientName('3'), 'javascript-rust');
   assert.equal(common.clientName('2', '-consumer'), 'javascript-librdkafka-consumer');
+  assert.equal(common.clientName('2-callback'), 'javascript-librdkafka-callback');
+  assert.equal(common.clientName('2-callback', '-consumer'), 'javascript-librdkafka-callback-consumer');
   assert.equal(common.clientName('kafkajs', '-txn'), 'javascript-kafkajs-txn');
+});
+
+test('a run ends with its exit code while a native call is stuck', { skip: process.execve === undefined }, () => {
+  // Opening a FIFO nobody writes to stays in the thread pool for good, as a
+  // librdkafka call without an answer does.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perf-exit-'));
+  const fifo = path.join(dir, 'fifo');
+  execFileSync('mkfifo', [fifo]);
+  const script = `
+    require('node:fs').open(${JSON.stringify(fifo)}, 'r', () => {});
+    console.log('the last line');
+    require(${JSON.stringify(require.resolve('../performance_common'))}).exitSoon(3, 100);
+  `;
+  const run = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 20000, killSignal: 'SIGKILL' });
+  fs.rmSync(dir, { recursive: true });
+  assert.deepEqual([run.status, run.signal, run.stdout], [3, null, 'the last line\n']);
 });

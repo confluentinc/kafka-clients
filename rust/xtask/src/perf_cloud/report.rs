@@ -134,6 +134,11 @@ pub(crate) fn comparisons(group: Group) -> &'static [Comparison] {
     ];
     const JAVASCRIPT: &[Comparison] = &[
         c(Arm::JavascriptRust, Arm::JavascriptLibrdkafka, "Δ Rust vs librdkafka"),
+        c(
+            Arm::JavascriptRust,
+            Arm::JavascriptLibrdkafkaCallback,
+            "Δ Rust vs librdkafka (callback API)",
+        ),
         c(Arm::JavascriptRust, Arm::JavascriptKafkajs, "Δ Rust vs KafkaJS"),
     ];
     match group {
@@ -1581,7 +1586,7 @@ mod tests {
     }
 
     /// The javascript group compares the Rust-based client with each of the
-    /// other two: one column each, after the clients'.
+    /// others: one column each, after the clients'.
     #[test]
     fn markdown_compares_the_javascript_client_with_librdkafka_and_kafkajs() {
         let results = vec![TestResult {
@@ -1598,6 +1603,11 @@ mod tests {
                     Some(metrics("javascript-librdkafka", 1_000.0, 16.0)),
                 ),
                 arm(
+                    Arm::JavascriptLibrdkafkaCallback,
+                    Outcome::Passed,
+                    Some(metrics("javascript-librdkafka-callback", 1_600.0, 8.0)),
+                ),
+                arm(
                     Arm::JavascriptKafkajs,
                     Outcome::Passed,
                     Some(metrics("javascript-kafkajs", 4_000.0, 4.0)),
@@ -1608,13 +1618,14 @@ mod tests {
         assert!(md.starts_with("# JavaScript client performance results"), "{md}");
         assert!(
             md.contains(
-                "| Metric | JavaScript (Rust) | JavaScript (librdkafka) | KafkaJS | Δ Rust vs librdkafka | Δ Rust vs KafkaJS |"
+                "| Metric | JavaScript (Rust) | JavaScript (librdkafka) | JavaScript (librdkafka, callback API) | KafkaJS \
+                 | Δ Rust vs librdkafka | Δ Rust vs librdkafka (callback API) | Δ Rust vs KafkaJS |"
             ),
             "{md}"
         );
         assert_eq!(
             line_starting(&md, "| Throughput (msg/s) |"),
-            "| Throughput (msg/s) | 2,000 | 1,000 | 4,000 | 🟢 +100.0% | 🔴 -50.0% |"
+            "| Throughput (msg/s) | 2,000 | 1,000 | 1,600 | 4,000 | 🟢 +100.0% | 🟢 +25.0% | 🔴 -50.0% |"
         );
         assert_rectangular(&md);
     }
