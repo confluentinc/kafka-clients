@@ -30,6 +30,7 @@ blocks:
     task:
       prologue:
         commands:
+          - checkout
           - . .semaphore/job-start.sh
           - ./.semaphore/dependencies.sh
           # The brokers are Java processes started from the Kafka test server's

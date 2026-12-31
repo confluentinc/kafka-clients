@@ -26,6 +26,7 @@ global_job_config:
       value: https://registry.npmjs.org/
   prologue:
     commands:
+      - checkout
       - . .semaphore/job-start.sh
       - ./.semaphore/dependencies.sh
       - sem-version node 22

@@ -36,6 +36,7 @@ blocks:
           value: https://registry.npmjs.org/
       prologue:
         commands:
+          - checkout
           - . .semaphore/job-start.sh
           - ./.semaphore/dependencies.sh
           # The Kafka test server the soak runs against needs a JDK.
