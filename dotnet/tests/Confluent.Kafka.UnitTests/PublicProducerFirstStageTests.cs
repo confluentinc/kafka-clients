@@ -65,9 +65,12 @@ public sealed class PublicProducerFirstStageTests
         UnreachableProducers.HoldingCallback hold = new UnreachableProducers.HoldingCallback();
         try
         {
-            // A queued record's hand-over runs on the completion thread, so holding that thread makes the token fire first.
-            CompletionOf(producer).Post(() => hold.OnCompletion(null!, null));
-            Assert.True(hold.WaitEntered(s_deadline), "the completion thread was never held");
+            if (outcome == WaitTimesOut)
+            {
+                // The timeout ends the stage on the completion thread, so holding that thread makes the token fire first.
+                CompletionOf(producer).Post(() => hold.OnCompletion(null!, null));
+                Assert.True(hold.WaitEntered(s_deadline), "the completion thread was never held");
+            }
 
             (ValueTask<AsyncKafkaFuture<RecordMetadata>> stage, WeakReference value) =
                 SendUnreferenced(producer, topic, callback, cts.Token);
@@ -80,6 +83,7 @@ public sealed class PublicProducerFirstStageTests
             cts.Cancel();
             await Task.Delay(s_settle);
             Assert.False(stage.IsCompleted, "the token ended the first stage before the hand-over");
+            Assert.False(queued.IsCompleted, "the token ended the first stage before the hand-over");
             hold.Release();
 
             await TestTimeout.Run(() => longWait.Flush(), s_deadline);
