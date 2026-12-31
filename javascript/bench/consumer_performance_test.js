@@ -48,7 +48,9 @@
 // THROUGHPUT records/s, after the settle; `cargo xtask perf-cloud` starts its own.
 //
 // CLIENT_VERSION picks the client: 3 (`javascript-rust-consumer`), 2
-// (`javascript-librdkafka-consumer`) or kafkajs (`javascript-kafkajs-consumer`).
+// (`javascript-librdkafka-consumer`), 2-callback
+// (`javascript-librdkafka-callback-consumer`) or kafkajs
+// (`javascript-kafkajs-consumer`).
 
 const common = require('./performance_common');
 const { recreateTopicInChild } = require('./topic_admin');
@@ -130,8 +132,9 @@ function configFromEnv(env = process.env) {
     maxPartitionFetchBytes: envInt(env, 'MAX_PARTITION_FETCH_BYTES', tunedFetch),
     fetchMaxWaitMs: envInt(env, 'FETCH_MAX_WAIT_MS', null),
     // The most records a poll returns: max.poll.records of the Rust-core
-    // client, the batch of the librdkafka client's eachBatch (MAX_POLL_RECORDS,
-    // else the tuned CONSUMER_BATCH_SIZE, or under USE_DEFAULTS 500).
+    // client, the batch of the librdkafka client's eachBatch or consume()
+    // (MAX_POLL_RECORDS, else the tuned CONSUMER_BATCH_SIZE, or under
+    // USE_DEFAULTS 500).
     maxPollRecords: maxPollRecords !== null ? maxPollRecords : useDefaults ? null : batchSize,
     librdkafkaBatch: maxPollRecords !== null ? maxPollRecords : useDefaults ? DEFAULT_MAX_POLL_RECORDS : batchSize,
     pollSingle: envBool(env, 'POLL_SINGLE', 'False'),
@@ -155,6 +158,8 @@ function loadBackend(version) {
       return require('./backends/rust').Consumer;
     case '2':
       return require('./backends/librdkafka').Consumer;
+    case '2-callback':
+      return require('./backends/librdkafka_callback').Consumer;
     default:
       return require('./backends/kafkajs').Consumer;
   }

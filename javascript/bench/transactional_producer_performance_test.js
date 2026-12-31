@@ -41,7 +41,8 @@
 // by an error, not by ABORT_RATE, fails the run.
 //
 // CLIENT_VERSION picks the client: 3 (`javascript-rust-txn`), 2
-// (`javascript-librdkafka-txn`) or kafkajs (`javascript-kafkajs-txn`).
+// (`javascript-librdkafka-txn`), 2-callback
+// (`javascript-librdkafka-callback-txn`) or kafkajs (`javascript-kafkajs-txn`).
 
 const common = require('./performance_common');
 const { recreateTopicInChild } = require('./topic_admin');
@@ -102,6 +103,8 @@ function loadBackend(version) {
       return require('./backends/rust');
     case '2':
       return require('./backends/librdkafka');
+    case '2-callback':
+      return require('./backends/librdkafka_callback');
     default:
       return require('./backends/kafkajs');
   }

@@ -6,7 +6,7 @@
 | `consumer_performance_test.js` | The consumer: throughput and end-to-end latency of a load Kafka's `kafka-producer-perf-test.sh` produces, or throughput on a topic filled beforehand |
 | `transactional_producer_performance_test.js` | Transactions: `TXN_MODE=produce`, or `eos` (consume, produce, send the offsets, commit) |
 | `performance_common.js` | What the three share: the settings, the message shape, the histograms, `metrics.jsonl` and `results.json` |
-| `backends/` | One module per client: `rust.js`, `librdkafka.js`, `kafkajs.js`, and the accumulator KafkaJS gets (`kafkajs_accumulator.js`) |
+| `backends/` | One module per client: `rust.js`, `librdkafka.js`, `librdkafka_callback.js`, `kafkajs.js`, and the accumulator KafkaJS gets (`kafkajs_accumulator.js`) |
 | `baseline/package.json` | The two baseline clients and KafkaJS's codecs, pinned |
 | `test/` | Their tests, with no broker: `make -C javascript test-bench` |
 
@@ -16,6 +16,7 @@
 |---|---|---|
 | `3` (default) | This repository's client, on the Rust core (`make -C javascript build`) | `javascript-rust` |
 | `2` | `@confluentinc/kafka-javascript` 1.x on librdkafka, through its KafkaJS API | `javascript-librdkafka` |
+| `2-callback` | The same package through its callback-based API ([below](#the-callback-api)) | `javascript-librdkafka-callback` |
 | `kafkajs` | KafkaJS 2.x | `javascript-kafkajs` |
 
 The consumer and transactional harnesses add `-consumer` and `-txn` to the name. The harnesses keep the contract of
@@ -38,8 +39,8 @@ it miscounts the memory it reports to V8, and that V8 aborts the process when th
 
 ## Run them through `cargo xtask perf-cloud`
 
-The `javascript` group runs three arms: `javascript-rust`, `javascript-librdkafka` and `javascript-kafkajs`. The
-report compares the first with each of the other two. From `rust/`:
+The `javascript` group has four arms: `javascript-rust`, `javascript-librdkafka`, `javascript-librdkafka-callback` and
+`javascript-kafkajs`. The report compares the first with each of the others that ran. From `rust/`:
 
 ```sh
 cargo xtask perf-cloud build --group javascript
@@ -56,7 +57,9 @@ the addon, compiles the TypeScript, and installs the baselines. The driver runs 
 ## Fairness
 
 A test sets the same settings for every client, in each client's own keys. Where a client has no such setting, it
-gets the closest equivalent, listed here. Unset settings keep each client's default.
+gets the closest equivalent, listed here. Unset settings keep each client's default. What these sections say of
+`javascript-librdkafka` holds for `javascript-librdkafka-callback` too, except the calls, which have a
+[section of their own](#the-callback-api).
 
 ### Producer
 
@@ -220,6 +223,40 @@ to the clients and show in their numbers:
   and the `INVALID_TXN_STATE` it answers is fatal. So, like KafkaJS's, its abort costs the produce requests.
 - **In an `eos` test, confluent-kafka-js flushes before each control call**, as the Python librdkafka harness does:
   an abort that purges records already given sequence numbers leaves the next transaction out of sequence.
+
+### The callback API
+
+`@confluentinc/kafka-javascript` 1.x has two APIs. Its README tells new users to take the promisified one, which is
+KafkaJS's, and the `javascript-librdkafka` arm measures that. The other is the callback-based API node-rdkafka has, for
+those who come from there. The first is a layer on top of the second, so the `javascript-librdkafka-callback` arm shows
+what librdkafka does in Node.js without that layer. Both arms run on the same librdkafka settings and the same bound on
+the records in flight.
+
+| | How the arm calls it |
+|---|---|
+| a record's send | `produce(topic, null, value, key, null, opaque)`; its completion is the opaque, which the `delivery-report` event brings back |
+| delivery reports | polled on librdkafka's background thread (`setPollInBackground(true)`), as the package's documentation advises for high throughput and as its KafkaJS API does |
+| reading, up to 100,000 records/s | flowing mode: `consume(cb)`, one record a call |
+| reading, above that and unbounded | batches: `consume(500, cb)`, the next one when one is handled |
+| the latency clock | read once a call: per record when it flows, per batch when it does not |
+| transactions | `initTransactions`, `beginTransaction`, `sendOffsetsToTransaction`, `commitTransaction`, `abortTransaction`, with their default limit of 5 s, which the KafkaJS API uses too |
+| EOS consumer | one `consume(RECORDS_PER_TRANSACTION, cb)` a poll |
+
+- **Why it reads in two ways.** Flowing mode is the API's first mode and the quicker one: on a laptop, 1 KiB records at
+  100,000 a second reached the harness 2 ms after they were produced (p50), against 5 ms in batches of 500. But it puts
+  every record librdkafka has in a queue in front of the event loop, without a bound. A load the event loop cannot take
+  fills the memory with it. Batches wait for the event loop, so they do not. At a low rate they are slow, because a read
+  waits up to a second for each record it still lacks: at 500 records a second the p50 was 486 ms, against 4 ms in
+  flowing mode. The driver picks the mode by the test's rate. A test's `LIBRDKAFKA_BATCH` (0 flows, N reads batches
+  of N) or `MAX_POLL_RECORDS` overrides it, and by hand `POLL_SINGLE=True` flows.
+- **A flowing run fails at 8 GiB of memory** (RSS), before the machine it shares with the driver and the load runs out.
+- **At a fixed rate its producer can have the higher latency.** The harness sends a fixed rate in bursts of 100 ms. The
+  callback API takes a burst in about half the time the KafkaJS API needs, and librdkafka gives what comes within 10 ms
+  (`sticky.partitioning.linger.ms`, twice `linger.ms`) to one partition. The burst then lands on fewer brokers and
+  waits longer on each connection. On a laptop at 100,000 records a second the p50 was 89 ms, against 50 ms through the
+  KafkaJS API, and 25 ms with that setting at 2. The arm keeps librdkafka's default, as every librdkafka arm does.
+- **Closing a flowing consumer** pauses it first and waits until its queue is empty. A `disconnect()` with records in the
+  queue never answers: the package drops them without freeing them, and librdkafka waits for them.
 
 ## Run them by hand
 
