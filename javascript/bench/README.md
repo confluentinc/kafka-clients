@@ -205,6 +205,10 @@ A commit, abort or send-offsets call that fails with a retriable error is made a
 and .NET harnesses do. An abort an error forces, rather than `ABORT_RATE`, fails the run. Some differences belong
 to the clients and show in their numbers:
 
+- **A commit's clock runs until the outcome of every record is known.** This client's `commitTransaction()` returns
+  with all of them, as Java's does, and KafkaJS has them from its responses. confluent-kafka-js hands its delivery
+  reports over after `commit()` has resolved, at most 100 per turn of the event loop, so its commit and record
+  latencies include that wait. The run prints its average, and how busy the event loop was.
 - **librdkafka's commit waits for `linger.ms`.** Against a local broker, a transaction of 100 records took about
   12 ms to commit with `linger.ms` 5 and about 4 ms with `linger.ms` 0; this client's took about 1 ms.
 - **A KafkaJS abort sends the transaction's records first.** KafkaJS has no accumulator: an app's records go out
