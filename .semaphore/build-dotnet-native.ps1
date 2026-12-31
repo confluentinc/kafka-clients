@@ -19,10 +19,11 @@
 # (Windows ...)" blocks of release.yml. verify-dotnet-windows.ps1 builds the library it tests
 # with it too.
 #
-# It installs what it needs: NASM (aws-lc assembles its Windows sources with it, on both
-# platforms) and Rust, at the version of rust/rust-toolchain.toml. The Visual Studio C++ tools come
-# with the agent. The library links the C runtime statically (rust/.cargo/config.toml), which is
-# checked, so an application needs no Visual C++ Redistributable.
+# It installs NASM (aws-lc assembles its Windows sources with it, on both platforms) and selects
+# Rust, at the version of rust/rust-toolchain.toml, with the agent's sem-version. The Visual Studio
+# C++ tools come with the agent. The library links the C runtime statically
+# (rust/.cargo/config.toml), which is checked, so an application needs no Visual C++
+# Redistributable.
 #
 # Usage, from the repository root:
 #   .\.semaphore\build-dotnet-native.ps1 -Platform x64|x86 -OutDir <dir> [-RustProfile release|debug]
@@ -97,7 +98,7 @@ if ($toolchainFile -notmatch '(?m)^channel\s*=\s*"([^"]+)"') {
     throw 'No channel in rust/rust-toolchain.toml'
 }
 $channel = $Matches[1]
-Install-Rust -Version $channel -Triple $triple
+Invoke-Native sem-version @('rust', $channel)
 $cdylibMakefile = Get-Content (Join-Path $repo 'rust\Makefile') -Raw
 if ($cdylibMakefile -notmatch '(?m)^CDYLIB_FEATURES\s*=\s*(\S+)\s*$') {
     throw 'No CDYLIB_FEATURES in rust/Makefile'
