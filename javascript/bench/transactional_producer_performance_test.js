@@ -35,13 +35,17 @@
 // A record's latency runs from its send to its transaction's commit
 // completing (committed transactions only); a commit's from begin to commit
 // completing; an abort's from begin to abort completing (ABORT_RATE's aborts
-// only). With LIMIT_RPS each producer paces at the transaction boundary only.
+// only). A commit is complete once it has returned and the outcome of every
+// record is known: this client's returns with all of them, as Java's does,
+// while confluent-kafka-js hands its delivery reports over after it. With
+// LIMIT_RPS each producer paces at the transaction boundary only.
 // A commit, abort or send-offsets call failing with a retriable error is made
 // again, up to 3 times, as the Rust, C and .NET harnesses do; an abort forced
 // by an error, not by ABORT_RATE, fails the run.
 //
 // CLIENT_VERSION picks the client: 3 (`javascript-rust-txn`), 2
-// (`javascript-librdkafka-txn`) or kafkajs (`javascript-kafkajs-txn`).
+// (`javascript-librdkafka-txn`), 2-callback
+// (`javascript-librdkafka-callback-txn`) or kafkajs (`javascript-kafkajs-txn`).
 
 const common = require('./performance_common');
 const { recreateTopicInChild } = require('./topic_admin');
@@ -102,6 +106,8 @@ function loadBackend(version) {
       return require('./backends/rust');
     case '2':
       return require('./backends/librdkafka');
+    case '2-callback':
+      return require('./backends/librdkafka_callback');
     default:
       return require('./backends/kafkajs');
   }
@@ -167,6 +173,8 @@ class Stats {
     this.aborted = 0;
     this.abortedRecords = 0;
     this.errorAborted = 0;
+    this.reportWaitMs = 0;
+    this.eventLoopBusy = 0;
     this.recordsSent = 0;
     this.eosProcessed = 0;
     this.eosLastProgress = performance.now();
@@ -188,8 +196,10 @@ class Stats {
    * A committed transaction.
    *
    * @param {number} ms begin to commit
+   * @param {number} reportWaitMs the part of it after the commit returned, until every record's outcome was known
    */
-  commit(ms) {
+  commit(ms, reportWaitMs) {
+    this.reportWaitMs += reportWaitMs;
     this.metrics.extra.transactions.addMeasurement(1);
     this.metrics.extra.commit_latency.addMeasurement(ms);
     this.committed += 1;
@@ -387,9 +397,10 @@ class Worker {
       console.log(`commit_transaction error: ${errorText(e)}`);
       return this.abortAfterError(records, true, e);
     }
-    const committedAt = performance.now();
-    this.stats.commit(committedAt - begin);
+    const returnedAt = performance.now();
     const outcomes = await this.producer.delivered();
+    const committedAt = performance.now();
+    this.stats.commit(committedAt - begin, committedAt - returnedAt);
     for (let r = 0; r < records; r++) {
       const o = outcomes[r];
       let ok = false;
@@ -651,6 +662,8 @@ function summarize(c, stats, metrics, measuredS, conf) {
   console.log(`p99 per-record latency: ${latency.p99} ms`);
   console.log(`p99 commit latency: ${commitLatency.p99} ms`);
   console.log(`p99 abort latency: ${abortLatency.p99} ms`);
+  console.log(`Average wait for the delivery reports after a commit: ${(stats.reportWaitMs / Math.max(1, stats.committed)).toFixed(2)} ms`);
+  console.log(`Event loop busy: ${(stats.eventLoopBusy * 100).toFixed(1)} %`);
   const results = {
     test: 'producer',
     client: common.clientName(c.clientVersion, '-txn'),
@@ -672,6 +685,7 @@ function summarize(c, stats, metrics, measuredS, conf) {
     txn_mode: c.txnMode,
     records_per_transaction: c.recordsPerTransaction,
     transactional_producers: c.numProducers,
+    report_wait_avg_ms: common.round2(stats.reportWaitMs / Math.max(1, stats.committed)),
     config: common.redacted(conf),
   };
   if (!common.writeResults(c.resultsFile, results)) stats.fail(`Failed to write ${c.resultsFile}`);
@@ -766,6 +780,7 @@ async function main() {
 
     metrics.measurementStartMs = Date.now();
     ctx.start = performance.now();
+    const loopStart = performance.eventLoopUtilization();
     stats.eosLastProgress = ctx.start;
     console.log(`Starting measured interval at ${metrics.measurementStartMs} ms: ${new Date(metrics.measurementStartMs).toISOString()}`);
     // A message target in produce mode is split across the producers, and one
@@ -784,6 +799,7 @@ async function main() {
 
     metrics.measurementEndMs = Date.now();
     const measuredS = (performance.now() - ctx.start) / 1000;
+    stats.eventLoopBusy = performance.eventLoopUtilization(loopStart).utilization;
     if (stats.capped) {
       const sent = c.eos ? stats.eosProcessed : stats.recordsSent;
       console.log(

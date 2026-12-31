@@ -24,10 +24,12 @@
 // the settings and how each client gets them.
 //
 // CLIENT_VERSION picks the client, one per process:
-//   3        this repository's client, on the Rust core (`javascript-rust`)
-//   2        @confluentinc/kafka-javascript 1.x on librdkafka, through its
-//            KafkaJS API (`javascript-librdkafka`)
-//   kafkajs  KafkaJS, behind the harness's Java accumulator (`javascript-kafkajs`)
+//   3           this repository's client, on the Rust core (`javascript-rust`)
+//   2           @confluentinc/kafka-javascript 1.x on librdkafka, through its
+//               KafkaJS API (`javascript-librdkafka`)
+//   2-callback  the same package through its callback-based API
+//               (`javascript-librdkafka-callback`)
+//   kafkajs     KafkaJS, behind the harness's Java accumulator (`javascript-kafkajs`)
 
 const common = require('./performance_common');
 const { recreateTopicInChild } = require('./topic_admin');
@@ -62,6 +64,8 @@ function loadBackend(version) {
       return require('./backends/rust').Producer;
     case '2':
       return require('./backends/librdkafka').Producer;
+    case '2-callback':
+      return require('./backends/librdkafka_callback').Producer;
     default:
       return require('./backends/kafkajs').Producer;
   }

@@ -21,6 +21,8 @@
 // librdkafka harnesses map them. No `kafkaJS` block is given: with one, the
 // API forces the murmur2_random partitioner and 5 retries, where every other
 // librdkafka arm runs librdkafka's own defaults (README.md, "Fairness").
+// librdkafka_callback.js runs the same package through its other API, with the
+// settings and the bound on records in flight of this file.
 
 const { requireLibrdkafkaClient, baselineVersion } = require('../baseline');
 const { endsPartition, sleep, yieldTurn } = require('../performance_common');
@@ -42,18 +44,17 @@ const LIBRDKAFKA_MAX_BATCH_SIZE = 2147483647;
 const QUEUE_FULL = -184;
 
 /**
- * The client module and its label.
+ * The client, with the name the harness prints.
  *
- * @returns {{Kafka: any, KafkaJS: any, label: string}} the module
+ * @param {string} api the API the harness uses it through
+ * @returns {{Kafka: any, KafkaJS: any, label: string}} the module, its KafkaJS API and the name
  */
-function loadClient() {
+function loadClient(api = 'KafkaJS API') {
   const Kafka = requireLibrdkafkaClient();
   return {
     Kafka,
     KafkaJS: Kafka.KafkaJS,
-    label:
-      `@confluentinc/kafka-javascript ${baselineVersion('@confluentinc/kafka-javascript')} ` +
-      `(librdkafka ${Kafka.librdkafkaVersion}), KafkaJS API`,
+    label: `@confluentinc/kafka-javascript ${baselineVersion('@confluentinc/kafka-javascript')} (librdkafka ${Kafka.librdkafkaVersion}), ${api}`,
   };
 }
 
@@ -198,7 +199,8 @@ class Producer {
     await this.producer.connect();
   }
 
-  #released() {
+  /** A record completed: the send the bound held back goes on once a batch's worth is free. */
+  released() {
     this.outstanding -= 1;
     if (this.waiter !== null && this.outstanding <= this.resumeBelow) {
       const w = this.waiter;
@@ -214,30 +216,40 @@ class Producer {
    * @param {number} i the message's index
    * @param {(metadata: any, error: unknown) => void} done its completion
    */
-  #produce(i, done) {
+  produce(i, done) {
     this.producer.send({ topic: this.topic, messages: [this.messages[i]] }).then(
       (results) => {
-        this.#released();
+        this.released();
         done(results[0], null);
       },
-      (error) => {
-        if (isQueueFull(error)) {
-          this.queueFullRetries += 1;
-          sleep(1).then(() => {
-            // A retry the close overtook completes with the refusal.
-            if (this.producer !== null) {
-              this.#produce(i, done);
-            } else {
-              this.#released();
-              done(null, error);
-            }
-          });
-          return;
-        }
-        this.#released();
-        done(null, error);
-      },
+      (error) => this.refused(i, done, error),
     );
+  }
+
+  /**
+   * A send failed: a full queue is tried again after 1 ms, any other error is
+   * the message's outcome.
+   *
+   * @param {number} i the message's index
+   * @param {(metadata: any, error: unknown) => void} done its completion
+   * @param {unknown} error the error
+   */
+  refused(i, done, error) {
+    if (isQueueFull(error)) {
+      this.queueFullRetries += 1;
+      sleep(1).then(() => {
+        // A retry the close overtook completes with the refusal.
+        if (this.producer !== null) {
+          this.produce(i, done);
+        } else {
+          this.released();
+          done(null, error);
+        }
+      });
+      return;
+    }
+    this.released();
+    done(null, error);
   }
 
   /**
@@ -249,7 +261,7 @@ class Producer {
   sendAndWait(i) {
     this.outstanding += 1;
     return new Promise((resolve, reject) => {
-      this.#produce(i, (metadata, error) => (error ? reject(error) : resolve(metadata)));
+      this.produce(i, (metadata, error) => (error ? reject(error) : resolve(metadata)));
     });
   }
 
@@ -264,7 +276,7 @@ class Producer {
    */
   send(i, startMs, complete) {
     this.outstanding += 1;
-    this.#produce(i, (metadata, error) => {
+    this.produce(i, (metadata, error) => {
       complete(metadata, error, startMs);
     });
     this.sends += 1;
@@ -289,6 +301,16 @@ class Producer {
   }
 
   /**
+   * One flush.
+   *
+   * @param {number} timeoutMs the most it waits
+   * @returns {Promise<void>} once the queue is empty; rejects on the timeout
+   */
+  flushOnce(timeoutMs) {
+    return this.producer.flush({ timeout: timeoutMs });
+  }
+
+  /**
    * Waits until librdkafka's queue is empty, as the Python harness's flush()
    * with no timeout: 30 s per call, called again on a timeout, until the run
    * is terminating.
@@ -298,7 +320,7 @@ class Producer {
   async flush(isTerminating = () => false) {
     for (;;) {
       try {
-        await this.producer.flush({ timeout: 30000 });
+        await this.flushOnce(30000);
         return;
       } catch (e) {
         if (isTerminating()) throw e;
@@ -324,6 +346,30 @@ class Producer {
 }
 
 /**
+ * librdkafka's settings for the consumer test.
+ *
+ * @param {object} cfg the run's settings
+ * @returns {object} the configuration
+ */
+function consumerConfig(cfg) {
+  const tuning = {};
+  if (cfg.fetchMinBytes !== null) tuning['fetch.min.bytes'] = cfg.fetchMinBytes;
+  if (cfg.maxPartitionFetchBytes !== null) tuning['fetch.message.max.bytes'] = cfg.maxPartitionFetchBytes;
+  if (cfg.fetchMaxWaitMs !== null) tuning['fetch.wait.max.ms'] = cfg.fetchMaxWaitMs;
+  if (!cfg.useDefaults) tuning['check.crcs'] = false;
+  return {
+    'bootstrap.servers': cfg.bootstrapServers,
+    'group.id': cfg.groupId,
+    'group.protocol': 'consumer',
+    'client.id': 'javascript-librdkafka-consumer-perf',
+    'auto.offset.reset': cfg.prefilledEnds === null ? 'latest' : 'earliest',
+    'enable.auto.commit': true,
+    ...tuning,
+    ...saslConfig(cfg.sasl),
+  };
+}
+
+/**
  * The consumer test's backend: the KafkaJS API's `run()`, with `eachBatch`
  * (or `eachMessage` with POLL_SINGLE). The API hands `eachBatch` 32 records
  * at a time by default; `js.consumer.max.batch.size` makes it the most a
@@ -344,23 +390,8 @@ class Consumer {
     this.pollSingle = cfg.pollSingle;
     // A prefilled topic's end offsets, or null with a live load.
     this.ends = cfg.prefilledEnds;
-    const tuning = {};
-    if (cfg.fetchMinBytes !== null) tuning['fetch.min.bytes'] = cfg.fetchMinBytes;
-    if (cfg.maxPartitionFetchBytes !== null) tuning['fetch.message.max.bytes'] = cfg.maxPartitionFetchBytes;
-    if (cfg.fetchMaxWaitMs !== null) tuning['fetch.wait.max.ms'] = cfg.fetchMaxWaitMs;
-    if (!cfg.useDefaults) tuning['check.crcs'] = false;
     this.batchSize = cfg.librdkafkaBatch;
-    this.config = {
-      'bootstrap.servers': cfg.bootstrapServers,
-      'group.id': cfg.groupId,
-      'group.protocol': 'consumer',
-      'client.id': 'javascript-librdkafka-consumer-perf',
-      'auto.offset.reset': this.ends === null ? 'latest' : 'earliest',
-      'enable.auto.commit': true,
-      'js.consumer.max.batch.size': this.batchSize,
-      ...tuning,
-      ...saslConfig(cfg.sasl),
-    };
+    this.config = { ...consumerConfig(cfg), 'js.consumer.max.batch.size': this.batchSize };
     this.consumer = null;
   }
 
@@ -447,6 +478,41 @@ class Consumer {
 }
 
 /**
+ * librdkafka's settings for one producer of the transactional test.
+ *
+ * @param {object} c the run's settings
+ * @param {string} transactionalId its transactional.id
+ * @returns {object} the configuration
+ */
+function transactionalConfig(c, transactionalId) {
+  return {
+    ...producerConfig(c, true),
+    'transactional.id': transactionalId,
+    'client.id': `javascript-librdkafka-txn-${transactionalId}`,
+  };
+}
+
+/**
+ * librdkafka's settings for the consumer of a TXN_MODE=eos test: KIP-848, no
+ * auto-commit, read_committed, from the earliest offset.
+ *
+ * @param {object} c the run's settings
+ * @returns {object} the configuration
+ */
+function eosConsumerConfig(c) {
+  return {
+    'bootstrap.servers': c.bootstrapServers,
+    'group.id': c.groupId,
+    'group.protocol': 'consumer',
+    'enable.auto.commit': false,
+    'auto.offset.reset': 'earliest',
+    'isolation.level': 'read_committed',
+    'client.id': `javascript-librdkafka-txn-consumer-${c.groupId}`,
+    ...saslConfig(c.sasl),
+  };
+}
+
+/**
  * How a transactional call's error is handled, from the flags the KafkaJS
  * API's errors carry for the transactional producer.
  *
@@ -483,11 +549,7 @@ class Transactional {
     this.label = client.label;
     this.topic = c.topic;
     this.eos = c.eos;
-    this.config = {
-      ...producerConfig(c, true),
-      'transactional.id': transactionalId,
-      'client.id': `javascript-librdkafka-txn-${transactionalId}`,
-    };
+    this.config = transactionalConfig(c, transactionalId);
     this.messages = messages.map(([key, value]) => ({ key, value }));
     this.producer = null;
     this.pending = [];
@@ -677,8 +739,7 @@ class Transactional {
 }
 
 /**
- * The consumer of a TXN_MODE=eos test, through the KafkaJS API: KIP-848, no
- * auto-commit, read_committed, from the earliest offset. A poll takes up to
+ * The consumer of a TXN_MODE=eos test, through the KafkaJS API. A poll takes up to
  * RECORDS_PER_TRANSACTION records across the partitions' batches, as a Java
  * consumer's poll does (BatchQueue).
  */
@@ -691,17 +752,7 @@ class EosConsumer {
     this.KafkaJS = client.KafkaJS;
     this.sourceTopic = c.sourceTopic;
     this.maxRecords = c.recordsPerTransaction;
-    this.config = {
-      'bootstrap.servers': c.bootstrapServers,
-      'group.id': c.groupId,
-      'group.protocol': 'consumer',
-      'enable.auto.commit': false,
-      'auto.offset.reset': 'earliest',
-      'isolation.level': 'read_committed',
-      'client.id': `javascript-librdkafka-txn-consumer-${c.groupId}`,
-      'js.consumer.max.batch.size': c.recordsPerTransaction,
-      ...saslConfig(c.sasl),
-    };
+    this.config = { ...eosConsumerConfig(c), 'js.consumer.max.batch.size': c.recordsPerTransaction };
     const { BatchQueue } = require('./batch_queue');
     this.queue = new BatchQueue(c.recordsPerTransaction);
     this.consumer = null;
@@ -753,6 +804,9 @@ module.exports = {
   Transactional,
   EosConsumer,
   producerConfig,
+  consumerConfig,
+  transactionalConfig,
+  eosConsumerConfig,
   saslConfig,
   loadClient,
   isQueueFull,

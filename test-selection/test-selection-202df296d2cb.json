@@ -1,0 +1,32 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M javascript/bench/README.md",
+    "M javascript/bench/backends/librdkafka.js",
+    "A javascript/bench/backends/librdkafka_callback.js",
+    "M javascript/bench/consumer_performance_test.js",
+    "M javascript/bench/performance_common.js",
+    "M javascript/bench/producer_performance_test.js",
+    "A javascript/bench/test/librdkafka_callback_backend.test.js",
+    "M javascript/bench/test/performance_common.test.js",
+    "M javascript/bench/transactional_producer_performance_test.js",
+    "M javascript/design/current/perf/PLAN.md",
+    "M rust/xtask/src/perf_cloud.rs",
+    "M rust/xtask/src/perf_cloud/report.rs",
+    "M tools/perf-cloud/batches.txt",
+    "M tools/perf-cloud/tests.txt"
+  ],
+  "created": 1798742216,
+  "head": "202df296d2cba0ce4bd8fcb114fb297d0aeff61e",
+  "merge_base": "b059217512681dd8d37b50ad0f65bcd4211588d9",
+  "reasons": {
+    "rust.xtask": "The change edits the perf_cloud module and its report submodule, and that module's tests also read the changed tools/perf-cloud/tests.txt and batches.txt and the javascript/bench harness sources; no other module depends on them."
+  },
+  "rust": {
+    "xtask": [
+      "perf_cloud::"
+    ]
+  },
+  "tree": "8ee6115dbb297782d07934aa974a1ee2fe273700",
+  "version": 2
+}

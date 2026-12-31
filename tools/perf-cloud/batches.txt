@@ -88,3 +88,17 @@ javascript-rerun-7  javascript  consumer-fixed-15k-10kb-36p-lz4 txn-max-1kb-200p
 # included. To compare the two sizes on one machine, add
 # consumer-prefilled-1kb-200p.
 consume-prefilled-records  javascript  consumer-prefilled-256b-200p
+
+# Every test the three JavaScript clients were compared on, for the librdkafka
+# client's callback API (`--clients javascript-librdkafka-callback`), whose
+# numbers then stand beside theirs: 49 tests in five batches, to run at the same
+# time. At 30 minutes measured and 3 of warmup the first four take ~6 h (batch 4
+# ~6 h 40 min) and batch 5 ~4 h 40 min. Batch 5 has the producers that reach the
+# ingress of 8 CKU and needs 12, the others 8. In batch 3 the last test reads 300k
+# msg/s one record at a time, which the callback API does without a bound on its
+# memory: the harness fails that test at 8 GiB, before the machine runs out.
+javascript-callback-1  javascript  producer-max-1kb-200p producer-max-1kb-200p-acks1 producer-max-1kb-200p-acks0 producer-max-1kb-200p-idempotent producer-max-1kb-36p-idempotent producer-max-100b-200p producer-max-1kb-36p-lz4 producer-max-10kb-36p-gzip producer-fixed-10k-1kb-200p producer-fixed-100k-1kb-200p
+javascript-callback-2  javascript  txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-36p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-16p txn-max-1kb-200p-1000rpt-abort50 txn-fixed-10k-1kb-200p txn-fixed-10k-1kb-200p-1000rpt-eos consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p
+javascript-callback-3  javascript  consumer-fixed-100k-1kb-36p consumer-fixed-100k-1kb-200p consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-200p consumer-fixed-300k-100b-36p consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-max-1kb-200p consumer-fixed-300k-1kb-36p-librdkafka-poll
+javascript-callback-4  javascript  consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-1k-100kb-200p consumer-fixed-3k-100kb-200p consumer-fixed-200-500kb-200p consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy consumer-prefilled-1kb-200p consumer-prefilled-256b-200p
+javascript-callback-5  javascript  producer-max-100kb-200p producer-max-500kb-200p producer-max-10kb-36p-zstd producer-max-10kb-36p-lz4 producer-max-10kb-36p-snappy consumer-fixed-100k-100b-36p consumer-fixed-100k-100b-200p consumer-fixed-600-500kb-200p
