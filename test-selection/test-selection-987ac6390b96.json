@@ -1,0 +1,20 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M tools/perf-cloud/batches.txt",
+    "M tools/perf-cloud/tests.txt"
+  ],
+  "created": 1798735998,
+  "head": "987ac6390b961a8978a4315da569d4e1d88410e8",
+  "merge_base": "f1422c42256213e8d9c554953d781a4743aea49b",
+  "reasons": {
+    "rust.xtask": "The perf_cloud unit tests load and validate the checked-in tools/perf-cloud/tests.txt and batches.txt and resolve --tests and --batch selections against them; no other test reads these files."
+  },
+  "rust": {
+    "xtask": [
+      "perf_cloud::tests::"
+    ]
+  },
+  "tree": "9113e571b3b806ba19792626a03a7932b7522c85",
+  "version": 2
+}
