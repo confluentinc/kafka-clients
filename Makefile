@@ -161,7 +161,7 @@ test-javascript-broker: build-javascript
 # sub-make that builds dist/, never beside it: under `make -j` a second build
 # would delete dist/ while these tests read it.
 test-javascript-unit: build-javascript
-	$(MAKE) -C javascript test-static test-unit test-memory test-typing check-api typecheck-tests typecheck-examples
+	$(MAKE) -C javascript test-static test-unit test-bench test-memory test-typing check-api typecheck-tests typecheck-examples
 
 # macOS variant of test-javascript: the unit and memory tests only, as
 # python/'s `verify-macos` runs pytest test/unit only.

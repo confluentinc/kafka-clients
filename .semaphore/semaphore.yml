@@ -87,15 +87,17 @@ name: build-test-release
 # and integration tests, and dotnet.grpc to the multilanguage arms, through
 # xtask's test-selection binary.
 #
-# Each verify block sets execution_time_limit to about twice its typical job
-# duration, so a hung test fails the job early instead of running until the
-# pipeline's default limit. Semaphore rejects the whole pipeline when it
-# compiles it if a job's limit is longer than its block's, or a block's or
-# job's is longer than the pipeline's (3 hours, the explicit
-# execution_time_limit below; Semaphore's default is 1 hour). The pipeline then
-# fails with no blocks run. So a job's own limit may be shorter than its
-# block's, never longer: to give a job more time than its block allows, raise
-# the block's limit or move the job to a block of its own.
+# Each verify job's execution_time_limit is about twice its typical duration,
+# so a hung test fails the job early instead of running until the pipeline's
+# default limit. A block's limit counts from when the block is scheduled,
+# including the time its jobs wait for a machine; a job's own limit counts only
+# its run. Semaphore rejects the whole pipeline when it compiles it if a job's
+# limit is longer than its block's, or a block's or job's is longer than the
+# pipeline's (3 hours, the explicit execution_time_limit below; Semaphore's
+# default is 1 hour). The pipeline then fails with no blocks run. So a job's own
+# limit may be shorter than its block's, never longer: to give a job more time
+# than its block allows, raise the block's limit or move the job to a block of
+# its own.
 #
 # All CI blocks declare `dependencies: []`, so every job starts immediately
 # and runs in parallel. Each rebuilds the Rust library it needs. Sharing one
@@ -267,31 +269,32 @@ blocks:
     #
     # Each binding runs across the same three protocols. Its jobs build the
     # Rust library themselves, the debug all-features build the Rust tests use
-    # (rust/Makefile's devel-build-all-features), which the Python and .NET
-    # perf stages of the plaintext jobs reuse: like the Rust perf tests, they
-    # are latency smoke runs at 100 records/s with a p99 budget. Sharing that
-    # debug build via a workflow artifact was tried and reverted -- the
-    # tarball came to 8.9 GiB (target/debug is ~12x target/release, and ~48%
-    # of it is rustc incremental caches that CI never reuses), so pushing it
-    # once and pulling it twice cost more than the builds it replaced. The
-    # JavaScript jobs build the release all-features library instead, which
-    # javascript/Makefile links. Each verify-javascript job's
-    # CARGO_PROFILE_RELEASE_* variables replace rust/Cargo.toml's fat LTO and
-    # single codegen unit with Cargo's defaults, which build faster and are
+    # (rust/Makefile's devel-build-all-features), which the perf stages of the
+    # .NET plaintext and Python plaintext broker jobs reuse: like the Rust
+    # perf tests, they are latency smoke runs at 100 records/s with a p99
+    # budget. Sharing that debug build via a workflow artifact was tried and
+    # reverted -- the tarball came to 8.9 GiB (target/debug is ~12x
+    # target/release, and ~48% of it is rustc incremental caches that CI never
+    # reuses), so pushing it once and pulling it twice cost more than the
+    # builds it replaced. The JavaScript jobs build the release all-features
+    # library instead, which javascript/Makefile links. Each verify-javascript
+    # job's CARGO_PROFILE_RELEASE_* variables replace rust/Cargo.toml's fat LTO
+    # and single codegen unit with Cargo's defaults, which build faster and are
     # meant to change no behavior. package-check-javascript must not set them:
     # its Linux smoke test is this pipeline's only run of the package built
-    # with the release profile as configured. The gRPC
-    # multilanguage arm (__grpc_c / __grpc_python / __grpc_dotnet /
-    # __grpc_js) connects to the broker over the listener of the active
-    # protocol:
+    # with the release profile as configured. The gRPC multilanguage arm
+    # (__grpc_c / __grpc_python / __grpc_dotnet / __grpc_js) connects to the
+    # broker over the listener of the active protocol:
     #   - PLAINTEXT: `make -C c verify-except-grpc-arm` /
-    #     `make -C python verify-except-grpc-arm` /
     #     `make -C dotnet verify-except-grpc-arm` — the binding's tests without
-    #     the gRPC arm (ctest; the pytest unit and broker-backed binding tests,
-    #     the soak and verifiable-clients tests; the dotnet test unit and
-    #     integration tests and the soak tests), and the Python and .NET perf
-    #     suites. Each folder's `verify` is that plus the arm (and, for .NET,
-    #     the admin examples). The Python and
+    #     the gRPC arm (ctest; the dotnet test unit and integration tests and
+    #     the soak tests), and the .NET perf suite. Python's
+    #     `verify-except-grpc-arm` runs as two jobs: `make -C python test-unit
+    #     test-soak test-verifiable-clients` and `make -C python test-broker
+    #     test-performance` (the broker-backed binding tests, then the perf
+    #     suite). Each folder's `verify` is its
+    #     `verify-except-grpc-arm` plus the arm (and, for .NET, the admin
+    #     examples). The Python and
     #     .NET checks that are not tests (mypy, the static checks, dotnet
     #     format, the examples' build) run in "Python additional checks" and
     #     ".NET additional checks", in parallel, as Rust's do. For JavaScript,
@@ -313,7 +316,7 @@ blocks:
     #   - SSL / SASL_SSL: only the gRPC arm re-run over the SSL or SASL_SSL
     #     listener. The
     #     unit tests and perf are protocol-independent, so running them once in
-    #     the PLAINTEXT job is enough.
+    #     the PLAINTEXT jobs is enough.
     #   - Admin examples, for .NET only: `make -C dotnet
     #     test-examples-integration-dotnet` — the Rust harness's admin examples
     #     test (rust/tests/integration/admin_examples_test.rs) run against the
@@ -338,7 +341,7 @@ blocks:
     # take about 27 minutes. The JavaScript jobs set 30, but 45 for their three
     # Linux gRPC-arm jobs, which run the same transaction scenarios. verify-dotnet's
     # plaintext job was 26 minutes on 2026-09-30 and 20 on 2026-10-01, against
-    # about 11 for verify-c and verify-python, and reached 30 minutes in
+    # about 11 for verify-c, and reached 30 minutes in
     # November 2026, while it still ran the .NET gRPC arm; that arm now runs in
     # its own job, as C's and Python's do. verify-javascript's plaintext job
     # also passed 30 minutes in November 2026, while it ran the rule linter and
@@ -410,11 +413,19 @@ blocks:
           commands:
             - sudo apt install -y libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc pkg-config
             - make -C c test-integration-sasl-ssl
+        # These two jobs split python/'s `verify-except-grpc-arm`. The perf
+        # suite goes with the broker-backed tests, as it also uses the test
+        # server.
         - name: "verify-python (Linux amd64) — plaintext"
           execution_time_limit:
             minutes: 30
           commands:
-            - make -C python verify-except-grpc-arm
+            - make -C python test-unit test-soak test-verifiable-clients
+        - name: "verify-python (Linux amd64) — plaintext broker"
+          execution_time_limit:
+            minutes: 30
+          commands:
+            - make -C python test-broker test-performance
         - name: "verify-python (Linux amd64) — plaintext gRPC arm"
           execution_time_limit:
             minutes: 45
@@ -687,15 +698,15 @@ blocks:
     # client and are covered on macOS by rust/src/integration_tests/ssl_sasl_test.rs
     # and rust/tests/integration/sasl_ssl_consumer_test.rs in the verify-rust job.
     #
-    # The block's 45 minutes is the verify-rust job's limit; each binding job
-    # sets 30 minutes of its own (a job's limit may not exceed its block's),
-    # and the Native AOT job 45, as the Linux gRPC-arm jobs do: it builds the
-    # library, AotSmoke and the AOT server before its arms. The .NET unit tests
-    # and the .NET arm took 10 minutes together on 2026-10-01, before the
-    # package check, which takes about a minute.
+    # The block's limit is high enough to absorb a wait for a macOS machine, so
+    # every job must set its own. The Native AOT job's is longer than the other
+    # binding jobs', as on Linux: it builds the library, AotSmoke and the AOT
+    # server before its arms. The .NET unit tests and the .NET arm took 10
+    # minutes together on 2026-10-01, before the package check, which takes
+    # about a minute.
     dependencies: []
     execution_time_limit:
-      minutes: 45
+      minutes: 120
     task:
       agent:
         machine:
@@ -727,6 +738,8 @@ blocks:
             - for log in rust/target/kafka-test-server/*.log; do if [ -s "$log" ]; then artifact push job --expire-in 2w "$log" || true; fi; done
       jobs:
         - name: "verify-rust (macOS arm64)"
+          execution_time_limit:
+            minutes: 45
           commands:
             # The submodule is a shallow clone; `lint-custom` reads the
             # Kafka tags pinned in xtask and fails without them.

@@ -22,8 +22,8 @@
 //
 // A generated file (its header says "GENERATED, DO NOT EDIT") is left out:
 // its generator's output is the one form `cargo xtask check-generated`
-// accepts. The local-only bench/ and the build outputs are not the client's
-// sources.
+// accepts. The build outputs are not the client's sources, nor are the
+// performance tests' baseline clients (bench/baseline/node_modules/).
 //
 // Usage: node scripts/format.js check|write
 
@@ -32,7 +32,7 @@ const path = require('node:path');
 const prettier = require('prettier');
 
 const ROOT = path.join(__dirname, '..');
-const DIRS = ['src', 'test', 'scripts', 'verifiable_clients', 'grpc-server', 'tools', 'examples'];
+const DIRS = ['src', 'test', 'scripts', 'verifiable_clients', 'grpc-server', 'tools', 'examples', 'bench'];
 const EXTENSIONS = new Set(['.ts', '.js', '.cjs', '.mjs']);
 const SKIPPED = new Set(['node_modules', 'dist', 'build']);
 
