@@ -277,6 +277,10 @@ stores the offsets itself, allows 10 minutes between polls instead of 5, and has
   | 100,000 records/s, p50 | 89 ms | 50 ms | 25 ms |
   | transactions of 10,000 records, one producer | 2.9/s | 4.5/s | 7.0/s |
 
+- **Sixteen transactional producers share four threads.** The transactional calls wait in Node's thread pool, which has
+  four by default. On a laptop, with the event loop slowed to a cloud machine's speed, 16 producers with 1,000 records a
+  transaction made 186 transactions a second, and 244 with `UV_THREADPOOL_SIZE=32`. The KafkaJS API made 136 and 138.
+  The driver leaves the pool at Node's default for every client.
 - **Closing a flowing consumer** pauses it first and waits until its queue is empty. A `disconnect()` with records in
   the queue never answers: the package drops them without freeing them, and librdkafka waits for them.
 
