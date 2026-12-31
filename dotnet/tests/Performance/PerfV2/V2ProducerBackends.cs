@@ -14,6 +14,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -22,9 +23,14 @@ namespace Confluent.Kafka.Performance.V2;
 /// <summary>Builds the ckd producer both v2 backends drive.</summary>
 internal static class V2ProducerFactory
 {
-    internal static IProducer<byte[], byte[]> Build(IReadOnlyDictionary<string, string> config, string label)
+    internal static IProducer<byte[], byte[]> Build(IReadOnlyDictionary<string, string> config, string label) =>
+        Build(config, label, bucket: null);
+
+    // EXPERIMENT: with a bucket, statistics every 2 s report the queue's bytes to it.
+    internal static IProducer<byte[], byte[]> Build(IReadOnlyDictionary<string, string> config, string label, V2Bucket? bucket)
     {
-        if (PerfEnv.GetString("PERF_LRK_STATS", string.Empty) != "1")
+        bool printStats = PerfEnv.GetString("PERF_LRK_STATS", string.Empty) == "1";
+        if (!printStats && bucket is null)
         {
             return new ProducerBuilder<byte[], byte[]>(config).Build();
         }
@@ -35,10 +41,74 @@ internal static class V2ProducerFactory
             conf[kv.Key] = kv.Value;
         }
 
-        conf["statistics.interval.ms"] = "10000";
+        conf["statistics.interval.ms"] = printStats ? "10000" : "2000";
         return new ProducerBuilder<byte[], byte[]>(conf)
-            .SetStatisticsHandler((_, json) => Console.Error.WriteLine($"[STATS-DOTNET-{label}] {json}"))
+            .SetStatisticsHandler((_, json) =>
+            {
+                bucket?.OnStatistics(json);
+                if (printStats)
+                {
+                    Console.Error.WriteLine($"[STATS-DOTNET-{label}] {json}");
+                }
+            })
             .Build();
+    }
+}
+
+/// <summary>EXPERIMENT: librdkafka's queue as its statistics report it (msg_size), and this process's QUEUE_FULL retries.</summary>
+internal sealed class V2Bucket
+{
+    private static long s_queueFullRetries;
+    private readonly double _capacityBytes;
+    private long _msgSize = -1;
+
+    internal V2Bucket(IReadOnlyDictionary<string, string> config)
+    {
+        _capacityBytes = config.TryGetValue("queue.buffering.max.kbytes", out string? kb)
+            && double.TryParse(kb, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v * 1024 : 0;
+    }
+
+    internal static void QueueFull() => Interlocked.Increment(ref s_queueFullRetries);
+
+    internal void OnStatistics(string json)
+    {
+        long size = TopLevelNumber(json, "\"msg_size\":");
+        if (size >= 0)
+        {
+            Volatile.Write(ref _msgSize, size);
+        }
+    }
+
+    internal BucketSample? Sample()
+    {
+        long size = Volatile.Read(ref _msgSize);
+        return size < 0 ? null : new BucketSample(size, _capacityBytes, Interlocked.Read(ref s_queueFullRetries));
+    }
+
+    // The first occurrence is the top-level field, which librdkafka writes before the broker and topic objects.
+    private static long TopLevelNumber(string json, string key)
+    {
+        int i = json.IndexOf(key, StringComparison.Ordinal);
+        if (i < 0)
+        {
+            return -1;
+        }
+
+        i += key.Length;
+        while (i < json.Length && char.IsWhiteSpace(json[i]))
+        {
+            i++;
+        }
+
+        long v = 0;
+        int start = i;
+        while (i < json.Length && json[i] >= '0' && json[i] <= '9')
+        {
+            v = (v * 10) + (json[i] - '0');
+            i++;
+        }
+
+        return i > start ? v : -1;
     }
 }
 
@@ -53,12 +123,15 @@ internal sealed class V2SyncProducerBackend : IProducerBackend
         ((TaskCompletionSource<PerfRecordMetadata>)state).Task.GetAwaiter().GetResult();
 
     private readonly IProducer<byte[], byte[]> _producer;
+    private readonly BucketProbe _probe;
     private readonly Thread _pollThread;
     private volatile bool _closed;
 
     internal V2SyncProducerBackend(IReadOnlyDictionary<string, string> config)
     {
-        _producer = V2ProducerFactory.Build(config, "sync");
+        var bucket = new V2Bucket(config);
+        _producer = V2ProducerFactory.Build(config, "sync", bucket);
+        _probe = BucketProbe.Start("dotnet-sync-librdkafka", "queue_full_retries", bucket.Sample);
 
         _pollThread = new Thread(PollLoop) { IsBackground = true, Name = "v2-producer-poll" };
         _pollThread.Start();
@@ -134,6 +207,7 @@ internal sealed class V2SyncProducerBackend : IProducerBackend
             }
             catch (ProduceException<byte[], byte[]> ex) when (ex.Error.Code == ErrorCode.Local_QueueFull)
             {
+                V2Bucket.QueueFull();
                 Thread.Sleep(1);
             }
         }
@@ -143,6 +217,8 @@ internal sealed class V2SyncProducerBackend : IProducerBackend
 
     public void Close()
     {
+        _probe.Dispose();
+
         // Python's close does not flush; this flushes any residual (normally none, as the engine has flushed), then
         // joins the poll thread.
         _producer.Flush(TimeSpan.FromSeconds(30));
@@ -155,6 +231,7 @@ internal sealed class V2SyncProducerBackend : IProducerBackend
 
     public void Dispose()
     {
+        _probe.Dispose();
         _closed = true;
         if (_pollThread.IsAlive)
         {
@@ -211,10 +288,13 @@ internal sealed class V2AsyncProducerBackend : IAsyncProducerBackend
     };
 
     private readonly IProducer<byte[], byte[]> _producer;
+    private readonly BucketProbe _probe;
 
     internal V2AsyncProducerBackend(IReadOnlyDictionary<string, string> config)
     {
-        _producer = V2ProducerFactory.Build(config, "async");
+        var bucket = new V2Bucket(config);
+        _producer = V2ProducerFactory.Build(config, "async", bucket);
+        _probe = BucketProbe.Start("dotnet-async-librdkafka", "queue_full_retries", bucket.Sample);
     }
 
     // ckd's ProduceAsync has no separate accepted stage: the record is accepted inside the call, so the
@@ -241,6 +321,7 @@ internal sealed class V2AsyncProducerBackend : IAsyncProducerBackend
         Task<DeliveryResult<byte[], byte[]>> delivery = _producer.ProduceAsync(topic, message);
         if (IsQueueFull(delivery))
         {
+            V2Bucket.QueueFull();
             return RetryQueueFull(topic, message, callback, sendStartTicks);
         }
 
@@ -273,6 +354,8 @@ internal sealed class V2AsyncProducerBackend : IAsyncProducerBackend
                 Report(delivery, callback, sendStartTicks);
                 return;
             }
+
+            V2Bucket.QueueFull();
         }
     }
 
@@ -284,14 +367,20 @@ internal sealed class V2AsyncProducerBackend : IAsyncProducerBackend
 
     public Task Close()
     {
+        _probe.Dispose();
         _producer.Flush(TimeSpan.FromSeconds(30));
         return Task.CompletedTask;
     }
 
-    public void Dispose() => _producer.Dispose();
+    public void Dispose()
+    {
+        _probe.Dispose();
+        _producer.Dispose();
+    }
 
     public ValueTask DisposeAsync()
     {
+        _probe.Dispose();
         _producer.Dispose();
         return default;
     }

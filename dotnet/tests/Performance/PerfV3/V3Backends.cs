@@ -69,6 +69,23 @@ internal static class V3ProducerMetrics
         }
     }
 
+    // EXPERIMENT: the buffer's bytes in use, its capacity and the total time a send waited for space (ms).
+    internal static BucketSample? Bucket(Func<IReadOnlyDictionary<MetricName, IMetric>> metrics)
+    {
+        double total = -1, available = -1, waitNs = 0;
+        foreach (KeyValuePair<MetricName, IMetric> kv in metrics())
+        {
+            switch (kv.Key.Name())
+            {
+                case "buffer-total-bytes": total = Convert.ToDouble(kv.Value.MetricValue(), CultureInfo.InvariantCulture); break;
+                case "buffer-available-bytes": available = Convert.ToDouble(kv.Value.MetricValue(), CultureInfo.InvariantCulture); break;
+                case "bufferpool-wait-time-ns-total": waitNs = Convert.ToDouble(kv.Value.MetricValue(), CultureInfo.InvariantCulture); break;
+            }
+        }
+
+        return total < 0 || available < 0 ? null : new BucketSample(total - available, total, waitNs / 1e6);
+    }
+
     // As Java's harness prints it (Double.toString): an integral value keeps its ".0".
     private static string FormatMetricValue(object value)
     {
@@ -97,10 +114,12 @@ internal sealed class V3SyncProducerBackend : IProducerBackend
     };
 
     private readonly KafkaProducer<byte[], byte[]> _producer;
+    private readonly BucketProbe _probe;
 
     internal V3SyncProducerBackend(IReadOnlyDictionary<string, string> config)
     {
         _producer = KafkaProducer<byte[], byte[]>.Create(V3Config.ClientConfigs(config), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+        _probe = BucketProbe.Start("dotnet-sync-rust", "wait_ms", () => V3ProducerMetrics.Bucket(_producer.Metrics));
     }
 
     public PerfSendHandle Send(string topic, byte[]? key, byte[]? value) =>
@@ -113,9 +132,17 @@ internal sealed class V3SyncProducerBackend : IProducerBackend
 
     internal void PrintCompressionRateAvg() => V3ProducerMetrics.PrintCompressionRateAvg(_producer.Metrics);
 
-    public void Close() => _producer.Close();
+    public void Close()
+    {
+        _probe.Dispose();
+        _producer.Close();
+    }
 
-    public void Dispose() => _producer.Dispose();
+    public void Dispose()
+    {
+        _probe.Dispose();
+        _producer.Dispose();
+    }
 }
 
 /// <summary>
@@ -126,8 +153,13 @@ internal sealed class V3SyncProducerBackend : IProducerBackend
 internal sealed class V3AsyncProducerBackend : IAsyncProducerBackend
 {
     private readonly AsyncKafkaProducer<byte[], byte[]> _producer;
+    private readonly BucketProbe _probe;
 
-    private V3AsyncProducerBackend(AsyncKafkaProducer<byte[], byte[]> producer) => _producer = producer;
+    private V3AsyncProducerBackend(AsyncKafkaProducer<byte[], byte[]> producer)
+    {
+        _producer = producer;
+        _probe = BucketProbe.Start("dotnet-async-rust", "wait_ms", () => V3ProducerMetrics.Bucket(_producer.Metrics));
+    }
 
     internal static async Task<V3AsyncProducerBackend> Create(IReadOnlyDictionary<string, string> config) =>
         new V3AsyncProducerBackend(
@@ -175,11 +207,23 @@ internal sealed class V3AsyncProducerBackend : IAsyncProducerBackend
 
     internal void PrintCompressionRateAvg() => V3ProducerMetrics.PrintCompressionRateAvg(_producer.Metrics);
 
-    public Task Close() => _producer.Close();
+    public Task Close()
+    {
+        _probe.Dispose();
+        return _producer.Close();
+    }
 
-    public void Dispose() => _producer.Dispose();
+    public void Dispose()
+    {
+        _probe.Dispose();
+        _producer.Dispose();
+    }
 
-    public ValueTask DisposeAsync() => _producer.DisposeAsync();
+    public ValueTask DisposeAsync()
+    {
+        _probe.Dispose();
+        return _producer.DisposeAsync();
+    }
 }
 
 /// <summary>
