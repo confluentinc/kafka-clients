@@ -73,7 +73,7 @@ DllNames) — the machinery §0.2 says **not** to port.
 | `T **` out-param / array | `ref IntPtr` set to `IntPtr.Zero` / `IntPtr[]` | e.g. `out_err`; `get_all` arrays. |
 | `kafka_Bytes_t` (`const uint8_t *data`, `int32_t len`) | `[StructLayout(LayoutKind.Sequential)] struct` (`KafkaBytes`) | Fixed-width ⇒ identical layout. A record (`ProducerRecord_t`) and its builder are opaque `*_t *` handles, not mirrored (§A2). |
 | `void (*cb)(...)` / `void *` | Cdecl delegate, kept alive (§A6/§B6) / `IntPtr` (`GCHandle`) | |
-| generic `void *` slot the core never reads | `IntPtr` carrying an integer id that the binding resolves | Never dereferenced, on either side; needs no `GCHandle`. First use: the mock consumers' key and value (ledger 627). |
+| generic `void *` slot the core never reads | `IntPtr` carrying an integer id that the binding resolves | Never dereferenced, on either side; needs no `GCHandle`. First use: the mock consumers' key and value (ledger 627). Second: the producer's record ticket, a spot on `DeliveryShelf` (M27/P6, §A6). |
 
 **Rule:**
 
@@ -946,7 +946,8 @@ it returns the failed future (CLAUDE.md §3, as Java's `doSend`). The mocks reth
     `opaque` the binding passed. No registration handle.
   - **The producer's synchronous `Callback_t`** (M27/P3): `Callback_new_err(NULL, on_completion)`
     once per real producer, passed to every `send_with_callback` / `send_with_callback_cb`, which
-    do not consume it. Each record carries its state's `GCHandle` as its opaque
+    do not consume it. Each record carries its state's shelf ticket (`DeliveryShelf`: spot and
+    turn), an integer id the core never reads (§0.1), as its opaque
     (`ProducerRecord__set_opaque_err`), read back from the metadata with
     `RecordMetadata__opaque_err` (BH:57905-57913). `on_completion(self_, metadata, error,
     out_err)` is called once per record, with no `callback_id` and no report (BH:4205-4239). A
@@ -980,8 +981,11 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     the thunk (netstandard2.0 has no `UnmanagedCallersOnly`).
   - The body is a **no-throw boundary**: `try/catch` all of it. A managed exception unwinding into
     Rust is UB.
-  - The `opaque` / `self_` / the record's opaque is a `GCHandle` over the per-call state
-    (`ToIntPtr`, recovered with `FromIntPtr`).
+  - The `opaque` / `self_` is a `GCHandle` over the per-call state (`ToIntPtr`, recovered with
+    `FromIntPtr`); a mock's per-record `self_` stays one. A real producer's record opaque is a
+    shelf ticket instead (M27/P6): `DeliveryShelf.Shared.Put` roots the state, as the
+    `GCHandle` did, and returns the ticket, `Find` gives the state back only for exactly that
+    ticket, and `Remove` lets the state go.
 
 **Rule (`_cb` completion):**
 
@@ -1000,11 +1004,19 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     thread running, and destroyed after the producer's destroy. Sharing it across records is the
     design: the record's opaque is the per-record identity (BH:57905-57913). Build the
     `ProducerRecord_t`, set its opaque, then send; if `set_opaque` fails, nothing is sent.
-  - **The opaque's lifetime:** a `GCHandle` over the record's state (the user callback, if any,
-    and the record's future), freed once the state is done: in the call, after the callback and
-    the future, or, for a completion handed to the chain, when the chain has finished it. After a
-    send error keep it as the mocks' rule below says, unless its callback already ran inside that
-    send.
+  - **The opaque's lifetime:** a shelf spot holding the record's state (the user callback, if
+    any, and the record's future), put on the shelf where the record is built and removed once
+    the state is done: in the call, after the callback and the future, or, for a completion
+    handed to the chain, when the chain has finished it. After a send error keep it as the mocks'
+    rule below says, unless its callback already ran inside that send. A ticket that finds no
+    state (never expected: the core calls once per record) is traced once with
+    `Trace.TraceError` and ignored.
+  - **The shelf** (`Internal/DeliveryShelf.cs`): one static instance for every producer; spots in
+    chunks of 16,384 that never move; `Put` and `Remove` lock-free (one CAS on a free-list head
+    whose high 32 bits are a version), only growing takes a lock, which holds no other lock and
+    runs no user or native code. The ticket is `(turn << 32) | (spot + 1)` where a pointer has 64
+    bits, so a ticket whose spot was handed out again finds nothing, and `spot + 1` in a 32-bit
+    process (net462 on `win-x86`), where that check is absent, as it was for a `GCHandle`.
   - **`metadata` and `error` are borrowed for the call** (BH:4209-4210): copy the outcome first,
     also for a completion handed to the chain, which runs after the call returned.
   - **Where it runs.** In the call, unless the chain takes it: on `AsyncKafkaProducer`, an
@@ -1126,7 +1138,10 @@ no-throw rule matters most there, since the frame below is Rust.
     `TraceListener`, and the other records unaffected.
   - Aggressive GC while sends are in flight does not collect a delegate.
   - `GCHandle` balance: after a burst and `Dispose`, every per-record state is collectable (no
-    leak), and none is freed early (no crash under GC stress).
+    leak), and none is freed early (no crash under GC stress). On a real producer the shelf holds
+    no more states after a burst and `Dispose` than before it; `DeliveryShelfTests` checks that a
+    spot is never held by two states at once, under cross-thread `Put` / `Remove` and concurrent
+    growth.
   - Allocation budget (DoD §10): the plain `Send` and the callback `Send`, each budget set from a
     measurement, its sensitivity checked by injecting a second per-send allocation.
 
