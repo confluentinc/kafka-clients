@@ -62,6 +62,28 @@ dotnet-consumer-1  dotnet  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-3
 dotnet-consumer-2  dotnet  consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy consumer-fixed-350k-1kb-200p consumer-fixed-600-500kb-200p
 dotnet-mixed  dotnet  producer-fixed-250k-1kb-200p producer-max-1kb-200p-acks0 producer-max-1kb-200p-acks1 producer-max-1kb-36p-lz4 consumer-fixed-300k-100b-36p consumer-fixed-300k-100b-200p consumer-fixed-250-100kb-36p
 
+# The clients on the Rust core alone, without librdkafka and Java: the tests of
+# the batches above, which then take a third (rust) or half (python, dotnet) of
+# the time, so 8 batches run them all. Run them with --clients rust,
+# python-sync-rust,python-async-rust or dotnet-sync-rust,dotnet-async-rust: with
+# every client they do not fit in 22 h. The -librdkafka-poll tests are left out,
+# as they change only how the librdkafka clients read. Times at 3 + 30 min per
+# client.
+
+# Rust, 21 + 18 tests: ~12 h 15 min and ~10 h 40 min.
+rust-only-producer  rust  producer-fixed-500k-1kb-200p producer-fixed-100k-1kb-200p producer-max-1kb-200p producer-max-100b-200p producer-max-100kb-200p producer-max-1kb-200p-key100b producer-max-1kb-200p-acks0 producer-max-1kb-200p-acks1 producer-max-500kb-200p producer-max-1kb-36p-lz4 producer-max-10kb-36p-gzip producer-max-10kb-36p-lz4 producer-max-10kb-36p-zstd producer-max-10kb-36p-snappy producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50
+rust-only-consumer  rust  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-250-100kb-36p consumer-fixed-30k-10kb-36p-gzip consumer-fixed-30k-10kb-36p-lz4 consumer-fixed-30k-10kb-36p-zstd consumer-fixed-30k-10kb-36p-snappy consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-100b-36p consumer-fixed-300k-100b-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-350k-1kb-200p consumer-fixed-450k-1kb-200p consumer-fixed-600-500kb-200p
+
+# Python and .NET, sync and async, 13 + 13 + 11 and 13 + 13 + 12 tests: ~15 h 10 min,
+# ~15 h 10 min and ~12 h 50 min; ~15 h 10 min, ~15 h 10 min and ~14 h. The first
+# of each has the large and the compressed records, which need the most ingress.
+python-rust-only-1  python  producer-max-100kb-200p producer-max-10kb-36p-gzip producer-max-10kb-36p-lz4 producer-max-10kb-36p-zstd producer-max-10kb-36p-snappy consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy producer-max-500kb-200p producer-max-1kb-36p-lz4 consumer-max-1kb-200p consumer-fixed-600-500kb-200p
+python-rust-only-2  python  producer-max-1kb-200p producer-max-100b-200p producer-fixed-100k-1kb-200p producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-acks0 producer-max-1kb-200p-key100b txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50 producer-max-1kb-200p-acks1 txn-fixed-10k-1kb-200p
+python-rust-only-3  python  consumer-fixed-150k-1kb-36p consumer-fixed-150k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-150k-100b-36p consumer-fixed-150k-100b-200p consumer-fixed-150k-1kb-36p-fetch-tuned consumer-fixed-150k-1kb-200p-fetch-tuned consumer-fixed-250-100kb-36p
+dotnet-rust-only-1  dotnet  producer-max-100kb-200p producer-max-500kb-200p producer-max-10kb-36p-gzip producer-max-10kb-36p-lz4 producer-max-10kb-36p-zstd producer-max-10kb-36p-snappy consumer-max-1kb-200p consumer-fixed-15k-10kb-36p-gzip consumer-fixed-15k-10kb-36p-lz4 consumer-fixed-15k-10kb-36p-zstd consumer-fixed-15k-10kb-36p-snappy consumer-fixed-600-500kb-200p producer-max-1kb-36p-lz4
+dotnet-rust-only-2  dotnet  producer-max-1kb-200p producer-max-100b-200p producer-max-1kb-36p-idempotent producer-max-1kb-200p-idempotent producer-max-1kb-200p-key100b txn-fixed-10k-1kb-200p txn-max-1kb-200p-100rpt txn-max-1kb-200p-1000rpt txn-max-1kb-200p-10000rpt txn-max-1kb-200p-1000rpt-abort50 producer-fixed-250k-1kb-200p producer-max-1kb-200p-acks0 producer-max-1kb-200p-acks1
+dotnet-rust-only-3  dotnet  consumer-fixed-300k-1kb-36p consumer-fixed-300k-1kb-200p consumer-fixed-5k-1kb-36p consumer-fixed-5k-1kb-200p consumer-fixed-500-10kb-36p consumer-fixed-500-10kb-200p consumer-fixed-300k-1kb-36p-fetch-tuned consumer-fixed-300k-1kb-200p-fetch-tuned consumer-fixed-350k-1kb-200p consumer-fixed-300k-100b-36p consumer-fixed-300k-100b-200p consumer-fixed-250-100kb-36p
+
 # The JavaScript clients: this repository's client on the Rust core,
 # @confluentinc/kafka-javascript 1.x on librdkafka through its KafkaJS API, and
 # KafkaJS. The producer tests of the .NET batches, the keyed one on the
