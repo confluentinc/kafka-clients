@@ -118,11 +118,35 @@ function Install-Jdk {
     Invoke-Native (Join-Path $env:JAVA_HOME 'bin\java.exe') @('-version')
 }
 
-# Installs Rust $Version, with the standard library of $Triple, and puts it on this process's PATH.
-# The archives are unpacked straight into place, not by rustup, which moves each file after writing
-# it: the move can fail while another process has the file open.
+# Fails unless the rustc on PATH is $Version and has the standard library of $Triple.
+function Assert-Rust {
+    param([string] $Version, [string] $Triple)
+    Invoke-Native rustc @('-vV') | Tee-Object -Variable rustcVersion
+    if ($rustcVersion -notcontains "release: $Version") {
+        throw "rustc is not version $Version"
+    }
+    $libDir = & rustc --print target-libdir --target $Triple
+    if ($LASTEXITCODE -ne 0) {
+        throw "rustc --print target-libdir exited with $LASTEXITCODE"
+    }
+    if (-not (Test-Path (Join-Path $libDir 'libstd-*.rlib'))) {
+        throw "rustc has no standard library of $Triple"
+    }
+}
+
+# Puts Rust $Version, with the standard library of $Triple, on this process's PATH: from the agent's
+# sem-version, or downloaded if that doesn't provide it.
 function Install-Rust {
     param([string] $Version, [string] $Triple)
+    try {
+        Invoke-Native sem-version @('rust', $Version)
+        Assert-Rust -Version $Version -Triple $Triple
+        return
+    } catch {
+        Write-Output "No Rust $Version from sem-version ($_); downloading it"
+    }
+    # The archives are unpacked straight into place, not by rustup, which moves each file after writing
+    # it: the move can fail while another process has the file open.
     $root = Join-Path $ToolsDir "rust-$Version"
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     # The checksums come from the same server as the archives; they guard against a corrupt download.
@@ -155,8 +179,5 @@ function Install-Rust {
         Invoke-Retry { Invoke-Native (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf', $archive, '-C', $root, '--strip-components=2', '--exclude=manifest.in') }
     }
     $env:PATH = (Join-Path $root 'bin') + ";$env:PATH"
-    Invoke-Native rustc @('-vV') | Tee-Object -Variable rustcVersion
-    if ($rustcVersion -notcontains "release: $Version") {
-        throw "rustc is not version $Version"
-    }
+    Assert-Rust -Version $Version -Triple $Triple
 }
