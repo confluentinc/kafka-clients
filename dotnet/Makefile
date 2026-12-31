@@ -321,8 +321,9 @@ test-verifiable-clients-dotnet: build-dotnet
 # package's netstandard2.0 assembly) (.semaphore/test-nupkg.sh --smoke): what the release's
 # package verification runs, less the unit tests against the package, the Linux
 # distribution containers and the self-contained publish. CI runs it on macOS
-# (`grep -n package-check-dotnet .semaphore/semaphore.yml`). The version is <Version> in Directory.Build.props;
-# `dotnet pack` without the scripts fails, as the package needs its natives.
+# (`grep -n package-check-dotnet .semaphore/semaphore.yml`). The version is
+# <Version> in Directory.Build.props; `dotnet pack` without the scripts fails, as
+# the package needs its natives.
 # ---------------------------------------------------------------------------
 PACKAGE_DIR := $(REPO_ROOT)/dotnet/artifacts/package
 
