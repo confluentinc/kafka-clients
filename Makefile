@@ -204,7 +204,7 @@ test-lint-javascript:
 verify-javascript: test-javascript lint-javascript test-lint-javascript
 
 # macOS verify-javascript: the unit tests, then the gRPC multilanguage arm, as
-# python/'s `verify-macos` does. CI runs the two in jobs of their own.
+# python/'s `verify-macos` does.
 verify-javascript-macos: test-javascript-macos
 	$(MAKE) test-integration-javascript
 
