@@ -151,7 +151,7 @@ function Install-Rust {
         Invoke-Retry { Get-VerifiedDownload -Uri $uri -Path $archive -Sha256 $sha256 }
         # Windows' own tar: Git's, which may come first on PATH, reads C: as a host name. The archives
         # share only manifest.in, the installer's file list; without it, none overwrites another's
-        # file, which can fail while another process has it open.
+        # file.
         Invoke-Retry { Invoke-Native (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf', $archive, '-C', $root, '--strip-components=2', '--exclude=manifest.in') }
     }
     $env:PATH = (Join-Path $root 'bin') + ";$env:PATH"
