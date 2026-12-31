@@ -55,22 +55,35 @@ public sealed class PublicProducerFirstStageTests
     public async Task Send_CallerTokenFiresWhileTheRecordIsQueued_EndsTheFirstStageCanceledAfterTheHandOver(string outcome)
     {
         string topic = "first-stage-token-" + Guid.NewGuid().ToString("N");
-        int maxBlockMs = outcome == WaitTimesOut ? 2000 : 60000;
-        AsyncKafkaProducer<byte[], byte[]> producer = await Unreachable(maxBlockMs);
+
+        // Flush is checked on a long max.block.ms, so the wait cannot run out before the check.
+        AsyncKafkaProducer<byte[], byte[]> longWait = await Unreachable(60000);
+        await using IAsyncDisposable longWaitDisposal = TestTimeout.AsyncDisposal(longWait);
+        AsyncKafkaProducer<byte[], byte[]> producer = outcome == WaitTimesOut ? await Unreachable(2000) : longWait;
         RecordingCallback callback = new RecordingCallback();
         using CancellationTokenSource cts = new CancellationTokenSource();
+        UnreachableProducers.HoldingCallback hold = new UnreachableProducers.HoldingCallback();
         try
         {
+            // A queued record's hand-over runs on the completion thread, so holding that thread makes the token fire first.
+            CompletionOf(producer).Post(() => hold.OnCompletion(null!, null));
+            Assert.True(hold.WaitEntered(s_deadline), "the completion thread was never held");
+
             (ValueTask<AsyncKafkaFuture<RecordMetadata>> stage, WeakReference value) =
                 SendUnreferenced(producer, topic, callback, cts.Token);
             Assert.False(stage.IsCompleted, "the record was not queued");
+            ValueTask<AsyncKafkaFuture<RecordMetadata>> queued = outcome == WaitTimesOut
+                ? SendUnreferenced(longWait, topic, new RecordingCallback(), cts.Token).Stage
+                : stage;
+            Assert.False(queued.IsCompleted, "the record for the Flush check was not queued");
 
             cts.Cancel();
             await Task.Delay(s_settle);
             Assert.False(stage.IsCompleted, "the token ended the first stage before the hand-over");
+            hold.Release();
 
-            await TestTimeout.Run(() => producer.Flush(), s_deadline);
-            Assert.False(stage.IsCompleted, "Flush waited for the queued record");
+            await TestTimeout.Run(() => longWait.Flush(), s_deadline);
+            Assert.False(queued.IsCompleted, "Flush waited for the queued record");
 
             if (outcome == CloseFailsIt)
             {
@@ -105,6 +118,7 @@ public sealed class PublicProducerFirstStageTests
         }
         finally
         {
+            hold.Release();
             await TestTimeout.Run(() => producer.DisposeAsync().AsTask(), s_deadline);
         }
     }
@@ -173,18 +187,23 @@ public sealed class PublicProducerFirstStageTests
     public async Task AsyncSend_UnreachableBroker_ReturnsAtOnce_AndTheFirstStageEndsWithAFailedFuture()
     {
         string topic = "first-stage-unreachable-" + Guid.NewGuid().ToString("N");
+        AsyncKafkaProducer<byte[], byte[]> longWait = await Unreachable(60000);
+        await using IAsyncDisposable longWaitDisposal = TestTimeout.AsyncDisposal(longWait);
         AsyncKafkaProducer<byte[], byte[]> producer = await Unreachable(1000);
         RecordingCallback callback = new RecordingCallback();
         try
         {
+            // Checked on a long max.block.ms: a short one could run out before a slow Send returns.
             Stopwatch elapsed = Stopwatch.StartNew();
-            ValueTask<AsyncKafkaFuture<RecordMetadata>> stage = producer.Send(
-                new ProducerRecord<byte[], byte[]>(topic, value: Encoding.UTF8.GetBytes("v")), callback);
+            ValueTask<AsyncKafkaFuture<RecordMetadata>> queued = longWait.Send(
+                UnreachableProducers.Record(topic), new RecordingCallback());
             elapsed.Stop();
 
-            Assert.False(stage.IsCompleted, "Send waited for the hand-over");
-            Assert.True(elapsed.ElapsedMilliseconds < 1000, $"Send took {elapsed.ElapsedMilliseconds} ms");
+            Assert.False(queued.IsCompleted, "Send waited for the hand-over");
+            Assert.True(elapsed.Elapsed < s_deadline, $"Send took {elapsed.ElapsedMilliseconds} ms");
 
+            ValueTask<AsyncKafkaFuture<RecordMetadata>> stage = producer.Send(
+                UnreachableProducers.Record(topic), callback);
             AsyncKafkaFuture<RecordMetadata> future = await TestTimeout.Run(() => stage.AsTask(), s_deadline);
             KafkaException failure = await FutureAssert.ThrowsAnyAsync<KafkaException>(
                 () => TestTimeout.Run(() => future.Get(), s_deadline));
@@ -234,9 +253,7 @@ public sealed class PublicProducerFirstStageTests
             new AsyncMockProducer<byte[], byte[]>(autoComplete: true, new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
         await using IAsyncDisposable producerDisposal = TestTimeout.AsyncDisposal(producer);
         NativeProducer native = NativeOf(producer);
-        CompletionThread completion = (CompletionThread)typeof(NativeProducer)
-            .GetField("_completion", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .GetValue(native)!;
+        CompletionThread completion = CompletionOf(producer);
         IntPtr outErr = IntPtr.Zero;
         NativeMethods.ProducerSetCallbacksNotify(native.Handle, s_recordingNotify, completion.NotifyOpaque, ref outErr);
         KafkaException.ThrowIfFfiFailed(ref outErr);
@@ -276,6 +293,11 @@ public sealed class PublicProducerFirstStageTests
         (NativeProducer)producer.GetType()
             .GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetValue(producer)!;
+
+    private static CompletionThread CompletionOf(object producer) =>
+        (CompletionThread)typeof(NativeProducer)
+            .GetField("_completion", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(NativeOf(producer))!;
 
     private static void OnRecordingNotify(IntPtr opaque)
     {
