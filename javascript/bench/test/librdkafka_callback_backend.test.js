@@ -68,8 +68,8 @@ function standIn(behaviour) {
         throw queueFull();
       }
       calls.push('produce');
-      this.sent.push({ topic, partition, value, key, timestamp, opaque });
-      if (behaviour.undelivered !== true) setImmediate(() => this.report(this.sent.length - 1));
+      const n = this.sent.push({ topic, partition, value, key, timestamp, opaque }) - 1;
+      if (behaviour.undelivered !== true) setImmediate(() => this.report(n));
     }
 
     /** The delivery report of the `n`th record sent, a failed one with `error`. */
@@ -265,6 +265,12 @@ test('a record that a full queue refuses is sent again until the queue takes it,
     assert.equal(report.offset, 0);
     assert.deepEqual(kafka.calls.slice(2), ['refused', 'refused', 'produce']);
     assert.deepEqual(producer.extraResults(), { queue_full_retries: 2, buffer_memory_waits: 0 });
+    // Two sent in one turn complete each with its own report.
+    const reports = await Promise.all([producer.sendAndWait(0), producer.sendAndWait(0)]);
+    assert.deepEqual(
+      reports.map((r) => r.offset),
+      [1, 2],
+    );
     await producer.flush();
     await producer.close();
     assert.deepEqual(kafka.calls.slice(-2), ['flush', 'disconnect']);
