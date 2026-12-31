@@ -221,7 +221,8 @@ test('producerContractFromEnv: the shared names, defaults and units', () => {
   assert.equal(common.producerContractFromEnv({ MAX_REQUEST_SIZE: '100000' }).maxRequestSize, 8 * 1024 * 1024);
   assert.equal(common.producerContractFromEnv({ LIMIT_RPS: '-5' }).limitRps, 0);
   assert.throws(() => common.producerContractFromEnv({ ACKS: '2' }), /ACKS=2/);
-  assert.throws(() => common.producerContractFromEnv({ CLIENT_VERSION: '1' }), /CLIENT_VERSION=1/);
+  assert.equal(common.producerContractFromEnv({ CLIENT_VERSION: '2-callback' }).clientVersion, '2-callback');
+  assert.throws(() => common.producerContractFromEnv({ CLIENT_VERSION: '1' }), /CLIENT_VERSION=1: expected 3, 2, 2-callback or kafkajs/);
   assert.throws(() => common.producerContractFromEnv({ COMPRESSION_TYPE: 'brotli' }), /COMPRESSION_TYPE=brotli/);
   assert.throws(() => common.producerContractFromEnv({ LINGER_MS: '5ms' }), /LINGER_MS=5ms is not an integer/);
 });
@@ -257,5 +258,7 @@ test('redacted hides every secret, nested ones too', () => {
 test("clientName: the driver's names, by CLIENT_VERSION and workload", () => {
   assert.equal(common.clientName('3'), 'javascript-rust');
   assert.equal(common.clientName('2', '-consumer'), 'javascript-librdkafka-consumer');
+  assert.equal(common.clientName('2-callback'), 'javascript-librdkafka-callback');
+  assert.equal(common.clientName('2-callback', '-consumer'), 'javascript-librdkafka-callback-consumer');
   assert.equal(common.clientName('kafkajs', '-txn'), 'javascript-kafkajs-txn');
 });

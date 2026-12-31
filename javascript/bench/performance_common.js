@@ -122,19 +122,20 @@ function envBool(env, name, fallback) {
 }
 
 /** The clients CLIENT_VERSION picks. */
-const CLIENT_VERSIONS = ['3', '2', 'kafkajs'];
+const CLIENT_VERSIONS = ['3', '2', '2-callback', 'kafkajs'];
 
 /**
  * The client CLIENT_VERSION picks: `3` this repository's client (on the Rust
  * core), `2` the librdkafka-based @confluentinc/kafka-javascript 1.x through
- * its KafkaJS API, `kafkajs` KafkaJS.
+ * its KafkaJS API, `2-callback` the same package through its callback-based
+ * API, `kafkajs` KafkaJS.
  *
  * @param {NodeJS.ProcessEnv} env the environment
- * @returns {string} `3`, `2` or `kafkajs`
+ * @returns {string} one of CLIENT_VERSIONS
  */
 function clientVersionFromEnv(env = process.env) {
   const v = envString(env, 'CLIENT_VERSION', '3');
-  if (!CLIENT_VERSIONS.includes(v)) throw new Error(`CLIENT_VERSION=${v}: expected 3, 2 or kafkajs`);
+  if (!CLIENT_VERSIONS.includes(v)) throw new Error(`CLIENT_VERSION=${v}: expected 3, 2, 2-callback or kafkajs`);
   return v;
 }
 
@@ -147,7 +148,7 @@ function clientVersionFromEnv(env = process.env) {
  * @returns {string} the name
  */
 function clientName(clientVersion, suffix = '') {
-  const backend = { 3: 'rust', 2: 'librdkafka', kafkajs: 'kafkajs' }[clientVersion];
+  const backend = { 3: 'rust', 2: 'librdkafka', '2-callback': 'librdkafka-callback', kafkajs: 'kafkajs' }[clientVersion];
   return `javascript-${backend}${suffix}`;
 }
 

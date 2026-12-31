@@ -36,8 +36,9 @@
 //!   compared as the Python clients are.
 //! - `javascript`: the Node.js client on the Rust core (this repository's
 //!   `@confluentinc/kafka-javascript` 4.x), `@confluentinc/kafka-javascript`
-//!   1.x on librdkafka through its KafkaJS API, and KafkaJS. The Rust-core
-//!   client is compared with each of the other two.
+//!   1.x on librdkafka through its KafkaJS API and through its callback-based
+//!   API, and KafkaJS. The Rust-core client is compared with each of the other
+//!   three.
 //!
 //! A test's `WORKLOAD` is `producer` (the producer harnesses, the default),
 //! `transactional` (the transactional producer harnesses, in `TXN_MODE`
@@ -408,12 +409,13 @@ const USAGES: &[(&str, &str)] = &[
 const HELP_NOTES: &str = "  G is `rust` (Rust, librdkafka, Java), `python` (Rust- and librdkafka-backed
   Python clients, sync and async), `dotnet` (.NET clients on the Rust core and
   on librdkafka, sync and async) or `javascript` (the Node.js client on the
-  Rust core, the librdkafka-based one through its KafkaJS API, and KafkaJS).
+  Rust core, the librdkafka-based one through its KafkaJS API and through its
+  callback API, and KafkaJS).
   C is `all` (the default) or the group's clients to run: rust, librdkafka,
   java / python-sync-rust, python-sync-librdkafka, python-async-rust,
   python-async-librdkafka / dotnet-sync-rust, dotnet-sync-librdkafka,
   dotnet-async-rust, dotnet-async-librdkafka / javascript-rust,
-  javascript-librdkafka, javascript-kafkajs.
+  javascript-librdkafka, javascript-librdkafka-callback, javascript-kafkajs.
   B is a batch of the group's tests, run one after another on the same cluster,
   e.g. producer-basic-perf-python.
   S is one test given by its settings, as in the tests file, e.g.
@@ -470,7 +472,12 @@ impl Group {
                 Arm::DotnetAsyncRust,
                 Arm::DotnetAsyncLibrdkafka,
             ],
-            Group::Javascript => &[Arm::JavascriptRust, Arm::JavascriptLibrdkafka, Arm::JavascriptKafkajs],
+            Group::Javascript => &[
+                Arm::JavascriptRust,
+                Arm::JavascriptLibrdkafka,
+                Arm::JavascriptLibrdkafkaCallback,
+                Arm::JavascriptKafkajs,
+            ],
         }
     }
 
@@ -549,6 +556,7 @@ pub(crate) enum Arm {
     DotnetAsyncLibrdkafka,
     JavascriptRust,
     JavascriptLibrdkafka,
+    JavascriptLibrdkafkaCallback,
     JavascriptKafkajs,
 }
 
@@ -569,6 +577,7 @@ impl Arm {
             Arm::DotnetAsyncLibrdkafka => "dotnet-async-librdkafka",
             Arm::JavascriptRust => "javascript-rust",
             Arm::JavascriptLibrdkafka => "javascript-librdkafka",
+            Arm::JavascriptLibrdkafkaCallback => "javascript-librdkafka-callback",
             Arm::JavascriptKafkajs => "javascript-kafkajs",
         }
     }
@@ -590,6 +599,7 @@ impl Arm {
             Arm::DotnetAsyncLibrdkafka => ".NET async (librdkafka)",
             Arm::JavascriptRust => "JavaScript (Rust)",
             Arm::JavascriptLibrdkafka => "JavaScript (librdkafka)",
+            Arm::JavascriptLibrdkafkaCallback => "JavaScript (librdkafka, callback API)",
             Arm::JavascriptKafkajs => "KafkaJS",
         }
     }
@@ -613,6 +623,7 @@ impl Arm {
             (Workload::Producer, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async",
             (Workload::Producer, Arm::JavascriptRust) => "javascript-rust",
             (Workload::Producer, Arm::JavascriptLibrdkafka) => "javascript-librdkafka",
+            (Workload::Producer, Arm::JavascriptLibrdkafkaCallback) => "javascript-librdkafka-callback",
             (Workload::Producer, Arm::JavascriptKafkajs) => "javascript-kafkajs",
             (Workload::Transactional, Arm::Rust) => "rust-txn",
             (Workload::Transactional, Arm::Librdkafka) => "librdkafka-txn",
@@ -627,6 +638,7 @@ impl Arm {
             (Workload::Transactional, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async-txn",
             (Workload::Transactional, Arm::JavascriptRust) => "javascript-rust-txn",
             (Workload::Transactional, Arm::JavascriptLibrdkafka) => "javascript-librdkafka-txn",
+            (Workload::Transactional, Arm::JavascriptLibrdkafkaCallback) => "javascript-librdkafka-callback-txn",
             (Workload::Transactional, Arm::JavascriptKafkajs) => "javascript-kafkajs-txn",
             (Workload::Consumer, Arm::Rust) => "rust-consumer",
             (Workload::Consumer, Arm::Librdkafka) => "librdkafka-consumer",
@@ -641,6 +653,7 @@ impl Arm {
             (Workload::Consumer, Arm::DotnetAsyncLibrdkafka) => "dotnet-librdkafka-async-consumer",
             (Workload::Consumer, Arm::JavascriptRust) => "javascript-rust-consumer",
             (Workload::Consumer, Arm::JavascriptLibrdkafka) => "javascript-librdkafka-consumer",
+            (Workload::Consumer, Arm::JavascriptLibrdkafkaCallback) => "javascript-librdkafka-callback-consumer",
             (Workload::Consumer, Arm::JavascriptKafkajs) => "javascript-kafkajs-consumer",
         }
     }
@@ -700,7 +713,10 @@ impl Arm {
             },
             // `CLIENT_VERSION` picks the client ([`Arm::own_env`]); the
             // harness writes metrics.jsonl where METRICS_FILE says.
-            Arm::JavascriptRust | Arm::JavascriptLibrdkafka | Arm::JavascriptKafkajs => {
+            Arm::JavascriptRust
+            | Arm::JavascriptLibrdkafka
+            | Arm::JavascriptLibrdkafkaCallback
+            | Arm::JavascriptKafkajs => {
                 let mut c = Command::new(node());
                 c.arg(javascript_harness(repo, workload));
                 c
@@ -751,6 +767,7 @@ impl Arm {
             },
             Arm::JavascriptRust => set("CLIENT_VERSION", "3"),
             Arm::JavascriptLibrdkafka => set("CLIENT_VERSION", "2"),
+            Arm::JavascriptLibrdkafkaCallback => set("CLIENT_VERSION", "2-callback"),
             Arm::JavascriptKafkajs => set("CLIENT_VERSION", "kafkajs"),
         }
         env
@@ -780,7 +797,13 @@ impl Arm {
     /// (`PREFILLED_END_OFFSETS`). The others settle to the live edge first and
     /// then wait for a load.
     fn reads_prefilled_topic(self) -> bool {
-        matches!(self, Arm::JavascriptRust | Arm::JavascriptLibrdkafka | Arm::JavascriptKafkajs)
+        matches!(
+            self,
+            Arm::JavascriptRust
+                | Arm::JavascriptLibrdkafka
+                | Arm::JavascriptLibrdkafkaCallback
+                | Arm::JavascriptKafkajs
+        )
     }
 
     /// `ENABLE_IDEMPOTENCE` as this harness reads it: the C harness turns it
@@ -819,7 +842,9 @@ impl Arm {
             // The client's addon, with the Rust client linked in, and its
             // compiled library.
             Arm::JavascriptRust => vec![javascript_addon(repo), repo.join("javascript/dist/index.js")],
-            Arm::JavascriptLibrdkafka => vec![javascript_baseline(repo, "@confluentinc/kafka-javascript")],
+            Arm::JavascriptLibrdkafka | Arm::JavascriptLibrdkafkaCallback => {
+                vec![javascript_baseline(repo, "@confluentinc/kafka-javascript")]
+            },
             Arm::JavascriptKafkajs => vec![javascript_baseline(repo, "kafkajs")],
         }
     }
@@ -1131,6 +1156,11 @@ enum LibrdkafkaRead {
     Batch(u64),
 }
 
+/// The highest fixed rate (msg/s) at which the callback API's consumer reads
+/// in its flowing mode when the test does not say how the librdkafka clients
+/// read (see [`PerfTest::callback_api_flows`]).
+const CALLBACK_API_FLOWING_MAX_RPS: u64 = 100_000;
+
 impl LibrdkafkaRead {
     fn of(test: &PerfTest) -> Option<LibrdkafkaRead> {
         match lookup_number(&test.settings, "LIBRDKAFKA_BATCH")? {
@@ -1280,6 +1310,19 @@ impl PerfTest {
         Ok(())
     }
 
+    /// Whether the callback API's consumer flows, one record a call, in a test
+    /// that sets neither `LIBRDKAFKA_BATCH` nor `MAX_POLL_RECORDS`. Flowing is
+    /// the API's first mode and the quicker one, but it queues every record for
+    /// the event loop without a bound, so a load the event loop cannot take
+    /// fills the memory. Above [`CALLBACK_API_FLOWING_MAX_RPS`] and unbounded,
+    /// it reads batches instead, the next one when one is handled. Batches do
+    /// not suit a low rate: a read waits up to 1 s for each record it lacks.
+    fn callback_api_flows(&self) -> bool {
+        self.setting("LIBRDKAFKA_BATCH").is_none()
+            && self.setting("MAX_POLL_RECORDS").is_none()
+            && (1..=CALLBACK_API_FLOWING_MAX_RPS).contains(&self.number("LIMIT_RPS"))
+    }
+
     /// The test's settings as `arm` reads them (see [`Arm::idempotence_value`]),
     /// and what they imply for it.
     fn env_for(&self, arm: Arm) -> Vec<(String, String)> {
@@ -1322,7 +1365,8 @@ impl PerfTest {
         // The Python, .NET and JavaScript harnesses' librdkafka backends read
         // MAX_POLL_RECORDS as their batch only (librdkafka has no
         // max.poll.records), and POLL_SINGLE as one poll per record (the
-        // JavaScript one's eachMessage).
+        // JavaScript KafkaJS API's eachMessage, the callback API's flowing
+        // mode).
         if matches!(
             arm,
             Arm::PythonSyncLibrdkafka
@@ -1330,12 +1374,19 @@ impl PerfTest {
                 | Arm::DotnetSyncLibrdkafka
                 | Arm::DotnetAsyncLibrdkafka
                 | Arm::JavascriptLibrdkafka
+                | Arm::JavascriptLibrdkafkaCallback
         ) {
             match LibrdkafkaRead::of(self) {
                 Some(LibrdkafkaRead::Poll) => env.push(("POLL_SINGLE".to_string(), "True".to_string())),
                 Some(LibrdkafkaRead::Batch(n)) => {
                     env.retain(|(k, _)| k != "MAX_POLL_RECORDS");
                     env.push(("MAX_POLL_RECORDS".to_string(), n.to_string()));
+                },
+                None if arm == Arm::JavascriptLibrdkafkaCallback
+                    && self.workload == Workload::Consumer
+                    && self.callback_api_flows() =>
+                {
+                    env.push(("POLL_SINGLE".to_string(), "True".to_string()));
                 },
                 None => {},
             }
@@ -3075,8 +3126,7 @@ fn run_info(options: &RunOptions) -> RunInfo {
         })
     });
     // The Node.js runtime and the JavaScript clients the harnesses load.
-    let javascript_arms = [Arm::JavascriptRust, Arm::JavascriptLibrdkafka, Arm::JavascriptKafkajs];
-    let node_version = if uses(&javascript_arms) {
+    let node_version = if uses(Group::Javascript.arms()) {
         let mut command = Command::new(node());
         scrub_environment(&mut command);
         stdout_of(command.arg("--version"))
@@ -3089,7 +3139,7 @@ fn run_info(options: &RunOptions) -> RunInfo {
     } else {
         None
     };
-    let javascript_librdkafka = if uses(&[Arm::JavascriptLibrdkafka]) {
+    let javascript_librdkafka = if uses(&[Arm::JavascriptLibrdkafka, Arm::JavascriptLibrdkafkaCallback]) {
         package_version(&javascript_baseline(repo, "@confluentinc/kafka-javascript"))
     } else {
         None
@@ -3784,6 +3834,7 @@ fn consumer_args(ctx: &ArmContext<'_>) -> Vec<String> {
         | Arm::DotnetAsyncLibrdkafka
         | Arm::JavascriptRust
         | Arm::JavascriptLibrdkafka
+        | Arm::JavascriptLibrdkafkaCallback
         | Arm::JavascriptKafkajs => {
             return Vec::new();
         },
@@ -5102,8 +5153,8 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 }
             }
         }
-        // As `check` takes the checked-in test, which the javascript group's
-        // batch runs on its three clients.
+        // As `check` takes the checked-in test, which every client of the
+        // javascript group can run.
         let parse = |group: &str| {
             RunOptions::parse(
                 &strings(&[
@@ -5450,6 +5501,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             for (arm, version) in [
                 (Arm::JavascriptRust, "3"),
                 (Arm::JavascriptLibrdkafka, "2"),
+                (Arm::JavascriptLibrdkafkaCallback, "2-callback"),
                 (Arm::JavascriptKafkajs, "kafkajs"),
             ] {
                 let env: BTreeMap<String, String> = arm.own_env(repo, workload).into_iter().collect();
@@ -5490,6 +5542,9 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 "javascript-librdkafka",
                 "javascript-librdkafka-consumer",
                 "javascript-librdkafka-txn",
+                "javascript-librdkafka-callback",
+                "javascript-librdkafka-callback-consumer",
+                "javascript-librdkafka-callback-txn",
                 "javascript-kafkajs",
                 "javascript-kafkajs-consumer",
                 "javascript-kafkajs-txn",
@@ -5502,12 +5557,15 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 PathBuf::from("/repo/javascript/dist/index.js")
             ]
         );
-        assert_eq!(
-            Arm::JavascriptLibrdkafka.prerequisites(repo, Workload::Producer),
-            [PathBuf::from(
-                "/repo/javascript/bench/baseline/node_modules/@confluentinc/kafka-javascript/package.json"
-            )]
-        );
+        // One package, through either API.
+        for arm in [Arm::JavascriptLibrdkafka, Arm::JavascriptLibrdkafkaCallback] {
+            assert_eq!(
+                arm.prerequisites(repo, Workload::Producer),
+                [PathBuf::from(
+                    "/repo/javascript/bench/baseline/node_modules/@confluentinc/kafka-javascript/package.json"
+                )]
+            );
+        }
         assert_eq!(
             Arm::JavascriptKafkajs.prerequisites(repo, Workload::Transactional),
             [PathBuf::from(
@@ -5516,8 +5574,10 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         );
         // The harnesses exist, and pick the clients and name them as above.
         let common = fs::read_to_string(javascript_bench_dir(repo_root()).join("performance_common.js")).unwrap();
-        assert!(common.contains("const CLIENT_VERSIONS = ['3', '2', 'kafkajs'];"));
-        assert!(common.contains("{ 3: 'rust', 2: 'librdkafka', kafkajs: 'kafkajs' }"));
+        assert!(common.contains("const CLIENT_VERSIONS = ['3', '2', '2-callback', 'kafkajs'];"));
+        assert!(
+            common.contains("{ 3: 'rust', 2: 'librdkafka', '2-callback': 'librdkafka-callback', kafkajs: 'kafkajs' }")
+        );
         assert!(common.contains("return `javascript-${backend}${suffix}`;"));
         for workload in [Workload::Producer, Workload::Transactional, Workload::Consumer] {
             let source = fs::read_to_string(javascript_harness(repo_root(), workload)).unwrap();
@@ -5527,7 +5587,39 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
                 Workload::Consumer => "common.clientName(cfg.clientVersion, '-consumer')",
             };
             assert!(source.contains(suffix), "{workload:?}");
+            assert!(source.contains("case '2-callback':"), "{workload:?}");
         }
+    }
+
+    #[test]
+    fn the_callback_api_flows_at_a_rate_the_event_loop_can_take_and_reads_batches_above_it() {
+        let read = |arm: Arm, settings: &str| -> Vec<String> {
+            let scenario = format!("WORKLOAD=consumer PARTITIONS=1 VALUE_SIZE=1024 {settings}");
+            let env = parse_scenario(&scenario, Group::Javascript).unwrap().env_for(arm);
+            env.into_iter()
+                .filter(|(k, _)| k == "POLL_SINGLE" || k == "MAX_POLL_RECORDS")
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect()
+        };
+        let batches: [&str; 0] = [];
+        for (settings, expected) in [
+            ("LIMIT_RPS=1", &["POLL_SINGLE=True"][..]),
+            ("LIMIT_RPS=100000", &["POLL_SINGLE=True"]),
+            ("LIMIT_RPS=100001", &batches),
+            ("LIMIT_RPS=0", &batches),
+            ("LIMIT_RPS=0 PREFILLED_RECORDS=20000", &batches),
+            // A test that says how the librdkafka clients read, at any rate.
+            ("LIMIT_RPS=300000 LIBRDKAFKA_BATCH=0", &["POLL_SINGLE=True"]),
+            ("LIMIT_RPS=500 LIBRDKAFKA_BATCH=200", &["MAX_POLL_RECORDS=200"]),
+            ("LIMIT_RPS=500 MAX_POLL_RECORDS=200", &["MAX_POLL_RECORDS=200"]),
+        ] {
+            assert_eq!(read(Arm::JavascriptLibrdkafkaCallback, settings), expected, "{settings}");
+        }
+        // The KafkaJS API reads batches at any rate, and no producer reads.
+        assert!(read(Arm::JavascriptLibrdkafka, "LIMIT_RPS=500").is_empty());
+        let producer = parse_scenario("PARTITIONS=1 VALUE_SIZE=1 LIMIT_RPS=500", Group::Javascript).unwrap();
+        let env = producer.env_for(Arm::JavascriptLibrdkafkaCallback);
+        assert!(!env.iter().any(|(k, _)| k == "POLL_SINGLE"), "{env:?}");
     }
 
     #[test]
@@ -5830,6 +5922,7 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
             Arm::DotnetSyncLibrdkafka,
             Arm::DotnetAsyncLibrdkafka,
             Arm::JavascriptLibrdkafka,
+            Arm::JavascriptLibrdkafkaCallback,
         ] {
             let polled = env(&poll, arm);
             assert_eq!(get(&polled, "POLL_SINGLE"), ["True"], "{arm:?}");
@@ -6302,7 +6395,12 @@ producer-max    rust         PARTITIONS=36 VALUE_SIZE=1024 LIMIT_RPS=0 ENABLE_ID
         assert_eq!(Group::Dotnet.name(), "dotnet");
         assert_eq!(
             Group::Javascript.arms(),
-            &[Arm::JavascriptRust, Arm::JavascriptLibrdkafka, Arm::JavascriptKafkajs]
+            &[
+                Arm::JavascriptRust,
+                Arm::JavascriptLibrdkafka,
+                Arm::JavascriptLibrdkafkaCallback,
+                Arm::JavascriptKafkajs
+            ]
         );
         assert_eq!(Group::parse("javascript").unwrap(), Group::Javascript);
         assert_eq!(Group::Javascript.name(), "javascript");

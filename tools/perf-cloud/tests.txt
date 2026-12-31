@@ -35,7 +35,10 @@
 #             LIBRDKAFKA_BATCH how the librdkafka clients alone read: 0 polls
 #                              one record at a time (poll()), N consumes
 #                              batches of N (consume_batch); unset, batches of
-#                              MAX_POLL_RECORDS (500 by default)
+#                              MAX_POLL_RECORDS (500 by default). Unset, the
+#                              JavaScript client's callback API takes one record
+#                              at a time up to 100k msg/s, and batches of 500
+#                              above that and unbounded
 #             PREFILLED_RECORDS  the records are on the topic before each client
 #                              starts, put there by the same producer, and
 #                              there is no live load: needs LIMIT_RPS=0. A
@@ -171,7 +174,7 @@ producer-max-100kb-200p  rust,python,dotnet,javascript  PARTITIONS=200 VALUE_SIZ
 
 # The large-message producer test: unbounded 500 KiB values (512000 B), the
 # producer side of consumer-fixed-600-500kb-200p.
-producer-max-500kb-200p  dotnet  PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=0 BATCH_SIZE=1024
+producer-max-500kb-200p  dotnet,javascript  PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=0 BATCH_SIZE=1024
 
 # Rust GA consumer, read as produced with the client defaults: 300 MB/s and
 # 5 MB/s of 1 KiB values into 36 and 200 partitions, 100 KiB values at 250
@@ -262,4 +265,13 @@ consumer-fixed-100k-100b-200p  javascript  WORKLOAD=consumer PARTITIONS=200 VALU
 # The large-message anchor: 500 KiB values (512000 B) at 600 msg/s (~300 MB/s,
 # the byte rate of the 300k msg/s 1 KiB anchors) into 200 partitions, read as
 # they are produced with the client defaults.
-consumer-fixed-600-500kb-200p  dotnet  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=600
+consumer-fixed-600-500kb-200p  dotnet,javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=600
+
+# The JavaScript consumers on large messages: 100 KiB values (102400 B) at 1k
+# and 3k msg/s (~102 and ~307 MB/s) and 500 KiB values at 200 msg/s (~102 MB/s).
+# 3k msg/s of 100 KiB is the byte rate of the 300k msg/s 1 KiB tests in a
+# hundredth of the records, so the two show whether a client's limit is records
+# or bytes.
+consumer-fixed-1k-100kb-200p   javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=102400 LIMIT_RPS=1000
+consumer-fixed-3k-100kb-200p   javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=102400 LIMIT_RPS=3000
+consumer-fixed-200-500kb-200p  javascript  WORKLOAD=consumer PARTITIONS=200 VALUE_SIZE=512000 LIMIT_RPS=200
