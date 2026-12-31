@@ -28,10 +28,10 @@ namespace Confluent.Kafka.Internal;
 /// makes it the <c>self</c> of its own queued <c>kafka_producer_Callback_t</c>, whose <c>on_completion</c> copies the
 /// outcome and hands the state to the producer's delivery chain, which runs the callback, completes the future and
 /// reports to the producer. A producer's send passes the producer's one synchronous callback instead, the record
-/// carrying the state as its opaque (<see cref="Ticket"/>): the core calls it where the record completes, and the
-/// callback runs there, or in the chain when an async callback is in progress. Until then the state holds the
-/// producer's handle, from the root its <see cref="GCHandle"/> is, so that a producer nothing else refers to is not
-/// destroyed, which would drop the callback, before it fired.
+/// carrying the state's ticket on the <see cref="DeliveryShelf"/> as its opaque (<see cref="Ticket"/>): the core calls
+/// it where the record completes, and the callback runs there, or in the chain when an async callback is in progress.
+/// Until then the state holds the producer's handle, from the root its <see cref="GCHandle"/> or the shelf is, so that
+/// a producer nothing else refers to is not destroyed, which would drop the callback, before it fired.
 /// </summary>
 internal class DeliveryState
 {
@@ -43,6 +43,9 @@ internal class DeliveryState
     private const string ClosedMessage = "Cannot perform operation after producer has been closed";
     private const string ClosedWhileSendingMessage = "Producer closed while send in progress";
     private const string ClosedWhileAllocatingMessage = "Producer closed while allocating memory";
+
+    private const string UnknownTicket =
+        "Confluent.Kafka: a delivery callback came with a ticket that no record in flight holds; it was ignored.";
 
     private const string AsyncCallbackFailed =
         "Confluent.Kafka: an IAsyncCallback (OnCompletion) threw, or its task faulted or was canceled; the " +
@@ -74,7 +77,7 @@ internal class DeliveryState
     private readonly IAsyncCallback? _asyncCallback;
     private readonly string _topic;
     private readonly int _partition;
-    private GCHandle _self;
+    private IntPtr _ticket;    // a mock's GCHandle as a number, or the producer's shelf ticket (_viaSyncHandle)
     private int _released;
     private volatile bool _kept;
     private RecordMetadata? _delivered;
@@ -111,6 +114,13 @@ internal class DeliveryState
     internal IKafkaFutureImpl<RecordMetadata> Future { get; }
 
     internal bool HasAsyncCallback => _asyncCallback is not null;
+
+    // The state's ticket while it is on the shelf, which Put sets before the state can be found.
+    internal IntPtr TicketValue
+    {
+        get => _ticket;
+        set => _ticket = value;
+    }
 
     // Sent through the producer's synchronous callback: nothing to report to, and the chain counts it.
     internal bool ViaSyncHandle => _viaSyncHandle;
@@ -190,12 +200,12 @@ internal class DeliveryState
 
     internal IntPtr Register()
     {
-        _self = GCHandle.Alloc(this);
+        _ticket = GCHandle.ToIntPtr(GCHandle.Alloc(this));
         IntPtr outErr = IntPtr.Zero;
         IntPtr callback;
         try
         {
-            callback = NativeMethods.CallbackNew(GCHandle.ToIntPtr(_self), s_onCompletion, ref outErr);
+            callback = NativeMethods.CallbackNew(_ticket, s_onCompletion, ref outErr);
         }
         catch
         {
@@ -212,12 +222,12 @@ internal class DeliveryState
         return callback;
     }
 
-    // The record's opaque for the synchronous callback: the handle that finds this state again, freed by Release.
+    // The record's opaque for the synchronous callback: the shelf ticket that finds this state again, removed by
+    // Release.
     internal IntPtr Ticket()
     {
         _viaSyncHandle = true;
-        _self = GCHandle.Alloc(this);
-        return GCHandle.ToIntPtr(_self);
+        return DeliveryShelf.Shared.Put(this);
     }
 
     internal void HoldProducer(SafeProducerHandle producer) => _producer = producer;
@@ -292,9 +302,18 @@ internal class DeliveryState
                 _reporter.Forget(this);
             }
 
-            if (_self.IsAllocated)
+            IntPtr ticket = _ticket;
+            _ticket = IntPtr.Zero;
+            if (ticket != IntPtr.Zero)
             {
-                _self.Free();
+                if (_viaSyncHandle)
+                {
+                    DeliveryShelf.Shared.Remove(ticket);
+                }
+                else
+                {
+                    GCHandle.FromIntPtr(ticket).Free();
+                }
             }
         }
     }
@@ -365,7 +384,15 @@ internal class DeliveryState
             FreeError(readErr);
             if (ticket != IntPtr.Zero)
             {
-                ((DeliveryState)GCHandle.FromIntPtr(ticket).Target!).ArriveSync(metadata, error, ref outErr);
+                DeliveryState? state = DeliveryShelf.Shared.Find(ticket);
+                if (state is null)
+                {
+                    // Never expected: the core calls once per record, and the state stays on the shelf until then.
+                    System.Diagnostics.Trace.TraceError(UnknownTicket);
+                    return;
+                }
+
+                state.ArriveSync(metadata, error, ref outErr);
             }
         }
         catch (Exception)
