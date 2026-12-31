@@ -19,6 +19,9 @@ agent:
   machine:
     type: s1-prod-ubuntu24-04-amd64-2
 
+execution_time_limit:
+  hours: 2
+
 blocks:
   - name: "Chaos (Linux amd64)"
     dependencies: []
