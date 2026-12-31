@@ -19,9 +19,9 @@
 # (Windows ...)" blocks of release.yml. verify-dotnet-windows.ps1 builds the library it tests
 # with it too.
 #
-# It installs what it needs: NASM (aws-lc assembles its Windows sources with it, on both
-# platforms) and Rust, at the version of rust/rust-toolchain.toml. The Visual Studio C++ tools come
-# with the agent. The library links the C runtime statically (rust/.cargo/config.toml), which is
+# It installs NASM (aws-lc assembles its Windows sources with it, on both platforms) and, unless the
+# agent provides it, Rust at the version of rust/rust-toolchain.toml. The Visual Studio C++ tools
+# come with the agent. The library links the C runtime statically (rust/.cargo/config.toml), which is
 # checked, so an application needs no Visual C++ Redistributable.
 #
 # Usage, from the repository root:
