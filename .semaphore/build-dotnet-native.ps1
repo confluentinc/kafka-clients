@@ -70,7 +70,7 @@ if ((Test-Path $OutDir) -and (Get-ChildItem -Force $OutDir | Select-Object -Firs
 }
 
 Write-Output "== Windows $Platform ($triple) on $([Environment]::OSVersion.VersionString), $([Environment]::ProcessorCount) processors, PowerShell $($PSVersionTable.PSVersion)"
-foreach ($tool in 'git', 'bash', 'cmake', 'nasm', 'rustup', 'cargo', 'dotnet', 'python', 'docker') {
+foreach ($tool in 'git', 'bash', 'cmake', 'nasm', 'cargo', 'dotnet', 'python', 'docker') {
     $found = Get-Command $tool -ErrorAction SilentlyContinue | Select-Object -First 1
     Write-Output ("  {0,-7} {1}" -f $tool, $(if ($found) { $found.Source } else { '(not found)' }))
 }
@@ -92,24 +92,12 @@ $env:PATH = (Join-Path $ToolsDir "nasm-$NasmVersion") + ";$env:PATH"
 Invoke-Native nasm @('-v')
 
 Write-Output '== Rust'
-$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-$env:PATH = "$cargoBin;$env:PATH"
-if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-    $rustupInit = Join-Path $ToolsDir 'rustup-init.exe'
-    $rustupUri = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
-    # The checksum comes from the same server; it guards against a corrupt download.
-    Invoke-Retry {
-        Invoke-WebRequest -Uri "$rustupUri.sha256" -OutFile "$rustupInit.sha256" -UseBasicParsing
-        $rustupSha256 = ((Get-Content "$rustupInit.sha256" -Raw).Trim() -split '\s+')[0]
-        Get-VerifiedDownload -Uri $rustupUri -Path $rustupInit -Sha256 $rustupSha256
-    }
-    Invoke-Native $rustupInit @('-y', '--no-modify-path', '--profile', 'minimal', '--default-toolchain', 'none')
-}
 $toolchainFile = Get-Content (Join-Path $repo 'rust\rust-toolchain.toml') -Raw
 if ($toolchainFile -notmatch '(?m)^channel\s*=\s*"([^"]+)"') {
     throw 'No channel in rust/rust-toolchain.toml'
 }
 $channel = $Matches[1]
+Install-Rust -Version $channel -Triple $triple
 $cdylibMakefile = Get-Content (Join-Path $repo 'rust\Makefile') -Raw
 if ($cdylibMakefile -notmatch '(?m)^CDYLIB_FEATURES\s*=\s*(\S+)\s*$') {
     throw 'No CDYLIB_FEATURES in rust/Makefile'
@@ -117,10 +105,6 @@ if ($cdylibMakefile -notmatch '(?m)^CDYLIB_FEATURES\s*=\s*(\S+)\s*$') {
 $cdylibFeatures = $Matches[1]
 # The cargo profile directory of the library.
 $profileDir = if ($RustProfile -eq 'release') { 'release-cdylib' } else { 'debug' }
-# Windows can still hold a file rustup has just extracted (os error 32, as when a scanner reads
-# it), and rustup then rolls the install back. Each attempt extracts the files again, which the
-# scanner can read again, so the install gets six attempts.
-Invoke-Retry -Attempts 6 { Invoke-Native rustup @('toolchain', 'install', $channel, '--profile', 'minimal', '--component', 'clippy', '--component', 'rustfmt', '--target', $triple) }
 
 Write-Output "== Native library ($triple)"
 # A RUSTFLAGS variable would replace the static C runtime flags of rust/.cargo/config.toml.

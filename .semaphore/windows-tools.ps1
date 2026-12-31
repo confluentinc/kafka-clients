@@ -16,8 +16,8 @@
 #
 # The helpers of the Windows scripts of semaphore.yml (build-dotnet-native.ps1,
 # verify-dotnet-windows.ps1, test-nupkg.ps1), dot-sourced by each: running native commands,
-# verified downloads, retries, the .NET install of one platform and the JDK install. Windows PowerShell 5.1, the
-# shell of the Windows agents.
+# verified downloads, retries, and the .NET, JDK and Rust installs. Windows PowerShell 5.1, the shell
+# of the Windows agents.
 
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell's progress bar makes Invoke-WebRequest many times slower.
@@ -114,4 +114,41 @@ function Install-Jdk {
     # The archive holds one directory, named after the version.
     $env:JAVA_HOME = (Get-ChildItem -Directory $root | Select-Object -First 1).FullName
     Invoke-Native (Join-Path $env:JAVA_HOME 'bin\java.exe') @('-version')
+}
+
+# Installs Rust $Version, with the standard library of $Triple, and puts it on this process's PATH.
+# The archives are unpacked straight into place, not by rustup, which moves each file after writing
+# it: the move can fail while another process has the file open.
+function Install-Rust {
+    param([string] $Version, [string] $Triple)
+    $root = Join-Path $ToolsDir "rust-$Version"
+    New-Item -ItemType Directory -Force -Path $root | Out-Null
+    # The checksums come from the same server as the archives; they guard against a corrupt download.
+    $manifestPath = Join-Path $ToolsDir "channel-rust-$Version.toml"
+    Invoke-Retry { Invoke-WebRequest -Uri "https://static.rust-lang.org/dist/channel-rust-$Version.toml" -OutFile $manifestPath -UseBasicParsing }
+    $manifest = Get-Content $manifestPath -Raw
+    # Build scripts, proc macros and xtask's test-selection run on the agent, so its own standard
+    # library is needed too.
+    $agentTriple = $WindowsTriples['x64']
+    $packages = @("rustc.target.$agentTriple", "cargo.target.$agentTriple", "rust-std.target.$agentTriple")
+    if ($Triple -ne $agentTriple) {
+        $packages += "rust-std.target.$Triple"
+    }
+    foreach ($package in $packages) {
+        $entry = '(?m)^\[pkg\.' + [regex]::Escape($package) + '\]\r?\navailable = true\r?\nurl = "([^"]+)"\r?\nhash = "([0-9a-f]{64})"'
+        if ($manifest -notmatch $entry) {
+            throw "No archive of $package in $manifestPath"
+        }
+        $uri, $sha256 = $Matches[1], $Matches[2]
+        $archive = Join-Path $ToolsDir ($uri -split '/')[-1]
+        Invoke-Retry { Get-VerifiedDownload -Uri $uri -Path $archive -Sha256 $sha256 }
+        # Windows' own tar: Git's, which may come first on PATH, reads C: as a host name. Every
+        # archive has a manifest.in, which nothing reads; without it, no file is written twice.
+        Invoke-Native (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf', $archive, '-C', $root, '--strip-components=2', '--exclude=manifest.in')
+    }
+    $env:PATH = (Join-Path $root 'bin') + ";$env:PATH"
+    Invoke-Native rustc @('-vV') | Tee-Object -Variable rustcVersion
+    if ($rustcVersion -notcontains "release: $Version") {
+        throw "rustc is not version $Version"
+    }
 }
