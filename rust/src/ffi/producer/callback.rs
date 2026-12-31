@@ -183,6 +183,14 @@ pub type kafka_producer_Callback_on_completion_fn_t = Option<
         self_: *mut c_void,
         metadata: *const kafka_producer_RecordMetadata_t,
         error: *const kafka_common_Error_t,
+        // PROTOTYPE (option A): the record's opaque and metadata values, so the
+        // implementation needs no accessor call per record.
+        opaque: *mut c_void,
+        partition: i32,
+        offset: i64,
+        timestamp: i64,
+        serialized_key_size: i32,
+        serialized_value_size: i32,
         out_err: *mut *mut kafka_common_Error_t,
     ),
 >;
@@ -242,7 +250,27 @@ impl CallbackRegistration {
                 // live handles, borrowed for the call; a synchronous implementation takes no id,
                 // and `&mut thrown` is the valid slot pointing at `NULL` that
                 // `kafka_producer_Callback_on_completion_fn_t` documents `out_err` to be.
-                unsafe { on_completion(self.self_.0, metadata, error, &mut thrown) };
+                // PROTOTYPE (option A): every metadata handle is a `RecordMetadataInner`.
+                let (opaque, partition, offset, timestamp, key_size, value_size) = if metadata.is_null() {
+                    (0, -1, -1, -1, -1, -1)
+                } else {
+                    unsafe { &*metadata.cast::<crate::ffi::producer::record_metadata::RecordMetadataInner>() }
+                        .proto_fields()
+                };
+                unsafe {
+                    on_completion(
+                        self.self_.0,
+                        metadata,
+                        error,
+                        opaque as *mut c_void,
+                        partition,
+                        offset,
+                        timestamp,
+                        key_size,
+                        value_size,
+                        &mut thrown,
+                    )
+                };
                 thrown
             },
         }

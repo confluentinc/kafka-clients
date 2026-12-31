@@ -62,6 +62,19 @@ impl RecordMetadataInner {
         Self { metadata, topic_c: OnceLock::new(), opaque }
     }
 
+    /// PROTOTYPE (option A): the values the synchronous delivery callback now
+    /// receives directly: (opaque, partition, offset, timestamp, key size, value size).
+    pub(crate) fn proto_fields(&self) -> (usize, i32, i64, i64, i32, i32) {
+        (
+            self.opaque,
+            self.metadata.partition(),
+            self.metadata.offset(),
+            self.metadata.timestamp(),
+            self.metadata.serialized_key_size(),
+            self.metadata.serialized_value_size(),
+        )
+    }
+
     /// The value as a handle borrowed from it, valid while it lives and does
     /// not move.
     pub(crate) fn as_handle(&self) -> *const kafka_producer_RecordMetadata_t {

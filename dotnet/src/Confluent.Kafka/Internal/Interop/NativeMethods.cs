@@ -1101,7 +1101,10 @@ internal static partial class NativeMethods
     // The synchronous form: one handle serves every record, each telling its own context through the record's opaque,
     // and the producer calls it where the record completes; `outErr` points at NULL on entry.
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void CallbackOnCompletionSync(IntPtr self, IntPtr metadata, IntPtr error, ref IntPtr outErr);
+    // PROTOTYPE (option A): the record's opaque and metadata values arrive with the call.
+    internal delegate void CallbackOnCompletionSync(
+        IntPtr self, IntPtr metadata, IntPtr error, IntPtr opaque, int partition, long offset, long timestamp,
+        int serializedKeySize, int serializedValueSize, ref IntPtr outErr);
 
     [DllImport(DllName, EntryPoint = "kafka_producer_Callback_new_err", CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr CallbackNewSync(IntPtr self, CallbackOnCompletionSync onCompletion, ref IntPtr outErr);

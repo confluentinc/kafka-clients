@@ -75,6 +75,7 @@ internal class DeliveryState
     private readonly string _topic;
     private readonly int _partition;
     private GCHandle _self;
+    private IntPtr _slot;
     private int _released;
     private volatile bool _kept;
     private RecordMetadata? _delivered;
@@ -216,8 +217,9 @@ internal class DeliveryState
     internal IntPtr Ticket()
     {
         _viaSyncHandle = true;
-        _self = GCHandle.Alloc(this);
-        return GCHandle.ToIntPtr(_self);
+        // PROTOTYPE (no GCHandle per record): a slot on the static shelf, returned by Release.
+        _slot = DeliverySlots.Take(this);
+        return _slot;
     }
 
     internal void HoldProducer(SafeProducerHandle producer) => _producer = producer;
@@ -296,6 +298,12 @@ internal class DeliveryState
             {
                 _self.Free();
             }
+
+            if (_slot != IntPtr.Zero)
+            {
+                DeliverySlots.Give(_slot);
+                _slot = IntPtr.Zero;
+            }
         }
     }
 
@@ -356,16 +364,17 @@ internal class DeliveryState
 
     // Called by the core where the record completes (its I/O task, a task of its own for a record the async send
     // queued, or inside the send that refused the record).
-    private static void OnSyncCompletion(IntPtr self, IntPtr metadata, IntPtr error, ref IntPtr outErr)
+    private static void OnSyncCompletion(
+        IntPtr self, IntPtr metadata, IntPtr error, IntPtr opaque, int partition, long offset, long timestamp,
+        int serializedKeySize, int serializedValueSize, ref IntPtr outErr)
     {
         try
         {
-            IntPtr readErr = IntPtr.Zero;
-            IntPtr ticket = NativeMethods.RecordMetadataOpaque(metadata, ref readErr);
-            FreeError(readErr);
-            if (ticket != IntPtr.Zero)
+            // PROTOTYPE (option A): the ticket and the metadata values come with the call, no accessor calls.
+            if (opaque != IntPtr.Zero)
             {
-                ((DeliveryState)GCHandle.FromIntPtr(ticket).Target!).ArriveSync(metadata, error, ref outErr);
+                DeliverySlots.Get(opaque)?.ArriveSync(
+                    metadata, error, partition, offset, timestamp, serializedKeySize, serializedValueSize, ref outErr);
             }
         }
         catch (Exception)
@@ -454,10 +463,21 @@ internal class DeliveryState
     // The callback runs here, then the future completes, as Java's ProducerBatch fires its thunks before done(), unless
     // the chain takes it; the future's actions run here too, so they are in a callback as well. A throw is stored in
     // `outErr`: the core logs it, or the send that refused the record fails with it.
-    private void ArriveSync(IntPtr metadata, IntPtr error, ref IntPtr outErr)
+    private void ArriveSync(
+        IntPtr metadata, IntPtr error, int partition, long offset, long timestamp, int serializedKeySize,
+        int serializedValueSize, ref IntPtr outErr)
     {
         // Borrowed for the call, so copied whoever runs the callback.
-        CopyOutcome(metadata, error);
+        if (_reporter.TopicHasSurrogate(_topic))
+        {
+            CopyOutcome(metadata, error);
+        }
+        else
+        {
+            // PROTOTYPE (option A): built from the values the call carries.
+            _failure = FailureOf(error);
+            _delivered = new RecordMetadata(_topic, partition, offset, timestamp, serializedKeySize, serializedValueSize);
+        }
         if (!_reporter.RunNowOrHand(this))
         {
             return;
