@@ -1016,7 +1016,7 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     whose high 32 bits are a version), only growing takes a lock, which holds no other lock and
     runs no user or native code. The ticket is `(turn << 32) | (spot + 1)` where a pointer has 64
     bits, so a ticket whose spot was handed out again finds nothing, and `spot + 1` in a 32-bit
-    process (net462 on `win-x86`), where that check is absent, as it was for a `GCHandle`.
+    process (any build on `win-x86`), where that check is absent, as it was for a `GCHandle`.
   - **`metadata` and `error` are borrowed for the call** (BH:4209-4210): copy the outcome first,
     also for a completion handed to the chain, which runs after the call returned.
   - **Where it runs.** In the call, unless the chain takes it: on `AsyncKafkaProducer`, an
@@ -1140,8 +1140,10 @@ no-throw rule matters most there, since the frame below is Rust.
   - `GCHandle` balance: after a burst and `Dispose`, every per-record state is collectable (no
     leak), and none is freed early (no crash under GC stress). On a real producer the shelf holds
     no more states after a burst and `Dispose` than before it; `DeliveryShelfTests` checks that a
-    spot is never held by two states at once, under cross-thread `Put` / `Remove` and concurrent
-    growth.
+    spot is never held by two states at once, under cross-thread `Put` / `Remove`, on a short free
+    list and under concurrent growth. The CI job `verify-dotnet (Windows x86)` runs the unit tests
+    in a 32-bit process, so it covers the narrow ticket; a test of the turn check asserts it only
+    where a pointer has 64 bits.
   - Allocation budget (DoD §10): the plain `Send` and the callback `Send`, each budget set from a
     measurement, its sensitivity checked by injecting a second per-send allocation.
 
