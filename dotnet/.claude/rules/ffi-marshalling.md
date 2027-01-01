@@ -464,8 +464,8 @@ awaits it (decision 9).
 
 **Decision (M19/P1, decisions 6 and 7):** three ownership categories.
 
-1. **Client** → one `SafeClientHandle` per producer, destroyed exactly once, by the explicit
-   teardown only. Its handle is the class's `Producer` view, "a borrowed view valid until the
+1. **Client** → one `SafeClientHandle` per producer, destroyed exactly once, by `ReleaseHandle`
+   when the collector releases it, closed or not (the rule below). Its handle is the class's `Producer` view, "a borrowed view valid until the
    class handle is destroyed" (`KafkaProducer__as_Producer_err`, BH:38605-38618;
    `MockProducer__as_Producer_err`, BH:38842-38853); there is no `kafka_producer_Producer_destroy`.
    The class pointer (`KafkaProducer_t *` / `MockProducer_t *`) is kept in a field. The
@@ -1978,8 +1978,7 @@ in flight, one of which may be waiting on that very callback.
   - Not destroying a `ConsumerRebalanceListener_t` / `OffsetCommitCallback_t` after
     its call (a leak), or freeing its `self_` when the handle is destroyed (a
     use-after-free: the registration lives on in the core).
-  - Destroying without an explicit close first, or re-adding a `Dispose`-side
-    separate-op drain.
+  - Re-adding a `Dispose`-side separate-op drain.
   - Passing a **raw `DangerousGetHandle()`** to any consumer or handle operation
     `[DllImport]`. Every op takes its `SafeHandle` (decision 6). The exemptions: a
     class-only call (`MockConsumer_*`), which takes `DangerousAddRefClass` and passes
