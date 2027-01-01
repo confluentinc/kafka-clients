@@ -1773,8 +1773,10 @@ chain has finished), and step 6 runs with the deferred steps. A producer close f
 caller's own `Send` (a record the core refuses there), a `Send` not itself called from a callback of the producer, closes the core producer with its own timeout and no
 warning, as Java's `close()` there, and returns; the drain thread runs the rest of the teardown once that
 `Send` returned. A close that is refused and leaves the client open disposes nothing. A SafeHandle reached by
-finalization does not destroy: it leaks and writes one `Trace` warning (Java and Python have no
-client finalizer), and disposes nothing.
+finalization, closed or not, destroys: the destroy never blocks and runs no callback, one the core
+refuses is retried on a helper thread, and the client's `AfterDestroy` runs once it has returned
+(`Internal/Interop/SafeClientHandle.cs`, since `2a2e5b316`), for the producer, the consumer and the
+admin client alike; it disposes nothing.
 
 **Consumer deviation (recorded).** The consumer is single-owner: every call is a use of the
 thread that makes it, and a call while another thread holds a use throws

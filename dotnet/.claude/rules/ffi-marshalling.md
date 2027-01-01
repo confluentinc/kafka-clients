@@ -528,9 +528,11 @@ one `PartitionsFor` delivers is the reader's). Read the signature, not the prefi
     handle throws `ObjectDisposedException`, which the binding turns into the closed client's
     `IllegalStateException` (§A5) wherever it can reach the caller. A class-only call (the `MockProducer_*` functions)
     takes `DangerousAddRefClass` and passes the stored class pointer. The destroy runs only from
-    `ReleaseHandle`, with the class pointer and no `AddRef`, and only after `CloseExplicitly`;
-    a handle released any other way (the finalizer) is leaked with one `Trace.TraceWarning`
-    (decision 7), because the destroy blocks and runs user callbacks.
+    `ReleaseHandle`, with the class pointer and no `AddRef`, when the collector releases the handle,
+    closed or not: it never blocks and runs no callback, and one the core refuses is retried on a
+    helper thread; the action given to `ReleaseAfterDestroy` (`NativeProducer.AfterDestroy`) runs
+    once the destroy has returned, on the finalizer thread or that helper thread
+    (`Internal/Interop/SafeClientHandle.cs`, since `2a2e5b316`).
   - **Teardown order** (decision 7; `dotnet/CLAUDE.md` §4 **Close/Dispose**): refuse new calls
     (the closed client's `IllegalStateException`, §A5), close, wait for the delivery chain (§A6), stop and join the `CompletionThread`, wait for the
     in-flight uses (P/Invokes in progress) to reach 0, then release, so the destroy runs on the
@@ -583,9 +585,10 @@ released on the drain thread, which could then run the destroy inside `__execute
 
 **Anti-patterns:**
 
-  - A destroy of the view (there is no `kafka_producer_Producer_destroy`), a destroy from the
-    finalizer or inside `__execute_callbacks`, or one before the `CompletionThread` is joined
-    and the uses reach 0.
+  - A destroy of the view (there is no `kafka_producer_Producer_destroy`), a destroy inside
+    `__execute_callbacks`, or one before the `CompletionThread` is joined and the uses reach 0.
+    The collector's destroy of a producer never closed is the exception to the last: it stops the
+    `CompletionThread` in `NativeProducer.AfterDestroy`.
   - A raw `DangerousGetHandle()` passed to an operation P/Invoke; a `DangerousAddRef` held
     across a `_cb` completion, or released in a callback or a trampoline.
   - A `SafeHandle` around a per-send handle; reading the `KafkaFuture_t` a send delivers
@@ -604,8 +607,9 @@ released on the drain thread, which could then run the destroy inside `__execute
     perform operation after producer has been closed") before any native call.
   - With a `PartitionsFor` in flight (an unreachable broker), `Dispose` destroys on the closing
     thread, and the pending completion fires exactly once (ledger 79 4b).
-  - A producer finalized without `Dispose` is leaked with one `Trace.TraceWarning` and no
-    destroy.
+  - A producer collected without `Dispose` is destroyed once by the collector, without blocking
+    the finalizer thread (`PublicClientCollectionTests`), and its `AfterDestroy` runs
+    (`DeliveryShelfTests.AProducerCollectedWithoutAClose_FreesItsShelf`).
   - `Metrics` and `PartitionsFor` free their root exactly once, on the throwing path too, and
     the copied values stay valid after it.
 
@@ -1851,11 +1855,11 @@ const-ness and its header text decide, not the type name:
         and leaves the consumer open
         (`python/confluent_kafka/consumer/consumer.py:622-628`, `_base.py:960-968` at
         `3f8a5bc6`). Teardown never waits there for the op it is called from.
-      - **Finalization** (the `SafeHandle` reached without the explicit-teardown
-        flag): no destroy. `ReleaseHandle` writes one `Trace.TraceWarning` and leaks
-        the consumer, as Java (no client finalizer) and Python (no `__del__`) do. In
-        practice this is the sync consumers: a running drain thread roots its
-        consumer.
+      - **Finalization** (the `SafeHandle` reached by the collector, closed or not):
+        `ReleaseHandle` destroys, never blocking and running no callback; a destroy the
+        core refuses is retried on a helper thread, and `NativeConsumer.AfterDestroy`
+        then tells a pump still waiting to end (`Internal/Interop/SafeClientHandle.cs`,
+        since `2a2e5b316`; `PublicClientCollectionTests`).
       - **A live `ConsumerHandle`** does not defer the destroy (Category 6).
       - **A `Poll` still deserializing** is not waited for: `Poll` deserializes after its use ends (ledger 130),
         so the teardown that destroys the consumer while one or more `Poll`s still deserialize hands the
@@ -1876,10 +1880,11 @@ const-ness and its header text decide, not the type name:
 
   - `SafeConsumerHandle : SafeHandle`, one per consumer class, following §A2's
     `SafeClientHandle` (decision 6): the view in `handle`, the class pointer in a
-    field. `ReleaseHandle` destroys only when the explicit-teardown flag is set
-    (path 1); reached any other way it traces once and leaks. It passes the class
-    pointer with no `AddRef`, because the handle is already being released. Close
-    always comes before destroy. Guard use-after-close with the closed consumer's
+    field. `ReleaseHandle` destroys whenever the collector releases the handle, closed
+    or not (`Internal/Interop/SafeClientHandle.cs`, since `2a2e5b316`). It passes the
+    class pointer with no `AddRef`, because the handle is already being released. An
+    explicit close comes before the destroy; a consumer never closed is closed by the
+    destroy itself. Guard use-after-close with the closed consumer's
     `IllegalStateException` (§B5), checked before any P/Invoke.
   - **Every operation P/Invoke takes the `SafeHandle`** (decision 6), so the
     marshaller's call-scoped `AddRef` is a blocking form's in-flight use, for its
@@ -1973,8 +1978,8 @@ in flight, one of which may be waiting on that very callback.
     class-only call (`MockConsumer_*`), which takes `DangerousAddRefClass` and passes
     the stored class pointer (§A2), and destroy, called from `ReleaseHandle` with the
     stored class pointer and no `AddRef`.
-  - Calling `KafkaConsumer_destroy_err` inside `__execute_callbacks`, from a
-    finalizer, or from a `ReleaseHandle` without the explicit-teardown flag.
+  - Calling `KafkaConsumer_destroy_err` inside `__execute_callbacks`, or from
+    anywhere but `ReleaseHandle`.
   - Taking a reference on the consumer from a `ConsumerHandle` (the P8-D1 shape):
     the core's handle is weak, and a reference would defer the consumer's destroy
     again.
@@ -2005,7 +2010,8 @@ in flight, one of which may be waiting on that very callback.
     `Close` or `Dispose` inside a sync listener throws `ConcurrentModificationException`;
     a `Close` inside a callback on the async consumers throws `ConcurrentModificationException`
     and leaves the consumer open, while a `Dispose` there is deferred and the destroy runs
-    after the drain; a finalized consumer writes one trace and does not destroy.
+    after the drain; a consumer collected without `Dispose` is destroyed once by the
+    collector (`PublicClientCollectionTests`).
   - Double-`Dispose` is safe; a call after `Dispose` throws `IllegalStateException` ("This
     consumer has already been closed.").
 
