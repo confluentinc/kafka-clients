@@ -7497,10 +7497,12 @@ where
             }
         }
 
-        // Java: `applicationEventHandler.add(new CommitOnCloseEvent())`.
+        // Java: `applicationEventHandler.add(new CommitOnCloseEvent())`, with
+        // no try/catch: when the background task is no longer running
+        // (KAFKA-18812) the error reaches `close`, which logs "Failed to
+        // auto-commit offsets" and records it as the first error.
         let now_ms = self.time.milliseconds();
-        let _ = self.application_event_handler.add(ApplicationEvent::CommitOnClose, now_ms);
-        Ok(())
+        self.application_event_handler.add(ApplicationEvent::CommitOnClose, now_ms)
     }
 
     /// Java: `private void stopFindCoordinatorOnClose()`
@@ -16101,6 +16103,128 @@ mod tests {
         // The consumer is still marked closed — the wrap happens after the
         // state flip, as in Java.
         assert!(consumer.is_closed());
+    }
+
+    /// `ApplicationEventHandler::add`'s error when the background task is no
+    /// longer running (KAFKA-18812).
+    const BACKGROUND_TASK_NOT_RUNNING: &str =
+        "The consumer background task is not running and cannot process requests.";
+
+    /// Java's `autoCommitOnClose` adds the `CommitOnCloseEvent` with no
+    /// try/catch, so when the background task is no longer running the
+    /// `KafkaException` from `ApplicationEventHandler#add` escapes it. With
+    /// auto-commit enabled, the synchronous commit before it fails the same
+    /// way, but `commitSyncAllConsumed` only logs that one.
+    #[tokio::test]
+    async fn auto_commit_on_close_returns_the_error_when_the_background_task_is_not_running() {
+        for auto_commit_enabled in [false, true] {
+            let (mut consumer, handles) = make_test_consumer_with_channels();
+            consumer.auto_commit_enabled = auto_commit_enabled;
+            // The background task owns the event receiver and drops it when
+            // it ends: a dropped receiver is what a dead task is to `add`.
+            drop(handles.app_event_rx);
+            let deadline_ms = consumer.time.milliseconds() + 1_000;
+
+            let err = consumer
+                .auto_commit_on_close(deadline_ms)
+                .await
+                .expect_err("the CommitOnClose enqueue failure must be returned");
+
+            assert!(
+                matches!(err, Error::KafkaError(_)),
+                "auto_commit_enabled={auto_commit_enabled}: Java throws a bare KafkaException: {err:?}"
+            );
+            assert_eq!(BACKGROUND_TASK_NOT_RUNNING, err.message());
+        }
+    }
+
+    /// Java's `autoCommitOnClose` returns before adding the
+    /// `CommitOnCloseEvent` when the consumer has no group, so a consumer
+    /// without `group.id` has nothing to report there even when the
+    /// background task is no longer running.
+    #[tokio::test]
+    async fn auto_commit_on_close_without_group_id_does_not_reach_the_background_task() {
+        let (mut consumer, handles) = make_test_consumer_without_group_id();
+        drop(handles.app_event_rx);
+        let deadline_ms = consumer.time.milliseconds() + 1_000;
+
+        consumer
+            .auto_commit_on_close(deadline_ms)
+            .await
+            .expect("without a group, nothing is added to the application event queue");
+    }
+
+    /// With the background task no longer running, each close step that adds
+    /// an event fails the same way, and `close` keeps the first failure, in
+    /// Java's step order: "Failed to auto-commit offsets" before "Failed to
+    /// stop finding coordinator". Both errors carry the same message, so the
+    /// ERROR lines are what shows which step failed first.
+    #[test]
+    fn close_logs_and_records_the_auto_commit_failure_first_when_the_background_task_is_not_running() {
+        for auto_commit_enabled in [false, true] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            // A current-thread runtime runs `close` on this thread, where
+            // `capture_logs` records the lines.
+            let (result, lines) = crate::test_log_capture::capture_logs(|| {
+                runtime.block_on(async {
+                    let (mut consumer, handles) = make_test_consumer_with_channels();
+                    consumer.auto_commit_enabled = auto_commit_enabled;
+                    drop(handles.app_event_rx);
+                    let result = consumer.close().await;
+                    assert!(consumer.is_closed());
+                    result
+                })
+            });
+
+            let err = result.expect_err("the failed close steps must surface");
+            assert_eq!("Failed to close kafka consumer", err.message());
+            let cause = err.source().expect("the first recorded error is the cause");
+            assert!(
+                matches!(cause, Error::KafkaError(_)),
+                "the cause is add's bare KafkaException: {cause:?}"
+            );
+            assert_eq!(BACKGROUND_TASK_NOT_RUNNING, cause.message());
+
+            let errors: Vec<String> = lines
+                .iter()
+                .filter(|(level, _)| *level == log::Level::Error)
+                .map(|(_, line)| line.clone())
+                .collect();
+            assert!(
+                errors.len() >= 2,
+                "auto_commit_enabled={auto_commit_enabled}: expected the close steps' ERROR lines, got {lines:?}"
+            );
+            assert_eq!(
+                [
+                    format!("Failed to auto-commit offsets: {BACKGROUND_TASK_NOT_RUNNING}"),
+                    format!("Failed to stop finding coordinator: {BACKGROUND_TASK_NOT_RUNNING}"),
+                ],
+                errors[..2],
+                "auto_commit_enabled={auto_commit_enabled}: all lines: {lines:?}"
+            );
+            // The synchronous auto-commit before it fails the same way and
+            // stays a WARN, as Java's `commitSyncAllConsumed` logs it.
+            let sync_commit_lines: Vec<(log::Level, String)> = lines
+                .iter()
+                .filter(|(_, line)| line.starts_with("Synchronous auto-commit failed"))
+                .cloned()
+                .collect();
+            let expected_sync_commit_lines = if auto_commit_enabled {
+                vec![(
+                    log::Level::Warn,
+                    format!("Synchronous auto-commit failed: {BACKGROUND_TASK_NOT_RUNNING}"),
+                )]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                expected_sync_commit_lines, sync_commit_lines,
+                "auto_commit_enabled={auto_commit_enabled}: all lines: {lines:?}"
+            );
+        }
     }
 
     // ─── An OffsetCommitCallback returning an error (Java's onComplete throwing) ───
